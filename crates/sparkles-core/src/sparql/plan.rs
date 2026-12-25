@@ -416,7 +416,27 @@ pub struct Agg {
     pub distinct: bool,
     /// ARQ's FOLD: `expr` is the list element or the map key
     pub fold: Option<Box<Fold>>,
-    pub registered: Option<std::sync::Arc<super::extensions::AggregateDescriptor>>,
+    pub registered: Option<RegisteredAgg>,
+}
+
+/// An application aggregate resolved from the query's registry.
+#[derive(Clone)]
+pub struct RegisteredAgg {
+    pub descriptor: std::sync::Arc<super::extensions::AggregateDescriptor>,
+    /// The arguments of a call with zero or several of them, whose [`Agg::expr`] is a
+    /// constant that nothing reads. `None` for a call with one argument, which is
+    /// [`Agg::expr`] as for every other aggregate.
+    pub args: Option<Vec<Expr>>,
+}
+
+impl Agg {
+    /// The arguments that a registered aggregate reads besides [`Agg::expr`].
+    pub fn registered_args(&self) -> &[Expr] {
+        self.registered
+            .as_ref()
+            .and_then(|registered| registered.args.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 /// The parts of ARQ's `FOLD(expr, value ORDER BY …)` besides its first expression.
@@ -1287,6 +1307,40 @@ impl<'a> Planner<'a> {
             Ok(())
         };
         super::expr::compile_expression(ctx, subst, &exists, &admit, &|name| Ok(ctx.var(name)), e)
+    }
+
+    /// The application aggregate that a call with `arguments` arguments names, or `None`
+    /// for an IRI that the registry does not hold. A registered or built-in aggregate
+    /// that takes another number of arguments fails the plan.
+    fn registered_aggregate(
+        &self,
+        iri: &oxrdf::NamedNode,
+        arguments: usize,
+    ) -> Result<Option<Arc<super::extensions::AggregateDescriptor>>> {
+        let descriptor = self
+            .ctx
+            .extensions
+            .as_ref()
+            .and_then(|r| r.aggregate(iri.as_str()));
+        let arity = match descriptor {
+            Some(descriptor) => descriptor.arity,
+            // Every built-in aggregate takes one argument.
+            None if arguments == 1 => return Ok(None),
+            None if super::catalog::extension_aggregates()
+                .iter()
+                .any(|known| known == iri.as_str()) =>
+            {
+                1
+            }
+            None => return Ok(None),
+        };
+        if arity != arguments {
+            return Err(Error::invalid(format!(
+                "the aggregate {iri} takes {arity} argument{}, not {arguments}",
+                if arity == 1 { "" } else { "s" }
+            )));
+        }
+        Ok(descriptor.cloned())
     }
 
     pub(super) fn compile_in_branch(&self, e: &Expression, graph: &ActiveGraph) -> Result<Expr> {
@@ -2663,14 +2717,46 @@ impl<'a> Planner<'a> {
                                 fold: None,
                                 registered: match name {
                                     AggregateFunction::Custom(iri) => self
-                                        .ctx
-                                        .extensions
-                                        .as_ref()
-                                        .and_then(|r| r.aggregate(iri.as_str()))
-                                        .cloned(),
+                                        .registered_aggregate(iri, 1)?
+                                        .map(|descriptor| RegisteredAgg {
+                                            descriptor,
+                                            args: None,
+                                        }),
                                     _ => None,
                                 },
                             },
+                            AggregateExpression::Call {
+                                name,
+                                args,
+                                distinct,
+                            } => {
+                                let registered = self
+                                    .registered_aggregate(name, args.len())?
+                                    .map(|descriptor| {
+                                        Ok::<_, Error>(RegisteredAgg {
+                                            descriptor,
+                                            args: Some(
+                                                args.iter()
+                                                    .map(|e| self.compile_in_branch(e, g))
+                                                    .collect::<Result<_>>()?,
+                                            ),
+                                        })
+                                    })
+                                    .transpose()?;
+                                Agg {
+                                    func: AggregateFunction::Custom(name.clone()),
+                                    // An unknown aggregate is unbound, as it is with one
+                                    // argument, which an expression that always fails
+                                    // gives it.
+                                    expr: Some(match &registered {
+                                        Some(_) => Expr::Const(Id::from_bool(true)),
+                                        None => Expr::Coalesce(Vec::new()),
+                                    }),
+                                    distinct: *distinct,
+                                    fold: None,
+                                    registered,
+                                }
+                            }
                             AggregateExpression::Fold {
                                 expr,
                                 value,
@@ -10150,10 +10236,11 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
         aggs.iter()
             .map(|(v, a)| {
                 let name = format!("?{}={:?}", ctx.var_name(*v), a.func);
-                if let Some(descriptor) = &a.registered {
+                if let Some(registered) = &a.registered {
                     format!(
-                        "{name} [aggregate {:?}; singleton batch]",
-                        descriptor.volatility
+                        "{name} [aggregate {:?}; batches of up to {} rows]",
+                        registered.descriptor.volatility,
+                        super::extensions::MAX_BATCH_ROWS
                     )
                 } else {
                     name

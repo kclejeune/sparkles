@@ -1962,6 +1962,7 @@ pub(super) fn pure_pattern(gp: &GraphPattern) -> bool {
             aggregates.iter().all(|(_, a)| match a {
                 AggregateExpression::CountSolutions { .. } => true,
                 AggregateExpression::FunctionCall { expr, .. } => pure(expr),
+                AggregateExpression::Call { args, .. } => args.iter().all(pure),
                 AggregateExpression::Fold {
                     expr, value, order, ..
                 } => {

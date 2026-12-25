@@ -332,6 +332,15 @@ impl CopySyntax<'_> {
                     distinct: *distinct,
                 }
             }
+            A::Call {
+                name,
+                args,
+                distinct,
+            } => A::Call {
+                name: self.iri(name)?,
+                args: self.list(args, Self::expr)?,
+                distinct: *distinct,
+            },
             A::Fold {
                 expr,
                 value,

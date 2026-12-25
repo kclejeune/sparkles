@@ -369,8 +369,11 @@ fn analyze(gp: &GraphPattern, reach: &Reach) -> R<(Reach, Vec<Read>)> {
                 match a {
                     AggregateExpression::CountSolutions { .. } => {}
                     AggregateExpression::FunctionCall { expr, .. } => exists(expr, &r, &mut d)?,
-                    // ARQ's FOLD reads several expressions in its own order
-                    AggregateExpression::Fold { .. } => return Err(Global),
+                    // ARQ's AGG with other than one argument, and FOLD, whose order is
+                    // its own
+                    AggregateExpression::Call { .. } | AggregateExpression::Fold { .. } => {
+                        return Err(Global);
+                    }
                 }
             }
             // only the grouping variables stay in scope

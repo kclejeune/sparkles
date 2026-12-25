@@ -301,8 +301,9 @@ fn having_subqueries_optional_and_unused_registry_preserve_results() {
 #[test]
 fn registry_rejects_unsupported_arity_builtin_and_cross_category_collisions() {
     let count = Arc::new(Counts::default());
-    assert!(AggregateDescriptor::new(IRI, 0, factory(count.clone(), 0)).is_err());
-    assert!(AggregateDescriptor::new(IRI, 2, factory(count.clone(), 0)).is_err());
+    assert!(AggregateDescriptor::new(IRI, 0, factory(count.clone(), 0)).is_ok());
+    assert!(AggregateDescriptor::new(IRI, 128, factory(count.clone(), 0)).is_ok());
+    assert!(AggregateDescriptor::new(IRI, 129, factory(count.clone(), 0)).is_err());
     assert!(AggregateDescriptor::new("relative", 1, factory(count.clone(), 0)).is_err());
     for iri in [
         "http://www.w3.org/2001/XMLSchema#string",
@@ -334,7 +335,7 @@ fn registry_rejects_unsupported_arity_builtin_and_cross_category_collisions() {
     }
     let mut registry = ExtensionRegistry::builder();
     let mut malformed = AggregateDescriptor::new(IRI, 1, factory(count, 0)).unwrap();
-    malformed.arity = 2;
+    malformed.arity = 129;
     assert!(registry.register_aggregate(malformed).is_err());
 }
 
@@ -732,13 +733,13 @@ fn lifecycle_expression_errors_are_unbound_without_poisoning_transactions() {
     }
 }
 
-struct Singleton(Arc<AtomicUsize>);
-impl AggregateAccumulator for Singleton {
+struct Batched(Arc<AtomicUsize>);
+impl AggregateAccumulator for Batched {
     fn add(&mut self, _: &AggregateContext<'_>, _: &Term) -> Result<(), ScalarError> {
         panic!("batch override must be dispatched")
     }
     fn add_batch(&mut self, _: &AggregateContext<'_>, args: &[Term]) -> Result<(), ScalarError> {
-        assert_eq!(args.len(), 1);
+        assert!((1..=128).contains(&args.len()));
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -758,7 +759,7 @@ fn batch_capability_is_honest_and_scalar_argument_calls_keep_multiplicity() {
     registry
         .register_aggregate(
             AggregateDescriptor::new(IRI, 1, move |_: &AggregateContext<'_>| {
-                Ok(Box::new(Singleton(observed.clone())) as Box<dyn AggregateAccumulator>)
+                Ok(Box::new(Batched(observed.clone())) as Box<dyn AggregateAccumulator>)
             })
             .unwrap(),
         )
@@ -787,11 +788,12 @@ fn batch_capability_is_honest_and_scalar_argument_calls_keep_multiplicity() {
     for _ in 0..2 {
         assert_eq!(run(&store, &text, &opts), vec![vec![integer(1)]]);
     }
-    assert_eq!(batches.load(Ordering::SeqCst), 256);
+    // One batch per group and run, whose scalar arguments were called for every row.
+    assert_eq!(batches.load(Ordering::SeqCst), 2);
     assert_eq!(scalar_calls.load(Ordering::SeqCst), 256);
     let text = text.replace(&format!("AGG <{IRI}>("), &format!("AGG <{IRI}>(DISTINCT "));
     run(&store, &text, &opts);
-    assert_eq!(batches.load(Ordering::SeqCst), 257);
+    assert_eq!(batches.load(Ordering::SeqCst), 3);
     assert_eq!(scalar_calls.load(Ordering::SeqCst), 384);
 }
 

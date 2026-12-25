@@ -3119,6 +3119,7 @@ fn aggregate_calls_service(a: &spargebra::algebra::AggregateExpression) -> bool 
     match a {
         A::CountSolutions { .. } => false,
         A::FunctionCall { expr, .. } => expression_calls_service(expr),
+        A::Call { args, .. } => args.iter().any(expression_calls_service),
         A::Fold {
             expr, value, order, ..
         } => {

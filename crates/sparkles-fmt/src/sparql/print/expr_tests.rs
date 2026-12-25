@@ -107,6 +107,10 @@ fn calls_keywords_and_lists() {
         "  FILTER(MEDIAN(DISTINCT ?x) > STDEV_SAMP(?y) + AGG <http://e/a>(?z) + AGG ex:b(DISTINCT ?w))"
     );
     assert_eq!(
+        filter("(agg ex:n( ) = Agg ex:w(distinct ?x,?y+1) + AGG ex:v(?x ,?y))"),
+        "  FILTER(AGG ex:n() = AGG ex:w(DISTINCT ?x, ?y + 1) + AGG ex:v(?x, ?y))"
+    );
+    assert_eq!(
         filter("(haslangdir(?x) || STRLANGDIR(\"a\", \"en\", \"ltr\") = triple(?s,?p,?o))"),
         "  FILTER(hasLANGDIR(?x) || STRLANGDIR(\"a\", \"en\", \"ltr\") = TRIPLE(?s, ?p, ?o))"
     );

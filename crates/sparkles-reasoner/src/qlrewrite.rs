@@ -5196,6 +5196,11 @@ impl Rewriter<'_> {
                         AggregateExpression::FunctionCall { expr, .. } => {
                             mentioned_expr(expr, &mut used)
                         }
+                        AggregateExpression::Call { args, .. } => {
+                            for arg in args {
+                                mentioned_expr(arg, &mut used);
+                            }
+                        }
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {
@@ -5233,6 +5238,18 @@ impl Rewriter<'_> {
                                     } => AggregateExpression::FunctionCall {
                                         name: name.clone(),
                                         expr: self.expr(expr, &ne)?,
+                                        distinct: *distinct,
+                                    },
+                                    AggregateExpression::Call {
+                                        name,
+                                        args,
+                                        distinct,
+                                    } => AggregateExpression::Call {
+                                        name: name.clone(),
+                                        args: args
+                                            .iter()
+                                            .map(|arg| self.expr(arg, &ne))
+                                            .collect::<Result<_>>()?,
                                         distinct: *distinct,
                                     },
                                     AggregateExpression::Fold { .. } => {

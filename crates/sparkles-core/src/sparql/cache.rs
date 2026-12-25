@@ -1168,6 +1168,9 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
                     a.distinct,
                     a.expr.as_ref().map(|e| e.display(ctx)).unwrap_or_default()
                 );
+                for e in a.registered_args() {
+                    let _ = write!(s, "arg/{};", e.display(ctx));
+                }
                 if let Some(f) = &a.fold {
                     let _ = write!(
                         s,

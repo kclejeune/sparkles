@@ -82,6 +82,10 @@ impl Visitor<'_> {
                             _ => false,
                         };
                         self.expr(expr, geo)?;
+                    } else if let AggregateExpression::Call { args, .. } = a {
+                        for arg in args {
+                            self.expr(arg, false)?;
+                        }
                     }
                 }
                 self.pattern(inner)

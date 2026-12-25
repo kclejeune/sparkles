@@ -315,6 +315,11 @@ fn refused_gp(gp: &GP, found: &mut Option<String>) {
             for (_, a) in aggregates {
                 match a {
                     AggregateExpression::FunctionCall { expr, .. } => refused_expr(expr, found),
+                    AggregateExpression::Call { args, .. } => {
+                        for arg in args {
+                            refused_expr(arg, found);
+                        }
+                    }
                     AggregateExpression::Fold { expr, value, .. } => {
                         refused_expr(expr, found);
                         if let Some(v) = value {
@@ -438,8 +443,14 @@ fn nullable_ends(gp: &GP, out: &mut Vec<String>) {
             inner, aggregates, ..
         } => {
             for (_, a) in aggregates {
-                if let AggregateExpression::FunctionCall { expr: e, .. } = a {
-                    expr(e, out);
+                match a {
+                    AggregateExpression::FunctionCall { expr: e, .. } => expr(e, out),
+                    AggregateExpression::Call { args, .. } => {
+                        for e in args {
+                            expr(e, out);
+                        }
+                    }
+                    _ => {}
                 }
             }
             nullable_ends(inner, out);
@@ -630,6 +641,11 @@ fn footprint_of(gp: &GP, scope: &Scope, fp: &mut Footprint) {
             for (_, a) in aggregates {
                 match a {
                     AggregateExpression::FunctionCall { expr: e, .. } => expr(e, scope, fp),
+                    AggregateExpression::Call { args, .. } => {
+                        for e in args {
+                            expr(e, scope, fp);
+                        }
+                    }
                     AggregateExpression::Fold {
                         expr: e,
                         value,
@@ -862,6 +878,11 @@ fn mentioned(gp: &GP, out: &mut Vec<String>) {
             for (_, a) in aggregates {
                 match a {
                     AggregateExpression::FunctionCall { expr: e, .. } => expr(e, out),
+                    AggregateExpression::Call { args, .. } => {
+                        for e in args {
+                            expr(e, out);
+                        }
+                    }
                     AggregateExpression::Fold {
                         expr: e,
                         value,
@@ -979,6 +1000,7 @@ fn slice_uses_outer(gp: &GP, outer: &[String]) -> bool {
         } => {
             aggregates.iter().any(|(_, a)| match a {
                 AggregateExpression::FunctionCall { expr: e, .. } => expr(e, outer),
+                AggregateExpression::Call { args, .. } => args.iter().any(|e| expr(e, outer)),
                 AggregateExpression::Fold {
                     expr: e,
                     value,
@@ -2061,6 +2083,9 @@ impl C {
                         return self.recompute(gp, scope, "EXISTS in an aggregate", None);
                     }
                     specs.push((v.clone(), kind, *distinct, Some(expr.clone()), separator));
+                }
+                AggregateExpression::Call { .. } => {
+                    return self.recompute(gp, scope, "a custom aggregate", None);
                 }
                 AggregateExpression::Fold { .. } => {
                     return self.recompute(gp, scope, "FOLD", None);

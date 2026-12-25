@@ -1374,9 +1374,13 @@ impl Expr {
                     Func::Cast(iri) => write!(text, "{iri}")?,
                     Func::Registered(desc) => write!(
                         text,
-                        "<{}> [scalar {:?}; singleton batch]",
+                        "<{}> [scalar {:?}; {}]",
                         desc.iri.as_str(),
-                        desc.volatility
+                        desc.volatility,
+                        std::fmt::from_fn(|f| match desc.batch_rows {
+                            1 => f.write_str("singleton batch"),
+                            rows => write!(f, "batches of up to {rows} rows"),
+                        })
                     )?,
                     Func::Ext(iri) => write!(text, "<{iri}>")?,
                 }
@@ -2279,77 +2283,26 @@ fn registered(
     row: &Row<'_>,
     ctx: &Ctx,
 ) -> EvalResult<Val> {
-    use super::extensions::{
-        CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError, catch_callback,
-    };
+    use super::registeredcall::{Refused, arguments, call, result_id};
     if !descriptor.arity.contains(&args.len()) {
         return Err(TypeError);
     }
-    let fail = |error: ScalarError| {
-        ctx.fail_extension(error);
+    let fail = |refused: Refused| {
+        if let Refused::Fatal(error) = refused {
+            ctx.fail_extension(error);
+        }
         TypeError
     };
     ctx.check().map_err(|e| fail(e.into()))?;
-    let input = ctx
-        .charge(
-            (args.len() * std::mem::size_of::<Term>() + std::mem::size_of::<Vec<Term>>()) as u64,
-        )
-        .map_err(|e| fail(e.into()))?;
-    let mut terms = Vec::with_capacity(args.len());
-    let mut bytes = 0u64;
-    let mut target = input.bytes();
-    for arg in args {
-        let val = eval(arg, row, ctx)?;
-        let term = match val {
-            Val::Id(id) | Val::Dec(id, _) => ctx
-                .term_checked_into(id, &input)
-                .map_err(|e| fail(e.into()))?
-                .ok_or(TypeError)?,
-            Val::V(v) => {
-                input
-                    .add(super::ctx::ValueCache::entry_bytes(&v))
-                    .map_err(|e| fail(e.into()))?;
-                v.to_term()
-            }
-        };
-        let cost = super::extensions::term_bytes(&term).map_err(fail)?;
-        bytes = bytes.saturating_add(cost);
-        if bytes > MAX_BATCH_BYTES {
-            return Err(fail(ScalarError::Execution(
-                "callback input exceeds batch byte ceiling".into(),
-            )));
-        }
-        target = target.saturating_add(cost.saturating_sub(std::mem::size_of::<Term>() as u64));
-        input.resize(target).map_err(|e| fail(e.into()))?;
-        terms.push(term);
-    }
-    let context = ScalarContext { ctx };
-    let _owner = CallbackGuard::enter(ctx).map_err(|error| {
-        ctx.fail_memory(&error);
-        TypeError
-    })?;
-    let arguments = [terms];
-    let results = catch_callback(|| descriptor.implementation.call_batch(&context, &arguments))
-        .ok_or_else(|| fail(ScalarError::Execution("callback panicked".into())))?;
-    ctx.check().map_err(|e| fail(e.into()))?;
-    if results.len() != 1 {
-        return Err(fail(ScalarError::Execution(
-            "callback output cardinality does not match input".into(),
-        )));
-    }
-    let term = results.into_iter().next().unwrap().map_err(fail)?;
-    let bytes = super::extensions::term_bytes(&term).map_err(fail)?;
-    if bytes > MAX_BATCH_BYTES {
-        return Err(fail(ScalarError::Execution(
-            "callback output exceeds batch byte ceiling".into(),
-        )));
-    }
+    let input = arguments(args, row, ctx).map_err(fail)?;
+    let rows = [input.terms];
+    let result = call(descriptor, ctx, &rows).map_err(fail)?.pop();
+    let term = result
+        .expect("one result per row")
+        .map_err(|error| fail(Refused::Fatal(error)))?;
+    let bytes = super::extensions::term_bytes(&term).map_err(|error| fail(error.into()))?;
     let _output = ctx.charge(bytes).map_err(|e| fail(e.into()))?;
-    let id = ctx
-        .intern_callback_term(&term, &arguments[0])
-        .map_err(|e| fail(e.into()))?;
-    drop(arguments);
-    drop(input);
+    let id = result_id(ctx, &term, &rows[0]).map_err(fail)?;
     Ok(Val::Id(id))
 }
 

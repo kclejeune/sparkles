@@ -280,7 +280,7 @@ pub fn builtin_or_call(p: &mut Parser<'_>) -> Option<Completed> {
                 return None;
             }
             term::iri(p);
-            aggregate_args(p, Kw::Agg);
+            agg_args(p);
             Some(m.complete(p))
         }
         Some(kw) if kw.is_aggregate() => {
@@ -332,6 +332,16 @@ fn arg_list(p: &mut Parser<'_>, distinct: bool) {
         p.expect(TokenKind::RParen);
     }
     m.complete(p);
+}
+
+/// The brackets of ARQ's `AGG <iri>(…)`, which take any number of arguments. DISTINCT
+/// needs at least one.
+fn agg_args(p: &mut Parser<'_>) {
+    let from = p.events.len();
+    arg_list(p, true);
+    if contains_aggregate(&p.events[from..]) {
+        p.error("aggregate functions cannot be nested");
+    }
 }
 
 /// The brackets of an aggregate: `'(' 'DISTINCT'? ( '*' | Expression ) ')'`, and for

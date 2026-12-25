@@ -1017,7 +1017,8 @@ fn prepare_select_top(
                             return None;
                         }
                     }
-                    spargebra::algebra::AggregateExpression::Fold { .. } => return None,
+                    spargebra::algebra::AggregateExpression::Call { .. }
+                    | spargebra::algebra::AggregateExpression::Fold { .. } => return None,
                 }
             }
             if !body_is_batchable(inner) {

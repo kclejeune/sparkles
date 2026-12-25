@@ -75,7 +75,7 @@ fn large_eligible_builtin_arguments_are_not_precomputed_for_registered_aggregate
     let values = std::iter::repeat_n("1", 256).collect::<Vec<_>>().join(" ");
     let text = format!("SELECT (AGG <{IRI}>(STR(?v)) AS ?n) {{VALUES ?v {{{values}}}}}");
     let plan = serde_json::to_string(&explain(store.snapshot(), &text, &opts).unwrap().1).unwrap();
-    assert!(plan.contains("aggregate Immutable") && plan.contains("singleton batch"));
+    assert!(plan.contains("aggregate Immutable") && plan.contains("batches of up to 1024 rows"));
     assert!(!plan.contains("application description"));
     assert_eq!(counts.create.load(Ordering::SeqCst), 0);
     let result = query(store.snapshot(), &text, &opts).unwrap();

@@ -2160,6 +2160,11 @@ impl ParserState {
                 AggregateExpression::FunctionCall { expr, .. } => {
                     self.synthetic_calls.record_in_aggregate(expr, calls)?;
                 }
+                AggregateExpression::Call { args, .. } => {
+                    for arg in args {
+                        self.synthetic_calls.record_in_aggregate(arg, calls)?;
+                    }
+                }
                 AggregateExpression::Fold {
                     expr, value, order, ..
                 } => {
@@ -2186,6 +2191,18 @@ impl ParserState {
                 } => AggregateExpression::FunctionCall {
                     name,
                     expr: restore_placeholder_calls(expr, calls),
+                    distinct,
+                },
+                AggregateExpression::Call {
+                    name,
+                    args,
+                    distinct,
+                } => AggregateExpression::Call {
+                    name,
+                    args: args
+                        .into_iter()
+                        .map(|arg| restore_placeholder_calls(arg, calls))
+                        .collect(),
                     distinct,
                 },
                 AggregateExpression::Fold {
@@ -2224,6 +2241,7 @@ impl ParserState {
         let args: Vec<&Expression> = match &agg {
             AggregateExpression::CountSolutions { .. } => Vec::new(),
             AggregateExpression::FunctionCall { expr, .. } => vec![expr],
+            AggregateExpression::Call { args, .. } => args.iter().collect(),
             AggregateExpression::Fold {
                 expr, value, order, ..
             } => [expr]
@@ -3950,8 +3968,21 @@ parser! {
             arq() i("FOLD") _ "(" _ f:AggFoldBody() ")" { f } /
             arq() name:ArqAggregateKeyword() _ "(" _ i("DISTINCT") _ expr:AggExpr() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: true } } /
             arq() name:ArqAggregateKeyword() _ "(" _ expr:AggExpr() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: false } } /
-            arq() i("AGG") &[' ' | '\t' | '\n' | '\r' | '#' | '<'] _ name:iri() _ "(" _ i("DISTINCT") _ expr:AggExpr() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: true } } /
-            arq() i("AGG") &[' ' | '\t' | '\n' | '\r' | '#' | '<'] _ name:iri() _ "(" _ expr:AggExpr() _ ")" { AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct: false } }
+            arq() i("AGG") &[' ' | '\t' | '\n' | '\r' | '#' | '<'] _ name:iri() _ "(" _ a:Agg_args() ")" {
+                let (distinct, mut args) = a;
+                if args.len() == 1 {
+                    let expr = args.remove(0);
+                    AggregateExpression::FunctionCall { name: AggregateFunction::Custom(name), expr, distinct }
+                } else {
+                    AggregateExpression::Call { name, args, distinct }
+                }
+            }
+
+        // the argument list of ARQ's `AGG iri(…)`; DISTINCT needs an argument to compare
+        rule Agg_args() -> (bool, Vec<Expression>) =
+            i("DISTINCT") _ a:Agg_arg() ++ ("," _) { (true, a) } /
+            a:Agg_arg() ** ("," _) { (false, a) }
+        rule Agg_arg() -> Expression = e:AggExpr() _ { e }
 
         // the parts of ARQ's FOLD after `FOLD(`
         rule Fold_distinct() -> () = i("DISTINCT") _ { }

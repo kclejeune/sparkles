@@ -1642,6 +1642,13 @@ pub enum AggregateExpression {
         distinct: bool,
         order: Vec<OrderExpression>,
     },
+    /// Jena ARQ's `AGG iri(…)` with zero or several arguments. A call with one argument
+    /// is [`AggregateExpression::FunctionCall`], as every other aggregate is.
+    Call {
+        name: NamedNode,
+        args: Vec<Expression>,
+        distinct: bool,
+    },
 }
 
 impl AggregateExpression {
@@ -1709,6 +1716,21 @@ impl AggregateExpression {
                 }
                 f.write_str(")")
             }
+            Self::Call {
+                name,
+                args,
+                distinct,
+            } => {
+                write!(f, "(agg {name}")?;
+                if *distinct {
+                    f.write_str(" distinct")?;
+                }
+                for arg in args {
+                    f.write_str(" ")?;
+                    arg.fmt_sse(f)?;
+                }
+                f.write_str(")")
+            }
         }
     }
 
@@ -1716,6 +1738,11 @@ impl AggregateExpression {
         match self {
             Self::CountSolutions { .. } => {}
             Self::FunctionCall { expr, .. } => expr.lookup_used_variable(callback),
+            Self::Call { args, .. } => {
+                for arg in args {
+                    arg.lookup_used_variable(callback);
+                }
+            }
             Self::Fold {
                 expr, value, order, ..
             } => {
@@ -1793,6 +1820,23 @@ impl fmt::Display for AggregateExpression {
                 } else {
                     write!(f, "{name}({expr})")
                 }
+            }
+            Self::Call {
+                name,
+                args,
+                distinct,
+            } => {
+                write!(f, "AGG {name}(")?;
+                if *distinct {
+                    f.write_str("DISTINCT ")?;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
             }
             Self::Fold {
                 expr,

@@ -1,7 +1,9 @@
 //! Immutable, per-query application scalar functions and group aggregates.
 //!
-//! Both contracts accept batches, but initial execution supplies singleton batches.
-//! It does not combine calls from independent solution rows or merge partial groups.
+//! Both contracts take batches of rows. A scalar call that a BIND, a projection, a FILTER,
+//! a grouping key or a built-in aggregate evaluates for every row receives up to
+//! [`MAX_BATCH_ROWS`] of them at once (`registeredcall`), and an accumulator receives the
+//! rows of its group in the same way. Partial groups are never merged.
 
 use super::ctx::{Charge, Ctx};
 use crate::error::{Budget, Error, Result};
@@ -310,6 +312,14 @@ pub(crate) fn check_family(dataset: uuid::Uuid) -> Result<()> {
     })
 }
 
+/// Refuse an operation on `dataset` that a registered callback on this thread starts and
+/// that another thread will run, where the callback's own guard is not installed. As for
+/// any nested operation, the query fails even if the callback hides the refusal.
+#[doc(hidden)]
+pub fn check_dispatch(dataset: uuid::Uuid) -> Result<()> {
+    check_family(dataset)
+}
+
 struct ReentrantOperation;
 
 pub(crate) fn assert_family(dataset: uuid::Uuid) {
@@ -483,14 +493,24 @@ impl ScalarContext<'_> {
 pub trait ScalarFunction: Send + Sync + 'static {
     fn call(&self, context: &ScalarContext<'_>, arguments: &[Term]) -> ScalarResult;
 
-    /// Results must have the same length and order as `arguments`. Overriding this
-    /// method expresses batch capability; current execution supplies one row per call.
+    /// Results must have the same length and order as `arguments`, which holds between
+    /// one and [`batch_rows`](Self::batch_rows) rows in input order. A call in a position
+    /// that not every row reaches, such as an arm of `IF`, receives one row.
     fn call_batch(
         &self,
         context: &ScalarContext<'_>,
         arguments: &[Vec<Term>],
     ) -> Vec<ScalarResult> {
         arguments.iter().map(|a| self.call(context, a)).collect()
+    }
+
+    /// The most rows that one [`call_batch`](Self::call_batch) takes, read once when the
+    /// descriptor is made and held between 1 and [`MAX_BATCH_ROWS`]. Batches run one after
+    /// another on the query's thread, in input order. A function that answers 1 is called
+    /// row by row instead, and those calls may be spread over the worker pool. A closure
+    /// answers 1.
+    fn batch_rows(&self) -> usize {
+        MAX_BATCH_ROWS
     }
 }
 
@@ -501,6 +521,10 @@ where
     fn call(&self, context: &ScalarContext<'_>, arguments: &[Term]) -> ScalarResult {
         self(context, arguments)
     }
+
+    fn batch_rows(&self) -> usize {
+        1
+    }
 }
 
 #[derive(Clone)]
@@ -510,6 +534,8 @@ pub struct ScalarDescriptor {
     pub volatility: Volatility,
     pub description: Option<String>,
     pub(crate) implementation: Arc<dyn ScalarFunction>,
+    /// [`ScalarFunction::batch_rows`], within its bounds.
+    pub(crate) batch_rows: usize,
 }
 
 impl fmt::Debug for ScalarDescriptor {
@@ -539,6 +565,7 @@ impl ScalarDescriptor {
             arity,
             volatility: Volatility::default(),
             description: None,
+            batch_rows: implementation.batch_rows().clamp(1, MAX_BATCH_ROWS),
             implementation: Arc::new(implementation),
         })
     }
@@ -577,15 +604,39 @@ impl AggregateContext<'_> {
 
 pub trait AggregateAccumulator: Send + 'static {
     /// Arguments are owned RDF terms valid for this call. Copying them into the
-    /// accumulator requires charging retained state with `context.retain`.
+    /// accumulator requires charging retained state with `context.retain`. An aggregate
+    /// with one argument implements this method, and any other implements
+    /// [`add_row`](Self::add_row).
     fn add(
         &mut self,
         context: &AggregateContext<'_>,
         argument: &Term,
-    ) -> std::result::Result<(), ScalarError>;
+    ) -> std::result::Result<(), ScalarError> {
+        let _ = (context, argument);
+        Err(ScalarError::Execution(
+            "the accumulator does not take one argument".into(),
+        ))
+    }
 
-    /// Current execution supplies singleton batches. Override this to express
-    /// batch capability; no parallel partial aggregation is performed.
+    /// Add one solution of the group, whose arguments have the descriptor's arity. The
+    /// slice is empty for an aggregate without arguments.
+    fn add_row(
+        &mut self,
+        context: &AggregateContext<'_>,
+        arguments: &[Term],
+    ) -> std::result::Result<(), ScalarError> {
+        match arguments {
+            [argument] => self.add(context, argument),
+            _ => Err(ScalarError::Execution(format!(
+                "the accumulator does not take {} arguments",
+                arguments.len()
+            ))),
+        }
+    }
+
+    /// Add solutions of the group in input order, for an aggregate with one argument.
+    /// A batch holds at most [`MAX_BATCH_ROWS`] rows and [`MAX_BATCH_BYTES`] bytes of
+    /// terms. No parallel partial aggregation is performed.
     fn add_batch(
         &mut self,
         context: &AggregateContext<'_>,
@@ -593,6 +644,18 @@ pub trait AggregateAccumulator: Send + 'static {
     ) -> std::result::Result<(), ScalarError> {
         for argument in arguments {
             self.add(context, argument)?;
+        }
+        Ok(())
+    }
+
+    /// [`add_batch`](Self::add_batch) for an aggregate with zero or several arguments.
+    fn add_rows(
+        &mut self,
+        context: &AggregateContext<'_>,
+        rows: &[Vec<Term>],
+    ) -> std::result::Result<(), ScalarError> {
+        for arguments in rows {
+            self.add_row(context, arguments)?;
         }
         Ok(())
     }
@@ -630,7 +693,8 @@ where
 #[derive(Clone)]
 pub struct AggregateDescriptor {
     pub iri: NamedNode,
-    /// Explicit `AGG <iri>(expr)` syntax currently supports exactly one argument.
+    /// The number of arguments that `AGG <iri>(…)` takes, from 0 to [`MAX_ARGUMENTS`]. A
+    /// call with another number fails when the query is planned.
     pub arity: usize,
     pub volatility: Volatility,
     pub description: Option<String>,
@@ -654,9 +718,9 @@ impl AggregateDescriptor {
         implementation: impl AggregateFactory,
     ) -> Result<Self> {
         let iri = NamedNode::new(iri.into()).map_err(|e| Error::invalid(e.to_string()))?;
-        if arity != 1 {
+        if arity > MAX_ARGUMENTS {
             return Err(Error::invalid(
-                "application aggregates require exactly one argument",
+                "invalid application aggregate arity (maximum 128)",
             ));
         }
         Ok(Self {
@@ -851,9 +915,9 @@ impl ExtensionRegistryBuilder {
     pub fn register_aggregate(&mut self, descriptor: AggregateDescriptor) -> Result<&mut Self> {
         let iri = descriptor.iri.as_str();
         NamedNode::new(iri).map_err(|_| Error::invalid("invalid application aggregate IRI"))?;
-        if descriptor.arity != 1 {
+        if descriptor.arity > MAX_ARGUMENTS {
             return Err(Error::invalid(
-                "application aggregates require exactly one argument",
+                "invalid application aggregate arity (maximum 128)",
             ));
         }
         if super::expr::is_cast(iri)
@@ -952,6 +1016,11 @@ impl ExtensionRegistry {
                 name: AggregateFunction::Custom(n),
                 ..
             }) if self.aggregates.contains_key(n.as_str()) => Err(()),
+            Algebra::Aggregate(AggregateExpression::Call { name, .. })
+                if self.aggregates.contains_key(name.as_str()) =>
+            {
+                Err(())
+            }
             Algebra::Expr(Expression::FunctionCall(Function::Custom(n), args))
                 if self.scalars.contains_key(n.as_str())
                     || (super::expr::is_dynamic_call(n.as_str())

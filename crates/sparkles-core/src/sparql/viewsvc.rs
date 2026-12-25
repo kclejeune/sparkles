@@ -818,6 +818,11 @@ fn walk_gp_pair(
                     (A::FunctionCall { expr: se, .. }, A::FunctionCall { expr: ce, .. }) => {
                         walk_expr_pair(se, ce, visit)?;
                     }
+                    (A::Call { args: sa, .. }, A::Call { args: ca, .. }) => {
+                        for (se, ce) in sa.iter().zip(ca) {
+                            walk_expr_pair(se, ce, visit)?;
+                        }
+                    }
                     (
                         A::Fold {
                             expr: se,

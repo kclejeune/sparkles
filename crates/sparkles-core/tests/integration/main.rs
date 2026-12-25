@@ -90,6 +90,7 @@ mod path_search_filters;
 mod permission_preparation;
 mod point_patterns;
 mod query_aggregates;
+mod query_extension_batches;
 mod query_extensions;
 mod query_memory_domain;
 mod query_output_ownership;

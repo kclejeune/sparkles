@@ -3564,7 +3564,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
             }),
             Kind::Group { aggs, .. } => aggs.iter().fold(0u64, |acc, (_, agg)| {
                 let mut total = acc;
-                if let Some(e) = &agg.expr {
+                for e in agg.expr.iter().chain(agg.registered_args()) {
                     total = total.saturating_add(expr_extra_bytes(
                         e,
                         charge_node,
@@ -4119,11 +4119,14 @@ pub(super) fn own_exprs(kind: &Kind) -> Vec<&Expr> {
         Kind::Group { aggs, .. } => aggs
             .iter()
             .flat_map(|(_, agg)| {
-                agg.expr.iter().chain(agg.fold.iter().flat_map(|fold| {
-                    fold.value
-                        .iter()
-                        .chain(fold.order.iter().map(|(key, _)| key))
-                }))
+                agg.expr
+                    .iter()
+                    .chain(agg.registered_args())
+                    .chain(agg.fold.iter().flat_map(|fold| {
+                        fold.value
+                            .iter()
+                            .chain(fold.order.iter().map(|(key, _)| key))
+                    }))
             })
             .collect(),
         Kind::IndexJoin(spec) => spec

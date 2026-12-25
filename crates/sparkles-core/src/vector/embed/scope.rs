@@ -558,6 +558,14 @@ impl Walk {
                 }
                 self.expr(expr, active)
             }
+            AggregateExpression::Call { name, args, .. } => {
+                if !self.aggregates.iter().any(|f| f == name.as_str()) {
+                    self.opaque = true;
+                }
+                args.iter().fold(Shape::Free, |shape, arg| {
+                    worst(shape, self.expr(arg, active))
+                })
+            }
             AggregateExpression::Fold {
                 expr, value, order, ..
             } => {

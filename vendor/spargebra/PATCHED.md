@@ -83,10 +83,11 @@ these patches.
   `http://jena.apache.org/ARQ/function/aggregate#` (`ARQ_AGGREGATE_NAMESPACE` and
   `ARQ_AGGREGATE_KEYWORDS` in `src/algebra.rs`), so `MEDIAN(?x)` is
   `Custom(<…aggregate#median>)` whether or not that IRI is registered. ARQ's explicit form
-  `AGG iri(DISTINCT? expr)` is a custom aggregate call with any IRI. `AGG` must be followed
+  `AGG iri(DISTINCT? expr, …)` is a custom aggregate call with any IRI. `AGG` must be followed
   by whitespace, a comment or `<`, so that a prefixed name such as `agg:f` is still a
-  prefixed name. ARQ's `ArgList` allows several arguments after `AGG iri`, and here there
-  is one, as for every other aggregate. In `src/algebra.rs`, the SPARQL serialization of
+  prefixed name. As in ARQ's `ArgList`, zero or several arguments may follow `AGG iri`.
+  Such a call is the new `AggregateExpression::Call { name, args, distinct }`, and a call
+  with one argument stays a `FunctionCall`. `DISTINCT` needs at least one argument. In `src/algebra.rs`, the SPARQL serialization of
   such a custom aggregate writes the keyword (`MEDIAN(?x)`) rather than the IRI, because
   ARQ reads `MEDIAN` and `MODE` only as keywords. ARQ's `GROUP_CONCAT(… ; ORDER BY …)` is
   not added, because ARQ parses it only to fail with "not implemented" and SPARQL 1.2 does

@@ -877,6 +877,11 @@ impl Probes {
                 for (_, a) in aggregates {
                     match a {
                         AggregateExpression::FunctionCall { expr, .. } => self.expr(expr, g, cols),
+                        AggregateExpression::Call { args, .. } => {
+                            for arg in args {
+                                self.expr(arg, g, cols);
+                            }
+                        }
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {

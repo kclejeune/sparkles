@@ -2172,6 +2172,9 @@ impl<'a> Evaluator<'a> {
                 expr,
                 distinct,
             } => (name, expr, *distinct),
+            AggregateExpression::Call { name, .. } => {
+                return unsupported(format!("aggregate {name}"));
+            }
             AggregateExpression::Fold { .. } => return unsupported("FOLD (Jena)"),
         };
         if let AggregateFunction::Custom(n) = name {

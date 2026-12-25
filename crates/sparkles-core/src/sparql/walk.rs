@@ -118,6 +118,9 @@ fn for_each_aggregate_expr<'a, E>(
     match aggregate {
         AggregateExpression::CountSolutions { .. } => Ok(()),
         AggregateExpression::FunctionCall { expr, .. } => emit(Algebra::Expr(expr)),
+        AggregateExpression::Call { args, .. } => {
+            args.iter().try_for_each(|expr| emit(Algebra::Expr(expr)))
+        }
         AggregateExpression::Fold {
             expr, value, order, ..
         } => {

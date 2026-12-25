@@ -325,6 +325,10 @@ impl<'a> Layout<'a> {
             Algebra::Aggregate(aggregate) => match aggregate {
                 AggregateExpression::CountSolutions { .. } => Ok(()),
                 AggregateExpression::FunctionCall { name, .. } => self.aggregate_name(name),
+                AggregateExpression::Call { name, args, .. } => {
+                    self.add(name.as_str().len())?;
+                    self.slice(args)
+                }
                 AggregateExpression::Fold { order, .. } => self.slice(order),
             },
         }
@@ -531,6 +535,9 @@ impl<'a> Layout<'a> {
     fn agg(&mut self, agg: &Agg) -> Result<()> {
         self.aggregate_name(&agg.func)?;
         self.expr_option(agg.expr.as_ref())?;
+        if let Some(args) = agg.registered.as_ref().and_then(|r| r.args.as_ref()) {
+            self.expressions(args)?;
+        }
         if let Some(fold) = &agg.fold {
             self.slots::<super::plan::Fold>(1)?;
             self.expr_option(fold.value.as_ref())?;
@@ -1238,6 +1245,10 @@ pub(super) fn pattern_bytes(pattern: &GraphPattern) -> u64 {
                 Algebra::Aggregate(aggregate) => match aggregate {
                     AggregateExpression::CountSolutions { .. } => 0,
                     AggregateExpression::FunctionCall { name, .. } => aggregate_name_bytes(name),
+                    AggregateExpression::Call { name, args, .. } => (name.as_str().len() as u64)
+                        .saturating_add(
+                            (args.len().saturating_mul(size_of::<Expression>())) as u64,
+                        ),
                     AggregateExpression::Fold { order, .. } => {
                         (order
                             .len()

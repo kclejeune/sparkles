@@ -445,6 +445,11 @@ fn walk_all(gp: &GraphPattern, f: &mut dyn FnMut(&Variable)) {
                 match a {
                     AggregateExpression::CountSolutions { .. } => {}
                     AggregateExpression::FunctionCall { expr, .. } => exprs(expr, f),
+                    AggregateExpression::Call { args, .. } => {
+                        for arg in args {
+                            exprs(arg, f);
+                        }
+                    }
                     AggregateExpression::Fold {
                         expr, value, order, ..
                     } => {
@@ -805,6 +810,15 @@ fn sub_gp(gp: &GraphPattern, m: &FxHashMap<String, Term>, h: &FxHashSet<String>)
                             } => AggregateExpression::FunctionCall {
                                 name: name.clone(),
                                 expr: ex(expr),
+                                distinct: *distinct,
+                            },
+                            AggregateExpression::Call {
+                                name,
+                                args,
+                                distinct,
+                            } => AggregateExpression::Call {
+                                name: name.clone(),
+                                args: args.iter().map(ex).collect(),
                                 distinct: *distinct,
                             },
                             AggregateExpression::Fold {

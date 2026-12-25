@@ -1979,7 +1979,7 @@ pub(super) fn apply_kernel<'ctx>(
             let out = group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?;
             let exprs: Vec<Expr> = aggs
                 .iter()
-                .filter_map(|(_, agg)| agg.expr.as_ref())
+                .flat_map(|(_, agg)| agg.expr.iter().chain(agg.registered_args()))
                 .filter(|e| e.has_exists())
                 .cloned()
                 .collect();
@@ -8530,6 +8530,10 @@ fn evaluate_mask_batch(
     warmup: Option<&mut Warmup>,
 ) -> Result<Vec<bool>> {
     let t0 = Instant::now();
+    if let Some(keep) = super::registeredcall::mask(ctx, t, exprs)? {
+        tracing::debug!(target: "sparkles::sparql::exec", "filter evaluated {} rows in {:?}", t.len(), t0.elapsed());
+        return Ok(keep);
+    }
     let nested = super::exists::nested_batch(ctx, t, &exprs.iter().collect::<Vec<_>>(), warmup)?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let (_var_map_charge, map) = t.charged_var_map(ctx)?;
@@ -9491,6 +9495,9 @@ pub(super) fn column_rows_split(
     e: &Expr,
     par: bool,
 ) -> Result<(Vec<Id>, Option<Split>)> {
+    if let Some(ids) = super::registeredcall::column(ctx, t, e)? {
+        return Ok((ids, None));
+    }
     let nested = super::exists::nested(ctx, t, &[e])?;
     let exists = nested.as_ref().map(|n| &n.answers);
     let dec = decode_for(ctx, t, &[e])?;

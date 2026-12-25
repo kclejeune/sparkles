@@ -516,7 +516,12 @@ fn registeredagg_propagates_memory_error_instead_of_domain_error() {
             Ok(Box::new(NoopAcc))
         }
     }
-    let desc = AggregateDescriptor::new("urn:test:agg", 1, NoopFactory).unwrap();
+    let desc = super::plan::RegisteredAgg {
+        descriptor: std::sync::Arc::new(
+            AggregateDescriptor::new("urn:test:agg", 1, NoopFactory).unwrap(),
+        ),
+        args: None,
+    };
 
     let mut table = Table::new(vec![v_x]);
     table.push_row(&[lit_id]);

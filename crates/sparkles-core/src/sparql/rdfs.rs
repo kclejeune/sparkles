@@ -1385,6 +1385,11 @@ impl<'a> Rewriter<'a> {
                     match a {
                         AggregateExpression::CountSolutions { .. } => {}
                         AggregateExpression::FunctionCall { expr, .. } => self.expr(expr)?,
+                        AggregateExpression::Call { args, .. } => {
+                            for arg in args {
+                                self.expr(arg)?;
+                            }
+                        }
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {
@@ -2512,6 +2517,11 @@ fn collect_all_var_names(gp: &GraphPattern, out: &mut HashSet<String>) {
                 match a {
                     AggregateExpression::CountSolutions { .. } => {}
                     AggregateExpression::FunctionCall { expr: e, .. } => expr(e, out),
+                    AggregateExpression::Call { args, .. } => {
+                        for e in args {
+                            expr(e, out);
+                        }
+                    }
                     AggregateExpression::Fold {
                         expr: e,
                         value,

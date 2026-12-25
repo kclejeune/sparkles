@@ -818,6 +818,9 @@ impl Collect {
                     match a {
                         AggregateExpression::CountSolutions { .. } => {}
                         AggregateExpression::FunctionCall { expr, .. } => self.expr(expr),
+                        AggregateExpression::Call { args, .. } => {
+                            args.iter().for_each(|x| self.expr(x));
+                        }
                         AggregateExpression::Fold { expr, value, .. } => {
                             self.expr(expr);
                             if let Some(v) = value {

@@ -692,6 +692,11 @@ fn stable_pattern(root: &GraphPattern, replay_inputs: Option<&[String]>) -> bool
             Item::Agg(agg) => match agg {
                 AggregateExpression::CountSolutions { .. } => {}
                 AggregateExpression::FunctionCall { expr, .. } => stack.push(Item::Expr(expr)),
+                AggregateExpression::Call { args, .. } => {
+                    for arg in args {
+                        stack.push(Item::Expr(arg));
+                    }
+                }
                 AggregateExpression::Fold {
                     expr, value, order, ..
                 } => {

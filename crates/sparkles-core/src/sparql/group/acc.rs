@@ -4606,6 +4606,7 @@ impl Accumulator for Rows {
             .expr
             .iter()
             .filter(|_| arg.is_none())
+            .chain(self.agg.registered_args())
             .chain(self.agg.fold.iter().flat_map(|fold| {
                 fold.value
                     .iter()
@@ -4617,14 +4618,14 @@ impl Accumulator for Rows {
         for g in 0..index.groups() {
             ctx.check()?;
             let rows = index.of(g);
-            self.results[g] = if let Some(descriptor) = &self.agg.registered {
+            self.results[g] = if let Some(registered) = &self.agg.registered {
                 crate::sparql::registeredagg::aggregate(
                     ctx,
                     batch.table,
                     &map,
                     rows,
                     &self.agg,
-                    descriptor,
+                    registered,
                 )?
             } else {
                 crate::sparql::exec::aggregate(

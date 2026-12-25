@@ -62,6 +62,7 @@ mod rangemask;
 pub mod rdfs;
 pub mod reasoning;
 mod registeredagg;
+mod registeredcall;
 pub mod results;
 mod sample;
 #[doc(hidden)]

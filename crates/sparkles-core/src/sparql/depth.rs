@@ -258,6 +258,7 @@ impl Teardown {
                     match a {
                         AggregateExpression::CountSolutions { .. } => {}
                         AggregateExpression::FunctionCall { expr, .. } => self.exprs.push(expr),
+                        AggregateExpression::Call { args, .. } => self.exprs.extend(args),
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {
@@ -659,6 +660,9 @@ impl Walk {
                 .map(|(_, a)| match a {
                     AggregateExpression::CountSolutions { .. } => n,
                     AggregateExpression::FunctionCall { expr, .. } => self.expr(expr, n),
+                    AggregateExpression::Call { args, .. } => {
+                        args.iter().map(|e| self.expr(e, n)).fold(n, usize::max)
+                    }
                     AggregateExpression::Fold {
                         expr, value, order, ..
                     } => value

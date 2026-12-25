@@ -687,6 +687,8 @@ fn is_deterministic_aggregate(agg: &spargebra::algebra::AggregateExpression) -> 
         AE::FunctionCall { name, expr, .. } => {
             !matches!(name, AF::Sample | AF::GroupConcat { .. }) && is_deterministic_expr(expr)
         }
+        // Only a registered aggregate has another number of arguments, and it may be volatile.
+        AE::Call { .. } => false,
         // Even ordered `FOLD` can encounter ties on its sort keys, making the folded
         // result depend on scan/plan order. Conservatively exclude all folds.
         AE::Fold { .. } => false,

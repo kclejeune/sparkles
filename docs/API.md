@@ -3753,7 +3753,8 @@ Jena ARQ's statistical aggregates work with the same results as ARQ. They are
 or by its IRI in `http://jena.apache.org/ARQ/function/aggregate#` (`agg:median`,
 `agg:stdev_pop`, …). The variance and deviation aggregates also have IRIs in `afn:`
 (`afn:stdev`), as in ARQ. ARQ's explicit form `AGG <iri>(DISTINCT? expr)` calls any of
-them, or a GeoSPARQL aggregate, by IRI.
+them, or a GeoSPARQL aggregate, by IRI. Aggregates that an embedding application
+registers can take no arguments or several, as `AGG <iri>()` and `AGG <iri>(?x, ?y)`.
 
 ```sparql
 SELECT ?dept (MEDIAN(?salary) AS ?median) (STDEV(?salary) AS ?sd)
