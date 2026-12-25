@@ -554,7 +554,6 @@ impl Built {
             n.built
                 .plan_fields(changes, i, &nodes, change, track, &mut acc)?;
         }
-        acc.check_traced(&self.limits)?;
         // the removed children's own quads, when nothing else refers to them
         let mut edges = Vec::new();
         if !acc.removed.is_empty() {
@@ -608,6 +607,8 @@ impl Built {
             &mut self.limits.held.borrow_mut(),
         )?;
         acc.del.extend(subtree);
+        // the quads that go with a removed child count too
+        acc.check_traced(&self.limits)?;
         // a change whose only nodes are lost answers their conflicts instead
         if acc.del.is_empty() && acc.ins.is_empty() && lost.is_empty() {
             return Err(Error::invalid("the change changes nothing"));
@@ -957,6 +958,7 @@ impl Built {
                 }
             };
             let stored = read.values(focus, &f.path)?;
+            editable_size(&format!("{}{on}", c.field), stored.len())?;
             let remove = |acc: &mut Acc, v: &Term| -> Result<()> {
                 let mut found = false;
                 for value in stored.iter().filter(|s| s.term == *v) {
@@ -1165,6 +1167,7 @@ impl Built {
             return Err(Error::invalid(format!("field {name} is changed twice")));
         }
         let mut found = read.follow_all(&self.focus, path, self.placement())?;
+        editable_size(&name, found.values.len())?;
         let slots = found.slots(read, &self.focus)?;
         let (del, ins) = (acc.del.len(), acc.ins.len());
         let permitted = |predicate: &NamedNode, graph: Option<&str>| match self
@@ -1314,6 +1317,17 @@ impl Built {
         ));
         Ok(())
     }
+}
+
+/// Refuse a change to a field with more values than the model lists, which shows it
+/// read-only.
+fn editable_size(name: &str, values: usize) -> Result<()> {
+    if values > MAX_FIELD_VALUES {
+        return Err(Error::NotPermitted(format!(
+            "field {name} holds more than {MAX_FIELD_VALUES} values, so it is read-only"
+        )));
+    }
+    Ok(())
 }
 
 /// The new nested child that the blank node `b` in the `add` of `c` names.

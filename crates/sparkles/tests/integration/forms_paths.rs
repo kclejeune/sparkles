@@ -177,6 +177,22 @@ fn a_sequence_with_several_ends_replaces_each_value_in_its_place() {
 }
 
 #[test]
+fn a_value_can_move_to_the_place_of_another_replaced_value() {
+    let ds = dataset(
+        "( ex:p ex:name )",
+        "",
+        "ex:root ex:p ex:a , ex:b . ex:a ex:name \"A\" . ex:b ex:name \"B\" .",
+    );
+    let loaded = ["A", "B"].map(lit);
+    save(&ds, &change(&ds, &loaded, &[lit("B"), lit("C")], &loaded));
+    assert!(holds(
+        &ds,
+        "ex:a ex:name \"B\" . ex:b ex:name \"C\" \
+         FILTER NOT EXISTS { ex:a ex:name \"A\" } FILTER NOT EXISTS { ex:b ex:name \"B\" }"
+    ));
+}
+
+#[test]
 fn an_alternative_path_keeps_the_predicate_of_a_replaced_value() {
     let ds = dataset(
         "[ sh:alternativePath ( ex:nick ex:alias ) ]",
@@ -361,4 +377,86 @@ fn the_check_follows_a_change_at_the_end_of_a_path() {
     let results = check.results.unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["field"], field(&ds)["id"]);
+}
+
+#[test]
+fn rows_of_other_graphs_count_against_the_allowance_of_a_path() {
+    let ds = dataset(
+        "( ex:p ex:q )",
+        "",
+        "GRAPH <urn:g> { ex:root ex:p ex:n0 . ex:n0 ex:q \"v\" }",
+    );
+    let scoped = || {
+        let forms = ds.forms().in_graph("urn:g").unwrap();
+        let request = FormRequest::new("http://ex/root", settings());
+        let model = forms.model(&request, &Default::default()).unwrap();
+        serde_json::to_value(model).unwrap()["fields"][0].clone()
+    };
+    assert_eq!(scoped()["values"][0]["term"]["value"], "v");
+    let mut data = String::new();
+    for n in 0..=MAX_PATH_ROWS {
+        data.push_str(&format!("ex:root ex:p ex:n{n} . "));
+    }
+    ds.update(&format!(
+        "PREFIX ex: <http://ex/> INSERT DATA {{ GRAPH <urn:other> {{ {data} }} }}"
+    ))
+    .unwrap();
+    let f = scoped();
+    assert_eq!((&f["truncated"], &f["values"]), (&json!(true), &json!([])));
+}
+
+#[test]
+fn a_field_with_more_values_than_a_form_lists_refuses_direct_changes() {
+    let mut data = String::from("ex:root ex:worksFor ex:acme . ");
+    for n in 0..=sparkles::forms::MAX_FIELD_VALUES {
+        data.push_str(&format!(
+            "ex:root ex:name \"{n}\" . ex:acme ex:name \"{n}\" . "
+        ));
+    }
+    for path in ["( ex:worksFor ex:name )", "ex:name"] {
+        let ds = dataset(path, "", &data);
+        let f = field(&ds);
+        assert_eq!(
+            (&f["editable"], &f["reason"], &f["truncated"]),
+            (&json!(false), &json!("too-many"), &json!(true)),
+            "{path}"
+        );
+        for c in [
+            change(&ds, &[], &[lit("new")], &[]),
+            change(&ds, &[lit("7")], &[], &[]),
+        ] {
+            let e = refused(&ds, &c);
+            assert!(e.contains("more than 200 values"), "{path}: {e}");
+        }
+    }
+}
+
+#[test]
+fn a_removed_child_takes_no_edge_that_another_changed_path_follows() {
+    // the name is reached through the child, whose own quads go when it is removed
+    let ds = dataset(
+        "( [ sh:inversePath ex:link ] ex:name )",
+        "] ; sh:property [ sh:path ex:child ; sh:node ex:Child ] . \
+         ex:Child sh:property [ sh:path ex:city",
+        "ex:root ex:child _:c . _:c ex:link ex:root ; ex:name \"N\" .",
+    );
+    let request = FormRequest::new("http://ex/root", settings());
+    let nested = ds
+        .forms()
+        .nested_model(&request, &Default::default())
+        .unwrap();
+    let child = nested.nested_nodes[0].term.clone();
+    let mut c = change(&ds, &[lit("N")], &[lit("M")], &[lit("N")]);
+    save(&ds, &c);
+    c = change(&ds, &[lit("M")], &[lit("N")], &[lit("M")]);
+    c.changes.push(FieldChange {
+        field: "<http://ex/child>".into(),
+        remove: vec![child.clone()],
+        add: vec![],
+        list: None,
+    });
+    c.expect.insert("<http://ex/child>".into(), vec![child]);
+    let e = refused(&ds, &c);
+    assert!(e.contains("one after the other"), "{e}");
+    assert!(holds(&ds, "ex:root ex:child ?c . ?c ex:name \"M\""));
 }

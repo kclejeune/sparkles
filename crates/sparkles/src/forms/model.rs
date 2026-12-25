@@ -2084,6 +2084,31 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// The rows of [`scan`](Self::scan) and how many rows of the index it read, those of
+    /// other graphs included. `None`: it would read more than `limit`.
+    fn scan_counted(
+        &self,
+        perm: Perm,
+        prefix: &[u64],
+        limit: usize,
+    ) -> Result<Option<(Buffer<[Id; 4]>, usize)>> {
+        let read = &self.limits.read;
+        let mut out = Buffer::new(read)?;
+        let mut rows = 0;
+        read.scan(&self.snap, perm, prefix, |q| {
+            self.limits.unit()?;
+            rows += 1;
+            if rows > limit {
+                return Ok(false);
+            }
+            if self.scope.is_none_or(|g| g == q[3]) {
+                out.push_capped(q, limit)?;
+            }
+            Ok(true)
+        })?;
+        Ok((rows <= limit).then_some((out, rows)))
+    }
+
     /// The values of a predicate or inverse path at `focus`, with their graphs, in a
     /// stable order. A complex path has none here: [`follow`](Self::follow) reads it.
     fn values(&self, focus: &Term, path: &FieldPath) -> Result<Vec<FormValue>> {

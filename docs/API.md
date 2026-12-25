@@ -13126,20 +13126,20 @@ one triple reaches the value and leaving it out loses no other value. Any other 
 `readOnly: true` with `reason: "complex-path"`. A path that ends at one node takes new
 values there. A path that ends at several has `addable: false`, and each term of a change's
 `add` takes the place of the term of `remove` at the same position. The field itself is
-read-only with `reason: "complex-path"` when no value can change and none can be added, when
-it has list constraints, or when following the path reads more than 2,048 index rows, which
-also sets `truncated` and lists no values. A field is also
-read-only when its shape has `dash:readOnly true`, when a protection of the caller's grants
-keeps the predicate from writes (`protected`), when new values would go to a graph the
-caller cannot write (`graph`), when it holds more than 200 values (`too-many`), and when
-the whole form cannot be saved (`state`). Fields whose predicate a protection hides from
-reads are left out, as are the values in graphs the caller cannot read and the values of
-the inferred graph. What the caller may write follows its grants on the update endpoint of
-the branch saves go to, and what it reads follows the query endpoint. A value in a graph
-the caller cannot write has `readOnly: true`. Only protections that name predicates and
-graphs alone make a field `protected`, and a protection scoped by classes or a pattern is
-enforced by the save itself. Shapes read from shapes graphs leave out the triples that the
-caller's protections hide. A focus that no shape targets answers `200` with no fields.
+read-only with `reason: "complex-path"` when no value can change and none can be added,
+when it has list constraints, or when following the path reads more than 2,048 index rows
+of any graph, which also sets `truncated` and lists no values. A field is also read-only
+when its shape has `dash:readOnly true`, when a protection of the caller's grants keeps the
+predicate from writes (`protected`), when new values would go to a graph the caller cannot
+write (`graph`), when it holds more than 200 values (`too-many`), and when the whole form
+cannot be saved (`state`). Fields whose predicate a protection hides from reads are left
+out, as are the values in graphs the caller cannot read and the values of the inferred
+graph. What the caller may write follows its grants on the update endpoint of the branch
+saves go to, and what it reads follows the query endpoint. A value in a graph the caller
+cannot write has `readOnly: true`. Only protections that name predicates and graphs alone
+make a field `protected`, and a protection scoped by classes or a pattern is enforced by
+the save itself. Shapes read from shapes graphs leave out the triples that the caller's
+protections hide. A focus that no shape targets answers `200` with no fields.
 
 ### Nested children
 

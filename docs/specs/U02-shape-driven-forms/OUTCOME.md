@@ -45,16 +45,17 @@ automatically. Scoped edits and replacement branches require a reload.
 
 A field with a sequence, alternative or repeated path lists its values and edits the ones
 that one triple holds, as [§4.2](SPEC.md#42-paths) specifies. The library follows the path
-with an allowance of 2,048 index rows, and decides from the edges it read which triple each
-value names and whether the path has one place for new values. The model gains
-`FormValue.reason` and `Field.addable`, which are left out in every other case, so the
-format number stays 1. The same reader supplies the children of `sh:node` fields to the
+with an allowance of 2,048 index rows across all graphs, and decides from the edges it read
+which triple each value names and whether the path has one place for new values. The model
+gains `FormValue.reason` and `Field.addable`, which are left out in every other case, so
+the format number stays 1. The same reader supplies the children of `sh:node` fields to the
 nested model, which refused such fields before.
 
 The browser keeps the stored value each input started from. A change to a field that cannot
-grow lists each new value at the position of the value it replaces, and **Add** appears only
-while a place is free. A nested child that another commit removed is not written again when
-it has values behind a complex path, because the steps in between went with it.
+grow lists each new value at the position of the value it replaces, also when the new value
+equals another stored one, and **Add** appears only while a place is free. A nested child
+that another commit removed is not written again when it has values behind a complex path,
+because the steps in between went with it.
 
 Library tests cover each kind of path, replacement by position, shared values, conflicts,
 nested children, the row allowance and the changes that are refused. Vitest covers the

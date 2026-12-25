@@ -15,7 +15,8 @@
 use super::*;
 use sparkles_shacl::PropertyPath;
 
-/// The most index rows that following the path of one field may read.
+/// The most index rows that following the path of one field may read, those of graphs the
+/// form does not show included.
 pub const MAX_PATH_ROWS: usize = 2048;
 /// The most steps over the edges it read that the questions about one path may take.
 const MAX_PATH_STEPS: usize = 200_000;
@@ -181,16 +182,13 @@ impl Edges {
             if let Some(p) = self.predicates[slot.predicate].1
                 && slot.node != Id::UNDEF
             {
-                let limit = self.rows_left + 1;
-                let quads = if slot.inverse {
-                    read.scan(Perm::Pos, &[p.0, slot.node.0], limit)?
+                let limit = self.rows_left;
+                let (quads, scanned) = bounded!(if slot.inverse {
+                    read.scan_counted(Perm::Pos, &[p.0, slot.node.0], limit)
                 } else {
-                    read.scan(Perm::Spo, &[slot.node.0, p.0], limit)?
-                };
-                if quads.len() > self.rows_left {
-                    return Ok(None);
-                }
-                self.rows_left -= quads.len();
+                    read.scan_counted(Perm::Spo, &[slot.node.0, p.0], limit)
+                });
+                self.rows_left -= scanned;
                 read.limits
                     .held
                     .borrow_mut()

@@ -369,13 +369,13 @@ A predicate path or an inverse path (`sh:inversePath p`) is editable. A sequence
 alternative or repeated path is editable where it names one triple.
 
 The server follows the path from the focus node and keeps the edges it reads, at most 2,048
-index rows. The last steps of the path start at its *sites*, each a node, a predicate and a
-direction. The path names one triple for a value when a single edge of the sites reaches
-the value and leaving out that edge loses this value and no other. Removing the value
-deletes that triple in each graph that holds it. Every other value is read-only with
-`reason: "complex-path"`. In `ex:root ex:broader ex:mid . ex:mid ex:broader ex:top`, the path
-`ex:broader+` names a triple for `ex:top` but none for `ex:mid`, whose triple also leads to
-`ex:top`.
+index rows, counting those of graphs that the form does not show. The last steps of the
+path start at its *sites*, each a node, a predicate and a direction. The path names one
+triple for a value when a single edge of the sites reaches the value and leaving out that
+edge loses this value and no other. Removing the value deletes that triple in each graph
+that holds it. Every other value is read-only with `reason: "complex-path"`. In
+`ex:root ex:broader ex:mid . ex:mid ex:broader ex:top`, the path `ex:broader+` names a
+triple for `ex:top` but none for `ex:mid`, whose triple also leads to `ex:top`.
 
 A path with one site takes new values there. With several sites the field has
 `addable: false`, and the new value at position *k* of `add` goes to the site of the removed
@@ -385,12 +385,14 @@ node. An inverse last step takes IRIs only. The protections and graph grants of 
 apply to the predicate and graph of the triple that is written.
 
 A change is refused when its removals together would lose a value it does not remove, and
-when the same request writes a triple that the path of another changed field follows. Both
-are saved one after the other. A save checks the values and their sites again under the
-writer lock. The answer is judged on the triples the caller can see. Lists at the end of
-such paths stay read-only, and a path past its allowance lists no values. A field that
-declares `sh:node` edits, adds and removes the children at the end of its path as
-[§2.3.2](#232-nested-list-and-alternative-changes) describes.
+when the same request writes a triple that the path of another changed field follows, which
+includes the triples that go with a removed child. Both are saved one after the other. A
+field with more than 200 values is read-only, and a request that changes it is refused. A
+save checks the values and their sites again under the writer lock. The answer is judged on
+the triples the caller can see. Lists at the end of such paths stay read-only, and a path
+past its allowance lists no values. A field that declares `sh:node` edits, adds and removes
+the children at the end of its path as [§2.3.2](#232-nested-list-and-alternative-changes)
+describes.
 
 ### 4.3 The checks in the browser
 
