@@ -49,7 +49,7 @@ export interface TopSection extends DocSection {
   readonly summary: string;
 }
 
-/** A link in the header. Its pages show only its own sections in the sidebar. */
+/** A quick link in the header. Every top-level section stays navigable in the sidebar. */
 export interface Destination {
   readonly label: string;
   readonly sections: readonly TopSection[];
@@ -332,6 +332,11 @@ const COMPARE: TopSection = {
   pages: [
     page("comparison", "Engine comparison", "COMPARISON.md"),
     page("compare/migration", "Migration to Sparkles", "compare/migration.md"),
+    page("compare/fuseki-and-jena", "Fuseki and Jena", "compare/fuseki-and-jena.md"),
+    page("compare/qlever-and-oxigraph", "QLever and Oxigraph", "compare/qlever-and-oxigraph.md"),
+    page("compare/blazegraph-and-graphdb", "Blazegraph and GraphDB", "compare/blazegraph-and-graphdb.md"),
+    page("compare/stardog", "Stardog", "compare/stardog.md"),
+    page("compare/property-graphs", "Property graphs and Neo4j", "compare/property-graphs.md"),
   ],
 };
 
@@ -390,11 +395,9 @@ export function primaryNavigation(pathname: string) {
   });
 }
 
-/** The labels of the sidebar sections that a page shows, which are those of its destination. */
-export function sidebarLabels(pathname: string): ReadonlySet<string> {
-  const current = withSlash(pathname);
-  const own = DESTINATIONS.find(({ sections }) => sections.some((section) => routesIn(section).includes(current)));
-  return new Set((own ?? DESTINATIONS[0]!).sections.map(({ label }) => label));
+/** The labels of every top-level sidebar section, keeping Benchmarks and Compare navigable alongside Docs. */
+export function sidebarLabels(_pathname: string): ReadonlySet<string> {
+  return new Set(DOC_SECTIONS.map(({ label }) => label));
 }
 
 type SidebarConfigItem = string | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean };

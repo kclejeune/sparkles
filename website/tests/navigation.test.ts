@@ -29,13 +29,13 @@ test("primary destinations match the sidebar and identify nested pages without p
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
-test("the sidebar shows only the sections of the page's destination", () => {
-  const docs = ["Get started", "Learn", "Guides", "Deploy", "Reference"];
-  assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), [...docs, "Benchmarks", "Compare"]);
-  assert.deepEqual([...sidebarLabels("/reference/cli")], docs);
-  assert.deepEqual([...sidebarLabels("/benchmarks/watdiv/")], ["Benchmarks"]);
-  assert.deepEqual([...sidebarLabels("/compare/migration/")], ["Compare"]);
-  assert.deepEqual([...sidebarLabels("/unknown/")], docs);
+test("the sidebar shows all top-level sections including Benchmarks and Compare", () => {
+  const allSections = ["Get started", "Learn", "Guides", "Deploy", "Reference", "Benchmarks", "Compare"];
+  assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), allSections);
+  assert.deepEqual([...sidebarLabels("/reference/cli")], allSections);
+  assert.deepEqual([...sidebarLabels("/benchmarks/watdiv/")], allSections);
+  assert.deepEqual([...sidebarLabels("/compare/migration/")], allSections);
+  assert.deepEqual([...sidebarLabels("/unknown/")], allSections);
 });
 
 test("each docs section opens with a landing page that links to its focused pages", () => {

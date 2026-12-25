@@ -65,6 +65,9 @@ const summaries = new Map([
   ["ops:ledger-db", "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
   ["Rule closure refresh", "Materialized reasoning writes derived triples ahead of queries, while RDFS on read, demand derivation, and OWL 2 QL rewriting run at query time."],
   ["Reciprocal rank fusion", "Hybrid search merges ranked BM25 full-text hits and HNSW vector hits with reciprocal rank fusion before joining with SPARQL patterns."],
+  ["Source store or tables", "A migration exports RDF or tables, bulk loads a fresh Sparkles store, configures rules and grants, verifies counts and answers, then cuts over while keeping the source for rollback."],
+  ["Fuseki config.ttl + shiro.ini", "Fuseki configuration imports into Sparkles server and auth files while TDB2 dumps reload via N-Quads; HTTP clients connect directly and Java DatasetGraph callers use the JVM binding."],
+  ["LPG node: Person with name Ada", "Property-graph nodes and labels map to IRI subjects and rdf:type triples, while edge properties attach to statements through RDF 1.2 triple terms."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

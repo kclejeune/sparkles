@@ -30,7 +30,7 @@ const currentSlug = stripBase(Astro.url.pathname, import.meta.env.BASE_URL).repl
 
 const { sidebar: sidebarOn, tableOfContents: tocOn } = await getRouteFlags(entry);
 
-// The sidebar and the previous and next links stay within the page's header destination.
+// Keep all top-level sections navigable in the sidebar while header links highlight the active area.
 const shownSections = sidebarLabels(currentSlug);
 const sidebar = sidebarOn
   ? await getSidebar(currentSlug, {
