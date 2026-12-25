@@ -3,7 +3,7 @@
 use super::context::{ScopedEntry, ScopedKey};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::loader::{ContextLoader, OfflineLoader, RemoteDocument};
-use super::value::shallow_size;
+use super::value::{Map, map_size, names_size, shallow_size};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -195,6 +195,22 @@ impl<'a> Processor<'a> {
         self.charge_bytes(shallow_size(value))
     }
 
+    /// Count a map that is about to be built, whose names take `names` bytes.
+    pub(super) fn charge_map(&self, entries: usize, names: usize) -> Result<()> {
+        self.charge_bytes((size_of::<Value>() + map_size(entries) + names) as u64)
+    }
+
+    /// Count an array that is about to be built, without what its items hold.
+    pub(super) fn charge_array(&self, items: usize) -> Result<()> {
+        self.charge_bytes((items as u64 + 1) * size_of::<Value>() as u64)
+    }
+
+    /// Count the entries of a map that are about to be copied into one.
+    pub(super) fn charge_entries(&self, map: &Map) -> Result<()> {
+        self.charge_map(map.len(), names_size(map))?;
+        map.values().try_for_each(|v| self.charge_deep(v))
+    }
+
     pub(super) fn charge_bytes(&self, n: u64) -> Result<()> {
         self.step(1)?;
         let now = self.bytes.get().saturating_add(n);
@@ -287,6 +303,7 @@ impl<'a> Processor<'a> {
                 source,
             })?;
         self.check_depth(&document.document)?;
+        self.charge_bytes((iri.len() + size_of::<RemoteDocument>()) as u64)?;
         let document = Rc::new(document);
         self.documents
             .borrow_mut()

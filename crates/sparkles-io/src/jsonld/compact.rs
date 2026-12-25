@@ -4,8 +4,8 @@ use super::context::{Container, Context, Direction, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    Map, add_value, entries, has, into_items, is_empty_map, is_graph_object, items, map_entry,
-    single,
+    MAP_ENTRY, Map, add_value, entries, has, into_items, is_empty_map, is_graph_object, items,
+    map_entry, single,
 };
 use serde_json::Value;
 use std::rc::Rc;
@@ -35,6 +35,7 @@ impl Processor<'_> {
             .and_then(|m| m.get("@context"))
             .unwrap_or(context);
         self.check_depth(local)?;
+        self.charge_bytes(self.opts.base.as_ref().map_or(0, String::len) as u64 * 2)?;
         let base = self.opts.base.clone();
         let mut active = self.process_context(
             &Rc::new(Context::new(base)),
@@ -43,7 +44,7 @@ impl Processor<'_> {
             Scope::LOCAL,
         )?;
         if !self.opts.compact_to_relative {
-            let mut absolute = active.derive();
+            let mut absolute = self.derive(&active)?;
             absolute.base = None;
             active = Rc::new(absolute);
         }
@@ -57,6 +58,7 @@ impl Processor<'_> {
             }
             last => {
                 nodes.extend(last);
+                self.charge_map(1, 0)?;
                 single(self.alias(&active, "@graph")?, Value::Array(nodes))
             }
         };
@@ -81,30 +83,26 @@ impl Processor<'_> {
         property: Option<&str>,
         element: &Value,
     ) -> Result<Value> {
-        self.nested(|| {
-            let result = match element {
-                Value::Array(a) => {
-                    let mut result = self.compact_items(context, property, a)?;
-                    let unwrap = result.len() == 1
-                        && self.opts.compact_arrays
-                        && !matches!(property, Some("@graph" | "@set"))
-                        && !context
-                            .container(property)
-                            .any(Container::LIST.and(Container::SET));
-                    match result.pop() {
-                        Some(only) if unwrap => return Ok(only),
-                        last => result.extend(last),
-                    }
-                    Value::Array(result)
+        self.nested(|| match element {
+            Value::Array(a) => {
+                let mut result = self.compact_items(context, property, a)?;
+                let unwrap = result.len() == 1
+                    && self.opts.compact_arrays
+                    && !matches!(property, Some("@graph" | "@set"))
+                    && !context
+                        .container(property)
+                        .any(Container::LIST.and(Container::SET));
+                match result.pop() {
+                    Some(only) if unwrap => return Ok(only),
+                    last => result.extend(last),
                 }
-                Value::Object(m) => return self.compact_map(context, property, m),
-                scalar => {
-                    self.charge(scalar)?;
-                    return Ok(scalar.clone());
-                }
-            };
-            self.charge(&result)?;
-            Ok(result)
+                Ok(Value::Array(result))
+            }
+            Value::Object(m) => self.compact_map(context, property, m),
+            scalar => {
+                self.charge(scalar)?;
+                Ok(scalar.clone())
+            }
         })
     }
 
@@ -114,6 +112,7 @@ impl Processor<'_> {
         property: Option<&str>,
         elements: &[Value],
     ) -> Result<Vec<Value>> {
+        self.charge_array(elements.len())?;
         let mut result = Vec::with_capacity(elements.len());
         for element in elements {
             let compacted = self.compact(context, property, element)?;
@@ -166,25 +165,31 @@ impl Processor<'_> {
             active = self.scoped(&active, type_scoped.term(ty), Scope::TYPE)?;
         }
 
+        self.charge_map(element.len(), 0)?;
         let mut result = Map::new();
         for (key, value) in entries(element) {
             self.step(1)?;
             match key.as_str() {
                 "@id" => {
-                    self.charge_deep(value)?;
                     let id = match value.as_str() {
                         Some(id) => self.compact_iri(&active, id, None, false, false)?.into(),
-                        None => value.clone(),
+                        None => {
+                            self.charge_deep(value)?;
+                            value.clone()
+                        }
                     };
                     result.insert(self.alias(&active, "@id")?, id);
                 }
                 "@type" => {
-                    self.charge_deep(value)?;
+                    self.charge_array(items(value).len())?;
                     let compact = |v: &Value| match v.as_str() {
                         Some(ty) => self
                             .compact_iri(&type_scoped, ty, None, true, false)
                             .map(Value::String),
-                        None => Ok(v.clone()),
+                        None => {
+                            self.charge_deep(v)?;
+                            Ok(v.clone())
+                        }
                     };
                     let compacted = match value {
                         Value::Array(a) => {
@@ -208,9 +213,30 @@ impl Processor<'_> {
                 _ => self.compact_property(&active, property, key, value, &mut result)?,
             }
         }
-        let result = Value::Object(result);
-        self.charge(&result)?;
-        Ok(result)
+        Ok(Value::Object(result))
+    }
+
+    /// Append a value to an entry of the map at `key`, as language and other maps do.
+    fn add_to_map(
+        &self,
+        result: &mut Map,
+        key: &str,
+        entry: &str,
+        value: Value,
+        as_array: bool,
+    ) -> Result<()> {
+        self.charge_bytes((MAP_ENTRY + entry.len()) as u64)?;
+        self.charge_array(1)?;
+        add_value(self.entry_map(result, key)?, entry, value, as_array);
+        Ok(())
+    }
+
+    /// The map at `key`, counted when it is new.
+    fn entry_map<'a>(&self, result: &'a mut Map, key: &str) -> Result<&'a mut Map> {
+        if !result.contains_key(key) {
+            self.charge_map(1, key.len())?;
+        }
+        Ok(map_entry(result, key))
     }
 
     /// Step 12.3: the reverse properties that a reverse term can carry move into the node
@@ -224,6 +250,7 @@ impl Processor<'_> {
         let Value::Object(compacted) = self.compact(context, Some("@reverse"), value)? else {
             return Ok(());
         };
+        self.charge_map(compacted.len(), 0)?;
         let mut rest = Map::new();
         for (property, value) in compacted {
             if context.term(&property).is_some_and(|d| d.reverse) {
@@ -258,17 +285,20 @@ impl Processor<'_> {
         };
         for item in values {
             let key = self.compact_iri(context, iri, Some(item), true, reverse)?;
+            // the values of one property can go to a term each
+            self.charge_bytes((MAP_ENTRY + key.len()) as u64)?;
+            self.charge_array(1)?;
             let def = context.term(&key);
             let nested = match def.and_then(|d| d.nest.as_deref()) {
                 None => &mut *result,
                 Some(nest) => {
-                    if context.expand_vocab(nest).as_deref() != Some("@nest") {
+                    if self.expand_vocab(context, nest)?.as_deref() != Some("@nest") {
                         return Err(JsonLdError::new(
                             ErrorCode::InvalidNestValue,
                             format!("'{key}' nests in '{nest}', which is not an alias of @nest"),
                         ));
                     }
-                    map_entry(result, nest)
+                    self.entry_map(result, nest)?
                 }
             };
             if empty {
@@ -332,6 +362,7 @@ impl Processor<'_> {
             )));
         }
         let compacted = self.compact(context, Some(target.iri), item)?;
+        self.charge_bytes(target.iri.len() as u64)?;
         add_value(result, target.iri, compacted, target.as_array);
         Ok(())
     }
@@ -362,6 +393,7 @@ impl Processor<'_> {
             key
         };
         let list = self.compact_items(context, Some(key), list)?;
+        self.charge_map(2, key.len())?;
         let mut object = single(self.alias(context, "@list")?, Value::Array(list));
         if let Some(index) = item.get("@index") {
             self.charge(index)?;
@@ -396,20 +428,23 @@ impl Processor<'_> {
                 })
             } else if container.any(Container::INDEX) && id.is_none() {
                 Some(match item.get("@index").and_then(Value::as_str) {
-                    Some(index) => index.to_string(),
+                    Some(index) => {
+                        self.charge_bytes(index.len() as u64)?;
+                        index.to_string()
+                    }
                     None => self.alias(context, "@none")?,
                 })
             } else {
                 None
             };
             if let Some(map_key) = map_key {
-                add_value(map_entry(result, key), &map_key, compacted, as_array);
-                return Ok(());
+                return self.add_to_map(result, key, &map_key, compacted, as_array);
             }
             let count = items(graph).len();
             if id.is_none() && count > 0 {
                 // several objects would read as several graphs
                 let compacted = if count > 1 {
+                    self.charge_map(1, 0)?;
                     Value::Object(single(self.alias(context, "@included")?, compacted))
                 } else {
                     compacted
@@ -418,6 +453,7 @@ impl Processor<'_> {
                 return Ok(());
             }
         }
+        self.charge_map(3, 0)?;
         let mut object = single(self.alias(context, "@graph")?, compacted);
         if let Some(id) = id {
             let id = self.compact_iri(context, id, None, false, false)?;
@@ -457,29 +493,35 @@ impl Processor<'_> {
             let Some(value) = value else {
                 // a language map holds only strings, in the direction of its term
                 let compacted = self.compact(context, Some(target.iri), item)?;
+                self.charge_bytes(target.iri.len() as u64)?;
                 add_value(result, target.iri, compacted, as_array);
                 return Ok(());
             };
             let map_key = match map.get("@language").and_then(Value::as_str) {
-                Some(language) => language.to_string(),
+                Some(language) => {
+                    self.charge_bytes(language.len() as u64)?;
+                    language.to_string()
+                }
                 None => self.alias(context, "@none")?,
             };
             self.charge(value)?;
-            add_value(map_entry(result, key), &map_key, value.clone(), as_array);
-            return Ok(());
+            return self.add_to_map(result, key, &map_key, value.clone(), as_array);
         }
 
         let mut compacted = self.compact(context, Some(key), item)?;
         let index_key = context.term(key).and_then(|d| d.index.as_deref());
         let map_key = if container.any(Container::INDEX) {
             match index_key.filter(|k| *k != "@index") {
-                None => map
-                    .get("@index")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                None => match map.get("@index").and_then(Value::as_str) {
+                    Some(index) => {
+                        self.charge_bytes(index.len() as u64)?;
+                        Some(index.to_string())
+                    }
+                    None => None,
+                },
                 Some(index_key) => {
-                    let property = context
-                        .expand_vocab(index_key)
+                    let property = self
+                        .expand_vocab(context, index_key)?
                         .unwrap_or_else(|| index_key.to_string());
                     let property = self.compact_iri(context, &property, None, true, false)?;
                     take_first(&mut compacted, &property, as_array)
@@ -495,9 +537,11 @@ impl Processor<'_> {
             if let Some(id) = map.get("@id")
                 && let Some(m) = compacted.as_object()
                 && m.len() == 1
-                && m.keys()
-                    .all(|k| context.expand_vocab(k).as_deref() == Some("@id"))
+                && let Some(only) = m.keys().next()
+                && self.expand_vocab(context, only)?.as_deref() == Some("@id")
             {
+                self.charge_map(1, 0)?;
+                self.charge(id)?;
                 let reference = Value::Object(single("@id", id.clone()));
                 compacted = self.compact(context, Some(key), &reference)?;
             }
@@ -507,9 +551,7 @@ impl Processor<'_> {
             Some(k) => k,
             None => self.alias(context, "@none")?,
         };
-        let map = map_entry(result, key);
-        add_value(map, &map_key, compacted, as_array);
-        Ok(())
+        self.add_to_map(result, key, &map_key, compacted, as_array)
     }
 }
 
@@ -520,12 +562,16 @@ fn is_json(value: &Value) -> bool {
 /// Take the first value of an entry when it is a string, and leave the others.
 fn take_first(node: &mut Value, key: &str, as_array: bool) -> Option<String> {
     let map = node.as_object_mut()?;
-    let first = map.get(key).and_then(|v| items(v).first())?;
-    let first = first.as_str()?.to_string();
+    if !map.get(key).and_then(|v| items(v).first())?.is_string() {
+        return None;
+    }
     let mut rest = map.remove(key).map(into_items).unwrap_or_default();
-    rest.remove(0);
+    let first = rest.remove(0);
     if !rest.is_empty() {
         add_value(map, key, Value::Array(rest), as_array);
     }
-    Some(first)
+    match first {
+        Value::String(first) => Some(first),
+        _ => None,
+    }
 }

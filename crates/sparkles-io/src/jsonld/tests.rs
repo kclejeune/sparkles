@@ -411,6 +411,88 @@ mod security {
     }
 
     #[test]
+    fn the_depth_counts_everything_around_a_json_literal() {
+        let json = NamedNode::new(format!("{RDF}JSON")).unwrap();
+        // six arrays
+        let literal = Literal::new_typed_literal("[[[[[[1]]]]]]", json);
+        let list = |graph: GraphName| {
+            [
+                quad("http://a.test/", "http://p.test/", blank("l")),
+                quad("_:l", &format!("{RDF}first"), literal.clone()),
+                quad("_:l", &format!("{RDF}rest"), iri(&format!("{RDF}nil"))),
+            ]
+            .map(|q| Quad {
+                graph_name: graph.clone(),
+                ..q
+            })
+            .to_vec()
+        };
+        let named = GraphName::NamedNode(NamedNode::new("http://g.test/").unwrap());
+        let alone = vec![quad("http://a.test/", "http://p.test/", literal.clone())];
+        for (quads, depth) in [
+            (alone, 10),
+            (list(GraphName::DefaultGraph), 12),
+            (list(named), 14),
+        ] {
+            let mut options = options();
+            options.limits.max_depth = depth;
+            let value = from_rdf(&quads, &options).unwrap();
+            assert_eq!(value::containers(&value), depth, "{value}");
+            for depth in [8, depth - 1] {
+                options.limits.max_depth = depth;
+                assert!(is_limit(from_rdf(&quads, &options)), "{depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn structures_that_the_algorithms_make_count() {
+        let mut options = options();
+        options.limits.max_bytes = 1 << 20;
+        // the maps of the lists take many times the memory of the empty arrays
+        let input = json!({
+            "@context": {"p": {"@id": "http://p.test/", "@container": "@list"}},
+            "p": vec![json!([]); 5000]
+        });
+        assert!(is_limit(expand(&input, &options)));
+        assert!(expand(&input, &super::options()).is_ok());
+        let graphs = json!({
+            "@context": {"p": {"@id": "http://p.test/", "@container": "@graph"}},
+            "p": vec![json!({"@id": "http://a.test/"}); 2000]
+        });
+        assert!(is_limit(expand(&graphs, &options)));
+    }
+
+    #[test]
+    fn long_names_count_wherever_a_context_or_a_type_copies_them() {
+        let long = format!("http://long.test/{}", "x".repeat(200_000));
+        let mut options = options();
+        options.limits.max_bytes = 1 << 20;
+        // one long prefix, and an IRI made from it for each type and each term
+        let types: Vec<String> = (0..50).map(|i| format!("p:{i}")).collect();
+        let typed = json!({
+            "@context": {"p": {"@id": long, "@prefix": true}},
+            "@type": types
+        });
+        assert!(is_limit(expand(&typed, &options)));
+        let mut terms = json!({"p": {"@id": long, "@prefix": true}});
+        for i in 0..50 {
+            terms[format!("t{i}")] = json!(format!("p:{i}"));
+        }
+        assert!(is_limit(compact(&json!([]), &terms, &options)));
+        // a mapping that is copied from the local context
+        options.limits.max_bytes = 100_000;
+        for definition in [
+            json!(long),
+            json!({"@id": "http://a.test/", "@type": long}),
+            json!({"@id": "http://a.test/", "@language": long}),
+        ] {
+            let context = json!({"@context": {"t": definition}});
+            assert!(is_limit(expand(&context, &options)));
+        }
+    }
+
+    #[test]
     fn nested_collections_keep_to_the_depth() {
         // a list whose only item is a list, and so on
         let quads = |levels: usize| {

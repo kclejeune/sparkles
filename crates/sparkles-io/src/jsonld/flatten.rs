@@ -1,8 +1,9 @@
 //! Node map generation, flattening and merged node maps (JSON-LD 1.1 API §7).
 
+use super::context::NAME_ENTRY;
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
-use super::value::{Map, hash_value, into_items, is_blank, is_keyword, items, single};
+use super::value::{MAP_ENTRY, Map, hash_value, into_items, is_blank, is_keyword, items, single};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -124,7 +125,7 @@ impl NodeMap {
             let value = Value::Object(element);
             return match (list, place.subject, place.property) {
                 (Some(list), ..) => {
-                    p.charge(&value)?;
+                    p.charge_array(1)?;
                     list.push(value);
                     Ok(())
                 }
@@ -137,12 +138,12 @@ impl NodeMap {
         if let Some(inner) = element.remove("@list") {
             let mut result = Vec::new();
             self.collect(p, inner, place, Some(&mut result))?;
+            p.charge_map(1, "@list".len())?;
             let value = Value::Object(single("@list", Value::Array(result)));
-            p.charge(&value)?;
             match (list, place.subject, place.property) {
                 (Some(list), ..) => list.push(value),
                 (None, Subject::Id(s), Some(property)) => {
-                    self.values(place.graph, s, property).push(value);
+                    self.values(p, place.graph, s, property)?.push(value);
                 }
                 _ => {}
             }
@@ -165,17 +166,20 @@ impl NodeMap {
             Some(_) if element.is_empty() => return Ok(()),
             _ => self.issuer.fresh(),
         };
+        // the identifier, and the copy that relabels it
         p.charge_bytes(id.len() as u64 * 2)?;
-        self.node(graph, &id);
-        let reference = |id: &str| Value::Object(single("@id", id.into()));
+        self.node(p, graph, &id)?;
+        let reference = |id: &str| -> Result<Value> {
+            p.charge_map(1, id.len())?;
+            Ok(Value::Object(single("@id", id.into())))
+        };
         match (place.subject, place.property) {
             (Subject::Reverse(s), Some(property)) => {
-                p.charge_bytes(s.len() as u64)?;
-                self.add(p, graph, &id, property, reference(s))?;
+                self.add(p, graph, &id, property, reference(s)?)?;
             }
             (Subject::Id(s), Some(property)) => match list {
-                Some(list) => list.push(reference(&id)),
-                None => self.add(p, graph, s, property, reference(&id))?,
+                Some(list) => list.push(reference(&id)?),
+                None => self.add(p, graph, s, property, reference(&id)?)?,
             },
             _ => {}
         }
@@ -183,7 +187,7 @@ impl NodeMap {
             self.add(p, graph, &id, "@type", ty)?;
         }
         if let Some(index) = element.remove("@index") {
-            let node = self.node(graph, &id);
+            let node = self.node(p, graph, &id)?;
             if node.get("@index").is_some_and(|i| *i != index) {
                 return Err(JsonLdError::new(
                     ErrorCode::ConflictingIndexes,
@@ -203,6 +207,7 @@ impl NodeMap {
             }
         }
         if let Some(nodes) = element.remove("@graph") {
+            p.charge_bytes((NAME_ENTRY + id.len()) as u64)?;
             self.graphs.entry(id.clone()).or_default();
             let place = Place {
                 graph: &id,
@@ -224,7 +229,7 @@ impl NodeMap {
         for (property, value) in properties {
             let property = self.issuer.relabel(property);
             p.charge_bytes(property.len() as u64)?;
-            self.values(graph, &id, &property);
+            self.values(p, graph, &id, &property)?;
             let place = Place {
                 graph,
                 subject: Subject::Id(&id),
@@ -235,15 +240,22 @@ impl NodeMap {
         Ok(())
     }
 
-    fn node(&mut self, graph: &str, id: &str) -> &mut Map {
-        node_entry(&mut self.graphs, graph, id)
+    fn node(&mut self, p: &Processor<'_>, graph: &str, id: &str) -> Result<&mut Map> {
+        node_entry(p, &mut self.graphs, graph, id)
     }
 
-    fn values(&mut self, graph: &str, id: &str, property: &str) -> &mut Vec<Value> {
-        values_entry(self.node(graph, id), property)
+    fn values(
+        &mut self,
+        p: &Processor<'_>,
+        graph: &str,
+        id: &str,
+        property: &str,
+    ) -> Result<&mut Vec<Value>> {
+        values_entry(p, self.node(p, graph, id)?, property)
     }
 
-    /// Append a value to a property that does not have it.
+    /// Append a value to a property that does not have it. The value was counted where it
+    /// was made.
     fn add(
         &mut self,
         p: &Processor<'_>,
@@ -255,30 +267,31 @@ impl NodeMap {
         let mut hasher = FxHasher::default();
         (graph, id, property).hash(&mut hasher);
         hash_value(&value, &mut hasher);
+        p.charge_array(1)?;
         let new = self.seen.insert(hasher.finish());
-        let values = self.values(graph, id, property);
+        let values = self.values(p, graph, id, property)?;
         if !new {
             p.step(values.len() as u64)?;
             if values.contains(&value) {
                 return Ok(());
             }
         }
-        p.charge(&value)?;
         values.push(value);
         Ok(())
     }
 
     /// The flattened document: the nodes of the default graph, where a node that names a
     /// graph has the nodes of that graph in `@graph`.
-    pub(super) fn flatten(mut self) -> Vec<Value> {
+    pub(super) fn flatten(mut self, p: &Processor<'_>) -> Result<Vec<Value>> {
         let mut default = self.graphs.remove(DEFAULT_GRAPH).unwrap_or_default();
         for (name, nodes) in self.graphs {
+            p.charge_map(1, 2 * name.len())?;
             let entry = default
                 .entry(name)
                 .or_insert_with_key(|name| single("@id", name.as_str().into()));
-            entry.insert("@graph".into(), Value::Array(full_nodes(nodes)));
+            entry.insert("@graph".into(), Value::Array(full_nodes(p, nodes)?));
         }
-        full_nodes(default)
+        full_nodes(p, default)
     }
 
     /// The nodes of all graphs together.
@@ -286,17 +299,16 @@ impl NodeMap {
         let mut merged = NodeMap::default();
         for nodes in self.graphs.values() {
             for (id, node) in nodes {
-                p.charge_bytes(id.len() as u64 * 2)?;
-                merged.node(MERGED, id);
+                merged.node(p, MERGED, id)?;
                 for (property, values) in node {
                     p.charge_deep(values)?;
                     if is_keyword(property) && property != "@type" {
                         merged
-                            .node(MERGED, id)
+                            .node(p, MERGED, id)?
                             .insert(property.clone(), values.clone());
                         continue;
                     }
-                    merged.values(MERGED, id, property);
+                    merged.values(p, MERGED, id, property)?;
                     for value in items(values) {
                         merged.add(p, MERGED, id, property, value.clone())?;
                     }
@@ -307,43 +319,54 @@ impl NodeMap {
     }
 }
 
-/// The node of a graph, made when it is new. The names are copied only then.
+/// The node of a graph, counted and made when it is new. The names are copied only then.
 pub(super) fn node_entry<'a>(
+    p: &Processor<'_>,
     graphs: &'a mut BTreeMap<String, Nodes>,
     graph: &str,
     id: &str,
-) -> &'a mut Map {
+) -> Result<&'a mut Map> {
     if !graphs.contains_key(graph) {
+        p.charge_bytes((NAME_ENTRY + graph.len()) as u64)?;
         graphs.insert(graph.to_string(), Nodes::new());
     }
     let Some(nodes) = graphs.get_mut(graph) else {
         unreachable!("the graph was just made")
     };
     if !nodes.contains_key(id) {
+        p.charge_map(1, NAME_ENTRY + 2 * id.len())?;
         nodes.insert(id.to_string(), single("@id", id.into()));
     }
     let Some(node) = nodes.get_mut(id) else {
         unreachable!("the node was just made")
     };
-    node
+    Ok(node)
 }
 
 /// The values of a property of a node map's node.
-pub(super) fn values_entry<'a>(node: &'a mut Map, property: &str) -> &'a mut Vec<Value> {
+pub(super) fn values_entry<'a>(
+    p: &Processor<'_>,
+    node: &'a mut Map,
+    property: &str,
+) -> Result<&'a mut Vec<Value>> {
     if !node.contains_key(property) {
+        p.charge_bytes((MAP_ENTRY + property.len()) as u64)?;
+        p.charge_array(1)?;
         node.insert(property.to_string(), Value::Array(Vec::new()));
     }
     match node.get_mut(property) {
-        Some(Value::Array(values)) => values,
+        Some(Value::Array(values)) => Ok(values),
         _ => unreachable!("a node map holds the values of a property in an array"),
     }
 }
 
 /// The nodes that have more than an `@id`.
-fn full_nodes(nodes: Nodes) -> Vec<Value> {
-    nodes
+fn full_nodes(p: &Processor<'_>, nodes: Nodes) -> Result<Vec<Value>> {
+    p.charge_array(nodes.len())?;
+    let nodes = nodes
         .into_values()
         .filter(|n| n.len() > 1 || !n.contains_key("@id"))
         .map(Value::Object)
-        .collect()
+        .collect();
+    Ok(nodes)
 }

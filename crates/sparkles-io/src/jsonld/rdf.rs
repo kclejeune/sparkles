@@ -1,11 +1,11 @@
 //! Conversion between expanded JSON-LD and RDF (JSON-LD 1.1 API §8).
 
 use super::canonical::{canonical_json, canonical_size, xsd_double};
-use super::context::Direction;
+use super::context::{Direction, NAME_ENTRY};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, Issuer, NodeMap, Nodes, node_entry, values_entry};
 use super::options::{Processor, RdfDirection};
-use super::value::{MAP_NODE, Map, hash_value, is_blank, is_keyword, items, parsed_size, single};
+use super::value::{Map, containers, hash_value, is_blank, is_keyword, items, parsed_size, single};
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
 };
@@ -317,11 +317,20 @@ struct Usage {
     position: usize,
 }
 
+impl Usage {
+    fn size(&self) -> u64 {
+        let names = self.graph.len() + self.node.len() + self.property.len();
+        (size_of::<Usage>() + names) as u64
+    }
+}
+
 /// An RDF collection whose nodes a list object can replace.
 struct List {
     head: Usage,
     /// The list nodes from the last to the first.
     nodes: Vec<String>,
+    /// How many arrays and maps the deepest item nests.
+    depth: usize,
 }
 
 /// The serialization algorithm, which takes the quads one by one.
@@ -360,7 +369,8 @@ impl<'p, 'o> Reader<'p, 'o> {
             + quad.predicate.as_str().len()
             + graph_len(&quad.graph_name)
             + object_len;
-        self.p.charge_bytes(names as u64)?;
+        let p = self.p;
+        p.charge_bytes(names as u64)?;
         let graph = match &quad.graph_name {
             GraphName::DefaultGraph => Cow::Borrowed(DEFAULT_GRAPH),
             GraphName::NamedNode(n) => Cow::Borrowed(n.as_str()),
@@ -381,7 +391,7 @@ impl<'p, 'o> Reader<'p, 'o> {
         let (object, value) = match &quad.object {
             Term::NamedNode(n) => (Some(Cow::Borrowed(n.as_str())), Value::Null),
             Term::BlankNode(b) => (Some(Cow::Owned(b.to_string())), Value::Null),
-            Term::Literal(l) => (None, self.p.literal_object(l)?),
+            Term::Literal(l) => (None, p.literal_object(l)?),
             Term::Triple(_) => {
                 return Err(JsonLdError::Unsupported(
                     "JSON-LD 1.1 cannot express a triple term".into(),
@@ -392,28 +402,30 @@ impl<'p, 'o> Reader<'p, 'o> {
         let property = if is_type { "@type" } else { predicate };
         let value = match object.as_deref() {
             Some(o) if is_type => Value::from(o),
-            Some(o) => Value::Object(single("@id", o.into())),
+            Some(o) => {
+                p.charge_map(1, o.len())?;
+                Value::Object(single("@id", o.into()))
+            }
             None => value,
         };
+        // before the value is compared or printed, which recurses into a JSON literal
+        self.fits(&graph, containers(&value))?;
 
         if graph != DEFAULT_GRAPH && !self.graphs.contains_key(graph.as_ref()) {
-            node_entry(&mut self.graphs, DEFAULT_GRAPH, &graph);
+            node_entry(p, &mut self.graphs, DEFAULT_GRAPH, &graph)?;
         }
         let mut hasher = FxHasher::default();
         (graph.as_ref(), subject.as_ref(), property).hash(&mut hasher);
         hash_value(&value, &mut hasher);
+        p.charge_array(1)?;
         let new = self.seen.insert(hasher.finish());
-        let values = values_entry(node_entry(&mut self.graphs, &graph, &subject), property);
+        let node = node_entry(p, &mut self.graphs, &graph, &subject)?;
+        let values = values_entry(p, node, property)?;
         if !new {
-            self.p.step(values.len() as u64)?;
+            p.step(values.len() as u64)?;
             if values.contains(&value) {
                 return Ok(());
             }
-        }
-        self.p.charge(&value)?;
-        if values.is_empty() {
-            // a new property, and often a new node
-            self.p.charge_bytes(MAP_NODE as u64)?;
         }
         values.push(value);
         let position = values.len() - 1;
@@ -421,14 +433,15 @@ impl<'p, 'o> Reader<'p, 'o> {
         if predicate == RDF_DIRECTION
             && self.p.opts.rdf_direction == Some(RdfDirection::CompoundLiteral)
         {
+            let pair = 2 * size_of::<String>() + graph.len() + subject.len();
+            p.charge_bytes(pair as u64)?;
             self.compound.push((graph.to_string(), subject.to_string()));
         }
         // only the uses of list nodes and of the end of a list matter below
         let Some(object) = object.filter(|o| is_blank(o) || (o == RDF_NIL && !is_type)) else {
             return Ok(());
         };
-        self.p
-            .charge_bytes((size_of::<Usage>() + 2 * names) as u64)?;
+        p.charge_bytes((NAME_ENTRY + size_of::<Usage>() + 2 * names) as u64)?;
         let usage = || Usage {
             graph: graph.to_string(),
             node: subject.to_string(),
@@ -448,6 +461,7 @@ impl<'p, 'o> Reader<'p, 'o> {
 
     /// The expanded document of the quads.
     pub(super) fn finish(mut self) -> Result<Vec<Value>> {
+        let p = self.p;
         // a blank node described in two graphs has to keep its identifier
         if self.graphs.len() > 1 {
             let mut described = FxHashSet::default();
@@ -466,12 +480,13 @@ impl<'p, 'o> Reader<'p, 'o> {
 
         let mut default = self.graphs.remove(DEFAULT_GRAPH).unwrap_or_default();
         for (name, nodes) in self.graphs {
+            p.charge_map(1, 2 * name.len())?;
             let entry = default
                 .entry(name)
                 .or_insert_with_key(|name| single("@id", name.as_str().into()));
-            entry.insert("@graph".into(), described_nodes(nodes));
+            entry.insert("@graph".into(), described_nodes(p, nodes)?);
         }
-        match described_nodes(default) {
+        match described_nodes(p, default)? {
             Value::Array(nodes) => Ok(nodes),
             other => Ok(vec![other]),
         }
@@ -483,10 +498,11 @@ impl<'p, 'o> Reader<'p, 'o> {
         let Some(Some(usage)) = self.referenced.get(id) else {
             return Ok(());
         };
-        let usage = usage.clone();
         if usage.graph != graph {
             return Ok(());
         }
+        self.p.charge_bytes(usage.size())?;
+        let usage = usage.clone();
         let Some(node) = self.graphs.get(graph).and_then(|g| g.get(id)) else {
             return Ok(());
         };
@@ -515,6 +531,13 @@ impl<'p, 'o> Reader<'p, 'o> {
                 ErrorCode::InvalidBaseDirection,
                 format!("a compound literal has the direction {direction}"),
             ));
+        }
+        self.p.charge_map(3, 0)?;
+        for text in [Some(value), Some(direction), language]
+            .into_iter()
+            .flatten()
+        {
+            self.p.charge(text)?;
         }
         let mut literal = single("@value", value.clone());
         literal.insert("@direction".into(), direction.clone());
@@ -545,8 +568,10 @@ impl<'p, 'o> Reader<'p, 'o> {
             let mut list = List {
                 head: usage,
                 nodes: Vec::new(),
+                depth: 0,
             };
-            while let Some(previous) = self.list_node_usage(&list.head) {
+            while let Some((previous, depth)) = self.list_node_usage(&list.head)? {
+                list.depth = list.depth.max(depth);
                 self.p.step(1)?;
                 let node = std::mem::replace(&mut list.head, previous);
                 list_of.insert((node.graph, node.node.clone()), lists.len());
@@ -568,26 +593,13 @@ impl<'p, 'o> Reader<'p, 'o> {
             waiting[*o] += 1;
         }
         let mut ready: Vec<usize> = (0..lists.len()).filter(|i| waiting[*i] == 0).collect();
-        // how many list objects each list holds one in another, with itself
-        let mut heights = vec![1usize; lists.len()];
-        let max_depth = self.p.opts.limits.max_depth;
         while let Some(i) = ready.pop() {
-            // a list object is a map and an array, below the array and the map of the node
-            // and the array of the property, and in a named graph below that graph's too
-            let around = if lists[i].head.graph == DEFAULT_GRAPH {
-                3
-            } else {
-                5
-            };
-            if heights[i].saturating_mul(2) + around > max_depth {
-                return Err(JsonLdError::Limit {
-                    what: "nesting depth",
-                    limit: max_depth as u64,
-                });
-            }
+            // a list object is a map and an array around its items
+            let depth = lists[i].depth + 2;
+            self.fits(&lists[i].head.graph, depth)?;
             self.convert_list(&lists[i])?;
             if let Some(o) = outer[i] {
-                heights[o] = heights[o].max(heights[i] + 1);
+                lists[o].depth = lists[o].depth.max(depth);
                 waiting[o] -= 1;
                 if waiting[o] == 0 {
                     ready.push(o);
@@ -597,26 +609,52 @@ impl<'p, 'o> Reader<'p, 'o> {
         Ok(())
     }
 
-    /// The only use of the node of `usage`, when that is a well-formed list node and
-    /// `usage` its `rdf:rest`.
-    fn list_node_usage(&self, usage: &Usage) -> Option<Usage> {
+    /// Fail when a value that nests `depth` arrays and maps would nest too deep in the
+    /// document. It is in the array of a property, in the map of a node, in an array of
+    /// nodes, and in a named graph also in the array and the map of that graph.
+    fn fits(&self, graph: &str, depth: usize) -> Result<()> {
+        let around = if graph == DEFAULT_GRAPH { 3 } else { 5 };
+        let max_depth = self.p.opts.limits.max_depth;
+        if depth.saturating_add(around) > max_depth {
+            return Err(JsonLdError::Limit {
+                what: "nesting depth",
+                limit: max_depth as u64,
+            });
+        }
+        Ok(())
+    }
+
+    /// A copy of what [`Reader::list_node`] finds, with the depth of the item.
+    fn list_node_usage(&self, usage: &Usage) -> Result<Option<(Usage, usize)>> {
+        let Some((previous, item)) = self.list_node(usage) else {
+            return Ok(None);
+        };
+        self.p.charge_bytes(previous.size() + NAME_ENTRY as u64)?;
+        Ok(Some((previous.clone(), containers(item))))
+    }
+
+    /// The only use of the node of `usage` and the item of that node, when it is a
+    /// well-formed list node and `usage` its `rdf:rest`.
+    fn list_node(&self, usage: &Usage) -> Option<(&Usage, &Value)> {
         if usage.property != RDF_REST || !is_blank(&usage.node) {
             return None;
         }
         let previous = self.referenced.get(&usage.node)?.as_ref()?;
         let node = self.graphs.get(&usage.graph)?.get(&usage.node)?;
-        only(node, RDF_FIRST)?;
+        let item = only(node, RDF_FIRST)?;
         only(node, RDF_REST)?;
         let plain = node.iter().all(|(k, v)| match k.as_str() {
             "@id" | RDF_FIRST | RDF_REST => true,
             "@type" => items(v).iter().all(|t| t == RDF_LIST),
             _ => false,
         });
-        (plain && previous.graph == usage.graph).then(|| previous.clone())
+        (plain && previous.graph == usage.graph).then_some((previous, item))
     }
 
     fn convert_list(&mut self, list: &List) -> Result<()> {
         self.p.step(list.nodes.len() as u64)?;
+        self.p.charge_map(1, "@list".len())?;
+        self.p.charge_array(list.nodes.len())?;
         let mut values = Vec::with_capacity(list.nodes.len());
         if let Some(graph) = self.graphs.get_mut(&list.head.graph) {
             for id in list.nodes.iter().rev() {
@@ -650,12 +688,14 @@ fn only<'a>(node: &'a Map, property: &str) -> Option<&'a Value> {
     }
 }
 
-fn described_nodes(nodes: Nodes) -> Value {
-    nodes
+fn described_nodes(p: &Processor<'_>, nodes: Nodes) -> Result<Value> {
+    p.charge_array(nodes.len())?;
+    let nodes = nodes
         .into_values()
         .filter(|n| n.len() > 1)
         .map(Value::Object)
-        .collect()
+        .collect();
+    Ok(nodes)
 }
 
 impl Processor<'_> {
@@ -665,7 +705,7 @@ impl Processor<'_> {
         let datatype = literal.datatype();
         let datatype = datatype.as_str();
         let tags = datatype.len() + literal.language().map_or(0, str::len);
-        self.charge_bytes((lexical.len() + tags) as u64)?;
+        self.charge_map(3, lexical.len() + tags)?;
         if let Some(language) = literal.language() {
             let mut object = single("@value", lexical.into());
             object.insert("@language".into(), language.into());
@@ -689,7 +729,6 @@ impl Processor<'_> {
                     format!("an rdf:JSON literal is not JSON: {e}"),
                 )
             })?;
-            self.check_depth(&value)?;
             let mut object = single("@value", value);
             object.insert("@type".into(), "@json".into());
             return Ok(Value::Object(object));

@@ -145,6 +145,10 @@ pub(super) struct Context {
 /// a document with ever new names can make it use.
 pub(super) const CACHED_NAMES: usize = 1 << 14;
 
+/// What an entry of a hash map from a name takes besides the text, with the free room of
+/// the table.
+pub(super) const NAME_ENTRY: usize = 128;
+
 /// A scoped context applied to an active one: the two and the scope that name it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ScopedKey {
@@ -172,7 +176,7 @@ impl Context {
     }
 
     /// A copy to change, without the inverse context of the original.
-    pub(super) fn derive(&self) -> Context {
+    fn derive(&self) -> Context {
         Context {
             base: self.base.clone(),
             original_base: self.original_base.clone(),
@@ -184,19 +188,6 @@ impl Context {
             inverse: OnceCell::new(),
             keys: RefCell::default(),
         }
-    }
-
-    /// The expansion of the key of a map, kept for the next map that has the key.
-    pub(super) fn expand_key(&self, key: &str) -> Option<Rc<str>> {
-        if let Some(expanded) = self.keys.borrow().get(key) {
-            return expanded.clone();
-        }
-        let expanded: Option<Rc<str>> = self.expand_vocab(key).map(Into::into);
-        let mut keys = self.keys.borrow_mut();
-        if keys.len() < CACHED_NAMES {
-            keys.insert(key.to_string(), expanded.clone());
-        }
-        expanded
     }
 
     pub(super) fn term(&self, term: &str) -> Option<&TermDef> {
@@ -223,22 +214,16 @@ impl Context {
         (language, direction)
     }
 
-    /// Expand a property, a type or another string that names a term (`vocab` true and
-    /// `document relative` false in the specification).
-    pub(super) fn expand_vocab(&self, value: &str) -> Option<String> {
-        self.expand_iri(value, true, false)
-    }
-
     /// IRI expansion outside context processing. `None` is the null of a term that is
     /// not mapped or of a reserved `@word`.
-    pub(super) fn expand_iri(
-        &self,
-        value: &str,
+    fn expansion<'a>(
+        &'a self,
+        value: &'a str,
         vocab: bool,
         document_relative: bool,
-    ) -> Option<String> {
+    ) -> Option<Expansion<'a>> {
         if is_keyword(value) {
-            return Some(value.to_string());
+            return Some(Expansion::Joined(value, ""));
         }
         if has_keyword_form(value) {
             return None;
@@ -246,30 +231,60 @@ impl Context {
         if let Some(def) = self.term(value)
             && (vocab || def.iri.as_deref().is_some_and(is_keyword))
         {
-            return def.iri.clone();
+            return def.iri.as_deref().map(|iri| Expansion::Joined(iri, ""));
         }
         if let Some((prefix, suffix)) = compact_parts(value) {
             if prefix == "_" || suffix.starts_with("//") {
-                return Some(value.to_string());
+                return Some(Expansion::Joined(value, ""));
             }
             if let Some(def) = self.term(prefix)
                 && def.prefix
                 && let Some(iri) = &def.iri
             {
-                return Some(format!("{iri}{suffix}"));
+                return Some(Expansion::Joined(iri, suffix));
             }
             if has_scheme(value) {
-                return Some(value.to_string());
+                return Some(Expansion::Joined(value, ""));
             }
         }
         if vocab && let Some(v) = &self.vocab {
-            return Some(format!("{v}{value}"));
+            return Some(Expansion::Joined(v, value));
         }
-        if document_relative {
-            return Some(resolve(self.base.as_deref(), value));
-        }
-        Some(value.to_string())
+        Some(match self.base.as_deref() {
+            Some(base) if document_relative => Expansion::Resolved(base, value),
+            _ => Expansion::Joined(value, ""),
+        })
     }
+}
+
+/// What a name expands to, before the text is made.
+enum Expansion<'a> {
+    /// The two parts one after the other.
+    Joined(&'a str, &'a str),
+    /// A reference, the second, resolved against a base.
+    Resolved(&'a str, &'a str),
+}
+
+impl Expansion<'_> {
+    /// At least the length of the text.
+    fn size(&self) -> usize {
+        match self {
+            Expansion::Joined(a, b) => a.len() + b.len(),
+            Expansion::Resolved(base, reference) => resolved_size(Some(base), reference),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Expansion::Joined(a, b) => [*a, *b].concat(),
+            Expansion::Resolved(base, reference) => resolve(Some(base), reference),
+        }
+    }
+}
+
+/// At least the length of a reference once it is resolved.
+fn resolved_size(base: Option<&str>, reference: &str) -> usize {
+    base.map_or(0, str::len) + reference.len() + 1
 }
 
 /// The parts of a possible compact IRI: around the first colon, which is not the first
@@ -321,6 +336,75 @@ struct Defining<'a> {
 }
 
 impl Processor<'_> {
+    /// IRI expansion outside context processing. `None` is the null of a term that is
+    /// not mapped or of a reserved `@word`.
+    pub(super) fn expand_iri(
+        &self,
+        context: &Context,
+        value: &str,
+        vocab: bool,
+        document_relative: bool,
+    ) -> Result<Option<String>> {
+        let Some(expansion) = context.expansion(value, vocab, document_relative) else {
+            return Ok(None);
+        };
+        self.charge_bytes(expansion.size() as u64)?;
+        Ok(Some(expansion.text()))
+    }
+
+    /// Expand a property, a type or another string that names a term (`vocab` true and
+    /// `document relative` false in the specification).
+    pub(super) fn expand_vocab(&self, context: &Context, value: &str) -> Result<Option<String>> {
+        self.expand_iri(context, value, true, false)
+    }
+
+    /// The expansion of the key of a map, kept for the next map that has the key.
+    pub(super) fn expand_key(&self, context: &Context, key: &str) -> Result<Option<Rc<str>>> {
+        if let Some(expanded) = context.keys.borrow().get(key) {
+            return Ok(expanded.clone());
+        }
+        let expanded = self.expand_vocab(context, key)?;
+        let copies = key.len() + expanded.as_ref().map_or(0, String::len) + NAME_ENTRY;
+        self.charge_bytes(copies as u64)?;
+        let expanded: Option<Rc<str>> = expanded.map(Into::into);
+        let mut keys = context.keys.borrow_mut();
+        if keys.len() < CACHED_NAMES {
+            keys.insert(key.to_string(), expanded.clone());
+        }
+        Ok(expanded)
+    }
+
+    /// A reference in a context, resolved against the IRI of that context.
+    fn resolve(&self, base: Option<&str>, reference: &str) -> Result<String> {
+        self.charge_bytes(resolved_size(base, reference) as u64)?;
+        Ok(resolve(base, reference))
+    }
+
+    /// A copy of a context to change, which shares the terms until one changes.
+    pub(super) fn derive(&self, context: &Context) -> Result<Context> {
+        let names = [
+            &context.base,
+            &context.original_base,
+            &context.vocab,
+            &context.language,
+        ];
+        let names: usize = names.into_iter().flatten().map(String::len).sum();
+        self.charge_bytes((size_of::<Context>() + names) as u64)?;
+        Ok(context.derive())
+    }
+
+    /// The terms of a context to change, which are copied when another context has them.
+    fn own_terms<'c>(
+        &self,
+        context: &'c mut Context,
+    ) -> Result<&'c mut FxHashMap<String, Rc<TermDef>>> {
+        if Rc::get_mut(&mut context.terms).is_none() {
+            let names: usize = context.terms.keys().map(String::len).sum();
+            self.charge_bytes((names + context.terms.len() * NAME_ENTRY) as u64)?;
+        }
+        Ok(Rc::make_mut(&mut context.terms))
+    }
+
     /// The scoped context of a term definition applied to `active`. The result is kept,
     /// and with it its inverse context, since every node of a type asks for the same one.
     pub(super) fn scoped(
@@ -374,7 +458,7 @@ impl Processor<'_> {
         base_url: Option<&str>,
         scope: Scope<'_>,
     ) -> Result<Rc<Context>> {
-        let mut result = active.derive();
+        let mut result = self.derive(active)?;
         let propagate = match local.as_object().and_then(|m| m.get("@propagate")) {
             Some(Value::Bool(p)) => *p,
             _ => scope.propagate,
@@ -391,6 +475,8 @@ impl Processor<'_> {
                             "a null context cannot clear protected terms",
                         ));
                     }
+                    let base = result.original_base.as_ref().map_or(0, String::len);
+                    self.charge_bytes((size_of::<Context>() + 2 * base) as u64)?;
                     let mut empty = Context::new(result.original_base.clone());
                     if !propagate {
                         empty.previous = Some(Rc::new(result));
@@ -422,7 +508,7 @@ impl Processor<'_> {
         base_url: Option<&str>,
         scope: Scope<'_>,
     ) -> Result<Context> {
-        let iri = resolve(base_url, reference);
+        let iri = self.resolve(base_url, reference)?;
         if !scope.validate && scope.remote.contains(&iri) {
             return Ok(active);
         }
@@ -437,6 +523,8 @@ impl Processor<'_> {
         }
         let document = self.load(&iri)?;
         let loaded = loaded_context(&document.document, &iri)?;
+        let names: usize = scope.remote.iter().map(String::len).sum();
+        self.charge_bytes((names + (scope.remote.len() + 1) * size_of::<String>()) as u64)?;
         let mut remote = scope.remote.to_vec();
         remote.push(iri);
         let processed = self.process_context(
@@ -450,7 +538,10 @@ impl Processor<'_> {
                 ..scope
             },
         )?;
-        Ok(Rc::try_unwrap(processed).unwrap_or_else(|shared| shared.derive()))
+        match Rc::try_unwrap(processed) {
+            Ok(context) => Ok(context),
+            Err(shared) => self.derive(&shared),
+        }
     }
 
     /// Steps 5.5 to 5.13: a context definition.
@@ -483,9 +574,12 @@ impl Processor<'_> {
         {
             result.base = match base {
                 Value::Null => None,
-                Value::String(s) if has_scheme(s) => Some(s.clone()),
+                Value::String(s) if has_scheme(s) => {
+                    self.charge(base)?;
+                    Some(s.clone())
+                }
                 Value::String(s) if result.base.is_some() => {
-                    Some(resolve(result.base.as_deref(), s))
+                    Some(self.resolve(result.base.as_deref(), s)?)
                 }
                 _ => {
                     return Err(JsonLdError::new(
@@ -498,7 +592,7 @@ impl Processor<'_> {
         if let Some(vocab) = definition.get("@vocab") {
             result.vocab = match vocab {
                 Value::Null => None,
-                Value::String(s) => result.expand_iri(s, true, true),
+                Value::String(s) => self.expand_iri(result, s, true, true)?,
                 _ => {
                     return Err(JsonLdError::new(
                         ErrorCode::InvalidVocabMapping,
@@ -510,7 +604,10 @@ impl Processor<'_> {
         if let Some(language) = definition.get("@language") {
             result.language = match language {
                 Value::Null => None,
-                Value::String(s) => Some(s.clone()),
+                Value::String(s) => {
+                    self.charge(language)?;
+                    Some(s.clone())
+                }
                 _ => {
                     return Err(JsonLdError::new(
                         ErrorCode::InvalidDefaultLanguage,
@@ -569,7 +666,7 @@ impl Processor<'_> {
                 format!("@import is {import}, not a string"),
             ));
         };
-        let iri = resolve(base_url, import);
+        let iri = self.resolve(base_url, import)?;
         let document = self.load(&iri)?;
         let Value::Object(imported) = loaded_context(&document.document, &iri)? else {
             return Err(JsonLdError::new(
@@ -584,8 +681,8 @@ impl Processor<'_> {
             ));
         }
         self.step(imported.len() as u64)?;
-        imported.values().try_for_each(|v| self.charge_deep(v))?;
-        definition.values().try_for_each(|v| self.charge_deep(v))?;
+        self.charge_entries(imported)?;
+        self.charge_entries(definition)?;
         let mut merged = imported.clone();
         for (k, v) in definition {
             merged.insert(k.clone(), v.clone());
@@ -634,6 +731,8 @@ impl Processor<'_> {
         if term.is_empty() {
             return Err(invalid("has an empty name"));
         }
+        // the definition, and the name where it is started, finished, stored and an IRI
+        self.charge_bytes((size_of::<TermDef>() + 2 * NAME_ENTRY + 4 * term.len()) as u64)?;
         defining.defined.insert(term.to_string(), false);
         // borrowed from the local context and not from `defining`, which changes below
         let local = defining.local;
@@ -667,7 +766,7 @@ impl Processor<'_> {
             return Ok(());
         }
         let previous = if active.terms.contains_key(term) {
-            Rc::make_mut(&mut active.terms).remove(term)
+            self.own_terms(active)?.remove(term)
         } else {
             None
         };
@@ -675,6 +774,8 @@ impl Processor<'_> {
         let as_map;
         let (value, simple) = match raw {
             Value::Null | Value::String(_) => {
+                self.charge_map(1, 0)?;
+                self.charge(raw)?;
                 as_map = single("@id", raw.clone());
                 (&as_map, raw.is_string())
             }
@@ -788,20 +889,24 @@ impl Processor<'_> {
                     }
                     def.iri = Some(match active.term(prefix) {
                         Some(d) => match &d.iri {
-                            Some(iri) => format!("{iri}{suffix}"),
+                            Some(iri) => {
+                                self.charge_bytes((iri.len() + suffix.len()) as u64)?;
+                                format!("{iri}{suffix}")
+                            }
                             None => term.to_string(),
                         },
                         None => term.to_string(),
                     });
                 } else if term.contains('/') {
-                    let iri = active
-                        .expand_vocab(term)
+                    let iri = self
+                        .expand_vocab(active, term)?
                         .filter(|i| has_scheme(i))
                         .ok_or_else(|| bad_iri("does not name an IRI".to_string()))?;
                     def.iri = Some(iri);
                 } else if term == "@type" {
                     def.iri = Some("@type".to_string());
                 } else if let Some(vocab) = &active.vocab {
+                    self.charge_bytes((vocab.len() + term.len()) as u64)?;
                     def.iri = Some(format!("{vocab}{term}"));
                 } else {
                     return Err(bad_iri(
@@ -839,6 +944,7 @@ impl Processor<'_> {
             if !is_iri {
                 return Err(invalid("has an @index that is not an IRI"));
             }
+            self.charge(index)?;
             def.index = Some(name.to_string());
         }
         if let Some(context) = value.get("@context") {
@@ -848,7 +954,8 @@ impl Processor<'_> {
                 validate: false,
                 ..defining.scope
             };
-            self.process_context(&Rc::new(active.derive()), context, defining.base_url, scope)
+            let copy = Rc::new(self.derive(active)?);
+            self.process_context(&copy, context, defining.base_url, scope)
                 .map_err(|e| match e {
                     e if e.is_abort() => e,
                     e => JsonLdError::new(
@@ -857,6 +964,7 @@ impl Processor<'_> {
                     ),
                 })?;
             self.charge_deep(context)?;
+            self.charge_bytes(defining.base_url.map_or(0, str::len) as u64)?;
             def.context = Some(Rc::new(context.clone()));
             def.base_url = defining.base_url.map(str::to_string);
         }
@@ -865,7 +973,10 @@ impl Processor<'_> {
         {
             def.language = Some(match language {
                 Value::Null => None,
-                Value::String(s) => Some(s.clone()),
+                Value::String(s) => {
+                    self.charge(language)?;
+                    Some(s.clone())
+                }
                 _ => {
                     return Err(JsonLdError::new(
                         ErrorCode::InvalidLanguageMapping,
@@ -889,6 +1000,7 @@ impl Processor<'_> {
                         format!("the @nest of '{term}' is {nest}"),
                     )
                 })?;
+            self.charge_bytes(nest.len() as u64)?;
             def.nest = Some(nest.to_string());
         }
         if let Some(prefix) = value.get("@prefix") {
@@ -950,8 +1062,7 @@ impl Processor<'_> {
             }
             _ => Rc::new(def),
         };
-        self.charge_bytes((term.len() + size_of::<TermDef>()) as u64)?;
-        Rc::make_mut(&mut active.terms).insert(term.to_string(), def);
+        self.own_terms(active)?.insert(term.to_string(), def);
         defining.defined.insert(term.to_string(), true);
         Ok(())
     }
@@ -980,7 +1091,7 @@ impl Processor<'_> {
                 self.create_term(active, defining, prefix)?;
             }
         }
-        Ok(active.expand_vocab(value))
+        self.expand_vocab(active, value)
     }
 }
 

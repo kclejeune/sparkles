@@ -1,7 +1,7 @@
 //! Inverse contexts, term selection, and IRI and value compaction (JSON-LD 1.1 API §4.3,
 //! §4.4, §6.2 and §6.3).
 
-use super::context::{CACHED_NAMES, Container, Context, Direction};
+use super::context::{CACHED_NAMES, Container, Context, Direction, NAME_ENTRY};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::iri::relativize;
 use super::options::Processor;
@@ -289,10 +289,23 @@ fn list_type_or_language(list: &[Value]) -> (By, Cow<'_, str>) {
     }
 }
 
+/// What a term takes in an inverse context at the most, besides the text: an entry for its
+/// IRI, one for its container and three for its language or type.
+const INVERSE_TERM: usize = 5 * NAME_ENTRY + 512;
+
 impl Processor<'_> {
     fn inverse<'c>(&self, context: &'c Context) -> Result<&'c Inverse> {
         if context.inverse.get().is_none() {
             self.step(context.terms.len() as u64)?;
+            let language = context.language.as_ref().map_or(0, String::len);
+            for (term, def) in context.terms.iter() {
+                let Some(iri) = &def.iri else { continue };
+                let own = def.language.as_ref().and_then(Option::as_ref);
+                let key = [Some(iri), def.type_mapping.as_ref(), own];
+                let key: usize = key.into_iter().flatten().map(String::len).sum();
+                let size = INVERSE_TERM + 6 * term.len() + 2 * key + language;
+                self.charge_bytes(size as u64)?;
+            }
         }
         Ok(context.inverse.get_or_init(|| Inverse::new(context)))
     }
@@ -356,17 +369,20 @@ impl Processor<'_> {
             }
             let containers = selection.containers.as_slice();
             if let Some(term) = inverse.select(iri, containers, selection.by, &preferred[..len]) {
+                self.charge_bytes(term.len() as u64)?;
                 return Ok(term.to_string());
             }
         }
         if vocab {
             let names = &inverse.names[usize::from(value.is_none())];
             if let Some(name) = names.borrow().get(iri) {
+                self.charge_bytes(name.len() as u64)?;
                 return Ok(name.clone());
             }
             let name = self.compact_without_term(context, inverse, iri, value.is_none(), true)?;
             let mut names = names.borrow_mut();
             if names.len() < CACHED_NAMES {
+                self.charge_bytes((NAME_ENTRY + iri.len() + name.len()) as u64)?;
                 names.insert(iri.to_string(), name.clone());
             }
             return Ok(name);
@@ -383,6 +399,9 @@ impl Processor<'_> {
         no_value: bool,
         vocab: bool,
     ) -> Result<String> {
+        // the IRI, or what is left of it after the vocabulary mapping or the base
+        let base = context.base.as_ref().filter(|_| !vocab);
+        self.charge_bytes(2 * (iri.len() + base.map_or(0, String::len)) as u64)?;
         if vocab
             && let Some(v) = &context.vocab
             && let Some(suffix) = iri.strip_prefix(v.as_str())
@@ -399,6 +418,7 @@ impl Processor<'_> {
             if suffix.is_empty() {
                 continue;
             }
+            self.charge_bytes((prefix.len() + 1 + suffix.len()) as u64)?;
             let candidate = format!("{prefix}:{suffix}");
             let better = best
                 .as_ref()
@@ -460,7 +480,6 @@ impl Processor<'_> {
             return match id.as_str().filter(|_| only && index_kept) {
                 Some(id) => {
                     let id = self.compact_iri(context, id, None, vocab, false)?;
-                    self.charge_bytes(id.len() as u64)?;
                     Ok(Some(Value::String(id)))
                 }
                 None => Ok(None),

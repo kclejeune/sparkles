@@ -4,7 +4,7 @@ use super::context::{Container, Context, Direction, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    Map, add_value, entries, entry_items, has, has_scheme, into_items, is_empty_map,
+    MAP_ENTRY, Map, add_value, entries, entry_items, has, has_scheme, into_items, is_empty_map,
     is_graph_object, is_keyword, is_scalar, items, map_entry, single,
 };
 use serde_json::Value;
@@ -92,11 +92,13 @@ impl Processor<'_> {
         env: Env<'_>,
     ) -> Result<Value> {
         let in_list = context.container(property).any(Container::LIST);
-        let mut result = Vec::new();
+        self.charge_array(array.len())?;
+        let mut result = Vec::with_capacity(array.len());
         for item in array {
             match self.expand(context, property, item, env)? {
                 None => {}
                 Some(Value::Array(a)) if in_list => {
+                    self.charge_map(1, "@list".len())?;
                     result.push(Value::Object(single("@list", Value::Array(a))));
                 }
                 Some(Value::Array(a)) => result.extend(a),
@@ -120,9 +122,8 @@ impl Processor<'_> {
         if let Some(previous) = &context.previous
             && !env.from_map
         {
-            let is = |k: &String, keyword| context.expand_key(k).as_deref() == Some(keyword);
-            let reference = element.len() == 1 && element.keys().all(|k| is(k, "@id"));
-            if !reference && !element.keys().any(|k| is(k, "@value")) {
+            let reference = element.len() == 1 && self.names(context, element, &["@id"])?;
+            if !reference && !self.names(context, element, &["@value"])? {
                 active = previous.clone();
             }
         }
@@ -133,12 +134,14 @@ impl Processor<'_> {
         let type_scoped = active.clone();
         let mut input_type = None;
         for (key, value) in entries(element) {
-            if type_scoped.expand_key(key).as_deref() != Some("@type") {
+            if self.expand_key(&type_scoped, key)?.as_deref() != Some("@type") {
                 continue;
             }
             let mut types: Vec<&str> = items(value).iter().filter_map(Value::as_str).collect();
-            if input_type.is_none() {
-                input_type = types.last().and_then(|t| type_scoped.expand_vocab(t));
+            if input_type.is_none()
+                && let Some(ty) = types.last()
+            {
+                input_type = self.expand_vocab(&type_scoped, ty)?;
             }
             types.sort_unstable();
             for ty in types {
@@ -176,8 +179,36 @@ impl Processor<'_> {
                 return Ok(None);
             }
         }
-        self.charge(&result)?;
         Ok(Some(result))
+    }
+
+    /// Whether a key of a map expands to one of `keywords`.
+    fn names(&self, context: &Context, map: &Map, keywords: &[&str]) -> Result<bool> {
+        for key in map.keys() {
+            let expanded = self.expand_key(context, key)?;
+            if expanded.is_some_and(|e| keywords.contains(&&*e)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The map of reverse properties of a node object.
+    fn reverse_entry<'a>(&self, result: &'a mut Map) -> Result<&'a mut Map> {
+        if !result.contains_key("@reverse") {
+            self.charge_map(1, "@reverse".len())?;
+        }
+        Ok(map_entry(result, "@reverse"))
+    }
+
+    /// `{"@graph": [item]}`.
+    fn graph_object(&self, item: Value) -> Result<Value> {
+        self.charge_map(1, "@graph".len())?;
+        self.charge_array(1)?;
+        Ok(Value::Object(single(
+            "@graph",
+            Value::Array(into_items(item)),
+        )))
     }
 
     /// Steps 13 and 14: the entries of a map, and of the maps nested in it with `@nest`,
@@ -190,14 +221,17 @@ impl Processor<'_> {
         result: &mut Map,
     ) -> Result<()> {
         let context = at.context;
+        // an entry of the element makes at most one here
+        self.charge_map(element.len(), 0)?;
         let mut nests = Vec::new();
         for (key, value) in entries(element) {
             if key == "@context" {
                 continue;
             }
-            let Some(expanded) = context.expand_key(key) else {
+            let Some(expanded) = self.expand_key(context, key)? else {
                 continue;
             };
+            self.charge_bytes(expanded.len() as u64)?;
             if is_keyword(&expanded) {
                 if &*expanded == "@nest" {
                     if at.property == Some("@reverse") {
@@ -212,12 +246,12 @@ impl Processor<'_> {
             if !expanded.contains(':') {
                 continue;
             }
-            self.charge_bytes(expanded.len() as u64)?;
             let Some(expanded_value) = self.expand_property(context, key, value, env)? else {
                 continue;
             };
+            self.charge_array(1)?;
             if context.term(key).is_some_and(|d| d.reverse) {
-                let reverse = map_entry(result, "@reverse");
+                let reverse = self.reverse_entry(result)?;
                 add_reverse(reverse, &expanded, into_items(expanded_value))?;
             } else {
                 add_value(result, &expanded, expanded_value, true);
@@ -225,15 +259,14 @@ impl Processor<'_> {
         }
         for (key, value) in nests {
             for nested in items(value) {
-                let map = nested.as_object().filter(|m| {
-                    !m.keys()
-                        .any(|k| context.expand_key(k).as_deref() == Some("@value"))
-                });
-                let Some(map) = map else {
-                    return Err(error(
-                        ErrorCode::InvalidNestValue,
-                        format!("'{key}' nests a value that is not a map of properties"),
-                    ));
+                let map = match nested {
+                    Value::Object(m) if !self.names(context, m, &["@value"])? => m,
+                    _ => {
+                        return Err(error(
+                            ErrorCode::InvalidNestValue,
+                            format!("'{key}' nests a value that is not a map of properties"),
+                        ));
+                    }
                 };
                 let scoped = self.scoped(context, context.term(key), Scope::PROPERTY)?;
                 self.nested(|| {
@@ -280,14 +313,9 @@ impl Processor<'_> {
             self.charge_deep(value)?;
         }
         let expanded = match keyword {
-            "@id" => {
-                let id = self.expand_id(context, value, env.frame)?;
-                self.charge_deep(&id)?;
-                id
-            }
+            "@id" => self.expand_id(context, value, env.frame)?,
             "@type" => {
                 let types = self.expand_types(at.type_scoped, value, env.frame)?;
-                self.charge_deep(&types)?;
                 match result.remove("@type") {
                     Some(before) => {
                         let mut all = into_items(before);
@@ -303,18 +331,16 @@ impl Processor<'_> {
             }
             "@included" => {
                 // a value or list object expands to nothing here, which would hide it
-                let nodes = items(value).iter().all(|v| {
-                    v.as_object().is_some_and(|m| {
-                        !m.keys().any(|k| {
-                            matches!(context.expand_key(k).as_deref(), Some("@value" | "@list"))
-                        })
-                    })
-                });
-                if !nodes {
-                    return Err(error(
-                        ErrorCode::InvalidIncludedValue,
-                        "@included holds something other than node objects",
-                    ));
+                for node in items(value) {
+                    match node {
+                        Value::Object(m) if !self.names(context, m, &["@value", "@list"])? => {}
+                        _ => {
+                            return Err(error(
+                                ErrorCode::InvalidIncludedValue,
+                                "@included holds something other than node objects",
+                            ));
+                        }
+                    }
                 }
                 let included = self.expand(context, None, value, env)?;
                 let included = included.map(into_items).unwrap_or_default();
@@ -385,20 +411,21 @@ impl Processor<'_> {
     }
 
     fn expand_id(&self, context: &Context, value: &Value, frame: bool) -> Result<Value> {
-        let expand = |s: &str| {
-            context
-                .expand_iri(s, false, true)
-                .map_or(Value::Null, Value::String)
+        let expand = |s: &str| -> Result<Value> {
+            let id = self.expand_iri(context, s, false, true)?;
+            Ok(id.map_or(Value::Null, Value::String))
         };
+        self.charge_array(items(value).len())?;
         match value {
-            Value::String(s) if frame => Ok(Value::Array(vec![expand(s)])),
-            Value::String(s) => Ok(expand(s)),
+            Value::String(s) if frame => Ok(Value::Array(vec![expand(s)?])),
+            Value::String(s) => expand(s),
             Value::Object(m) if frame && m.is_empty() => Ok(Value::Array(vec![value.clone()])),
             Value::Array(a) if frame && a.iter().all(|v| v.is_string() || is_empty_map(v)) => {
-                let ids = a
-                    .iter()
-                    .map(|v| v.as_str().map_or_else(|| v.clone(), expand));
-                Ok(Value::Array(ids.collect()))
+                let ids = a.iter().map(|v| match v.as_str() {
+                    Some(id) => expand(id),
+                    None => Ok(v.clone()),
+                });
+                Ok(Value::Array(ids.collect::<Result<_>>()?))
             }
             _ => Err(error(
                 ErrorCode::InvalidIdValue,
@@ -416,21 +443,23 @@ impl Processor<'_> {
             )
         };
         let expand = |v: &Value| match v {
-            Value::String(s) => Ok(context
-                .expand_iri(s, true, true)
-                .map_or(Value::Null, Value::String)),
+            Value::String(s) => {
+                let ty = self.expand_iri(context, s, true, true)?;
+                Ok(ty.map_or(Value::Null, Value::String))
+            }
             _ => Err(invalid()),
         };
+        self.charge_array(items(value).len())?;
         match value {
             Value::String(_) => expand(value),
             Value::Array(a) if frame && a.len() == 1 && is_empty_map(&a[0]) => Ok(value.clone()),
             Value::Array(a) => Ok(Value::Array(a.iter().map(expand).collect::<Result<_>>()?)),
             Value::Object(m) if frame && m.is_empty() => Ok(value.clone()),
             Value::Object(m) if frame && m.len() == 1 && m.contains_key("@default") => {
-                let types = entry_items(m, "@default")
-                    .iter()
-                    .map(expand)
-                    .collect::<Result<_>>()?;
+                let types = entry_items(m, "@default");
+                self.charge_map(1, "@default".len())?;
+                self.charge_array(types.len())?;
+                let types = types.iter().map(expand).collect::<Result<_>>()?;
                 Ok(Value::Object(single("@default", Value::Array(types))))
             }
             _ => Err(invalid()),
@@ -440,9 +469,11 @@ impl Processor<'_> {
     /// The values of a frame's `@default`, which expand as values of the property do.
     /// `@null` stands for itself.
     fn expand_default(&self, at: &Entries<'_>, value: &Value, env: Env<'_>) -> Result<Value> {
-        let mut defaults = Vec::new();
+        self.charge_array(items(value).len())?;
+        let mut defaults = Vec::with_capacity(items(value).len());
         for item in items(value) {
             if item == "@null" {
+                self.charge(item)?;
                 defaults.push(item.clone());
                 continue;
             }
@@ -484,7 +515,7 @@ impl Processor<'_> {
                     }
                 }
             } else {
-                add_reverse(map_entry(result, "@reverse"), &property, into_items(values))?;
+                add_reverse(self.reverse_entry(result)?, &property, into_items(values))?;
             }
         }
         Ok(())
@@ -500,6 +531,7 @@ impl Processor<'_> {
     ) -> Result<Option<Value>> {
         let container = context.container(Some(key));
         if context.type_mapping(Some(key)) == Some("@json") {
+            self.charge_map(2, 0)?;
             self.charge_deep(value)?;
             let mut literal = single("@value", value.clone());
             literal.insert("@type".into(), "@json".into());
@@ -520,13 +552,17 @@ impl Processor<'_> {
             },
         };
         let expanded = if container.any(Container::LIST) && !has(&expanded, "@list") {
+            self.charge_map(1, "@list".len())?;
+            self.charge_array(1)?;
             Value::Object(single("@list", Value::Array(into_items(expanded))))
         } else {
             expanded
         };
         if container.any(Container::GRAPH) && !container.any(Container::ID.and(Container::INDEX)) {
-            let graphs = into_items(expanded).into_iter().map(graph_object);
-            return Ok(Some(Value::Array(graphs.collect())));
+            let items = into_items(expanded);
+            self.charge_array(items.len())?;
+            let graphs = items.into_iter().map(|item| self.graph_object(item));
+            return Ok(Some(Value::Array(graphs.collect::<Result<_>>()?)));
         }
         Ok(Some(expanded))
     }
@@ -536,8 +572,8 @@ impl Processor<'_> {
         let (_, direction) = context.string_defaults(Some(key));
         let mut values = Vec::new();
         for (language, strings) in entries(map) {
-            let tagged =
-                language != "@none" && context.expand_vocab(language).as_deref() != Some("@none");
+            let tagged = language != "@none"
+                && self.expand_vocab(context, language)?.as_deref() != Some("@none");
             for item in items(strings) {
                 if item.is_null() {
                     continue;
@@ -548,18 +584,16 @@ impl Processor<'_> {
                         format!("the language map of '{key}' holds {item}, not a string"),
                     ));
                 }
+                self.charge_map(3, if tagged { language.len() } else { 0 })?;
                 self.charge(item)?;
                 let mut value = single("@value", item.clone());
                 if tagged {
-                    self.charge_bytes(language.len() as u64)?;
                     value.insert("@language".into(), language.as_str().into());
                 }
                 if let Some(d) = direction {
                     value.insert("@direction".into(), d.as_str().into());
                 }
-                let value = Value::Object(value);
-                self.charge(&value)?;
-                values.push(value);
+                values.push(Value::Object(value));
             }
         }
         Ok(Value::Array(values))
@@ -590,7 +624,7 @@ impl Processor<'_> {
                     map_context = self.scoped(&map_context, def.term(index), Scope::TYPE)?;
                 }
             }
-            let expanded_index = context.expand_vocab(index);
+            let expanded_index = self.expand_vocab(context, index)?;
             let named = expanded_index.as_deref() != Some("@none");
             let env = Env {
                 from_map: true,
@@ -602,9 +636,9 @@ impl Processor<'_> {
                 .unwrap_or_default();
             let named_size = index.len() + expanded_index.as_ref().map_or(0, String::len);
             for item in expanded {
-                self.charge_bytes(named_size as u64)?;
+                self.charge_bytes((MAP_ENTRY + named_size) as u64)?;
                 let item = if container.any(Container::GRAPH) && !is_graph_object(&item) {
-                    graph_object(item)
+                    self.graph_object(item)?
                 } else {
                     item
                 };
@@ -614,13 +648,14 @@ impl Processor<'_> {
                 if !named {
                     // the entry says nothing about its values
                 } else if container.any(Container::INDEX) && index_key != "@index" {
+                    self.charge_array(1)?;
                     let mut own = vec![self.expand_value(
                         context,
                         Some(index_key),
                         &index.as_str().into(),
                     )?];
-                    let property = context
-                        .expand_vocab(index_key)
+                    let property = self
+                        .expand_vocab(context, index_key)?
                         .unwrap_or_else(|| index_key.to_string());
                     own.extend(item.remove(&property).map(into_items).unwrap_or_default());
                     if item.contains_key("@value") {
@@ -636,10 +671,11 @@ impl Processor<'_> {
                     }
                 } else if container.any(Container::ID) {
                     if !item.contains_key("@id") {
-                        let id = context.expand_iri(index, false, true);
+                        let id = self.expand_iri(context, index, false, true)?;
                         item.insert("@id".into(), id.map_or(Value::Null, Value::String));
                     }
                 } else if let Some(ty) = expanded_index.clone() {
+                    self.charge_array(1)?;
                     let mut types = vec![Value::String(ty)];
                     types.extend(item.remove("@type").map(into_items).unwrap_or_default());
                     item.insert("@type".into(), Value::Array(types));
@@ -658,16 +694,14 @@ impl Processor<'_> {
         value: &Value,
     ) -> Result<Value> {
         let mapping = context.type_mapping(property);
-        self.charge(value)?;
+        self.charge_map(3, 0)?;
         let result = match (mapping, value) {
             (Some(ty @ ("@id" | "@vocab")), Value::String(s)) => {
-                let id = context
-                    .expand_iri(s, ty == "@vocab", true)
-                    .map_or(Value::Null, Value::String);
-                self.charge(&id)?;
-                single("@id", id)
+                let id = self.expand_iri(context, s, ty == "@vocab", true)?;
+                single("@id", id.map_or(Value::Null, Value::String))
             }
             _ => {
+                self.charge(value)?;
                 let mut result = single("@value", value.clone());
                 match mapping {
                     Some(ty) if !matches!(ty, "@id" | "@vocab" | "@none") => {
@@ -689,15 +723,8 @@ impl Processor<'_> {
                 result
             }
         };
-        let result = Value::Object(result);
-        self.charge(&result)?;
-        Ok(result)
+        Ok(Value::Object(result))
     }
-}
-
-/// `{"@graph": [item]}`.
-fn graph_object(item: Value) -> Value {
-    Value::Object(single("@graph", Value::Array(into_items(item))))
 }
 
 fn keyword_in_reverse(keyword: &str) -> JsonLdError {

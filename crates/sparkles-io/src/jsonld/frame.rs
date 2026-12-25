@@ -1,10 +1,12 @@
 //! The framing algorithm (JSON-LD 1.1 Framing §4).
 
-use super::context::{Context, Scope};
+use super::context::{Context, NAME_ENTRY, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, NodeMap, Nodes};
 use super::options::{Embed, Options, Processor, on_stack};
-use super::value::{Map, has, has_scheme, is_blank, is_empty_map, is_keyword, items, single};
+use super::value::{
+    MAP_ENTRY, Map, has, has_scheme, is_blank, is_empty_map, is_keyword, items, names_size, single,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -65,9 +67,10 @@ impl Processor<'_> {
         let initial = Rc::new(Context::new(self.opts.base.clone()));
         let expanded_frame = self.expand_document(&initial, frame, base_url, true)?;
         let context = self.process_context(&initial, local, base_url, Scope::LOCAL)?;
-        let one_graph = map
-            .keys()
-            .any(|k| context.expand_vocab(k).as_deref() == Some("@graph"));
+        let mut one_graph = false;
+        for key in map.keys() {
+            one_graph |= self.expand_vocab(&context, key)?.as_deref() == Some("@graph");
+        }
 
         let mut nodes = NodeMap::new(self, expanded)?;
         // the merged graph of a document with one graph is that graph
@@ -84,7 +87,7 @@ impl Processor<'_> {
             around: Vec::new(),
             referrers: FxHashMap::default(),
         };
-        let subjects = framer.subjects(graph);
+        let subjects = framer.subjects(graph)?;
         let at = At {
             graph,
             embedded: false,
@@ -120,11 +123,13 @@ impl Processor<'_> {
 }
 
 impl<'g> Framer<'g, '_> {
-    fn subjects(&self, graph: &str) -> Vec<&'g str> {
-        self.graphs
-            .get(graph)
-            .map(|nodes| nodes.keys().map(String::as_str).collect())
-            .unwrap_or_default()
+    fn subjects(&self, graph: &str) -> Result<Vec<&'g str>> {
+        let Some(nodes) = self.graphs.get(graph) else {
+            return Ok(Vec::new());
+        };
+        self.p
+            .charge_bytes((nodes.len() * size_of::<&str>()) as u64)?;
+        Ok(nodes.keys().map(String::as_str).collect())
     }
 
     /// The framing algorithm: append the subjects that match `frame` to `out`.
@@ -173,16 +178,16 @@ impl<'g> Framer<'g, '_> {
         if !at.embedded && before {
             return Ok(());
         }
-        p.charge_bytes(id.len() as u64)?;
+        // the output, and the frame of what the frame does not name
+        p.charge_map(node.len() + 1, id.len() + NAME_ENTRY)?;
+        p.charge_map(3, 0)?;
         let mut output = single("@id", id.into());
         let reference = at.embedded
             && (flags.embed == Embed::Never
                 || (flags.embed == Embed::Once && before)
                 || self.around.contains(&key));
         if reference {
-            let output = Value::Object(output);
-            p.charge(&output)?;
-            out.push(output);
+            out.push(Value::Object(output));
             return Ok(());
         }
         self.embedded.insert(key);
@@ -202,7 +207,7 @@ impl<'g> Framer<'g, '_> {
                     top: false,
                 };
                 let mut nodes = Vec::new();
-                self.frame(at, &self.subjects(name), &subframe, &mut nodes)?;
+                self.frame(at, &self.subjects(name)?, &subframe, &mut nodes)?;
                 insert_values(&mut output, "@graph", nodes);
             }
         }
@@ -257,6 +262,7 @@ impl<'g> Framer<'g, '_> {
                             }
                         }
                     }
+                    p.charge_map(1, "@list".len())?;
                     result.push(Value::Object(single("@list", Value::Array(framed))));
                 } else if let Some(id) = self.reference(value) {
                     let subframe = match subframes {
@@ -274,12 +280,14 @@ impl<'g> Framer<'g, '_> {
                     result.push(value.clone());
                 }
             }
+            p.charge_bytes(property.len() as u64)?;
             insert_values(&mut output, property, result);
         }
 
         self.add_defaults(frame, &mut output)?;
 
         if let Some(Value::Object(reverse)) = frame.get("@reverse") {
+            p.charge_map(reverse.len(), names_size(reverse))?;
             let mut framed = Map::new();
             for (property, subframes) in reverse {
                 let referrers = self.referrers(at.graph, property)?;
@@ -295,9 +303,7 @@ impl<'g> Framer<'g, '_> {
             }
         }
         self.around.pop();
-        let output = Value::Object(output);
-        p.charge(&output)?;
-        out.push(output);
+        out.push(Value::Object(output));
         Ok(())
     }
 
@@ -318,6 +324,9 @@ impl<'g> Framer<'g, '_> {
             if omit {
                 continue;
             }
+            self.p
+                .charge_map(1, MAP_ENTRY + property.len() + "@null".len())?;
+            self.p.charge_array(1)?;
             let preserve = match default {
                 Some(d) => {
                     self.p.charge_deep(d)?;
@@ -341,6 +350,7 @@ impl<'g> Framer<'g, '_> {
     }
 
     fn referrers(&mut self, graph: &'g str, property: &str) -> Result<Referrers<'g>> {
+        self.p.charge_bytes(property.len() as u64)?;
         let key = (graph, property.to_string());
         if let Some(r) = self.referrers.get(&key) {
             return Ok(r.clone());
@@ -354,6 +364,7 @@ impl<'g> Framer<'g, '_> {
             self.p.step(1)?;
             for value in items(values) {
                 if let Some(id) = self.reference(value) {
+                    self.p.charge_bytes(NAME_ENTRY as u64)?;
                     referrers.entry(id).or_default().push(source);
                 }
             }
@@ -594,6 +605,7 @@ impl Processor<'_> {
                     if key == "@id" || key == "@type" {
                         for id in items(value).iter().filter_map(Value::as_str) {
                             if is_blank(id) {
+                                self.charge_bytes((NAME_ENTRY + id.len()) as u64)?;
                                 *uses.entry(id.to_string()).or_default() += 1;
                             }
                         }
@@ -608,6 +620,7 @@ impl Processor<'_> {
                     .and_then(Value::as_str)
                     .filter(|t| is_blank(t))
                 {
+                    self.charge_bytes((NAME_ENTRY + ty.len()) as u64)?;
                     *uses.entry(ty.to_string()).or_default() += 1;
                 }
                 Ok(())
@@ -662,6 +675,7 @@ impl Processor<'_> {
     fn clean_entry(&self, value: Value, uses: &FxHashMap<String, usize>) -> Result<Value> {
         match value {
             Value::Array(a) => {
+                self.charge_array(a.len())?;
                 let mut out = Vec::with_capacity(a.len());
                 for v in a {
                     self.clean(v, uses, &mut out)?;

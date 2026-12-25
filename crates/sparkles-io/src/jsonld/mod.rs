@@ -224,7 +224,7 @@ impl Processor<'_> {
     }
 
     fn flatten_document(&self, expanded: Vec<Value>, context: Option<&Value>) -> Result<Value> {
-        let flattened = NodeMap::new(self, expanded)?.flatten();
+        let flattened = NodeMap::new(self, expanded)?.flatten(self)?;
         match context {
             Some(context) => self.compact_document(&flattened, context, true),
             None => Ok(Value::Array(flattened)),

@@ -176,22 +176,41 @@ pub(super) fn map_entry<'a>(map: &'a mut Map, key: &str) -> &'a mut Map {
 /// The entries that a node of a map has room for, and the memory of that node. Even a map
 /// of one entry takes a whole node.
 const MAP_NODE_ENTRIES: usize = 11;
-pub(super) const MAP_NODE: usize =
-    MAP_NODE_ENTRIES * (size_of::<String>() + size_of::<Value>()) + 16;
+const MAP_NODE: usize = MAP_NODE_ENTRIES * (size_of::<String>() + size_of::<Value>()) + 16;
+
+/// What one more entry takes in a map whose nodes are half full.
+pub(super) const MAP_ENTRY: usize = 2 * (size_of::<String>() + size_of::<Value>());
+
+/// The memory of the nodes of a map, without what its names and values hold.
+pub(super) fn map_size(entries: usize) -> usize {
+    let nodes = match entries {
+        0 => 0,
+        1..=MAP_NODE_ENTRIES => 1,
+        // the nodes of a larger map are half full at the least
+        n => n.div_ceil(MAP_NODE_ENTRIES / 2),
+    };
+    nodes * MAP_NODE
+}
+
+/// The bytes of the names of a map.
+pub(super) fn names_size(map: &Map) -> usize {
+    map.keys().map(String::len).sum()
+}
+
+/// How many arrays and maps a value nests, with itself.
+pub(super) fn containers(value: &Value) -> usize {
+    match value {
+        Value::Array(a) => 1 + on_stack(|| a.iter().map(containers).max().unwrap_or(0)),
+        Value::Object(m) => 1 + on_stack(|| m.values().map(containers).max().unwrap_or(0)),
+        _ => 0,
+    }
+}
 
 /// An estimate of the memory of a value without the values in it.
 pub(super) fn shallow_size(value: &Value) -> u64 {
     let own = match value {
         Value::String(s) => s.len(),
-        Value::Object(m) => {
-            // the nodes of a larger map are half full at the least
-            let nodes = match m.len() {
-                0 => 0,
-                1..=MAP_NODE_ENTRIES => 1,
-                n => n.div_ceil(MAP_NODE_ENTRIES / 2),
-            };
-            m.keys().map(String::len).sum::<usize>() + nodes * MAP_NODE
-        }
+        Value::Object(m) => map_size(m.len()) + names_size(m),
         _ => 0,
     };
     (own + size_of::<Value>()) as u64
