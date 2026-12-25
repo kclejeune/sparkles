@@ -346,7 +346,10 @@ triple pattern or a `VALUES` join matches RDF terms, which would miss `34.0` for
 `34`. The compiler therefore uses term matching only for `xsd:string` values, where both
 notions agree. For any other value it binds the property to a variable and filters with
 `=`. A join of a property with a numeric `UNWIND` column first joins on a key that equal
-values always share, and then applies `=`, so it does not become a cross product.
+values always share, and then applies `=`, so it does not become a cross product. SPARQL
+compares an integer or a decimal with an `xsd:float` as floats, so the integer `16777217`
+equals the float `16777216`. A property with `xsd:float` values therefore has a second key
+at that precision.
 
 `DISTINCT`, grouping keys and `UNION` compare values as RDF terms, as SPARQL does. Where
 Cypher's equivalence and RDF term identity differ, as they can for numerically equal
@@ -714,6 +717,10 @@ solution table by id and builds what the algebra cannot.
 
 The shaper's reads go through the same snapshot and graph view as the query, and they
 count toward the `rows-produced` budget.
+
+A query opens as a cursor. Each pull returns a batch of typed values, and the shaper reads
+only the nodes, relationships and properties of that batch. It reserves memory on the
+request's account before it builds them, and the memory returns when the batch is dropped.
 
 ### 6.4 Statistics-driven choices
 
@@ -1364,7 +1371,13 @@ Phase 1 is built, except for its benchmark set. Phases 2 and 3 are not built.
 - `Dataset::cypher()` of the facade, `/{ds}/cypher`, `/$/cypher/{ds}` and `sparkles cypher`
   run queries, behind the default-on feature `cypher`.
 - The acceptance examples of §14 are tests of `crates/sparkles-cypher`, of the HTTP routes
-  and of the command line. `mise run test:tck` runs the TCK's read scenarios.
+  and of the command line. `mise run test:tck` runs the TCK's read scenarios. It fails when
+  the suite cannot be fetched, and an exclusion excuses only the kind of failure that its
+  reason explains.
+- `Prepared::open` returns the cursor of typed rows that
+  [F29 §10](F29-bolt-protocol/SPEC.md#10-implementation-shape) needs, and
+  `Dataset::cypher().cursor` opens one at the head. The HTTP route and the command line
+  write their formats from the same cursor.
 
 **Differences from the design.**
 
@@ -1376,6 +1389,9 @@ Phase 1 is built, except for its benchmark set. Phases 2 and 3 are not built.
 - `labels(n)` and `keys(n)` work outside the final `RETURN`, as lists that `spk:collect`
   builds.
 - The TCK harness gives a reifier only to the relationships that need one (§12).
+- A path inside a collected list is a plain list of nodes and relationships.
+- An answer in a SPARQL result format has its notifications after the rows on the command
+  line, since the shaper reports some of them while it reads the batches.
 - Replicas do not follow `cypher.json`.
 
 **Not recorded.** The counts of the TCK run and the measurements of §11 are open under item
