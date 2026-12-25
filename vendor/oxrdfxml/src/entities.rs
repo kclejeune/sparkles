@@ -80,18 +80,21 @@ impl Budget {
 
     /// Reserves `bytes` for `fragment` if the total stays within `limit`.
     fn reserve(&self, fragment: usize, bytes: usize, limit: usize) -> bool {
-        let reserved = self
-            .total
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                total.checked_add(bytes).filter(|total| *total <= limit)
-            })
-            .is_ok();
-        if reserved {
-            self.spent[fragment].fetch_add(bytes, Ordering::Relaxed);
-        } else {
-            self.over.store(true, Ordering::Relaxed);
+        let mut total = self.total();
+        while let Some(sum) = total.checked_add(bytes).filter(|sum| *sum <= limit) {
+            match self
+                .total
+                .compare_exchange_weak(total, sum, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.spent[fragment].fetch_add(bytes, Ordering::Relaxed);
+                    return true;
+                }
+                Err(current) => total = current,
+            }
         }
-        reserved
+        self.over.store(true, Ordering::Relaxed);
+        false
     }
 
     /// Takes back what `fragment` and the ones after it have reserved.

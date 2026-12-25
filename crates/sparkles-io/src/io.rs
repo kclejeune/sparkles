@@ -1976,8 +1976,10 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         stop_from.store(0, Ordering::Relaxed);
         e
     };
-    // the prefixes a piece ends with, or `None` for a piece that was stopped, or refused
-    // while the document was over the entity budget
+    // the first piece that failed while the document was over the entity budget, and its
+    // sink, which can stop the search for the first error
+    let refused: Mutex<Option<(usize, S)>> = Mutex::new(None);
+    // the prefixes a piece ends with, or `None` for a piece that was stopped or refused
     type Parsed = Option<BTreeMap<String, String>>;
     let parse = |i: usize| -> std::result::Result<Parsed, E> {
         let stopped = || stop_from.load(Ordering::Relaxed) <= i;
@@ -2012,6 +2014,12 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                 Err(e) => {
                     stop_from.fetch_min(i + 1, Ordering::Relaxed);
                     if pieces.is_over_budget() {
+                        let mut first = refused.lock();
+                        if first.as_ref().is_none_or(|(j, _)| i < *j) {
+                            let later = first.replace((i, sink));
+                            drop(first);
+                            drop(later);
+                        }
                         return Ok(None);
                     }
                     return Err(rdfxml_error(src, e));
@@ -2034,15 +2042,16 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     };
     let parsed: Vec<_> = (0..pieces.len()).into_par_iter().map(parse).collect();
     let sink_failed = stop_from.load(Ordering::Relaxed) == 0;
+    let mut refused = refused.into_inner().filter(|_| !sink_failed);
     let mut prefixes = BTreeMap::new();
-    for (i, piece) in parsed.into_iter().enumerate() {
-        match piece? {
-            Some(last) => prefixes = last,
-            // a later piece comes with the error of the sink, which this returns
-            None if sink_failed => {}
-            // a stopped piece comes after an error, so this one met the entity budget
-            None => return Err(first_rdfxml_error(src, pieces, i, make_sink())),
+    for piece in parsed {
+        if let Some(last) = piece? {
+            prefixes = last;
+        } else if let Some((i, sink)) = refused.take() {
+            // the pieces before the first refused one are complete, so this is that one
+            return Err(first_rdfxml_error(src, pieces, i, sink));
         }
+        // otherwise a later piece comes with the error of the sink, which this returns
     }
     Ok(prefixes)
 }
@@ -2051,9 +2060,9 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
 /// pieces before the one at `from` are complete.
 ///
 /// The budget may have gone to later pieces, so the rest is parsed again in order, with
-/// the budget that the complete pieces left. The sinks of the first parse are gone, and
-/// the triples of this one are dropped at once, so what they expand is not held twice.
-/// `sink` gets no quad, but it can stop the parse.
+/// the budget that the complete pieces left, and the triples are dropped at once. `sink` is
+/// the one of the piece at `from`, the only sink that is left. It gets no more quads, but it
+/// can stop the parse.
 fn first_rdfxml_error<E: FromIoError, S: QuadSink<E>>(
     src: &SourceRef<'_>,
     pieces: &rdfxml_split::Pieces<'_>,

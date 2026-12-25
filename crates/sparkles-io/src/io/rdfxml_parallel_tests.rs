@@ -329,22 +329,28 @@ fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
         let want = parse(&whole(&doc), 1).unwrap_err().to_string();
         assert!(want.contains(message), "{want}");
         let (handed, before) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let sinks = AtomicUsize::new(0);
         let (done, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
         let src = source(&doc);
         let got = pool
             .install(|| {
-                parse_source(&src, 2, || Ordered {
-                    handed: &handed,
-                    done: done.clone(),
-                    wait: &wait,
-                    before: &before,
-                    first: false,
-                    quads: 0,
+                parse_source(&src, 2, || {
+                    sinks.fetch_add(1, Ordering::Relaxed);
+                    Ordered {
+                        handed: &handed,
+                        done: done.clone(),
+                        wait: &wait,
+                        before: &before,
+                        first: false,
+                        quads: 0,
+                    }
                 })
             })
             .unwrap_err();
         assert_eq!(got.to_string(), want);
+        // one for each piece, and none for the search for the first error
+        assert_eq!(sinks.into_inner(), 2);
         // the second piece had handed on what it could before the first one went on
         let before = before.into_inner();
         assert!(before >= second, "{before} quads, not {second}");
@@ -354,11 +360,13 @@ fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
     }
 }
 
+/// The search asks the sink of the refused piece, which has got quads, and makes no other.
 #[test]
 fn a_sink_can_stop_the_search_for_the_first_error() {
-    struct Stop;
+    struct Stop(usize);
     impl QuadSink for Stop {
         fn quad(&mut self, _: Quad) -> Result<()> {
+            self.0 += 1;
             Ok(())
         }
 
@@ -367,11 +375,27 @@ fn a_sink_can_stop_the_search_for_the_first_error() {
         }
 
         fn poll(&mut self) -> Result<()> {
+            assert!(self.0 > 0, "a sink of the first parse");
             Err(Error::RdfParse("the sink stopped".into()))
         }
     }
-    let e = parse_source(&source(&expanding(MOST + 1)), 4, || Stop).unwrap_err();
+    // one thread takes the pieces in order, so all of them start and the last is refused
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let src = source(&expanding(MOST + 1));
+    let sinks = AtomicUsize::new(0);
+    let e = pool
+        .install(|| {
+            parse_source(&src, 4, || {
+                sinks.fetch_add(1, Ordering::Relaxed);
+                Stop(0)
+            })
+        })
+        .unwrap_err();
     assert!(e.to_string().contains("the sink stopped"), "{e}");
+    assert_eq!(sinks.into_inner(), 4);
 }
 
 #[test]
