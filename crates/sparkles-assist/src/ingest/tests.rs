@@ -671,6 +671,7 @@ async fn a56_conversion_is_deterministic() {
         max_input: super::convert::MAX_INPUT_BYTES,
         max_text: super::convert::MAX_TEXT_BYTES,
         deadline: std::time::Instant::now() + Duration::from_secs(30),
+        cancel: Default::default(),
         pdf: Arc::default(),
         max_images: 0,
     };
@@ -707,6 +708,7 @@ fn ocr_without_models_fails() {
         max_input: super::convert::MAX_INPUT_BYTES,
         max_text: super::convert::MAX_TEXT_BYTES,
         deadline: std::time::Instant::now() + Duration::from_secs(30),
+        cancel: Default::default(),
         pdf: Arc::new(rt),
         max_images: 0,
     };
@@ -754,6 +756,7 @@ fn ocr_in_process_keeps_a_failed_onnx_runtime_load() {
             max_input: super::convert::MAX_INPUT_BYTES,
             max_text: super::convert::MAX_TEXT_BYTES,
             deadline: std::time::Instant::now() + Duration::from_secs(30),
+            cancel: Default::default(),
             pdf: Arc::new(super::PdfRuntime::new(1, args.config())),
             max_images: 0,
         };

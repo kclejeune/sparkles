@@ -142,6 +142,7 @@ pub fn workbook(
         max_input: super::convert::MAX_INPUT_BYTES,
         max_text: super::convert::MAX_TEXT_BYTES,
         deadline: ctx.deadline,
+        cancel: ctx.cancel.clone(),
         pdf: ctx.pdf.clone(),
         max_images: 0,
     };

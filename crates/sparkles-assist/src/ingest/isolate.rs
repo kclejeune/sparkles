@@ -400,6 +400,7 @@ pub fn probe(iso: &Isolation) -> Result<(), String> {
         max_input: 0,
         max_text: 0,
         deadline: Instant::now() + Duration::from_secs(10),
+        cancel: Default::default(),
         pdf: Default::default(),
         max_images: 0,
     };
@@ -683,6 +684,7 @@ pub fn child_main(args: Vec<OsString>) -> i32 {
         max_input,
         max_text: num("max_text"),
         deadline,
+        cancel: Default::default(),
         pdf: std::sync::Arc::new(super::PdfRuntime::new(1, ocr)),
         max_images: num("max_images"),
     };
@@ -1022,6 +1024,7 @@ mod tests {
             max_input: 1 << 20,
             max_text: 1000,
             deadline: Instant::now() + deadline,
+            cancel: Default::default(),
             pdf: std::sync::Arc::new(rt),
             max_images: 0,
         }

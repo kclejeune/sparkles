@@ -17388,6 +17388,9 @@ server kills at the task's deadline. A conversion that overruns the deadline fai
 fails with `conversion-failed` and status 422. When the child cannot start with its
 limits, conversions fail with `conversion-failed` and status 500, and the message names
 the reason.
+An HTML page is converted in the server process, which stops at the task's deadline with
+`conversion-timeout`, at a cancel, and with `too-large` before it writes a text past the
+size limit, such as a table whose padded rows are far larger than its markup.
 A build without `pdf` refuses a PDF with `unsupported-format`, and a build without
 `office` refuses the Office formats the same way. A damaged Office file fails with
 `conversion-failed`. A password-protected file or an old binary one, such as `.doc`,

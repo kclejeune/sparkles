@@ -11,6 +11,54 @@
 
 use std::collections::HashMap;
 
+/// Why a conversion stopped before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// the deadline passed
+    Timeout,
+    Cancelled,
+    /// the Markdown would exceed its limit
+    TooLarge,
+}
+
+/// The work between two looks at the clock and the cancel flag, in bytes read or
+/// written.
+const CHECK_EVERY: usize = 1 << 16;
+/// What a token costs besides its bytes.
+const TOKEN_COST: usize = 64;
+
+/// The limits of one conversion.
+struct Work<'a> {
+    check: &'a dyn Fn() -> Result<(), Stop>,
+    /// the most bytes of Markdown to write
+    max: usize,
+    /// work left before the next check
+    left: usize,
+}
+
+impl Work<'_> {
+    /// Account for one step that reads or writes `bytes`. The throttle is in here, so
+    /// loops call this for every token, row or block.
+    fn step(&mut self, bytes: usize) -> Result<(), Stop> {
+        match self.left.checked_sub(bytes.saturating_add(TOKEN_COST)) {
+            Some(left) => self.left = left,
+            None => {
+                self.left = CHECK_EVERY;
+                (self.check)()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse Markdown of `bytes` in all, before it is written.
+    fn fits(&self, bytes: usize) -> Result<(), Stop> {
+        if bytes > self.max {
+            return Err(Stop::TooLarge);
+        }
+        Ok(())
+    }
+}
+
 /// Elements whose content is never text.
 const SKIP: &[&str] = &[
     "script", "style", "noscript", "template", "svg", "math", "canvas", "iframe", "object", "head",
@@ -54,13 +102,26 @@ enum Token {
     Text(String),
 }
 
+impl Token {
+    /// The work of reading this token again, for [`Work::step`]: the bytes of a text, and
+    /// for a tag its attributes, which [`hidden`] looks through.
+    fn cost(&self) -> usize {
+        match self {
+            Token::Text(s) => s.len(),
+            Token::Open { attrs, .. } => attrs.len().saturating_mul(TOKEN_COST),
+            Token::Close(_) => 0,
+        }
+    }
+}
+
 /// The tokens of `html`: tags with lower-case names, text with its entities decoded.
 /// Comments, doctypes and processing instructions are dropped, and the content of raw
 /// text elements (`script`, `style`) is one text token.
-fn tokens(html: &str) -> Vec<Token> {
+fn tokens(html: &str, work: &mut Work) -> Result<Vec<Token>, Stop> {
     let mut out = Vec::new();
     let b = html.as_bytes();
     let mut i = 0;
+    let mut read = 0;
     let mut text = String::new();
     let flush = |text: &mut String, out: &mut Vec<Token>| {
         if !text.is_empty() {
@@ -69,6 +130,8 @@ fn tokens(html: &str) -> Vec<Token> {
         }
     };
     while i < b.len() {
+        work.step(i - read)?;
+        read = i;
         if b[i] != b'<' {
             let next = html[i..].find('<').map_or(b.len(), |n| i + n);
             text.push_str(&html[i..next]);
@@ -116,9 +179,7 @@ fn tokens(html: &str) -> Vec<Token> {
         });
         // raw text elements end at their own end tag only
         if matches!(name.as_str(), "script" | "style" | "textarea" | "title") && !closed {
-            let lower = html[i..].to_ascii_lowercase();
-            let end_tag = format!("</{name}");
-            let n = lower.find(&end_tag).unwrap_or(lower.len());
+            let n = raw_text_len(&html[i..], &name);
             let raw = &html[i..i + n];
             if !raw.is_empty() {
                 out.push(Token::Text(if name == "title" || name == "textarea" {
@@ -135,7 +196,20 @@ fn tokens(html: &str) -> Vec<Token> {
         }
     }
     flush(&mut text, &mut out);
-    out
+    Ok(out)
+}
+
+/// The length of the raw text that `s` starts with, up to the end tag of `name` in any
+/// case, or all of `s` without one.
+fn raw_text_len(s: &str, name: &str) -> usize {
+    s.match_indices("</")
+        .map(|(at, _)| at)
+        .find(|at| {
+            s.as_bytes()[at + 2..]
+                .get(..name.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+        })
+        .unwrap_or(s.len())
 }
 
 /// The position of the `>` that ends a tag, skipping quoted attribute values.
@@ -310,7 +384,8 @@ struct List {
     next: u32,
 }
 
-struct Writer {
+struct Writer<'a> {
+    work: Work<'a>,
     out: String,
     /// text of the current block, before it is written
     line: String,
@@ -325,7 +400,7 @@ struct Writer {
     links: Vec<(String, usize)>,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn text(&mut self, t: &str) {
         if let Some(c) = &mut self.cell {
             push_inline(c, t);
@@ -339,7 +414,7 @@ impl Writer {
     }
 
     /// Write the current block, if any, with the quote's prefix.
-    fn end_block(&mut self) {
+    fn end_block(&mut self) -> Result<(), Stop> {
         // inside a list, blocks are tight and keep the item's indentation
         let in_list = !self.lists.is_empty() && self.pre == 0;
         let text = if self.pre > 0 {
@@ -355,8 +430,19 @@ impl Writer {
             t
         };
         if text.trim().is_empty() {
-            return;
+            return Ok(());
         }
+        // every line repeats the prefix, and every line but the first the indentation
+        let lines = text.lines().count();
+        let mut size = text
+            .trim_end()
+            .len()
+            .saturating_add(lines.saturating_mul(2 * self.quote));
+        if !self.lists.is_empty() {
+            size = size.saturating_add((lines - 1).saturating_mul(2 * self.lists.len()));
+        }
+        self.work.fits(self.out.len().saturating_add(size))?;
+        self.work.step(size)?;
         let prefix = "> ".repeat(self.quote);
         let indent = "  ".repeat(self.lists.len().saturating_sub(1));
         if in_list {
@@ -382,12 +468,13 @@ impl Writer {
             self.out.push_str(l);
         }
         self.out.push_str(if in_list { "\n" } else { "\n\n" });
+        Ok(())
     }
 
     /// A list item's first line goes right after the previous item, without a blank
     /// line.
-    fn item(&mut self) {
-        self.end_block();
+    fn item(&mut self) -> Result<(), Stop> {
+        self.end_block()?;
         let depth = self.lists.len().saturating_sub(1);
         let marker = match self.lists.last_mut() {
             Some(l) if l.ordered => {
@@ -398,6 +485,7 @@ impl Writer {
             _ => "- ".to_string(),
         };
         self.line = format!("{}{marker}", "  ".repeat(depth));
+        Ok(())
     }
 }
 
@@ -416,10 +504,11 @@ fn push_inline(s: &mut String, t: &str) {
 
 /// For each token that opens an element, the index of its end tag, or the number of tokens
 /// when it has none.
-fn end_tags(toks: &[Token]) -> Vec<usize> {
+fn end_tags(toks: &[Token], work: &mut Work) -> Result<Vec<usize>, Stop> {
     let mut ends = vec![toks.len(); toks.len()];
     let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, t) in toks.iter().enumerate() {
+        work.step(0)?;
         match t {
             Token::Open {
                 name,
@@ -434,7 +523,7 @@ fn end_tags(toks: &[Token]) -> Vec<usize> {
             _ => {}
         }
     }
-    ends
+    Ok(ends)
 }
 
 /// Whether an element is marked as not shown, or as navigation.
@@ -460,22 +549,23 @@ fn dropped(t: &Token) -> bool {
 }
 
 /// The text of the first `<title>` that has any.
-fn title(toks: &[Token]) -> Option<String> {
+fn title(toks: &[Token], work: &mut Work) -> Result<Option<String>, Stop> {
     let mut in_title = false;
     for t in toks {
+        work.step(if in_title { t.cost() } else { 0 })?;
         match t {
             Token::Open { name, .. } if name == "title" => in_title = true,
             Token::Close(name) if name == "title" => in_title = false,
             Token::Text(s) if in_title => {
                 let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !s.is_empty() {
-                    return Some(s);
+                    return Ok(Some(s));
                 }
             }
             _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
 /// The tokens of the main content: those of the first `<main>` or `<article>` that is
@@ -486,9 +576,13 @@ fn title(toks: &[Token]) -> Option<String> {
 /// The end tags of `<head>` and `<p>` may be omitted, and a `<main>` or `<article>` then
 /// ends the element. A page may also wrap its whole body in a `<form>`. Any other element
 /// without an end tag leaves out the rest of the page.
-fn content(toks: &[Token], ends: &[usize]) -> (usize, usize) {
+fn content(toks: &[Token], ends: &[usize], work: &mut Work) -> Result<(usize, usize), Stop> {
     let mut i = 0;
     while i < toks.len() {
+        work.step(match &toks[i] {
+            Token::Text(_) => 0,
+            t => t.cost(),
+        })?;
         if let Token::Open {
             name,
             attrs,
@@ -502,21 +596,45 @@ fn content(toks: &[Token], ends: &[usize]) -> (usize, usize) {
                     i = ends[i];
                 }
             } else if name == "main" || name == "article" {
-                return (i + 1, ends[i]);
+                return Ok((i + 1, ends[i]));
             }
         }
         i += 1;
     }
-    (0, toks.len())
+    Ok((0, toks.len()))
 }
 
-/// Convert a page to Markdown.
-pub fn to_markdown(html: &str) -> Page {
-    let toks = tokens(html);
-    let ends = end_tags(&toks);
-    let title = title(&toks);
-    let range = content(&toks, &ends);
+/// Convert a page to Markdown of at most `max` bytes. `check` says when to stop, because
+/// of a deadline or a cancel. It is called at the start and then after every
+/// [`CHECK_EVERY`] bytes of work.
+pub fn to_markdown(
+    html: &str,
+    max: usize,
+    check: &dyn Fn() -> Result<(), Stop>,
+) -> Result<Page, Stop> {
+    check()?;
+    let mut work = Work {
+        check,
+        max,
+        left: CHECK_EVERY,
+    };
+    let toks = tokens(html, &mut work)?;
+    let ends = end_tags(&toks, &mut work)?;
+    let title = title(&toks, &mut work)?;
+    let range = content(&toks, &ends, &mut work)?;
+    render(&toks, &ends, range, title, work)
+}
+
+/// The Markdown of the tokens in `range`.
+fn render(
+    toks: &[Token],
+    ends: &[usize],
+    range: (usize, usize),
+    title: Option<String>,
+    work: Work,
+) -> Result<Page, Stop> {
     let mut w = Writer {
+        work,
         out: String::new(),
         line: String::new(),
         quote: 0,
@@ -529,6 +647,7 @@ pub fn to_markdown(html: &str) -> Page {
     let mut i = range.0;
     while i < range.1 {
         let t = &toks[i];
+        w.work.step(t.cost())?;
         if dropped(t) {
             i = ends[i] + 1;
             continue;
@@ -540,7 +659,7 @@ pub fn to_markdown(html: &str) -> Page {
                 let n = name.as_str();
                 match n {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        w.end_block();
+                        w.end_block()?;
                         let level = (n.as_bytes()[1] - b'0') as usize;
                         w.line = format!("{} ", "#".repeat(level));
                     }
@@ -552,12 +671,12 @@ pub fn to_markdown(html: &str) -> Page {
                         }
                     }
                     "hr" => {
-                        w.end_block();
+                        w.end_block()?;
                         w.line = "---".into();
-                        w.end_block();
+                        w.end_block()?;
                     }
                     "pre" => {
-                        w.end_block();
+                        w.end_block()?;
                         w.pre += 1;
                         w.line = "```\n".into();
                     }
@@ -565,11 +684,11 @@ pub fn to_markdown(html: &str) -> Page {
                     "strong" | "b" => w.text("**"),
                     "em" | "i" => w.text("*"),
                     "blockquote" => {
-                        w.end_block();
+                        w.end_block()?;
                         w.quote += 1;
                     }
                     "ul" | "ol" => {
-                        w.end_block();
+                        w.end_block()?;
                         let start = attrs
                             .iter()
                             .find(|(k, _)| k == "start")
@@ -580,9 +699,9 @@ pub fn to_markdown(html: &str) -> Page {
                             next: start,
                         });
                     }
-                    "li" => w.item(),
+                    "li" => w.item()?,
                     "table" => {
-                        w.end_block();
+                        w.end_block()?;
                         w.table = Some(Vec::new());
                     }
                     "tr" => {
@@ -611,29 +730,31 @@ pub fn to_markdown(html: &str) -> Page {
                             w.text(&format!("[{}]", alt.trim()));
                         }
                     }
-                    _ if BLOCK.contains(&n) => w.end_block(),
+                    _ if BLOCK.contains(&n) => w.end_block()?,
                     _ => {}
                 }
             }
             Token::Close(name) => match name.as_str() {
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "dt" | "dd" => w.end_block(),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "dt" | "dd" => {
+                    w.end_block()?
+                }
                 "pre" if w.pre > 0 => {
                     if !w.line.ends_with('\n') {
                         w.line.push('\n');
                     }
                     w.line.push_str("```");
-                    w.end_block();
+                    w.end_block()?;
                     w.pre -= 1;
                 }
                 "code" if w.pre == 0 => w.text("`"),
                 "strong" | "b" => w.text("**"),
                 "em" | "i" => w.text("*"),
                 "blockquote" => {
-                    w.end_block();
+                    w.end_block()?;
                     w.quote = w.quote.saturating_sub(1);
                 }
                 "ul" | "ol" => {
-                    w.end_block();
+                    w.end_block()?;
                     w.lists.pop();
                     if w.lists.is_empty() && w.out.ends_with('\n') && !w.out.ends_with("\n\n") {
                         w.out.push('\n');
@@ -652,8 +773,17 @@ pub fn to_markdown(html: &str) -> Page {
                             rows.into_iter().filter(|r| !r.is_empty()).collect();
                         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
                         if width > 0 {
+                            // every row is padded to the widest one, so a small table
+                            // can be a long text: `| a | b |` and `| --- | --- |`
+                            let text: usize = rows.iter().flatten().map(String::len).sum();
+                            let size = rows
+                                .len()
+                                .saturating_mul(3 * width + 2)
+                                .saturating_add(text + 6 * width + 1);
+                            w.work.fits(w.out.len().saturating_add(size))?;
                             let mut md = String::new();
                             for (i, r) in rows.iter().enumerate() {
+                                w.work.step(3 * width)?;
                                 let mut cells = r.clone();
                                 cells.resize(width, String::new());
                                 md.push_str(&format!("| {} |\n", cells.join(" | ")));
@@ -664,7 +794,7 @@ pub fn to_markdown(html: &str) -> Page {
                             w.line = md.trim_end().to_string();
                             let pre = w.pre;
                             w.pre = 1;
-                            w.end_block();
+                            w.end_block()?;
                             w.pre = pre;
                         }
                     }
@@ -681,6 +811,8 @@ pub fn to_markdown(html: &str) -> Page {
                             && !href.to_ascii_lowercase().starts_with("javascript:")
                             && at <= target.len();
                         if keep {
+                            // nested links copy the same text once per link
+                            w.work.step(target.len() - at)?;
                             let text = target[at..].trim().to_string();
                             if !text.is_empty() && text != href {
                                 target.truncate(at);
@@ -689,26 +821,200 @@ pub fn to_markdown(html: &str) -> Page {
                         }
                     }
                 }
-                n if BLOCK.contains(&n) => w.end_block(),
+                n if BLOCK.contains(&n) => w.end_block()?,
                 _ => {}
             },
         }
     }
-    w.end_block();
+    w.end_block()?;
     let markdown = w.out.trim_end().to_string();
-    Page {
+    Ok(Page {
         markdown: if markdown.is_empty() {
             markdown
         } else {
             markdown + "\n"
         },
         title,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    fn to_markdown(html: &str) -> Page {
+        super::to_markdown(html, usize::MAX, &|| Ok(())).unwrap()
+    }
+
+    /// [`super::to_markdown`] with the number of checks it made, where the check at
+    /// `stop_at` cancels.
+    fn counted(html: &str, max: usize, stop_at: usize) -> (Result<Page, Stop>, usize) {
+        let calls = Cell::new(0);
+        let page = super::to_markdown(html, max, &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == stop_at {
+                return Err(Stop::Cancelled);
+            }
+            Ok(())
+        });
+        (page, calls.get())
+    }
+
+    /// Run one stage of a conversion with a fresh [`Work`], whose check at `stop_at`
+    /// cancels. Returns the stage's result and the number of checks it made.
+    fn stage<T>(
+        stop_at: usize,
+        run: impl FnOnce(Work) -> Result<T, Stop>,
+    ) -> (Result<T, Stop>, usize) {
+        let calls = Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == stop_at {
+                return Err(Stop::Cancelled);
+            }
+            Ok(())
+        };
+        let done = run(Work {
+            check: &check,
+            max: usize::MAX,
+            left: CHECK_EVERY,
+        });
+        (done, calls.get())
+    }
+
+    /// Every loop over a page's tokens checks as it goes and stops at any of its checks,
+    /// also when it only passes over elements that are left out.
+    #[test]
+    fn a_cancel_stops_every_loop() {
+        for (html, count, markdown) in [
+            ("<p>a</p>", 60_000, 20_000 * 3 - 1),
+            ("<nav></nav>", 40_000, 0),
+        ] {
+            let page = html.repeat(20_000);
+            let toks = stage(0, |mut w| tokens(&page, &mut w)).0.unwrap();
+            assert_eq!(toks.len(), count);
+            let ends = stage(0, |mut w| end_tags(&toks, &mut w)).0.unwrap();
+            let all = (0, toks.len());
+            type Run<'a> = &'a dyn Fn(Work) -> Result<(), Stop>;
+            let stages: [(&str, Run); 5] = [
+                ("tokens", &|mut w| tokens(&page, &mut w).map(drop)),
+                ("end_tags", &|mut w| end_tags(&toks, &mut w).map(drop)),
+                ("title", &|mut w| title(&toks, &mut w).map(drop)),
+                ("content", &|mut w| content(&toks, &ends, &mut w).map(drop)),
+                ("render", &|w| render(&toks, &ends, all, None, w).map(drop)),
+            ];
+            // an element that is left out is one step for its two tokens in these stages
+            let least = count / 2 * TOKEN_COST / CHECK_EVERY / 2;
+            let mut sum = 0;
+            for (name, run) in stages {
+                let (done, checks) = stage(0, run);
+                assert_eq!(done, Ok(()), "{name}");
+                assert!(checks >= least, "{name} of {html}: {checks} checks");
+                for stop_at in [1, checks] {
+                    assert_eq!(
+                        stage(stop_at, run),
+                        (Err(Stop::Cancelled), stop_at),
+                        "{name} of {html}"
+                    );
+                }
+                sum += checks;
+            }
+            // a whole conversion runs all of them, with one more check at its start; the
+            // work left over from a stage carries into the next
+            let (done, checks) = counted(&page, usize::MAX, 0);
+            assert_eq!(done.unwrap().markdown.len(), markdown);
+            assert!(checks > sum && checks <= sum + 5, "{checks} checks, {sum}");
+            for stop_at in [1, 2, checks] {
+                let stopped = counted(&page, usize::MAX, stop_at);
+                assert_eq!(stopped, (Err(Stop::Cancelled), stop_at));
+            }
+        }
+    }
+
+    /// One tag with many attributes, or one long title, is checked by its size.
+    #[test]
+    fn large_tokens_are_checked_by_their_size() {
+        let attrs = format!("<p{}>x</p>", " a".repeat(100_000));
+        let toks = stage(0, |mut w| tokens(&attrs, &mut w)).0.unwrap();
+        let ends = stage(0, |mut w| end_tags(&toks, &mut w)).0.unwrap();
+        assert_eq!(stage(0, |mut w| content(&toks, &ends, &mut w)).1, 1);
+        let text = format!("<title>{}</title>", "x".repeat(CHECK_EVERY));
+        let toks = stage(0, |mut w| tokens(&text, &mut w)).0.unwrap();
+        assert_eq!(stage(0, |mut w| title(&toks, &mut w)).1, 1);
+    }
+
+    /// Each closing link copies the text of the links inside it. The checks follow the
+    /// bytes copied, not the number of tokens.
+    #[test]
+    fn nested_links_are_checked_by_their_text() {
+        let links = 500;
+        let text = "x".repeat(CHECK_EVERY);
+        let nested = |a: &str, b: &str| format!("{}{text}{}", a.repeat(links), b.repeat(links));
+        let (_, plain) = counted(&nested("<i>", "</i>"), usize::MAX, 0);
+        let (_, linked) = counted(&nested("<a href=u>", "</a>"), usize::MAX, 0);
+        assert!(plain < 20, "{plain}");
+        assert!(linked >= links, "{linked}");
+    }
+
+    #[test]
+    fn raw_text_ends_at_its_own_end_tag() {
+        for (text, name, len) in [
+            ("var x</SCRIPT>", "script", 5),
+            ("a</b></</script>", "script", 7),
+            ("é</styl</Style >", "style", 8),
+            ("</script>", "script", 0),
+            ("no end </scrip", "script", 14),
+            ("</", "title", 2),
+        ] {
+            assert_eq!(raw_text_len(text, name), len, "{text}");
+        }
+        // each search stops at the first end tag, so many elements are one pass
+        let html = "<script></script>".repeat(300_000);
+        assert_eq!(to_markdown(&html).markdown, "");
+    }
+
+    /// A page at the limit converts, and one byte less refuses it.
+    #[test]
+    fn the_limit_is_exact() {
+        for html in [
+            "<p>one</p><p>two</p>",
+            "<blockquote><blockquote><p>a<br>b<br>c</p></blockquote></blockquote>",
+            "<ul><li>a<ul><li>b<br>c</li></ul></li></ul>",
+            "<p>x</p><table><tr><td>a<td>b</td></tr><tr><td>c</td></tr></table>",
+            "<blockquote><table><tr><td>a</td></tr><tr><td></td></tr></table></blockquote>",
+        ] {
+            let page = to_markdown(html);
+            // the line end after the last block is not counted
+            let len = page.markdown.len() - 1;
+            assert_eq!(counted(html, len, 0).0, Ok(page), "{html}");
+            assert_eq!(counted(html, len - 1, 0).0, Err(Stop::TooLarge), "{html}");
+        }
+    }
+
+    /// Markup whose Markdown would take gigabytes is refused before it is written.
+    #[test]
+    fn small_pages_do_not_expand_without_bound() {
+        let table = format!(
+            "<table><tr>{}</tr>{}</table>",
+            "<td></td>".repeat(300_000),
+            "<tr><td></td></tr>".repeat(100_000)
+        );
+        let quotes = format!(
+            "{}{}",
+            "<blockquote>".repeat(100_000),
+            "<p>x</p>".repeat(100_000)
+        );
+        let breaks = format!(
+            "{}<p>{}</p>",
+            "<blockquote>".repeat(100_000),
+            "x<br>".repeat(100_000)
+        );
+        let lists = "<ul><li>x".repeat(100_000);
+        for html in [table, quotes, breaks, lists] {
+            assert_eq!(counted(&html, 1 << 20, 0).0, Err(Stop::TooLarge));
+        }
+    }
 
     #[test]
     fn main_content_as_markdown() {

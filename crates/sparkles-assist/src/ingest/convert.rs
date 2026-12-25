@@ -9,6 +9,8 @@
 
 use crate::mcp::memory::ingest::normalize;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// The default ceiling of an input document, in bytes (§7.1).
@@ -221,7 +223,7 @@ pub struct PageReason {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refusal {
     /// `unsupported-format`, `too-large`, `not-utf8`, `empty`, `needs-ocr`,
-    /// `conversion-failed`, `conversion-timeout` or `ocr-failed`
+    /// `conversion-failed`, `conversion-timeout`, `ocr-failed` or `cancelled`
     pub code: &'static str,
     pub status: u16,
     pub message: String,
@@ -418,7 +420,7 @@ pub fn page_starts(text: &str) -> Vec<usize> {
 
 /// How to convert.
 #[derive(Clone)]
-// the deadline, the workers and the picture limit serve PDF and Office conversion only
+// the workers and the picture limit serve PDF and Office conversion only
 #[cfg_attr(not(any(feature = "pdf", feature = "office")), allow(dead_code))]
 pub struct Options {
     /// convert what can be read of a PDF that needs OCR, and record the rest
@@ -428,8 +430,10 @@ pub struct Options {
     pub max_text: usize,
     /// when the conversion must end
     pub deadline: Instant,
+    /// set to stop the conversion of an HTML page, which runs in this process
+    pub cancel: Arc<AtomicBool>,
     /// the PDF workers and the OCR configuration of the server
-    pub pdf: std::sync::Arc<super::PdfRuntime>,
+    pub pdf: Arc<super::PdfRuntime>,
     /// how many pictures of an Office document to return for a `describe` model; 0 leaves
     /// their alt text in the text
     #[cfg_attr(not(feature = "office"), allow(dead_code))]
@@ -460,7 +464,7 @@ pub fn convert(bytes: &[u8], format: Format, o: &Options) -> Result<Converted, R
             }
         }
         Format::Html => {
-            let page = super::html::to_markdown(utf8(bytes)?);
+            let page = html(utf8(bytes)?, o)?;
             Converted {
                 text: normalize(&page.markdown),
                 media_type: format.media_type().into(),
@@ -496,6 +500,43 @@ pub fn convert(bytes: &[u8], format: Format, o: &Options) -> Result<Converted, R
         out.page_starts = page_starts(&out.text);
     }
     Ok(out)
+}
+
+/// A bound on how many times shorter normalization can make a text, in bytes. The most
+/// that NFC saves is a factor of 3.5, for the seven bytes of U+1FBE U+0308 U+0301, which
+/// become the two of U+0390.
+const NORMALIZED_SHRINK: usize = 4;
+
+/// A page as Markdown, within the deadline, until the cancel and up to a size that
+/// normalization could still bring under the limit.
+fn html(text: &str, o: &Options) -> Result<super::html::Page, Refusal> {
+    use super::html::Stop;
+    let check = || {
+        if o.cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        if Instant::now() >= o.deadline {
+            return Err(Stop::Timeout);
+        }
+        Ok(())
+    };
+    let max = o.max_text.saturating_mul(NORMALIZED_SHRINK);
+    super::html::to_markdown(text, max, &check).map_err(|stop| match stop {
+        Stop::Cancelled => Refusal::new("cancelled", 503, "the ingestion was cancelled"),
+        Stop::Timeout => Refusal::new(
+            "conversion-timeout",
+            504,
+            "the document's conversion did not end before the deadline",
+        ),
+        Stop::TooLarge => Refusal::new(
+            "too-large",
+            413,
+            format!(
+                "the document's text is larger than the {} bytes a source holds at most: split the document",
+                o.max_text
+            ),
+        ),
+    })
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str, Refusal> {
@@ -596,6 +637,40 @@ mod tests {
                 .code,
             "unsupported-format"
         );
+    }
+
+    /// The conversion of a page meets the deadline, the cancel and the size of a source.
+    #[test]
+    fn html_keeps_to_the_limits_of_the_run() {
+        let page = "<p>a</p>".repeat(20_000);
+        let options = |deadline: Instant, max_text| Options {
+            allow_partial: false,
+            max_input: MAX_INPUT_BYTES,
+            max_text,
+            deadline,
+            cancel: Arc::default(),
+            pdf: Arc::default(),
+            max_images: 0,
+        };
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        let code = |html: &str, o: &Options| {
+            convert(html.as_bytes(), Format::Html, o).map_err(|r| (r.code, r.status))
+        };
+        assert!(code(&page, &options(later, MAX_TEXT_BYTES)).is_ok());
+        assert_eq!(
+            code(&page, &options(Instant::now(), MAX_TEXT_BYTES)),
+            Err(("conversion-timeout", 504))
+        );
+        assert_eq!(code(&page, &options(later, 1000)), Err(("too-large", 413)));
+        let o = options(later, MAX_TEXT_BYTES);
+        o.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(code(&page, &o), Err(("cancelled", 503)));
+        // three characters that normalize to one: only the normalized size counts
+        let text = "\u{1fbe}\u{308}\u{301}".repeat(100);
+        let page = format!("<p>{text}</p>");
+        let c = convert(page.as_bytes(), Format::Html, &options(later, 201)).unwrap();
+        assert_eq!(c.text.len(), 201);
+        assert_eq!(code(&page, &options(later, 200)), Err(("too-large", 413)));
     }
 
     #[test]

@@ -2471,6 +2471,7 @@ pub(super) fn run(r: &mut Run, req: &Request) -> Result<Value, Failed> {
             max_input: convert::MAX_INPUT_BYTES,
             max_text: convert::MAX_TEXT_BYTES,
             deadline: ctx.deadline,
+            cancel: ctx.cancel.clone(),
             pdf: ctx.pdf.clone(),
             max_images: 0,
         },

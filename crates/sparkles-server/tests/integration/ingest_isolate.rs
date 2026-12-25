@@ -30,6 +30,7 @@ fn options(deadline: Duration, rt: PdfRuntime) -> Options {
         max_input: 1 << 20,
         max_text: 1000,
         deadline: Instant::now() + deadline,
+        cancel: Default::default(),
         pdf: std::sync::Arc::new(rt),
         max_images: 0,
     }
