@@ -1,6 +1,8 @@
-//! Images of a dataset and of its segment cache at each step of a transfer, a cold read
-//! and a compaction that inherits receipts. An image is what a process that dies at that
-//! step leaves behind, and every image must open, answer and finish its transfer.
+//! Images of a dataset, its segment cache and its bucket at each step of a transfer, a cold
+//! read and a compaction that inherits receipts. An image is what a process that dies at
+//! that step leaves behind, with the bucket as it was then, and every image must open,
+//! answer and finish its transfer. A second set of tests kills a real process at the same
+//! steps.
 use sparkles_core::{
     Result,
     check::{CheckOptions, check},
@@ -31,7 +33,20 @@ const CAPACITY: u64 = 1 << 20;
 struct Bucket {
     root: PathBuf,
     gets: AtomicUsize,
+    /// Called with the name of each step of a create in [`REMOTE`].
+    step: Mutex<Option<Step>>,
 }
+
+type Step = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The steps of the two remote writes of one range. An object in the bucket before its
+/// receipt, or a receipt that no dataset refers to, is what an interrupted transfer leaves.
+const REMOTE: [&str; 4] = [
+    "objects-sent",
+    "objects-stored",
+    "receipts-sent",
+    "receipts-stored",
+];
 
 impl Bucket {
     fn open(root: &Path) -> Arc<Self> {
@@ -39,7 +54,26 @@ impl Bucket {
         Arc::new(Self {
             root: root.to_owned(),
             gets: AtomicUsize::new(0),
+            step: Mutex::default(),
         })
+    }
+
+    fn step(&self, key: &str, what: &str) {
+        let kind = key.split('/').nth(1).unwrap();
+        let step = self.step.lock().unwrap().clone();
+        if let Some(step) = step {
+            step(&format!("{kind}-{what}"));
+        }
+    }
+
+    fn objects(&self) -> usize {
+        fs::read_dir(&self.root)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("v1_objects_")
+            })
+            .count()
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -58,11 +92,13 @@ impl SegmentBackend for Bucket {
         assert_eq!(bytes.len() as u64, len);
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
         file.write_all(&bytes)?;
+        self.step(key, "sent");
         match file.persist_noclobber(self.path(key)) {
             Ok(_) => (),
             Err(e) if e.error.kind() == ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e.error.into()),
         }
+        self.step(key, "stored");
         Ok("1".into())
     }
 
@@ -121,22 +157,71 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Open what a crash left and finish the work. `quads` is the state every image holds.
-fn recover(root: &Path, cache: &Path, bucket: &Path, quads: usize, what: &str) {
-    let tier = SegmentTier::open(cache, Bucket::open(bucket), CAPACITY)
-        .unwrap_or_else(|e| panic!("{what}: cache: {e}"));
-    tier.defer_transfers();
-    let store = Store::open(root, opts(&tier)).unwrap_or_else(|e| panic!("{what}: open: {e}"));
-    let read = |step: &str| {
-        for perm in Perm::ALL {
-            let keys = store
-                .snapshot()
-                .scan_keys(perm, &[])
-                .unwrap_or_else(|e| panic!("{what}: {step}: {}: {e}", perm.name()));
-            assert_eq!(keys.len(), quads, "{what}: {step}: {}", perm.name());
+/// What one process works on: the dataset, its cache and the bucket.
+struct State(PathBuf);
+
+impl State {
+    fn root(&self) -> PathBuf {
+        self.0.join("db")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.0.join("cache")
+    }
+
+    fn open(&self) -> (Arc<SegmentTier>, Arc<Bucket>) {
+        let bucket = Bucket::open(&self.0.join("bucket"));
+        let tier = SegmentTier::open(&self.cache(), bucket.clone(), CAPACITY).unwrap();
+        tier.defer_transfers();
+        (tier, bucket)
+    }
+}
+
+/// Copies of a state, each with the name of the step at which it was taken.
+#[derive(Clone)]
+struct Images {
+    from: PathBuf,
+    taken: Arc<Mutex<Vec<(String, State)>>>,
+}
+
+impl Images {
+    fn of(state: &State) -> Self {
+        Self {
+            from: state.0.clone(),
+            taken: Arc::default(),
         }
-    };
-    read("after the crash");
+    }
+
+    fn take(&self, step: &str) {
+        let mut taken = self.taken.lock().unwrap();
+        let what = format!("image-{}-{step}", taken.len());
+        let image = self.from.with_file_name(&what);
+        copy_dir(&self.from, &image);
+        taken.push((what, State(image)));
+    }
+
+    fn all(&self) -> Vec<(String, State)> {
+        std::mem::take(&mut *self.taken.lock().unwrap())
+    }
+}
+
+/// Read each permutation, all but one of which can be cold.
+fn read_all(store: &Store, quads: usize, what: &str) {
+    for perm in Perm::ALL {
+        let keys = store
+            .snapshot()
+            .scan_keys(perm, &[])
+            .unwrap_or_else(|e| panic!("{what}: {}: {e}", perm.name()));
+        assert_eq!(keys.len(), quads, "{what}: {}", perm.name());
+    }
+}
+
+/// Open what a crash left and finish the work. Every state holds the three seeded quads.
+fn recover(state: &State, what: &str) {
+    let (tier, _) = state.open();
+    let store =
+        Store::open(&state.root(), opts(&tier)).unwrap_or_else(|e| panic!("{what}: open: {e}"));
+    read_all(&store, 3, what);
     let before = store.tier_status().unwrap();
     assert_eq!(before.tiered_ranges + before.pending_ranges, 6, "{what}");
     let moved = store
@@ -146,16 +231,14 @@ fn recover(root: &Path, cache: &Path, bucket: &Path, quads: usize, what: &str) {
     let after = store.tier_status().unwrap();
     assert_eq!((after.tiered_ranges, after.pending_ranges), (6, 0));
     tier.evict().unwrap();
-    read("after the retry");
-    let report = check(root, &CheckOptions { quick: false }).unwrap();
+    read_all(&store, 3, what);
+    let report = check(&state.root(), &CheckOptions { quick: false }).unwrap();
     assert_eq!(report.errors, 0, "{what}: {}", report.to_text());
-    let staged = |dir: &Path| {
-        fs::read_dir(dir).unwrap().any(|f| {
-            let name = f.unwrap().file_name();
-            name.to_string_lossy().ends_with(".tmp")
-        })
-    };
-    assert!(!staged(cache), "{what}: a partial download remains");
+    let staged = fs::read_dir(state.cache()).unwrap().any(|f| {
+        let name = f.unwrap().file_name();
+        name.to_string_lossy().ends_with(".tmp")
+    });
+    assert!(!staged, "{what}: a partial download remains");
 }
 
 const TRANSFER: [&str; 4] = [
@@ -164,114 +247,115 @@ const TRANSFER: [&str; 4] = [
     "tier-receipt-installed",
     "tier-data-unlinked",
 ];
+const READ: [&str; 2] = ["tier-cache-staged", "tier-cache-installed"];
+const REUSE: &str = "tier-receipt-reused";
+
+/// Call `f` with the name of each step in `points` that the process reaches.
+fn observe(
+    points: &[&'static str],
+    store: &Store,
+    tier: &SegmentTier,
+    bucket: &Bucket,
+    f: impl Fn(&str) + Send + Sync + 'static,
+) {
+    let f: Step = Arc::new(f);
+    let mut remote = false;
+    for &point in points {
+        let f = f.clone();
+        if REMOTE.contains(&point) {
+            remote = true;
+        } else if READ.contains(&point) {
+            tier.set_failpoint(point, Arc::new(move || f(point)));
+        } else {
+            store.set_failpoint(point, Some(Arc::new(move |_| f(point))));
+        }
+    }
+    if remote {
+        let points = points.to_vec();
+        *bucket.step.lock().unwrap() = Some(Arc::new(move |step: &str| {
+            if points.contains(&step) {
+                f(step);
+            }
+        }));
+    }
+}
 
 #[test]
 fn every_transfer_image_opens_and_finishes() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("db");
-    let bucket = tmp.path().join("bucket");
-    let tier =
-        SegmentTier::open(&tmp.path().join("cache"), Bucket::open(&bucket), CAPACITY).unwrap();
-    let store = seed(&root, &tier);
-    let images = Arc::new(Mutex::new(Vec::new()));
-    for name in TRANSFER {
-        let (from, to, images) = (root.clone(), tmp.path().to_owned(), images.clone());
-        store.set_failpoint(
-            name,
-            Some(Arc::new(move |_| {
-                let mut images = images.lock().unwrap();
-                let image = to.join(format!("image-{}-{name}", images.len()));
-                copy_dir(&from, &image);
-                images.push(image);
-            })),
-        );
-    }
+    let live = State(tmp.path().join("live"));
+    let (tier, bucket) = live.open();
+    let store = seed(&live.root(), &tier);
+    let images = Images::of(&live);
+    let taken = images.clone();
+    let points = [TRANSFER, REMOTE].concat();
+    observe(&points, &store, &tier, &bucket, move |step| {
+        taken.take(step)
+    });
     assert_eq!(store.tier_current().unwrap(), 6);
     drop(store);
-    let images = std::mem::take(&mut *images.lock().unwrap());
-    assert_eq!(images.len(), 6 * TRANSFER.len());
-    for image in images {
-        let what = image.file_name().unwrap().to_string_lossy().into_owned();
-        recover(&image, &image.with_extension("cache"), &bucket, 3, &what);
+    let images = images.all();
+    assert_eq!(images.len(), 6 * points.len());
+    for (what, image) in images {
+        recover(&image, &what);
     }
 }
 
 #[test]
 fn a_compaction_image_keeps_the_receipts_of_its_source() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("db");
-    let bucket = tmp.path().join("bucket");
-    let tier =
-        SegmentTier::open(&tmp.path().join("cache"), Bucket::open(&bucket), CAPACITY).unwrap();
-    let store = seed(&root, &tier);
+    let live = State(tmp.path().join("live"));
+    let (tier, bucket) = live.open();
+    let store = seed(&live.root(), &tier);
     assert_eq!(store.tier_current().unwrap(), 6);
-    let images = Arc::new(Mutex::new(Vec::new()));
-    {
-        let (from, to, images) = (root.clone(), tmp.path().to_owned(), images.clone());
-        store.set_failpoint(
-            "tier-receipt-reused",
-            Some(Arc::new(move |_| {
-                let mut images = images.lock().unwrap();
-                let image = to.join(format!("image-{}", images.len()));
-                copy_dir(&from, &image);
-                images.push(image);
-            })),
-        );
-    }
+    let images = Images::of(&live);
+    let taken = images.clone();
+    observe(&[REUSE], &store, &tier, &bucket, move |step| {
+        taken.take(step)
+    });
     assert_eq!(store.compact_with(&compact()).unwrap().mode, "partial");
     drop(store);
-    let images = std::mem::take(&mut *images.lock().unwrap());
+    let images = images.all();
     assert_eq!(images.len(), 6);
-    for image in images {
-        let what = image.file_name().unwrap().to_string_lossy().into_owned();
-        recover(&image, &image.with_extension("cache"), &bucket, 3, &what);
+    for (what, image) in images {
+        recover(&image, &what);
     }
 }
 
 #[test]
-fn a_cache_image_drops_a_partial_download_and_keeps_a_finished_one() {
+fn a_cache_image_drops_a_partial_download_and_keeps_the_finished_ones() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("db");
-    let cache = tmp.path().join("cache");
-    let remote = Bucket::open(&tmp.path().join("bucket"));
-    let tier = SegmentTier::open(&cache, remote.clone(), CAPACITY).unwrap();
-    let store = seed(&root, &tier);
+    let live = State(tmp.path().join("live"));
+    let (tier, bucket) = live.open();
+    let store = seed(&live.root(), &tier);
     assert_eq!(store.tier_current().unwrap(), 6);
-    let image = |name: &str| tmp.path().join(name);
-    for name in ["tier-cache-staged", "tier-cache-installed"] {
-        let (from, to) = (cache.clone(), image(name));
-        tier.set_failpoint(
-            name,
-            Arc::new(move || {
-                if !to.exists() {
-                    copy_dir(&from, &to);
-                }
-            }),
-        );
-    }
-    let read = |store: &Store| store.snapshot().scan_keys(Perm::Pos, &[]).unwrap().len();
-    assert_eq!(read(&store), 3);
+    let images = Images::of(&live);
+    let taken = images.clone();
+    observe(&READ, &store, &tier, &bucket, move |step| taken.take(step));
+    read_all(&store, 3, "live");
+    // Ranges with equal bytes share one object and one download.
+    let files = bucket.objects();
+    assert!(files > 1);
     drop(store);
-    for (name, downloads) in [("tier-cache-staged", 1), ("tier-cache-installed", 0)] {
-        let tier = SegmentTier::open(&image(name), remote.clone(), CAPACITY).unwrap();
-        assert!(
-            fs::read_dir(image(name)).unwrap().all(|f| !f
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".tmp")),
-            "{name}"
-        );
-        let store = Store::open(&root, opts(&tier)).unwrap();
-        remote.gets.store(0, SeqCst);
-        assert_eq!(read(&store), 3, "{name}");
-        assert_eq!(remote.gets.load(SeqCst), downloads, "{name}");
+    let images = images.all();
+    assert_eq!(images.len(), files * READ.len());
+    for (i, (what, image)) in images.into_iter().enumerate() {
+        {
+            let (tier, bucket) = image.open();
+            let store = Store::open(&image.root(), opts(&tier)).unwrap();
+            bucket.gets.store(0, SeqCst);
+            read_all(&store, 3, &what);
+            // Each finished file is used, and the one in progress is downloaded again.
+            let finished = i.div_ceil(READ.len());
+            assert_eq!(bucket.gets.load(SeqCst), files - finished, "{what}");
+        }
+        recover(&image, &what);
     }
 }
 
 const CHILD: &str = "SPARKLES_TEST_TIER_CRASH";
 
-/// The body of the process that [`a_killed_process_leaves_a_recoverable_transfer`] starts.
+/// The body of the process that [`a_killed_process_leaves_a_recoverable_state`] starts.
 /// It does nothing in an ordinary run of the suite.
 #[test]
 fn tier_crash_child() {
@@ -279,51 +363,53 @@ fn tier_crash_child() {
         return;
     };
     let (point, dir) = point.split_once(':').unwrap();
-    let dir = Path::new(dir);
-    let tier = SegmentTier::open(
-        &dir.join("cache"),
-        Bucket::open(&dir.join("bucket")),
-        CAPACITY,
-    )
-    .unwrap();
-    let store = Store::open(&dir.join("db"), opts(&tier)).unwrap();
-    let point = TRANSFER.into_iter().find(|p| *p == point).unwrap();
-    // The third range, so that the image holds finished and unfinished ones.
-    let left = AtomicUsize::new(2);
-    store.set_failpoint(
-        point,
-        Some(Arc::new(move |_| {
-            if left.fetch_sub(1, SeqCst) == 0 {
-                std::process::abort();
-            }
-        })),
-    );
-    let _ = store.tier_current();
-    unreachable!("the transfer passed {point}");
+    let state = State(dir.into());
+    let (tier, bucket) = state.open();
+    let store = Store::open(&state.root(), opts(&tier)).unwrap();
+    let point = [&TRANSFER[..], &REMOTE, &READ, &[REUSE]]
+        .concat()
+        .into_iter()
+        .find(|p| *p == point)
+        .unwrap();
+    // The third time, so that the state holds finished and unfinished ranges. Two
+    // downloads can be all that a cold read of small ranges needs.
+    let left = AtomicUsize::new(if READ.contains(&point) { 1 } else { 2 });
+    observe(&[point], &store, &tier, &bucket, move |_| {
+        if left.fetch_sub(1, SeqCst) == 0 {
+            std::process::abort();
+        }
+    });
+    if READ.contains(&point) {
+        read_all(&store, 3, point);
+    } else if point == REUSE {
+        let _ = store.compact_with(&compact());
+    } else {
+        let _ = store.tier_current();
+    }
+    unreachable!("the process passed {point}");
 }
 
 #[test]
-fn a_killed_process_leaves_a_recoverable_transfer() {
-    for point in TRANSFER {
+fn a_killed_process_leaves_a_recoverable_state() {
+    for point in [&TRANSFER[..], &REMOTE, &READ, &[REUSE]].concat() {
         let tmp = tempfile::tempdir().unwrap();
-        let (root, cache, bucket) = (
-            tmp.path().join("db"),
-            tmp.path().join("cache"),
-            tmp.path().join("bucket"),
-        );
+        let state = State(tmp.path().join("live"));
         {
-            let tier = SegmentTier::open(&cache, Bucket::open(&bucket), CAPACITY).unwrap();
-            drop(seed(&root, &tier));
+            let (tier, _) = state.open();
+            let store = seed(&state.root(), &tier);
+            if READ.contains(&point) || point == REUSE {
+                assert_eq!(store.tier_current().unwrap(), 6);
+            }
         }
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tier_crash::tier_crash_child", "--nocapture"])
-            .env(CHILD, format!("{point}:{}", tmp.path().display()))
+            .env(CHILD, format!("{point}:{}", state.0.display()))
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{point}: {text}");
-        assert!(!text.contains("the transfer passed"), "{point}: {text}");
+        assert!(!text.contains("the process passed"), "{point}: {text}");
         assert!(!text.contains("panicked"), "{point}: {text}");
-        recover(&root, &cache, &bucket, 3, point);
+        recover(&state, point);
     }
 }
