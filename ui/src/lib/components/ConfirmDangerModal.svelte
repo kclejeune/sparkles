@@ -10,6 +10,7 @@
     title,
     confirmLabel = 'Remove',
     busy = false,
+    disabled = false,
     error = null,
     onclose,
     onconfirm,
@@ -19,6 +20,8 @@
     title: string;
     confirmLabel?: string;
     busy?: boolean;
+    /** The confirmation is not complete, such as a name still to be typed. */
+    disabled?: boolean;
     error?: string | null;
     onclose: () => void;
     onconfirm: () => void | Promise<void>;
@@ -31,7 +34,7 @@
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#snippet actions()}
     <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
-    <button class="btn danger solid" disabled={busy} onclick={onconfirm}>
+    <button class="btn danger solid" disabled={busy || disabled} onclick={onconfirm}>
       {#if busy}<span class="spinner"></span>{/if}
       {confirmLabel}
     </button>
