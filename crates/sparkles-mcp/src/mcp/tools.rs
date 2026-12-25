@@ -1542,7 +1542,8 @@ impl Tools<'_> {
             |cursor| Ok(cursor.offset),
         )?;
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
-        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
+        // RDFS on read needs no materialization, so the mode alone decides, as over HTTP
+        let reasoning = mode.reads_inferences();
         let t0 = Instant::now();
         // a stored query's lists are part of the parse, so the options carry none
         let mut parsed = self.parse_query_listed(&a.query, &prefix_map, &bindings.lists, &ctx)?;
@@ -1814,7 +1815,7 @@ impl Tools<'_> {
             .query_options(
                 &ds.name,
                 crate::auth::Endpoint::Query,
-                reasoning,
+                mode.reads_inferences(),
                 deadline,
                 &prefix_map,
             )

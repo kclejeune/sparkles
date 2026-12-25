@@ -171,6 +171,9 @@
 - A metric can name an incremental view that holds its facts, which unrestricted runs at
   the head read in place of the query.
 - The `metric` field is part of format 3 of `queries.json`.
+- Fixed `sparql_query`, `explain_query`, stored queries and their result notifications over
+  MCP, which left out RDFS on read on a dataset without materialized inferences. They now
+  answer as HTTP does.
 
 ### Guarded stored updates
 

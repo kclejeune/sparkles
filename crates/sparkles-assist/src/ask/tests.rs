@@ -1704,6 +1704,40 @@ fn a_named_metric_answers_without_a_model() {
     assert_eq!(out["outcome"], "answered", "{out:#}");
 }
 
+/// The values of a metric and the rows beside them both read RDFS on read, which needs no
+/// materialization.
+#[test]
+fn a_named_metric_and_its_rows_read_rdfs() {
+    let s = server(ORG);
+    put_headcount(&s, "approved");
+    let ds = s.state.datasets()["org"].clone();
+    ds.store
+        .load(&[Source::from_bytes(
+            b"@prefix o: <http://example.org/ontology#> .
+              o:founded <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> o:memberOf .
+              <http://example.org/resource/zoe> o:founded <http://example.org/resource/new-team> ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let m = models("http://127.0.0.1:1", json!({}));
+    let rows = || {
+        let (out, _) = run(&s, &m, &opts("What is the head count by team?"));
+        assert_eq!(out["outcome"], "answered", "{out:#}");
+        out["result"]["results"]["rows"].as_array().unwrap().len()
+    };
+    assert_eq!(rows(), 2);
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(sparkles::reasoning::rdfs::NewSchema::Graph(
+            "default".into(),
+        ))
+        .unwrap();
+    assert_eq!(rows(), 3);
+}
+
 /// A metric that refuses to run fails the ask, and no model writes another query.
 #[test]
 fn a_metric_that_refuses_is_not_replaced_by_a_draft() {

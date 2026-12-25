@@ -752,7 +752,7 @@ impl McpServer {
             .bind(&BTreeMap::new(), prefix_map)
             .ok()?;
         let mode = config.mode.clone();
-        let reasoning = mode.reads_inferences() && config.has_reasoning_record;
+        let reasoning = mode.reads_inferences();
         let pv: Vec<(String, String)> = prefix_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -774,7 +774,7 @@ impl McpServer {
                 hook();
             }
         }
-        let default_graph_extra = if reasoning {
+        let default_graph_extra = if reasoning && config.has_reasoning_record {
             vec![sparkles::reasoning::INFERRED_GRAPH.to_string()]
         } else {
             Vec::new()

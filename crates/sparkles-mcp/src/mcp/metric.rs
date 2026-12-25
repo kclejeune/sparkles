@@ -118,12 +118,13 @@ impl Tools<'_> {
         let deadline = self.deadline(timeout);
         let read = self.read_pin(&ds, at_commit, at.as_ref(), deadline)?;
         let mode = Self::reasoning_mode(&ds, None)?;
-        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         // The defaults come from `ds`, which is the branch that the call names. Its name
-        // is the one of main, whose views and inferences are of other data.
+        // is the one of main, whose views and inferences are of other data. RDFS on read
+        // needs no materialization, so the mode alone decides what a run reads, as over
+        // HTTP.
         let mut defaults = ds.dataset.query_options();
         ds.dataset
-            .stored_inference_view(reasoning)
+            .stored_inference_view(mode.reads_inferences())
             .apply(&mut defaults);
         let mut opts = self
             .query_options_with_defaults(&ds.name, Endpoint::Query, defaults, deadline, &prefix_map)
@@ -143,6 +144,12 @@ impl Tools<'_> {
         )
         .map_err(|e| ctx.engine(e))?;
         answer.json["dataset"] = ds.name.clone().into();
+        // named here and not by `name_branch`, so that the limit holds for the whole result
+        if let Some(b) = self.call.principal.branch.as_deref()
+            && b != sparkles::branch::MAIN
+        {
+            answer.json["branch"] = b.into();
+        }
         super::tools::evidence_bytes(&answer.json, self.cfg().max_bytes, &ctx)?;
         Ok(answer)
     }

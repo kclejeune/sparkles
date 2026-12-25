@@ -549,6 +549,7 @@ async fn a_stored_update_of_a_reviewed_agent_goes_to_its_queue() {
 }
 
 /// Run tool `name` on this thread, whose subscriber sees its audit records.
+#[cfg(feature = "auth")]
 fn run_here(s: &McpServer, p: &Principal, name: &str, args: Value) -> Result<Outcome, ToolError> {
     let call = call_for(p.clone());
     super::super::tools::Tools {
@@ -558,6 +559,8 @@ fn run_here(s: &McpServer, p: &Principal, name: &str, args: Value) -> Result<Out
     .stored_query(name, args.as_object().cloned().unwrap())
 }
 
+// the capture of audit records is part of the `auth` feature
+#[cfg(feature = "auth")]
 #[test]
 fn every_governed_outcome_is_audited_once() {
     // tools run on a blocking thread of the server's runtime
@@ -684,27 +687,74 @@ async fn a_metric_on_a_branch_reads_the_view_of_the_branch() {
     }
 }
 
+/// RDFS on read needs no materialization, and a run reads the setting of its own branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metric_reads_rdfs_without_a_materialization() {
+    use sparkles::reasoning::rdfs::NewSchema;
+    let s = writable();
+    put_ages(&s, None);
+    let main = s.state.get("t").unwrap();
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    for ds in [&main, &dev] {
+        ds.dataset
+            .update(
+                "PREFIX ex: <http://ex.org/>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 INSERT DATA { ex:Pilot rdfs:subClassOf ex:Person . ex:cy a ex:Pilot ; ex:age 5 }",
+            )
+            .unwrap();
+        assert!(ds.read_reasoning().is_none());
+    }
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    let schema = || NewSchema::Graph("default".into());
+    main.dataset.reasoning().rdfs().set(schema()).unwrap();
+    dev.dataset.reasoning().rdfs().reset().unwrap();
+    let library = main
+        .dataset
+        .queries()
+        .metric("ages", None, &[], &Default::default(), &Default::default())
+        .unwrap();
+    assert_eq!(library.json["rows"][0]["value"], "60", "{}", library.json);
+    for (args, sum) in [(json!({}), "60"), (json!({ "branch": "dev" }), "55")] {
+        let out = run(&s, &reader, "t__ages", args).await.unwrap();
+        assert_eq!(out["rows"][0]["value"], sum, "{out}");
+    }
+    // the setting of main does not decide what the branch reads
+    dev.dataset.reasoning().rdfs().set(schema()).unwrap();
+    main.dataset.reasoning().rdfs().reset().unwrap();
+    for (args, sum) in [(json!({}), "55"), (json!({ "branch": "dev" }), "60")] {
+        let out = run(&s, &reader, "t__ages", args).await.unwrap();
+        assert_eq!(out["rows"][0]["value"], sum, "{out}");
+    }
+}
+
+/// The limit holds for the whole result, with the name of the branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_metric_keeps_to_the_result_byte_limit() {
-    let mut s = writable();
+    let s = writable();
     put_ages(&s, None);
     let reader = user("r", vec![grant(Level::Read, None)]);
-    let args = json!({ "by": ["p"] });
-    let out = run(&s, &reader, "t__ages", args.clone()).await.unwrap();
-    let size = out.to_string().len();
-    for (limit, fits) in [(size, true), (size - 1, false)] {
-        s = McpServer::new(
-            s.state.clone(),
-            McpConfig {
-                max_bytes: limit,
-                ..McpConfig::default()
-            },
-        );
-        match run(&s, &reader, "t__ages", args.clone()).await {
-            Ok(_) => assert!(fits, "{limit}"),
-            Err(e) => {
-                assert!(!fits, "{limit}: {}", e.message);
-                assert_eq!(&*e.code, "budget-result-bytes", "{}", e.message);
+    for (args, branch) in [
+        (json!({ "by": ["p"] }), Value::Null),
+        (json!({ "by": ["p"], "branch": "dev" }), json!("dev")),
+    ] {
+        let out = run(&s, &reader, "t__ages", args.clone()).await.unwrap();
+        assert_eq!(out["branch"], branch, "{out}");
+        let size = out.to_string().len();
+        for (limit, fits) in [(size, true), (size - 1, false)] {
+            let limited = McpServer::new(
+                s.state.clone(),
+                McpConfig {
+                    max_bytes: limit,
+                    ..McpConfig::default()
+                },
+            );
+            match run(&limited, &reader, "t__ages", args.clone()).await {
+                Ok(_) => assert!(fits, "{limit} {args}"),
+                Err(e) => {
+                    assert!(!fits, "{limit} {args}: {}", e.message);
+                    assert_eq!(&*e.code, "budget-result-bytes", "{}", e.message);
+                }
             }
         }
     }

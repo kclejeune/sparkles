@@ -553,7 +553,9 @@ web console does not show or edit the new fields, which is item 1796.
   data. Each read resolves the view by name, so the run compares the definition epoch of
   the views before and after its reads and starts again from the query when it moved. The
   answer names the source, and every other run evaluates the query.
-- **Surfaces.** `sparkles::metric::evaluate` serves HTTP, MCP, the CLI and Ask. The routing
+- **Surfaces.** `sparkles::metric::evaluate` serves HTTP, MCP, the CLI and Ask. Every
+  surface reads RDFS on read when the dataset has it, with or without a materialization.
+  Over MCP the byte limit covers the whole result with the name of its branch. The routing
   of questions is in the [C18 outcome](C18-natural-language-questions-and-ingest/OUTCOME.md#governed-metrics-item-1328).
 
 A metric combines the facts of one query. Ratios of two metrics, unit conversion and time
