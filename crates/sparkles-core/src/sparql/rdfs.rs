@@ -1950,7 +1950,9 @@ impl Rewriter<'_> {
                 right: Box::new(self.path(s, b, o)),
             },
             // the pairs of the rewritten path, each once
-            P::Distinct(x) => {
+            P::Distinct(x) | P::Shortest(x) => {
+                let reached = matches!(path, P::Shortest(_)).then(|| super::plan::connected(x));
+                let x = reached.as_ref().unwrap_or(x);
                 let mut vars = Vec::new();
                 collect_vars(s, &mut vars);
                 collect_vars(o, &mut vars);
@@ -1962,11 +1964,6 @@ impl Rewriter<'_> {
                 }
             }
             P::Multi(x) => self.path(s, &super::plan::counted(x), o),
-            P::Shortest(_) => GraphPattern::Path {
-                subject: s.clone(),
-                path: path.clone(),
-                object: o.clone(),
-            },
             P::NegatedPropertySet(list) => {
                 let f = self.fresh();
                 let pred = NamedNodePattern::Variable(f.clone());

@@ -695,9 +695,132 @@ fn path_forms_match_arq() {
     );
     assert!(!parses_strict("SELECT * { ?s :n^:m ?o }"));
     assert!(!parses_strict("SELECT * { ?s distinct(:p) ?o }"));
-    // ARQ parses shortest(…) but does not evaluate it
-    let q = format!("{PREFIXES}SELECT * {{ ?s shortest(:n*) ?o }}");
-    assert!(query(ttl(JOIN_DATA).snapshot(), &q, &QueryOptions::default()).is_err());
+}
+
+/// ARQ parses `shortest(…)` but does not evaluate it. In Sparkles it gives each pair of
+/// nodes that the path connects once.
+#[test]
+fn shortest_paths_give_each_connected_pair_once() {
+    let s = ttl(JOIN_DATA);
+    for (path, want) in [
+        (":n/:n", ":d"),
+        (":n*", ":a \n :b \n :c \n :d"),
+        (":n{*}", ":a \n :b \n :c \n :d"),
+        (":n{2,}", ":d"),
+        (":n{+}/:m?", ":b \n :c \n :d \n :e"),
+        ("multi(:n+)", ":b \n :c \n :d"),
+        ("distinct(:n)/:n{0,1}", ":b \n :c \n :d"),
+    ] {
+        check_streamed(&s, &format!("SELECT ?y {{ :a shortest({path}) ?y }}"), want);
+        // the other end bound, and both free
+        check_streamed(
+            &s,
+            &format!("SELECT ?y {{ ?y ^shortest({path}) :a }}"),
+            want,
+        );
+        assert_eq!(
+            rows(&s, &format!("SELECT ?x ?y {{ ?x shortest({path}) ?y }}")),
+            rows(
+                &s,
+                &format!("SELECT DISTINCT ?x ?y {{ ?x distinct({path}) ?y }}")
+            ),
+            "{path}"
+        );
+    }
+    check_streamed(&s, "SELECT ?y { :a shortest(:n/:n)/:m ?y }", ":e");
+    check_streamed(&s, "SELECT ?y { :a (shortest(:n/:n)|:m) ?y }", ":b \n :d");
+    check_streamed(&s, "SELECT ?x { ?x shortest(:n+) ?x }", "");
+    check_streamed(&s, "SELECT ?k { :a shortest(:n/:n) :d BIND(1 AS ?k) }", "1");
+    assert!(explain(&s, "SELECT * { ?s shortest(:n*) ?o }").contains("shortest(path)"));
+    assert!(!parses_strict("SELECT * { ?s shortest(:n) ?o }"));
+    // cycles and self-loops
+    let cycle = ttl("PREFIX : <http://example/> :x :n :x, :y . :y :n :x .");
+    for path in [":n+", ":n{+}", ":n{*}"] {
+        check_streamed(
+            &cycle,
+            &format!("SELECT ?x ?y {{ ?x shortest({path}) ?y }}"),
+            ":x :x \n :x :y \n :y :x \n :y :y",
+        );
+    }
+}
+
+/// The ranges inside `shortest(…)` visit a node once. Counting the walks through this
+/// graph would give 2^24 solutions before the duplicates are removed.
+#[test]
+fn shortest_paths_do_not_count_walks() {
+    let mut data = String::from("PREFIX : <http://example/>\n:l0 :n :l1a, :l1b .\n");
+    for i in 1..24 {
+        for from in ["a", "b"] {
+            data.push_str(&format!(":l{i}{from} :n :l{0}a, :l{0}b .\n", i + 1));
+        }
+    }
+    let s = ttl(&data);
+    let limited = QueryOptions {
+        max_rows: Some(1000),
+        ..Default::default()
+    };
+    for (path, n) in [(":n{*}", 49), (":n{+}", 48), ("multi(:n*)", 49)] {
+        let q = format!("{PREFIXES}SELECT ?y {{ :l0 shortest({path}) ?y }}");
+        let got = query(s.snapshot(), &q, &limited).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(got.rows().unwrap().len(), n, "{path}");
+    }
+}
+
+/// Under `GRAPH ?g`, `distinct(…)` and `shortest(…)` give a pair once per graph and keep
+/// the graph's name.
+#[test]
+fn set_paths_keep_the_name_of_their_graph() {
+    let s = load(
+        "PREFIX : <http://example/>
+:g1 { :a :n :b, :c . :b :n :d . :c :n :d . }
+:g2 { :a :n :b . :b :n :d . }",
+        RdfFormat::TriG,
+    );
+    for form in ["distinct", "shortest"] {
+        check_streamed(
+            &s,
+            &format!("SELECT ?g ?y {{ GRAPH ?g {{ :a {form}(:n/:n) ?y }} }}"),
+            ":g1 :d \n :g2 :d",
+        );
+        check_streamed(
+            &s,
+            &format!("SELECT ?g {{ GRAPH ?g {{ :a {form}(:n/:n) :d . :a :n :c }} }}"),
+            ":g1",
+        );
+    }
+}
+
+/// RDFS on read entails links inside `shortest(…)` as it does inside `distinct(…)`.
+#[test]
+fn shortest_paths_follow_entailed_links() {
+    use sparkles_core::sparql::rdfs::{RdfsOnRead, RdfsSchema};
+    let iri = |s: &str| oxrdf::NamedNode::new(s).unwrap();
+    let schema = RdfsSchema::from_triples(&[oxrdf::Triple::new(
+        iri("http://example/m"),
+        iri("http://www.w3.org/2000/01/rdf-schema#subPropertyOf"),
+        iri("http://example/n"),
+    )]);
+    let o = QueryOptions {
+        rdfs: Some(std::sync::Arc::new(RdfsOnRead::fixed(schema))),
+        ..Default::default()
+    };
+    let s = ttl(JOIN_DATA);
+    for (path, want) in [
+        (":n", vec![":b", ":c"]),
+        (":n*", vec![":a", ":b", ":c", ":d", ":e"]),
+        (":n{*}", vec![":a", ":b", ":c", ":d", ":e"]),
+    ] {
+        let q = format!("{PREFIXES}SELECT ?y {{ :a shortest({path}) ?y }}");
+        let r = query(s.snapshot(), &q, &o).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut got: Vec<String> = r
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|row| short(&row.values()[0]))
+            .collect();
+        got.sort();
+        assert_eq!(got, want, "{path}");
+    }
 }
 
 // ------------------------------------------- blank nodes in composite literals ------

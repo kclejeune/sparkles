@@ -889,22 +889,22 @@ fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
         assert!(eb_runs >= 1, "expected mixed BIND EXISTS to batch: {q}");
     }
 
-    // Part 2: non-resource Error::Invalid inside fallback `eval_exists` (unimplemented
-    // `shortest(...)` path) yields TypeError in `eval` and MUST produce `Id::UNDEF`
+    // Part 2: non-resource Error::Invalid inside fallback `eval_exists` (a vector search
+    // whose arguments are not a list) yields TypeError in `eval` and MUST produce `Id::UNDEF`
     // in `eval_column_fallback_row` (for both EXISTS and NOT EXISTS), not `false`.
     let ctx = Ctx::new(s.snapshot());
     let v_s = ctx.var("s");
-    let bad_path = GraphPattern::Path {
-        subject: TermPattern::Variable(oxrdf::Variable::new_unchecked("s")),
-        path: PropertyPathExpression::Shortest(Box::new(PropertyPathExpression::NamedNode(
-            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
-        ))),
-        object: TermPattern::Variable(oxrdf::Variable::new_unchecked("o")),
+    let bad_search = GraphPattern::Bgp {
+        patterns: vec![spargebra::term::TriplePattern {
+            subject: TermPattern::Variable(oxrdf::Variable::new_unchecked("s")),
+            predicate: oxrdf::NamedNode::new_unchecked(crate::vector::VECTOR_SEARCH).into(),
+            object: oxrdf::Literal::new_simple_literal("x").into(),
+        }],
     };
     let spec = Arc::new(
         ExistsSpec::compile_ordinary_with_admission(
             &ctx,
-            &bad_path,
+            &bad_search,
             None,
             ActiveGraph::Default,
             &FxHashMap::default(),

@@ -30,6 +30,9 @@
 - Added ARQ's `EXISTS { … }` and `NOT EXISTS { … }` group elements to the query parser,
   the formatter and the linter. An element filters the solutions of the elements before
   it, where a `FILTER` tests the whole group.
+- Added ARQ's `shortest(…)` property paths, which give each pair of nodes that the path
+  connects once. Unbounded ranges inside them visit each node once.
+- Fixed `distinct(…)` paths under `GRAPH ?g`, which left `?g` unbound.
 - Fixed the query text that Sparkles writes for a filter followed by other elements, such
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.

@@ -3864,8 +3864,8 @@ and when the delta touches more than one subject per 32 quads.
 Fuseki parses queries with Jena ARQ's syntax, a superset of SPARQL, and so does Sparkles.
 Besides ARQ's aggregates above, it accepts `LATERAL`, `LET`, `SEMIJOIN`, `ANTIJOIN`,
 `EXISTS { … }` and `NOT EXISTS { … }` as group elements, property path ranges and the
-path forms `distinct(…)`, `multi(…)` and `:p^:q`, CONSTRUCT templates with `GRAPH`, and Jena's composite datatypes with `FOLD` and
-`UNFOLD`, with ARQ's results. None of them changes the meaning of a SPARQL query. The
+path forms `distinct(…)`, `multi(…)`, `shortest(…)` and `:p^:q`, CONSTRUCT templates with
+`GRAPH`, and Jena's composite datatypes with `FOLD` and `UNFOLD`, with ARQ's results. None of them changes the meaning of a SPARQL query. The
 Rust parser rejects them with `SparqlParser::with_arq_syntax(false)`, and
 `sparkles qparse --syntax sparql` checks a query as strict SPARQL without
 [ARQ extensions](specs/G06-arq-query-extensions.md).
@@ -3997,9 +3997,11 @@ SELECT ?p ?doc WHERE {
 **More path forms.** `distinct(path)` gives each pair of nodes the path connects once.
 `multi(path)` counts the ways through the graph, with each `*`, `+` and `?` in it
 evaluated as the range `{*}`, `{+}` and `{0,1}`. `:p^:q`, an `^` between two path
-elements, is `:p/^:q`. ARQ parses `shortest(path)` but does not evaluate it, and in
-Sparkles such a query is an error too. Shortest paths come from [path search](#path-search)
-instead.
+elements, is `:p/^:q`. `shortest(path)` gives each pair of nodes that a shortest walk of
+the path connects once, which are the pairs of `distinct(path)`. Its `{*}`, `{+}` and
+other unbounded ranges visit each node once instead of counting walks, so it stays small
+on densely connected graphs. ARQ parses `shortest(path)` but does not evaluate it. The
+solutions do not hold the walk or its length, which [path search](#path-search) returns.
 
 **Composite datatypes.** Jena 5 and 6 read two literal datatypes of the SPARQL CDTs
 proposal, `cdt:List` and `cdt:Map`. A list literal is written `"[1, \"a\"@en, <http://x>,

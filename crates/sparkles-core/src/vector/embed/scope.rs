@@ -291,7 +291,7 @@ impl Walk {
                 a.extend(b?);
                 Some(a)
             }
-            P::Distinct(inner) => self.path(inner),
+            P::Distinct(inner) | P::Shortest(inner) => self.path(inner),
             P::Sequence(a, b) => {
                 self.path(a);
                 self.path(b);
@@ -310,7 +310,7 @@ impl Walk {
                 self.path(path);
                 None
             }
-            P::NegatedPropertySet(_) | P::Multi(_) | P::Shortest(_) => {
+            P::NegatedPropertySet(_) | P::Multi(_) => {
                 self.preds = None;
                 None
             }
@@ -684,12 +684,14 @@ fn zero_length(p: &PropertyPathExpression) -> bool {
     match p {
         P::NamedNode(_) | P::NegatedPropertySet(_) => false,
         P::ZeroOrMore(_) | P::ZeroOrOne(_) | P::Range { min: 0, .. } => true,
-        P::Reverse(a) | P::Distinct(a) | P::OneOrMore(a) | P::Range { path: a, .. } => {
-            zero_length(a)
-        }
+        P::Reverse(a)
+        | P::Distinct(a)
+        | P::Shortest(a)
+        | P::OneOrMore(a)
+        | P::Range { path: a, .. } => zero_length(a),
         P::Sequence(a, b) => zero_length(a) && zero_length(b),
         P::Alternative(a, b) => zero_length(a) || zero_length(b),
-        P::Multi(_) | P::Shortest(_) => true,
+        P::Multi(_) => true,
     }
 }
 

@@ -3410,10 +3410,20 @@ impl<'a> Planner<'a> {
                 self.ctx.check()?;
                 return self.collect_path(s, &normalized, o, g, items, src);
             }
-            // ARQ's `distinct(path)`: the pairs the path connects, each once
-            PP::Distinct(p) => {
+            // ARQ's `distinct(path)`: the pairs the path connects, each once. A shortest
+            // walk connects the same pairs, so `shortest(path)` gives them too, and its
+            // closures need not count walks.
+            PP::Distinct(p) | PP::Shortest(p) => {
+                let shortest = matches!(path, PP::Shortest(_));
+                let (_reached_charge, reached) = if shortest {
+                    let held = self.planning_scratch(|layout| layout.path(p))?;
+                    (held, Some(connected(p)))
+                } else {
+                    (None, None)
+                };
+                self.ctx.check()?;
                 let mut sub = self.planning_vec()?;
-                self.collect_path(s, p, o, g, &mut sub, src)?;
+                self.collect_path(s, reached.as_ref().unwrap_or(p), o, g, &mut sub, src)?;
                 let node = self.plan_group(sub, Vec::new())?;
                 let mut vars = Vec::new();
                 for x in [s, o] {
@@ -3423,16 +3433,22 @@ impl<'a> Planner<'a> {
                         vars.push(v);
                     }
                 }
+                // under GRAPH ?g, each pair once per graph
+                if let ActiveGraph::Var(v) = g
+                    && node.vars.contains(v)
+                    && !vars.contains(v)
+                {
+                    vars.push(*v);
+                }
                 let n = project(node, vars, self.ctx);
-                let mut d = Node::unary(Kind::Distinct, n, "distinct(path)".into());
+                let name = match shortest {
+                    true => "shortest(path)",
+                    false => "distinct(path)",
+                };
+                let mut d = Node::unary(Kind::Distinct, n, name.into());
                 d.est = d.children[0].est;
                 items.push(Item::Node(d))?;
                 return Ok(());
-            }
-            PP::Shortest(_) => {
-                return Err(Error::invalid(
-                    "shortest(…) paths are not implemented (ARQ does not evaluate them either)",
-                ));
             }
             PP::NamedNode(n) => items.push(Item::Triple(Triple {
                 t: [s, PT::C(self.path_predicate(n)?), o],
@@ -11027,6 +11043,38 @@ pub(super) fn counted(p: &PropertyPathExpression) -> PropertyPathExpression {
         PP::NamedNode(_) | PP::NegatedPropertySet(_) | PP::Distinct(_) | PP::Shortest(_) => {
             p.clone()
         }
+    }
+}
+
+/// A path that connects the pairs that `p` connects, with each unbounded range in it
+/// as the closure that visits a node once instead of once per walk.
+pub(super) fn connected(p: &PropertyPathExpression) -> PropertyPathExpression {
+    use PropertyPathExpression as PP;
+    let b = |x: &PropertyPathExpression| Box::new(connected(x));
+    match p {
+        PP::Range {
+            path,
+            min: 0,
+            max: None,
+        }
+        | PP::ZeroOrMore(path) => PP::ZeroOrMore(b(path)),
+        PP::Range {
+            path,
+            min: 1,
+            max: None,
+        }
+        | PP::OneOrMore(path) => PP::OneOrMore(b(path)),
+        PP::ZeroOrOne(path) => PP::ZeroOrOne(b(path)),
+        PP::Range { path, min, max } => PP::Range {
+            path: b(path),
+            min: *min,
+            max: *max,
+        },
+        PP::Reverse(x) => PP::Reverse(b(x)),
+        PP::Sequence(x, y) => PP::Sequence(b(x), b(y)),
+        PP::Alternative(x, y) => PP::Alternative(b(x), b(y)),
+        PP::Multi(x) | PP::Distinct(x) | PP::Shortest(x) => connected(x),
+        PP::NamedNode(_) | PP::NegatedPropertySet(_) => p.clone(),
     }
 }
 
