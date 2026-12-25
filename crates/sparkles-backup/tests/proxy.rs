@@ -2,8 +2,8 @@
 //! repository under a policy (registered through a server's API) connects to its
 //! endpoint directly, never through the environment's proxy, which would reach the
 //! endpoint past the policy's address checks; one without a policy (a config-file
-//! repository, the CLI) keeps the environment's proxy. Its own test binary: it sets
-//! process environment variables.
+//! repository, the CLI) keeps the environment's proxy. The requests come from child
+//! processes that start with the proxy variables set.
 
 #![cfg(feature = "s3")]
 
@@ -39,34 +39,19 @@ async fn not_found() -> (u16, Arc<AtomicUsize>) {
     (port, seen)
 }
 
-#[tokio::test]
-async fn policies_bypass_environment_proxies() {
-    let (proxy, via_proxy) = not_found().await;
-    let (endpoint, direct) = not_found().await;
-    // SAFETY: the only test of this binary, and no other thread reads the environment
-    // while it is set
-    unsafe {
-        for v in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-        ] {
-            std::env::set_var(v, format!("http://127.0.0.1:{proxy}"));
-        }
-        for v in ["NO_PROXY", "no_proxy"] {
-            std::env::remove_var(v);
-        }
-        std::env::set_var("SPARKLES_TEST_KEY", "k");
-        std::env::set_var("SPARKLES_TEST_SECRET", "s");
-    }
+/// The endpoint that a child process sends its request to.
+const ENDPOINT: &str = "SPARKLES_TEST_PROXY_ENDPOINT";
+/// Set in a child process that builds its repository under a policy.
+const WITH_POLICY: &str = "SPARKLES_TEST_PROXY_POLICY";
+
+/// Ask `endpoint` for an object it does not have.
+async fn head_missing(endpoint: String, with_policy: bool) {
     let cfg = RepoConfig {
         name: "s3".into(),
         kind: RepoType::S3,
         bucket: Some("b".into()),
         region: Some("us-east-1".into()),
-        endpoint: Some(format!("http://127.0.0.1:{endpoint}")),
+        endpoint: Some(endpoint),
         path_style: true,
         allow_http: true,
         credentials: Credentials::Env {
@@ -76,24 +61,68 @@ async fn policies_bypass_environment_proxies() {
         },
         ..Default::default()
     };
-    let key = object_store::path::Path::from("sparkles-repo.json");
-
-    // under a policy (that admits the endpoint): straight to the endpoint
+    // a policy that admits the endpoint
     let policy = OutboundPolicy {
         allow_private: true,
         ..Default::default()
     };
-    let store = build_store_with(&cfg, Some(&policy)).unwrap();
+    let store = build_store_with(&cfg, with_policy.then_some(&policy)).unwrap();
+    let key = object_store::path::Path::from("sparkles-repo.json");
     let e = store.head(&key).await.unwrap_err();
     assert!(matches!(e, object_store::Error::NotFound { .. }), "{e}");
+}
+
+/// Run [`head_missing`] in a child process whose environment names `proxy`.
+async fn head_missing_in_child(endpoint: u16, proxy: u16, with_policy: bool) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "policies_bypass_environment_proxies"])
+        .env(ENDPOINT, format!("http://127.0.0.1:{endpoint}"))
+        .env("SPARKLES_TEST_KEY", "k")
+        .env("SPARKLES_TEST_SECRET", "s");
+    for v in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+    ] {
+        child.env(v, format!("http://127.0.0.1:{proxy}"));
+    }
+    for v in ["NO_PROXY", "no_proxy", WITH_POLICY] {
+        child.env_remove(v);
+    }
+    if with_policy {
+        child.env(WITH_POLICY, "1");
+    }
+    // the listeners answer on this runtime, so the wait must not block it
+    let out = tokio::task::spawn_blocking(move || child.output().unwrap())
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn policies_bypass_environment_proxies() {
+    if let Ok(endpoint) = std::env::var(ENDPOINT) {
+        return head_missing(endpoint, std::env::var_os(WITH_POLICY).is_some()).await;
+    }
+    let (proxy, via_proxy) = not_found().await;
+    let (endpoint, direct) = not_found().await;
+
+    // under a policy: straight to the endpoint
+    head_missing_in_child(endpoint, proxy, true).await;
     assert!(direct.load(Ordering::SeqCst) > 0);
     assert_eq!(via_proxy.load(Ordering::SeqCst), 0);
 
     // without one: through the environment's proxy
     let before = direct.load(Ordering::SeqCst);
-    let store = build_store_with(&cfg, None).unwrap();
-    let e = store.head(&key).await.unwrap_err();
-    assert!(matches!(e, object_store::Error::NotFound { .. }), "{e}");
+    head_missing_in_child(endpoint, proxy, false).await;
     assert!(via_proxy.load(Ordering::SeqCst) > 0);
     assert_eq!(direct.load(Ordering::SeqCst), before);
 }

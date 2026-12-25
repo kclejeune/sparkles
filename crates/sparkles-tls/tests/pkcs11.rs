@@ -85,20 +85,35 @@ fn connect(options: &ClientOptions) -> Arc<VerifiedCert> {
 #[test]
 #[ignore = "needs SoftHSM and pkcs11-tool"]
 fn keys_on_a_token_sign_handshakes() {
+    // SoftHSM finds its configuration through the environment, so the test runs again in a
+    // child process that starts with the variable set.
+    const CHILD: &str = "SPARKLES_TEST_PKCS11_DIR";
+    let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("softhsm2.conf");
+        std::fs::create_dir(dir.path().join("tokens")).unwrap();
+        std::fs::write(
+            &conf,
+            format!("directories.tokendir = {}/tokens\n", dir.path().display()),
+        )
+        .unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "keys_on_a_token_sign_handshakes"])
+            .env(CHILD, dir.path())
+            .env("SOFTHSM2_CONF", &conf)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    };
     let module = PathBuf::from(
         std::env::var_os("SPARKLES_TEST_SOFTHSM").expect("SPARKLES_TEST_SOFTHSM is not set"),
     );
-    let dir = tempfile::tempdir().unwrap();
-    let conf = dir.path().join("softhsm2.conf");
-    std::fs::create_dir(dir.path().join("tokens")).unwrap();
-    std::fs::write(
-        &conf,
-        format!("directories.tokendir = {}/tokens\n", dir.path().display()),
-    )
-    .unwrap();
-    // SAFETY: this is the only test of the binary, so no other thread reads the
-    // environment.
-    unsafe { std::env::set_var("SOFTHSM2_CONF", &conf) };
     let tool = || {
         let mut c = Command::new("pkcs11-tool");
         c.arg("--module").arg(&module);
@@ -124,9 +139,9 @@ fn keys_on_a_token_sign_handshakes() {
     ]));
     for (id, name) in [("01", "card"), ("02", "rsa3072")] {
         let pem = data(&format!("{name}.pem"));
-        let cert = dir.path().join("cert.der");
+        let cert = dir.join("cert.der");
         std::fs::write(&cert, CertificateDer::from_pem_file(&pem).unwrap()).unwrap();
-        let key = dir.path().join("key.der");
+        let key = dir.join("key.der");
         std::fs::write(
             &key,
             PrivateKeyDer::from_pem_file(&pem).unwrap().secret_der(),

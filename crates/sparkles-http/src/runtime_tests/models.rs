@@ -36,6 +36,22 @@ fn models(providers: Value, secrets: &[(&str, &str)]) -> Models {
     Models::new(cfg, secrets, policy())
 }
 
+/// Run the test `name` of this module again in a child process that starts with `var` set
+/// to `value`. Tests run beside each other in this process, so none may set a variable.
+fn run_with_env(name: &str, var: &str, value: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("runtime_tests::models::{name}")])
+        .env(var, value)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn draft_schema() -> OutputSchema {
     OutputSchema {
         name: "Draft",
@@ -375,8 +391,9 @@ fn refusals_and_outages() {
 #[test]
 fn keys_stay_in_headers() {
     let key = "sk-test-0123456789-secret";
-    // SAFETY: tests that read this variable run in this test only
-    unsafe { std::env::set_var("SPARKLES_TEST_MODEL_KEY_A19", key) };
+    if std::env::var_os("SPARKLES_TEST_MODEL_KEY_A19").is_none() {
+        return run_with_env("keys_stay_in_headers", "SPARKLES_TEST_MODEL_KEY_A19", key);
+    }
     let mock = MockModel::start(move |r: &Received, _| {
         // an error that echoes the key back
         (
@@ -723,6 +740,10 @@ async fn the_routes() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+    let key = "sk-route-test-key-987";
+    if std::env::var_os("SPARKLES_TEST_MODEL_KEY_ROUTES").is_none() {
+        return run_with_env("the_routes", "SPARKLES_TEST_MODEL_KEY_ROUTES", key);
+    }
     let dir = tempfile::tempdir().unwrap();
     let state = || {
         sparkles_runtime::state::AppState::new(
@@ -759,9 +780,6 @@ async fn the_routes() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(b.contains("no-models"), "{b}");
 
-    let key = "sk-route-test-key-987";
-    // SAFETY: only this test reads this variable
-    unsafe { std::env::set_var("SPARKLES_TEST_MODEL_KEY_ROUTES", key) };
     let mock = MockModel::start(|r: &Received, _| {
         if r.body.get("response_format").is_some() {
             (
