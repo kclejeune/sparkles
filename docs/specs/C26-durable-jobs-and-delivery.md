@@ -761,7 +761,8 @@ its own. The rewrite follows these rules.
 - The records keep their existing versions and shapes, so the clone needs the reader that
   its records and settings need and no newer one. Every record is checked, also one that
   the clone leaves out or writes anew, and one of an unknown family or version refuses the
-  clone.
+  clone. The profile version of an analysis manifest and the shape and digest of a delivery
+  payload are part of that check.
 
 The resume of a paused run first takes the source hold of its pinned inputs, in a clone and
 in a restore alike, and is refused when the dataset cannot hold one of them. The decision

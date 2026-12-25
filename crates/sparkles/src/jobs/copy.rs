@@ -102,11 +102,12 @@ fn validate(state: &ControlState, key: &[u8], value: &[u8]) -> Result<()> {
         index(&key[..end])
     } else if is("jobs/delivery-active/") {
         index(b"jobs/delivery-active/")
+    } else if is("jobs/delivery-payload/") {
+        super::outbox::validate_payload(state, key, value)
     } else if key.starts_with(ANALYSIS_PREFIX) {
         super::analysis::validate_record(key, value)
     } else {
-        // deliveries and recurring jobs are read whole by their own validation, which
-        // does not reach a payload without its delivery
+        // deliveries and recurring jobs are read whole by their own validation
         match value.first() {
             Some(&ledger::RECORD_VERSION) => Ok(()),
             _ => Err(ledger::corrupt(key, "the record version is unknown")),
@@ -552,6 +553,109 @@ mod tests {
         // and an index entry of this one, which the clone writes anew
         let key = format!("jobs/state/queued/{id}");
         run_copy(vec![(key.as_str(), &[1][..])], &|| Ok(())).unwrap();
+    }
+
+    fn record(json: &serde_json::Value) -> Vec<u8> {
+        ledger::encode(json).to_vec()
+    }
+
+    /// The version inside a manifest counts too, though the clone leaves manifests out.
+    #[test]
+    fn a_manifest_of_an_unknown_profile_refuses_the_copy() {
+        let id = Uuid::new_v4();
+        let key = format!("jobs/analysis/manifest/{id}");
+        let run = |profile: u32, run: Uuid| {
+            let value = record(&serde_json::json!({
+                "profileVersion": profile,
+                "run": run,
+                "dataset": id,
+                "branch": id,
+                "commit": 1,
+                "registryRevision": 1,
+                "definition": "a",
+                "jobRevision": "r",
+                "revision": "r",
+                "principal": "urn:p",
+                "graphs": ["urn:g"],
+                "footprint": "declaredGraphs",
+                "submittedSeq": 1,
+                "evaluatedMs": 1,
+                "expiresMs": null,
+                "plan": {
+                    "executor": { "kind": "count", "predicate": null },
+                    "automatic": false,
+                    "validForMs": null,
+                    "destination": null,
+                },
+                "previous": null,
+            }));
+            run_copy(vec![(key.as_str(), value.as_slice())], &|| Ok(()))
+        };
+        for profile in [1, 2] {
+            run(profile, id).unwrap();
+        }
+        for refused in [run(0, id), run(3, id), run(2, Uuid::new_v4())] {
+            let e = refused.unwrap_err().to_string();
+            assert!(e.contains("analysis manifest"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_delivery_payload_refuses_the_copy() {
+        let key = format!("jobs/delivery-payload/{}", Uuid::new_v4());
+        let run = |value: &[u8]| run_copy(vec![(key.as_str(), value)], &|| Ok(()));
+        run(b"\x01{\"value\":{\"a\":1}}").unwrap();
+        for value in [
+            &b"\x01"[..],
+            b"\x01{}",
+            b"\x01{\"value\":{\"a\":1}",
+            b"\x01{\"value\":{\"a\":1},\"encoding\":\"cbor\"}",
+        ] {
+            let e = run(value).unwrap_err().to_string();
+            assert!(e.contains("delivery-payload"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_delivery_payload_must_match_its_digest() {
+        let id = Uuid::new_v4();
+        let delivery = record(&serde_json::json!({
+            "view": {
+                "id": id,
+                "run": id,
+                "destination": "sink",
+                "eventType": "e",
+                "schemaVersion": 1,
+                "payloadDigest": sparkles_core::jobs::digest_hex(b"{\"a\":1}"),
+                "state": "pending",
+                "attempts": 0,
+                "nextEligibleMs": 0,
+                "createdMs": 0,
+                "stream": null,
+                "commit": 1,
+            },
+            "definition": "d",
+            "revision": "r",
+            "submitter": "urn:s",
+            "sender": "urn:s",
+            "destination_revision": "r",
+            "seq": 1,
+            "ordinal": 0,
+            "horizon_ms": 0,
+            "cycle_attempts": 0,
+            "lease": null,
+            "recovery": null,
+            "released_by": null,
+            "decisions": [],
+        }));
+        let delivery_key: Box<[u8]> = format!("jobs/delivery/{id}").into_bytes().into();
+        let entries = BTreeMap::from([(delivery_key, Arc::from(delivery))]);
+        let state = ControlState::from_entries(1, entries, &|| Ok(())).unwrap();
+        let key = format!("jobs/delivery-payload/{id}");
+        let check = |value: &[u8]| validate(&state, key.as_bytes(), value);
+        check(b"\x01{\"value\":{\"a\":1}}").unwrap();
+        let e = check(b"\x01{\"value\":{\"a\":2}}").unwrap_err();
+        assert!(e.to_string().contains("digest"), "{e}");
     }
 
     #[test]

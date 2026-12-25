@@ -177,6 +177,17 @@ struct Payload {
     value: Box<RawValue>,
 }
 
+impl Payload {
+    fn check_digest(&self, delivery: &Delivery) -> Result<()> {
+        if digest_hex(self.value.get().as_bytes()) != delivery.payload_digest {
+            return Err(Error::Corrupt(
+                "delivery payload digest does not match".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Decision {
@@ -295,6 +306,17 @@ fn active(base: &ControlState) -> impl Iterator<Item = Result<Record>> {
             .filter(Record::active)
             .ok_or_else(|| Error::Corrupt("delivery index has a missing or inactive record".into()))
     })
+}
+
+/// Refuse a payload that a claim of its delivery could not read, by its shape or its
+/// digest. One without a delivery is checked by its shape.
+pub(super) fn validate_payload(base: &ControlState, key_bytes: &[u8], value: &[u8]) -> Result<()> {
+    let id = ledger::uuid_at_end(key_bytes, PAYLOAD_PREFIX)?;
+    let payload: Payload = ledger::decode(key_bytes, value)?;
+    match get(base, id)? {
+        Some(record) => payload.check_digest(&record.view),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn validate_records(base: &ControlState) -> Result<()> {
@@ -763,11 +785,7 @@ impl Jobs {
             base.get(&payload_key)
                 .ok_or_else(|| Error::Corrupt("delivery payload is missing".into()))?,
         )?;
-        if digest_hex(payload.value.get().as_bytes()) != r.view.payload_digest {
-            return Err(Error::Corrupt(
-                "delivery payload digest does not match".into(),
-            ));
-        }
+        payload.check_digest(&r.view)?;
         let destination = settings.destinations[&r.view.destination].clone();
         let expires_at = self
             .runtime()

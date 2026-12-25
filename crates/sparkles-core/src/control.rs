@@ -335,7 +335,7 @@ impl PartialEq for ControlState {
 impl ControlState {
     /// A state at sequence `seq` that follows commit 0 and holds `entries`, as a clone
     /// starts with. An entry that no frame could have written is refused. `check` runs
-    /// every few hundred entries, and its first error stops the build.
+    /// at least every 256 entries, and its first error stops the build.
     pub fn from_entries(
         seq: u64,
         entries: std::collections::BTreeMap<Box<[u8]>, Arc<[u8]>>,
@@ -892,7 +892,8 @@ mod tests {
         let encode = |n| encode_checkpoint_with(&state, &stop_at(n));
         build(usize::MAX).unwrap();
         let checks = calls.get();
-        assert!(checks >= 4, "{checks}");
+        // four for the entries, four for the leaves and two for the branches of the map
+        assert!(checks >= 10, "{checks}");
         for n in 0..checks {
             assert!(matches!(build(n), Err(Error::Cancelled)), "{n}");
         }

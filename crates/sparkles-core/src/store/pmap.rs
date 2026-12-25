@@ -42,8 +42,9 @@ const BRANCH_CAP: usize = 16;
 /// capacity, so a deeper tree would hold more than 4^31 entries.
 const MAX_DEPTH: usize = 32;
 
-/// The most nodes a build from sorted entries makes between two calls of its check.
-const CHECK_NODES: usize = 64;
+/// The most nodes a build from sorted entries makes between two calls of its check. With
+/// leaves of 16 entries, and at every level of branches, that is 256 entries or children.
+const CHECK_NODES: usize = 16;
 
 /// Up to `N` values stored in place, so that a node is one allocation and a descent
 /// follows one pointer for each level.
@@ -1748,6 +1749,24 @@ mod tests {
             assert!(built.is_err(), "the check failed at call {stop}");
             assert_eq!(made, stop);
         }
+    }
+
+    #[test]
+    fn a_checked_sorted_build_reads_at_most_256_entries_between_checks() {
+        use std::cell::Cell;
+        let (read, checked) = (Cell::new(0usize), Cell::new(0usize));
+        let entries = (0..5000u64).map(|k| {
+            // the entry that opens a leaf is read before the check of the full ones
+            assert!(read.get() - checked.get() <= 256, "entry {k}");
+            read.set(read.get() + 1);
+            (k, k)
+        });
+        PMap::<u64, u64, 16>::try_from_sorted_iter(entries, || {
+            checked.set(read.get());
+            Ok::<(), Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(read.get(), 5000);
     }
 
     #[test]

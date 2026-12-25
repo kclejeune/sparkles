@@ -278,7 +278,8 @@ pub(super) fn validate_record(key: &[u8], value: &[u8]) -> Result<()> {
     if is("target") || is("current") {
         ledger::decode::<Uuid>(key, value).map(drop)
     } else if is("manifest") {
-        ledger::decode::<Manifest>(key, value).map(drop)
+        let id = ledger::uuid_at_end(key, b"jobs/analysis/manifest/")?;
+        check_manifest(&ledger::decode(key, value)?, id)
     } else if is("result") {
         ledger::decode::<Assessment>(key, value).map(drop)
     } else {
@@ -295,12 +296,18 @@ fn read<T: serde::de::DeserializeOwned>(state: &ControlState, key: &[u8]) -> Res
 
 pub(super) fn manifest(state: &ControlState, id: Uuid) -> Result<Manifest> {
     let m: Manifest = read(state, &input(id))?.ok_or_else(unverified)?;
+    check_manifest(&m, id)?;
+    Ok(m)
+}
+
+/// Refuse a manifest of a profile this build does not read, or of another run than `id`.
+fn check_manifest(m: &Manifest, id: Uuid) -> Result<()> {
     if !matches!(m.profile_version, 1 | MANIFEST_VERSION) || m.run != id {
         return Err(Error::Corrupt(
             "unsupported or mismatched analysis manifest".into(),
         ));
     }
-    Ok(m)
+    Ok(())
 }
 
 /// Keep the installed and requested revisions independently of the terminal
