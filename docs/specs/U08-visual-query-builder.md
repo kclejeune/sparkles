@@ -728,46 +728,57 @@ at most 1,000 IRIs and literals, with or without brackets around each term. `UND
 triple terms lock it.
 
 Each group is a tinted hull with a small labelled handle, which is a node of the canvas.
-The handle gives the group a place in the focus order and a panel, and an edge into a
-group that has no node of its own has something to stand in. Hulls nest as the groups do.
-A node bound in several groups sits in the innermost hull that holds all its uses, so the
-subject of a `UNION`'s branches sits outside both lanes, and the edges are coloured by
-their group to show where each one belongs. The lanes of a union alternate between two
-tints. A `VALUES` is a node joined to its variable by a dotted line. Handles are keyed
-`g:<kind>:<n>` and `VALUES` blocks `vs:<variable>:<n>`, both by their order in the text.
-A form opened from a handle closes when typing changes the groups, since the key could
-then name another one.
+The handle gives the group a place in the focus order and a panel, and an edge into a group
+that has no node of its own has something to stand in. Hulls nest as the groups do. A node
+bound in several groups sits in the innermost hull that holds all its uses, so the subject
+of a `UNION`'s branches sits outside both lanes, and the edges are coloured by their group
+to show where each one belongs. The lanes of a union alternate between two tints. A
+`VALUES` is a node joined to its variable by a dotted line. Handles are keyed
+`g:<kind>:<n>` and `VALUES` blocks `vs:<variable>:<n>`, both by their order in the text. A
+form opened from a handle closes when typing changes the groups or reorders alike ones,
+such as two branches that change places, since the key could then name another one.
 
 The edits keep the splice core and its R3 check. An edge's panel moves its triple into a
-`MINUS`, a `FILTER NOT EXISTS` or a `GRAPH`, writes an alternative predicate beside it in
-a `UNION`, and takes it out into the group around its own. A move into a `GRAPH` joins a
-`GRAPH` of that name in the same group when there is one. A `MINUS` is written after
+`MINUS`, a `FILTER NOT EXISTS` or a `GRAPH`, writes an alternative predicate beside it in a
+`UNION`, and takes it out into the group around its own. A new `GRAPH` or `UNION` takes the
+edge's own place, and an edge taken out of a group stands where the group was or right
+after it, so a `MINUS` or a `BIND` after it still reads its variables. A move into a
+`GRAPH` joins a `GRAPH` of that name in the same group unless something between the two
+depends on the order. An edge that becomes optional goes after the other patterns as
+before, but stays ahead of a `MINUS` or a locked block that only it serves. Where no place
+keeps the meaning, and where a filter, a `MINUS` or a `BIND` left behind would lose a
+variable that only the edge binds, the edit is refused. A `MINUS` is written after
 everything that binds a variable it uses, because its place in the group decides what it
-takes away from. A move into either negation is refused when no other pattern of the
-group shares a variable with the triple, since such a `MINUS` removes nothing and such a
-`NOT EXISTS` tests the whole dataset. An alternative is refused where it would nest a union
-in a union, and where the edge's branch holds more than the edge, because the rest of the
-branch would then apply to one alternative only. A handle's panel adds an edge in its
-group, adds a branch to its union, renames the graph and deletes the group. Deleting is
-refused while the group holds a locked block, so locked text still goes only after its own
-confirmation. A group that loses its last triple goes with it, as do a branch's `UNION`
+takes away from. A move into either negation is refused when no other pattern of the group
+shares a variable with the triple, since such a `MINUS` removes nothing and such a
+`NOT EXISTS` tests the whole dataset. An alternative is refused where it would nest a union in a
+union, and where the edge's branch holds more than the edge, because the rest of the branch
+would then apply to one alternative only. A handle's panel adds an edge in its group, adds
+a branch to its union, renames the graph and deletes the group. Deleting is refused while
+the group holds a locked block or a locked filter, so locked text still goes only after its
+own confirmation. A group that loses its last triple goes with it, as do a branch's `UNION`
 and a union without branches. The terms of a `VALUES` are added and removed one at a time,
 and the last one cannot be removed, because an empty `VALUES` matches nothing. The panel
 lists the first 50.
 
-A new triple still goes to the group that owns its subject. A filter goes after the
-binding triple of the outermost group, as in Phase 2, and never into a `MINUS` or a
-`NOT EXISTS`, whose variables are also left out of the projection. Deleting a node that
-names a `GRAPH` is refused. **Use in query** and **Apply to query** of
-[U11](U11-linked-views.md) read the new kinds, and a `VALUES` that **Use in query** writes
-opens in the same panel. The plan overlay of [U04](U04-live-query-profiling.md) matches the
-patterns inside a `GRAPH` by the graph's name, and gives the handle of a `MINUS`, a `UNION`
-or a `FILTER NOT EXISTS` of the `WHERE` group its operator's numbers.
+The variables a locked block binds leave out those of its filters and `MINUS` parts and
+those that a subquery inside it does not project. A variable belongs to the innermost group
+around all of its uses, so one shared by a branch and a `GRAPH` belongs to the group around
+both. One that only several `OPTIONAL`s use stays with the first, as in Phase 2. A new
+triple still goes to the group that owns its subject. A filter goes after the binding
+triple of the outermost group, as in Phase 2, and never into a `MINUS` or a `NOT EXISTS`,
+whose variables are also left out of the projection. Deleting a node that names a `GRAPH`
+is refused. **Use in query** and **Apply to query** of [U11](U11-linked-views.md) read the
+new kinds, and a `VALUES` that **Use in query** writes opens in the same panel. The plan
+overlay of [U04](U04-live-query-profiling.md) matches the patterns inside a `GRAPH` by the
+graph's name, and gives the handle of a `MINUS`, a `UNION` or a `FILTER NOT EXISTS` of the
+`WHERE` group its operator's numbers.
 
 **Build a query** is a button in the details of a class of the Explore overview. It opens a
 new editor tab with `SELECT * WHERE { ?person a ex:Person . }`, named by §2.2's rule for
 variables, with the pane open and focused. A build from a past state of the overview keeps
-that state, and on a phone the **Pattern** tab is in front.
+the state on screen, also while another one is being read or after that read failed, and on
+a phone the **Pattern** tab is in front.
 
 The canvas offers no way to write a union in a union, a filter, `OPTIONAL` or `VALUES` in a
 negation, or a `VALUES` of several variables. These follow from §4.1, and the editor writes

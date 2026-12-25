@@ -158,6 +158,8 @@
   let lapsed = $state<OvGraph | null>(null);
   /** The state the picture shows, which a time-lapse step starts from. */
   let drawnAt = '';
+  /** The state `profiles` were read at. */
+  let profilesAt = '';
   let timeCtl: AbortController | undefined;
 
   /** The classes the profiles have instances of, drawn or filtered out. */
@@ -365,6 +367,7 @@
     const p = await api.schemaProfiles(ds, { signal, ...(at ? { at } : {}) });
     if (signal.aborted) throw new DOMException('superseded', 'AbortError');
     profiles = p.classes;
+    profilesAt = at ?? '';
     if (mode === 'classes') baseCommit = p.snapshot.commit ?? null;
     loadMs = performance.now() - t;
     // a dataset of built-in classes only keeps them, others start without them
@@ -627,6 +630,10 @@
     timeCtl?.abort();
     drawnAt = '';
   }
+
+  /** The state the picture shows. While a read of another one runs or after it failed, this
+   * is not the slider's. */
+  const shownAt = () => (lapsed ? drawnAt : profilesAt);
 
   /** Read the class level at the slider's state, or apply one time-lapse step to it. */
   async function readTime() {
@@ -1110,7 +1117,8 @@
         <button
           class="btn sm"
           title="Open the Pattern pane on the instances of this class"
-          onclick={() => sel?.iri && onbuild?.(sel.iri, ovAt || undefined)}>Build a query</button
+          onclick={() => sel?.iri && onbuild?.(sel.iri, shownAt() || undefined)}
+          >Build a query</button
         >
       {/if}
       {#if sel.openable}

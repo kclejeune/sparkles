@@ -342,8 +342,9 @@ pub struct Locked {
     pub kind: String,
     pub vars: Vec<String>,
     /// the variables the block binds for the rest of its group: the target of a `BIND`
-    /// or `LET`, the variables of `VALUES`, a subquery's projection, and every variable of
-    /// a group, `OPTIONAL`, `UNION`, `GRAPH`, `SERVICE`, `LATERAL` or locked statement;
+    /// or `LET`, the variables of `VALUES`, a subquery's projection, and what the parts of
+    /// a group, `OPTIONAL`, `UNION`, `GRAPH`, `SERVICE`, `LATERAL` or locked statement bind,
+    /// which leaves out the variables of a filter or a `MINUS` and those a subquery hides;
     /// none for `MINUS`, the modifiers and the clauses outside the `WHERE` group
     pub binds: Vec<String>,
     /// every variable token in the block, for a rename the person confirms
@@ -718,22 +719,81 @@ impl<'t, 's> Reader<'t, 's> {
     }
 
     /// The variables a locked block of `kind` over `n` binds for the rest of its group.
-    fn binds(&self, n: NodeId, kind: &str, vars: &[String]) -> Vec<String> {
+    fn binds(&self, n: NodeId, kind: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !matches!(
+            kind,
+            "ORDER BY"
+                | "GROUP BY"
+                | "HAVING"
+                | "LIMIT"
+                | "OFFSET"
+                | "CONSTRUCT"
+                | "DESCRIBE"
+                | "FROM"
+        ) {
+            self.bound(n, &mut out);
+        }
+        out
+    }
+
+    /// The variables the pattern `n` gives its solutions, each once, onto `out`.
+    fn bound(&self, n: NodeId, out: &mut Vec<String>) {
         let t = self.tree;
-        match kind {
-            "BIND" => {
-                // the variable after `AS`
-                let toks = self.tokens(n);
-                toks.windows(2)
-                    .find(|w| t.token_kind(w[0]) == TokenKind::Kw(Kw::As))
-                    .filter(|w| matches!(t.token_kind(w[1]), TokenKind::Var1 | TokenKind::Var2))
-                    .map(|w| vec![t.token_text(w[1])[1..].to_string()])
-                    .unwrap_or_default()
+        let mut add = |vars: Vec<String>| {
+            for v in vars {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
             }
-            "LET" => self.vars(n).into_iter().take(1).collect(),
-            "MINUS" | "ORDER BY" | "GROUP BY" | "HAVING" | "LIMIT" | "OFFSET" | "CONSTRUCT"
-            | "DESCRIBE" | "FROM" | "SEMIJOIN" | "ANTIJOIN" => Vec::new(),
-            _ => vars.to_vec(),
+        };
+        match t.kind(n) {
+            K::Filter | K::Minus | K::SemiJoin | K::AntiJoin => {}
+            // the variables after the last `AS`, since the expression may hold a subquery
+            K::Bind | K::Unfold => {
+                let toks = self.tokens(n);
+                let at = toks
+                    .iter()
+                    .rposition(|&k| t.token_kind(k) == TokenKind::Kw(Kw::As))
+                    .map_or(toks.len(), |i| i + 1);
+                add(toks[at..]
+                    .iter()
+                    .filter(|&&k| matches!(t.token_kind(k), TokenKind::Var1 | TokenKind::Var2))
+                    .map(|&k| t.token_text(k)[1..].to_string())
+                    .collect());
+            }
+            K::Let => add(self.vars(n).into_iter().take(1).collect()),
+            K::SubSelect => {
+                let select = t.child_nodes(n).find(|&c| t.kind(c) == K::SelectClause);
+                match select.map(|c| self.projection(c)) {
+                    Some(pr) if !pr.star => add(pr.vars),
+                    _ => {
+                        for c in t.child_nodes(n) {
+                            if matches!(
+                                t.kind(c),
+                                K::WhereClause | K::GroupGraphPattern | K::ValuesClause
+                            ) {
+                                self.bound(c, out);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                for e in t.children(n) {
+                    match *e {
+                        Element::Token(k) => {
+                            if matches!(t.token_kind(k), TokenKind::Var1 | TokenKind::Var2) {
+                                let name = t.token_text(k)[1..].to_string();
+                                if !out.contains(&name) {
+                                    out.push(name);
+                                }
+                            }
+                        }
+                        Element::Node(c) => self.bound(c, out),
+                    }
+                }
+            }
         }
     }
 
@@ -752,7 +812,7 @@ impl<'t, 's> Reader<'t, 's> {
         };
         Locked {
             kind: kind.to_string(),
-            binds: self.binds(n, kind, &vars),
+            binds: self.binds(n, kind),
             var_refs: self.var_refs(n),
             vars,
             text: self.tree.src[range.clone()].to_string(),

@@ -3179,7 +3179,8 @@
                   onbuild={(cls, at) =>
                     openQuery(classQuery(cls, prefixes), shortLabel(cls, prefixes), {
                       pattern: true,
-                      at,
+                      // the overview's own state, not that of the resource strip
+                      at: at ?? '',
                     })}
                   branch={overviewBranch}
                   start={overviewMode}

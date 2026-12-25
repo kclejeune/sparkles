@@ -370,6 +370,37 @@ test('the overview reads the profiles again when a time-lapse step fails', async
   await expect.poll(() => profiles.slice(failedAt).some((u) => /at=commit:\d/.test(u))).toBe(true);
 });
 
+test('Build a query keeps the state the overview shows, not one it could not read', async ({
+  page,
+}) => {
+  await page.goto('/ui/explore?ds=chrono4');
+  const ov = page.getByTestId('overview');
+  await expect(page.getByRole('navigation', { name: 'Overview levels' })).toBeVisible();
+  await page.keyboard.press('Shift+H');
+  const slider = page.getByRole('region', { name: 'Overview history time slider' });
+  const thumb = slider.getByRole('slider', { name: 'Commit' });
+  const status = slider.locator('[role="status"]');
+  await thumb.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(status).toHaveText('Class overview at commit 3');
+  // the read of commit 2 never ends, so commit 3 stays on screen
+  let asked = false;
+  await page.route(/\/profiles.*commit(:|%3A)2/, () => {
+    asked = true;
+  });
+  await thumb.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => asked).toBe(true);
+  await ov.getByRole('button', { name: 'List' }).click();
+  await ov.locator('tbody tr').first().getByRole('button').first().click();
+  await ov
+    .getByRole('region', { name: 'Selected node' })
+    .getByRole('button', { name: 'Build a query' })
+    .click();
+  await expect(page).toHaveURL(/\/query\?.*at=commit(:|%3A)3/);
+  await expect(page.locator('.pcanvas')).toBeFocused({ timeout: 30_000 });
+});
+
 test('a write receipt on the query page shows the write on the graph', async ({ page }) => {
   await page.goto('/ui/query');
   const editor = page.locator('.cm-content');

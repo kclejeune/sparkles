@@ -599,6 +599,37 @@ fn ranges_for_the_edits_of_phase_2() {
 }
 
 #[test]
+fn a_locked_block_binds_only_what_its_solutions_hold() {
+    let binds = |block: &str| {
+        let p = ok(&format!("SELECT * {{ ?z a ?z . {block} }}"));
+        match &items(&p)[1] {
+            Item::Locked(l) => l.binds.clone(),
+            i => panic!("{i:?}"),
+        }
+    };
+    // a subquery hides what it does not project
+    assert_eq!(binds("GRAPH ?g { SELECT ?a { ?s ?p ?a } }"), ["g", "a"]);
+    assert_eq!(
+        binds("{ SELECT (COUNT(?s) AS ?n) { ?s ?p ?a } } UNION { ?b a ?c }"),
+        ["n", "b", "c"]
+    );
+    assert_eq!(
+        binds("{ SELECT * { ?s a ?a FILTER(?q > 1) } ORDER BY ?r }"),
+        ["s", "a"]
+    );
+    // a filter and a MINUS bind nothing, and a BIND only its target
+    assert_eq!(
+        binds("OPTIONAL { ?a a ?b MINUS { ?c a ?a } FILTER EXISTS { ?d a ?a } BIND(?e AS ?f) }"),
+        ["a", "b", "f"]
+    );
+    assert_eq!(
+        binds("BIND(EXISTS { SELECT (1 AS ?q) { ?s a ?a } } AS ?y)"),
+        ["y"]
+    );
+    assert_eq!(binds("SERVICE ?u { ?a a ?b }"), ["u", "a", "b"]);
+}
+
+#[test]
 fn unicode_ranges_are_bytes() {
     let q = "SELECT * { ?s <http://x/p> \"é😀\" . ?s <http://x/q> ?o }";
     let p = ok(q);

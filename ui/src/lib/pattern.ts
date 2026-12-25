@@ -278,6 +278,50 @@ export function groupsOf(p: PatternOk): PlacedGroup[] {
   return out;
 }
 
+/**
+ * Whether the key of a group or a VALUES names the same one before and after typing. A key
+ * counts the elements before it, so the groups must have the same places in both. Reordering
+ * alike groups keeps their places, so the element and each group around it must also have
+ * the text they had, or all others in the same place must. Typing inside one group changes
+ * its text alone, while a swap of two changes both.
+ */
+export function keyStays(
+  before: { p: PatternOk; text: string },
+  after: { p: PatternOk; text: string },
+  key: string,
+): boolean {
+  const a = keyTexts(before.p, before.text, key);
+  const b = keyTexts(after.p, after.text, key);
+  if (!a || !b || a.shape !== b.shape) return false;
+  return a.levels.every(({ at, texts }, k) => {
+    const now = b.levels[k].texts;
+    return texts[at] === now[at] || texts.every((t, i) => i === at || t === now[i]);
+  });
+}
+
+/** For `keyStays`: the places of all groups and VALUES, and for the element and each group
+ * around it, the texts of the elements in its place with its index among them. */
+function keyTexts(p: PatternOk, text: string, key: string) {
+  const all = [
+    ...groupsOf(p).map((x) => ({ key: x.key, item: x.group as Group | Values, path: x.path })),
+    ...valuesOf(p).map((x) => ({ key: x.key, item: x.values as Group | Values, path: x.path })),
+  ].map((x) => ({
+    ...x,
+    place: `${placeOf(x.path)}${'var' in x.item ? `|${x.item.var}` : ''}`,
+    text: text.slice(x.item.range.from, x.item.range.to),
+  }));
+  const own = all.find((x) => x.key === key);
+  if (!own) return null;
+  const chain = new Set<Group | Values>([own.item, ...own.path.slice(1)]);
+  const levels = all
+    .filter((x) => chain.has(x.item))
+    .map((x) => {
+      const peers = all.filter((y) => y.place === x.place);
+      return { at: peers.indexOf(x), texts: peers.map((y) => y.text) };
+    });
+  return { shape: all.map((x) => `${x.key} ${x.place}`).join('\n'), levels };
+}
+
 /** The kinds of the groups around an item, with the name of each GRAPH: `graph(?g)/minus`.
  * Two branches of a union have the same place. */
 export const placeOf = (path: Group[]): string =>
@@ -309,7 +353,8 @@ export function groupLabel(path: Group[]): string {
  * The group each variable, IRI and blank node label belongs to, by its key: where its node
  * is drawn, and where a new triple or filter on it goes. It is the innermost group around
  * all of its uses. A term of two branches of a union belongs to the group around the union,
- * and one that only several OPTIONALs use belongs to the first of them. A use in a `MINUS`
+ * one of two GRAPHs to the group around both, and one that only several OPTIONALs of a
+ * group use to the first of them. A use in a `MINUS`
  * or a `NOT EXISTS` counts only when there is no other, and so does a locked block's.
  */
 export function owners(p: PatternOk): Map<string, Group[]> {
@@ -345,8 +390,8 @@ function common(uses: Group[][]): Group[] {
     const at = left.find((u) => u.length === depth);
     if (at) return at;
     const same = left.filter((u) => u[depth] === left[0][depth]);
-    if (same.length < left.length && left[0][depth - 1].kind === 'union')
-      return left[0].slice(0, depth - 1);
+    if (same.length < left.length && !left.every((u) => u[depth].kind === 'optional'))
+      return left[0].slice(0, left[0][depth - 1].kind === 'union' ? depth - 1 : depth);
     left = same;
   }
 }
@@ -1054,6 +1099,104 @@ export function anchor(g: Group, binds: Set<string>, skip: Set<Item> = new Set()
   return at >= 0 ? items[at] : null;
 }
 
+/** The variables an item gives the solutions of its group. A filter, a `MINUS` and a
+ * `NOT EXISTS` give none. */
+export function gives(item: Item): string[] {
+  switch (item.type) {
+    case 'triple':
+      return [...bindsOf(item.s, item.p, item.o)];
+    case 'values':
+      return [item.var];
+    case 'locked':
+      return item.binds ?? item.vars;
+    case 'group':
+      if (item.kind === 'minus' || item.kind === 'not-exists') return [];
+      return [
+        ...(item.graph?.kind === 'var' ? [item.graph.value] : []),
+        ...item.items.flatMap(gives),
+      ];
+    default:
+      return [];
+  }
+}
+
+/** The locked blocks that only join with what stands before them. The others, such as a
+ * `BIND`, read it. */
+const JOINS: ReadonlySet<string> = new Set([
+  'triples',
+  'group',
+  'subquery',
+  'UNION',
+  'GRAPH',
+  'VALUES',
+]);
+
+/** Whether an item works on the solutions of the items before it, so that its place in the
+ * group counts. */
+const ordered = (i: Item): boolean =>
+  (i.type === 'locked' && !JOINS.has(i.kind)) ||
+  (i.type === 'group' && (i.kind === 'minus' || i.kind === 'optional'));
+
+/**
+ * The items of a triple's group that use a variable of it that nothing else gives them: a
+ * filter or a `NOT EXISTS` anywhere in the group, and a `MINUS`, an `OPTIONAL` or a locked
+ * block such as a `BIND` after the triple, which read only what stands before them. Such a
+ * `MINUS` removes nothing once the triple is gone or stands after it.
+ */
+export function dependents({ triple, path, index }: Placed): Item[] {
+  const g = last(path);
+  const binds = bindsOf(triple.s, triple.p, triple.o);
+  return g.items.filter((item, n) => {
+    const late = ordered(item);
+    const scoped = item.type === 'filter' || (item.type === 'group' && item.kind === 'not-exists');
+    if (!(late && n > index) && !scoped) return false;
+    const given = new Set(
+      g.items.filter((x, k) => x !== triple && x !== item && (!late || k < n)).flatMap(gives),
+    );
+    return varsOf(item).some((v) => binds.has(v) && !given.has(v));
+  });
+}
+
+/** Refuse to take a triple away from what depends on it in its group. */
+export function checkFree(placed: Placed) {
+  const [item] = dependents(placed);
+  if (!item) return;
+  const { triple: t } = placed;
+  const binds = bindsOf(t.s, t.p, t.o);
+  const v = varsOf(item).find((x) => binds.has(x));
+  const what =
+    item.type === 'filter'
+      ? 'A filter'
+      : item.type === 'locked'
+        ? `The locked ${item.kind}`
+        : `The ${groupLabel([...placed.path, item as Group])}`;
+  throw new EditError(`${what} beside the edge needs ?${v} from it. Move or delete that first`);
+}
+
+/** The item that a replacement of a triple in its own place follows: the rest of its
+ * statement, or the item before it. */
+export function placeAt({ triple, path, index }: Placed): Item | null {
+  const g = last(path);
+  return (
+    g.items.findLast((i) => i.type === 'triple' && i.stmt === triple.stmt && i !== triple) ??
+    g.items[index - 1] ??
+    null
+  );
+}
+
+/** The GRAPH of a triple's group that the triple joins when it moves into the graph `name`:
+ * one with no item between them that uses a variable of the triple and depends on its
+ * place. */
+export function graphFor({ triple, path, index }: Placed, name: string) {
+  const g = last(path);
+  const binds = bindsOf(triple.s, triple.p, triple.o);
+  return g.items.find((i, n): i is Item & { type: 'group' } => {
+    if (i.type !== 'group' || i.graph?.text !== name) return false;
+    const between = g.items.slice(Math.min(n, index) + 1, Math.max(n, index));
+    return !between.some((x) => ordered(x) && varsOf(x).some((v) => binds.has(v)));
+  });
+}
+
 /** Whether an item is a triples statement, editable or locked, without its `.`. */
 function undotted(text: string, item: Item | undefined): boolean {
   if (!item || !(item.type === 'triple' || (item.type === 'locked' && item.kind === 'triples')))
@@ -1367,8 +1510,9 @@ export function resolveTerm(t: string, p: PatternOk, extra: Prefixes = []): Term
  *   of a `;` list, or the statement with its line. A GRAPH, a branch of a UNION, a MINUS
  *   or a NOT EXISTS goes with its last triple, since an empty one means something else;
  * - `optional` moves the triple into `OPTIONAL { s p o . }` in its group, placed like a
- *   new triple, or back out of its OPTIONAL into the group around it, deleting the
- *   OPTIONAL when nothing else is left in it.
+ *   new triple but before a MINUS or a locked block that needs it, or back out of its
+ *   OPTIONAL to the same place in the group around it, deleting the OPTIONAL when nothing
+ *   else is left in it.
  */
 export function edit(text: string, p: PatternOk, e: Edit): Change[] {
   if (!p.root) throw new EditError('this query has no WHERE group to edit');
@@ -1401,40 +1545,44 @@ export function edit(text: string, p: PatternOk, e: Edit): Change[] {
   if (negated(path)) throw new EditError(`Take the edge out of the ${groupLabel(path)} first`);
   const binds = bindsOf(triple.s, triple.p, triple.o);
   const words = statement(triple.s.text, triple.p.text, triple.o.text);
+  const rest = new Set<Item>([triple]);
+  let after = anchor(g, binds, rest);
+  const needs = dependents(placed).find(ordered);
+  if (needs) {
+    // before what reads it, which nothing that joins with it may follow
+    const n = g.items.indexOf(needs);
+    if (g.items.slice(n + 1).some((i) => !ordered(i) && gives(i).some((v) => binds.has(v))))
+      throw new EditError('A part that needs the edge stands before the rest of the pattern');
+    after = g.items.slice(0, n).findLast((i) => i !== triple) ?? null;
+  }
   // into an OPTIONAL at the end of its group
-  return replaceIn(text, placed, binds, `OPTIONAL { ${words} }`);
+  return replaceIn(text, placed, after, `OPTIONAL { ${words} }`);
 }
 
 /** Move a triple out of the statement that holds it into `fragment`, an element of the same
- * group placed as a new item is, or after every item with `atEnd`. */
+ * group that follows `after`, another item of it, or starts the group. */
 export function replaceIn(
   text: string,
   placed: Placed,
-  binds: Set<string>,
+  after: Item | null,
   fragment: string,
-  atEnd = false,
 ): Change[] {
-  const { triple, path } = placed;
-  const g = last(path);
-  // the statement may be the anchor: one that keeps other triples can be followed
-  const alone = g.items.filter((i) => i.type === 'triple' && i.stmt === triple.stmt).length === 1;
-  const skip = new Set<Item>(alone ? [triple] : []);
-  const after = atEnd
-    ? (g.items.filter((i) => !skip.has(i)).at(-1) ?? null)
-    : anchor(g, binds, skip);
+  const g = last(placed.path);
   return merge(removeTriple(text, placed, g), insertItem(text, g, after, fragment, false));
 }
 
 /** Move a triple out of its group into the one around it (around the union, for a branch),
- * with the group when nothing else is left in it. */
+ * with the group when nothing else is left in it. It takes the group's place or stands
+ * right after it, so a `MINUS` that follows the group still sees it. */
 export function moveOut(text: string, placed: Placed): Change[] {
   const { triple, path } = placed;
   const parentPath = path.slice(0, last(path).kind === 'union-branch' ? -2 : -1);
   const parent = last(parentPath);
   const child = path[parentPath.length] as Item & { type: 'group' };
   const empty = path.slice(parentPath.length).every((g) => g.items.length === 1);
-  const binds = bindsOf(triple.s, triple.p, triple.o);
-  const after = anchor(parent, binds, new Set<Item>(empty ? [child] : []));
+  // a filter that stays in an OPTIONAL becomes the condition of its join
+  if (!isOptional(path) && !negated(path)) checkFree(placed);
+  const after = empty ? (parent.items[parent.items.indexOf(child) - 1] ?? null) : child;
   const words = statement(triple.s.text, triple.p.text, triple.o.text);
   const changes = insertItem(text, parent, after, words, true);
   const dels = empty ? dropItem(text, parent, child, after) : removeTriple(text, placed, parent);

@@ -68,12 +68,12 @@
     groupsOf,
     isOptional,
     keyOfPath,
+    keyStays,
     lockedOf,
     MAX_TEXT,
     missingPrefixes,
     negated,
     overCaps,
-    placeOf,
     prefixesIn,
     RDF_TYPE,
     renamed,
@@ -540,16 +540,17 @@
       for (const [from, to] of renamed(drawn, next) ?? []) layouts.rename(tab, from, to);
     }
     // the key of a group counts the groups before it, so another group may take it over
-    const moved = !!answer && groupShape(answer) !== groupShape(a);
-    if (moved && edgeIn) {
+    const stays = (key: string) =>
+      !answer || keyStays({ p: answer, text: drawnText }, { p: a, text }, key);
+    if (edgeIn && !stays(edgeIn.group)) {
       closeForms();
       live = 'The pattern changed. Select the group again';
     }
     if (
       selected &&
       'node' in selected &&
-      ((moved && selected.node.kind === 'group') ||
-        (selected.node.kind === 'values' && valuesShape(answer) !== valuesShape(a)))
+      (selected.node.kind === 'group' || selected.node.kind === 'values') &&
+      !stays(selected.node.id)
     )
       selected = null;
     // the open panel follows its element by id, or closes when it is gone
@@ -570,18 +571,6 @@
     drawnText = text;
     timing = { parseMs, drawMs: performance.now() - t0 };
   }
-
-  /** The groups of a pattern in text order, as far as their keys depend on them. */
-  const groupShape = (p: PatternOk) =>
-    groupsOf(p)
-      .map((x) => placeOf(x.path))
-      .join('\n');
-  const valuesShape = (p: PatternOk | null) =>
-    p
-      ? valuesOf(p)
-          .map((x) => `${x.key} ${placeOf(x.path)}`)
-          .join('\n')
-      : '';
 
   async function parse(raw: string) {
     const mine = ++seq;
@@ -661,17 +650,13 @@
     return {};
   }
 
-  /** What the key of a filter, a group, a VALUES or a locked block names in a pattern: its
+  /** What the key of a filter, a VALUES or a locked block names in a pattern: its
    * text and where it sits, so a key that typing moved onto another copy is noticed. */
   function keyed(p: PatternOk, e: AnyEdit): string | null | undefined {
     if (e.kind === 'filter-edit' || e.kind === 'filter-delete') {
       const f = filterKeys(p).find((x) => x.key === e.filter);
       if (!f) return null;
       return `${f.filter.text}|${f.group.kind}|${keyOfPath(p, f.path)}`;
-    }
-    if ('group' in e && e.group !== undefined) {
-      const g = groupsOf(p).find((x) => x.key === e.group);
-      return g ? `${groupLabel(g.path)}|${groupShape(p)}` : null;
     }
     if (e.kind === 'values-edit' || e.kind === 'values-delete')
       return valuesOf(p).find((x) => x.key === e.values)?.values.text ?? null;
@@ -692,7 +677,14 @@
       if (!a?.ok) return false;
       const prev = drawn;
       const was = keyed(answer, e);
+      const key = 'group' in e ? e.group : 'values' in e ? e.values : undefined;
+      const stays =
+        key === undefined || keyStays({ p: answer, text: drawnText }, { p: a, text: now }, key);
       show(now, a, 0);
+      if (!stays) {
+        refuse('The pattern changed. Select it again');
+        return false;
+      }
       if (was !== undefined && (was === null || was !== keyed(a, e))) {
         refuse('The pattern changed. Select it again');
         return false;

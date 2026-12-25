@@ -22,7 +22,11 @@ import {
   groupLabel,
   groupsOf,
   hash,
+  checkFree,
+  gives,
+  graphFor,
   homeOf,
+  placeAt,
   insertItem,
   isOptional,
   itemIndent,
@@ -466,6 +470,10 @@ export function editAny(text: string, p: PatternOk, e: AnyEdit, parse?: Parse): 
       const { group, path } = groupAt(p, e.group);
       if (lockedPlaced(p).some((x) => x.path.includes(group)))
         throw new EditError(`The ${groupLabel(path)} holds a locked block. Delete the block first`);
+      if (filtersOf(p).some((x) => !x.filter.expr && x.path.includes(group)))
+        throw new EditError(
+          `The ${groupLabel(path)} holds a locked filter. Delete the filter first`,
+        );
       return removeGroup(text, path);
     }
     case 'values-edit':
@@ -523,27 +531,6 @@ const addBranch = (union: Group, branch: string): Change[] => [
   { from: union.range.to, to: union.range.to, insert: ` UNION ${branch}` },
 ];
 
-/** The variables the items of a group give its solutions, `skip` left out. */
-function givenBy(g: Group, skip?: Item): Set<string> {
-  const out = new Set<string>();
-  const into = (items: Item[]) => {
-    for (const item of items) {
-      if (item === skip) continue;
-      for (const v of itemBinds(item)) out.add(v);
-      if (item.type === 'locked') for (const v of item.binds ?? item.vars) out.add(v);
-      if (item.type === 'group' && item.kind !== 'minus' && item.kind !== 'not-exists')
-        into(item.items);
-    }
-  };
-  into(g.items);
-  return out;
-}
-
-/** The GRAPH of the group that a triple moved into the graph `name` joins, if there is
- * one. */
-const graphIn = (g: Group, name: string) =>
-  g.items.find((i): i is Item & { type: 'group' } => i.type === 'group' && i.graph?.text === name);
-
 function move(text: string, p: PatternOk, e: Phase3Edit & { kind: 'move' }): Change[] {
   const placed = resolveEdit(p, e.edge);
   if (!placed) throw new EditError('The pattern changed. Select the edge again');
@@ -561,25 +548,32 @@ function move(text: string, p: PatternOk, e: Phase3Edit & { kind: 'move' }): Cha
     if (path.some((x) => x.kind === 'graph')) throw new EditError('The edge is in a GRAPH already');
     const declare = declarations(p, e);
     const name = checkGraph(p, e.graph, declare);
-    const there = graphIn(g, name);
+    const there = graphFor(placed, name);
     const changes = there
       ? merge(
           removeTriple(text, placed, g),
           insertItem(text, there, anchor(there, binds), words, true),
         )
-      : replaceIn(text, placed, binds, `GRAPH ${name} { ${words} }`);
+      : replaceIn(text, placed, placeAt(placed), `GRAPH ${name} { ${words} }`);
     return [...changes, ...prefixLines(declare)];
   }
   const word = e.to === 'minus' ? 'MINUS' : 'NOT EXISTS';
-  const given = givenBy(g, triple);
+  const others = g.items.filter((i) => i !== triple);
+  const given = new Set(others.flatMap(gives));
   // without a shared variable a MINUS removes nothing, and a NOT EXISTS keeps or removes
   // every solution at once
   if (![...binds].some((v) => given.has(v)))
     throw new EditError(`${word} needs a variable that the rest of the pattern binds too`);
+  checkFree(placed);
   return e.to === 'minus'
     ? // it takes away from what stands before it, so it goes last
-      replaceIn(text, placed, binds, `MINUS { ${words} }`, true)
-    : replaceIn(text, placed, binds, `FILTER NOT EXISTS { ${words} }`);
+      replaceIn(text, placed, others.at(-1) ?? null, `MINUS { ${words} }`)
+    : replaceIn(
+        text,
+        placed,
+        anchor(g, binds, new Set([triple])),
+        `FILTER NOT EXISTS { ${words} }`,
+      );
 }
 
 function alternative(
@@ -607,8 +601,10 @@ function alternative(
   if (path.some((x) => x.kind === 'union'))
     throw new EditError('The canvas does not nest a UNION in a UNION');
   const own = `{ ${statement(triple.s.text, triple.p.text, triple.o.text)} }`;
-  const binds = bindsOf(triple.s, triple.p, triple.o);
-  return [...replaceIn(text, placed, binds, `${own} UNION ${other}`), ...prefixLines(declare)];
+  return [
+    ...replaceIn(text, placed, placeAt(placed), `${own} UNION ${other}`),
+    ...prefixLines(declare),
+  ];
 }
 
 // ----------------------------------------------------------- VALUES (Phase 3) ------
@@ -1280,7 +1276,7 @@ export function agreesWith(before: PatternOk, e: AnyEdit, after: PatternOk): boo
       }
       const name = e.to === 'graph' ? e.graph.trim() : null;
       const now = `${at ? `${at}/` : ''}${name === null ? e.to : `graph(${name})`}`;
-      const joins = name !== null && !!graphIn(last(t.path), name);
+      const joins = name !== null && !!graphFor(t, name);
       return swapped(old, [`${sig(t.triple)}|${now}`]) && grown(joins ? [] : [now]) && others();
     }
     case 'alternative': {

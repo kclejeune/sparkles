@@ -173,6 +173,22 @@ test('a form for a group closes when typing changes the groups', async ({ page }
   await expect(live(page)).toContainText('Select the group again');
 });
 
+test('a form for a branch closes when the branches change places', async ({ page }) => {
+  const query = (a: string, b: string) =>
+    `PREFIX ex: <http://example.org/ontology#>\nSELECT * WHERE {\n  ${a} UNION ${b}\n}`;
+  const [a, b] = ['{ ?p ex:name ?n }', '{ ?q ex:worksFor ?n }'];
+  await openPane(page, query(a, b));
+  await open(page, 'group UNION · 1 of 2');
+  await panel(page).getByRole('button', { name: 'Edge in this group' }).click();
+  const form = pane(page).getByRole('form', { name: 'Add an edge' });
+  await expect(form).toBeVisible();
+  await editor(page).click();
+  await selectAll(page);
+  await page.keyboard.insertText(query(b, a));
+  await expect(form).toHaveCount(0);
+  await expect(live(page)).toContainText('Select the group again');
+});
+
 test('Build a query opens the pane on the instances of a class of the overview', async ({
   page,
 }) => {

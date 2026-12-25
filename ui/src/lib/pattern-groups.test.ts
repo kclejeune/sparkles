@@ -8,6 +8,7 @@ import {
   applyChanges,
   describe as describeEl,
   drawing,
+  keyStays,
   EditError,
   lockedOf,
   type PatternAnswer,
@@ -199,6 +200,94 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       );
     });
 
+    describe('keeps what depends on the edge after it', () => {
+      const M = q('?s ex:p ?x .', 'MINUS { ?s ex:q ?o }');
+      const id = edge(M, 'ex:p');
+
+      it('into a GRAPH', () => {
+        const out = run(M, { kind: 'move', edge: id, to: 'graph', graph: '?g' });
+        expect(out).toBe(q('GRAPH ?g { ?s ex:p ?x . }', 'MINUS { ?s ex:q ?o }'));
+        const bind = q('?s ex:p ?x .', 'BIND(STR(?x) AS ?t)', '?s ex:r ?y .');
+        expect(
+          run(bind, { kind: 'move', edge: edge(bind, 'ex:p'), to: 'graph', graph: '?g' }),
+        ).toBe(bind.replace('?s ex:p ?x .', 'GRAPH ?g { ?s ex:p ?x . }'));
+      });
+
+      it('not into a GRAPH of that name on the other side of a MINUS', () => {
+        const after = q('?s ex:p ?x .', 'MINUS { ?s ex:q ?o }', 'GRAPH ?g { ?s ex:r ?y }');
+        expect(
+          run(after, { kind: 'move', edge: edge(after, 'ex:p'), to: 'graph', graph: '?g' }),
+        ).toBe(after.replace('?s ex:p ?x .', 'GRAPH ?g { ?s ex:p ?x . }'));
+        const free = q('?s ex:p ?x .', 'MINUS { ?y ex:q ?o }', 'GRAPH ?g { ?s ex:r ?y }');
+        const joined = run(free, {
+          kind: 'move',
+          edge: edge(free, 'ex:p'),
+          to: 'graph',
+          graph: '?g',
+        });
+        expect(joined.match(/GRAPH/g)).toHaveLength(1);
+      });
+
+      it('into an alternative', () => {
+        expect(run(M, { kind: 'alternative', edge: id, p: 'ex:r' })).toBe(
+          q('{ ?s ex:p ?x . } UNION { ?s ex:r ?x . }', 'MINUS { ?s ex:q ?o }'),
+        );
+      });
+
+      it('out of a group', () => {
+        const graph = q('GRAPH ?g { ?s ex:p ?x }', 'MINUS { ?s ex:q ?o }');
+        expect(run(graph, { kind: 'move', edge: edge(graph, 'ex:p'), to: 'out' })).toBe(M);
+        const kept = q('GRAPH ?g { ?s ex:p ?x . ?s ex:r ?y }', 'MINUS { ?s ex:q ?o }');
+        expect(run(kept, { kind: 'move', edge: edge(kept, 'ex:p'), to: 'out' })).toMatch(
+          /\?s ex:r \?y \}\n {2}\?s ex:p \?x \.\n {2}MINUS/,
+        );
+        const union = q('{ ?s ex:p ?x } UNION { ?s ex:r ?x }', 'MINUS { ?s ex:q ?o }');
+        expect(run(union, { kind: 'move', edge: edge(union, 'ex:p'), to: 'out' })).toMatch(
+          /\?s ex:p \?x \.\n {2}MINUS/,
+        );
+      });
+
+      it('or refuses to take the edge from it', () => {
+        const inner = q('GRAPH ?g { ?s ex:p ?x MINUS { ?s ex:q ?o } }');
+        expect(refuse(inner, { kind: 'move', edge: edge(inner, 'ex:p'), to: 'out' })).toThrow(
+          /MINUS beside the edge needs \?s/,
+        );
+        const two = q('?s ex:r ?y .', '?s ex:p ?x .', 'MINUS { ?x ex:q ?o }');
+        expect(refuse(two, { kind: 'move', edge: edge(two, 'ex:p'), to: 'minus' })).toThrow(
+          /needs \?x/,
+        );
+        const f = q('?s ex:r ?y .', '?s ex:p ?x .', 'FILTER(?x > 1)');
+        expect(refuse(f, { kind: 'move', edge: edge(f, 'ex:p'), to: 'not-exists' })).toThrow(
+          /A filter beside the edge needs \?x/,
+        );
+      });
+
+      it('into an OPTIONAL', () => {
+        expect(run(M, { kind: 'optional', edge: id })).toBe(
+          q('OPTIONAL { ?s ex:p ?x . }', 'MINUS { ?s ex:q ?o }'),
+        );
+        const late = q('?s ex:p ?x .', 'MINUS { ?s ex:q ?o }', '?s ex:r ?y .');
+        expect(refuse(late, { kind: 'optional', edge: edge(late, 'ex:p') })).toThrow(EditError);
+      });
+    });
+
+    it('needs a variable that a subquery does not hide', () => {
+      for (const inner of [
+        'GRAPH ?g { SELECT ?a WHERE { ?s ex:q ?a } }',
+        '{ SELECT ?a WHERE { ?s ex:q ?a } } UNION { ?b ex:q ?a }',
+        '{ ?b ex:q ?a { SELECT ?a WHERE { ?s ex:q ?a } } }',
+        'OPTIONAL { ?b ex:q ?a MINUS { ?s ex:q ?a } FILTER EXISTS { ?s ex:q ?a } }',
+      ]) {
+        const text = q('?s ex:p ?x .', inner);
+        for (const to of ['minus', 'not-exists'] as const)
+          expect(refuse(text, { kind: 'move', edge: edge(text, 'ex:p'), to }), inner).toThrow(
+            /needs a variable/,
+          );
+      }
+      const shared = q('?s ex:p ?x .', 'GRAPH ?g { SELECT ?s WHERE { ?s ex:q ?a } }');
+      run(shared, { kind: 'move', edge: edge(shared, 'ex:p'), to: 'minus' });
+    });
+
     it('toggles OPTIONAL inside a GRAPH', () => {
       const text = q('GRAPH ?g { ?p ex:name ?n . ?p ex:age ?a }');
       const out = run(text, { kind: 'optional', edge: edge(text, 'ex:age') });
@@ -343,6 +432,47 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       expect(refuse(text, { kind: 'delete-group', group: 'g:graph:0' })).toThrow(/locked block/);
     });
 
+    it('refuses to delete a group that holds a locked filter', () => {
+      const text = q('?s ex:o ?z .', 'GRAPH ex:g { ?s ex:p ?x FILTER EXISTS { ?s ex:q ?y } }');
+      const del: AnyEdit = { kind: 'delete-group', group: 'g:graph:0' };
+      expect(refuse(text, del)).toThrow(/GRAPH ex:g holds a locked filter/);
+      // at any depth
+      const deep = q('GRAPH ex:g { ?s ex:p ?x { ?s ex:q ?y FILTER(?x > ?y) } }');
+      expect(refuse(deep, del)).toThrow(/locked filter/);
+      expect(refuse(deep, { kind: 'delete-group', group: 'g:union-branch:0' })).toThrow(
+        /GROUP holds a locked filter/,
+      );
+      // an understood filter goes with its group
+      const plain = q('?s ex:o ?z .', 'GRAPH ex:g { ?s ex:p ?x FILTER(?x > 1) }');
+      expect(run(plain, del)).toBe(q('?s ex:o ?z .'));
+    });
+
+    it('uses the group around all uses of a shared variable', () => {
+      const text = q('{ ?s ex:p ?x } UNION { ?t ex:p ?y }', 'GRAPH ?g { ?s ex:q ?z }');
+      expect(run(text, { kind: 'filter-add', var: 's', expr: 'isIRI(?s)' })).toBe(
+        text.replace(' }\n}', ' }\n  FILTER(isIRI(?s))\n}'),
+      );
+      expect(run(text, { kind: 'values-add', var: 's', terms: ['ex:a'], own: true })).toBe(
+        text.replace('  { ?s', '  VALUES ?s { ex:a }\n  { ?s'),
+      );
+      const two = q('GRAPH ex:g { ?s ex:p ?x }', 'GRAPH ex:h { ?s ex:q ?z }');
+      expect(draw(two).nodes.find((n) => n.id === 'v:s')!.parent).toBeUndefined();
+      const mixed = q('OPTIONAL { ?s ex:p ?x }', 'GRAPH ex:h { ?s ex:q ?z }');
+      expect(run(mixed, { kind: 'filter-add', var: 's', expr: 'isIRI(?s)' })).toBe(
+        mixed.replace(' }\n}', ' }\n  FILTER(isIRI(?s))\n}'),
+      );
+      // one level down, the common group is not the root
+      const inner = q('GRAPH ?g { { ?s ex:p ?x } { ?s ex:q ?z } }');
+      const out = run(inner, { kind: 'filter-add', var: 's', expr: 'isIRI(?s)' });
+      expect(ok(out).root!.items.length).toBe(1);
+      const graph = ok(out).root!.items[0];
+      expect(graph.type === 'group' && graph.items.map((i) => i.type)).toEqual([
+        'group',
+        'group',
+        'filter',
+      ]);
+    });
+
     it('renames a GRAPH, and its variable everywhere', () => {
       expect(run(ALL, { kind: 'graph-name', group: 'g:graph:0', graph: 'ex:g1' })).toBe(
         ALL.replace('GRAPH ?g', 'GRAPH ex:g1'),
@@ -355,6 +485,34 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       );
       const own = q('?g ex:date ?d .', 'GRAPH ?g { ?a ex:q ?c }');
       expect(refuse(own, { kind: 'delete-node', node: 'v:g' })).toThrow(/names a GRAPH/);
+    });
+  });
+
+  describe('a key over typing', () => {
+    const stays = (a: string, b: string, key: string) =>
+      keyStays({ p: ok(a), text: a }, { p: ok(b), text: b }, key);
+    const A = '{ ?s ex:p ?x }';
+    const B = '{ ?t ex:p ?y }';
+
+    it('does not follow two branches that change places', () => {
+      const [ab, ba] = [q(`${A} UNION ${B}`), q(`${B} UNION ${A}`)];
+      expect(stays(ab, ba, 'g:union-branch:0')).toBe(false);
+      expect(stays(ab, ba, 'g:union-branch:1')).toBe(false);
+      // nor what is alike inside them
+      const g = 'GRAPH ?g { ?a ex:q ?b }';
+      const [c, d] = [`{ ?s ex:p ?x ${g} }`, `{ ?t ex:p ?y ${g} }`];
+      expect(stays(q(`${c} UNION ${d}`), q(`${d} UNION ${c}`), 'g:graph:0')).toBe(false);
+      const v = (n: number) => `{ VALUES ?x { ${n} } }`;
+      expect(stays(q(`${v(1)} UNION ${v(2)}`), q(`${v(2)} UNION ${v(1)}`), 'vs:x:0')).toBe(false);
+    });
+
+    it('holds while one group is typed in, or the text around them', () => {
+      const ab = q(`${A} UNION ${B}`);
+      const typed = q(`{ ?s ex:p ?x . ?s ex:q ?z } UNION ${B}`);
+      expect(stays(ab, typed, 'g:union-branch:0')).toBe(true);
+      expect(stays(ab, typed, 'g:union-branch:1')).toBe(true);
+      expect(stays(ab, q('?s ex:r ?w .', `${A} UNION ${B}`), 'g:union-branch:1')).toBe(true);
+      expect(stays(ab, q(`${A} UNION ${B} UNION ${A}`), 'g:union-branch:0')).toBe(false);
     });
   });
 

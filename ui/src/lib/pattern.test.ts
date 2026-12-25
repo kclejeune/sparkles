@@ -327,9 +327,9 @@ describe('edits as splices', () => {
       text,
       edit(text, p, { kind: 'optional', edge: edgeAt(p, idx('?c')) }),
     );
-    // after the last editable item of the group, which is the other OPTIONAL
+    // in the place of the OPTIONAL it empties
     expect(lone).toBe(
-      'PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  ?org ex:name ?n .\n  OPTIONAL { ?org ex:size ?z . ?z ex:unit ?u }\n  ?org ex:locatedIn ?c .\n}\n',
+      'PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  ?org ex:name ?n .\n  ?org ex:locatedIn ?c .\n  OPTIONAL { ?org ex:size ?z . ?z ex:unit ?u }\n}\n',
     );
     const shared = applyChanges(
       text,
@@ -463,7 +463,7 @@ describe('edits as splices', () => {
     const out = applyChanges(text, edit(text, p, { kind: 'optional', edge: opt }));
     expect(out).toBe(
       // the OPTIONAL goes with its line and trailing comment, its `.` on the next line alone
-      'SELECT * {\n  ?s <http://p> ?v .\n   FILTER(?v > 1)\n  .\n  ?s <http://p> ?o .\n}\n',
+      'SELECT * {\n  ?s <http://p> ?v .\n  ?s <http://p> ?o .\n   FILTER(?v > 1)\n  .\n}\n',
     );
     expect(parses(out)).toBe(true);
     // a triple after the FILTER goes after its `.` on the next line

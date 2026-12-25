@@ -4251,10 +4251,11 @@ with it. **Graph…** asks for a variable or a graph IRI and matches the edge in
 graph. **Or…** asks for a second predicate and writes a `UNION` of the two. **Take out of**
 moves the edge back into the surrounding group. The panel of a group's handle adds an edge
 in the group, adds another branch to a `UNION`, changes the graph of a `GRAPH`, and deletes
-the group with its contents. A group that holds a locked block is deleted only after the
-block is. A group also goes when its last triple does. **Values** in a variable's panel
-gives the variable a list of values, and the panel of a `VALUES` node lists the first 50 of
-them and adds or removes one at a time.
+the group with its contents. A group that holds a locked block or a locked filter is
+deleted only after that is. The pane refuses to move an edge away from a filter, a `MINUS`
+or a `BIND` that needs a variable only that edge binds. A group also goes when its last
+triple does. **Values** in a variable's panel gives the variable a list of values, and the
+panel of a `VALUES` node lists the first 50 of them and adds or removes one at a time.
 
 The strip under the drawing has a checkbox per variable, and the first change turns
 `SELECT *` into the list of variables. It also sets `DISTINCT`, `LIMIT` and `OFFSET`.
