@@ -1093,7 +1093,8 @@ impl Preparation {
         }
     }
 
-    #[cfg(test)]
+    /// The live bytes of the whole allowance: what the request prepared, such as a graph
+    /// view, and every charge of the contexts and scopes that draw on it.
     pub(crate) fn inner_used(&self) -> u64 {
         self.inner.used.load(Ordering::Relaxed)
     }

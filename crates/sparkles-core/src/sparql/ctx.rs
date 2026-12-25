@@ -2467,8 +2467,20 @@ impl Ctx {
         }
     }
 
+    /// Check that the query may go on, and sample its memory for its live progress.
     #[inline]
     pub fn check(&self) -> Result<()> {
+        self.check_stop()?;
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.sample_memory_bytes(self.budget_bytes());
+        }
+        Ok(())
+    }
+
+    /// [`Ctx::check`] without the memory sample, for a loop that checks every row and
+    /// changes its charge as it goes.
+    #[inline]
+    pub(super) fn check_stop(&self) -> Result<()> {
         #[cfg(any(test, feature = "failpoints"))]
         CHECKS.with(|n| n.set(n.get() + 1));
         self.check_memory_failure()?;
@@ -2500,10 +2512,35 @@ impl Ctx {
         if self.past_deadline() {
             return Err(Error::Timeout);
         }
-        if let Some(telemetry) = &self.telemetry {
-            telemetry.set_memory_bytes(self.live_bytes());
-        }
         Ok(())
+    }
+
+    /// The live bytes of the whole query's budget. A query over a checked source draws
+    /// on the source's allowance, which holds the prepared graph view and the context's
+    /// setup and receives this context's own charges, so those are not added again.
+    #[inline]
+    pub(super) fn budget_bytes(&self) -> u64 {
+        match &self.source_preparation {
+            Some(preparation) => preparation.inner_used(),
+            None => self.live_bytes(),
+        }
+    }
+
+    /// Report that the plan is open and its operators run.
+    pub(super) fn report_executing(&self) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.set_phase(super::QueryPhase::Executing);
+            telemetry.set_memory_bytes(self.budget_bytes());
+        }
+    }
+
+    /// Report that the query has produced `rows` of its result so far.
+    pub(super) fn report_rows(&self, rows: u64) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.set_rows_emitted(rows);
+            telemetry.set_phase(super::QueryPhase::Streaming);
+            telemetry.set_memory_bytes(self.budget_bytes());
+        }
     }
 
     /// Report `phase` in the query's live progress until the guard drops.

@@ -520,8 +520,11 @@ The dataset page polls `/$/running` and cancels an execution by ID and registrat
 The query page sends a request ID and reads the server's `Sparkles-Query-Id`.
 The registry omits query text. Each entry reports its phase, the rows handed to the
 response, the memory charged at its last resource check, and its timeout and memory limit.
-The driver stores them in relaxed atomics at the resource check, around a pull of a sort or
-grouping operator and at the end of an output batch, and never per row. The dataset page,
+The driver stores them in relaxed atomics around a pull of a sort or grouping operator and
+at the end of an output batch, and never per row. A resource check stores the memory once it
+has moved by 64 KiB. The memory is that of the whole query's budget, which includes the
+view prepared for a restricted caller. An eager execution reports its whole result as one
+batch, and a `provenance=why` query reports from its private circuit. The dataset page,
 the query page and `sparkles running` show them. These are figures of the whole query.
 Item 27 retains live progress per operator, hotspots and verified rewrites. Phase 4,
 item 102, shipped on 2026-10-23.

@@ -117,6 +117,10 @@ not report its value, and the phase falls back to the task's message.
 1 when the task failed or was cancelled. `tasks cancel ID` exits with status 1 when the
 task is unknown, has ended or does not accept cancellation.
 
+Both commands check that an answer describes the query or task they asked about. An answer
+that is not JSON, names another id or reports an unknown state is an error with status 1,
+even when its HTTP status is a success.
+
 `--watch` asks the server again every `--interval` seconds, from 0.1 to 3600. On a
 terminal each table replaces the one before. Otherwise the tables follow one another, and
 `--format json` writes one line for each refresh of a list.
@@ -124,7 +128,8 @@ terminal each table replaces the one before. Otherwise the tables follow one ano
 Watching draws its progress on standard error, and only when that is a terminal. A list
 gets a line with the time of its last refresh, and `tasks show --watch` keeps one line with
 a progress bar. `-q` or `--quiet` suppresses both, while results and errors are still
-printed.
+printed. Ctrl-C erases the progress bar and ends the command with status 130. The task
+keeps running on the server.
 
 ## Data, queries, and updates
 
@@ -243,7 +248,7 @@ separate usage errors, negative findings, conflicts and failures.
 | Local `update`/`load` guard refusal | `3` | Validation guard rejected commit; findings on stderr. |
 | Remote `update`, `load`, `patch` refusal | `1` | Server refused write; HTTP status on stderr. |
 | `memory` | `3`, `75` | `3` partial; `75` server unreachable. |
-| Backup and branch operations | `130` | Interrupted by signal. |
+| Backup and branch operations, `tasks show --watch` | `130` | Interrupted by signal. |
 
 Prefer structured JSON output (`sparkles query --results json`,
 `sparkles check --format json`) when status `1` is shared between negative results and

@@ -14488,20 +14488,20 @@ export interface components {
             elapsedMs: number;
             /** @description The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope. */
             id: string;
-            /** @description Bytes charged to the query's memory budget at its last resource check. */
-            memoryBytes?: number;
+            /** @description Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check. */
+            memoryBytes: number;
             /** @description The query's memory budget. Absent when it has none. */
             memoryLimitBytes?: number;
             /**
              * @description What the query is doing now.
              * @enum {string}
              */
-            phase?: "planning" | "executing" | "sorting" | "aggregating" | "streaming";
+            phase: "planning" | "executing" | "sorting" | "aggregating" | "streaming";
             principal: string;
             /** @description A server-issued identifier for this particular execution. */
             registration: string;
             /** @description Solutions, or triples of a graph query, that the executor has handed to the response so far. */
-            rowsEmitted?: number;
+            rowsEmitted: number;
             startedAt: string;
             /** @enum {string} */
             state: "running" | "cancelling";

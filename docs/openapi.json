@@ -31589,7 +31589,7 @@
             "type": "string"
           },
           "memoryBytes": {
-            "description": "Bytes charged to the query's memory budget at its last resource check.",
+            "description": "Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check.",
             "type": "integer"
           },
           "memoryLimitBytes": {
@@ -31641,7 +31641,10 @@
           "branch",
           "startedAt",
           "elapsedMs",
-          "state"
+          "state",
+          "phase",
+          "rowsEmitted",
+          "memoryBytes"
         ],
         "type": "object"
       },

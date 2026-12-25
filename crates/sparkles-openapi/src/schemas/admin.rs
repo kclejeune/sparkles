@@ -155,9 +155,9 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         *"startedAt": string(),
         *"elapsedMs": int(),
         *"state": string_enum(&["running", "cancelling"]),
-        "phase": string_enum(&["planning", "executing", "sorting", "aggregating", "streaming"]) => "What the query is doing now.",
-        "rowsEmitted": int() => "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
-        "memoryBytes": int() => "Bytes charged to the query's memory budget at its last resource check.",
+        *"phase": string_enum(&["planning", "executing", "sorting", "aggregating", "streaming"]) => "What the query is doing now.",
+        *"rowsEmitted": int() => "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
+        *"memoryBytes": int() => "Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check.",
         "memoryLimitBytes": int() => "The query's memory budget. Absent when it has none.",
         "timeoutMs": int() => "The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it.",
     }};

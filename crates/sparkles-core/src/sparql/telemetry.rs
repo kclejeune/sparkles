@@ -4,11 +4,17 @@
 //! The thread that drives the query stores its counters at boundaries the executor
 //! already has: the resource check of [`Ctx::check`](super::ctx::Ctx::check), a pull of
 //! a sort or grouping operator and the end of an output batch. Nothing is stored per
-//! row, and a query without telemetry tests one `Option` at each boundary. Every value
-//! is an independent relaxed atomic, so a reader may see a count from one boundary
-//! beside a phase from the next. No value refers to the query's text or its bindings.
+//! row, and a query without telemetry tests one `Option` at each boundary. A resource
+//! check stores the memory only when it moved by [`MEMORY_STEP`] or more since the last
+//! store, while the start of execution and the end of a batch store it exactly. An eager
+//! execution has one batch, its whole result. Every value is an independent relaxed
+//! atomic, so a reader may see a count from one boundary beside a phase from the next.
+//! No value refers to the query's text or its bindings.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+/// The change in a query's memory below which a resource check stores nothing.
+const MEMORY_STEP: u64 = 64 << 10;
 
 /// What a running query is doing, as coarsely as its operators tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +74,8 @@ impl QueryTelemetry {
         self.rows_emitted.load(Ordering::Relaxed)
     }
 
-    /// The bytes charged to the query's memory budget at its last resource check.
+    /// The bytes charged to the budget of the whole query, which include a graph view
+    /// that its access policy prepared, within 64 KiB of the last resource check.
     pub fn memory_bytes(&self) -> u64 {
         self.memory_bytes.load(Ordering::Relaxed)
     }
@@ -77,19 +84,28 @@ impl QueryTelemetry {
         QueryPhase::from_u8(self.phase.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn set_phase(&self, phase: QueryPhase) {
+    /// Publish the phase. An executor outside the engine, such as the maintained circuit
+    /// that answers a provenance query, publishes its progress through these setters.
+    pub fn set_phase(&self, phase: QueryPhase) {
         self.phase.store(phase as u8, Ordering::Relaxed);
     }
 
-    pub(crate) fn set_rows_emitted(&self, rows: u64) {
+    /// Publish the rows handed out so far.
+    pub fn set_rows_emitted(&self, rows: u64) {
         self.rows_emitted.store(rows, Ordering::Relaxed);
     }
 
-    /// Workers of one query share the counter's cache line, so an unchanged value is
-    /// not stored again.
+    /// Publish the live memory exactly.
+    pub fn set_memory_bytes(&self, bytes: u64) {
+        self.memory_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publish the live memory if it moved by [`MEMORY_STEP`] since the last store.
+    /// Workers of one query share the counter's cache line, so a check that stores
+    /// nothing leaves the line shared between them.
     #[inline]
-    pub(crate) fn set_memory_bytes(&self, bytes: u64) {
-        if self.memory_bytes.load(Ordering::Relaxed) != bytes {
+    pub(crate) fn sample_memory_bytes(&self, bytes: u64) {
+        if self.memory_bytes.load(Ordering::Relaxed).abs_diff(bytes) >= MEMORY_STEP {
             self.memory_bytes.store(bytes, Ordering::Relaxed);
         }
     }
@@ -227,5 +243,114 @@ mod tests {
         }
         assert_eq!(triples, 40);
         assert_eq!(telemetry.phase(), QueryPhase::Streaming);
+    }
+
+    #[test]
+    fn a_resource_check_stores_memory_in_steps() {
+        let telemetry = QueryTelemetry::new();
+        telemetry.sample_memory_bytes(MEMORY_STEP - 1);
+        assert_eq!(telemetry.memory_bytes(), 0);
+        telemetry.sample_memory_bytes(MEMORY_STEP);
+        assert_eq!(telemetry.memory_bytes(), MEMORY_STEP);
+        telemetry.sample_memory_bytes(2 * MEMORY_STEP - 1);
+        assert_eq!(telemetry.memory_bytes(), MEMORY_STEP);
+        telemetry.sample_memory_bytes(0);
+        assert_eq!(telemetry.memory_bytes(), 0);
+        telemetry.set_memory_bytes(1);
+        assert_eq!(telemetry.memory_bytes(), 1);
+    }
+
+    #[test]
+    fn eager_execution_and_collection_report_the_whole_result() {
+        let values = numbers(30);
+        for (query, rows) in [
+            (format!("SELECT ?n {{ VALUES (?n ?k) {{ {values} }} }}"), 30),
+            (format!("ASK {{ VALUES (?n ?k) {{ {values} }} }}"), 1),
+            ("ASK { FILTER(false) }".to_owned(), 0),
+            (
+                format!("CONSTRUCT {{ <urn:s> <urn:p> ?n }} {{ VALUES (?n ?k) {{ {values} }} }}"),
+                30,
+            ),
+        ] {
+            let telemetry = Arc::new(QueryTelemetry::new());
+            let options = QueryOptions {
+                telemetry: Some(telemetry.clone()),
+                no_cache: true,
+                ..Default::default()
+            };
+            let store = Store::in_memory(StoreOptions::default());
+            let execution = crate::sparql::query_execution(
+                store.snapshot(),
+                &query,
+                &options,
+                &CursorOptions::default(),
+                ExecutionMode::Eager,
+            )
+            .unwrap();
+            assert!(matches!(execution, QueryExecution::Eager(_)), "{query}");
+            assert_eq!(telemetry.rows_emitted(), rows, "{query}");
+            assert_eq!(telemetry.phase(), QueryPhase::Streaming, "{query}");
+        }
+
+        let telemetry = Arc::new(QueryTelemetry::new());
+        let query = format!("SELECT ?n {{ VALUES (?n ?k) {{ {values} }} }}");
+        let QueryExecution::Select(cursor) = open(&query, &telemetry, 10) else {
+            panic!("a SELECT cursor");
+        };
+        assert_eq!(cursor.collect().unwrap().table().len(), 30);
+        assert_eq!(telemetry.rows_emitted(), 30);
+        assert_eq!(telemetry.phase(), QueryPhase::Streaming);
+    }
+
+    #[test]
+    fn a_guarded_query_reports_its_whole_budget_once() {
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        let store = Store::in_memory(StoreOptions::default());
+        let telemetry = Arc::new(QueryTelemetry::new());
+        let options = QueryOptions {
+            telemetry: Some(telemetry.clone()),
+            graphs: Some(Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new(["urn:allowed"], &[])),
+                Graphs::none(),
+            ))),
+            max_memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        let ctx = crate::sparql::make_ctx(store.snapshot(), &options, None, None).unwrap();
+        let allowance = ctx
+            .source_preparation
+            .as_ref()
+            .expect("a guarded query draws on one allowance")
+            .clone();
+        // The prepared view and the context's setup, before the query charges anything.
+        let prepared = allowance.inner_used();
+        assert!(prepared > ctx.live_bytes());
+        assert!(telemetry.memory_bytes() > 0);
+        assert!(telemetry.memory_bytes().abs_diff(prepared) < MEMORY_STEP);
+
+        let held = ctx.charge(1 << 20).unwrap();
+        ctx.check().unwrap();
+        assert_eq!(telemetry.memory_bytes(), allowance.inner_used());
+        assert!(telemetry.memory_bytes() >= prepared + (1 << 20));
+        assert!(telemetry.memory_bytes() < prepared + (2 << 20));
+        drop(held);
+    }
+
+    #[test]
+    fn a_stop_check_leaves_the_memory_as_last_reported() {
+        let store = Store::in_memory(StoreOptions::default());
+        let telemetry = Arc::new(QueryTelemetry::new());
+        let options = QueryOptions {
+            telemetry: Some(telemetry.clone()),
+            ..Default::default()
+        };
+        let ctx = crate::sparql::make_ctx(store.snapshot(), &options, None, None).unwrap();
+        let before = telemetry.memory_bytes();
+        let _held = ctx.charge(4 * MEMORY_STEP).unwrap();
+        ctx.check_stop().unwrap();
+        assert_eq!(telemetry.memory_bytes(), before);
+        ctx.check().unwrap();
+        assert_eq!(telemetry.memory_bytes(), ctx.live_bytes());
+        assert!(telemetry.memory_bytes() >= 4 * MEMORY_STEP);
     }
 }

@@ -83,6 +83,9 @@ mod remote {
     use reqwest::Method;
     use serde_json::Value as J;
 
+    /// The states of a task.
+    const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
+
     pub fn run(cmd: TasksCmd, args: &LiveArgs) -> Result<()> {
         let r = live::open(args)?;
         match cmd {
@@ -92,7 +95,7 @@ mod remote {
                     args,
                     &list.watch,
                     || {
-                        let mut rows = live::rows(&r, "/$/tasks")?;
+                        let mut rows = live::rows(&r, "/$/tasks", "tasks", &STATES)?;
                         rows.retain(|t| {
                             (!list.active || active(t)) && dataset.is_none_or(|d| concerns(t, d))
                         });
@@ -104,7 +107,7 @@ mod remote {
             TasksCmd::Show { id, watch } => {
                 let mut task = fetch(&r, &id)?;
                 if watch.watch {
-                    let mut status = StatusLine::new(args.quiet);
+                    let mut status = StatusLine::new(args.quiet)?;
                     while active(&task) {
                         status.draw(&progress_line(&task, Utc::now()));
                         std::thread::sleep(watch.interval);
@@ -142,7 +145,7 @@ mod remote {
     fn fetch(r: &Remote, id: &str) -> Result<J> {
         let answer = live::call(r, Method::GET, &path(id))?;
         match answer.status {
-            _ if answer.ok() => Ok(answer.json),
+            200 => answer.one("task", &[("id", id)], &STATES),
             404 => bail!("no task {id:?} that this caller may see (404)"),
             _ => Err(answer.refused()),
         }
@@ -151,8 +154,23 @@ mod remote {
     fn cancel(r: &Remote, id: &str, format: Format) -> Result<()> {
         let answer = live::call(r, Method::DELETE, &path(id))?;
         match answer.status {
-            _ if answer.ok() && format == Format::Json => print_json(&answer.json),
-            _ if answer.ok() => print(&format!("cancelling task {}\n", clean(id))),
+            202 => {
+                // A task that waited for its turn has ended by the time of the answer.
+                let task = answer.one(
+                    "cancelled task",
+                    &[("id", id)],
+                    &["queued", "running", "cancelled"],
+                )?;
+                let done = if active(&task) {
+                    "cancelling"
+                } else {
+                    "cancelled"
+                };
+                match format {
+                    Format::Json => print_json(&task),
+                    Format::Table => print(&format!("{done} task {}\n", clean(id))),
+                }
+            }
             404 => bail!("no task {id:?} that this caller may see (404)"),
             // the server says whether the task has ended or never accepts one
             409 if answer.json["code"] == "not-cancellable" => {

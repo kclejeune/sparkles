@@ -75,6 +75,10 @@ mod remote {
     use reqwest::Method;
     use serde_json::Value as J;
 
+    const CANCELLING: &str = "cancelling";
+    /// The states of a running query.
+    const STATES: [&str; 2] = ["running", CANCELLING];
+
     pub fn run(cmd: RunningCmd, args: &LiveArgs) -> Result<()> {
         let r = live::open(args)?;
         match cmd {
@@ -83,7 +87,12 @@ mod remote {
                 if let Some(ds) = &list.dataset {
                     path = format!("{path}?dataset={}", enc(ds.trim_matches('/')));
                 }
-                live::list(args, &list.watch, || live::rows(&r, &path), render)
+                live::list(
+                    args,
+                    &list.watch,
+                    || live::rows(&r, &path, "running queries", &STATES),
+                    render,
+                )
             }
             RunningCmd::Cancel {
                 id,
@@ -93,8 +102,22 @@ mod remote {
                 let path = cancel_path(&id, registration.as_deref(), principal.as_deref());
                 let answer = live::call(&r, Method::DELETE, &path)?;
                 match answer.status {
-                    _ if answer.ok() && args.format == Format::Json => print_json(&answer.json),
-                    _ if answer.ok() => print(&format!("cancelling query {}\n", clean(&id))),
+                    202 => {
+                        let selected = [
+                            ("id", Some(&id)),
+                            ("registration", registration.as_ref()),
+                            ("principal", principal.as_ref()),
+                        ];
+                        let selected: Vec<(&str, &str)> = selected
+                            .into_iter()
+                            .filter_map(|(k, v)| Some((k, v?.as_str())))
+                            .collect();
+                        let query = answer.one("cancelled query", &selected, &[CANCELLING])?;
+                        match args.format {
+                            Format::Json => print_json(&query),
+                            Format::Table => print(&format!("cancelling query {}\n", clean(&id))),
+                        }
+                    }
                     404 => bail!("no running query {id:?} that this caller may see (404)"),
                     409 => bail!(
                         "several running queries use the id {id:?} (409): select one with \

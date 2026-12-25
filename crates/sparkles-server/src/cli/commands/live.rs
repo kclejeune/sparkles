@@ -60,6 +60,7 @@ mod remote {
     use reqwest::Method;
     use serde_json::Value as J;
     use std::io::{IsTerminal, Write};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     /// An answer of the server: its status, its JSON (null when the body is not JSON)
     /// and the message of an error.
@@ -70,10 +71,6 @@ mod remote {
     }
 
     impl Answer {
-        pub(crate) fn ok(&self) -> bool {
-            (200..300).contains(&self.status)
-        }
-
         /// The server's own words for an error.
         pub(crate) fn message(&self) -> String {
             clean(self.json["error"].as_str().unwrap_or(""))
@@ -89,6 +86,52 @@ mod remote {
                 (s, m) if m.is_empty() => anyhow!("{base} answered HTTP {s}"),
                 (s, m) => anyhow!("{m} ({s})"),
             }
+        }
+
+        /// The one `what` that a successful answer describes, once it holds `members`
+        /// and one of `states`. A proxy or another server can answer with a success that
+        /// says nothing about the request, which is no success of the command.
+        pub(crate) fn one(
+            self,
+            what: &str,
+            members: &[(&str, &str)],
+            states: &[&str],
+        ) -> Result<J> {
+            match check(&self.json, members, states) {
+                Ok(()) => Ok(self.json),
+                Err(why) => Err(self.unusable(what, &why)),
+            }
+        }
+
+        fn unusable(&self, what: &str, why: &str) -> anyhow::Error {
+            anyhow!(
+                "{} answered HTTP {} without a usable {what}: {why}",
+                self.base,
+                self.status
+            )
+        }
+    }
+
+    /// Whether `v` is an object with an id, with each of `members` and with one of
+    /// `states`, and else what is wrong with it.
+    fn check(v: &J, members: &[(&str, &str)], states: &[&str]) -> Result<(), String> {
+        if !v.is_object() {
+            return Err("the answer is no JSON object".into());
+        }
+        if v["id"].as_str().is_none_or(str::is_empty) {
+            return Err("it has no id".into());
+        }
+        for (name, wanted) in members {
+            match v[*name].as_str() {
+                Some(got) if got == *wanted => {}
+                Some(got) => return Err(format!("its {name} is {got:?}, not {wanted:?}")),
+                None => return Err(format!("it has no {name}")),
+            }
+        }
+        match v["state"].as_str() {
+            Some(state) if states.contains(&state) => Ok(()),
+            Some(state) => Err(format!("its state is {state:?}")),
+            None => Err("it has no state".into()),
         }
     }
 
@@ -111,15 +154,27 @@ mod remote {
         })
     }
 
-    /// The rows of a list.
-    pub(crate) fn rows(r: &Remote, path: &str) -> Result<Vec<J>> {
-        let answer = call(r, Method::GET, path)?;
-        if !answer.ok() {
+    /// The rows of a list of `what`, each with an id and one of `states`.
+    pub(crate) fn rows(r: &Remote, path: &str, what: &str, states: &[&str]) -> Result<Vec<J>> {
+        listed(call(r, Method::GET, path)?, what, states)
+    }
+
+    fn listed(answer: Answer, what: &str, states: &[&str]) -> Result<Vec<J>> {
+        if answer.status != 200 {
             return Err(answer.refused());
+        }
+        let list = format!("list of {what}");
+        let Some(rows) = answer.json.as_array() else {
+            return Err(answer.unusable(&list, "the answer is no JSON array"));
+        };
+        for (i, row) in rows.iter().enumerate() {
+            if let Err(why) = check(row, &[], states) {
+                return Err(answer.unusable(&list, &format!("in entry {}, {why}", i + 1)));
+            }
         }
         match answer.json {
             J::Array(rows) => Ok(rows),
-            _ => Err(anyhow!("{} did not answer with a list", r.base)),
+            _ => unreachable!("the answer is an array"),
         }
     }
 
@@ -257,40 +312,78 @@ mod remote {
 
     /// One line on stderr that each update replaces and that the drop erases, so that
     /// what follows starts on a clean line. Without a terminal, or with `--quiet`, it
-    /// writes nothing.
+    /// writes nothing. Ctrl-C erases it as well and ends the process with status 130.
     pub(crate) struct StatusLine {
-        on: bool,
-        drawn: bool,
+        /// Whether a line is drawn, or `None` when none ever is.
+        drawn: Option<Arc<Mutex<bool>>>,
     }
 
     impl StatusLine {
-        pub(crate) fn new(quiet: bool) -> Self {
-            Self {
-                on: !quiet && std::io::stderr().is_terminal(),
-                drawn: false,
+        pub(crate) fn new(quiet: bool) -> Result<Self> {
+            if quiet || !std::io::stderr().is_terminal() {
+                return Ok(Self { drawn: None });
             }
+            let drawn = Arc::new(Mutex::new(false));
+            erase_on_interrupt(drawn.clone())?;
+            Ok(Self { drawn: Some(drawn) })
         }
 
         pub(crate) fn draw(&mut self, line: &str) {
-            if self.on {
+            if let Some(drawn) = &self.drawn {
+                let mut drawn = drawn.lock().unwrap_or_else(PoisonError::into_inner);
                 // a line that wraps could not be erased, so it keeps to 79 columns
                 eprint!("\r\x1b[2K{}", shorten(line, 79));
-                self.drawn = true;
+                *drawn = true;
             }
         }
     }
 
     impl Drop for StatusLine {
         fn drop(&mut self) {
-            if self.drawn {
-                eprint!("\r\x1b[2K");
+            if let Some(drawn) = &self.drawn {
+                erase(&mut drawn.lock().unwrap_or_else(PoisonError::into_inner));
             }
         }
+    }
+
+    fn erase(drawn: &mut bool) {
+        if std::mem::take(drawn) {
+            eprint!("\r\x1b[2K");
+        }
+    }
+
+    /// On Ctrl-C, erase the line and end the process. The handler is installed when this
+    /// returns, before anything is drawn. The lock is held to the end, so that no later
+    /// update draws the line again.
+    fn erase_on_interrupt(drawn: Arc<Mutex<bool>>) -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        #[cfg(unix)]
+        let mut interrupts = {
+            let _entered = rt.enter();
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?
+        };
+        std::thread::Builder::new()
+            .name("status-line".into())
+            .spawn(move || {
+                #[cfg(unix)]
+                let interrupted = rt.block_on(interrupts.recv()).is_some();
+                #[cfg(not(unix))]
+                let interrupted = rt.block_on(tokio::signal::ctrl_c()).is_ok();
+                if interrupted {
+                    let mut drawn = drawn.lock().unwrap_or_else(PoisonError::into_inner);
+                    erase(&mut drawn);
+                    std::process::exit(130);
+                }
+            })?;
+        Ok(())
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use serde_json::json;
 
         #[test]
         fn durations_and_limits() {
@@ -307,6 +400,80 @@ mod remote {
             assert_eq!(of_limit(None, Some(5), duration), "-");
             assert_eq!(of_limit(Some(5), None, duration), "5 ms");
             assert_eq!(of_limit(Some(5), Some(2000), duration), "5 ms / 2.0 s");
+        }
+
+        fn answer(status: u16, json: J) -> Answer {
+            Answer {
+                status,
+                json,
+                base: "http://h".into(),
+            }
+        }
+
+        #[test]
+        fn a_success_must_describe_what_was_asked_for() {
+            let one = |json: J| {
+                answer(202, json)
+                    .one(
+                        "query",
+                        &[("id", "q"), ("registration", "1:q")],
+                        &["cancelling"],
+                    )
+                    .map_err(|e| e.to_string())
+            };
+            let good = json!({ "id": "q", "registration": "1:q", "state": "cancelling" });
+            assert_eq!(one(good.clone()), Ok(good));
+            for (json, why) in [
+                // also what a body that is no JSON reads as
+                (J::Null, "the answer is no JSON object"),
+                (json!("ok"), "the answer is no JSON object"),
+                (json!([]), "the answer is no JSON object"),
+                (json!({}), "it has no id"),
+                (json!({ "id": 7 }), "it has no id"),
+                (json!({ "id": "p" }), "its id is \"p\", not \"q\""),
+                (json!({ "id": "q" }), "it has no registration"),
+                (
+                    json!({ "id": "q", "registration": "1:q" }),
+                    "it has no state",
+                ),
+                (
+                    json!({ "id": "q", "registration": "1:q", "state": "running" }),
+                    "its state is \"running\"",
+                ),
+            ] {
+                assert_eq!(
+                    one(json),
+                    Err(format!(
+                        "http://h answered HTTP 202 without a usable query: {why}"
+                    ))
+                );
+            }
+        }
+
+        #[test]
+        fn a_list_must_hold_entries_with_an_id_and_a_known_state() {
+            let list = |status, json| {
+                listed(answer(status, json), "tasks", &["running"]).map_err(|e| e.to_string())
+            };
+            let row = json!({ "id": "7", "state": "running" });
+            assert_eq!(list(200, json!([])), Ok(vec![]));
+            assert_eq!(list(200, json!([row])), Ok(vec![row.clone()]));
+            assert!(list(200, J::Null).unwrap_err().contains("no JSON array"));
+            assert!(
+                list(200, row.clone())
+                    .unwrap_err()
+                    .contains("no JSON array")
+            );
+            let odd = json!([row, { "id": "8", "state": "odd" }]);
+            assert!(
+                list(200, odd)
+                    .unwrap_err()
+                    .ends_with("without a usable list of tasks: in entry 2, its state is \"odd\"")
+            );
+            assert_eq!(
+                list(202, json!([])),
+                Err("http://h answered HTTP 202".into())
+            );
         }
 
         #[test]

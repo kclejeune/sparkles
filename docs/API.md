@@ -1003,8 +1003,12 @@ never carries the text of the query or its bindings.
 - `rowsEmitted` counts the solutions of a `SELECT` or `ASK`, and the triples or quads of a
   `CONSTRUCT` or `DESCRIBE`, that the executor has handed to the response. It grows by
   whole batches and stays at 0 while a sort or a grouping reads its input.
-- `memoryBytes` is the memory charged to the query at its last resource check, so it can
-  trail the current figure.
+- `memoryBytes` is the memory charged to the budget of the whole query. For a caller whose
+  access is limited to some graphs or triples it includes the view prepared for that
+  access. Resource checks refresh it once it has changed by 64 KiB, and each batch of
+  results refreshes it exactly.
+- A `provenance=why` query stays in `executing` until its whole result is evaluated. Its
+  memory is measured before and after that evaluation, and then with every 256 rows.
 - `elapsedMs` counts from the request. The timeout covers execution and pauses while the
   query waits for its client, so `elapsedMs` can pass `timeoutMs`.
 

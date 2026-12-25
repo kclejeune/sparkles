@@ -2046,9 +2046,7 @@ fn from_prepared(
             }
         };
     ctx.check()?;
-    if let Some(telemetry) = &ctx.telemetry {
-        telemetry.set_phase(super::QueryPhase::Executing);
-    }
+    ctx.report_executing();
     let shared = kind == QueryKind::Select && prepared.bound.is_empty();
     Ok((
         QueryCursor {
@@ -2964,11 +2962,8 @@ impl QueryCursor {
     fn publish_batch(&mut self, buffer: BatchBuffer, previous_emitted: u64) -> Result<QueryBatch> {
         match QueryBatch::new(buffer, self.variables.clone(), &self.ctx) {
             Ok(batch) => {
-                if self.reports_rows
-                    && let Some(telemetry) = &self.ctx.telemetry
-                {
-                    telemetry.set_rows_emitted(self.emitted);
-                    telemetry.set_phase(super::QueryPhase::Streaming);
+                if self.reports_rows {
+                    self.ctx.report_rows(self.emitted);
                 }
                 Ok(batch)
             }
@@ -3099,7 +3094,13 @@ impl QueryCursor {
         // buffer and its admission, including for a single-batch result.
         let ctx = self.ctx.clone();
         let vars = self.variables.clone();
-        let output = collect::drain(&ctx, &vars.ids, usize::MAX, |_| self.pull_demand(None))?;
+        let output = collect::drain(&ctx, &vars.ids, usize::MAX, |_| {
+            let batch = self.pull_demand(None)?;
+            if self.reports_rows && batch.is_some() {
+                self.ctx.report_rows(self.emitted);
+            }
+            Ok(batch)
+        })?;
         let stats = self.stats();
         let plan = self.take_plan_info()?;
         let output = super::table::Materialized::with_owned(output.table, output.charge)?

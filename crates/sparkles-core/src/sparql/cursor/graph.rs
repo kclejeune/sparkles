@@ -550,10 +550,7 @@ impl GraphCursor {
             Ok(batch) => {
                 if let Some(batch) = &batch {
                     self.emitted = self.emitted.saturating_add(batch.len() as u64);
-                    if let Some(telemetry) = &self.where_cursor.ctx.telemetry {
-                        telemetry.set_rows_emitted(self.emitted);
-                        telemetry.set_phase(crate::sparql::QueryPhase::Streaming);
-                    }
+                    self.where_cursor.ctx.report_rows(self.emitted);
                 }
                 self.plan.operator.actual_rows = self.emitted.min(i64::MAX as u64) as i64;
                 self.plan.operator.time_ms = self.stats().timing.exec_ms;
@@ -581,7 +578,8 @@ impl GraphCursor {
         while quads.len() < rows.min(self.where_cursor.options.batch_rows)
             && (quads.is_empty() || bytes < self.where_cursor.options.batch_bytes as u64)
         {
-            ctx.check()?;
+            // Every quad changes the charge, so its memory is sampled per batch.
+            ctx.check_stop()?;
             if let Some(pending) = &mut self.pending {
                 if let Some(quad) = pending.quads.next() {
                     let payload = crate::sparql::graph_quad_bytes(&quad);

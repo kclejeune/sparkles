@@ -660,6 +660,13 @@ impl Circuit {
         self.budget.handle()
     }
 
+    /// The live bytes charged to this circuit, with the scratch its consumer reserved
+    /// through [`Self::scratch_lease`].
+    #[doc(hidden)]
+    pub fn live_bytes(&self) -> u64 {
+        self.budget.live_bytes()
+    }
+
     /// Charge a consumer’s temporary allocations to this circuit.
     #[doc(hidden)]
     pub fn scratch_lease(&self) -> super::budget::ScratchLease {

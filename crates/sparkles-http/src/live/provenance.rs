@@ -2,7 +2,11 @@
 //! JSON binding per occurrence. The response owns its transfer credit.
 use super::*;
 use sparkles::incr::{Atom, Circuit, Kind, Provenance};
+use sparkles::sparql::QueryPhase;
 use sparkles::task::Control;
+
+/// The rows between two reports of a query's live progress.
+const PROGRESS_ROWS: u64 = 256;
 
 // Include JSON maps, their temporary copies in json! and the escaped
 // encoding (up to six bytes per input byte, with Vec growth). Embedded
@@ -84,7 +88,21 @@ pub(crate) fn query(
     circuit.max_memory_bytes = opts.max_memory_bytes;
     circuit.aggregate_errors = opts.aggregate_errors;
     circuit.set_provenance(Provenance::why())?;
+    // The circuit evaluates the whole query before the first row, outside the engine's
+    // query context, so the list of running queries learns its progress from here.
+    if let Some(telemetry) = &opts.telemetry {
+        telemetry.set_phase(QueryPhase::Executing);
+        telemetry.set_memory_bytes(circuit.live_bytes());
+    }
     circuit.build(snap, &control)?;
+    let report = |rows: u64| {
+        if let Some(telemetry) = &opts.telemetry {
+            telemetry.set_rows_emitted(rows);
+            telemetry.set_phase(QueryPhase::Streaming);
+            telemetry.set_memory_bytes(circuit.live_bytes());
+        }
+    };
+    report(0);
     let mut response = circuit.scratch_lease();
     let vars = circuit.columns_charged(&mut response)?;
     let names = vars
@@ -202,9 +220,13 @@ pub(crate) fn query(
             }
             append(bytes.as_bytes())?;
             n += 1;
+            if n.is_multiple_of(PROGRESS_ROWS) {
+                report(n);
+            }
         }
         Ok(())
     })?;
+    report(n);
     append(b"]}}")?;
     Ok((
         [(header::CONTENT_TYPE, "application/sparql-results+json")],

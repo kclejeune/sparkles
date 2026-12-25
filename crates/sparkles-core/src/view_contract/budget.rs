@@ -725,6 +725,12 @@ impl ViewBudget {
         Some(lease.into_lease())
     }
 
+    /// The bytes this budget holds now, scratch and detached publications included.
+    pub fn live_bytes(&self) -> u64 {
+        let state = self.inner.lock();
+        state.local_live().saturating_add(state.pool_scratch_bytes)
+    }
+
     pub fn set_publication_local(&self, bytes: u64) {
         self.inner.lock().published_local = bytes;
     }

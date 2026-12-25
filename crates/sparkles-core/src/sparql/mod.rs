@@ -1331,6 +1331,9 @@ fn make_ctx_input_policy(
     // needs them, whose own context reports its progress.
     if inherited.is_none() && opts.service_depth == 0 {
         ctx.telemetry = opts.telemetry.clone();
+        if let Some(telemetry) = &ctx.telemetry {
+            telemetry.set_memory_bytes(ctx.budget_bytes());
+        }
     }
     if let Some(inherited) = inherited {
         ctx.view_source_controls = inherited.preparation.clone();
@@ -2785,6 +2788,7 @@ fn execute_prepared_parts(
         }
         Box::new(Failed { error, plan })
     };
+    ctx.report_executing();
     let (materialized, mut plan) = match cursor::collect_plan(&ctx, &node) {
         Ok(r) => r,
         Err(e) => return Err(failed(e, None, None)),
@@ -2816,6 +2820,7 @@ fn execute_prepared_parts(
         _table_credit: None,
         _graph_credit: None,
     };
+    let mut emitted = 0;
     match parsed {
         Query::Select { .. } => {
             let variables = variables.expect("SELECT result variables");
@@ -2824,6 +2829,8 @@ fn execute_prepared_parts(
         }
         Query::Ask { .. } => {
             result.boolean = !materialized.table.is_empty();
+            // A cursor hands out one empty solution for a true ASK.
+            emitted = u64::from(result.boolean);
             drop(materialized);
         }
         Query::Construct {
@@ -2894,6 +2901,11 @@ fn execute_prepared_parts(
     };
     result.mem_peak_bytes = ctx.mem_peak();
     result.rows_produced = ctx.rows_produced();
+    ctx.report_rows(match kind {
+        QueryKind::Select => result.table.len() as u64,
+        QueryKind::Ask => emitted,
+        _ => (result.triples.len() + result.quads.len()) as u64,
+    });
     if let Err(error) = ctx.check() {
         let plan = Some(std::mem::take(&mut result.plan));
         return Err(Box::new(Failed { error, plan }));
