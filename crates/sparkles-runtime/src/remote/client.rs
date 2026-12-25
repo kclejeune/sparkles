@@ -335,6 +335,19 @@ pub fn query(
     timeout: Option<f64>,
     params: &[(&str, String)],
 ) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    query_to(target, query, accept, timeout, params, &mut out)
+}
+
+/// [`query`] with the response body written to `out`.
+pub fn query_to(
+    target: super::RemoteTarget,
+    query: &str,
+    accept: Option<&str>,
+    timeout: Option<f64>,
+    params: &[(&str, String)],
+    out: &mut dyn Write,
+) -> Result<()> {
     let super::RemoteTarget { base, dataset } = target;
     let r = Remote::open_base(base)?;
     let explain = accept.is_none();
@@ -370,7 +383,6 @@ pub fn query(
             )
     };
     let mut resp = r.check(req.send(), Some(&dataset))?;
-    let mut out = std::io::stdout().lock();
     if explain {
         let j = resp.json_value()?;
         writeln!(out, "{}", j["algebra"].as_str().unwrap_or_default())?;
@@ -404,7 +416,7 @@ pub fn query(
                 let header = resp.headers().get("sparkles-read-receipt");
                 header.and_then(|v| v.to_str().ok()).map(str::to_string)
             });
-        resp.copy_to(&mut out)
+        resp.copy_to(&mut *out)
             .context("query interrupted, stdout may contain partial output")?;
         out.flush()?;
         // the receipt speaks for the whole answer, so it follows the answer's end

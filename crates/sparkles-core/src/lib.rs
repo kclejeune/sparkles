@@ -47,7 +47,7 @@ pub mod stored;
 pub mod stored_mappings;
 #[doc(hidden)]
 pub mod view_contract;
-pub use sparkles_io::syntaxes;
+pub use sparkles_io::{jsonld, syntaxes};
 pub mod task;
 pub mod text;
 pub mod threads;

@@ -172,6 +172,32 @@ pub fn try_transform_rdf<Q: Borrow<Quad>, E: From<JsonLdError>>(
     Ok(p.write_form(expanded, form)?)
 }
 
+/// A context that declares prefixes, to compact a document with. JSON-LD cannot declare an
+/// empty prefix or a namespace that is no absolute IRI, so those are left out.
+pub fn prefix_context<P: AsRef<str>, N: AsRef<str>>(
+    prefixes: impl IntoIterator<Item = (P, N)>,
+) -> Value {
+    let mut terms = serde_json::Map::new();
+    for (prefix, namespace) in prefixes {
+        let (prefix, namespace) = (prefix.as_ref(), namespace.as_ref());
+        if matches!(prefix, "" | "_")
+            || prefix.starts_with('@')
+            || prefix.contains([':', '/'])
+            || oxiri::Iri::parse(namespace).is_err()
+        {
+            continue;
+        }
+        // a plain definition serves as a prefix only when the IRI ends in a delimiter
+        let definition = if namespace.ends_with([':', '/', '?', '#', '[', ']', '@']) {
+            Value::from(namespace)
+        } else {
+            serde_json::json!({"@id": namespace, "@prefix": true})
+        };
+        terms.insert(prefix.to_string(), definition);
+    }
+    Value::Object(terms)
+}
+
 impl Processor<'_> {
     fn expand_input(&self, input: &Value) -> Result<Vec<Value>> {
         let base = self.opts.base.as_deref();

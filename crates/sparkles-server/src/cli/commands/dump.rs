@@ -8,7 +8,8 @@
 
 use super::backup::CompressArgs;
 use crate::resources::export::{self, DatasetCut, LocalArgs, Versions};
-use crate::tools::convert::{Output, Syntax};
+use crate::tools::convert::{Output, Syntax, jsonld_syntax};
+use crate::tools::jsonld::{JsonLd, JsonLdArgs};
 use anyhow::{Context, Result, bail};
 use oxrdfio::RdfFormat;
 use sparkles::codec::{Codec, FinishWrite};
@@ -48,6 +49,8 @@ pub struct DumpArgs {
     #[arg(long)]
     merge: bool,
     #[command(flatten)]
+    jsonld: JsonLdArgs,
+    #[command(flatten)]
     compress: CompressArgs,
     /// A server to export from instead of a local database (with --dataset)
     #[arg(long, env = "SPARKLES_SERVER")]
@@ -83,6 +86,8 @@ fn graph_sel(s: &str) -> Result<GraphSel> {
 struct Plan {
     wake: Arc<tokio::sync::Notify>,
     syntax: Syntax,
+    /// The JSON-LD form of the output.
+    jsonld: Option<JsonLd>,
     graphs: Vec<GraphSel>,
     merge: bool,
     cancelled: Arc<AtomicBool>,
@@ -90,7 +95,13 @@ struct Plan {
 
 impl Plan {
     fn new(a: &DumpArgs) -> Result<Plan> {
+        let cancelled: Arc<AtomicBool> = Arc::default();
+        let jsonld = a.jsonld.plan()?.map(|mut plan| {
+            plan.options = plan.options.with_cancel_flag(cancelled.clone());
+            plan
+        });
         let syntax = match (&a.format, &a.out) {
+            (f, p) if jsonld.is_some() => jsonld_syntax(f.as_deref(), p.as_deref())?,
             (Some(f), _) => {
                 Syntax::named(f).with_context(|| format!("unknown output syntax '{f}'"))?
             }
@@ -112,9 +123,10 @@ impl Plan {
         Ok(Plan {
             wake: Arc::default(),
             syntax,
+            jsonld,
             graphs,
             merge,
-            cancelled: Arc::default(),
+            cancelled,
         })
     }
 
@@ -307,7 +319,7 @@ impl<'a> GraphWriter<'a> {
     fn new(plan: &'a Plan, w: Box<dyn FinishWrite + 'a>) -> Self {
         Self {
             plan,
-            inner: Output::new(plan.syntax, w, plan.merge),
+            inner: Output::new(plan.syntax, w, plan.merge, plan.jsonld.as_ref()),
             remaining: 64 << 20,
         }
     }
@@ -484,7 +496,9 @@ fn remote(
     // The export endpoint writes the whole dataset in a quad syntax, and one graph (the
     // default graph without --graph) in a triple syntax. Other combinations need
     // local conversion.
-    let direct = if plan.syntax.quads() {
+    let direct = if plan.jsonld.is_some() {
+        false
+    } else if plan.syntax.quads() {
         plan.graphs.is_empty() && !plan.merge
     } else {
         match plan.graphs.as_slice() {

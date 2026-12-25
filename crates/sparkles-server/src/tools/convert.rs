@@ -11,6 +11,7 @@
 //! bytes. The output is one stream (standard output or `--output-file`), or with
 //! `--out-dir` one file per input, converted in parallel.
 
+use super::jsonld::{Collector, JsonLd, JsonLdArgs};
 use super::out_file::OutFile;
 use super::sniff::{self, Kind, Sniffed};
 use super::terms::TermChecker;
@@ -74,13 +75,13 @@ pub struct ConvertArgs {
     #[arg(long, value_name = "GLOB")]
     exclude: Vec<String>,
     /// Count the triples (or quads) of each input instead of writing them
-    #[arg(long, conflicts_with_all = ["output", "sink", "validate"])]
+    #[arg(long, conflicts_with_all = ["output", "sink", "validate", "jsonld_mode"])]
     count: bool,
     /// Parse and write nothing
-    #[arg(long, visible_alias = "null", conflicts_with = "output")]
+    #[arg(long, visible_alias = "null", conflicts_with_all = ["output", "jsonld_mode"])]
     sink: bool,
     /// --sink --check --strict
-    #[arg(long, conflicts_with = "output")]
+    #[arg(long, conflicts_with_all = ["output", "jsonld_mode"])]
     validate: bool,
     /// Warn about suspicious IRIs and language tags (scheme rules, case, extlang, …)
     #[arg(long)]
@@ -116,6 +117,8 @@ pub struct ConvertArgs {
     /// lz4 (default: from --output-file's extension)
     #[arg(long, num_args = 0..=1, default_missing_value = "gzip", value_name = "CODEC")]
     compress: Option<String>,
+    #[command(flatten)]
+    jsonld: JsonLdArgs,
     /// Print the time and rate of each input on standard error
     #[arg(long)]
     time: bool,
@@ -128,6 +131,25 @@ pub fn rdf_syntax(name: &str) -> Option<RdfFormat> {
         .or_else(|| sparkles::syntaxes::by_extension(&name))
         .or_else(|| sparkles::io::format_for_media_type(&name))
         .or_else(|| RdfFormat::from_extension(&name))
+}
+
+/// The syntax of an output with `--jsonld-mode`, which `named` and the extension of `file`
+/// may only confirm.
+pub fn jsonld_syntax(named: Option<&str>, file: Option<&Path>) -> Result<Syntax> {
+    let chosen = match (named, file) {
+        (Some(n), _) => {
+            Some(Syntax::named(n).with_context(|| format!("unknown output syntax '{n}'"))?)
+        }
+        (None, Some(f)) => Syntax::of_path(f),
+        (None, None) => None,
+    };
+    match chosen {
+        None => Ok(Syntax::Rdf(
+            rdf_syntax("jsonld").expect("a syntax Sparkles writes"),
+        )),
+        Some(s @ Syntax::Rdf(RdfFormat::JsonLd { .. })) => Ok(s),
+        Some(s) => bail!("--jsonld-mode writes JSON-LD, not {}", s.name()),
+    }
 }
 
 fn is_quad_syntax(f: RdfFormat) -> bool {
@@ -680,6 +702,10 @@ struct Run {
     lenient: bool,
     check: bool,
     csv: CsvArgs,
+    /// The JSON-LD form of the output.
+    jsonld: Option<JsonLd>,
+    /// Whether the run reports how many statements an input has.
+    counted: bool,
 }
 
 /// `sparkles convert`: exits with status 1 when an input had errors, or warnings under
@@ -724,6 +750,8 @@ pub fn run(a: ConvertArgs) -> Result<()> {
         lenient: a.lenient,
         check,
         csv,
+        jsonld: a.jsonld.plan()?,
+        counted: a.time || a.out_dir.is_some() || found.walked,
     };
     if let Some(dir) = &a.out_dir {
         return out_dir(&a, &r, &inputs, dir, strict);
@@ -734,6 +762,7 @@ pub fn run(a: ConvertArgs) -> Result<()> {
     let mut staged = None;
     let mut out = if writes {
         let format = match (&a.output, &a.output_file) {
+            (o, f) if r.jsonld.is_some() => jsonld_syntax(o.as_deref(), f.as_deref())?,
             (Some(o), _) => {
                 Syntax::named(o).with_context(|| format!("unknown output syntax '{o}'"))?
             }
@@ -754,7 +783,9 @@ pub fn run(a: ConvertArgs) -> Result<()> {
                     .iter()
                     .filter_map(|i| i.path.as_deref())
                     .chain(r.csv.mapping.as_deref())
-                    .chain(r.csv.template.as_deref());
+                    .chain(r.csv.template.as_deref())
+                    .chain(a.jsonld.context.as_deref())
+                    .chain(a.jsonld.frame.as_deref());
                 let o = OutFile::create(f, inputs)?;
                 let file = o.file()?;
                 staged = Some(o);
@@ -763,7 +794,7 @@ pub fn run(a: ConvertArgs) -> Result<()> {
             None => Box::new(std::io::stdout().lock()),
         };
         let w = codec.writer(std::io::BufWriter::with_capacity(1 << 16, sink), None, 1)?;
-        Some(Output::new(format, w, a.merge))
+        Some(Output::new(format, w, a.merge, r.jsonld.as_ref()))
     } else {
         None
     };
@@ -774,7 +805,7 @@ pub fn run(a: ConvertArgs) -> Result<()> {
     for input in &inputs {
         let t = Instant::now();
         let o = match &mut out {
-            Some(out) => convert_one(input, &r, &mut tables, out)?,
+            Some(out) => convert_one(input, inputs.len() == 1, &r, &mut tables, out)?,
             None => parse_one(input, &r, &mut tables)?,
         };
         let bad = report_one(input, &o, strict);
@@ -880,6 +911,7 @@ fn out_dir(a: &ConvertArgs, r: &Run, inputs: &[Input], dir: &Path, strict: bool)
         bail!("--out-dir converts files: standard input has no file name to write to");
     }
     let syntax = match &a.output {
+        o if r.jsonld.is_some() => jsonld_syntax(o.as_deref(), None)?,
         Some(o) => Syntax::named(o).with_context(|| format!("unknown output syntax '{o}'"))?,
         None => Syntax::Rdf(RdfFormat::NQuads),
     };
@@ -982,9 +1014,9 @@ fn convert_to_file(
         None,
         1,
     )?;
-    let mut out = Output::new(syntax, w, a.merge);
+    let mut out = Output::new(syntax, w, a.merge, r.jsonld.as_ref());
     out.label = Some(input.name.clone());
-    let o = convert_one(input, r, tables, &mut out)?;
+    let o = convert_one(input, true, r, tables, &mut out)?;
     out.finish()?;
     if o.errors.is_empty() {
         staged.commit()?;
@@ -996,6 +1028,8 @@ fn convert_to_file(
 enum Ser<'a> {
     Rdf(oxrdfio::WriterQuadSerializer<Box<dyn FinishWrite + 'a>>),
     Jena(RdfWriter<Box<dyn FinishWrite + 'a>>),
+    /// One document, written when the output is complete.
+    JsonLd(Collector<'a>, Box<dyn FinishWrite + 'a>),
 }
 
 /// The output stream: one serializer for every input, created at the first statement so
@@ -1003,6 +1037,7 @@ enum Ser<'a> {
 pub struct Output<'a> {
     format: Syntax,
     merge: bool,
+    jsonld: Option<&'a JsonLd>,
     writer: Option<Box<dyn FinishWrite + 'a>>,
     ser: Option<Ser<'a>>,
     dropped: u64,
@@ -1011,10 +1046,17 @@ pub struct Output<'a> {
 }
 
 impl<'a> Output<'a> {
-    pub fn new(format: Syntax, w: Box<dyn FinishWrite + 'a>, merge: bool) -> Self {
+    /// With `jsonld`, the output is one document of that form, whatever `format` is.
+    pub fn new(
+        format: Syntax,
+        w: Box<dyn FinishWrite + 'a>,
+        merge: bool,
+        jsonld: Option<&'a JsonLd>,
+    ) -> Self {
         Output {
             format,
             merge,
+            jsonld,
             writer: Some(w),
             ser: None,
             dropped: 0,
@@ -1029,12 +1071,13 @@ impl<'a> Output<'a> {
     pub fn start(&mut self, prefixes: impl IntoIterator<Item = (String, String)>) {
         if self.ser.is_none() {
             let w = self.writer.take().expect("the writer is taken once");
-            self.ser = Some(match self.format {
-                Syntax::Rdf(f) => Ser::Rdf(
+            self.ser = Some(match (self.jsonld, self.format) {
+                (Some(plan), _) => Ser::JsonLd(Collector::new(plan, prefixes), w),
+                (None, Syntax::Rdf(f)) => Ser::Rdf(
                     sparkles::io::with_prefixes(RdfSerializer::from_format(f), prefixes)
                         .for_writer(w),
                 ),
-                Syntax::Jena(j) => Ser::Jena(RdfWriter::new(j, w)),
+                (None, Syntax::Jena(j)) => Ser::Jena(RdfWriter::new(j, w)),
             });
         }
     }
@@ -1051,6 +1094,7 @@ impl<'a> Output<'a> {
         match self.ser.as_mut().expect("started") {
             Ser::Rdf(s) => s.serialize_quad(&q),
             Ser::Jena(s) => s.quad(&q),
+            Ser::JsonLd(c, _) => return c.push(q),
         }
         .context("writing the output")
     }
@@ -1074,21 +1118,36 @@ impl<'a> Output<'a> {
         let w = match self.ser.take().expect("started") {
             Ser::Rdf(s) => s.finish()?,
             Ser::Jena(s) => s.finish()?,
+            Ser::JsonLd(c, mut w) => {
+                c.finish(&mut w)?;
+                w
+            }
         };
         w.finish()?;
         Ok(())
     }
 }
 
-/// Convert one input to the output, streaming. A syntax error ends the input.
+/// Convert one input to the output, streaming. A syntax error ends the input. `only` says
+/// that the output takes no other input.
 fn convert_one(
     input: &Input,
+    only: bool,
     r: &Run,
     tables: &mut Tables,
     out: &mut Output<'_>,
 ) -> Result<Outcome> {
     if input.table.is_some() {
         return table_one(input, r, tables, Some(out));
+    }
+    // a JSON-LD document keeps what RDF does not hold, such as its own context
+    if let Some(plan) = &r.jsonld
+        && only
+        && input.jena.is_none()
+        && matches!(input.format, RdfFormat::JsonLd { .. })
+        && !(out.merge || r.check || r.lenient)
+    {
+        return document_one(input, r, plan, out);
     }
     let reader = input.reader(r.compression)?;
     let mut parser = input.parser(r.lenient)?.for_reader(reader);
@@ -1122,6 +1181,56 @@ fn convert_one(
         statements: n,
         errors,
         checker,
+    })
+}
+
+/// A JSON-LD document that goes to the output in another JSON-LD form.
+fn document_one(input: &Input, r: &Run, plan: &JsonLd, out: &mut Output<'_>) -> Result<Outcome> {
+    out.start(std::iter::empty());
+    let Some(Ser::JsonLd(collector, _)) = &mut out.ser else {
+        bail!("the output is not a JSON-LD document");
+    };
+    let mut text = Vec::new();
+    input.reader(r.compression)?.read_to_end(&mut text)?;
+    let transformed = serde_json::from_slice::<serde_json::Value>(&text)
+        .map_err(|e| {
+            let message = e.to_string();
+            let position = format!(" at line {} column {}", e.line(), e.column());
+            let message = message.strip_suffix(&position).unwrap_or(&message);
+            format!("{}:{}:{}: {message}", input.name, e.line(), e.column())
+        })
+        .and_then(|value| {
+            drop(text);
+            let base = input.base.as_deref();
+            let failed = |e| format!("{}: {e}", input.name);
+            let statements = if r.counted {
+                let options = sparkles::jsonld::Options {
+                    base: input.base.clone(),
+                    ..plan.options.clone()
+                };
+                sparkles::jsonld::to_rdf(&value, &options)
+                    .map_err(failed)?
+                    .len() as u64
+            } else {
+                0
+            };
+            let document = plan.document(&value, base).map_err(failed)?;
+            Ok((statements, document))
+        });
+    let (statements, errors) = match transformed {
+        Ok((statements, document)) => {
+            collector.set_document(document);
+            (statements, Vec::new())
+        }
+        Err(e) => {
+            collector.fail();
+            (0, vec![e])
+        }
+    };
+    Ok(Outcome {
+        statements,
+        errors,
+        checker: None,
     })
 }
 

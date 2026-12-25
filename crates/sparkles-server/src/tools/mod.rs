@@ -10,6 +10,7 @@ pub mod compare;
 pub mod convert;
 #[cfg(feature = "auth")]
 pub mod endpoint;
+pub mod jsonld;
 pub mod out_file;
 pub use sparkles_runtime::tools::rdfpatch;
 pub mod rset;

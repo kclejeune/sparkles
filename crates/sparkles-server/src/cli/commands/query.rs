@@ -8,6 +8,7 @@ use crate::cli::report;
 use crate::cli::target::{self as cli_target, QueryLocal, Selectors, Target};
 #[cfg(feature = "auth")]
 use crate::remote;
+use crate::tools::jsonld::{Collector, JsonLd, JsonLdArgs};
 use crate::{http, outbound, rdfs, tools};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -37,6 +38,9 @@ pub struct QueryArgs {
     /// format always prints the full answer. JSON Lines requires a local or live query.
     #[arg(long)]
     pub results: Option<String>,
+    // the form of a CONSTRUCT or DESCRIBE result in JSON-LD
+    #[command(flatten)]
+    pub jsonld: JsonLdArgs,
     /// Engine execution mode. Both `auto` (the default) and `streaming` run through the
     /// cursor executor. Remote queries use the server default when omitted.
     #[arg(long, value_parser = ["streaming", "auto"])]
@@ -137,6 +141,7 @@ pub fn run(
         data,
         query,
         results,
+        jsonld,
         plan_format,
         execution,
         explain,
@@ -163,8 +168,18 @@ pub fn run(
         describe_max_depth,
         outbound,
     } = args;
-    let implicit = results.is_none();
-    let fmt = results.unwrap_or_else(|| "text".to_owned());
+    let jsonld = jsonld.plan()?;
+    if jsonld.is_some() {
+        if explain || live {
+            bail!("--jsonld-mode applies to the result of a CONSTRUCT or DESCRIBE query");
+        }
+        tools::convert::jsonld_syntax(results.as_deref(), None)?;
+    }
+    let implicit = results.is_none() && jsonld.is_none();
+    let fmt = match &jsonld {
+        Some(_) => "jsonld".to_owned(),
+        None => results.unwrap_or_else(|| "text".to_owned()),
+    };
     let target = cli_target::exit_on_usage(
         Selectors {
             loc: loc.as_deref(),
@@ -238,7 +253,15 @@ pub fn run(
             let accept = (!explain)
                 .then(|| remote::client::accept_for(&fmt))
                 .transpose()?;
-            return remote::client::query(target, &read_query()?, accept, timeout, &params);
+            let q = read_query()?;
+            let Some(plan) = &jsonld else {
+                return remote::client::query(target, &q, accept, timeout, &params);
+            };
+            let mut body = Vec::new();
+            remote::client::query_to(target, &q, accept, timeout, &params, &mut body)?;
+            let body = serde_json::from_slice(&body).context("reading the server's JSON-LD")?;
+            let document = plan.document(&body, None)?;
+            return report::read_stdout(|out| tools::jsonld::write_document(&document, out));
         }
     };
     if at.is_some() && matches!(local, QueryLocal::Memory(_)) {
@@ -346,13 +369,18 @@ pub fn run(
         options.batch_rows = PREVIEW_LINES + 1;
     }
     let mut cursor = sparkles::sparql::query_execution(snap, &q, &qopts, &options, mode)?;
+    if jsonld.is_some() && matches!(cursor.kind(), QueryKind::Select | QueryKind::Ask) {
+        bail!("--jsonld-mode requires a CONSTRUCT or DESCRIBE query");
+    }
     report::read_stdout(|out| {
         // ASK is a single value. Keep the legacy yes/no rendering when no
         // execution or format was requested, even when stdout is redirected.
         let table = fmt == "text"
             && (!implicit && mode == ExecutionMode::Eager
                 || implicit && cursor.kind() == QueryKind::Ask && execution.is_none());
-        if preview {
+        if let Some(plan) = &jsonld {
+            write_document(&mut cursor, plan, store, out)?;
+        } else if preview {
             let mut bounded = Preview::new(out);
             let result = write_answer(&mut cursor, &fmt, table, store, &mut bounded);
             if bounded.truncated {
@@ -389,6 +417,36 @@ pub fn run(
         }
         Ok(())
     })
+}
+
+/// Write the graph that a query built as one JSON-LD document.
+fn write_document(
+    cursor: &mut QueryExecution,
+    plan: &JsonLd,
+    store: &Store,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut document = Collector::new(plan, store.prefixes());
+    match cursor {
+        QueryExecution::Graph(c) => {
+            while let Some(batch) = c.next_batch()? {
+                for quad in batch.quads() {
+                    document.push(quad.clone())?;
+                }
+            }
+        }
+        QueryExecution::Eager(r) | QueryExecution::Ask(r) => {
+            let r = r.result();
+            for t in r.triples() {
+                document.push(t.clone().in_graph(oxrdf::GraphName::DefaultGraph))?;
+            }
+            for q in r.quads() {
+                document.push(q.clone())?;
+            }
+        }
+        QueryExecution::Select(_) => bail!("--jsonld-mode requires a CONSTRUCT or DESCRIBE query"),
+    }
+    document.finish(out)
 }
 
 fn write_answer(

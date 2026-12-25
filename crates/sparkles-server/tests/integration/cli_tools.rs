@@ -114,6 +114,111 @@ fn convert_streams_between_syntaxes() {
 }
 
 #[test]
+fn jsonld_forms_are_written_by_convert_dump_and_query() {
+    use serde_json::{Value, json};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "lib.ttl",
+        "@prefix ex: <http://example.org/> .\n\
+         ex:library a ex:Library ; ex:holds ex:book .\n\
+         ex:book a ex:Book ; ex:title \"Emma\" .\n",
+    );
+    write(
+        "doc.jsonld",
+        r#"{"@context": "http://ctx.test/c", "@id": "http://example.org/book", "title": "Emma"}"#,
+    );
+    write(
+        "context.jsonld",
+        r#"{"@context": {"title": "http://example.org/title", "holds": "http://example.org/holds"}}"#,
+    );
+    write(
+        "frame.jsonld",
+        r#"{"@context": {"@vocab": "http://example.org/"}, "@type": "Library", "holds": {}}"#,
+    );
+    let json = |args: &[&str]| -> Value {
+        let o = run(dir, args);
+        assert!(o.status.success(), "{args:?}: {}", err(&o));
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", out(&o)))
+    };
+    let framed = json!({
+        "@context": {"@vocab": "http://example.org/"},
+        "@id": "http://example.org/library",
+        "@type": "Library",
+        "holds": {"@id": "http://example.org/book", "@type": "Book", "title": "Emma"}
+    });
+    let frame = ["--jsonld-mode", "frame", "--frame", "frame.jsonld"];
+    let with = |args: &[&'static str], more: &[&'static str]| [args, more].concat();
+
+    assert_eq!(json(&with(&["convert", "lib.ttl"], &frame)), framed);
+    // without a context, the prefixes of the input make one
+    let compacted = json(&["convert", "lib.ttl", "--jsonld-mode", "compact"]);
+    assert_eq!(compacted["@context"], json!({"ex": "http://example.org/"}));
+    assert_eq!(compacted["@graph"][0]["@id"], "ex:book");
+
+    // a document names a remote context: refused, unless the context is registered
+    let expand = ["convert", "doc.jsonld", "--jsonld-mode", "expand"];
+    let o = run(dir, &expand);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty(), "{}", out(&o));
+    assert!(err(&o).contains("http://ctx.test/c"), "{}", err(&o));
+    let registered = ["--jsonld-context", "http://ctx.test/c=context.jsonld"];
+    assert_eq!(
+        json(&with(&expand, &registered)),
+        json!([{
+            "@id": "http://example.org/book",
+            "http://example.org/title": [{"@value": "Emma"}]
+        }])
+    );
+
+    // another output syntax does not fit
+    let o = run(
+        dir,
+        &[
+            "convert",
+            "lib.ttl",
+            "--jsonld-mode",
+            "expand",
+            "--output",
+            "ttl",
+        ],
+    );
+    assert!(!o.status.success());
+    let o = run(
+        dir,
+        &["convert", "lib.ttl", "--jsonld-mode", "expand", "--count"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+
+    let o = run(dir, &["load", "--loc", "db", "lib.ttl"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(json(&with(&["dump", "--loc", "db"], &frame)), framed);
+    let construct = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+    assert_eq!(
+        json(&with(&["query", "--loc", "db", construct], &frame)),
+        framed
+    );
+    let flat = json(&[
+        "query",
+        "--loc",
+        "db",
+        construct,
+        "--jsonld-mode",
+        "flatten",
+        "--context",
+        "context.jsonld",
+    ]);
+    assert_eq!(flat["@graph"][0]["title"], "Emma");
+    let o = run(
+        dir,
+        &["query", "--loc", "db", "ASK {}", "--jsonld-mode", "expand"],
+    );
+    assert!(!o.status.success());
+    assert!(err(&o).contains("CONSTRUCT"), "{}", err(&o));
+}
+
+#[test]
 fn convert_counts_and_validates() {
     let d = setup();
     let dir = d.path();
