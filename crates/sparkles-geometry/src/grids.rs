@@ -262,10 +262,18 @@ impl ShiftGrid {
             return Err(GridError("NTv2 file contains zero subgrids".into()));
         }
 
+        // every subgrid has a header, so the file's length bounds how many it can hold
+        let most = (bytes.len() - HEADER_BYTES) / HEADER_BYTES;
+        if num_file > most {
+            return Err(GridError(format!(
+                "NTv2 file truncated: NUM_FILE is {num_file}, but the file has room for at most {most} subgrids"
+            )));
+        }
+
         let mut pos = HEADER_BYTES;
         let mut subgrids = Vec::with_capacity(num_file);
         for sg_idx in 0..num_file {
-            if pos + HEADER_BYTES > bytes.len() {
+            if bytes.len() - pos < HEADER_BYTES {
                 return Err(GridError(format!(
                     "NTv2 file truncated at subgrid {sg_idx} header"
                 )));
@@ -303,8 +311,16 @@ impl ShiftGrid {
                     "NTv2 subgrid {name:?} has invalid bounds or increments"
                 )));
             }
-            let n_lat = ((n_lat_bound - s_lat) / lat_inc).round() as usize + 1;
-            let n_lon = ((w_long - e_long) / long_inc).round() as usize + 1;
+            // the cast saturates, so an extent that is too large becomes `usize::MAX`
+            let nodes = |extent: f64, inc: f64| ((extent / inc).round() as usize).checked_add(1);
+            let (Some(n_lat), Some(n_lon)) = (
+                nodes(n_lat_bound - s_lat, lat_inc),
+                nodes(w_long - e_long, long_inc),
+            ) else {
+                return Err(GridError(format!(
+                    "NTv2 subgrid {name:?} has too many nodes"
+                )));
+            };
             if n_lat < 2 || n_lon < 2 || n_lat.checked_mul(n_lon) != Some(gs_count) {
                 return Err(GridError(format!(
                     "NTv2 subgrid {name:?} node count mismatch: {n_lat}x{n_lon} != {gs_count}"
@@ -313,7 +329,7 @@ impl ShiftGrid {
             let data_bytes = gs_count
                 .checked_mul(REC)
                 .ok_or_else(|| GridError("NTv2 subgrid size overflow".into()))?;
-            if pos + data_bytes > bytes.len() {
+            if bytes.len() - pos < data_bytes {
                 return Err(GridError(format!(
                     "NTv2 file truncated in subgrid {name:?} data"
                 )));
@@ -575,7 +591,22 @@ impl ShiftGrid {
         if n_lon < 2 || n_lat < 2 || !(d_lon > 0.0 && d_lat > 0.0) {
             return Err(GridError("invalid .lla grid dimensions or spacing".into()));
         }
-        let mut shifts = vec![(0.0, 0.0); n_lon * n_lat];
+        // a node is two integers, each followed by a space or a line end, and the last
+        // line end may be missing; the row labels take more than that one byte
+        const NODE_BYTES: usize = 4;
+        let nodes = n_lon
+            .checked_mul(n_lat)
+            .filter(|n| {
+                n.checked_mul(NODE_BYTES)
+                    .is_some_and(|bytes| bytes <= text.len())
+            })
+            .ok_or_else(|| {
+                GridError(format!(
+                    ".lla grid of {n_lon}x{n_lat} nodes does not fit in a file of {} bytes",
+                    text.len()
+                ))
+            })?;
+        let mut shifts = vec![(0.0, 0.0); nodes];
         let mut cur_row: Option<usize> = None;
         let mut col = 0usize;
         let mut acc_lon = 0i64;
@@ -621,8 +652,13 @@ impl ShiftGrid {
                                     ".lla row {r} has too many columns"
                                 )));
                             }
-                            acc_lon += dlon_delta;
-                            acc_lat += v;
+                            let sum = |acc: i64, delta: i64| {
+                                acc.checked_add(delta).ok_or_else(|| {
+                                    GridError(format!(".lla row {r} has a shift out of range"))
+                                })
+                            };
+                            acc_lon = sum(acc_lon, dlon_delta)?;
+                            acc_lat = sum(acc_lat, v)?;
                             // PROJ .lla stores West-positive longitude and North-positive
                             // latitude shifts in micro-arc-seconds (1 deg = 3.6e9 µas);
                             // negate longitude into internal East-positive degrees.
@@ -1125,6 +1161,67 @@ pub(crate) mod tests {
         let (lon, lat) = g.forward(-79.0, 36.0).unwrap();
         assert!((lon - (-79.0 - 2.0 / 3600.0)).abs() < 1e-12, "{lon}");
         assert!((lat - (36.0 + 1.0 / 3600.0)).abs() < 1e-12, "{lat}");
+    }
+
+    #[test]
+    fn ntv2_counts_beyond_the_file_are_refused() {
+        let gsb = build_ntv2(50.0, 52.0, -2.0, 0.0, 2, 2, &[(1.0, 2.0); 4]);
+        let refusal = |at: usize, value: &[u8]| {
+            let mut bytes = gsb.clone();
+            bytes[at..at + value.len()].copy_from_slice(value);
+            ShiftGrid::parse_ntv2(&bytes).unwrap_err().to_string()
+        };
+        // record `r` of header `h` holds its value from byte 8 on
+        let field = |h: usize, r: usize| (h * 11 + r) * 16 + 8;
+        let e = refusal(field(0, 2), &u32::MAX.to_le_bytes());
+        assert!(e.contains("room for at most 1 subgrids"), "{e}");
+        let e = refusal(field(0, 2), &2u32.to_le_bytes());
+        assert!(e.contains("room for at most 1 subgrids"), "{e}");
+        // LAT_INC and LONG_INC so small that the node count saturates
+        for r in [8, 9] {
+            let e = refusal(field(1, r), &f64::MIN_POSITIVE.to_le_bytes());
+            assert!(e.contains("too many nodes"), "{e}");
+        }
+        let e = refusal(field(1, 10), &u32::MAX.to_le_bytes());
+        assert!(e.contains("node count mismatch"), "{e}");
+        // an overview header alone, as a file cut after it
+        let mut head = gsb[..176].to_vec();
+        head[field(0, 2)..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(ShiftGrid::parse_ntv2(&head).is_err());
+        for n in 0..gsb.len() {
+            assert!(ShiftGrid::parse_ntv2(&gsb[..n]).is_err(), "cut at {n}");
+        }
+    }
+
+    #[test]
+    fn lla_dimensions_beyond_the_file_are_refused() {
+        let rows = "0: 0 0 0 0\n1: 0 0 0 0";
+        let parse = |dims: &str| ShiftGrid::parse_lla(&format!("\n{dims} 1 -80 2 35 2\n{rows}"));
+        // the densest file: one-digit integers and no line end after the last
+        parse("2 2").unwrap();
+        // a product that overflows, one that wraps to 0, and one that only allocates
+        for dims in [
+            format!("{0} {0}", usize::MAX),
+            format!("{} 2", usize::MAX / 2 + 1),
+            "20000 20000".into(),
+        ] {
+            let e = parse(&dims).unwrap_err().to_string();
+            assert!(e.contains("does not fit in a file"), "{dims}: {e}");
+        }
+        // a file whose rows are dense enough to make its other bytes negligible
+        let (n_lon, n_lat) = (500, 3);
+        let mut dense = format!("\n{n_lon} {n_lat} 1 0 1 0 1\n");
+        for r in 0..n_lat {
+            dense.push_str(&format!("{r}:{}\n", " 0 0".repeat(n_lon)));
+        }
+        ShiftGrid::parse_lla(dense.trim_end()).unwrap();
+        // the deltas of a row add up past the range of an integer
+        let max = i64::MAX;
+        for row in [format!("{max} 0 1 0"), format!("0 {max} 0 1")] {
+            let text = format!("\n2 2 1 -80 2 35 2\n0: {row}\n1: 0 0 0 0\n");
+            let e = ShiftGrid::parse_lla(&text).unwrap_err().to_string();
+            assert!(e.contains("shift out of range"), "{e}");
+        }
     }
 
     #[test]
