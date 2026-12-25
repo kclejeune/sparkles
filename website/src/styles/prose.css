@@ -561,6 +561,29 @@
   max-width: 100%;
 }
 
+/* Paired light/dark screenshots wrapped by themedScreenshots() in
+   src/lib/docs-markdown.ts and used on the landing page showcase.
+   `<html data-mode="dark">` is applied pre-paint by BaseLayout.astro, so
+   toggling visibility with CSS avoids FOUC and switches instantaneously. */
+.sp-themed-shot {
+  display: block;
+}
+
+:root:not([data-mode="dark"]) .sp-themed-shot .sp-shot-dark {
+  display: none;
+}
+
+:root[data-mode="dark"] .sp-themed-shot .sp-shot-light {
+  display: none;
+}
+
+.docs-content .sp-themed-shot > img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
 /* Footnotes: set apart below a rule, in small secondary text. */
 .docs-content :where([data-footnotes]) {
   margin-top: 3rem;

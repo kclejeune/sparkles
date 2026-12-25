@@ -66,7 +66,11 @@ export function docsLoader(
           : prepared.export;
         const markdown = (exportIntro?.(page.id) ?? "") + exported;
         const captions = contents.includes("```mermaid") ? diagramCaptionDigest : undefined;
-        const digest = generateDigest(JSON.stringify([page, contents, markdown, captions]));
+        const pairedLights = prepared.images
+          .map((img) => site.lightCounterpart(img))
+          .filter((img): img is string => img !== undefined)
+          .sort();
+        const digest = generateDigest(JSON.stringify([page, contents, markdown, captions, pairedLights]));
         const filePath = path.relative(root, prepared.filePath).split(path.sep).join("/");
         const existing = store.get(page.id);
         if (existing && existing.digest === digest && existing.filePath) {

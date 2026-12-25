@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AstroIntegration } from "astro";
 import type { HastPluginDefinition } from "@cloudflare/nimbus-docs/markdown";
-import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
+import { DOC_ASSETS_PREFIX, docsSite, type DocsSite } from "./docs-source.ts";
 
 const TABLE_NUMBER = "sparkles:table-number";
 const TABLE_HEADING = "sparkles:table-heading";
@@ -37,10 +37,12 @@ type HastNode = {
 };
 
 function classNames(node: HastNode): string[] {
-  const cn = node.properties?.className;
-  if (Array.isArray(cn)) return cn.map(String);
-  if (typeof cn === "string") return cn.split(/\s+/).filter(Boolean);
-  return [];
+  const out: string[] = [];
+  for (const value of [node.properties?.className, node.properties?.class]) {
+    if (Array.isArray(value)) out.push(...value.map(String));
+    else if (typeof value === "string") out.push(...value.split(/\s+/).filter(Boolean));
+  }
+  return out;
 }
 
 function findDirectChild(node: HastNode, tagName: string): HastNode | undefined {
@@ -202,6 +204,92 @@ export function benchmarkTables(options: BenchmarkTablesOptions = {}): HastPlugi
               tagName: "div",
               properties: { className: ["sp-table-disclosure-body"] },
               children: [el],
+            },
+          ],
+        } as never;
+      },
+    },
+  };
+}
+
+export interface ThemedScreenshotsOptions {
+  /** Override the docs site boundary (defaults to the repository's `docsSite`). */
+  site?: DocsSite;
+}
+
+/**
+ * Sätteri HTML plugin that pairs any Markdown `<img>` whose light-mode sibling
+ * exists under `<dir>/light/<file>` inside a `<span class="sp-themed-shot">`
+ * containing `.sp-shot-light` and `.sp-shot-dark` `<img>` elements.
+ *
+ * The primary dark image keeps the authored `alt` text while the light sibling
+ * carries `alt=""` and `aria-hidden="true"`. Registers the light sibling in
+ * Astro's `localImagePaths` so Astro optimizes both assets. Markdown exports
+ * (`index.md`, `llms-full.txt`) bypass HAST plugins and stay pure Markdown.
+ */
+export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastPluginDefinition {
+  const site = options.site ?? docsSite;
+  return {
+    name: "sparkles:themed-screenshots",
+    element: {
+      filter: ["img"],
+      visit(node, ctx) {
+        if (!ctx.fileURL) return;
+        const el = node as HastNode;
+        const props = el.properties ?? {};
+        const rawSrc = typeof props.src === "string" ? props.src : undefined;
+        if (!rawSrc) return;
+
+        const existingClasses = classNames(el);
+        if (existingClasses.includes("sp-shot-light") || existingClasses.includes("sp-shot-dark")) {
+          return;
+        }
+
+        const filePath = fileURLToPath(ctx.fileURL);
+        const pair = site.pairedLightImage(rawSrc, filePath);
+        if (!pair) return;
+
+        const astro = ctx.data.astro as { localImagePaths?: Set<string> } | undefined;
+        const lightPathname = pair.lightSrc.replace(/[?#].*$/, "");
+        let decodedLight = lightPathname;
+        try {
+          decodedLight = decodeURI(lightPathname);
+        } catch {
+          // Keep as written.
+        }
+        astro?.localImagePaths?.add(decodedLight);
+
+        const { src: _src, alt, className: _className, class: _rawClass, ...rest } = props;
+        const classAttr = (extra: string) => [...new Set([...existingClasses, extra])].join(" ");
+        const primaryAlt = typeof alt === "string" ? alt : "";
+
+        return {
+          type: "element",
+          tagName: "span",
+          properties: { className: ["sp-themed-shot"] },
+          children: [
+            {
+              type: "element",
+              tagName: "img",
+              properties: {
+                ...rest,
+                src: pair.lightSrc,
+                alt: "",
+                "aria-hidden": "true",
+                class: classAttr("sp-shot-light"),
+              },
+              children: [],
+            },
+            {
+              type: "element",
+              tagName: "img",
+              properties: {
+                ...rest,
+                src: rawSrc,
+                alt: primaryAlt,
+                class: classAttr("sp-shot-dark"),
+              },
+              children: [],
             },
           ],
         } as never;

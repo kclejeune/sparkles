@@ -661,6 +661,75 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     return real;
   }
 
+  /**
+   * Resolve the paired light-mode screenshot for a checked primary asset, if
+   * `<dir>/light/<file>` exists. Throws `PublicationBoundaryError` when a file
+   * or symlink exists at the sibling path but escapes the public asset
+   * directories.
+   */
+  function lightCounterpart(primaryReal: string): string | undefined {
+    if (path.basename(path.dirname(primaryReal)) === "light") return undefined;
+    const candidate = path.join(path.dirname(primaryReal), "light", path.basename(primaryReal));
+    try {
+      fs.lstatSync(candidate);
+    } catch {
+      return undefined;
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync(candidate);
+    } catch {
+      throw new PublicationBoundaryError(
+        `${candidate} is a broken symbolic link in a public asset directory`,
+      );
+    }
+    if (!fs.statSync(real).isFile() || !assetRoots().some((root) => inside(root, real))) {
+      throw new PublicationBoundaryError(
+        `${candidate} resolves to ${real}, outside the public asset directories (${assetDirs.map((d) => `docs/${d}/`).join(", ")})`,
+      );
+    }
+    return real;
+  }
+
+  /**
+   * Resolve a Markdown `<img>` `src` written in `fromFile` to its paired
+   * light-mode sibling (`<dir>/light/<file>`) when both live inside the public
+   * asset directories and the light sibling exists on disk.
+   */
+  function pairedLightImage(
+    src: string,
+    fromFile: string,
+  ): { lightSrc: string; lightReal: string } | undefined {
+    if (!src || SCHEME.test(src) || src.startsWith("//") || src.startsWith("/")) return undefined;
+    const match = /^([^?#]*)([?#].*)?$/.exec(src);
+    const pathname = match?.[1] ?? src;
+    const suffix = match?.[2] ?? "";
+    if (!pathname) return undefined;
+    let decoded = pathname;
+    try {
+      decoded = decodeURI(pathname);
+    } catch {
+      // Keep the path as written.
+    }
+    if (path.posix.basename(path.posix.dirname(decoded)) === "light") return undefined;
+    const primaryTarget = path.resolve(path.dirname(fromFile), decoded);
+    let primaryReal: string;
+    try {
+      primaryReal = fs.realpathSync(primaryTarget);
+    } catch {
+      return undefined;
+    }
+    if (!fs.statSync(primaryReal).isFile() || !assetRoots().some((root) => inside(root, primaryReal))) {
+      return undefined;
+    }
+    const lightReal = lightCounterpart(primaryReal);
+    if (!lightReal) return undefined;
+    const dir = path.posix.dirname(pathname);
+    const base = path.posix.basename(pathname);
+    const lightPathname = dir === "." ? `light/${base}` : `${dir}/light/${base}`;
+    return { lightSrc: `${lightPathname}${suffix}`, lightReal };
+  }
+
   /** The URL an export uses for a checked local image: a copy the build serves. */
   function exportImageUrl(real: string): string {
     return `${SITE}${DOC_ASSETS_PREFIX}${assetPath(real).split("/").map(encodeURIComponent).join("/")}`;
@@ -948,6 +1017,8 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     resolveLink,
     preparePage,
     assetTarget,
+    lightCounterpart,
+    pairedLightImage,
     /**
      * Forget the joined pages' heading ids, which `astro dev` calls when a
      * benchmark source changes so links into its results are mapped again.
