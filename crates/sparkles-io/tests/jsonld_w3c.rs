@@ -379,56 +379,65 @@ fn alike_compacted(a: (&Value, &Value), b: (&Value, &Value)) -> bool {
     isomorphic(with(a), with(b), colors(a.0), colors(b.0))
 }
 
-/// What stands before each label in a compacted document that [`marked`] returns.
+/// What stands before each label in a compacted document that [`marked`] returns. Another
+/// string that starts with it gets it once more, so the two stay apart.
 const MARK: char = '\u{1}';
 
 /// A compacted document with a [`MARK`] before each string and each key that is a blank node
 /// label. A term can make `_:a` a label or a plain literal, which only the context tells. So
-/// each such string is replaced on its own, and it is a label when the document then expands
-/// to the same as before, `long`, but for that label in the place of an identifier.
+/// each such string is replaced on its own by a label that the document does not have, and it
+/// is a label when the document then expands to the same as before, `long`, but for that
+/// label in the place of an identifier.
 fn marked(short: &Value, long: &Value, options: &Options) -> Value {
-    const PROBE: &str = "_:sparkles-probe";
+    let text = format!("{short}{long}");
+    let probe = (0..)
+        .map(|i| format!("_:probe{i}"))
+        .find(|p| !text.contains(p.as_str()))
+        .unwrap();
     let target = write(long, Place::Expanded, &str::to_string);
-    let mut count = 0;
+    let mut strings = Vec::new();
     rewritten(short, &mut |s| {
-        count += 1;
+        strings.push(s.to_string());
         s.to_string()
     });
     let is_label = |position: usize| {
+        let original = strings[position].as_str();
+        if !original.starts_with("_:") {
+            return false;
+        }
         let mut at = 0;
-        let mut original = String::new();
-        let probe = rewritten(short, &mut |s| {
+        let probed = rewritten(short, &mut |s| {
             at += 1;
-            if at - 1 != position {
-                return s.to_string();
-            }
-            original = s.to_string();
-            PROBE.to_string()
+            let here = at - 1 == position;
+            if here { probe.clone() } else { s.to_string() }
         });
-        let Ok(expanded) = jsonld::expand(&probe, options) else {
+        let Ok(expanded) = jsonld::expand(&probed, options) else {
             return false;
         };
         let mut labels = BTreeSet::new();
         collect_labels(&expanded, &mut labels);
-        let back = |label: &str| match label {
-            PROBE => original.clone(),
-            other => other.to_string(),
+        let back = |label: &str| {
+            let label = if label == probe { original } else { label };
+            label.to_string()
         };
-        labels.contains(PROBE) && write(&expanded, Place::Expanded, &back) == target
+        labels.contains(&probe) && write(&expanded, Place::Expanded, &back) == target
     };
-    let labels: Vec<bool> = (0..count).map(is_label).collect();
+    let labels: Vec<bool> = (0..strings.len()).map(is_label).collect();
     let mut labels = labels.into_iter();
-    rewritten(short, &mut |s| match labels.next() {
-        Some(true) => format!("{MARK}{s}"),
-        _ => s.to_string(),
+    rewritten(short, &mut |s| {
+        if labels.next() == Some(true) || s.starts_with(MARK) {
+            format!("{MARK}{s}")
+        } else {
+            s.to_string()
+        }
     })
 }
 
-/// A copy of a compacted document in which `f` replaces each string and each key that reads
-/// as a label, outside the context.
+/// A copy of a compacted document in which `f` replaces each string and each key outside the
+/// context.
 fn rewritten(value: &Value, f: &mut dyn FnMut(&str) -> String) -> Value {
     match value {
-        Value::String(s) if s.starts_with("_:") => Value::String(f(s)),
+        Value::String(s) => Value::String(f(s)),
         Value::Array(a) => {
             let mut items = Vec::new();
             for v in a {
@@ -443,7 +452,7 @@ fn rewritten(value: &Value, f: &mut dyn FnMut(&str) -> String) -> Value {
                     entries.insert(k.clone(), v.clone());
                     continue;
                 }
-                let key = if k.starts_with("_:") { f(k) } else { k.clone() };
+                let key = f(k);
                 entries.insert(key, rewritten(v, f));
             }
             Value::Object(entries)
@@ -627,12 +636,17 @@ enum Place {
     Compacted,
     /// The items of `@list` in a compacted document.
     CompactedList,
+    /// In the context of a compacted document, which has no labels to rename.
+    Context,
 }
 
 impl Place {
     /// The place of the value of an entry.
     fn entry(self, key: &str) -> Place {
         match (self, key) {
+            (Place::Context, _) | (Place::Compacted | Place::CompactedList, "@context") => {
+                Place::Context
+            }
             (Place::Literal, _) | (_, "@value" | "@index" | "@direction") => Place::Literal,
             (Place::Compacted | Place::CompactedList, "@list") => Place::CompactedList,
             (Place::Compacted | Place::CompactedList, _) => Place::Compacted,
@@ -656,6 +670,8 @@ fn write(value: &Value, place: Place, label: &dyn Fn(&str) -> String) -> String 
     let quote = |s: &str| Value::from(s).to_string();
     let compacted = matches!(place, Place::Compacted | Place::CompactedList);
     let name = |s: &str, is_label: bool| match s.strip_prefix(MARK) {
+        // marked twice, a string that starts with the mark itself
+        Some(literal) if compacted && literal.starts_with(MARK) => quote(literal),
         Some(marked) if compacted => quote(&label(marked)),
         _ if is_label && !compacted && s.starts_with("_:") => quote(&label(s)),
         _ => quote(s),
@@ -684,7 +700,10 @@ fn write(value: &Value, place: Place, label: &dyn Fn(&str) -> String) -> String 
                         }
                         v => write(v, place.entry(k), label),
                     };
-                    format!("{}:{v}", name(k, place != Place::Literal))
+                    format!(
+                        "{}:{v}",
+                        name(k, !matches!(place, Place::Literal | Place::Context))
+                    )
                 })
                 .collect();
             entries.sort();
@@ -777,6 +796,8 @@ fn the_comparison_reads_compacted_literals_as_they_are() {
     let document = |node: &str, literal: &str| {
         json!({
             "@context": {
+                // reads as a marked label, and has no effect on the terms below
+                "@vocab": format!("{MARK}_:a"),
                 "p": "http://p.test/",
                 "json": {"@id": "http://json.test/", "@type": "@json"},
                 "node": {"@id": "http://node.test/", "@type": "@id"},
@@ -805,6 +826,21 @@ fn the_comparison_reads_compacted_literals_as_they_are() {
     assert_eq!(short["p"], json!("_:a"));
     assert_eq!(short["json"], json!({"@id": "_:a"}));
     assert_eq!(short["index"], json!({"_:a": 1}));
+    // documents that hold the label of the probe, or the mark
+    for name in ["_:probe0", "_:probe1"] {
+        let a = document(name, name);
+        let (_, short) = with_marks(&a);
+        assert_eq!(short["@id"], json!(format!("{MARK}{name}")));
+        assert_eq!(short["p"], json!(name));
+        assert!(same(&a, &document("_:b", name)));
+        assert!(!same(&a, &document(name, "_:b")));
+    }
+    for literal in [format!("{MARK}_:a"), format!("{MARK}{MARK}_:a")] {
+        let a = document("_:a", &literal);
+        assert_eq!(with_marks(&a).1["p"], json!(format!("{MARK}{literal}")));
+        assert!(same(&a, &document("_:b", &literal)));
+        assert!(!same(&a, &document("_:a", "_:a")));
+    }
 }
 
 // ----------------------------------------------------------------- the manifests ----
