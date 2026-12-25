@@ -191,7 +191,8 @@ fn a_draft_runs_only_when_it_is_named() {
     let e = ds
         .queries()
         .run("revenue", &BTreeMap::new(), &QueryOptions::default())
-        .unwrap_err();
+        .err()
+        .expect("a metric does not run as a plain query");
     assert!(e.to_string().contains("is a metric"), "{e}");
 }
 
