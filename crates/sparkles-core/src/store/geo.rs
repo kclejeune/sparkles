@@ -169,6 +169,17 @@ impl Store {
         None
     }
 
+    /// The spatial index's configuration (`None`: not enabled). It takes no lock and
+    /// counts no rows, so a caller may hold the writer lock.
+    pub(super) fn geo_config(&self) -> Option<Arc<GeoConfig>> {
+        #[cfg(feature = "geo")]
+        {
+            self.geo.load_full().map(|idx| idx.config.clone())
+        }
+        #[cfg(not(feature = "geo"))]
+        None
+    }
+
     /// Whether the spatial index is enabled.
     pub fn geo_enabled(&self) -> bool {
         self.geo.load().is_some()

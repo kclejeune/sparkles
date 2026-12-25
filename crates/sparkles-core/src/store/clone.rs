@@ -634,14 +634,12 @@ impl Store {
     }
 
     /// The settings of `scope`. Callers hold the writer lock. Every file must be a
-    /// regular one that fits an archive block.
+    /// regular one that fits an archive block. An archive of an in-memory store has the
+    /// configurations of its indexes, which are written out here.
     fn clone_settings(&self, scope: SettingsScope) -> Result<super::definitions::CapturedSettings> {
-        let Some(root) = &self.root else {
-            return match scope {
-                SettingsScope::Memory => self.capture_memory_settings(),
-                SettingsScope::Directory | SettingsScope::Archive => Ok(Default::default()),
-            };
-        };
+        if self.root.is_none() && matches!(scope, SettingsScope::Memory) {
+            return self.capture_memory_settings();
+        }
         let read = |path: &Path| super::definitions::read(path, archive::MAX_BLOCK as u64);
         let names: Vec<&str> = match scope {
             SettingsScope::Archive => archive::settings().collect(),
@@ -651,9 +649,11 @@ impl Store {
                 .collect(),
         };
         let mut files = Vec::new();
-        for name in names {
-            if let Some(bytes) = read(&root.join(name))? {
-                files.push((name.to_string(), bytes));
+        if let Some(root) = &self.root {
+            for name in names {
+                if let Some(bytes) = read(&root.join(name))? {
+                    files.push((name.to_string(), bytes));
+                }
             }
         }
         if matches!(scope, SettingsScope::Archive) {

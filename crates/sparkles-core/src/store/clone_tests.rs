@@ -516,6 +516,43 @@ fn an_archive_takes_the_settings_of_the_captured_state() {
     }
 }
 
+/// The same holds for the indexes of an in-memory store, which have no files.
+#[test]
+fn an_archive_takes_the_index_settings_of_a_captured_memory_store() {
+    let src = Store::in_memory(StoreOptions::default());
+    upd(&src, "INSERT DATA { <urn:s> <urn:p> 1 }");
+    let vector = br#"{"predicate":"urn:v","dimension":2}"#;
+    src.create_vector_index("v", serde_json::from_slice(vector).unwrap())
+        .unwrap();
+    #[cfg(feature = "text")]
+    src.enable_text(Default::default()).unwrap();
+    #[cfg(feature = "geo")]
+    src.enable_geo(Default::default()).unwrap();
+    let expected = src.index_config_files().unwrap();
+    let indexes = 1 + cfg!(feature = "text") as usize + cfg!(feature = "geo") as usize;
+    assert_eq!(expected.len(), indexes);
+    src.set_failpoint(
+        "clone-captured",
+        Some(Arc::new(|s: &Store| {
+            s.drop_vector_index("v").unwrap();
+            #[cfg(feature = "text")]
+            s.disable_text().unwrap();
+            #[cfg(feature = "geo")]
+            s.disable_geo().unwrap();
+        })),
+    );
+    let mut wire = Vec::new();
+    src.export_archive(&mut wire, &Default::default()).unwrap();
+    src.set_failpoint("clone-captured", None);
+    assert!(src.index_config_files().unwrap().is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("dst");
+    Store::import_archive(&wire[..], &out, &Default::default(), &Default::default()).unwrap();
+    for (file, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), bytes, "{file}");
+    }
+}
+
 /// No kind of clone follows a link, or reads more than an archive block can hold.
 #[cfg(unix)]
 #[test]

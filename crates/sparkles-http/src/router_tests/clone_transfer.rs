@@ -471,9 +471,9 @@ async fn exports_are_admitted_apart_from_tasks() {
     for r in [&first, &second] {
         assert_eq!(r.status(), StatusCode::OK);
     }
-    let r = get_uri(&app, "/$/export/prod").await;
+    let (r, headers) = send_h(&app, empty_req("GET", "/$/export/prod")).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
-    assert_eq!(r.headers[header::RETRY_AFTER], "5");
+    assert_eq!(headers[header::RETRY_AFTER], "5");
     assert_eq!(r.json()["code"], "export-busy");
     let exports = |st: &AppState| {
         let tasks = st.tasks.lock();
@@ -510,6 +510,55 @@ async fn cancelling_an_export_withdraws_its_queued_archive() {
     assert_eq!(ended(&st, &task.id).await.state, "cancelled");
     let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
     assert!(body.is_err(), "the archive was still sent");
+}
+
+/// An archive small enough for one buffer keeps its task and its slot until it is
+/// delivered, and ends with the task and at the deadline until then.
+#[tokio::test]
+async fn a_small_export_is_a_task_until_it_is_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = source(dir.path(), DATA, |st| {
+        st.exports.set_max(1);
+        st.stream_idle_timeout = Duration::from_secs(600);
+    });
+    let app = router(st.clone());
+    let open = |query: &'static str| {
+        let request = empty_req("GET", &format!("/$/export/prod{query}"));
+        let (app, st) = (app.clone(), st.clone());
+        async move {
+            let r = app.oneshot(request).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            (r.into_body(), find(&st, EXPORT_TASK).unwrap().id)
+        }
+    };
+    let read = |body: Body| axum::body::to_bytes(body, usize::MAX);
+
+    let (body, id) = open("").await;
+    // long enough for a producer that does not wait for the reader to end the task
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(find(&st, EXPORT_TASK).unwrap().active());
+    assert_eq!(st.exports.running(), 1);
+    let r = get_uri(&app, "/$/export/prod").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.json()["code"], "export-busy");
+    let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(ended(&st, &id).await.state, "cancelled");
+    assert!(read(body).await.is_err(), "the archive was still sent");
+    eventually("a free export slot", || st.exports.running() == 0).await;
+
+    let (body, id) = open("?timeout=2").await;
+    assert_eq!(ended(&st, &id).await.state, "failed");
+    assert!(read(body).await.is_err(), "sent after the deadline");
+    eventually("a free export slot", || st.exports.running() == 0).await;
+
+    let (body, id) = open("").await;
+    let wire = read(body).await.unwrap();
+    assert!(wire.len() < 1 << 20);
+    let task = ended(&st, &id).await;
+    assert_eq!(task.state, "done", "{task:?}");
+    assert_eq!(task.detail.unwrap()["bytes"], wire.len() as u64);
+    eventually("a free export slot", || st.exports.running() == 0).await;
 }
 
 #[tokio::test]

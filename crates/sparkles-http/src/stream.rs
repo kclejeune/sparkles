@@ -181,7 +181,8 @@ pub(super) struct StreamControl {
     /// The longest the producer may wait for room in one stretch.
     stall: Option<Duration>,
     /// Whether `cancel` and `deadline` end the whole transfer, read or unread, and not
-    /// only its producer.
+    /// only its producer. Such a body is timed however small it is, so its end is
+    /// reported once it is delivered.
     whole_body: bool,
     #[cfg(test)]
     clock_advance_ns: Option<Arc<AtomicU64>>,
@@ -343,6 +344,20 @@ impl SwitchWriter {
         }
         // An unfinished tail remains buffered until the writer resumes
         // or finishes successfully, and has not counted as delivered.
+        Ok(())
+    }
+
+    /// Hand over a complete body that belongs to a task as a timed stream although it is
+    /// under the threshold. A whole body would report its end before its delivery. Until
+    /// here a failure is still an error status.
+    fn switch_whole_body(&mut self) -> io::Result<()> {
+        if self.tx.is_none()
+            && self.signal.is_some()
+            && let Some(control) = self.control.as_ref().filter(|c| c.whole_body)
+        {
+            control.check()?;
+            self.switch()?;
+        }
         Ok(())
     }
 
@@ -977,7 +992,10 @@ fn finish_producer<D>(
         producer.record_error(error);
     }
     let result = match result {
-        Ok(()) => sw.send_chunk().map_err(Error::from),
+        Ok(()) => sw
+            .switch_whole_body()
+            .and_then(|()| sw.send_chunk())
+            .map_err(Error::from),
         Err(e) => {
             // A body stopped by the result-size budget sends what it buffered before
             // it aborts, so that the client receives every row the report counts,

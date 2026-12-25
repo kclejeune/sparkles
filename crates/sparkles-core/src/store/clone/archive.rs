@@ -102,13 +102,9 @@ impl Store {
                 "archive transfer of managed or provenance-bearing data",
             ));
         }
-        let mut files = cap.settings.files;
-        if self.root().is_none() {
-            // an in-memory store has no settings files but renders those of its indexes
-            let rendered = self.index_config_files()?.into_iter();
-            files.extend(rendered.map(|(file, bytes)| (file.to_owned(), bytes)));
-        }
-        let configuration = files
+        let configuration = cap
+            .settings
+            .files
             .into_iter()
             .map(|(file, bytes)| {
                 String::from_utf8(bytes)

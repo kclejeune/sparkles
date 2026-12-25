@@ -12408,8 +12408,8 @@ impl Store {
         let geo_cfg = match &self.root {
             Some(_) => read(crate::geo::CONFIG_FILE)?,
             None => self
-                .geo_status()
-                .map(|s| serde_json::to_vec_pretty(&s.config).unwrap()),
+                .geo_config()
+                .map(|c| serde_json::to_vec_pretty(&*c).unwrap()),
         };
         if let Some(cfg) = geo_cfg {
             out.push((crate::geo::CONFIG_FILE, cfg));
