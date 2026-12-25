@@ -424,9 +424,10 @@ impl Stats {
             return Err(bad());
         }
         let f = File::open(path)?;
-        // As for the permutation mappings, the generation is immutable after publication.
-        // Retirement only unlinks it and the mapping pins its inode.
-        let map = sparkles_io::mapping::map_published(&f)?;
+        // SAFETY: as for the permutation mappings, the generation is immutable after
+        // publication. Retirement only unlinks it and the mapping pins its inode. Assumes
+        // that no external process modifies or truncates the file while mapped.
+        let map = unsafe { sparkles_io::mapping::map_published(&f)? };
         if map.len() as u64 != desc.bytes || &map[..8] != MAGIC {
             return Err(bad());
         }

@@ -434,10 +434,11 @@ impl Mapped {
         verify_data: bool,
     ) -> std::result::Result<Mapped, Problem> {
         let bad = |m: &str| Problem::Unusable(m.to_string());
-        // Sparkles stages a vector file at a temporary path, renames it once and never
-        // changes it in place. `Mapped::open` is public and takes any path, so another
-        // caller must leave the file unchanged while the result lives.
-        let map = sparkles_io::mapping::map_published(f)
+        // SAFETY: Sparkles stages a vector file at a temporary path, renames it once and
+        // never changes it in place. `Mapped::open` takes any path and cannot check this,
+        // so it assumes that nothing in this or another process modifies or truncates the
+        // file while mapped.
+        let map = unsafe { sparkles_io::mapping::map_published(f) }
             .map_err(|e| Problem::Unusable(format!("cannot be mapped: {e}")))?;
         let n = map.len();
         if n < HEADER + FOOTER || !SUPPORTED {
@@ -561,10 +562,11 @@ impl Mapped {
             {
                 return Err(bad("wrong raw companion length"));
             }
-            // As for the hot file, writers publish by rename and never mutate or
-            // truncate this inode. Exact scans borrow the mapping and ANN reranks
-            // pin the same descriptor for pread.
-            let data = sparkles_io::mapping::map_published(&file)
+            // SAFETY: as for the hot file, writers publish by rename and never
+            // mutate or truncate this inode, under the same assumption about others.
+            // Exact scans borrow the mapping and ANN reranks pin the same descriptor
+            // for pread.
+            let data = unsafe { sparkles_io::mapping::map_published(&file) }
                 .map_err(|_| bad("cannot map raw companion"))?;
             if Sha256::digest(&data[..])[..] != *digest {
                 return Err(bad("raw companion checksum mismatch"));

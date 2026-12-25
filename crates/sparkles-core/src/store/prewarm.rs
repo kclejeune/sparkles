@@ -332,9 +332,10 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     if meta.uid() != rustix::process::geteuid().as_raw() {
         return Ok(Vec::new());
     }
-    // `page_files` leaves out the generation files that change in place, and the mapping's
-    // bytes are never read. Only its base address and length go to `mincore`.
-    let map = sparkles_io::mapping::map_published(&f)?;
+    // SAFETY: `page_files` leaves out the generation files that change in place, and no
+    // external process is assumed to modify or truncate the others while mapped. The
+    // mapping's bytes are never read. Only its base address and length go to `mincore`.
+    let map = unsafe { sparkles_io::mapping::map_published(&f)? };
     let len = map.len();
     if len == 0 {
         return Ok(Vec::new());

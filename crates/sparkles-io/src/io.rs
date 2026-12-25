@@ -994,9 +994,12 @@ fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result
             } else if f.metadata().map_err(Error::from)?.len() == 0 {
                 Ok(Loaded::Vec(Vec::new()))
             } else {
-                // The user supplies this input file and must leave it unchanged until the
-                // parse ends, which is when the mapping goes away.
-                Ok(Loaded::Map(map_published(&f).map_err(Error::from)?))
+                // SAFETY: the parse only reads this input file, and the mapping goes away
+                // when it ends. Assumes that nothing in this or another process modifies
+                // or truncates the user's file until then.
+                Ok(Loaded::Map(unsafe {
+                    map_published(&f).map_err(Error::from)?
+                }))
             }
         }
     }
@@ -1026,9 +1029,12 @@ fn buffer_stream<'a, E: FromIoError>(
     drop(head);
     std::io::copy(&mut decoded, &mut spill).map_err(E::from_io_error)?;
     spill.flush().map_err(Error::from)?;
-    // `spill` is a private temporary file, unlinked on Unix when supported and exclusive
-    // with delete-on-close on Windows. It is flushed here and never written again.
-    Ok(Loaded::Map(map_published(&spill).map_err(Error::from)?))
+    // SAFETY: `spill` is a private temporary file, unlinked on Unix when supported and
+    // exclusive with delete-on-close on Windows. It is flushed here, never written again
+    // and closed when this function returns.
+    Ok(Loaded::Map(unsafe {
+        map_published(&spill).map_err(Error::from)?
+    }))
 }
 
 /// Receives parsed quads; one sink per parallel chunk.

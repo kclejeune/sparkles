@@ -654,9 +654,10 @@ impl ReifierFile {
         if f.metadata()?.len() < (HEADER + FOOTER) as u64 {
             return Err(corrupt("shorter than its header"));
         }
-        // Sparkles never modifies a generation's reifier file after publishing it and
-        // unlinks it only after no reader holds the generation.
-        let map = sparkles_io::mapping::map_published(&f)?;
+        // SAFETY: Sparkles never modifies a generation's reifier file after publishing it
+        // and unlinks it only after no reader holds the generation. Assumes that no
+        // external process modifies or truncates the file while mapped.
+        let map = unsafe { sparkles_io::mapping::map_published(&f)? };
         let len = map.len();
         if len < HEADER + FOOTER {
             return Err(corrupt("shorter than its header"));

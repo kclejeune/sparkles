@@ -751,9 +751,10 @@ impl PatternFile {
         if len < HEADER + FOOTER {
             return Err(corrupt("shorter than its header"));
         }
-        // Sparkles never modifies a generation's pattern file after publishing it and
-        // unlinks it only once no reader holds the generation.
-        let map = sparkles_io::mapping::map_published(&f)?;
+        // SAFETY: Sparkles never modifies a generation's pattern file after publishing it
+        // and unlinks it only once no reader holds the generation. Assumes that no
+        // external process modifies or truncates the file while mapped.
+        let map = unsafe { sparkles_io::mapping::map_published(&f)? };
         if &map[..8] != MAGIC {
             return Err(corrupt("not a pattern file (bad magic)"));
         }
