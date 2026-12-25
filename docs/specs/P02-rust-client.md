@@ -635,8 +635,10 @@ for both profiles. These are correctness results and make no performance claim.
   `stored_queries`, `stored_query` and `put_stored_query` retain their JSON signatures.
   Their additive `*_typed` counterparts cover the first group of generated models.
   Typed snapshot and branch reads and mutations and bounded JSON diffs are also available.
-  Change feeds, clones, merges, search, reasoning,
-  validation and settings still use `call_json` where no typed method exists. `RateLimit` is parsed
+  Change feeds, clones, merges, search, reasoning, validation, settings and
+  [durable jobs](C26-durable-jobs-and-delivery.md#6-api-library-and-configuration),
+  with their worker leases, publications and deliveries, still use `call_json` where no
+  typed method exists. `RateLimit` is parsed
   (`retry.rs`) and used to wait after a `429`, but never before one. `from_env` and
   `saved_credentials` have no integration test.
 * **Typed bodies.** The OpenAPI description now names every admin body (X03's Phase 2

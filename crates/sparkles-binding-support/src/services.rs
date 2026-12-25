@@ -102,11 +102,15 @@ fn list<T: DeserializeOwned>(a: &Value, key: &str) -> Result<Vec<T>> {
 }
 
 /// Parse the N-Quads lines of a publication, one quad each, as the HTTP route does.
-fn quads(a: &Value, field: &str) -> Result<Vec<oxrdf::Quad>> {
+/// `check` stops a long list.
+fn quads(a: &Value, field: &str, check: &dyn Fn() -> Result<()>) -> Result<Vec<oxrdf::Quad>> {
     list::<String>(a, field)?
         .iter()
         .enumerate()
         .map(|(i, line)| {
+            if i % 256 == 0 {
+                check()?;
+            }
             let text = format!("{line}\n");
             let mut quads = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NQuads)
                 .for_slice(text.as_bytes());
@@ -244,14 +248,28 @@ pub fn run_with_cancellation(
             &caller
         )?),
         "jobs.publish" => {
+            let check = || -> Result<()> {
+                ctl.check()?;
+                cancellation.as_ref().map_or(Ok(()), |c| c.check())
+            };
             let mut p = jobs::Publication::new(decode(&a["operation"])?);
+            p.set_control(ctl);
             p.expected_version = number(a, "expectedVersion")?;
-            p.insert = quads(a, "insert")?;
-            p.delete = quads(a, "delete")?;
+            p.insert = quads(a, "insert", &check)?;
+            p.delete = quads(a, "delete", &check)?;
             p.checkpoint = decode(&a["checkpoint"])?;
             p.message = decode(&a["message"])?;
             p.deliveries = list(a, "deliveries")?;
-            json!(jobs.publish(decode(&a["run"])?, text("token")?, &p, &caller)?)
+            // The last check runs under the writer. A committed publication and a replay
+            // return their receipt even if the caller stops them afterwards.
+            json!(jobs.publish_with_delivery_fence(
+                decode(&a["run"])?,
+                text("token")?,
+                &p,
+                &caller,
+                &jobs::DeliveryReadAccess::All,
+                |new| if new.is_some() { check() } else { Ok(()) },
+            )?)
         }
         "jobs.fail" => {
             let failure = jobs::Failure {
@@ -597,6 +615,51 @@ mod tests {
         assert!(publish(json!(["<urn:s> <urn:p> <urn:o> <urn:other> ."])).is_err());
         assert_eq!(ds.len(), 0);
         publish(json!([good])).unwrap();
+        assert_eq!(ds.len(), 1);
+    }
+
+    #[test]
+    fn a_stopped_publication_writes_nothing_and_keeps_the_lease() {
+        use std::time::{Duration, Instant};
+        let ds = Dataset::memory();
+        configured(&ds);
+        submitted(&ds, "k");
+        let c = call(&ds, "jobs.claim", json!({})).unwrap();
+        let args = json!({"run": c["run"], "token": c["token"], "operation": OP,
+                          "insert": ["<urn:s> <urn:p> <urn:o> <urn:g> ."]});
+        let writer = ds
+            .store()
+            .try_write_with(
+                sparkles::commit::CommitKind::Transaction,
+                sparkles::guard::WriteOptions::default(),
+            )
+            .unwrap();
+        // both stops arrive while the publication waits for the writer
+        let timed = Control {
+            deadline: Some(Instant::now() + Duration::from_millis(50)),
+            ..Control::none()
+        };
+        let cancelled = Control::none();
+        let flag = cancelled.cancel.flag();
+        std::thread::scope(|s| {
+            let publish = |ctl: Control| {
+                let (ds, args) = (&ds, &args);
+                s.spawn(move || run(ds, "jobs.publish", args, &ctl))
+            };
+            let result = publish(timed).join().unwrap();
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            let waiting = publish(cancelled);
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            let result = waiting.join().unwrap();
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        });
+        drop(writer);
+        assert_eq!(ds.len(), 0);
+        let view = call(&ds, "jobs.get", json!({"run": c["run"]})).unwrap();
+        assert_eq!(view["state"], "leased");
+        let receipt = call(&ds, "jobs.publish", args).unwrap();
+        assert_eq!(receipt["replayed"], false);
         assert_eq!(ds.len(), 1);
     }
 

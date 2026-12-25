@@ -17,6 +17,25 @@ impl PyJobs {
             .py(py)?;
         admin::to_py(py, &result)
     }
+
+    /// [`call`](Self::call) of a write under the caller's token and timeout. A write that
+    /// committed returns its result even if it is cancelled afterwards.
+    fn call_controlled<'py>(
+        &self,
+        py: Python<'py>,
+        op: &'static str,
+        args: Value,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ds = self.write(py)?;
+        crate::dataset::check_family_transactions(py, &ds)?;
+        let extra = crate::interrupt::additional(cancel)?;
+        let result = crate::interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+            crate::services::run_with_cancellation(&ds, op, &args, &ctl, extra)
+        })?;
+        admin::to_py(py, &result)
+    }
 }
 #[pymethods]
 impl PyJobs {
@@ -122,7 +141,7 @@ impl PyJobs {
     }
     /// Commit a run's result with its checkpoint and outbox deliveries.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(run,token,operation,*,insert=None,delete=None,checkpoint=None,message=None,deliveries=None,expected_version=None))]
+    #[pyo3(signature=(run,token,operation,*,insert=None,delete=None,checkpoint=None,message=None,deliveries=None,expected_version=None,cancel=None,timeout=None))]
     fn publish<'py>(
         &self,
         py: Python<'py>,
@@ -135,11 +154,13 @@ impl PyJobs {
         message: Option<&str>,
         deliveries: Option<&Bound<'py, PyAny>>,
         expected_version: Option<u64>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let deliveries = deliveries
             .map(|v| admin::from_py::<Value>(v, "deliveries"))
             .transpose()?;
-        self.call(
+        self.call_controlled(
             py,
             "jobs.publish",
             json!({
@@ -147,6 +168,8 @@ impl PyJobs {
                 "checkpoint":checkpoint, "message":message, "deliveries":deliveries,
                 "expectedVersion":expected_version
             }),
+            cancel,
+            timeout,
         )
     }
     #[allow(clippy::too_many_arguments)]

@@ -1041,7 +1041,10 @@ through `crates/sparkles-binding-support/src/services.rs`. They act as the embed
 principal, map a lost lease, a stale version and a publication conflict to the bindings'
 conflict error, and return the original receipt for a repeated publication UUID. An
 embedded worker claims only `quads` runs, so `analysis`, `classify` and Git sync runs
-stay with their own workers. The Rust HTTP client `sparkles-client` has no jobs handle.
+stay with their own workers. `publish` checks its caller's cancellation and deadline
+while it parses, while it waits for the writer and right before the commit. A commit that
+published returns its receipt whatever the caller does afterwards. The Rust HTTP client
+`sparkles-client` has no jobs handle, which [item 47](../ROADMAP-DETAILS.md#tier-5-backlog) tracks.
 
 Phase 3's first registered maintenance kind is `classify`, which roadmap item 589 adds as
 [F24's durable and automatic classification](F24-owl-classification/SPEC.md#durable-and-automatic-classification)

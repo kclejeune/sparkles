@@ -284,6 +284,8 @@ pub struct Publication {
     /// so a publication that a stop interrupts writes nothing and a worker that is asked
     /// to stop does not wait for the scan of a large graph. It is not part of the digest.
     pub(crate) stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The time until which the same waits and checks may run.
+    pub(crate) deadline: Option<std::time::Instant>,
 }
 
 impl Publication {
@@ -299,7 +301,16 @@ impl Publication {
             replace: Vec::new(),
             analysis: None,
             stop: None,
+            deadline: None,
         }
+    }
+
+    /// Stop the publication when `control` is cancelled or its deadline passes. A stop
+    /// before the commit publishes writes nothing, and one after it does not change the
+    /// receipt. The controls are not part of the digest.
+    pub fn set_control(&mut self, control: &crate::task::Control) {
+        self.stop = Some(control.cancel.flag());
+        self.deadline = control.deadline;
     }
 
     /// `sha256:` and the digest of the publication's content: its sorted insert and
@@ -868,7 +879,7 @@ impl Jobs {
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
     ) -> Result<Begun<'s>> {
-        self.begin_cancellable(operation, write, message, before_publish, None)
+        self.begin_cancellable(operation, write, message, before_publish, None, None)
     }
 
     /// [`begin_with`](Self::begin_with) under a stop that the wait for the writer, the
@@ -881,8 +892,10 @@ impl Jobs {
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Begun<'s>> {
-        let begun = self.begin_inner(operation, write, message, before_publish, cancel)?;
+        let begun =
+            self.begin_inner(operation, write, message, before_publish, cancel, deadline)?;
         // A restored checkpoint's origin entry fences every transition but the first
         // recovery frame, which removes it (spec C26 §7.3).
         if begun.base.get(ORIGIN_KEY).is_some() {
@@ -901,6 +914,7 @@ impl Jobs {
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Begun<'s>> {
         let ds = self.main()?;
         let (settings, bytes) = self.enabled_settings()?;
@@ -914,6 +928,7 @@ impl Jobs {
             graphs: None,
             before_publish,
             cancel,
+            deadline,
             ..Default::default()
         };
         let mut t = store.try_write_with(crate::commit::CommitKind::Transaction, opts)?;
@@ -1053,6 +1068,7 @@ impl Jobs {
                 Uuid::new_v4(),
                 None,
                 Some("jobs: recovery".into()),
+                None,
                 None,
                 None,
             )?;
@@ -2461,6 +2477,7 @@ impl Jobs {
                 p.message.clone(),
                 None,
                 p.stop.clone(),
+                p.deadline,
             )?;
             if replacement
                 .as_ref()

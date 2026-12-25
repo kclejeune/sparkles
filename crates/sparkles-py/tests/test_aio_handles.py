@@ -462,6 +462,55 @@ def test_gate_merge_respects_combined_cancellation_and_deadline() -> None:
     asyncio.run(run())
 
 
+def test_jobs_publish_stops_before_its_commit() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            await ds.jobs.configure(
+                {
+                    "format": 1,
+                    "profile": 1,
+                    "enabled": True,
+                    "definitions": {"collect": {"kind": "quads", "graphs": ["urn:g"]}},
+                }
+            )
+            await ds.jobs.submit("collect", {}, "one")
+            lease = await ds.jobs.claim()
+            operation = str(uuid.uuid4())
+            arguments = (lease["run"], lease["token"], operation)
+            insert = ["<urn:s> <urn:p> <urn:o> <urn:g> ."]
+            native = await ds._ensure_open()
+            holder_ready = threading.Event()
+            release_holder = threading.Event()
+
+            def hold_writer() -> None:
+                with native.transaction() as tx:
+                    holder_ready.set()
+                    release_holder.wait(5)
+                    tx.rollback()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                holder = pool.submit(hold_writer)
+                assert holder_ready.wait(5)
+                with pytest.raises(QueryTimeoutError):
+                    native.jobs.publish(*arguments, insert=insert, timeout=0.05)
+                caller = CancelToken()
+                publishing = asyncio.create_task(
+                    ds.jobs.publish(*arguments, insert=insert, cancel=caller)
+                )
+                await asyncio.sleep(0.05)
+                caller.cancel()
+                with pytest.raises(CancelledError):
+                    await asyncio.wait_for(publishing, 5)
+                release_holder.set()
+                holder.result(timeout=5)
+            assert (await ds.jobs.get(lease["run"]))["state"] == "leased"
+            receipt = await ds.jobs.publish(*arguments, insert=insert)
+            assert not receipt["replayed"]
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
 def test_gate_set_respects_combined_cancellation() -> None:
     async def run() -> None:
         async with aio.Dataset() as ds:

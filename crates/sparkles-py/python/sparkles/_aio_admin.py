@@ -1595,8 +1595,8 @@ class Jobs(_HandleBase):
         timeout: float | None = None,
     ) -> Any:
         """Commit a run's N-Quads, checkpoint and deliveries as one operation."""
-        return await self._call(
-            lambda ds: ds.jobs.publish(
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.jobs.publish(
                 run,
                 token,
                 operation,
@@ -1606,6 +1606,8 @@ class Jobs(_HandleBase):
                 message=message,
                 deliveries=deliveries,
                 expected_version=expected_version,
+                cancel=tok,
+                timeout=rem,
             ),
             cancel=cancel,
             timeout=timeout,

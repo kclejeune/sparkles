@@ -3292,7 +3292,8 @@ The same handle runs a worker for `quads` definitions. `claim` leases the oldest
 run and returns its token, and `renew` extends the lease. `publish` commits inserted and
 deleted quads with a checkpoint under an operation UUID, and `fail` records a failure
 that is either transient or final. A lost lease or a stale version is a conflict error,
-and a repeated `publish` with the same UUID returns the original receipt. `resume`
+and a repeated `publish` with the same UUID returns the original receipt. A cancellation
+or a passed deadline stops a `publish` until its commit, and leaves the run leased. `resume`
 releases work that a restored backup holds, and `resolve_delivery` (`resolveDelivery` in
 Node.js and on the JVM) retries or discards a dead-letter delivery. `claim` never returns
 an `analysis`, `classify` or Git sync run. The C library reaches the same operations
