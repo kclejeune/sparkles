@@ -57,5 +57,5 @@ editors:
 
 ## Query frontends beyond SPARQL
 
-- **GraphQL:** installing a mapping schema with `sparkles graphql` enables the read-only [GraphQL endpoint](../server/README.md#graphql).
+- **GraphQL:** installing a mapping schema with `sparkles graphql` enables the [GraphQL endpoint](../server/README.md#graphql).
 - **Datalog:** `.decl` relations, stratified `not`, and `head :- body.` clauses run across materialization, demand derivation, and explanations ([reasoning](../reasoning/README.md#query-time-reasoning-and-datalog-rules)).

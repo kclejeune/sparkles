@@ -66,7 +66,7 @@ between commits without a migration path.
 | `crates/sparkles-ontology` | OWL 2 structural axiom model, vocabulary, validation, functional-style reader and RDF forward writer | jena-ontapi |
 | `crates/sparkles-owl` | OWL 2 RDF graph reverse mapping, EL/QL/RL/DL profile checks and concurrent EL, Horn-SHIQ and bounded DL classification | jena-ontapi |
 | `crates/sparkles-backup` | Incremental, deduplicated backup repositories on filesystem or S3 (with optional encryption) | Fuseki `/$/backup` |
-| `crates/sparkles-graphql` | Read-only GraphQL-to-SPARQL compiler | — |
+| `crates/sparkles-graphql` | GraphQL-to-SPARQL compiler and generated mutations | — |
 | `crates/sparkles-fmt`, `crates/sparkles-fmt-wasm` | Formatter, linter and WebAssembly browser module | — |
 | `crates/sparkles-embed`, `crates/sparkles-modelstore` | Local embedding runtime and managed model-file storage | — |
 | `crates/sparkles-office`, `crates/sparkles-memory-import` | Office document conversion and coding-agent memory/transcript importers | — |

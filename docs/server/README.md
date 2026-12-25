@@ -60,9 +60,11 @@ the roadmap.
 ### GraphQL
 
 Install an SDL schema with RDF mapping directives at `/$/graphql/{ds}` or via
-[`sparkles graphql`](../USAGE.md#graphql). The read-only `/{ds}/graphql` endpoint runs at
-one commit under caller grants, enforcing depth and node budgets with introspection,
-boolean filters and cursor pagination ([API.md](../API.md#graphql)).
+[`sparkles graphql`](../USAGE.md#graphql). The `/{ds}/graphql` endpoint runs at one
+commit under caller grants, enforcing depth and node budgets with introspection,
+boolean filters and cursor pagination ([API.md](../API.md#graphql)). A schema can
+enable [mutations](../API.md#graphql-mutations), which run as one validated write per
+request.
 
 ### Stored queries
 

@@ -110,7 +110,7 @@ every later extension or compatibility goal is built.
 | [CI](CI-commit-identity.md) | Durable dataset IDs, gap-free commit sequences, commit receipts, `/$/commits`, `sparkles log`, change digests, ETags and the change feed. | implemented (Phases 1–3) |
 | [C01](C01-observability-and-budgets.md) | Sparkles supports request IDs, access logs, readiness, derived-index health, WAL replay progress, metrics, OpenTelemetry, budgets, disconnect cancellation and container headroom. Wave G covers further diagnostics (1735) and streaming observability (467). | implemented in part |
 | [C02](C02-schema-discovery.md) | Server-computed dataset schema at `GET /$/schema/{ds}` with VoID exports, SHACL constraints, class profiles, commit diffs, drafted shapes, CLI and UI browser. | implemented |
-| [C03](C03-graphql/README.md) | Read-only GraphQL endpoint per dataset with `@rdf`-mapped schemas drafted from shapes or data, compiled to batched SPARQL under caller views and budgets. | implemented in part (Phase 1) |
+| [C03](C03-graphql/README.md) | GraphQL endpoint per dataset with `@rdf`-mapped schemas drafted from shapes or data, compiled to batched SPARQL under caller views and budgets, with optional generated mutations. | implemented in part (Phase 1) |
 | [C05](C05-tabular-imports.md) | CSV and TSV imports using default mappings, W3C CSVW metadata or Tarql-style CONSTRUCT templates in `sparkles load`, `sparkles csv` and HTTP uploads. | implemented |
 | [C06](C06-clone-to-sandbox.md) | Local clones preserve the selected state and lineage, and in-memory clones preserve paused views, write-time validation and stored queries. Clones between servers and through archives share one cancellable transfer contract. Settings lost through memory (1783) remain open. | implemented in part |
 | [C08](C08-inference-freshness.md) | Materialized inference freshness tracking, incremental re-runs, inconsistency diagnostics, `owl:imports` input graphs and RDFS on read. | implemented (Phases 1–4) |
@@ -224,7 +224,7 @@ under Roadmap follow-ups in that spec's Outcome. The Bolt bridge has its own spe
 
 | Surface | Spec |
 |---|---|
-| GraphQL aggregates, edge annotations, mutations, response assembly and keyset cursors | [C03](C03-graphql/OUTCOME.md#interop-and-query-surfaces-workstream) |
+| GraphQL aggregates, edge annotations, response assembly and keyset cursors | [C03](C03-graphql/OUTCOME.md#interop-and-query-surfaces-workstream) |
 | Interactive multi-request transactions and blank-node-aware graph sync | [C15](C15-write-previews.md#interop-and-query-surfaces-workstream) |
 | A SQL surface over shape-derived tables | [C24](C24-json-query-languages.md#interop-and-query-surfaces-workstream) |
 | GQL and SQL/PGQ | [F01](F01-cypher.md#interop-and-query-surfaces-workstream) |

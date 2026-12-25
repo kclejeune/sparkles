@@ -2104,6 +2104,21 @@ connection read the commit of their cursor, so they stay consistent while the da
 changes. [API.md](API.md#graphql) describes the directives, the generated schema, the
 filters and the errors.
 
+A schema serves queries only until its configuration has `mutations`. The configuration
+is then installed as JSON, and callers with write access can create, update and delete
+nodes of each type:
+
+```sh
+jq -Rs '{sdl: ., mutations: {}}' schema.graphql |
+  curl -X PUT 'localhost:3030/$/graphql/books' -H 'Content-Type: application/json' -d @-
+curl localhost:3030/books/graphql -H 'Content-Type: application/json' \
+  -d '{"query": "mutation { createPerson(input: { name: \"Dee\" }) { id name } }"}'
+```
+
+A request's mutations make one commit, which the write-time guard validates, or none.
+[GraphQL mutations](API.md#graphql-mutations) describes the inputs, the graph that is
+written and the refusals.
+
 ### Loading CSV and TSV
 
 `sparkles load` reads `.csv` and `.tsv` files, compressed or not, next to RDF files, and

@@ -42,7 +42,7 @@ Conditional writes honor `If-Match` and `If-None-Match`.
 | `/{ds}/upload` | `POST` | `write` | Bulk RDF, CSV or TSV upload with mapping params. |
 | `/{ds}/explain` | `GET`, `POST` | `read` | Logical and physical query plan (with optional stats). |
 | `/{ds}/queries/{name}` | `GET`, `POST` | `read` | Stored parameterized SPARQL query. |
-| `/{ds}/graphql`, `/{ds}/graphql/schema` | `GET`, `POST` | `read` | Read-only GraphQL query or schema. |
+| `/{ds}/graphql`, `/{ds}/graphql/schema` | `GET`, `POST` | `read` (mutations: `write`) | GraphQL query, mutation or schema. |
 | `/{ds}/live` | `GET` | `read` | Stream incremental live-query or view updates. |
 | `/{ds}/prefixes` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `write` | Manage namespace prefixes. |
 

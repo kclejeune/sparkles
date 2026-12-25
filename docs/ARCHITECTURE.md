@@ -234,7 +234,7 @@ Full-text keys on term keys, so compaction preserves it without rebuilds. Vector
 
 ### Query extensions, GraphQL and tabular imports
 
-Schema discovery, reasoning, and validation stay decoupled. Read-only GraphQL compiles mapped fields into batched SPARQL algebra on one snapshot under caller views and budgets. CSVW and CONSTRUCT imports load RDF into storage. Registered Rust callbacks run budgeted, access-filtered reads. `SERVICE path:search` executes shortest-path and bounded traversals directly on the active snapshot, accepting join bindings and reified edge weights.
+Schema discovery, reasoning, and validation stay decoupled. GraphQL compiles mapped fields into batched SPARQL algebra on one snapshot under caller views and budgets, and runs the generated mutations of a request as one write transaction. CSVW and CONSTRUCT imports load RDF into storage. Registered Rust callbacks run budgeted, access-filtered reads. `SERVICE path:search` executes shortest-path and bounded traversals directly on the active snapshot, accepting join bindings and reified edge weights.
 
 Sources: [text.rs](../crates/sparkles-core/src/text.rs), [vector.rs](../crates/sparkles-core/src/store/vector.rs), [geo.rs](../crates/sparkles-core/src/store/geo.rs), [reasoning](../crates/sparkles/src/reasoning/mod.rs), [freshness](specs/C08-inference-freshness.md).
 
@@ -277,7 +277,7 @@ Each dataset uses local files and a single writer. Key deployment boundaries:
 | History | Needs retained generations; historical full-text needs text pins; pins do not auto-rebase. |
 | Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption; opt-in FastCDC, no KMS. |
 | Execution | Automatic reads use streaming cursors (including queries with initial bindings); write txns and collected results default to eager. |
-| Query languages | Read-only GraphQL caps nested cost; no [Cypher frontend](specs/F01-cypher.md). |
+| Query languages | GraphQL caps nested cost; no [Cypher frontend](specs/F01-cypher.md). |
 | Reasoning / shapes | JVM binding exposes `SparklesOnt.model` (`OntModel`) while the native server has no Java `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](guides-limitations.md#reasoning-and-validation). |
 | Agents / models | [Ask](specs/C18-natural-language-questions-and-ingest/README.md) validates against caller schema; [accuracy and latency](benchmarks/natural-language/RESULTS.md) vary by model. |
 | Packaging / scale | Build [bindings](integrations/README.md) from source; no database WASM build; [DBpedia](benchmarks/dbpedia/RESULTS.md) measured 1.24B triples on one host. |

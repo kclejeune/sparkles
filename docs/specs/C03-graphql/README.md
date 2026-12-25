@@ -1,8 +1,8 @@
-# C03: GraphQL read adapter
+# C03: GraphQL adapter
 
 > **Status:** implemented in part (Phase 1)
 
-The read-only GraphQL adapter, schema configuration and schema drafts are available. Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts and generated mutations are available. Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
 
 ## Documents
 

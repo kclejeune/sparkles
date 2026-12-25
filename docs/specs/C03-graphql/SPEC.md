@@ -26,7 +26,7 @@ Sparkles dataset today they have to learn SPARQL, write one query per screen, an
 flat result rows back into the nested objects their code wants. Tools such as GraphQL
 code generators, typed clients and schema explorers do not work with SPARQL at all.
 
-This spec adds a read-only GraphQL endpoint per dataset, `/{ds}/graphql`. An
+This spec adds a GraphQL endpoint per dataset, `/{ds}/graphql`. An
 administrator installs a GraphQL schema whose types and fields are mapped to RDF classes
 and predicates with `@rdf` directives. The server can draft that schema from the
 dataset's SHACL shapes or from the observed schema report, and the administrator reviews
@@ -54,9 +54,7 @@ caller's credentials, graph view, budgets and rate limits.
 7. The endpoint follows the GraphQL over HTTP draft, supports full introspection, and
    works with standard clients and with GraphiQL-style tools.
 
-**Non-goals.** Mutations (§12), which are outside the design of this spec and which
-[ROADMAP](../../ROADMAP.md) item 465 plans in the Roadmap follow-ups of its
-[delivery record](OUTCOME.md#roadmap-follow-ups), subscriptions in Phase 1 (§13), Apollo Federation,
+**Non-goals.** Mutations in Phases 1 and 2 (§12 has their later design), subscriptions in Phase 1 (§13), Apollo Federation,
 schema stitching across datasets, aggregates beyond `totalCount`, a schema that changes
 by itself when the data changes, and a SPARQL passthrough field.
 
@@ -797,7 +795,34 @@ maps GraphQL types to JSON Schema: `Int` to `integer`, `Float` to `number`, `Boo
 `boolean`, the other scalars and `ID` to `string`, enums to `enum`, input objects to
 objects, and lists to arrays.
 
-## 12. Mutations are out of scope
+## 12. Mutations
+
+Mutations were outside the original design, for the reasons in §12.2. They were added
+under [ROADMAP](../../ROADMAP.md) item 465 as an option of the configuration that is off by
+default, and §12.1 is their design.
+
+### 12.1 Generated mutations
+
+`mutations` in the configuration generates `createT`, `updateT` and `deleteT` for each
+object type. [API.md](../../API.md#graphql-mutations) specifies the inputs, the errors and
+the statuses. The design answers the problems of §12.2 as follows.
+
+- **What a write replaces.** An input is a change of named fields. A list says `set`, `add`
+  or `remove`, a `LangString` replaces the value of its own language, and a `String` refuses
+  to drop language tags. An inverse field writes the swapped triple. A create asserts the
+  class of the type, and membership through subclasses is only read.
+- **Which graph is written.** The configuration names one graph. A change that needs
+  another graph of `dataGraph` is refused rather than done in part.
+- **One checked write path.** The request is one transaction of the store's writer, so
+  validation (C10), previews (C15), receipts, preconditions, branches and the write rules
+  of C12 are the ones of an update. The reads that decide the change run inside that
+  transaction with the caller's view, on the state the earlier fields left. A refusal that
+  rests on data waits until that state is durable, as other refusals of a group commit do.
+
+Mutations are not compiled to SPARQL Update text or algebra. An update cannot refuse a
+missing node or a hidden link, and the checks would need a second request.
+
+### 12.2 Why Phase 1 has none
 
 The adapter serves reads. The API schema has no `Mutation` type, so a mutation fails
 validation, and over `GET` it is refused with `405` as the GraphQL over HTTP draft
@@ -817,10 +842,8 @@ reasons.
   protections of triples refuse writes by the triples asked for, which a mutation would
   have to compute first.
 
-Ontotext's service does generate mutations from SOML. A mutation design would be a
-separate spec, and it would start from these three problems. [ROADMAP](../../ROADMAP.md)
-item 465 plans GraphQL mutations generated from the mapping in the Roadmap follow-ups of
-the [delivery record](OUTCOME.md#roadmap-follow-ups).
+Ontotext's service does generate mutations from SOML. The design of §12.1 starts from
+these three problems.
 
 ## 13. Subscriptions
 
@@ -1036,7 +1059,7 @@ French. `ex:Employee rdfs:subClassOf ex:Person`. Some `ex:Org` nodes have `ex:na
 - **A14. Introspection.** GraphiQL's standard introspection query succeeds although it
   is deeper than `maxDepth`. With `introspection: false`, it fails validation for a
   reader and succeeds for an admin.
-- **A15. Mutations.** `mutation { x }` fails validation with `GRAPHQL_VALIDATION_FAILED`.
+- **A15. Mutations.** Without `mutations` in the configuration, `mutation { x }` fails validation with `GRAPHQL_VALIDATION_FAILED`.
   Sent with `GET`, it answers `405`.
 - **A16. Stored queries.** A stored GraphQL query runs over
   `/org/queries/PeopleNamed?name=Ann` and through its MCP tool with the same results.
@@ -1140,7 +1163,7 @@ design remains part of its original record.
 
 ## Outcome
 
-The read-only GraphQL adapter, schema configuration and schema drafts are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts and generated mutations are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

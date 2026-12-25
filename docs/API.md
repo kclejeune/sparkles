@@ -638,7 +638,7 @@ each request class per client:
 |-------|----------|
 | `auth` | Every path under `/$/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
 | `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, and MCP tool calls and resource reads at `/$/mcp` |
-| `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
+| `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, GraphQL mutations (which also count as `query`), `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
 | `admin` | `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
 | `preauth` | Every request, before authentication. Counts failed credential checks per client address and per IPv6 /48. Has no per-dataset form. |
 
@@ -5263,7 +5263,8 @@ and predicates with directives. The server derives the schema clients see from i
 lookups, connections, filters and orders. A request runs as a fixed number of SPARQL
 queries on one snapshot, with the caller's graph view, budgets and rate limits. The number
 of queries depends on the document and never on the number of nodes in the answer.
-GraphQL is read-only: there are no mutations and no subscriptions.
+[Mutations](#graphql-mutations) are generated when the configuration enables them. There
+are no subscriptions.
 
 ```graphql
 extend schema
@@ -5362,7 +5363,9 @@ takes `NAME_ASC`, `AGE_DESC` and so on for single-valued value fields, and `ID_A
 | GET | `/$/graphql/{ds}/draft` | `read` | A drafted mapping schema as SDL, or with `format=json` its decisions. `source=shapes` drafts from the write-time guard's SHACL shapes or the graph `shapesGraph`, and `source=observed` from the shapes the data supports, with `support`, `graph`, `class` and `minInstances`. A caller that may not read every shapes graph of the guard gets the answer of a dataset without a guard. Nothing is installed. |
 
 The configuration is kept in the database directory as `graphql.json`, which backups and
-clones include. An in-memory dataset keeps it in memory.
+clones include. An in-memory dataset keeps it in memory. Each branch has a configuration
+of its own, and a new branch starts without one, so `PUT /$/graphql/{ds}?branch=NAME`
+installs the schema there.
 
 ```json
 {
@@ -5370,6 +5373,7 @@ clones include. An in-memory dataset keeps it in memory.
   "dataGraph": "default",
   "reasoning": null,
   "introspection": true,
+  "mutations": null,
   "limits": { "maxDepth": 12, "maxNodes": 100000, "defaultFirst": 100, "maxFirst": 1000 }
 }
 ```
@@ -5377,7 +5381,10 @@ clones include. An in-memory dataset keeps it in memory.
 `dataGraph` is `"default"`, `"union"` or a list of graph IRIs, and every query of the
 adapter reads it, as the caller's view allows. `reasoning` fixes whether the inferred
 graph is read, and `null` follows the SPARQL endpoint. `introspection: false` refuses
-`__schema` and `__type` to callers without `admin`. `limits` may lower the server's
+`__schema` and `__type` to callers without `admin`. `mutations` is `{}` to enable
+[mutations](#graphql-mutations), with an optional `graph`, and `null` leaves the schema
+without them. A file in which some kept version enables mutations is written as format 2,
+which releases that know only format 1 refuse to open. `limits` may lower the server's
 `--graphql-max-depth`, `--graphql-max-nodes`, `--graphql-default-first` and
 `--graphql-max-first`. Each version records the same metadata as a stored query, and the
 last 20 are kept.
@@ -5400,6 +5407,7 @@ response is `application/graphql-response+json` when the client accepts it, and
 | A budget | `507` | `507` |
 | The timeout | `408` | `408` |
 | Cancelled | `503` | `503` |
+| A mutation the store or the server refused ([mutations](#graphql-mutations)) | its own status | the same |
 | No such dataset, or no schema installed | `404` | `404` |
 
 The errors carry `extensions.code`: `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`,
@@ -5409,6 +5417,7 @@ The errors carry `extensions.code`: `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_
 `INVALID_VALUE` and `UNRESOLVED_TYPE`. A field error nulls the field, and the null
 propagates to the nearest nullable parent as the GraphQL specification says. A budget, a
 timeout or a limit reached while running fails the whole request without `data`.
+[Mutations](#graphql-mutations) add codes of their own.
 
 **Limits.** Before a document runs, the server refuses it when its selection is deeper than
 `maxDepth` (12), when it needs more than 64 fetch groups, or when it could return more than
@@ -5426,11 +5435,82 @@ runs with the caller's graph view and protections of triples, so filters, lookup
 `totalCount` and type tests see only what the caller may read. Requests count against the
 `query` rate-limit class, are logged with `operation=graphql`, the operation name, the
 document hash and the number of groups, and are counted in the histogram
-`sparkles_graphql_groups`.
+`sparkles_graphql_groups`. A mutation also needs `write` through the `update` endpoint.
 
 `sparkles graphql --loc DB run|schema get|put|delete|versions|draft` runs documents and
 manages the configuration of a database directory (see [Usage](USAGE.md#graphql)). The
 Rust API is the crate `sparkles-graphql`.
+
+### GraphQL mutations
+
+A configuration with `"mutations": {}` adds a `Mutation` type to the API schema, with
+three fields for each object type `T` of the mapping. Interfaces and unions have none.
+
+| Field | Effect |
+|---|---|
+| `createT(input: TCreateInput!): T` | Creates a node with the class of `T` and the given values. `id` is an IRI, and without one the server mints a `urn:uuid:` IRI. |
+| `updateT(id: ID!, input: TUpdateInput!): T` | Changes the named fields of a member of `T` and keeps the others. |
+| `deleteT(id: ID!): ID` | Removes the triples of the write graph that have the node as their subject or object. Triples hidden from the caller stay. |
+
+```graphql
+mutation {
+  createPerson(input: { id: "ex:dee", name: "Dee", worksFor: "ex:acme" }) { id name }
+  updatePerson(id: "ex:ann", input: {
+    age: 32
+    worksFor: null
+    knows: { add: ["ex:dee"], remove: ["ex:bob"] }
+  }) { age knows { name } }
+  deletePerson(id: "ex:cy")
+}
+```
+
+An omitted field is left alone and `null` removes its values, except that a non-null
+single-valued field refuses `null`. A list field of an update takes an object with `set`,
+which replaces the values, or with `add` and `remove`. An object field takes node ids, and
+an inverse field writes the triple from the other node. `LangString` and `RDFTerm` fields
+take the objects they return. The value of a single `LangString` field replaces only the
+value of the same language. A `String` field with language-tagged values refuses a new
+value, since the write would drop the tags. A created node must not have triples yet, and
+a node that is updated, deleted or linked to must be a member of the field's type that the
+caller can see. A hidden node answers `NOT_FOUND` as a missing one does.
+
+**One write.** The root fields of a request run in order in one write transaction, and
+each sees the changes of the ones before it. The request makes one commit or none, and an
+error in any field undoes them all. The checks and the changes hold the store's writer
+lock, so no other write comes between them. The selections are all answered from the
+state after the commit. A request that changes nothing makes no commit.
+
+**The write graph.** Mutations change the graph of `dataGraph`, and `mutations.graph`
+names one graph IRI, or `"default"`, when `dataGraph` is `"union"` or a list. A write that
+would leave a replaced value, or a deleted node's membership, in another graph of
+`dataGraph` is refused with `CONFLICT`.
+
+**Checks.** A mutation is a write of the branch the request chooses, and it takes the
+checks and parameters of `/{ds}/update`. The caller needs `write` through the `update`
+endpoint, and a grant of the `graphql` endpoint alone does not allow it. Graph grants,
+protections of triples and `--read-only` apply. The write-time SHACL or ShEx guard
+validates the whole request before it commits. `If-Match` with a dataset tag refuses a
+write over another head, and `Sparkles-Commit-Message`, `validate`, `validationLimit`,
+`timeout` and `dryRun=true` work as they do for an update. A dry run answers with the
+[preview document](#write-previews) instead of a GraphQL response. `at` is `400`. A
+mutation counts against the `update` rate-limit class as well as `query`.
+
+The response has the commit receipt in `extensions.sparkles.receipt`, with `dataset` and
+`branch`. An error while the selections are read comes after the commit, so such a
+response has both `errors` and the receipt.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `ALREADY_EXISTS`, `NOT_FOUND` | `422`, or `200` as `application/json` | The node to create has triples, or a node is not a visible member of its type. |
+| `CONFLICT` | the same, or `409` from the store | The write would leave data in another graph, or the store reports a conflict. |
+| `VALIDATION_REJECTED` | `422` | The write guard refused the state. `extensions` has its report. |
+| `PRECONDITION_FAILED` | `412` | `If-Match` names another head. |
+| `UNAVAILABLE` | `503` | The store cannot take the write now. |
+
+A caller without `write` access receives the `401`, `403` or `404` of the update endpoint.
+Every `403`, including that of a graph or triple the caller may not change and of a
+read-only server, is a plain JSON object with `error` rather than a GraphQL response. The
+command line, the language bindings and the MCP tool `graphql_query` run queries only.
 
 ## `application/x-sparkles+json` (UI result format)
 
@@ -6009,10 +6089,10 @@ they must agree, and a request that names two different branches gets `400` with
 `no-such-branch`, the same answer as for a branch that does not exist.
 
 The admin routes `/$/commits`, `/$/snapshots`, `/$/history`, `/$/compaction`,
-`/$/compact`, `/$/stats`, `/$/schema`, `/$/reason`, `/$/validation`, `/$/prefixes`,
-`/$/describe`, `/$/text`, `/$/geo`, `/$/vector`, `/$/rdfs`, `/$/cache`, `/$/ontology` and
-`/$/datasets/{ds}/clone` take `branch` as a query parameter. Other admin routes refuse
-a branch other than `main`.
+`/$/compact`, `/$/stats`, `/$/schema`, `/$/reason`, `/$/validation`,
+`/$/graphql`, `/$/prefixes`, `/$/describe`, `/$/text`, `/$/geo`, `/$/vector`,
+`/$/rdfs`, `/$/cache`, `/$/ontology` and `/$/datasets/{ds}/clone` take `branch` as a
+query parameter. Other admin routes refuse a branch other than `main`.
 
 Responses from a branch other than `main` carry two more headers, which cross-origin
 clients can read:
@@ -13589,7 +13669,7 @@ server_models = true
 | `patch` | RDF Patch on `/{ds}/patch` and `/{ds}` |
 | `shacl`, `shex` | `/{ds}/shacl`, `/{ds}/shex`, and the MCP validation tools |
 | `diff` | `/{ds}/diff` and the change feed `/{ds}/changes` |
-| `graphql` | `/{ds}/graphql` and `/{ds}/graphql/schema`. A grant for `query` covers them too. |
+| `graphql` | `/{ds}/graphql` and `/{ds}/graphql/schema`. A grant for `query` covers them too. Mutations need `update`. |
 | `view:{name}` | No endpoint. It declassifies the incremental view `name` for the grantee, who reads it through an endpoint another grant opens ([incremental views](#incremental-views)). |
 | `info` | The dataset's other routes that need `read` or `write`: its description, schema, prefixes, commits, index and reasoning status, snapshots, history and validation settings, and backups. MCP's `list_commits`, `describe_schema`, `draft_shapes` and resources count as `info`, and so do the stored-query definitions under `/$/queries/{ds}`. |
 
