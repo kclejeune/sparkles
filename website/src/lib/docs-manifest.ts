@@ -119,8 +119,8 @@ const USE_CASES: DocSection = {
   pages: [
     page("use-cases/index", "Use cases", "use-cases/README.md"),
     page("use-cases/agent-memory", "Cited agent memory", "use-cases/agent-memory.md"),
-    page("use-cases/software-operations", "Software operations", "use-cases/software-operations.md"),
     page("use-cases/document-qa-graphrag", "Document QA and GraphRAG", "use-cases/document-qa-graphrag.md"),
+    page("use-cases/software-operations", "Software operations", "use-cases/software-operations.md"),
     page("use-cases/biomedical-ontology", "Biomedical ontologies", "use-cases/biomedical-ontology.md"),
     page("use-cases/geospatial-network", "Geospatial networks", "use-cases/geospatial-network.md"),
   ],

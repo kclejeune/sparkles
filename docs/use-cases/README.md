@@ -1,22 +1,18 @@
 ---
-description: Worked examples of problems that fit a versioned RDF graph with reasoning, search, provenance, and access control.
+description: Five engineering domains where typed RDF graphs, formal reasoning, provenance, and versioned snapshots solve problems that break conventional stores.
 ---
 
 # Use cases
 
-A versioned graph with an ontology helps when several sources describe the same things, when a logical definition changes query answers, or when every claim needs an auditable source. Each worked use case starts from where conventional stores fail, walks through a runnable example, and links to the underlying guides.
+Typed RDF graphs, formal logic, RDF 1.2 reifiers, and commit-pinned snapshots solve problems where schema drift, transitive structure, or provenance breaks relational and vector stores. Each page models a concrete domain and runs local queries against Sparkles.
 
 ## Agents and documents
 
-- **[Cited agent memory](agent-memory.md):** record agent observations in per-source graphs with RDF 1.2 PROV-O reifiers, supersede drifted claims, and audit past states without overwriting history.
-- **[Document question answering with GraphRAG](document-qa-graphrag.md):** pair span-verified RDF 1.2 claims, BM25 retrieval, and Leiden community reports with engine-enforced graph grants for separate audiences.
+- **[Cited agent memory](agent-memory.md):** models agent claims, source IRIs, verbatim quotes, and supersession chains in per-source graphs with RDF 1.2 PROV-O reifiers. Blocks undeclared predicates before commit, stamps invalidation times on replaced facts, and replays earlier commits to audit why an agent acted.
+- **[Document question answering with GraphRAG](document-qa-graphrag.md):** models extracted claims, document revisions, verbatim spans, and audience boundaries in separate named graphs. Joins BM25 quote hits to structured triples, summarizes cross-document themes with Leiden reports, and enforces graph grants inside the query engine so restricted facts never leak.
 
 ## Linked systems and models
 
-- **[Software operations and advisory triage](software-operations.md):** trace vulnerability blast radius across transitive dependencies and package aliases, stage patches on branches, and audit pre-incident snapshots.
-- **[Biomedical ontology curation and release validation](biomedical-ontology.md):** classify OWL 2 edits on demand, answer Manchester DL queries, catch unsatisfiable classes early, and enforce SHACL release checks.
-- **[Geospatial asset and network analytics](geospatial-network.md):** combine GeoSPARQL nearest-neighbor indexing with weighted RDF 1.2 path search in one query snapshot.
-
-## Archived example
-
-The [museum catalog](../examples/museum/README.md) corrects a disputed attribution on a branch and keeps both answers explainable. It still runs on a local store.
+- **[Software operations and advisory triage](software-operations.md):** models services, owners, transitive library dependencies, scanner aliases, and advisories in one versioned graph. Traces exact dependency and alias chains with shortest-path search, isolates patches on zero-copy branches, and audits pre-patch exposure from pinned snapshots.
+- **[Biomedical ontology curation and release validation](biomedical-ontology.md):** models disease and anatomy class hierarchies, transitive part-whole relations, property chains, and disjointness as OWL 2 axioms. Recomputes inferred parents on edit, catches unsatisfiable classes before merge, and validates release labels with SHACL shapes.
+- **[Geospatial asset and network analytics](geospatial-network.md):** models substation coordinates as GeoSPARQL geometries beside directed feeders carrying RDF 1.2 distance weights. Locates the substation closest to a fault with a Hilbert R-tree and routes reserve power by shortest weighted path in one snapshot query.
