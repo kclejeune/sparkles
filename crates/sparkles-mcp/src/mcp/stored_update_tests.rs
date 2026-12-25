@@ -547,3 +547,81 @@ async fn a_stored_update_of_a_reviewed_agent_goes_to_its_queue() {
     assert!(ds.store.branch_info(queue).is_ok());
     assert_eq!(head(&s, "t"), main0, "main is untouched");
 }
+
+/// Run tool `name` on this thread, whose subscriber sees its audit records.
+fn run_here(s: &McpServer, p: &Principal, name: &str, args: Value) -> Result<Outcome, ToolError> {
+    let call = call_for(p.clone());
+    super::super::tools::Tools {
+        server: s,
+        call: &call,
+    }
+    .stored_query(name, args.as_object().cloned().unwrap())
+}
+
+#[test]
+fn every_governed_outcome_is_audited_once() {
+    // tools run on a blocking thread of the server's runtime
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let s = writable();
+    put_mark(&s, json!({ "review": true }));
+    let writer = user("w", vec![grant(Level::Write, None)]);
+    let alice = "<http://ex.org/alice>";
+    let (_, records) = sparkles_http::auth_test_support::capture_audit(|| {
+        for (extra, code) in [
+            (json!({ "ifVersion": 1 }), "precondition-failed"),
+            (json!({ "ifDigest": "abc" }), "precondition-failed"),
+            (json!({ "ifVersion": 2 }), "review-required"),
+            (json!({ "dryRun": "true" }), "bad-argument"),
+        ] {
+            let mut args = extra;
+            args["item"] = alice.into();
+            let Err(e) = run_here(&s, &writer, "t__mark", args) else {
+                panic!("{code}: the update ran");
+            };
+            assert_eq!(&*e.code, code, "{}", e.message);
+        }
+        // a preview leaves no record
+        assert!(
+            run_here(
+                &s,
+                &writer,
+                "t__mark",
+                json!({ "item": alice, "dryRun": true })
+            )
+            .is_ok()
+        );
+        // without the review the same update commits
+        put_mark(
+            &s,
+            json!({ "preconditions": [{ "ask": "ASK { ?item ?p ?o }", "message": "no item" }] }),
+        );
+        assert!(run_here(&s, &writer, "t__mark", json!({ "item": alice })).is_ok());
+    });
+    let runs: Vec<&Value> = records
+        .iter()
+        .map(|r| &r["fields"])
+        .filter(|f| f["event"] == "stored_update")
+        .collect();
+    let codes: Vec<Option<&str>> = runs.iter().map(|f| f["code"].as_str()).collect();
+    assert_eq!(
+        codes,
+        [
+            Some("precondition-failed"),
+            Some("precondition-failed"),
+            Some("review-required"),
+            Some("bad-argument"),
+            None
+        ],
+        "{records:?}"
+    );
+    for f in &runs[..4] {
+        assert_eq!(f["result"], "refused", "{f}");
+    }
+    assert_eq!(runs[4]["result"], "completed");
+    assert_eq!(runs[4]["commit"], head(&s, "t"));
+    for f in runs {
+        assert_eq!(f["branch"], "main", "{f}");
+        assert!(!f.to_string().contains("ex.org"), "{f}");
+    }
+}

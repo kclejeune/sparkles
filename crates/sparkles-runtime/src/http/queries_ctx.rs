@@ -70,3 +70,83 @@ pub fn version_param(params: &Params) -> ApiResult<Option<u64>> {
         })
         .transpose()
 }
+
+/// The audit record of one run of a governed stored update. The surface that runs the
+/// update opens it as soon as the definition is resolved, so that a refusal by a grant, a
+/// pin or the review policy is recorded like one by a precondition. Every way out writes
+/// one record, and one that is dropped without an outcome, as when the client
+/// disconnects, is `abandoned`. A record never holds a parameter value.
+pub struct StoredUpdateAudit {
+    principal: String,
+    dataset: String,
+    branch: String,
+    query: String,
+    version: u64,
+    digest: String,
+    done: bool,
+}
+
+impl StoredUpdateAudit {
+    /// The record of a run of `stored`, or `None` when the definition has no policy or
+    /// when the run is a preview, which changes nothing.
+    pub fn open(
+        p: &Principal,
+        dataset: &str,
+        branch: &str,
+        query: &str,
+        stored: &sparkles::stored::Stored,
+        preview: bool,
+    ) -> Option<StoredUpdateAudit> {
+        (stored.definition.is_governed() && !preview).then(|| StoredUpdateAudit {
+            principal: p.id(),
+            dataset: dataset.to_string(),
+            branch: branch.to_string(),
+            query: query.to_string(),
+            version: stored.version.version,
+            digest: stored.version.digest.clone(),
+            done: false,
+        })
+    }
+
+    /// Name the branch that the run writes when a review policy moved it to another one.
+    pub fn redirect(&mut self, branch: &str) {
+        self.branch = branch.to_string();
+    }
+
+    /// The update ran, and `commit` holds its changes if there were any.
+    pub fn completed(mut self, status: u16, commit: Option<u64>) {
+        self.write("completed", status, None, commit);
+    }
+
+    /// The run was refused or failed with the error `code`, and nothing was written.
+    pub fn refused(mut self, status: u16, code: &str) {
+        self.write("refused", status, Some(code), None);
+    }
+
+    fn write(&mut self, result: &str, status: u16, code: Option<&str>, commit: Option<u64>) {
+        self.done = true;
+        tracing::info!(
+            target: "sparkles::audit",
+            event = "stored_update",
+            principal = %self.principal,
+            dataset = %self.dataset,
+            branch = %self.branch,
+            query = %self.query,
+            version = self.version,
+            digest = %self.digest,
+            result,
+            status,
+            code,
+            commit,
+            "a governed stored update ran"
+        );
+    }
+}
+
+impl Drop for StoredUpdateAudit {
+    fn drop(&mut self) {
+        if !self.done {
+            self.write("abandoned", 499, None, None);
+        }
+    }
+}

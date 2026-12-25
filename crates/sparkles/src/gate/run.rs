@@ -185,6 +185,9 @@ pub struct GateControls {
     pub max_report_bytes: Option<u64>,
     /// A server-wide memory pool the checks' queries take their memory from.
     pub pool: Option<Arc<sparkles_core::sparql::pool::QueryPool>>,
+    /// An enclosing operation's count of produced rows. Each check adds to it, and the
+    /// allowance in `budgets` bounds the total. Without it each check counts from zero.
+    pub work: Option<Arc<AtomicU64>>,
 }
 
 /// Run every check of `suite`, in its order. A check that cannot run is an
@@ -316,10 +319,12 @@ pub(crate) fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls)
         let bound = Bound {
             deadline,
             controls,
-            work: controls
-                .budgets
-                .max_rows_produced
-                .map(|_| Arc::new(AtomicU64::new(0))),
+            work: controls.work.clone().or_else(|| {
+                controls
+                    .budgets
+                    .max_rows_produced
+                    .map(|_| Arc::new(AtomicU64::new(0)))
+            }),
         };
         let outcome = within_deadline(deadline, Instant::now, || dispatch(c, inputs, &bound));
         // a cancel that came while the check ran outweighs what the checker answered

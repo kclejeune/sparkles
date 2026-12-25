@@ -18,6 +18,8 @@ use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::stored::{Bindings, Stored, UpdateCondition};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// The start of the [`Error::Conflict`] message of a run that must be staged for review.
 pub const REVIEW_REQUIRED: &str = "review-required: ";
@@ -31,6 +33,10 @@ pub fn commit_message(name: &str, stored: &Stored) -> String {
 /// `opts` of a run with the parameter values `bindings`. Call it last, after every other
 /// write option is set, since the preconditions run under these options. A precondition
 /// that `opts` already has is checked first.
+///
+/// The preconditions and the update are one run with one allowance. The timeout becomes a
+/// deadline that starts here, and the rows that every condition and the update produce
+/// count together against `max_rows_produced`.
 ///
 /// `on_main` says whether the run writes `main`. A definition with `review` is refused
 /// there with [`Error::Conflict`] unless the run is a preview.
@@ -73,13 +79,28 @@ pub fn govern(
             (c.clone(), bound)
         })
         .collect();
+    if let Some(t) = opts.timeout {
+        let end = Instant::now()
+            .checked_add(t)
+            .ok_or_else(|| Error::invalid("query timeout is too large"))?;
+        opts.deadline = Some(opts.deadline.map_or(end, |d| d.min(end)));
+    }
+    if opts.max_rows_produced.is_some() {
+        opts.work.get_or_insert_with(Default::default);
+    }
     let earlier = opts.write.precondition.take();
     // The caller's budgets, deadline and cancellation hold, while its choice of USING
-    // graphs and of the aggregates' reading must not decide a condition.
+    // graphs and of the aggregates' reading must not decide a condition. Inferences on
+    // read are left out too, so that a condition judges the stored facts of the state
+    // that it is given, whichever surface runs the update.
     let base = QueryOptions {
         write: WriteOptions::default(),
         default_graph_uris: Vec::new(),
         named_graph_uris: Vec::new(),
+        default_graph_extra: Vec::new(),
+        rdfs: None,
+        reasoning: None,
+        timeout: None,
         aggregate_errors: None,
         initial_bindings: Vec::new(),
         list_bindings: Vec::new(),
@@ -88,7 +109,7 @@ pub fn govern(
         ..opts.clone()
     };
     let write = WriteOptions {
-        deadline: opts.write.deadline,
+        deadline: opts.write.deadline.into_iter().chain(opts.deadline).min(),
         cancel: opts.write.cancel.clone(),
         cancellation: opts.write.cancellation.clone(),
         ..Default::default()
@@ -140,7 +161,7 @@ fn check(
         before: head,
         after: head,
         stored: None,
-        timeout: base.timeout,
+        timeout: None,
     };
     let controls = GateControls {
         budgets: crate::Budgets {
@@ -153,9 +174,15 @@ fn check(
         deadline: base.deadline,
         cancel: base.cancel.clone(),
         pool: base.pool.clone(),
+        work: base.work.clone(),
         ..Default::default()
     };
     let r = crate::gate::run_check(&check, &inputs, &controls);
+    if r.code == Some("budget-exceeded")
+        && let Some(b) = spent(base)
+    {
+        return Err(Error::BudgetExceeded(b));
+    }
     let first = r.messages.first().map(String::as_str).unwrap_or_default();
     match (r.status, r.code) {
         (Status::Passed, _) => Ok(()),
@@ -167,6 +194,17 @@ fn check(
             "the update's SHACL precondition could not be checked: {first}"
         ))),
     }
+}
+
+/// The budget of produced rows of the run, once its conditions have passed it.
+fn spent(base: &QueryOptions) -> Option<crate::Budget> {
+    let limit = base.max_rows_produced?;
+    let requested = base.work.as_ref()?.load(Ordering::Relaxed);
+    (requested > limit).then_some(crate::Budget {
+        kind: crate::BudgetKind::RowsProduced,
+        limit,
+        requested,
+    })
 }
 
 #[cfg(test)]

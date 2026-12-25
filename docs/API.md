@@ -5293,8 +5293,10 @@ The conditions run in order while the write holds the writer lock, on the head t
 update would change. No other commit can come between a check and the write. The first
 condition that fails answers `412` with its `message`, and nothing is written. A SHACL
 refusal adds the first violation. A condition that cannot be evaluated refuses the write.
-The conditions share the run's timeout and budgets, and other writers wait while they
-run. `using-graph-uri` and `using-named-graph-uri` do not affect them.
+The conditions and the update share one timeout and one allowance of produced rows, so
+conditions that are affordable alone can exceed it together, and the update runs on what
+they leave. The row and memory budgets of one result apply to each condition. Conditions
+read the stored facts without inferences on read. Other writers wait while they run. `using-graph-uri` and `using-named-graph-uri` do not affect them.
 
 A condition judges the whole dataset, so a caller whose grants cover only some graphs
 gets `403` for a definition with preconditions.
@@ -5308,9 +5310,12 @@ updates are redirected there as its `sparql_update` calls are.
 A dry run checks the conditions as the write does. It reports a refusal with the outcome
 `precondition-failed`, and `changes=N` lists the quads that an accepted run would add and
 remove. A governed run without a `message` commits as `stored update NAME (version N)`.
-Each run that is not a preview is written to the `sparkles::audit` log as `stored_update`
-with the principal, the branch, the definition's version and digest, the outcome and the
-commit. The record leaves out the parameter values.
+Each run of a governed definition that is not a preview is written to the
+`sparkles::audit` log as one `stored_update` event with the principal, the branch, the
+definition's version and digest, the outcome and the commit. The `result` is `completed`,
+`refused` with the status and code of the error, or `abandoned` when the client
+disconnected first. Refusals by a grant, a pin, a request parameter or the review policy
+are recorded like those of a precondition. The record leaves out the parameter values.
 
 #### Governed metrics
 

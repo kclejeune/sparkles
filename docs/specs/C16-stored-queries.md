@@ -496,7 +496,9 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   other checks of the write in `WriteOptions::precondition`. The store runs that check
   with the writer lock held, on the head snapshot, for a write and for a dry run. SHACL
   conditions run through the evaluator of the merge gates, and an evaluation error
-  refuses the write. HTTP, MCP, the CLI, the Rust handle and the Python, Node.js and JVM
+  refuses the write. `govern` turns the timeout into one deadline and gives the conditions
+  and the update one counter of produced rows, which the gate evaluator and the update
+  executor both add to. HTTP, MCP, the CLI, the Rust handle and the Python, Node.js and JVM
   bindings all call `govern`.
 - **Permissions.** Conditions read the whole dataset. A caller with a graph view is
   refused, because the view could hide what a condition looks for and an unrestricted
@@ -510,6 +512,8 @@ parameters ([C11](C11-mcp-server.md#outcome)).
 - **Provenance.** The commit of a governed run names the definition and its version when
   the caller gives no message. The `stored_update` audit event records the principal, the
   branch, the version, the digest, the outcome and the commit without parameter values.
+  HTTP and MCP open the record when the definition is resolved, so a refusal by a grant, a
+  pin or the review policy is recorded, and an unfinished run is recorded as abandoned.
 - **Format 3.** `queries.json` gains `preconditions` and `review`. Formats 1 and 2 are
   read with the fields absent, the first write stamps format 3, and a reader refuses a
   format it does not know.

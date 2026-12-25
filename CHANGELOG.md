@@ -180,7 +180,9 @@
   definition of the name runs the stored update of `main`.
 - Runs of stored updates accept `ifVersion` and `ifDigest`, which refuse a definition
   that changed since it was reviewed. Their responses now carry `Sparkles-Query-Digest`.
-- Governed runs name their definition in the commit message and in the audit log.
+- The preconditions and the update share one timeout and one allowance of produced rows.
+- Governed runs name their definition in the commit message. The audit log records every
+  run that is not a preview, with refusals by a grant, a pin or the review policy.
 - Fixed stored updates over MCP, which wrote to `main` for agents whose `sparql_update`
   calls are held for review. They now go to the same approval queue.
 - `ifHead` on a stored update no longer replaces an `If-Match` header of the same request.

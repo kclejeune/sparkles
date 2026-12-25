@@ -765,3 +765,61 @@ async fn an_author_does_not_approve_an_independent_metric() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert!(r.text().contains("metric-review"), "{}", r.text());
 }
+
+#[test]
+fn a_refused_governed_update_is_audited() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_, records) = crate::auth_test_support::capture_audit(|| {
+        rt.block_on(async {
+            let s = server();
+            let reviewed = MARK.replacen('{', r#"{ "review": true,"#, 1);
+            let r = put(&s.app, "/$/queries/wiki/mark", "carol", &reviewed, &[]).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+            let form = "application/x-www-form-urlencoded";
+            for (who, query, status) in [
+                // a grant that covers no write
+                ("dave", "", StatusCode::FORBIDDEN),
+                // the pins
+                ("bob", "?ifVersion=7", StatusCode::PRECONDITION_FAILED),
+                ("bob", "?ifDigest=abc", StatusCode::PRECONDITION_FAILED),
+                // a control that does not parse
+                ("bob", "?ifHead=x", StatusCode::BAD_REQUEST),
+                // the review policy on main
+                ("bob", "", StatusCode::CONFLICT),
+                // a dry-run flag that does not parse is no preview
+                ("bob", "?dryRun=maybe", StatusCode::BAD_REQUEST),
+            ] {
+                let uri = format!("/wiki/queries/mark{query}");
+                let r = post(&s.app, &uri, who, form, ITEM).await;
+                assert_eq!(r.status, status, "{who} {query}: {}", r.text());
+            }
+            // previews leave no record, whether they are refused or not
+            for query in ["?dryRun=true", "?dryRun=true&ifVersion=7"] {
+                let uri = format!("/wiki/queries/mark{query}");
+                post(&s.app, &uri, "bob", form, ITEM).await;
+            }
+        })
+    });
+    let runs: Vec<(u64, &str)> = records
+        .iter()
+        .map(|r| &r["fields"])
+        .filter(|f| f["event"] == "stored_update")
+        .map(|f| {
+            assert_eq!(f["result"], "refused", "{f}");
+            assert_eq!(f["query"], "mark");
+            assert_eq!(f["branch"], "main");
+            assert!(!f.to_string().contains("ex.org"), "{f}");
+            (f["status"].as_u64().unwrap(), f["code"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        runs.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [403, 412, 412, 400, 409, 400],
+        "{records:?}"
+    );
+    assert_eq!(runs[1].1, "precondition-failed");
+    assert_eq!(runs[4].1, "review-required");
+}

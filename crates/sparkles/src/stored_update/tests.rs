@@ -244,3 +244,129 @@ fn shapes_that_cannot_be_checked_refuse_the_write() {
     ));
     assert_eq!(status(&ds, "a"), "other");
 }
+
+/// An ASK that joins the numbers of [`numbered`] with each other and holds.
+const SCAN: &str = "ASK { { SELECT (SUM(?v + ?w) AS ?t) WHERE { ?a <http://ex.org/n> ?v . ?b <http://ex.org/n> ?w FILTER(?v + ?w > 90) } } FILTER(?t > 0) }";
+
+/// The tasks with 50 numbers beside them.
+fn numbered() -> Dataset {
+    let ds = dataset();
+    let rows: String = (0..50).map(|n| format!("ex:n{n} ex:n {n} . ")).collect();
+    ds.update(&format!(
+        "PREFIX ex: <http://ex.org/> INSERT DATA {{ {rows} }}"
+    ))
+    .unwrap();
+    ds
+}
+
+fn capped(limit: u64) -> QueryOptions {
+    QueryOptions {
+        max_rows_produced: Some(limit),
+        ..Default::default()
+    }
+}
+
+/// The rows that a run of `preconditions` and its update produce together.
+fn produced(ds: &Dataset, preconditions: &Value) -> u64 {
+    put(ds, json!({ "preconditions": preconditions }));
+    let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut opts = QueryOptions {
+        work: Some(work.clone()),
+        ..capped(1_000_000)
+    };
+    opts.write.dry_run = Some(DryRun::default());
+    match run(ds, "a", &opts) {
+        Err(Error::DryRun(p)) => assert_eq!(p.outcome(), Outcome::Commit, "{:?}", p.error()),
+        r => panic!("{r:?}"),
+    }
+    work.load(Ordering::Relaxed)
+}
+
+/// Check that `first` and `second` each fit a budget that they exceed together.
+fn exceed_together(first: Value, second: Value) {
+    let ds = numbered();
+    let update = produced(&ds, &json!([]));
+    let (a, b) = (
+        produced(&ds, &json!([first])),
+        produced(&ds, &json!([second])),
+    );
+    // each condition costs more than the slack that the limit leaves
+    assert!(a > update + 1 && b > update + 1, "{update} {a} {b}");
+    let limit = a.max(b) + 1;
+    let head = ds.store().head_commit().seq;
+    put(&ds, json!({ "preconditions": [first, second] }));
+    match run(&ds, "a", &capped(limit)) {
+        Err(Error::BudgetExceeded(b)) => {
+            assert_eq!(b.kind, crate::BudgetKind::RowsProduced);
+            assert_eq!(b.limit, limit);
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(ds.store().head_commit().seq, head);
+    assert_eq!(status(&ds, "a"), "other");
+    // one of them alone is within it
+    put(&ds, json!({ "preconditions": [first] }));
+    run(&ds, "a", &capped(limit)).unwrap();
+    assert_eq!(status(&ds, "a"), "closed");
+}
+
+#[test]
+fn conditions_share_the_budget_of_produced_rows() {
+    exceed_together(
+        json!({ "ask": SCAN, "message": "first" }),
+        json!({ "ask": SCAN, "message": "second" }),
+    );
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn shapes_share_the_budget_of_produced_rows() {
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+ex:TaskShape a sh:NodeShape ; sh:targetClass ex:Task ;
+  sh:sparql [ sh:message \"a number is too large\" ;
+    sh:select \"SELECT $this WHERE { $this <http://ex.org/status> ?x . ?a <http://ex.org/n> ?v . ?b <http://ex.org/n> ?w FILTER(?v + ?w > 1000) }\" ] .";
+    exceed_together(
+        json!({ "shapes": shapes, "message": "shapes" }),
+        json!({ "ask": SCAN, "message": "ask" }),
+    );
+}
+
+#[test]
+fn the_update_runs_on_what_its_conditions_leave() {
+    let ds = numbered();
+    let scan = json!([{ "ask": SCAN, "message": "scan" }]);
+    let (update, all) = (produced(&ds, &json!([])), produced(&ds, &scan));
+    assert!(update > 0 && all > update, "{update} {all}");
+    // enough for the condition and for the update, and one row short for both
+    assert!(matches!(
+        run(&ds, "a", &capped(all - 1)),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(status(&ds, "a"), "other");
+    run(&ds, "a", &capped(all)).unwrap();
+    assert_eq!(status(&ds, "a"), "closed");
+}
+
+#[test]
+fn conditions_share_one_deadline() {
+    let ds = dataset();
+    put(&ds, json!({ "preconditions": open_only() }));
+    let stored = ds.queries().get("close", None).unwrap();
+    let bindings = ds.queries().bind_stored(&stored, &item("a")).unwrap();
+    let timeout = std::time::Duration::from_millis(50);
+    let mut opts = QueryOptions {
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    let before = Instant::now();
+    govern("close", &stored, &bindings, true, &mut opts).unwrap();
+    let deadline = opts.deadline.expect("the timeout is a deadline");
+    assert!(deadline >= before + timeout && deadline <= Instant::now() + timeout);
+    // a condition that starts after it gets no time of its own
+    std::thread::sleep(timeout * 2);
+    let precondition = opts.write.precondition.expect("a precondition");
+    assert!(matches!(
+        precondition.check(&ds.store().snapshot()),
+        Err(Error::Timeout)
+    ));
+}

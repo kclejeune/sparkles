@@ -208,7 +208,7 @@ pub fn update_in(txn: &mut WriteTxn<'_>, u: &str, opts: &QueryOptions) -> Result
             deadline: opts.effective_deadline(t0)?,
             base: parsed.base_iri.clone(),
             budget: RequestBudget::new(&opts.outbound),
-            produced: Default::default(),
+            produced: opts.work.clone().unwrap_or_default(),
             grant: opts.query_grant(),
             aggregate_errors: opts
                 .aggregate_errors
@@ -394,7 +394,7 @@ fn run_update(
             .outbound_budget
             .clone()
             .unwrap_or_else(|| RequestBudget::new(&opts.outbound)),
-        produced: Default::default(),
+        produced: opts.work.clone().unwrap_or_default(),
         grant: opts.query_grant(),
         aggregate_errors: opts
             .aggregate_errors

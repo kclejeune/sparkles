@@ -201,6 +201,7 @@ impl SuiteGate {
             max_results: low(own.results, l.max_results),
             max_report_bytes: low(own.report_bytes, l.max_report_bytes),
             pool: l.pool.clone(),
+            work: None,
         }
     }
 }

@@ -16,6 +16,7 @@ use crate::auth::{Endpoint, Level, Principal};
 use crate::state::Dataset;
 use serde_json::{Map, Value, json};
 use sparkles::stored::{Kind, ParamType, Stored};
+use sparkles_runtime::http::queries_ctx::StoredUpdateAudit;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -507,10 +508,45 @@ impl Tools<'_> {
     /// parameters, and each is parsed strictly, so a mistyped `dryRun` is an error and
     /// never a write. An agent under the `sparqlUpdates: review` policy writes its
     /// approval queue, as with `sparql_update`.
+    ///
+    /// Every run of a governed definition that is not a preview leaves one audit record,
+    /// whichever check refuses it.
     fn stored_update(
         &self,
         tool: StoredTool,
+        args: Map<String, Value>,
+    ) -> Result<super::Outcome, ToolError> {
+        let mut record = StoredUpdateAudit::open(
+            &self.call.principal,
+            &tool.dataset.name,
+            self.call
+                .principal
+                .branch
+                .as_deref()
+                .unwrap_or(sparkles::branch::MAIN),
+            &tool.query,
+            &tool.stored,
+            args.get("dryRun") == Some(&Value::Bool(true)),
+        );
+        let mut commit = None;
+        let ran = self.stored_update_recorded(&tool, args, record.as_mut(), &mut commit);
+        if let Some(record) = record {
+            match &ran {
+                Ok(_) => record.completed(200, commit),
+                Err(e) => record.refused(e.status, &e.code),
+            }
+        }
+        ran
+    }
+
+    /// Run a stored update tool. It tells `record` where the update goes, and `commit`
+    /// takes the commit it made.
+    fn stored_update_recorded(
+        &self,
+        tool: &StoredTool,
         mut args: Map<String, Value>,
+        record: Option<&mut StoredUpdateAudit>,
+        commit: &mut Option<u64>,
     ) -> Result<super::Outcome, ToolError> {
         let message: Option<String> = control(&mut args, "message")?;
         let dry_run: Option<bool> = control(&mut args, "dryRun")?;
@@ -524,6 +560,9 @@ impl Tools<'_> {
         // the dataset on the branch the call names, not the main the tool was listed from
         let ds = self.dataset(Some(&tool.dataset.name))?;
         let plan = super::memory::policy::plan_update_redirect(self.server, &ds, self.call)?;
+        if let (Some(record), Some(plan)) = (record, &plan) {
+            record.redirect(&plan.branch);
+        }
         let queued = plan
             .as_ref()
             .map(|p| super::memory::policy::call_on_branch(self.call, Some(&p.branch)));
@@ -604,27 +643,6 @@ impl Tools<'_> {
             &opts,
             sparkles::commit::CommitKind::Update,
         );
-        if tool.stored.definition.is_governed() && !dry_run {
-            tracing::info!(
-                target: "sparkles::audit",
-                event = "stored_update",
-                principal = %p.id(),
-                dataset = %target.name,
-                branch = %target.branch_name(),
-                query = %tool.query,
-                version = tool.stored.version.version,
-                digest = %tool.stored.version.digest,
-                result = if ran.is_ok() { "completed" } else { "refused" },
-                code = ran.as_ref().err().map(|e| e.code()).unwrap_or_default(),
-                commit = ran
-                    .as_ref()
-                    .ok()
-                    .and_then(|s| s.commit.as_ref())
-                    .map(|r| r.commit.seq)
-                    .unwrap_or_default(),
-                "a governed stored update ran"
-            );
-        }
         let mut out = match ran {
             Err(sparkles::Error::DryRun(preview)) => {
                 let mut doc = preview_json(
@@ -651,6 +669,7 @@ impl Tools<'_> {
                 let Some(receipt) = stats.commit else {
                     return Err(ToolError::internal(&self.call.request_id));
                 };
+                *commit = Some(receipt.commit.seq);
                 // the review branch holds the update now, so it stays
                 if let Some(c) = &mut created {
                     c.armed = false;
