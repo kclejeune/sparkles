@@ -509,9 +509,18 @@ async fn refresh_lock(
                             },
                         )
                         .await?;
-                    let object_store::GetResultPayload::File(handle, _) = get.payload else {
+                    let object_store::GetResultPayload::File(handle, path) = get.payload else {
                         return Err(error);
                     };
+                    // The store's handle is read-only, and Windows sets times only
+                    // through a writable one.
+                    #[cfg(windows)]
+                    let handle = {
+                        drop(handle);
+                        open_lease(&path)?
+                    };
+                    #[cfg(not(windows))]
+                    drop(path);
                     let handle = Arc::new(handle);
                     touch_lease(&handle).await?;
                     file = Some(handle);
@@ -551,6 +560,28 @@ async fn refresh_lock(
         }
     }
     *renewed.lock().unwrap() = None;
+}
+
+/// Open an existing lease for [`touch_lease`]. The file is never created, so a lease that
+/// was removed is reported as lost. Only its holder writes this name.
+#[cfg(all(feature = "fs", any(windows, test)))]
+fn open_lease(path: &std::path::Path) -> object_store::Result<std::fs::File> {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                object_store::Error::NotFound {
+                    path: path.display().to_string(),
+                    source: Box::new(source),
+                }
+            } else {
+                object_store::Error::Generic {
+                    store: "filesystem",
+                    source: Box::new(source),
+                }
+            }
+        })
 }
 
 #[cfg(feature = "fs")]

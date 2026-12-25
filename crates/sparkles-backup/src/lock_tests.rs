@@ -256,6 +256,25 @@ async fn stale_lease_stays_lost_even_if_the_key_still_exists() {
 
 #[cfg(feature = "fs")]
 #[tokio::test]
+async fn a_reopened_lease_can_be_touched_and_a_removed_one_is_lost() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lease");
+    assert!(matches!(
+        open_lease(&path),
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(!path.exists());
+    std::fs::write(&path, b"lease").unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let lease = Arc::new(open_lease(&path).unwrap());
+    lease.set_modified(old).unwrap();
+    touch_lease(&lease).await.unwrap();
+    assert!(path.metadata().unwrap().modified().unwrap() > old);
+    assert_eq!(std::fs::read(&path).unwrap(), b"lease");
+}
+
+#[cfg(feature = "fs")]
+#[tokio::test]
 async fn filesystem_renewal_touches_only_the_original_inode() {
     let temp = tempfile::tempdir().unwrap();
     let repo = Repository::open(
