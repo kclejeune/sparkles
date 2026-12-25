@@ -20,10 +20,11 @@
 //! * `html-manifest`, which tests JSON-LD in the script elements of HTML pages.
 //!
 //! Results compare as the suites define it. The order of an array matters only in `@list`
-//! and in a JSON literal, blank nodes match under a one-to-one mapping of their labels, and the datasets of
-//! `toRdf` match by RDFC-1.0 canonicalization. A compacted document does not show which of
-//! its strings are blank nodes or which arrays are ordered, so it also has to expand to
-//! what the expected document expands to. A failure that
+//! and in a JSON literal, blank nodes match under a one-to-one mapping of their labels, and
+//! the datasets of `toRdf` match by RDFC-1.0 canonicalization. A compacted document does not
+//! show which of its strings are blank nodes or which arrays are ordered. The harness finds
+//! the blank nodes by expanding the document with one string changed at a time, and the
+//! document also has to expand to what the expected document expands to. A failure that
 //! `tests/jsonld-known-failures.txt` lists with its reason does not fail the run.
 
 use oxrdf::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
@@ -200,8 +201,8 @@ fn check_compacted(test: &Test<'_>, options: &Options, produced: Produced) -> Re
             ));
         }
         Ok(alike_compacted(
-            (&long_actual, actual),
-            (&long_expected, expected),
+            (&long_actual, &marked(actual, &long_actual, options)),
+            (&long_expected, &marked(expected, &long_expected, options)),
         ))
     })
 }
@@ -370,12 +371,85 @@ fn alike(a: &Value, b: &Value) -> bool {
 }
 
 /// The same for two compacted documents, each after what it expands to. One mapping of the
-/// labels has to make both the expanded and the compacted documents equal. The strings that
-/// are labels in an expanded document count as labels wherever they stand in the compacted
-/// one, whose arrays but those of `@list` compare without their order.
+/// labels has to make both the expanded and the compacted documents equal. The labels of a
+/// compacted document are the strings that [`marked`] found, and its arrays but those of
+/// `@list` compare without their order.
 fn alike_compacted(a: (&Value, &Value), b: (&Value, &Value)) -> bool {
     let with = |(long, short)| (long, Some(short));
     isomorphic(with(a), with(b), colors(a.0), colors(b.0))
+}
+
+/// What stands before each label in a compacted document that [`marked`] returns.
+const MARK: char = '\u{1}';
+
+/// A compacted document with a [`MARK`] before each string and each key that is a blank node
+/// label. A term can make `_:a` a label or a plain literal, which only the context tells. So
+/// each such string is replaced on its own, and it is a label when the document then expands
+/// to the same as before, `long`, but for that label in the place of an identifier.
+fn marked(short: &Value, long: &Value, options: &Options) -> Value {
+    const PROBE: &str = "_:sparkles-probe";
+    let target = write(long, Place::Expanded, &str::to_string);
+    let mut count = 0;
+    rewritten(short, &mut |s| {
+        count += 1;
+        s.to_string()
+    });
+    let is_label = |position: usize| {
+        let mut at = 0;
+        let mut original = String::new();
+        let probe = rewritten(short, &mut |s| {
+            at += 1;
+            if at - 1 != position {
+                return s.to_string();
+            }
+            original = s.to_string();
+            PROBE.to_string()
+        });
+        let Ok(expanded) = jsonld::expand(&probe, options) else {
+            return false;
+        };
+        let mut labels = BTreeSet::new();
+        collect_labels(&expanded, &mut labels);
+        let back = |label: &str| match label {
+            PROBE => original.clone(),
+            other => other.to_string(),
+        };
+        labels.contains(PROBE) && write(&expanded, Place::Expanded, &back) == target
+    };
+    let labels: Vec<bool> = (0..count).map(is_label).collect();
+    let mut labels = labels.into_iter();
+    rewritten(short, &mut |s| match labels.next() {
+        Some(true) => format!("{MARK}{s}"),
+        _ => s.to_string(),
+    })
+}
+
+/// A copy of a compacted document in which `f` replaces each string and each key that reads
+/// as a label, outside the context.
+fn rewritten(value: &Value, f: &mut dyn FnMut(&str) -> String) -> Value {
+    match value {
+        Value::String(s) if s.starts_with("_:") => Value::String(f(s)),
+        Value::Array(a) => {
+            let mut items = Vec::new();
+            for v in a {
+                items.push(rewritten(v, f));
+            }
+            Value::Array(items)
+        }
+        Value::Object(m) => {
+            let mut entries = serde_json::Map::new();
+            for (k, v) in m {
+                if k == "@context" {
+                    entries.insert(k.clone(), v.clone());
+                    continue;
+                }
+                let key = if k.starts_with("_:") { f(k) } else { k.clone() };
+                entries.insert(key, rewritten(v, f));
+            }
+            Value::Object(entries)
+        }
+        v => v.clone(),
+    }
 }
 
 /// An expanded document, and a compacted form of it.
@@ -549,7 +623,7 @@ enum Place {
     Identifier,
     /// In a literal, where everything is what it says.
     Literal,
-    /// In a compacted document, whose terms do not tell these apart.
+    /// In a compacted document, whose labels have a [`MARK`].
     Compacted,
     /// The items of `@list` in a compacted document.
     CompactedList,
@@ -580,18 +654,14 @@ impl Place {
 
 fn write(value: &Value, place: Place, label: &dyn Fn(&str) -> String) -> String {
     let quote = |s: &str| Value::from(s).to_string();
-    let name = |s: &str, is_label: bool| match is_label && s.starts_with("_:") {
-        true => quote(&label(s)),
-        false => quote(s),
+    let compacted = matches!(place, Place::Compacted | Place::CompactedList);
+    let name = |s: &str, is_label: bool| match s.strip_prefix(MARK) {
+        Some(marked) if compacted => quote(&label(marked)),
+        _ if is_label && !compacted && s.starts_with("_:") => quote(&label(s)),
+        _ => quote(s),
     };
     match value {
-        Value::String(s) => name(
-            s,
-            matches!(
-                place,
-                Place::Identifier | Place::Compacted | Place::CompactedList
-            ),
-        ),
+        Value::String(s) => name(s, place == Place::Identifier),
         // 1 and 1.0 are one JSON number
         Value::Number(n) => match n.as_f64() {
             Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
@@ -658,7 +728,8 @@ fn the_comparison_maps_labels_one_to_one() {
     assert!(!alike(&six, &threes));
     assert!(!alike(&threes, &six));
     // a compacted document has to agree with the same mapping
-    let short = |first: &str, second: &str| json!({"x": first, "y": second});
+    let label = |s: &str| format!("{MARK}{s}");
+    let short = |first: &str, second: &str| json!({"x": label(first), "y": label(second)});
     let pair = cycles(&[&["a", "b"], &["c", "d"]]);
     let (near, far) = (short("_:a", "_:b"), short("_:a", "_:c"));
     let renamed = short("_:d", "_:c");
@@ -689,6 +760,51 @@ fn the_comparison_reads_literals_as_they_are() {
         ])
     };
     assert!(!alike(&refer("_:x", "_:y"), &refer("_:y", "_:x")));
+}
+
+#[test]
+fn the_comparison_reads_compacted_literals_as_they_are() {
+    let options = Options::default();
+    let with_marks = |short: &Value| {
+        let long = jsonld::expand(short, &options).unwrap();
+        let short = marked(short, &long, &options);
+        (long, short)
+    };
+    let same = |a: &Value, b: &Value| {
+        let (a, b) = (with_marks(a), with_marks(b));
+        alike_compacted((&a.0, &a.1), (&b.0, &b.1))
+    };
+    let document = |node: &str, literal: &str| {
+        json!({
+            "@context": {
+                "p": "http://p.test/",
+                "json": {"@id": "http://json.test/", "@type": "@json"},
+                "node": {"@id": "http://node.test/", "@type": "@id"},
+                "ids": {"@id": "http://ids.test/", "@container": "@id"},
+                "index": {"@id": "http://index.test/", "@container": "@index"}
+            },
+            "@id": node,
+            "p": literal,
+            "json": {"@id": literal},
+            "node": [node],
+            "ids": {node: {"p": 1}},
+            "index": {literal: 1}
+        })
+    };
+    let a = document("_:a", "_:a");
+    assert!(same(&a, &a));
+    // the node has another label, and the literals are the same
+    assert!(same(&a, &document("_:b", "_:a")));
+    assert!(!same(&a, &document("_:b", "_:b")));
+    assert!(!same(&a, &document("_:a", "_:b")));
+    let (_, short) = with_marks(&a);
+    let label = format!("{MARK}_:a");
+    assert_eq!(short["@id"], json!(label));
+    assert_eq!(short["node"], json!([label]));
+    assert!(short["ids"].get(&label).is_some());
+    assert_eq!(short["p"], json!("_:a"));
+    assert_eq!(short["json"], json!({"@id": "_:a"}));
+    assert_eq!(short["index"], json!({"_:a": 1}));
 }
 
 // ----------------------------------------------------------------- the manifests ----
