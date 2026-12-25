@@ -648,6 +648,8 @@ pub struct AppState {
     /// the ceilings of GraphQL requests (`--graphql-max-depth` and the like)
     #[cfg(feature = "graphql")]
     pub graphql_limits: sparkles_graphql::plan::Limits,
+    /// writes the metrics of the Bolt listener, once it runs
+    pub bolt_metrics: std::sync::OnceLock<MetricsWriter>,
     /// the greatest upper bound of a variable-length Cypher pattern
     /// (`--cypher-max-path-length`)
     #[cfg(feature = "cypher")]
@@ -787,6 +789,9 @@ struct McpSlot {
     conf: Option<(std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>)>,
     bound: bool,
 }
+
+/// Appends metrics in the Prometheus text format.
+pub type MetricsWriter = Box<dyn Fn(&mut String) + Send + Sync>;
 
 /// Callback type for notifying about expiring scratch branches.
 pub type ScratchExpiringHook =
@@ -1550,6 +1555,7 @@ impl AppState {
             shex_import_limits: Default::default(),
             #[cfg(feature = "graphql")]
             graphql_limits: Default::default(),
+            bolt_metrics: Default::default(),
             #[cfg(feature = "cypher")]
             cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
             limits: Limits::default(),
@@ -1652,6 +1658,7 @@ impl AppState {
             shex_import_limits: Default::default(),
             #[cfg(feature = "graphql")]
             graphql_limits: Default::default(),
+            bolt_metrics: Default::default(),
             #[cfg(feature = "cypher")]
             cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
             limits: Limits::default(),

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 mod api;
 pub mod contract;
+pub mod logon;
 pub mod oauth;
 pub mod proxy;
 pub mod routes;
@@ -51,9 +52,9 @@ mod view_graphs;
 #[cfg(feature = "auth")]
 pub use api::maintain;
 pub use api::{
-    PrincipalKeyer, cors_layer, flush, load, proxy_host_warning, public_url, render_metrics,
-    restrict, routes, server_json, set_service_cache_mgmt, spawn_reload_on_sighup, throttle,
-    trusted_proxy,
+    PrincipalKeyer, check_websocket, cors_layer, flush, load, proxy_host_warning, public_url,
+    render_metrics, restrict, routes, server_json, set_service_cache_mgmt, spawn_reload_on_sighup,
+    throttle, trusted_proxy,
 };
 pub use contract::AuthorityFailure;
 pub use proxy::Peer;
@@ -940,6 +941,12 @@ impl Principal {
                 scopes: Vec::new(),
             },
         )
+    }
+
+    /// Whether the grants name a dataset.
+    pub fn grants_datasets(&self) -> bool {
+        let g = &self.access.grants;
+        !g.datasets.is_empty() || !g.restricted.is_empty()
     }
 
     /// This principal with the server's disclosure guard, which proves guarded graphs

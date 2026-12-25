@@ -50,6 +50,9 @@ fn snapshot(q: &Query) -> J {
     if let Some(limit) = q.memory_limit {
         j["memoryLimitBytes"] = limit.into();
     }
+    if let Some(metadata) = q.metadata.get() {
+        j["metadata"] = metadata.as_str().into();
+    }
     if let Some(timeout) = q.timeout {
         j["timeoutMs"] = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)

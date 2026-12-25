@@ -667,9 +667,55 @@ pub async fn observe(State(st): State<Arc<AppState>>, mut req: Request, next: Ne
     resp
 }
 
+/// A query that did not come over HTTP. It has a line in the access log and counts in the
+/// metrics like a request, and one that is dropped without an end counts as cancelled.
+pub struct Observation(Pending);
+
+impl Observation {
+    /// Begin the query with the request id `id`. `protocol` names what it came over.
+    pub fn new(
+        st: Arc<AppState>,
+        id: &str,
+        protocol: &'static str,
+        op: Op,
+        dataset: Option<String>,
+        p: &crate::auth::Principal,
+    ) -> Observation {
+        let span = tracing::info_span!(
+            target: "sparkles_server::obs",
+            "request",
+            request_id = %id,
+            protocol,
+            principal = p.log_name(),
+            auth = p.scheme.as_str(),
+        );
+        let mut pending = Pending::new(st, span, op, dataset, false);
+        pending.protocol = Some(protocol);
+        pending.auth = Some(crate::auth::AuthReport {
+            principal: p.log_name(),
+            scheme: Some(p.scheme.as_str()),
+            denied: None,
+            error: None,
+        });
+        Observation(pending)
+    }
+
+    /// The span of the query's log lines.
+    pub fn span(&self) -> &Span {
+        &self.0.span
+    }
+
+    /// End with the status that the same end has over HTTP.
+    pub fn complete(self, status: StatusCode, report: &RequestReport) {
+        self.0.complete(status.as_u16(), report);
+    }
+}
+
 /// A request in flight: counted as active until dropped; dropped before
 /// [`Pending::complete`] means the request was abandoned.
 struct Pending {
+    /// what a query that did not come over HTTP came over
+    protocol: Option<&'static str>,
     st: Arc<AppState>,
     span: Span,
     access_dispatch: Option<tracing::Dispatch>,
@@ -694,6 +740,7 @@ impl Pending {
             .access_log
             .then(|| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
         Pending {
+            protocol: None,
             st,
             span,
             access_dispatch,
@@ -755,6 +802,7 @@ impl Pending {
                     elapsed,
                     report,
                     self.auth.as_ref(),
+                    self.protocol,
                 );
             });
         }
@@ -808,6 +856,7 @@ fn access_event(
     elapsed: Duration,
     r: &RequestReport,
     auth: Option<&crate::auth::AuthReport>,
+    protocol: Option<&'static str>,
 ) {
     let t = r.timing.as_ref();
     // the principal's log name only; never a credential
@@ -820,6 +869,7 @@ fn access_event(
                 target: "sparkles::access",
                 dataset = dataset.unwrap_or(NONE),
                 operation = op.as_str(),
+                protocol,
                 status,
                 outcome = outcome.as_str(),
                 rows = r.rows,
@@ -2736,6 +2786,9 @@ pub fn render_prometheus(st: &AppState) -> String {
     crate::server_memory::render_prometheus(st, &mut o);
     if let Some(t) = st.transport.get() {
         t.render_metrics(&mut o);
+    }
+    if let Some(bolt) = st.bolt_metrics.get() {
+        bolt(&mut o);
     }
     for (name, kind, help, f) in per_dataset {
         family(&mut o, name, kind, help);

@@ -67,6 +67,35 @@ pub fn cors_layer(st: &AppState, expose: Vec<HeaderName>) -> CorsLayer {
         .expose_headers(expose)
 }
 
+/// Whether the page that opens a WebSocket outside the HTTP listener may do so: the
+/// `Host` check of an open server and the cross-site check of every server. The status is
+/// that of the refusal.
+pub fn check_websocket(
+    st: &AppState,
+    h: &axum::http::HeaderMap,
+) -> Result<(), axum::http::StatusCode> {
+    use axum::http::{StatusCode, header};
+    #[cfg(feature = "auth")]
+    let policy = st.auth.as_ref().map(|a| a.policy());
+    #[cfg(feature = "auth")]
+    let (open, public) = (
+        policy.is_none(),
+        policy.as_ref().and_then(|p| p.public_url.as_deref()),
+    );
+    #[cfg(not(feature = "auth"))]
+    let (open, public) = (true, None);
+    if open {
+        let host = h.get(header::HOST).map(|v| v.to_str().unwrap_or(""));
+        if host.is_none_or(|h| !st.hosts.allows(h)) {
+            return Err(StatusCode::MISDIRECTED_REQUEST);
+        }
+    }
+    if super::routes::cross_origin(h, |o| cors_allowed(st, o), public) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
 /// Whether `origin` is an allowed CORS origin (`--cors-origin`, and with auth
 /// `cors.origins`).
 pub fn cors_allowed(st: &AppState, origin: &str) -> bool {

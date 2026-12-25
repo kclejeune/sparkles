@@ -103,12 +103,9 @@ pub fn check(host: &str, unix_socket: bool, auth: bool, allow_open: bool) -> any
 /// Check `--metrics-addr` (`HOST:PORT`): without authentication, a network address
 /// needs `allow_open`, since the metrics name every dataset.
 pub fn check_metrics_addr(addr: &str, auth: bool, allow_open: bool) -> anyhow::Result<()> {
-    let Some((host, port)) = addr.rsplit_once(':') else {
+    let Some(host) = bind_host(addr) else {
         anyhow::bail!("--metrics-addr '{addr}': expected HOST:PORT, such as 127.0.0.1:9464");
     };
-    if host.is_empty() || port.parse::<u16>().is_err() {
-        anyhow::bail!("--metrics-addr '{addr}': expected HOST:PORT, such as 127.0.0.1:9464");
-    }
     if auth || allow_open || loopback(host) {
         return Ok(());
     }
@@ -117,6 +114,39 @@ pub fn check_metrics_addr(addr: &str, auth: bool, allow_open: bool) -> anyhow::R
          dataset and count its requests. Use --auth-config FILE (callers then need the \
          metrics permission), a loopback address, or --allow-open-network"
     )
+}
+
+/// Check `--bolt-bind` (`HOST:PORT`): without authentication, a network address needs
+/// `allow_open`, since every client can read every dataset.
+pub fn check_bolt_bind(addr: &str, auth: bool, allow_open: bool) -> anyhow::Result<()> {
+    let Some(host) = bind_host(addr) else {
+        anyhow::bail!("--bolt-bind '{addr}': expected HOST:PORT, such as 127.0.0.1:7687");
+    };
+    if auth || allow_open || loopback(host) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to serve Bolt on {host} without authentication: any client that can reach \
+         the port could read every dataset. Use --auth-config FILE, a loopback address, or \
+         --allow-open-network"
+    )
+}
+
+/// The startup warning of a Bolt listener on the network without TLS.
+pub fn bolt_warning(addr: &str, tls: bool) -> Option<String> {
+    let host = bind_host(addr)?;
+    (!tls && !loopback(host)).then(|| {
+        format!(
+            "Bolt on {addr} has no TLS: passwords, tokens and results cross the network in \
+             clear text (see --tls-cert)"
+        )
+    })
+}
+
+/// The host of a `HOST:PORT` to listen on.
+fn bind_host(addr: &str) -> Option<&str> {
+    let (host, port) = addr.rsplit_once(':')?;
+    (!host.is_empty() && port.parse::<u16>().is_ok()).then_some(host)
 }
 
 /// Whether a rate-limit configuration limits requests (a `query`, `update` or `admin`
@@ -199,6 +229,22 @@ mod tests {
         for bad in ["9464", ":9464", "127.0.0.1:", "127.0.0.1:x"] {
             assert!(check_metrics_addr(bad, true, true).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn bolt_addresses() {
+        assert!(check_bolt_bind("127.0.0.1:7687", false, false).is_ok());
+        assert!(check_bolt_bind("[::1]:0", false, false).is_ok());
+        let e = check_bolt_bind("0.0.0.0:7687", false, false).unwrap_err();
+        assert!(e.to_string().contains("--allow-open-network"), "{e}");
+        assert!(check_bolt_bind("0.0.0.0:7687", true, false).is_ok());
+        assert!(check_bolt_bind("0.0.0.0:7687", false, true).is_ok());
+        for bad in ["7687", ":7687", "127.0.0.1:", "127.0.0.1:x"] {
+            assert!(check_bolt_bind(bad, true, true).is_err(), "{bad}");
+        }
+        assert!(bolt_warning("0.0.0.0:7687", false).is_some());
+        assert!(bolt_warning("0.0.0.0:7687", true).is_none());
+        assert!(bolt_warning("localhost:7687", false).is_none());
     }
 
     #[test]

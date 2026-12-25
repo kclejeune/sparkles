@@ -1341,6 +1341,17 @@ impl RateLimiter {
         Ok(move || self.inner.store(Arc::new(next)))
     }
 
+    /// The standing of the address `ip` under the `preauth` limit, for credentials that
+    /// do not come with an HTTP request. `None` without such a limit.
+    #[cfg(feature = "auth")]
+    pub(crate) fn preauth(&self, ip: IpAddr) -> Option<Admission> {
+        Admission::new(
+            self.inner.load_full(),
+            ClientKey::ip(ip),
+            self.clock.clone(),
+        )
+    }
+
     /// Whether `peer` is a trusted proxy of the current configuration.
     pub fn trusts(&self, peer: PeerAddr) -> bool {
         self.inner.load().trusted.trusts(peer)
@@ -1922,6 +1933,16 @@ impl Admission {
             "failures",
             0,
         )
+    }
+
+    /// The end of credentials that did not come with an HTTP request.
+    #[cfg(feature = "auth")]
+    pub(crate) fn finish(&self, failed: bool) {
+        let mut outcome = Response::default();
+        if failed {
+            outcome.extensions_mut().insert(AuthFailed);
+        }
+        self.settle(&mut outcome);
     }
 
     /// After the response: charge a failure (what the reservation did not already

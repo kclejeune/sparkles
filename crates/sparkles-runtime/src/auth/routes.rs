@@ -1197,7 +1197,11 @@ fn own_origin(origin: &str, h: &HeaderMap, public_url: Option<&str>) -> bool {
 /// OWASP's origin verification with standard headers: an `Origin` that is neither the
 /// server's own nor an allowed CORS origin, or else a cross-site `Sec-Fetch-Site` (an
 /// allowed origin's pages are cross-site too).
-fn cross_origin(h: &HeaderMap, allowed: impl Fn(&str) -> bool, public_url: Option<&str>) -> bool {
+pub(super) fn cross_origin(
+    h: &HeaderMap,
+    allowed: impl Fn(&str) -> bool,
+    public_url: Option<&str>,
+) -> bool {
     let origin = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if origin.is_some_and(&allowed) {
         return false;

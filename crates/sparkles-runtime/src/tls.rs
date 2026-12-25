@@ -178,6 +178,39 @@ impl ServerTls {
     }
 }
 
+/// Opens TLS sessions on accepted sockets for a protocol other than HTTP.
+#[derive(Clone)]
+pub struct Sessions {
+    acceptor: TlsAcceptor,
+    client_auth: Option<Arc<ClientAuth>>,
+}
+
+impl Sessions {
+    /// The certificates, the profile and the client authentication of `tls`, without
+    /// ALPN protocols.
+    pub fn new(tls: ServerTls) -> Sessions {
+        let mut config = ServerConfig::clone(&tls.config);
+        config.alpn_protocols.clear();
+        Sessions {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            client_auth: tls.client_auth,
+        }
+    }
+
+    /// Run the handshake. The caller limits its time.
+    pub async fn open(
+        &self,
+        socket: TcpStream,
+        from: SocketAddr,
+    ) -> std::io::Result<(TlsStream<TcpStream>, Peer)> {
+        let tls = self.acceptor.accept(socket).await?;
+        match peer(&tls, from, self.client_auth.clone()) {
+            Some(peer) => Ok((tls, peer)),
+            None => Err(std::io::Error::other("unreadable client certificate")),
+        }
+    }
+}
+
 /// The SHA-256 of a certificate's `SubjectPublicKeyInfo` (RFC 5280 §4.1, RFC 7469),
 /// which names a replication peer in the static roster.
 pub fn extract_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {

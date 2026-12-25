@@ -695,7 +695,6 @@ pub async fn acquire(st: &AppState) -> Result<Option<PoolGrant>, crate::http::Ap
 
 /// Admission for a transport-neutral call. Preserve the original typed refusal
 /// instead of serializing an HTTP error and reconstructing it later.
-#[cfg(any(feature = "mcp", test))]
 pub async fn acquire_for_call(
     st: &AppState,
     control: &sparkles::task::Control,

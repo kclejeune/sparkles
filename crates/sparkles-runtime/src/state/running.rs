@@ -43,6 +43,9 @@ pub struct Query {
     /// the query waits for its client.
     pub timeout: Option<Duration>,
     pub memory_limit: Option<u64>,
+    /// What the client says about the query, such as the `tx_metadata` of Bolt. Anyone who
+    /// sees the query sees it, and no log or metric has it.
+    pub metadata: OnceLock<String>,
     /// What the executor reports while the query runs. It holds no query text.
     pub telemetry: Arc<QueryTelemetry>,
     /// What a request that asked for its progress shares with its readers. Any other query
@@ -298,6 +301,13 @@ impl Registration {
         &self.key.1
     }
 
+    /// Show what the client says about its query beside the query.
+    pub fn describe(&self, metadata: String) {
+        if let Some(query) = self.registry.entries.lock().get(&self.key) {
+            let _ = query.metadata.set(metadata);
+        }
+    }
+
     /// Wait for `work`, whose result the client waits for. When the request is dropped
     /// meanwhile, the query ends as cancelled.
     pub async fn waiting<T>(&mut self, work: impl Future<Output = T>) -> T {
@@ -479,6 +489,7 @@ impl RunningQueries {
             cancel: disconnect.0.clone(),
             timeout: opts.timeout,
             memory_limit: opts.max_memory_bytes,
+            metadata: OnceLock::new(),
             telemetry,
             watch,
         });
@@ -589,6 +600,7 @@ mod tests {
             cancel: Default::default(),
             timeout: None,
             memory_limit: None,
+            metadata: OnceLock::new(),
             telemetry: Default::default(),
             watch: None,
         })
