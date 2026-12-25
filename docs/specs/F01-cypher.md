@@ -1,18 +1,18 @@
 # F01: A Cypher read subset over RDF
 
-> **Status:** specified
+> **Status:** implemented in part (Phase 1)
 >
-> **Phases:** None shipped. Phase 1 is the parser, the compiler, `/{ds}/cypher`, the CLI
-> and the TCK harness. Phase 2 adds list values in the engine, path enumeration, the MCP
+> **Phases:** Phase 1, the parser, the compiler, `/{ds}/cypher`, the CLI and the TCK
+> harness, is built without its benchmark set. Phases 2 and 3 are not built. Phase 2 adds list values in the engine, path enumeration, the MCP
 > tool and the UI. Phase 3 adds a Neo4j Query API route and stored Cypher queries. The
 > Bolt v5 bridge of [F29](F29-bolt-protocol/README.md) ships between Phases 1 and 2, as the
 > [delivery sequence](#delivery-sequence) records.
 >
-> **User docs:** none, because nothing is built.
+> **User docs:** [API](../API.md#cypher) and [Usage](../USAGE.md#cypher).
 >
 > This is the design as written before implementation, with the maintainer's decisions on
 > its open questions recorded in [§16](#16-open-questions). The [Outcome](#outcome) section
-> at the end will record how it lands.
+> records how it landed and where it differs.
 
 This design was written from the openCypher 9 language reference and
 its Technology Compatibility Kit (TCK), public summaries of ISO/IEC 39075:2024 (GQL), the
@@ -150,7 +150,7 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
 
 RDF 1.2 allows several reifiers for one triple term and does not require them to
 denote the same thing, so reading each reifier as one relationship is consistent with it.
-It also matches how the openCypher TCK's graphs are loaded in §12, where every created
+It also matches how the openCypher TCK's graphs are loaded in §12, where every parallel
 relationship gets its own reifier.
 
 A reifier whose triple is not asserted is not a relationship. RDF 1.2 states that
@@ -999,8 +999,11 @@ a fresh IRI `urn:tck:n<k>` with the triple `rdf:type rdfs:Resource`, so that a n
 without labels or properties exists without gaining a label (§2.2). Each label becomes an
 `rdf:type` triple and each property a literal triple, in the namespace `urn:tck:`, which
 the run configures as the dataset's namespace. Each created relationship becomes an
-asserted triple with its own reifier, so parallel relationships and relationship
-properties have exactly the multiplicity the TCK expects. List-valued properties are
+asserted triple. It gets its own reifier when it has properties or runs beside another
+relationship of its type between the same nodes, so both have exactly the multiplicity the
+TCK expects. Any other relationship stays a bare triple, which the view reads as the same
+one relationship, because a reifier would be a further node for a pattern such as `(n)`
+(§2.4). List-valued properties are
 encoded as one triple per element, and the scenarios that depend on their order are
 excluded.
 
@@ -1024,8 +1027,9 @@ Sparkles' error codes to the TCK's error types through the `openCypher` field of
 **Exclusions.** A checked-in exclusions file lists every in-scope scenario that does not
 pass, with one reason each. The expected reasons are the deviations of this spec: integer
 identifiers, run-time type errors and integer division by zero that return null, numeric
-equivalence in `DISTINCT`, integer overflow, path multiplicity in default mode, and
-features of a later phase. The acceptance bar for Phase 1 is that every in-scope scenario
+equivalence in `DISTINCT`, integer overflow, path multiplicity in default mode, reifiers
+that an unconstrained node pattern matches, the lost order of list-valued properties,
+queries that write, setups that the loader does not run, and features of a later phase. The acceptance bar for Phase 1 is that every in-scope scenario
 passes or is excluded for a listed reason, and that no reason is "unknown". The Outcome
 will record the counts.
 
@@ -1330,9 +1334,12 @@ capabilities and remaining work are described by the spec status and Outcome.
     Databases" (IEEE Access, 2020), Steer et al., "Cytosm" (GRADES 2017), Thakkar et
     al., "Gremlinator" (GRADES-NDA 2018), and Zhao et al., "S2CTrans" (2023);
   - the Sparkles code and specs C01, C02, C08, C09, C11, C12, C16 and F06.
-- **Implementation:** not built. The spec plans no new runtime dependency. The parser is
-  written by hand from the openCypher grammar. The TCK's feature files (Apache-2.0)
-  would be test data, read from a pinned checkout and never linked into a binary.
+- **Implementation:** written for Sparkles from this spec, without a new runtime
+  dependency. The parser is written by hand from the openCypher grammar. The TCK's feature
+  files (Apache-2.0) are test data, read from a checkout of
+  [openCypher](https://github.com/opencypher/openCypher) at commit
+  `677cbafabb8c3c5eed458fd3b1ec0daec8d67d23` and never linked into a binary or copied into
+  this repository.
 - **Rejected** (spec §15):
   - Gremlin as the property-graph language;
   - Cypher writes in this spec;
@@ -1348,7 +1355,32 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-Nothing is built.
+Phase 1 is built, except for its benchmark set. Phases 2 and 3 are not built.
+
+- `crates/sparkles-cypher` holds the lexer, the parser, name resolution, the compiler to
+  `spargebra` algebra, the settings, and the result shaper.
+- `crates/sparkles-core` has the aggregate `spk:collect`, the datatype `spk:list` and the
+  functions `spk:cypher*`, which charge their memory to the query's budget.
+- `Dataset::cypher()` of the facade, `/{ds}/cypher`, `/$/cypher/{ds}` and `sparkles cypher`
+  run queries, behind the default-on feature `cypher`.
+- The acceptance examples of §14 are tests of `crates/sparkles-cypher`, of the HTTP routes
+  and of the command line. `mise run test:tck` runs the TCK's read scenarios.
+
+**Differences from the design.**
+
+- Returned relationships and paths are single values of the query, so `DISTINCT`, grouping
+  and `UNION` apply to them. A distinct `UNION` whose parts return maps or lists of
+  different structure is refused as a later-phase feature.
+- `multi-valued=error` is checked by a further query for each property that the statistics
+  do not show to be single-valued. `strict=true` implies it.
+- `labels(n)` and `keys(n)` work outside the final `RETURN`, as lists that `spk:collect`
+  builds.
+- The TCK harness gives a reifier only to the relationships that need one (§12).
+- Replicas do not follow `cypher.json`.
+
+**Not recorded.** The counts of the TCK run and the measurements of §11 are open under item
+20 of the [roadmap](../ROADMAP-DETAILS.md). The exclusions were first derived by reading the
+scenarios, and a run settles them.
 
 ### Scope changes
 

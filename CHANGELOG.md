@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Read-only openCypher
+
+- Added `GET` and `POST /{ds}/cypher` and `sparkles cypher`, which run read-only openCypher
+  queries over RDF without a mapping or a copy. Relationship properties and parallel
+  relationships come from RDF 1.2 reifiers. The language covers matching, optional matches,
+  aggregation, `WITH`, `UNWIND`, `UNION`, bounded variable-length paths and reachability.
+- Results are JSON with nodes, relationships and paths, or any SPARQL result format.
+  `EXPLAIN`, `PROFILE` and `sparkles cypher --sparql` show the SPARQL query that a Cypher
+  query compiles to.
+- Added per-dataset Cypher settings at `/$/cypher/{ds}` for the namespace, names of IRIs,
+  language preference, properties with several values and path length, and
+  `serve --cypher-max-path-length`.
+- Write clauses and unsupported features fail before any data is read, with the code
+  `cypher-unsupported`.
+- Added `mise run test:tck`, which runs the read scenarios of the openCypher TCK.
+
 ### Identity provider outages
 
 - Keys of an OpenID Connect provider or a Cloudflare Access team now verify tokens for at

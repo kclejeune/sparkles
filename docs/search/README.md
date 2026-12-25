@@ -167,6 +167,6 @@ LIMIT 10
 | GeoSPARQL | Complete | Spatial joins, k-NN, and shift grids; omits GML solids, 3D, and exact curves. |
 
 - **Text and vector tradeoffs:** Thai ICU segmentation can differ from Java's dictionary. Large common offsets can erase differences in half precision, falling back to `f32`.
-- **Path and algorithm bounds:** unbounded multi-target paths and cycle-closing Yen spurs run one-sided, weight ratios above 2^28 can hide ties, and weighted betweenness needs finite positive weights. Sparkles omits openCypher. Node.js and the JVM have no projection export call ([item 1794](../ROADMAP-DETAILS.md#tier-5-backlog)).
+- **Path and algorithm bounds:** unbounded multi-target paths and cycle-closing Yen spurs run one-sided, weight ratios above 2^28 can hide ties, and weighted betweenness needs finite positive weights. Node.js and the JVM have no projection export call ([item 1794](../ROADMAP-DETAILS.md#tier-5-backlog)).
 - **Spatial limits:** `geo-epsg` covers part of EPSG. Sparkles omits intersection-splitting line unions and [Jena-compatible geometry mode](../COMPARISON.md#geosparql).
 - **References:** [CLI reference](../reference/cli.md), [HTTP API](../reference/http-api.md), [environment variables](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), and [architecture](../ARCHITECTURE.md#derived-data-search-schema-and-inference).

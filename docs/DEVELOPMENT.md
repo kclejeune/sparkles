@@ -67,6 +67,7 @@ between commits without a migration path.
 | `crates/sparkles-owl` | OWL 2 RDF graph reverse mapping, EL/QL/RL/DL profile checks and concurrent EL, Horn-SHIQ and bounded DL classification | jena-ontapi |
 | `crates/sparkles-backup` | Incremental, deduplicated backup repositories on filesystem or S3 (with optional encryption) | Fuseki `/$/backup` |
 | `crates/sparkles-graphql` | GraphQL-to-SPARQL compiler and generated mutations | — |
+| `crates/sparkles-cypher` | Read-only openCypher parser, compiler to SPARQL algebra and result shaper | — |
 | `crates/sparkles-fmt`, `crates/sparkles-fmt-wasm` | Formatter, linter and WebAssembly browser module | — |
 | `crates/sparkles-embed`, `crates/sparkles-modelstore` | Local embedding runtime and managed model-file storage | — |
 | `crates/sparkles-office`, `crates/sparkles-memory-import` | Office document conversion and coding-agent memory/transcript importers | — |
@@ -2063,7 +2064,7 @@ upstream and independent workspace crates that do not depend on `sparkles-core`
 `sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import`,
 `sparkles-client`, `sparkles-openapi` and `sparkles-lsp`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
 overlays and compiles `sparkles-core`, its satellite crates (`sparkles-mapping`,
-`sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`,
+`sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`, `sparkles-cypher`,
 `sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the `sparkles` facade while
 keeping `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` stubbed. The fourth
 derivation (`sparkles-cli`) overlays `crates/sparkles-runtime`, `crates/sparkles-http`, `crates/sparkles-mcp`, `crates/sparkles-assist`

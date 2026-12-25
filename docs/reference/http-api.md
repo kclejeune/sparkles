@@ -43,12 +43,14 @@ Conditional writes honor `If-Match` and `If-None-Match`.
 | `/{ds}/explain` | `GET`, `POST` | `read` | Logical and physical query plan (with optional stats). |
 | `/{ds}/queries/{name}` | `GET`, `POST` | `read` | Stored parameterized SPARQL query. |
 | `/{ds}/graphql`, `/{ds}/graphql/schema` | `GET`, `POST` | `read` (mutations: `write`) | GraphQL query, mutation or schema. |
+| `/{ds}/cypher` | `GET`, `POST` | `read` | Read-only openCypher query. Settings are at `/$/cypher/{ds}`. |
 | `/{ds}/live` | `GET` | `read` | Stream incremental live-query or view updates. |
 | `/{ds}/prefixes` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `write` | Manage namespace prefixes. |
 
 See [SPARQL protocol](../API.md#per-dataset-sparql-protocol-fuseki-compatible),
 [stored queries](../API.md#stored-queries),
-[incremental views](../API.md#incremental-views) and [GraphQL](../API.md#graphql) for
+[incremental views](../API.md#incremental-views), [GraphQL](../API.md#graphql) and
+[Cypher](../API.md#cypher) for
 media types, parameters and response bodies.
 
 ## Server health, admin, and dataset lifecycle

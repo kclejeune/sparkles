@@ -6,7 +6,7 @@ description: Compare labeled property graphs such as Neo4j with RDF 1.2 in Spark
 
 Labeled property graphs (LPGs) such as Neo4j store nodes and directed edges with inline
 key-value properties and query them with Cypher or GQL. Sparkles stores RDF 1.2 graphs queried
-with SPARQL, adding global IRI identity, OWL 2 reasoning, SHACL validation and branches. No
+with SPARQL and a read-only openCypher subset, adding global IRI identity, OWL 2 reasoning, SHACL validation and branches. No
 published benchmarks compare Sparkles against Neo4j; see [Benchmarks](../BENCHMARKS.md) for
 Sparkles' path search and graph algorithm timings.
 
@@ -47,9 +47,18 @@ flowchart TD
 See [comparison with tables and property graphs](../learn/rdf-graphs.md#comparison-with-tables-and-property-graphs)
 for worked examples of nodes, edge annotations and named graphs.
 
+## Running Cypher
+
+Sparkles runs read-only openCypher queries over the RDF data at
+[`/{ds}/cypher`](../API.md#cypher) and with [`sparkles cypher`](../USAGE.md#cypher). Edge
+properties come from RDF 1.2 reifiers, so claim nodes appear as ordinary nodes. Changes to
+the data use SPARQL Update, and Neo4j's drivers cannot connect.
+
 ## Translating Cypher to SPARQL
 
-Sparkles does not execute openCypher. Node-edge match patterns rewrite to SPARQL triple patterns:
+Queries that Sparkles does not run as Cypher, and queries that need SPARQL features, can be
+rewritten by hand. The option `sparkles cypher --sparql` prints the SPARQL form of a query as
+a start. Node-edge match patterns rewrite to SPARQL triple patterns:
 
 ```cypher
 MATCH (p:Person)-[:WORKS_AT]->(o:Organization)

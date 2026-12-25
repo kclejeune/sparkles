@@ -47,7 +47,8 @@ the benchmark's larger datasets. Path searches without a predicate scan every tr
 specify predicates whenever possible; weighted betweenness requires finite positive
 weights, and path weights lose exact tie precision above a 2^28 ratio.
 
-Sparkles omits openCypher and standalone Datalog queries. See the
+[openCypher](../API.md#cypher) queries cannot call the algorithms, and Sparkles omits
+standalone Datalog queries. See the
 [path search](../API.md#path-search) and [graph algorithm](../API.md#graph-algorithms)
 references, [known limitations](../guides-limitations.md#search-and-ai) and the
 [graph benchmarks](../benchmarks/graph/RESULTS.md).

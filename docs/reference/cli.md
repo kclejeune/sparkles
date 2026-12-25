@@ -147,6 +147,7 @@ keeps running on the server.
 | `views` | Manage incremental materialized views and their output graphs. | `--loc` or `--server --dataset`, `--as-graph`, `--graph`, `--declassify`, `--drop-graph`. | Local lock or HTTP. |
 | `analysis` | Maintained analyses (`define`, `run`, `status`, `results`, `reconcile`). | `--loc` or `--server --dataset`; `--graph`, `--predicate`, `--plan FILE`, `--wait SECONDS`, `--format text\|json`. | Local lock or HTTP. |
 | `graphql` | Run GraphQL or manage schema (`run`, `schema`). | `--loc PATH`. | `schema get`/`versions` read-only; others lock. |
+| `cypher` | Run a read-only openCypher query or print its SPARQL form. | `--loc` or `--server --dataset`; `--file`, `--param NAME=JSON`, `--results`, `--sparql`, `--at`. | Read-only or HTTP. |
 | `describe-settings` | Show or set DESCRIBE mode (`cbd`, `scbd`, `outgoing`). | `--loc` or `--server --dataset`. | Local lock or HTTP. |
 | `source` | Browse, register and load checksum-pinned sources. | `--server URL`, `--dataset NAME`. | Remote HTTP. |
 | `csv` | Convert CSV/TSV (`convert`) or emit CSVW (`mapping`). | Input file(s), `--base`, `--key`, `--format nt\|nq\|ttl`. | Read-only; no lock. |

@@ -34,7 +34,7 @@ irreplaceable data outside Sparkles.
 |---|---|
 | Server administration | [Fuseki clients](#fuseki-and-jena-clients), [migration](#migrating-from-fuseki), [triple protections](#hiding-some-triples-from-some-users), [outbound requests](#outbound-requests-service-and-load), [memory and caches](#memory-and-caches), [notifications](#sending-notifications) and [durable jobs](#running-durable-jobs). |
 | Data tools | [CLI commands](#command-line-tools), [CSV and TSV](#loading-csv-and-tsv), [RDF mappings](#mappings-r2rml-rml-and-yarrrml), [catalog sources](#resource-catalog-commands), [file tools](#file-tools), [formatting](#formatting), [linting](#linting) and [exit status](#cli-exit-status). |
-| Query interfaces | [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql) and [linked data](#publishing-linked-data). |
+| Query interfaces | [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql), [Cypher](#cypher) and [linked data](#publishing-linked-data). |
 | Storage | [Exports](#export-and-clone-a-database), [compaction](#automatic-compaction), [replication](#replication), [backups](#backup-repositories), [encryption](#encrypted-repositories), [integrity](#checking-a-database) and [migration](#upgrading-databases). |
 | Graph analysis | [Paths](#finding-paths), [algorithms](#graph-algorithms), [embeddings on write](#embeddings-computed-on-write) and [local models](#local-embedding-models). |
 | Explore | [Overview](#the-explore-overview), [map](#arcs-on-the-map), [facets](#facets-and-use-in-query), [embedding map](#the-embedding-map), [patterns](#the-pattern-pane), [lenses](#lenses-on-the-graph), [validation](#the-validation-overlay), [editing forms](#editing-forms) and [time slider](#the-time-slider). |
@@ -971,7 +971,8 @@ for the write path.
 
 `sparkles serve --help` lists the other options. They include `--read-only`,
 `--union-default-graph`, `--auto-reason`, `--auth-config`, `--unix-socket`,
-`--map-style-url`, the GraphQL limits ([GraphQL](#graphql)), the `--mcp-*` options
+`--map-style-url`, the GraphQL limits ([GraphQL](#graphql)), `--cypher-max-path-length`
+([Cypher](#cypher)), the `--mcp-*` options
 ([MCP over HTTP](#over-http)), response compression (`--http-compression`), the remote
 JSON-LD contexts that requests may name (`--jsonld-context IRI=FILE`,
 [JSON-LD forms](API.md#json-ld-forms)) and the schema limits.
@@ -2483,6 +2484,42 @@ written and the refusals.
 
 The web UI's [GraphQL page](visualization/explore-and-query.md#graphql-page) runs queries
 and mutations, shows the generated schema, and drafts, edits and installs configurations.
+
+### Cypher
+
+`sparkles cypher` runs read-only openCypher queries on the same data as SPARQL, without a
+mapping or a copy. Nodes are resources, labels are their `rdf:type` classes, properties
+are literal values, and relationships are triples between resources, whose properties come
+from RDF 1.2 reifiers.
+
+```sh
+sparkles cypher --loc db 'MATCH (p:Person)-[:knows]->(f) RETURN p.name, f.name ORDER BY p.name'
+sparkles cypher --loc db --param min=30 --results json 'MATCH (p:Person) WHERE p.age > $min RETURN p'
+sparkles cypher --loc db --file query.cypher --at commit:12
+sparkles cypher --loc db --sparql 'MATCH (p:Person) RETURN count(p)'
+sparkles cypher --server http://localhost:3030 --dataset books 'MATCH (b:Book) RETURN b.title LIMIT 5'
+```
+
+A bare name such as `Person` stands for the one class or predicate in use with that local
+name. `PREFIX` lines and names such as `ex::Person` select an IRI exactly. `--results`
+takes `tsv` (the default), `csv`, `json`, `srj`, `xml` and `sparkles`, and `json` returns
+nodes and relationships with their properties. `--sparql` prints the SPARQL query that a
+Cypher query compiles to. Notifications, such as a name that nothing in the data has, go
+to standard error.
+
+On a server, `POST /{ds}/cypher` runs a query, and `PUT /$/cypher/{ds}` sets the dataset's
+namespace, its names for IRIs, its language preference and its limit on path length:
+
+```sh
+curl -X PUT 'localhost:3030/$/cypher/books' -H 'Content-Type: application/json' \
+  -d '{"namespace": "http://example.org/", "languages": ["en"]}'
+curl localhost:3030/books/cypher -H 'Content-Type: application/json' \
+  -d '{"query": "MATCH (b:Book {title: $t}) RETURN b", "parameters": {"t": "Emma"}}'
+```
+
+A variable-length pattern can have an upper bound of up to `serve
+--cypher-max-path-length` (default 10). [API.md](API.md#cypher) describes the
+property-graph view, the supported language, the formats and the errors.
 
 ### Loading CSV and TSV
 
