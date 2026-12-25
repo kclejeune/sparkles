@@ -80,9 +80,10 @@ impl Roots {
     }
 
     /// [`Self::claude_project_dir`], and whether the search read every directory it
-    /// looked in. A directory it could not read, or that holds more transcripts than the
-    /// search reads, may be the project's, so a search that
-    /// found none without reading everything does not show that the project has none.
+    /// looked in. A directory it could not read, that holds more transcripts than the
+    /// search reads, or with a transcript that names no `cwd` in the lines it reads, may
+    /// be the project's. A search that found none and passed over such a directory does
+    /// not show that the project has none.
     pub fn find_claude_project_dir(&self, p: &Project) -> (Option<PathBuf>, bool) {
         let projects = self.claude.join("projects");
         let mut complete = true;
@@ -156,13 +157,16 @@ impl Roots {
     }
 }
 
-/// The `cwd` of the first lines of a transcript, `None` when they name none, or the
-/// error that kept the transcript from being read, which leaves open whether it names
-/// the project.
+/// The lines of a transcript read for its `cwd`.
+const TRANSCRIPT_LINES: usize = 20;
+
+/// The `cwd` of the first lines of a transcript, `None` when the whole transcript names
+/// none, or an error when it could not be read or goes on after those lines, which
+/// leaves open whether it names the project.
 fn transcript_cwd(p: &Path) -> std::io::Result<Option<String>> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(p)?;
-    for line in std::io::BufReader::new(f).lines().take(20) {
+    use std::io::{BufRead, Read};
+    let mut r = std::io::BufReader::new(std::fs::File::open(p)?);
+    for line in r.by_ref().lines().take(TRANSCRIPT_LINES) {
         let line = line?;
         if let Some(i) = line.find("\"cwd\":\"") {
             let rest = &line[i + 7..];
@@ -172,7 +176,13 @@ fn transcript_cwd(p: &Path) -> std::io::Result<Option<String>> {
             return Ok(Some(rest[..end].replace("\\\\", "\\")));
         }
     }
-    Ok(None)
+    if r.fill_buf()?.is_empty() {
+        Ok(None)
+    } else {
+        Err(std::io::Error::other(
+            "the first lines of the transcript name no cwd",
+        ))
+    }
 }
 
 /// What to scan.
@@ -2044,6 +2054,13 @@ mod tests {
         }
         assert_eq!(roots.find_claude_project_dir(&p), (None, true));
         write(&renamed.join("50.jsonl"), "{\"cwd\":\"/other\"}\n");
+        assert_eq!(roots.find_claude_project_dir(&p), (None, false));
+        // a transcript that names the project after the lines that are read
+        std::fs::remove_dir_all(&renamed).unwrap();
+        let head = "{\"type\":\"summary\"}\n".repeat(20);
+        write(&t, &head);
+        assert_eq!(roots.find_claude_project_dir(&p), (None, true));
+        write(&t, &format!("{head}{{\"cwd\":{cwd}}}\n"));
         assert_eq!(roots.find_claude_project_dir(&p), (None, false));
     }
 
