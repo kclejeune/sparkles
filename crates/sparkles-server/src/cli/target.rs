@@ -342,6 +342,7 @@ impl clap::FromArgMatches for CheckTargets {
                 | "memory"
                 | "graphrag"
                 | "views"
+                | "analysis"
                 | "describe-settings"
                 | "quota"
                 | "compaction"

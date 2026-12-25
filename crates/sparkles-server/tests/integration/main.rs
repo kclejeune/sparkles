@@ -5,6 +5,7 @@ mod cli_update_support;
 #[path = "../common/mod.rs"]
 mod common;
 
+mod cli_analysis;
 #[cfg(feature = "auth")]
 mod cli_auth;
 #[cfg(feature = "backup")]

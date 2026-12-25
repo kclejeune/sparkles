@@ -1,6 +1,7 @@
 //! Subcommand modules for the `sparkles` CLI.
 
 pub mod algo;
+pub mod analysis;
 pub mod backup;
 pub mod branch;
 pub mod check;

@@ -457,6 +457,8 @@ pub(crate) enum Cmd {
     Compaction(commands::compaction::CompactionArgs),
     /// Manage incremental views, on a local database or on a server
     Views(commands::views::ViewsArgs),
+    /// Define, run and inspect maintained analyses, on a local database or on a server
+    Analysis(commands::analysis::AnalysisArgs),
     /// Ask a server whether it is ready (GET /$/ready), over HTTPS or HTTP: exit status 0
     /// when it answers 200. The container image's health check runs it.
     #[cfg(feature = "auth")]

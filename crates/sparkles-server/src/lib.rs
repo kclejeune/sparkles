@@ -392,6 +392,7 @@ fn run_command(
         Cmd::Source(args) => commands::resources::run(args),
         Cmd::Compaction(args) => commands::compaction::run(args, opts),
         Cmd::Views(args) => commands::views::run(args, opts),
+        Cmd::Analysis(args) => commands::analysis::run(args, opts),
         #[cfg(feature = "auth")]
         Cmd::Ping(args) => commands::ping::run(args),
         Cmd::DescribeSettings(args) => commands::describe::run(args, opts),

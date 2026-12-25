@@ -7,8 +7,8 @@
 use super::ledger::{self, Ledger, Run, now_ms};
 use super::ops::Staging;
 use super::{
-    Caller, Claimed, Definition, DeliveryInput, Jobs, KIND_ANALYSIS, Publication, Published,
-    Submission, Submitted, canonical_json, digest_hex,
+    Caller, Claimed, Definition, DeliveryInput, Failure, Jobs, KIND_ANALYSIS, Publication,
+    Published, Submission, Submitted, canonical_json, digest_hex,
 };
 use crate::access::Preparation;
 use crate::history::{At, HistoryOptions};
@@ -709,6 +709,50 @@ impl Jobs {
             &super::DeliveryReadAccess::All,
             |_| authorize_now(),
         )
+    }
+
+    /// Compute and publish a claimed analysis within `limit`, or record why the attempt
+    /// failed and return that error. `authorize_now` runs right before the publication
+    /// commits. An error of the call itself means that the attempt's end was not recorded.
+    pub fn evaluate_analysis_with_fence<G>(
+        &self,
+        claim: &Claimed,
+        caller: &Caller,
+        limit: Duration,
+        authorize_now: impl Fn() -> Result<G>,
+    ) -> Result<Option<Error>> {
+        let mut control = Control::none();
+        control.deadline = Some(Instant::now() + limit);
+        let Err(error) = self
+            .compute_analysis(claim, caller, &control)
+            .and_then(|candidate| {
+                self.publish_analysis_with_fence(
+                    claim,
+                    Uuid::new_v4(),
+                    &candidate,
+                    caller,
+                    authorize_now,
+                )
+            })
+        else {
+            return Ok(None);
+        };
+        // A committed operation survives a lost acknowledgement. The
+        // now-fenced attempt cannot fail or overwrite that publication.
+        let failure = Failure {
+            transient: matches!(
+                error,
+                Error::WriterBusy | Error::Cancelled | Error::Timeout | Error::Io(_)
+            ),
+            reason: match &error {
+                Error::Conflict(message) if message == LOST_PIN => LOST_PIN,
+                _ => "analysis recomputation or publication refused",
+            }
+            .into(),
+            retry_after_ms: None,
+        };
+        self.fail(claim.run, &claim.token, &failure, None, caller)?;
+        Ok(Some(error))
     }
 
     pub(super) fn stage_assessment(

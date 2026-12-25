@@ -2,12 +2,11 @@
 //! A single bounded worker processes one generation per definition per pass.
 
 use super::{
-    AppState, Caller, Endpoint, Failure, Level, Uuid, authority_hold, caller, durable_principal,
-    ready, ticker,
+    AppState, Caller, Endpoint, Level, authority_hold, caller, durable_principal, ready, ticker,
 };
-use sparkles::jobs::{Jobs, KIND_ANALYSIS, analysis::LOST_PIN};
+use sparkles::jobs::{Jobs, KIND_ANALYSIS};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn principal(st: &AppState, dataset: &str, id: &str) -> Option<Caller> {
     let p = durable_principal(st, id)?;
@@ -81,33 +80,8 @@ fn dispatch(
     else {
         return Ok(());
     };
-    let mut control = sparkles::task::Control::none();
-    control.deadline = Some(Instant::now() + Duration::from_millis((def.lease_ms / 2).min(30_000)));
-    let outcome = jobs
-        .compute_analysis(&c, &owner, &control)
-        .and_then(|candidate| {
-            jobs.publish_analysis_with_fence(&c, Uuid::new_v4(), &candidate, &owner, fence)
-        });
-    if let Err(error) = outcome {
-        // A committed operation survives a lost acknowledgement. The
-        // now-fenced attempt cannot fail or overwrite that publication.
-        let failure = Failure {
-            transient: matches!(
-                error,
-                sparkles::Error::WriterBusy
-                    | sparkles::Error::Cancelled
-                    | sparkles::Error::Timeout
-                    | sparkles::Error::Io(_)
-            ),
-            reason: match &error {
-                sparkles::Error::Conflict(message) if message == LOST_PIN => LOST_PIN,
-                _ => "analysis recomputation or publication refused",
-            }
-            .into(),
-            retry_after_ms: None,
-        };
-        jobs.fail(c.run, &c.token, &failure, None, &owner)?;
-    }
+    let limit = Duration::from_millis((def.lease_ms / 2).min(30_000));
+    jobs.evaluate_analysis_with_fence(&c, &owner, limit, fence)?;
     Ok(())
 }
 
