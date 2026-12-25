@@ -886,6 +886,24 @@ mod compaction {
     }
 
     #[test]
+    fn a_property_index_that_is_an_iri_is_compacted() {
+        for index in ["http://v.test/kind", "v:kind"] {
+            // the IRI is a term of its own, and has a shorter one
+            let context = json!({
+                "@vocab": "http://v.test/",
+                "v": "http://v.test/",
+                "states": {"@container": "@index", "@index": index},
+                (index): {},
+                "k": "http://v.test/kind"
+            });
+            let input = json!({"@context": context, "states": {"x": {"object": 1}}});
+            let long = expanded(input.clone());
+            let result = compact(&long, &context, &options()).unwrap();
+            assert_eq!(result, input, "{index}");
+        }
+    }
+
+    #[test]
     fn iris_are_relative_to_the_base() {
         let input = json!([{"@id": "http://b.test/x", "http://p.test/": [{"@value": 1}]}]);
         let relative = Options {
