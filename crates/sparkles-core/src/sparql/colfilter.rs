@@ -11,13 +11,19 @@
 //! Mixed chunks use a bit mask per 64 rows. The kernels only inspect raw bits, so
 //! even ill-typed operands are safe to evaluate speculatively. Scalar evaluation
 //! replaces the entire expression result on exceptional rows before publication.
+//!
+//! Term ids also decide some comparisons of stored terms. Two terms of which one is an
+//! IRI or a blank node are equal when their ids are, and the vocabulary keeps its IRIs
+//! after its literals, so an id says whether its term is an IRI. A string is equal only
+//! to itself, so a FILTER that keeps the rows equal to a constant string compares ids.
+//! [`decided`] answers such conjuncts before any other conjunct reads a term.
 
 use super::ctx::{Charge, Ctx};
 use super::exec::PAR_THRESHOLD;
 use super::expr::{CmpOp, Expr, Row, ebv};
 use super::table::{Table, VarId};
 use super::value::Value;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{Id, PAYLOAD_BITS, PAYLOAD_MASK, TAG_BITS, Tag};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -127,8 +133,8 @@ enum ColReq {
     Int,
     /// Inline `Tag::Bool` (`xsd:boolean`).
     Bool,
-    /// Inline `Tag::BNode`.
-    BNode,
+    /// A blank node, or a base-vocabulary IRI, whose raw id is at least `first_iri`.
+    Atomic { first_iri: u64 },
     /// Inline `Tag::Double` (`xsd:double`) with no `NaN` and no `-0.0`.
     CleanDouble,
     /// Inline `Tag::DateTime` or `Tag::Date` with exact packed timezone bits `tz`.
@@ -153,7 +159,11 @@ impl ColReq {
             Self::NonUndef => (id.0 >> PAYLOAD_BITS) >= 2,
             Self::Int => (id.0 & TAG_MASK) == ((Tag::Int as u64) << PAYLOAD_BITS),
             Self::Bool => (id.0 & TAG_MASK) == ((Tag::Bool as u64) << PAYLOAD_BITS),
-            Self::BNode => (id.0 & TAG_MASK) == ((Tag::BNode as u64) << PAYLOAD_BITS),
+            Self::Atomic { first_iri } => {
+                (id.0 & TAG_MASK) == ((Tag::BNode as u64) << PAYLOAD_BITS)
+                    || (id.0 >= first_iri
+                        && (id.0 & TAG_MASK) == ((Tag::Vocab as u64) << PAYLOAD_BITS))
+            }
             Self::CleanDouble => is_clean_double(id),
             Self::CalendarTz { tag, tz } => {
                 (id.0 & DT_TAG_TZ_MASK) == (((tag as u64) << PAYLOAD_BITS) | (tz & DT_TZ_MASK))
@@ -167,7 +177,7 @@ impl ColReq {
             Self::NonUndef => chunk_all_non_undef(ids),
             Self::Int => chunk_all_tag(ids, Tag::Int),
             Self::Bool => chunk_all_tag(ids, Tag::Bool),
-            Self::BNode => chunk_all_tag(ids, Tag::BNode),
+            Self::Atomic { .. } => ids.iter().fold(true, |all, &id| all & self.matches_id(id)),
             Self::CleanDouble => chunk_all_clean_double(ids),
             Self::CalendarTz { tag, tz } => chunk_all_calendar_tz(ids, tag, tz),
         }
@@ -307,6 +317,8 @@ enum ConstVal {
     DateTime(Id),
     Date(Id),
     AtomicId(Id),
+    /// An `xsd:string` literal.
+    StringId(Id),
 }
 
 #[inline(always)]
@@ -491,6 +503,29 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    /// The requirement of a column whose sampled bound values are all blank nodes or
+    /// base-vocabulary IRIs.
+    fn sample_atomic(&self, col: usize) -> Option<ColReq> {
+        let vocab = &self.ctx.snap.generation.vocab;
+        let first_iri = vocab
+            .id_at(crate::vocab::VocabRank(vocab.first_iri()))
+            .map_or(u64::MAX, |id| id.0);
+        let req = ColReq::Atomic { first_iri };
+        let slice = &self.table.cols[col];
+        let last = slice.len().checked_sub(1)?;
+        let mut bound = 0;
+        for id in [slice[0], slice[last / 2], slice[last]] {
+            if id.is_undef() {
+                continue;
+            }
+            if !req.matches_id(id) {
+                return None;
+            }
+            bound += 1;
+        }
+        (bound > 0).then_some(req)
+    }
+
     fn extract_const(&self, e: &Expr, depth: usize) -> Option<ConstVal> {
         if depth > MAX_DEPTH {
             return None;
@@ -525,6 +560,7 @@ impl<'a> Compiler<'a> {
                     is_clean_double_f64(f).then_some(ConstVal::Double(f))
                 }
                 Value::Bool(b) => Some(ConstVal::Bool(*b)),
+                Value::Str(_) => self.extract_const_id(e).map(ConstVal::StringId),
                 _ => None,
             },
             Expr::Neg(inner) => {
@@ -803,12 +839,40 @@ impl<'a> Compiler<'a> {
                     negated: op == RelOp::Ne,
                 })
             }
-            ConstVal::AtomicId(_) => None,
+            // The filter keeps a row only when its value is this string, and no other
+            // term has that value. A value whose comparison is an error drops the row as
+            // an unequal one does, so no value needs a test. `!=` keeps a row unless the
+            // comparison is an error, which only the datatype of the value tells.
+            ConstVal::StringId(rhs) if op == RelOp::Eq => Some(Atom::IdEqConst {
+                col,
+                rhs,
+                negated: false,
+            }),
+            ConstVal::AtomicId(_) | ConstVal::StringId(_) => None,
         }
     }
 
     fn compile_col_col_rel(&mut self, left: usize, right: usize, op: RelOp) -> Option<Atom> {
-        let tag = self.sample_inline_tag(left)?;
+        let Some(tag) = self
+            .sample_inline_tag(left)
+            .filter(|tag| *tag != Tag::BNode)
+        else {
+            if !matches!(op, RelOp::Eq | RelOp::Ne) {
+                return None;
+            }
+            // Terms are equal by their ids once either is an IRI or a blank node.
+            let (left_req, right_req) = match self.sample_atomic(left) {
+                Some(req) => (req, ColReq::NonUndef),
+                None => (ColReq::NonUndef, self.sample_atomic(right)?),
+            };
+            self.require_col(left, left_req)?;
+            self.require_col(right, right_req)?;
+            return Some(Atom::IdEqCol {
+                left,
+                right,
+                negated: op == RelOp::Ne,
+            });
+        };
         match tag {
             Tag::Int => {
                 self.require_col(left, ColReq::Int)?;
@@ -828,15 +892,6 @@ impl<'a> Compiler<'a> {
             Tag::DateTime | Tag::Date => {
                 self.require_pair_calendar(left, right, tag)?;
                 Some(Atom::CalendarCmpCol { left, right, op })
-            }
-            Tag::BNode if matches!(op, RelOp::Eq | RelOp::Ne) => {
-                self.require_col(left, ColReq::BNode)?;
-                self.require_col(right, ColReq::BNode)?;
-                Some(Atom::IdEqCol {
-                    left,
-                    right,
-                    negated: op == RelOp::Ne,
-                })
             }
             _ => None,
         }
@@ -1080,12 +1135,26 @@ impl CompiledFilter {
     /// Quick O(1) probe on up to 16 evenly-spaced rows so predominantly non-matching
     /// (e.g. vocabulary string) tables bail out immediately without entering the kernel.
     fn probe_matches(&self, t: &Table) -> bool {
-        if self.col_reqs.is_empty() && self.pair_reqs.is_empty() {
+        let n = t.len();
+        let (hits, samples) = self.probe(t);
+        if samples == 0 {
             return true;
         }
+        // For large tables (> PAR_THRESHOLD), require strong homogeneity (>= 75%) so
+        // heavily mixed vocabulary/inline tables keep `decode_for` in `filter_mask`.
+        if n > PAR_THRESHOLD {
+            hits * 4 >= samples * 3
+        } else {
+            hits > 0
+        }
+    }
+
+    /// How many of the evenly-spaced sample rows meet the preconditions, and how many
+    /// were sampled: none of an empty table or without preconditions.
+    fn probe(&self, t: &Table) -> (usize, usize) {
         let n = t.len();
-        if n == 0 {
-            return true;
+        if n == 0 || (self.col_reqs.is_empty() && self.pair_reqs.is_empty()) {
+            return (0, 0);
         }
         let samples = n.min(16);
         let mut hits = 0usize;
@@ -1100,13 +1169,7 @@ impl CompiledFilter {
                 hits += 1;
             }
         }
-        // For large tables (> PAR_THRESHOLD), require strong homogeneity (>= 75%) so
-        // heavily mixed vocabulary/inline tables keep `decode_for` in `filter_mask`.
-        if n > PAR_THRESHOLD {
-            hits * 4 >= samples * 3
-        } else {
-            hits > 0
-        }
+        (hits, samples)
     }
 
     #[inline]
@@ -1601,6 +1664,95 @@ impl CompiledFilter {
         }
         eval_plan_set(&self.plan, cols, start, out);
         exceptions
+    }
+}
+
+/// Most conjuncts of one filter that [`decided`] tries.
+const MAX_DECIDED: usize = 16;
+
+/// The conjuncts of `exprs` that the raw ids of `t` decide on every row: the mask of the
+/// rows that pass them all, and the other conjuncts, which then read the terms of those
+/// rows only. `None` when there is no such conjunct or the table is small. A conjunct
+/// with one exceptional row is left whole to the general filter, which reads each
+/// distinct term once. The masks are optional memory, and a budget without room for
+/// them leaves the filter as it was.
+pub(super) fn decided(
+    ctx: &Ctx,
+    t: &Table,
+    exprs: &[Expr],
+) -> Result<Option<(Vec<bool>, Vec<Expr>)>> {
+    // An application callback in a conjunct must run in the conjunction's order, on the
+    // rows the generic filter gives it (spec P03 section 4).
+    if !ctx.opt.expr_cache || ctx.calls_extensions || t.len() < super::exprcache::MIN_ROWS {
+        return Ok(None);
+    }
+    // The conjuncts in their order, from a stack that a long chain does not outgrow.
+    let mut conj = Vec::new();
+    let mut stack: Vec<&Expr> = exprs.iter().rev().take(MAX_DECIDED + 1).collect();
+    while let Some(e) = stack.pop() {
+        if conj.len() + stack.len() >= MAX_DECIDED {
+            return Ok(None);
+        }
+        match e {
+            Expr::And(a, b) => stack.extend([&**b, &**a]),
+            _ => conj.push(e),
+        }
+    }
+    let Some(_masks) = ctx.try_charge_optional(t.len() as u64 * 2) else {
+        return Ok(None);
+    };
+    let mut keep: Option<Vec<bool>> = None;
+    let mut rest = Vec::new();
+    let mut mask = Vec::new();
+    for e in conj {
+        if !exact_mask(ctx, t, e, &mut mask)? {
+            rest.push(e);
+            continue;
+        }
+        match &mut keep {
+            None => keep = Some(std::mem::take(&mut mask)),
+            Some(keep) => keep.iter_mut().zip(&mask).for_each(|(k, m)| *k &= *m),
+        }
+    }
+    Ok(keep.map(|keep| (keep, rest.into_iter().cloned().collect())))
+}
+
+/// Evaluate `e` into `mask` when every row of `t` meets its preconditions, and say
+/// whether it was. The first chunk with an exceptional row ends the attempt.
+fn exact_mask(ctx: &Ctx, t: &Table, e: &Expr, mask: &mut Vec<bool>) -> Result<bool> {
+    let Some(compiled) = compile(ctx, t, std::slice::from_ref(e))? else {
+        return Ok(false);
+    };
+    let (hits, samples) = compiled.probe(t);
+    if hits < samples {
+        return Ok(false);
+    }
+    mask.clear();
+    mask.resize(t.len(), false);
+    let chunk = |start: usize, out: &mut [bool]| -> std::result::Result<(), Option<Error>> {
+        ctx.check().map_err(Some)?;
+        if !compiled.chunk_is_homogeneous(&t.cols, start, start + out.len()) {
+            return Err(None);
+        }
+        eval_plan_set(&compiled.plan, &t.cols, start, out);
+        Ok(())
+    };
+    let piece = |start: usize, out: &mut [bool]| {
+        out.chunks_mut(CHUNK_LEN)
+            .enumerate()
+            .try_for_each(|(i, out)| chunk(start + i * CHUNK_LEN, out))
+    };
+    let done = if t.len() > PAR_THRESHOLD {
+        mask.par_chunks_mut(PAR_CHUNK_LEN)
+            .enumerate()
+            .try_for_each(|(i, out)| piece(i * PAR_CHUNK_LEN, out))
+    } else {
+        piece(0, mask)
+    };
+    match done {
+        Ok(()) => Ok(true),
+        Err(None) => Ok(false),
+        Err(Some(error)) => Err(error),
     }
 }
 
@@ -2434,6 +2586,230 @@ mod tests {
             fast,
             super::super::exec::evaluate_mask_scalar(&ctx, &t, &exprs).unwrap()
         );
+    }
+
+    /// A store whose vocabulary holds IRIs, strings, tagged strings, triple terms and
+    /// literals of unknown and ill-typed values, and the ids of those terms.
+    fn stored_terms() -> (Store, Ctx, Vec<Id>, Vec<Id>) {
+        let s = Store::in_memory(StoreOptions::default());
+        s.load_base(&[Source::from_bytes(
+            br#"@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+                ex:a ex:p "a" , "b" , "ab" , "a"@en , "a"@EN , "a"@en--ltr , "a"^^ex:dt , "01"^^xsd:integer ,
+                    "x"^^xsd:integer , <<( ex:a ex:p "a" )>> , <<( ex:a ex:p 1 )>> , ex:b , ex:c , _:b ."#
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        let ctx = Ctx::new(s.snapshot());
+        let mut iris = Vec::new();
+        let mut others = Vec::new();
+        s.snapshot()
+            .for_each_quad(|q| {
+                match s.snapshot().quad_to_terms(q).unwrap().object {
+                    Term::NamedNode(_) | Term::BlankNode(_) => iris.push(q[2]),
+                    _ => others.push(q[2]),
+                }
+                Ok(())
+            })
+            .unwrap();
+        iris.push(ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked(
+            "http://ex.org/a",
+        ))));
+        // the parser may write both cases of a language tag as one term
+        assert!(iris.len() == 4 && others.len() >= 10);
+        others.extend([
+            Id::from_i64(1).unwrap(),
+            Id::from_f64(1.0).unwrap(),
+            Id::from_f64(f64::NAN).unwrap(),
+            Id::from_bool(true),
+            // terms of the query alone
+            ctx.intern_term(&Term::NamedNode(NamedNode::new_unchecked("urn:local"))),
+            ctx.intern_term(&Term::Literal(Literal::new_simple_literal("local"))),
+        ]);
+        (s, ctx, iris, others)
+    }
+
+    /// Conjuncts that ids decide give the scalar answer over every pair of kinds of term,
+    /// and one that some row does not let them decide is left whole.
+    #[test]
+    fn stored_terms_are_compared_by_id_where_ids_decide() {
+        let (_s, ctx, iris, others) = stored_terms();
+        let (vx, vy) = (ctx.var("x"), ctx.var("y"));
+        let rows = 2 * super::super::exprcache::MIN_ROWS;
+        let all: Vec<Id> = iris.iter().chain(&others).copied().collect();
+        let cycle = |ids: &[Id], step: usize| -> Vec<Id> {
+            (0..rows).map(|i| ids[i / step % ids.len()]).collect()
+        };
+        let with_undef = |mut ids: Vec<Id>| {
+            ids[1000] = Id::UNDEF;
+            ids
+        };
+        let atomic = table_from_cols(vec![vx, vy], vec![cycle(&iris, 1), cycle(&all, 4)]);
+        let mixed = table_from_cols(
+            vec![vx, vy],
+            vec![cycle(&all, 1), with_undef(cycle(&all, all.len()))],
+        );
+        let holes = table_from_cols(
+            vec![vx, vy],
+            vec![with_undef(cycle(&iris, 1)), cycle(&iris, 4)],
+        );
+        let decides = |t: &Table, f: &str| -> bool {
+            let exprs = parse_filter(&ctx, f);
+            let expected = super::super::exec::evaluate_mask_scalar(&ctx, t, &exprs).unwrap();
+            assert_matches_scalar(&ctx, t, &exprs, f);
+            match decided(&ctx, t, &exprs).unwrap() {
+                None => false,
+                Some((mut keep, rest)) => {
+                    // the rest decides the rows that are left
+                    if !rest.is_empty() {
+                        let after =
+                            super::super::exec::evaluate_mask_scalar(&ctx, t, &rest).unwrap();
+                        keep.iter_mut().zip(after).for_each(|(k, a)| *k &= a);
+                    }
+                    assert_eq!(keep, expected, "{f}");
+                    true
+                }
+            }
+        };
+        // one side holds IRIs and blank nodes alone, so equality is identity
+        for f in [
+            "?x = ?y",
+            "?x != ?y",
+            "?y = ?x",
+            "!(?y != ?x)",
+            "?x = ex:b || ?y != ?x",
+        ] {
+            assert!(decides(&atomic, f), "{f}");
+        }
+        // a string equals itself alone, and a filter drops errors as it drops rows
+        for f in [
+            "?x = \"a\"",
+            "\"a\" = ?x",
+            "!(!(?x = \"a\"))",
+            "?x IN (\"a\", \"local\", \"absent\")",
+            "?x = \"a\" || ?y = \"b\"",
+            "?x = \"a\" && STRLEN(STR(?y)) > 1",
+        ] {
+            assert!(decides(&mixed, f), "{f}");
+        }
+        // the datatype of a value tells whether these are errors, and two literals or an
+        // unbound value need the general evaluator
+        for f in [
+            "?x != \"a\"",
+            "?x NOT IN (\"a\", \"b\")",
+            "!(?x = \"a\")",
+            "?x = \"a\"@en",
+            "?x = \"a\"^^ex:dt",
+            "?x = <<( ex:a ex:p 1.0 )>>",
+            "?x = ?y",
+            "?x != ?y",
+            "?x < \"b\"",
+            "?x = 1",
+        ] {
+            assert!(!decides(&mixed, f), "{f}");
+        }
+        for f in ["?x = ?y", "?x != ?y", "?x != ex:b"] {
+            assert!(!decides(&holes, f), "{f}");
+        }
+        assert!(decides(&holes, "!BOUND(?x)"));
+    }
+
+    /// Large inputs are decided in parallel, one exceptional row declines the conjunct,
+    /// a budget without room for the masks declines without a failure, and a cancelled
+    /// query stops.
+    #[test]
+    fn decided_conjuncts_split_from_the_rest_at_any_size() {
+        let (_s, ctx) = make_ctx();
+        let (vx, vy) = (ctx.var("x"), ctx.var("y"));
+        for n in [super::super::exprcache::MIN_ROWS, PAR_THRESHOLD + 5000] {
+            let ints = |f: fn(i64) -> i64| -> Vec<Id> {
+                (0..n as i64).map(|i| Id::from_i64(f(i)).unwrap()).collect()
+            };
+            let t = table_from_cols(vec![vx, vy], vec![ints(|i| i), ints(|i| i * 7 % 1000)]);
+            let exprs = parse_filter(&ctx, "?x > ?y && STRLEN(STR(?x)) > 2 && ?y >= 10");
+            let (keep, rest) = decided(&ctx, &t, &exprs).unwrap().unwrap();
+            assert_eq!(rest.len(), 1);
+            let expected: Vec<bool> = (0..n as i64)
+                .map(|i| i > i * 7 % 1000 && i * 7 % 1000 >= 10)
+                .collect();
+            assert_eq!(keep, expected);
+
+            let mut odd = t.clone();
+            odd.cols[1][n - 3] = Id::from_f64(1.0).unwrap();
+            assert!(decided(&ctx, &odd, &exprs).unwrap().is_none());
+            let short = table_from_cols(vec![vx], vec![ints(|i| i)[..1000].to_vec()]);
+            let gt = parse_filter(&ctx, "?x > 10");
+            assert!(decided(&ctx, &short, &gt).unwrap().is_none());
+        }
+        let store = Store::in_memory(StoreOptions::default());
+        let mut tight = Ctx::new(store.snapshot());
+        tight.mem_limit = 1024;
+        let vx = tight.var("x");
+        let t = table_from_cols(vec![vx], vec![vec![Id::from_i64(1).unwrap(); 4096]]);
+        let gt = parse_filter(&tight, "?x > 0");
+        assert!(decided(&tight, &t, &gt).unwrap().is_none());
+        assert!(!tight.has_memory_failure());
+        let vx = ctx.var("x");
+        let t = table_from_cols(vec![vx], vec![vec![Id::from_i64(1).unwrap(); 4096]]);
+        let gt = parse_filter(&ctx, "?x > 0");
+        ctx.cancel.store(true, AtomicOrdering::Relaxed);
+        assert!(matches!(
+            decided(&ctx, &t, &gt),
+            Err(crate::Error::Cancelled)
+        ));
+    }
+
+    /// Whole queries over joined columns agree with the reference evaluator, and with
+    /// execution without optimizations, on terms of every kind and after an update.
+    #[test]
+    fn id_decided_queries_match_the_reference() {
+        use super::super::opt_tests::{same_rows, update};
+        let s = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..3000 {
+            let term = [
+                "\"a\"",
+                "\"a\"@en",
+                "\"b\"",
+                "ex:o1",
+                "7",
+                "\"a\"^^ex:dt",
+                "<<( ex:o1 ex:p \"a\" )>>",
+            ][i % 7];
+            ttl.push_str(&format!(
+                "ex:s{i} ex:v {term} ; ex:n {} ; ex:to ex:o{} ; ex:from ex:o{} .\n",
+                i % 50,
+                i % 11,
+                i % 13
+            ));
+            if i % 3 == 0 {
+                ttl.push_str(&format!("ex:s{i} ex:w ex:o{} .\n", i % 5));
+            }
+        }
+        s.load_base(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        for round in 0..2 {
+            for text in [
+                "SELECT ?s ?v WHERE { ?s ex:n ?n ; ex:v ?v FILTER(?v = \"a\" && ?n < 40) }",
+                "SELECT ?s ?v WHERE { ?s ex:n ?n ; ex:v ?v FILTER(?v != \"a\") }",
+                "SELECT ?s WHERE { ?s ex:to ?a ; ex:from ?b FILTER(?a != ?b) }",
+                "SELECT ?s WHERE { ?s ex:to ?a ; ex:from ?b ; ex:v ?v FILTER(?a = ?b && CONTAINS(STR(?v), \"a\")) }",
+                "SELECT ?s WHERE { ?s ex:to ?a ; ex:v ?v FILTER(?a = ?v) }",
+                "SELECT ?s ?w WHERE { ?s ex:to ?a OPTIONAL { ?s ex:w ?w } FILTER(?a != ?w) }",
+            ] {
+                assert!(!same_rows(&s, text).is_empty(), "round {round}: {text}");
+            }
+            update(
+                &s,
+                "INSERT DATA { ex:new ex:n 3 ; ex:v \"a\" ; ex:to ex:fresh ; ex:from ex:fresh } ; \
+                 DELETE WHERE { ex:s7 ?p ?o }",
+            );
+        }
     }
 }
 

@@ -8400,6 +8400,21 @@ pub(super) fn apply_filter(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<E
         return Ok(report);
     }
     let sorted = t.sorted.clone();
+    // Conjuncts that the term ids decide go first, so that the others decode the terms
+    // of the rows that are left.
+    let undecided = match super::colfilter::decided(ctx, t, exprs)? {
+        Some((keep, rest)) => {
+            if !keep.iter().all(|k| *k) {
+                t.filter_rows(&keep);
+            }
+            if rest.is_empty() || t.is_empty() {
+                return Ok(report);
+            }
+            Some(rest)
+        }
+        None => None,
+    };
+    let exprs = undecided.as_deref().unwrap_or(exprs);
     if let Some((keep, rest)) = super::rangemask::mask(ctx, t, exprs, &mut report)? {
         t.filter_rows(&keep);
         t.sorted = sorted;

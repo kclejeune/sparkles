@@ -251,6 +251,9 @@
   the set of the right side's keys when they hash, and no longer the rows of each key.
   They need less memory and spill later under a budget. The `keyset_filter` switch turns
   this off.
+- `FILTER` conjuncts that term ids decide run before the others and read no terms. They
+  now include equality of two variables of which one holds only IRIs and blank nodes, and
+  equality with a constant string.
 
 ### Performance recovery
 
