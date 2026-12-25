@@ -138,10 +138,13 @@ jobs:
       - uses: ./.github/actions/binding-tools
       - name: Disk space before build
         run: df -h "$GITHUB_WORKSPACE"
+      # Release builds use the manylinux container, which fixes the glibc floor and audits it.
+      # The container starts without the restored caches, so pushes to main and pull requests
+      # build the dev profile on the runner, and the tests below reuse that target.
       - name: Build native library and generate matching bindings
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
+          if [[ "$RUNNER_OS" == Linux && "$JVM_PROFILE" != dev ]]; then
             scripts/ci-linux-artifact.sh jvm gnu
           else
             SPARKLES_JVM_LOCKED=1 scripts/jvm-native.sh
@@ -171,7 +174,9 @@ jobs:
           mkdir -p "dist/${{ matrix.platform }}"
           dir=release
           [ "$JVM_PROFILE" = dev ] && dir=debug
-          if [[ "$RUNNER_OS" == Linux ]]; then
+          if [[ "$RUNNER_OS" == Linux && "$JVM_PROFILE" == dev ]]; then
+            library="target/$dir/libsparkles_ffi.so"
+          elif [[ "$RUNNER_OS" == Linux ]]; then
             library=".artifacts/jvm-$(uname -m)-unknown-linux-gnu/libsparkles_ffi.so"
           elif [[ "$RUNNER_OS" == Windows ]]; then
             library="target/$dir/sparkles_ffi.dll"

@@ -132,8 +132,7 @@ jobs:
         run: node js/scripts/check-version.mjs "$GITHUB_REF_NAME"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
-      # The addon's workspace shares the root target directory. The cleanup before a save
-      # keeps that workspace's dependencies, and the server's own come from the store.
+      # The addon's workspace shares the root target directory.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
@@ -173,10 +172,6 @@ jobs:
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
       - run: pnpm --dir js build
-      # The remote client's real-server test runs on one runner, against a debug server.
-      - name: Build the server for the remote client test
-        if: matrix.platform == 'linux-x64'
-        run: mbx build --locked -p sparkles-server --bin sparkles
       - name: Collect the mbx store to its size limit
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
@@ -188,18 +183,14 @@ jobs:
           path: *mbx-store
           key: ${{ steps.mbx-store.outputs.cache-primary-key }}
       - name: Test Node 24
-        env: &test-env
-          SPARKLES_CLIENT_TEST_SERVER_BIN: ${{ matrix.platform == 'linux-x64' && format('{0}/target/debug/sparkles', github.workspace) || '' }}
         run: &node-tests node --test js/common/test/*.test.mjs js/client/test/*.test.mjs js/engine/test/*.test.mjs
       - uses: actions/setup-node@v5
         with: {node-version: '22'}
       - name: Test Node 22
-        env: *test-env
         run: *node-tests
       - uses: actions/setup-node@v5
         with: {node-version: '26'}
       - name: Test Node 26
-        env: *test-env
         run: *node-tests
       - uses: actions/setup-node@v5
         with: {node-version: '24'}
@@ -231,6 +222,56 @@ jobs:
           name: node-${{ matrix.platform }}
           path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-rdf-*.tgz' || 'packed/sparkles-rdf-engine-*-*.tgz' }}
           if-no-files-found: error
+  # The remote client's real-server test needs no addon, so it builds its debug server on a
+  # runner of its own while the native job builds the addon. The native job skips this test
+  # because it sets no SPARKLES_CLIENT_TEST_SERVER_BIN.
+  client-server:
+    name: Remote client against a server
+    timeout-minutes: 60
+    runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # the tests only run this server, so it carries no debug information
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with: {version: '10.34.5'}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: js/pnpm-lock.yaml
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false, rustflags: "" }
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-bin: false
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
+          shared-key: node-client-server
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/binding-tools
+      - run: pnpm --dir js install --frozen-lockfile
+      - name: Build the remote client
+        run: |
+          pnpm --dir js --filter @sparkles-rdf/common build
+          pnpm --dir js --filter @sparkles-rdf/client build
+      - name: Build the server
+        run: mbx build --locked -p sparkles-server --bin sparkles
+      - name: Test Node 24
+        env: &server-env
+          SPARKLES_CLIENT_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/sparkles
+        run: &server-test node --test js/client/test/server.test.mjs
+      - uses: actions/setup-node@v5
+        with: {node-version: '22'}
+      - name: Test Node 22
+        env: *server-env
+        run: *server-test
+      - uses: actions/setup-node@v5
+        with: {node-version: '26'}
+      - name: Test Node 26
+        env: *server-env
+        run: *server-test
   musl:
     timeout-minutes: 150
     # tags and manual runs only
@@ -280,7 +321,7 @@ jobs:
           path: packed/sparkles-rdf-engine-linux-*-musl-*.tgz
           if-no-files-found: error
   collect:
-    needs: [native, musl]
+    needs: [native, client-server, musl]
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -359,7 +400,7 @@ jobs:
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: native
+    needs: [native, client-server]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.native.result != 'skipped' }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04

@@ -1355,7 +1355,9 @@ ran. The batch gate does not run the check.
 The other GitHub workflows run on GitHub and not in either gate. Among them are the wheel
 tests on several CPython versions and the CI test shards.
 `scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
-with the failed jobs of a failed run. `gate.sh` prints it before it starts and warns when
+with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
+those, so a push that skips CodeQL's Rust analysis does not hide a daily run in which it
+failed. `gate.sh` prints the report before it starts and warns when
 a run failed, and `GATE_GITHUB_RUNS=0` skips it. The nightly gate writes it to
 `github-runs.txt` beside its log and copies it to `GITHUB-FAILED` while a run failed. A
 failed run only warns and never changes either gate's exit status. A batch that fixes a
@@ -1442,9 +1444,16 @@ the pinned commits in that script may need updates to the known-failure lists.
 A change only to the UI, the JavaScript packages, the README or the specs runs the checks
 job alone, which a first job decides with `dorny/paths-filter`. Changes only to the
 benchmark records, the images, the Kotlin sources or the binding workflows do not start
-`ci.yml`. CI and the binding workflows keep both running and queued checks on `main`
-when a newer push arrives. Pull request updates cancel earlier
-checks, while binding release tags remain protected from cancellation. A manual run
+`ci.yml`. On `main` a running CI check finishes and a newer push replaces the one queued
+behind it, while the binding workflows keep both running and queued checks. The run of that
+push compares with the last push whose run passed the API inventory check, which
+`scripts/ci-main-base.py` finds, so the Rust jobs and the inventory check also cover the
+replaced pushes. The run fails when no such push exists. The repository variable
+`CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
+without a passing run or after a release baseline update, which the check rejects by design.
+That commit must be on `main` and needs no run of its own. Later pushes ignore the variable
+once a newer run passes. A manual run on `main` replaces
+nothing. Pull request updates cancel earlier checks, while binding release tags remain protected from cancellation. A manual run
 with **all-platforms** checked also runs Clippy and the tests on Linux arm64
 and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
 before running encrypted library tests. This preparation applies only to those test
@@ -1458,7 +1467,8 @@ The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-binding
 run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
 leaving out those crates' tests, benches and examples. Such a run builds the binding in
 the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
-tracks the default-feature server and its dependencies for the remote client test. Shared
+tracks the default-feature server and its dependencies for the remote client test, which
+builds its debug server and runs in a second job beside the addon's. Shared
 core patch fixtures also trigger the Python wheel tests that read them. Pull requests also run
 the JVM compatibility matrix. The matrix and JAR assembly run in parallel after the native
 artifacts are available. Release tags and manual runs build and test every platform in the
@@ -1477,7 +1487,8 @@ Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describe
 
 The compile-heavy Linux x86_64 jobs take their runner label from the repository variable
 `SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Clippy, the server candidate build and
-the branch builds of the JVM natives, the Node addon and the Python wheels. Checks, the
+the branch builds of the JVM natives, the Node addon, the Node client's test server and the
+Python wheels. Checks, the
 doctests, the test shards and the other Linux x86_64 binding jobs take theirs from
 `SPARKLES_RUNNER`. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
 request, for a binding release tag and for a manual run with **github-hosted** checked.
@@ -1695,8 +1706,9 @@ musl builds. Hosted publication and installation evidence remains outstanding.
 
 ### Server artifact candidates
 
-The read-only `server-artifacts.yml` workflow runs on demand, weekly and for
-packaging changes. New pushes to `main` cancel superseded candidate builds. Tag and
+The read-only `server-artifacts.yml` workflow runs on demand, daily and for
+changes to the packaging files. Changes to the engine, the UI and the Cargo and pnpm lock
+files wait for the daily run. New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
 manual runs each have a separate concurrency group. The seven archives cover GNU
 and static musl on x86_64 and arm64 Linux, Intel and Apple silicon macOS, and Windows x64. The manylinux x86_64 job
 builds the UI and formatter Wasm once. Native builders package the same UI, generate

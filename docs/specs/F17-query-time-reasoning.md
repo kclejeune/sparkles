@@ -1705,8 +1705,8 @@ Wave D11 (`0f2fe4f86`: `68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`) close
   compact results and schema tables, and `AutoReasoner` compares profile and extras
   directly while routing callers that require provenance-supported visibility through
   demand derivation. Quiet Intel timing confirmation on LUBM 10u and `reasoning=auto`
-  dispatch remains open under item 190, and `owl-rl` uncached demand `q5`/`q6` closure
-  counts remain open under item 1244.
+  dispatch remains open under item 190, and quiet Intel timing of `owl-rl` uncached
+  demand `q5`/`q6` remains open under item 1244.
 
 ### Roadmap follow-ups
 
