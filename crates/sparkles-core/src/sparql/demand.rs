@@ -7,9 +7,11 @@
 //! A UNION under such a limit reads its branches in order, so its cheapest branch to
 //! the first rows goes first. An ASK, or a LIMIT of one row, over a keyed join reads
 //! both inputs a few rows at a time, and over a filtered product it streams the larger
-//! input against the smaller. A LIMIT or an ASK
-//! runs a small input whole when its operators would read their inputs whole anyway. A DISTINCT over an ORDER BY deduplicates below the sort
-//! when the query may spill.
+//! input against the smaller. A LIMIT of a few rows over an inner hash join of two large
+//! inputs also reads both a few rows at a time, when the estimates say that short
+//! prefixes of them hold the rows it asks for (item 947). A LIMIT or an ASK runs a small
+//! input whole when its operators would read their inputs whole anyway. A DISTINCT over an
+//! ORDER BY deduplicates below the sort when the query may spill.
 
 use super::ctx::Ctx;
 use super::expr::{Expr, Func};
@@ -29,6 +31,8 @@ pub(super) fn plan_slice(ctx: &Ctx, child: &mut Node, offset: usize, limit: Opti
     let want = offset.saturating_add(limit);
     if offset == 0 && limit == 1 {
         orient_first_row(ctx, child);
+    } else {
+        ripple_first_rows(ctx, child, want);
     }
     order_union(ctx, child, want);
 }
@@ -65,36 +69,10 @@ fn below_projections(mut node: &mut Node) -> &mut Node {
 /// alternately, so the join holds neither. A filtered product streams its larger input
 /// against the smaller one, which it holds.
 fn orient_first_row(ctx: &Ctx, node: &mut Node) {
-    let filtered = below_projections(node);
-    // A symmetric join can change which pair arrives first. Restrict it to
-    // unordered, effect-free first-row demand. With spill, retain the bounded
-    // partitioned path for a long search without a witness.
-    let mut remaining = MAX_NODES;
-    if let Kind::Join {
-        algo: JoinAlgo::Hash,
-        keys,
-    } = &filtered.kind
-        && let [key] = keys.as_slice()
-        && filtered.children.len() == 2
-        && filtered
-            .children
-            .iter()
-            .all(|side| side.est > WHOLE_ROWS as f64 && side.certain.contains(key))
-        && ctx.spill.is_none()
-        && !ctx.calls_extensions
-        && filtered.children[0]
-            .vars
-            .iter()
-            .all(|v| v == key || !filtered.children[1].vars.contains(v))
-        && plain(filtered, &mut remaining)
-    {
-        filtered.kind = Kind::Join {
-            algo: JoinAlgo::Ripple,
-            keys: vec![*key],
-        };
-        filtered.sorted.clear();
+    if ripple_join(ctx, node) {
         return;
     }
+    let filtered = below_projections(node);
     if let Kind::KeyedJoin { ripple, .. } = &mut filtered.kind {
         let batch_rows = super::cursor::CursorOptions::default().batch_rows;
         *ripple = filtered.children.len() == 2;
@@ -119,6 +97,69 @@ fn orient_first_row(ctx: &Ctx, node: &mut Node) {
         && product.children[0].est < product.children[1].est
     {
         product.children.swap(0, 1);
+    }
+}
+
+/// Turn the inner hash join below the projections of `node` into a symmetric one, which
+/// reads both inputs a few rows at a time, and tell whether it did. The symmetric join
+/// changes which pairs arrive first, so its inputs may have no effects. With spill, the
+/// join keeps the bounded partitioned path for a long search that finds too few pairs.
+fn ripple_join(ctx: &Ctx, node: &mut Node) -> bool {
+    let join = below_projections(node);
+    let key = match &join.kind {
+        Kind::Join {
+            algo: JoinAlgo::Hash,
+            keys,
+        } if keys.len() == 1 => keys[0],
+        _ => return false,
+    };
+    if ctx.spill.is_some()
+        || ctx.calls_extensions
+        || join.children.len() != 2
+        || !join
+            .children
+            .iter()
+            .all(|side| side.est > WHOLE_ROWS as f64 && side.certain.contains(&key))
+        || join.children[0]
+            .vars
+            .iter()
+            .any(|v| *v != key && join.children[1].vars.contains(v))
+        || !plain(join, &mut MAX_NODES.clone())
+    {
+        return false;
+    }
+    join.kind = Kind::Join {
+        algo: JoinAlgo::Ripple,
+        keys: vec![key],
+    };
+    // The pairs come in no order, so neither the join nor a projection of it may
+    // promise its consumer the order of the hash join's probe input.
+    let mut above = node;
+    loop {
+        above.sorted.clear();
+        if !matches!(above.kind, Kind::Project(_)) {
+            return true;
+        }
+        above = &mut above.children[0];
+    }
+}
+
+/// A demand of `want` rows, more than one or after an offset, over an inner hash join
+/// reads both inputs a few rows at a time when that is estimated to read far less than
+/// the hash join's build input. Prefixes of a fraction `f` of both inputs hold `f²` of
+/// the pairs, so `want` of the join's `est` rows take `f = √(want / est)`.
+fn ripple_first_rows(ctx: &Ctx, node: &mut Node, want: usize) {
+    if want == 0 || want as u64 > WHOLE_ROWS {
+        return;
+    }
+    let join = below_projections(node);
+    let [a, b] = join.children.as_slice() else {
+        return;
+    };
+    let read = (want as f64 / join.est).sqrt() * (a.est + b.est);
+    // `read` is not finite when the join is estimated empty
+    if read.is_finite() && read * RIPPLE_READ_COST <= a.est.min(b.est) {
+        ripple_join(ctx, node);
     }
 }
 
@@ -182,6 +223,12 @@ fn order_union(ctx: &Ctx, node: &mut Node, want: usize) {
     costs.sort_by(|a, b| a.0.total_cmp(&b.0));
     union.children = costs.into_iter().map(|(_, b)| b).collect();
 }
+
+/// How many build rows of a hash join a row read by a symmetric join is taken to cost. The
+/// symmetric join keys, indexes and probes each row on one thread, in an index that grows,
+/// where a hash join builds its index once, in parallel for a large input. The value is a
+/// conservative choice, not a measured one (item 947).
+const RIPPLE_READ_COST: f64 = 4.0;
 
 /// The rows of a cursor's batch, which [`runs_whole`] compares each operator's rows
 /// with.
@@ -842,5 +889,116 @@ mod tests {
             .unwrap();
         assert_eq!(ranged(&doubles), Some(false));
         assert!(!whole(&doubles, ask));
+    }
+
+    /// A small demand over a hash join of two large inputs reads both a few rows at a
+    /// time only when the estimates say that short prefixes hold the rows it asks for,
+    /// and every row binds the one shared variable. The projections above the join then
+    /// promise no order (item 947).
+    #[test]
+    fn small_demand_reads_two_large_join_inputs_alternately() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let (x, a, b) = (ctx.var("x"), ctx.var("a"), ctx.var("b"));
+        let plan = |left: f64, right: f64, est: f64| {
+            let mut join = Node::leaf(
+                Kind::Join {
+                    algo: JoinAlgo::Hash,
+                    keys: vec![x],
+                },
+                vec![x, a, b],
+                est,
+                String::new(),
+            );
+            join.children = vec![
+                Node::leaf(Kind::Empty, vec![x, a], left, String::new()),
+                Node::leaf(Kind::Empty, vec![x, b], right, String::new()),
+            ];
+            join.sorted = vec![x];
+            let mut project = Node::leaf(Kind::Project(vec![x]), vec![x], est, String::new());
+            project.sorted = vec![x];
+            project.children = vec![join];
+            project
+        };
+        let ripples = |mut node: Node, offset: usize, limit: Option<usize>| {
+            plan_slice(&ctx, &mut node, offset, limit);
+            let join = &node.children[0];
+            let ripple = matches!(
+                join.kind,
+                Kind::Join {
+                    algo: JoinAlgo::Ripple,
+                    ..
+                }
+            );
+            let sorted = usize::from(!ripple);
+            assert_eq!((node.sorted.len(), join.sorted.len()), (sorted, sorted));
+            ripple
+        };
+        assert!(ripples(plan(1e5, 1e5, 1e5), 0, Some(10)));
+        assert!(ripples(plan(1e5, 1e5, 1e5), 20, Some(10)));
+        assert!(ripples(plan(1e5, 1e5, 1e5), 0, Some(1)));
+        assert!(ripples(plan(1e5, 1e5, 1e9), 0, Some(4096)));
+        // no demand, no limit and a large one
+        assert!(!ripples(plan(1e5, 1e5, 1e5), 0, Some(0)));
+        assert!(!ripples(plan(1e5, 1e5, 1e5), 0, None));
+        assert!(!ripples(plan(1e5, 1e5, 1e9), 1, Some(4096)));
+        assert!(!ripples(plan(1e5, 1e5, 1e9), usize::MAX, Some(10)));
+        // few matches need long prefixes of both inputs
+        assert!(!ripples(plan(1e5, 1e5, 100.0), 0, Some(10)));
+        assert!(!ripples(plan(1e5, 1e5, 0.0), 0, Some(10)));
+        // a short build input costs less than prefixes of a much larger one
+        assert!(!ripples(plan(5e3, 1e8, 1e5), 0, Some(10)));
+        assert!(!ripples(plan(4e3, 1e5, 1e9), 0, Some(10)));
+        // an unbound key joins with every row, and a second shared variable is a residual
+        let mut unbound = plan(1e5, 1e5, 1e5);
+        unbound.children[0].children[1].certain = vec![b];
+        assert!(!ripples(unbound, 0, Some(10)));
+        let mut shared = plan(1e5, 1e5, 1e5);
+        shared.children[0].children[1].vars.push(a);
+        assert!(!ripples(shared, 0, Some(10)));
+    }
+
+    /// A LIMIT over a join of two large inputs gives as many of the join's solutions as it
+    /// asks for, each at most as often as the join has it, also when a row leaves the
+    /// shared variable unbound.
+    #[test]
+    fn limits_over_large_joins_give_solutions_of_the_join() {
+        let store = Store::in_memory(StoreOptions::default());
+        for unbound in [false, true] {
+            let rows = |step: usize, other: bool| {
+                (0..5000)
+                    .map(|i| {
+                        let key = i * step % 1700;
+                        match i {
+                            0 if unbound => format!("(UNDEF {i}) "),
+                            _ if key == 7 => format!("(<<( ex:s ex:p {key} )>> {i}) "),
+                            _ if other && key == 8 => format!("(ex:none{i} {i}) "),
+                            _ => format!("(ex:k{key} {i}) "),
+                        }
+                    })
+                    .collect::<String>()
+            };
+            let join = format!(
+                "SELECT * WHERE {{ VALUES (?x ?a) {{ {} }} VALUES (?x ?b) {{ {} }} }}",
+                rows(3, false),
+                rows(7, true)
+            );
+            let answers = |text: &str| {
+                let r = super::super::query(store.snapshot(), text, &options())
+                    .unwrap_or_else(|e| panic!("{e}"));
+                super::super::opt_tests::solutions(&r)
+            };
+            let all = answers(&join);
+            assert!(all.len() > 5000);
+            for (limit, offset) in [(1, 0), (10, 0), (10, 25), (500, 3), (4000, 0)] {
+                let some = answers(&format!("{join} LIMIT {limit} OFFSET {offset}"));
+                assert_eq!(some.len(), limit);
+                let mut rest = all.iter();
+                assert!(
+                    some.iter().all(|row| rest.any(|r| r == row)),
+                    "LIMIT {limit} OFFSET {offset}, unbound {unbound}"
+                );
+            }
+        }
     }
 }

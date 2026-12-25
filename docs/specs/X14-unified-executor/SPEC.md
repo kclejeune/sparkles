@@ -730,7 +730,14 @@ A LIMIT over an inner hash join now builds the hash index of one whole input, as
 cursor does, where the removed eager limited join indexed a prefix of the limited input
 and ran again with eight times the demand until it had its rows. A `LIMIT 1` over the join
 of two 65,537-row inputs peaks at about 7 MB where it fit in a 6 MiB pool before. A
-first-rows join that reads both inputs a few rows at a time for small demand is
+query that cannot spill now joins two inputs of more than 4,096 estimated rows on one
+bound variable with `JoinAlgo::Ripple`, which reads both a few rows at a time, for one row
+and for a `LIMIT` and `OFFSET` of up to 4,096 rows together. For more than one row the
+planner requires that prefixes of `√(want / est)` of both inputs, at four build rows for
+each row read, cost less than the hash join's build input. The factor of four is a choice
+and has not been measured. The join holds at most half the smaller input's estimated rows
+of the larger input while the smaller one has rows left, so a wrong estimate costs a
+bounded prefix beyond the build input. The timing and memory comparison is
 [item 947](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
 
 A lane A/B on `atlas`, the benchmark host's hardware, timed a release loop of 15 ASK and

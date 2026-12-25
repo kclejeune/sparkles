@@ -13,7 +13,16 @@
 //!
 //! It holds prefixes of both inputs while both can produce rows, where a hash join
 //! holds one complete input. At EOF it drops the other input's history and retains
-//! only that input's active probe batch. The extra prefix storage runs only under ASK.
+//! only that input's active probe batch.
+//!
+//! An inner hash join on one variable that every row binds runs the same way under a LIMIT
+//! of a few rows ([`JoinAlgo::Ripple`], item 947). The planner chooses that from estimates,
+//! which may be wrong, and a search that finds too few pairs would then hold both inputs.
+//! Such a join therefore stops reading the input with more estimated rows once it holds
+//! half as many of them as the smaller input is estimated to have. It reads the smaller
+//! input to its end, as a hash join's build does, then drops what it holds of the larger
+//! one and only probes with the rest. Beyond the build input of the hash join it replaces
+//! it never holds more rows than that prefix, though its index takes more bytes a row.
 use super::binary::{gather, map_bytes};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::Result;
@@ -85,6 +94,9 @@ pub(super) struct Ripple {
     expression: Option<Expr>,
     turn: usize,
     probe: Option<Probe>,
+    /// The input whose held rows are bounded while the other one has rows left, and the
+    /// rows at which its reads stop.
+    bounded: Option<(usize, usize)>,
 }
 
 pub(super) fn eligible(node: &Node) -> bool {
@@ -155,7 +167,13 @@ impl Ripple {
                 position_bytes: 0,
             })
         };
+        let bounded = expression.is_none().then(|| {
+            let larger = usize::from(r.est > l.est);
+            let smaller = l.est.min(r.est);
+            (larger, ((smaller / 2.0) as usize).max(FIRST_BATCH))
+        });
         Ok(Self {
+            bounded,
             sides: [side()?, side()?],
             key,
             columns,
@@ -185,14 +203,29 @@ impl Ripple {
             if self.sides.iter().all(|s| s.done) {
                 return Ok(false);
             }
-            let s = if self.sides[self.turn].done {
+            let mut s = if self.sides[self.turn].done {
                 1 - self.turn
             } else {
                 self.turn
             };
             self.turn = 1 - s;
-            let want = self.sides[s].want;
-            self.sides[s].want = want.saturating_mul(4).min(options.batch_rows.max(1));
+            let mut want = self.sides[s].want;
+            if let Some((larger, limit)) = self.bounded
+                && s == larger
+                && !self.sides[1 - s].done
+            {
+                let room = limit.saturating_sub(self.sides[s].rows());
+                if room == 0 {
+                    s = 1 - s;
+                    want = self.sides[s].want;
+                } else {
+                    want = want.min(room);
+                }
+            }
+            self.sides[s].want = self.sides[s]
+                .want
+                .saturating_mul(4)
+                .min(options.batch_rows.max(1));
             let Some(batch) = children[s].next(ctx, options, want)? else {
                 self.finish_side(s)?;
                 continue;
@@ -565,5 +598,194 @@ mod tests {
         assert_eq!(side.loose.capacity(), 0);
         assert_eq!(side.position_bytes, 0);
         assert_eq!(side.charge.as_ref().unwrap().bytes(), 1024);
+    }
+
+    /// The inner join on `?x` of `left` and `right`, whose rows hold a key and a value of
+    /// `?a` or `?b`.
+    fn payload_join(ctx: &Ctx, algo: JoinAlgo, left: &[(u64, u64)], right: &[(u64, u64)]) -> Node {
+        let (x, a, b) = (ctx.var("x"), ctx.var("a"), ctx.var("b"));
+        let side = |v: VarId, rows: &[(u64, u64)]| {
+            let mut t = Table::new(vec![x, v]);
+            for &(key, value) in rows {
+                t.push_row(&[Id::bnode(key), Id::bnode(value)]);
+            }
+            exec::values_leaf(t)
+        };
+        let mut join = Node::leaf(
+            Kind::Join {
+                algo,
+                keys: vec![x],
+            },
+            vec![x, a, b],
+            left.len().max(right.len()) as f64,
+            String::new(),
+        );
+        join.children = vec![side(a, left), side(b, right)];
+        join
+    }
+
+    fn accounted(store: &Store) -> Arc<Ctx> {
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.enable_cursor_accounting().unwrap();
+        ctx.into_shared()
+    }
+
+    fn operator(ctx: &Arc<Ctx>, node: Node) -> Operator {
+        Operator::build(
+            ctx,
+            node,
+            super::super::FallbackPolicy::RejectMaterialization,
+        )
+        .unwrap()
+    }
+
+    /// Up to `limit` rows of `op`, pulled `cap` at a time.
+    fn pull(op: &mut Operator, ctx: &Arc<Ctx>, cap: usize, limit: usize) -> Vec<Vec<Id>> {
+        let mut rows = Vec::new();
+        while rows.len() < limit
+            && let Some(batch) = op.next(ctx, &CursorOptions::default(), cap).unwrap()
+        {
+            assert!(batch.table.len <= cap);
+            rows.extend((0..batch.table.len).map(|row| batch.table.row(row)));
+        }
+        rows
+    }
+
+    fn sorted(mut rows: Vec<Vec<Id>>) -> Vec<Vec<Id>> {
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Read to its end, the symmetric join gives every pair of the hash join once, with
+    /// repeated keys, one key that many rows share, keys of one input only and either
+    /// input the larger, whatever its consumer asks for at a time (item 947).
+    #[test]
+    fn a_symmetric_join_read_to_its_end_gives_the_rows_of_the_hash_join() {
+        let store = Store::in_memory(StoreOptions::default());
+        let many: Vec<(u64, u64)> = (0..6500)
+            .map(|i| (if i % 50 == 0 { 0 } else { i * 7 % 900 }, i))
+            .collect();
+        let few: Vec<(u64, u64)> = (0..2000)
+            .map(|i| (if i % 40 == 0 { 0 } else { 300 + i % 800 }, i))
+            .collect();
+        for (left, right) in [(&many, &few), (&few, &many)] {
+            let ctx = accounted(&store);
+            let expected = sorted(pull(
+                &mut operator(&ctx, payload_join(&ctx, JoinAlgo::Hash, left, right)),
+                &ctx,
+                4096,
+                usize::MAX,
+            ));
+            assert!(expected.len() > 6500);
+            for cap in [37, 4096] {
+                let ctx = accounted(&store);
+                let node = payload_join(&ctx, JoinAlgo::Ripple, left, right);
+                let baseline = ctx.live_bytes();
+                let mut op = operator(&ctx, node);
+                let rows = pull(&mut op, &ctx, cap, usize::MAX);
+                assert!(sorted(rows) == expected, "cap {cap}");
+                drop(op);
+                assert_eq!(ctx.live_bytes(), baseline, "cap {cap}");
+            }
+        }
+    }
+
+    /// A search that finds its pairs only at the end of the smaller input holds at most
+    /// half as many rows of the larger one, where it would otherwise hold both inputs.
+    #[test]
+    fn a_long_search_holds_a_bounded_prefix_of_the_larger_input() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = accounted(&store);
+        // the last five rows of each input match
+        let larger: Vec<(u64, u64)> = (0..20_000)
+            .map(|i| (if i < 19_995 { 100_000 + i } else { i - 14_000 }, i))
+            .collect();
+        let smaller: Vec<(u64, u64)> = (0..6000).map(|i| (i, i)).collect();
+        for large in [0, 1] {
+            let (left, right) = if large == 0 {
+                (&larger, &smaller)
+            } else {
+                (&smaller, &larger)
+            };
+            let join = payload_join(&ctx, JoinAlgo::Ripple, left, right);
+            let mut children: Vec<Operator> = join
+                .children
+                .iter()
+                .map(|side| operator(&ctx, side.clone()))
+                .collect();
+            let mut ripple = Ripple::new(&ctx, &join).unwrap();
+            let mut found = Vec::new();
+            let mut most = 0;
+            while ripple
+                .read(&ctx, &mut children, &CursorOptions::default())
+                .unwrap()
+            {
+                let mut pairs = Vec::new();
+                ripple.candidates(&ctx, usize::MAX, &mut pairs).unwrap();
+                assert!(ripple.probe.is_none());
+                for (l, r) in pairs {
+                    let value = |side: usize, row: u32| {
+                        ripple.sides[side].held.as_ref().unwrap().table.cols[1][row as usize]
+                    };
+                    found.push(if large == 0 {
+                        (value(0, l), value(1, r))
+                    } else {
+                        (value(1, r), value(0, l))
+                    });
+                }
+                if !ripple.sides[1 - large].done {
+                    most = most.max(ripple.sides[large].rows());
+                }
+            }
+            assert_eq!(most, 3000);
+            found.sort_unstable();
+            let expected: Vec<(Id, Id)> = (0..5)
+                .map(|i| (Id::bnode(19_995 + i), Id::bnode(5995 + i)))
+                .collect();
+            assert_eq!(found, expected);
+        }
+    }
+
+    /// A LIMIT of a few rows after an OFFSET reads short prefixes of two large inputs and
+    /// holds less than the hash join that indexes one of them, and a cancelled query
+    /// stops at its next pull and releases what the join holds.
+    #[test]
+    fn a_small_demand_reads_prefixes_of_both_inputs() {
+        let store = Store::in_memory(StoreOptions::default());
+        let rows: Vec<(u64, u64)> = (0..65_537).map(|i| (i, i)).collect();
+        let full = accounted(&store);
+        let mut hash = operator(&full, payload_join(&full, JoinAlgo::Hash, &rows, &rows));
+        assert_eq!(pull(&mut hash, &full, 25, 25).len(), 25);
+        assert!(hash.children.iter().any(|side| side.rows == 65_537));
+
+        let ctx = accounted(&store);
+        let mut join = payload_join(&ctx, JoinAlgo::Hash, &rows, &rows);
+        crate::sparql::demand::plan_slice(&ctx, &mut join, 5, Some(20));
+        assert!(matches!(
+            join.kind,
+            Kind::Join {
+                algo: JoinAlgo::Ripple,
+                ..
+            }
+        ));
+        let baseline = ctx.live_bytes();
+        let mut op = operator(&ctx, join);
+        let first = pull(&mut op, &ctx, 25, 25);
+        assert_eq!(first.len(), 25);
+        for row in &first {
+            assert!(row[0] == row[1] && row[0] == row[2], "{row:?}");
+        }
+        for side in &op.children {
+            assert!((1..=64).contains(&side.rows), "read {} rows", side.rows);
+        }
+        assert!(ctx.mem_peak() < full.mem_peak());
+
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            op.next(&ctx, &CursorOptions::default(), 25),
+            Err(Error::Cancelled)
+        ));
+        drop(op);
+        assert_eq!(ctx.live_bytes(), baseline);
     }
 }
