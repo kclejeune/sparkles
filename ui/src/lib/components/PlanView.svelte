@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { tick, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { planFormatProblem, planOf, type CursorPlan, type PlanNode } from '$lib/api';
   import type { Severity } from '$lib/explain';
   import { misestimate as misestimateOf } from '$lib/plan-pattern';
+  import { partialNode, treeMove } from '$lib/plan-pattern-profile';
   import { fmtCompact, fmtInt, fmtMs } from '$lib/format';
   import { shorten, type PrefixMap } from '$lib/rdf';
   import Icon from './Icon.svelte';
@@ -16,7 +17,9 @@
     lit = null,
     onhover,
     onselect,
+    onclear,
     toolbar,
+    footer,
   }: {
     /** An eager `PlanNode` tree or a streamed `CursorPlan` tree. */
     plan: PlanNode | CursorPlan;
@@ -30,8 +33,12 @@
     lit?: Set<string> | null;
     onhover?: (id: string | null) => void;
     onselect?: (id: string) => void;
+    /** Escape in the tree: clear the selection. */
+    onclear?: () => void;
     /** More controls at the end of the toolbar. */
     toolbar?: Snippet;
+    /** What shows under the tree or the flame view, such as the operator's profile. */
+    footer?: Snippet;
   } = $props();
 
   /** Why the plan is not shown, when it is in a format this client does not know. */
@@ -139,6 +146,10 @@
     place(plan, plan.id ?? '0', 0, 1, 0);
     return out;
   });
+  function point(id: string | null) {
+    hovered = id;
+    onhover?.(id);
+  }
   async function drill(id: string) {
     collapsed = new Set();
     mode = 'tree';
@@ -149,8 +160,7 @@
   const depth = $derived(Math.max(...boxes.map((b) => b.depth)) + 1);
 
   /** Counts that a failure cut short. */
-  const partial = (n: PlanNode) =>
-    executed && n.complete === false && n.actualRows >= 0 && !n.skipped;
+  const partial = (n: PlanNode) => partialNode(n, executed);
   const anyPartial = $derived(all.some((r) => partial(r.node)));
   const MARK: Record<Severity, string> = { high: '●', warning: '⚠', info: 'ⓘ' };
 
@@ -160,13 +170,53 @@
     const id = selected;
     if (!id) return;
     mode = 'tree';
-    const open = [...collapsed].filter((c) => !(id === c || id.startsWith(c + '.')));
-    if (open.length !== collapsed.size) collapsed = new Set(open);
+    // once per selection: a node closed after it stays closed
+    const closed = untrack(() => collapsed);
+    const open = [...closed].filter((c) => !(id === c || id.startsWith(c + '.')));
+    if (open.length !== closed.size) collapsed = new Set(open);
     void tick().then(() => {
       const el = tree?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`);
       el?.scrollIntoView?.({ block: 'nearest' });
     });
   });
+
+  const uid = $props.id();
+  /** The node the keyboard is on: the tree is one Tab stop, and the arrows move in it. */
+  let current = $state<string | null>(null);
+  const stop = $derived(
+    [current, selected].find((id) => id != null && rows.some((r) => r.id === id)) ?? rows[0]?.id,
+  );
+  function keydown(e: KeyboardEvent) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const at = (e.target as HTMLElement).closest<HTMLElement>('[data-node]')?.dataset.node ?? null;
+    if (e.key === 'Escape' && selected != null && onclear) {
+      e.preventDefault();
+      onclear();
+      return;
+    }
+    const move = treeMove(e.key, rows, at, collapsed);
+    if (!move) return;
+    e.preventDefault();
+    if ('toggle' in move) toggle(move.toggle);
+    else tree?.querySelector<HTMLElement>(`[data-node="${CSS.escape(move.focus)}"] .name`)?.focus();
+  }
+  /** What a screen reader says of a node after its operator. */
+  function spokenNode(r: Flat): string {
+    const n = r.node;
+    const parts = [`level ${r.depth + 1}`];
+    if (n.estimatedRows >= 0) parts.push(`estimated ${fmtInt(n.estimatedRows)} rows`);
+    if (n.skipped) parts.push('skipped');
+    else if (executed)
+      parts.push(
+        n.actualRows < 0
+          ? 'measured rows not reported'
+          : `measured ${fmtInt(n.actualRows)}${partial(n) ? ', partial' : ''}`,
+        `own time ${fmtMs(r.self)}`,
+      );
+    return parts.join(', ');
+  }
+  // a tree that goes away takes its highlight with it
+  onDestroy(() => onhover?.(null));
   const hoveredNode = $derived(all.find((r) => r.id === hovered)?.node ?? null);
 </script>
 
@@ -207,7 +257,13 @@
     </div>
 
     {#if mode === 'tree'}
-      <div class="tree scroll" bind:this={tree}>
+      <p class="sr-only" id="{uid}-keys">
+        Up and Down move between operators, Right opens and Left closes one, Enter selects it and
+        Escape clears the selection.
+      </p>
+      <!-- the arrow keys move between the operators' buttons, which hold the focus -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="tree scroll" bind:this={tree} onkeydown={keydown}>
         <div class="thead" class:est={!executed}>
           <span>Operator</span>
           <span class="num">Est. rows</span>
@@ -233,8 +289,8 @@
             role="group"
             aria-label="{r.node.operator} {r.id}"
             aria-current={selected === r.id ? 'true' : undefined}
-            onmouseenter={() => onhover?.(r.id)}
-            onmouseleave={() => onhover?.(null)}
+            onpointerenter={(e) => e.pointerType !== 'touch' && onhover?.(r.id)}
+            onpointerleave={() => onhover?.(null)}
           >
             <div class="op" style:padding-left="{r.depth * 18 + 6}px">
               {#each r.last as isLast, d (d)}
@@ -248,8 +304,10 @@
                 <button
                   class="twisty"
                   class:open={!collapsed.has(r.id)}
+                  tabindex="-1"
                   onclick={() => toggle(r.id)}
                   aria-label="Toggle children"
+                  aria-expanded={!collapsed.has(r.id)}
                 >
                   <Icon name="chevron" size={12} />
                 </button>
@@ -257,8 +315,19 @@
                 <span class="twisty-space"></span>
               {/if}
               {#if mark}<span class="mark {mark}" title="{mark} note">{MARK[mark]}</span>{/if}
-              <button class="name" onclick={() => onselect?.(r.id)} title="Node {r.id}"
-                >{r.node.operator}</button
+              <button
+                class="name"
+                tabindex={stop === r.id ? 0 : -1}
+                aria-label="{r.node.operator}, {spokenNode(r)}"
+                aria-describedby="{uid}-keys"
+                aria-pressed={selected === r.id}
+                onclick={() => onselect?.(r.id)}
+                onfocus={() => {
+                  current = r.id;
+                  onhover?.(r.id);
+                }}
+                onblur={() => onhover?.(null)}
+                title="Node {r.id}">{r.node.operator}</button
               >
               <span class="desc" title={r.node.description}>{desc(r.node.description)}</span>
               {#if r.node.cached}<span class="badge ok" title="Served from the result cache"
@@ -331,9 +400,10 @@
               aria-label="Inspect {b.node.operator}, {b.node.description}"
               onclick={() => void drill(b.id)}
               style:top="{b.depth * 26}px"
-              onmouseenter={() => (hovered = b.id)}
-              onmouseleave={() => (hovered = null)}
-              onfocus={() => (hovered = b.id)}
+              onmouseenter={() => point(b.id)}
+              onmouseleave={() => point(null)}
+              onfocus={() => point(b.id)}
+              onblur={() => onhover?.(null)}
               title="{b.node.operator} {b.node.description}"
             >
               <span>{b.node.operator}</span>
@@ -367,6 +437,7 @@
         </div>
       </div>
     {/if}
+    {#if footer}{@render footer()}{/if}
   </div>
 {/if}
 
@@ -430,7 +501,8 @@
   .thead {
     position: sticky;
     top: 0;
-    z-index: 1;
+    /* over the twisties, which cover the guides */
+    z-index: 2;
     height: 28px;
     background: var(--surface-2);
     border-bottom: 1px solid var(--border);
