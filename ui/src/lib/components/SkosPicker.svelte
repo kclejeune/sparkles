@@ -108,11 +108,14 @@
     void iriForm.mode;
     void langs;
     clearTimeout(timer);
+    // every change of the text retires the search in flight, also one that starts none
+    const my = ++seq;
     if (q.length < 2 || validIri(q)) {
       hits = [];
+      searching = false;
+      error = null;
       return;
     }
-    const my = ++seq;
     timer = setTimeout(async () => {
       searching = true;
       error = null;

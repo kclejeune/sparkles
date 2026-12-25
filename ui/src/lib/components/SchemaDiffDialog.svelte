@@ -7,6 +7,7 @@
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { changeText, diffSummary, parseAt } from '$lib/schema-history';
   import Icon from './Icon.svelte';
+  import { isAbort } from '$lib/supersede';
   import Modal from './Modal.svelte';
 
   let {
@@ -41,30 +42,35 @@
   $effect(() => {
     void ds;
     void graph;
+    ctl?.abort();
+    ctl = null;
     diff = null;
     error = null;
+    loading = false;
   });
 
   async function run() {
     if (!from || !to) return;
     ctl?.abort();
-    ctl = new AbortController();
+    const c = (ctl = new AbortController());
     loading = true;
     error = null;
     try {
-      diff = await api.schemaDiff(ds, {
+      const answer = await api.schemaDiff(ds, {
         from,
         to: to === 'head' ? undefined : to,
         graph,
         reasoning,
-        signal: ctl.signal,
+        signal: c.signal,
       });
+      if (ctl === c) diff = answer;
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctl !== c || isAbort(e)) return;
       error = api.errorMessage(e);
       diff = null;
     } finally {
-      loading = false;
+      // a newer run keeps its own busy flag
+      if (ctl === c) loading = false;
     }
   }
 </script>

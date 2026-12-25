@@ -1447,6 +1447,18 @@ fn checked_mul_u64(count: usize, unit: usize) -> Result<u64> {
         .ok_or_else(|| Error::Corrupt("kept classification size calculation overflow".into()))
 }
 
+/// Inputs of [`read_slot`].
+pub(crate) struct ReadSlotRequest<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) slot: SlotKey,
+    pub(crate) bound_store_id: Uuid,
+    pub(crate) snap: &'a Snapshot,
+    pub(crate) head_commit: u64,
+    pub(crate) expected_input: &'a InputKey,
+    pub(crate) opts: &'a QueryOptions,
+    pub(crate) pool: Option<&'a Arc<QueryPool>>,
+}
+
 /// Read and verify the persisted kept classification for `slot` under `root`.
 ///
 /// - Returns `Ok(LoadOutcome::NotFound)` when no file exists.
@@ -1460,17 +1472,6 @@ fn checked_mul_u64(count: usize, unit: usize) -> Result<u64> {
 ///   invalid structure or mismatches its slot flags, without modifying the file.
 /// - Returns `Err(Error::BudgetExceeded(_))` / pool refusal / `Error::Cancelled` /
 ///   `Error::Timeout` if memory limits or caller controls stop the reload.
-pub(crate) struct ReadSlotRequest<'a> {
-    pub(crate) root: &'a Path,
-    pub(crate) slot: SlotKey,
-    pub(crate) bound_store_id: Uuid,
-    pub(crate) snap: &'a Snapshot,
-    pub(crate) head_commit: u64,
-    pub(crate) expected_input: &'a InputKey,
-    pub(crate) opts: &'a QueryOptions,
-    pub(crate) pool: Option<&'a Arc<QueryPool>>,
-}
-
 pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
     let ReadSlotRequest {
         root,

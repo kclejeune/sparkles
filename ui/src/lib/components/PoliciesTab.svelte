@@ -4,6 +4,7 @@
   import * as b from '$lib/backups';
   import { retentionSentence } from '$lib/backups-format';
   import { fmtRelative, fmtTime } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
@@ -113,15 +114,24 @@
     }
   }
 
+  // the modal shows one dry run: closing it or opening another policy's drops the answer
+  const previews = new LatestRun();
+
+  function closeRetention() {
+    previews.abortAll();
+    retention = null;
+  }
+
   async function previewRetention(p: b.Policy) {
+    const owns = previews.claim('retention');
     retention = { policy: p, result: null };
     retentionError = null;
     confirmApply = false;
     try {
       const result = await b.applyRetention(p.name, true);
-      if (retention?.policy === p) retention.result = result;
+      if (owns() && retention) retention.result = result;
     } catch (e) {
-      retentionError = api.errorMessage(e);
+      if (owns()) retentionError = api.errorMessage(e);
     }
   }
 
@@ -298,7 +308,7 @@
   open={retention != null}
   title="Retention of {retention?.policy.name ?? ''}"
   width={620}
-  onclose={() => (retention = null)}
+  onclose={closeRetention}
 >
   {#if retention}
     <p class="small muted">{retentionSentence(retention.policy.retention)} Per dataset.</p>
@@ -333,7 +343,7 @@
     {/if}
   {/if}
   {#snippet actions()}
-    <button class="btn" onclick={() => (retention = null)}>Close</button>
+    <button class="btn" onclick={closeRetention}>Close</button>
     <button
       class="btn danger solid"
       onclick={() => (confirmApply = true)}

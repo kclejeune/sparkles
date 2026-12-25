@@ -3508,8 +3508,6 @@ WHERE {{ VALUES ?r {{ "#
     store::write_delete_unlinked_footprints(w, graph);
 }
 
-/// Run a build or a refresh. Returns the outcome; a run stopped by its budget or an
-/// anomaly is an outcome too, with `stopped` set.
 /// Serializes the admission of GraphRAG tasks, so that the check for a dataset's active
 /// task and the listing of the new one are one step.
 static ADMISSION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -3770,6 +3768,8 @@ fn report_bytes<'a>(
     bytes.saturating_add(quads.saturating_mul(slot))
 }
 
+/// Run a build or a refresh. Returns the outcome; a run stopped by its budget or an
+/// anomaly is an outcome too, with `stopped` set.
 pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
     let (models, pairs, principal) = r.admit()?;
     let previous = r.load_state()?;

@@ -450,7 +450,7 @@ fn canonical_nonce_of(reads: &mut Reads<'_>, s: &str, g: &str) -> Result<Option<
         .and_then(|v| parse_canonical_uuid_str(&v)))
 }
 
-/// Collect a subject's immutable triples (and server-owned fields) from `reads` in `graph`.
+/// What the triples of one evidence record say, as [`scan_record`] reads them.
 struct ScannedRecord {
     kind: RecordKind,
     receipt_iri: Option<NamedNode>,
@@ -468,6 +468,7 @@ struct ScannedRecord {
     triples_held: Reservation,
 }
 
+/// Collect a subject's immutable triples (and server-owned fields) from `reads` in `graph`.
 fn scan_record(
     reads: &mut Reads<'_>,
     graph: &NamedNode,

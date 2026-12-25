@@ -2487,11 +2487,6 @@ export function diffAxioms(
 }
 
 /**
- * What a typed value names: an entity among `options` by its shown name, an IRI in angle
- * brackets, a prefixed name, an absolute IRI, or else a functional-style expression when
- * it has a parenthesis. Null when it is none of these.
- */
-/**
  * The IRI that `text` names: an option's name, a full IRI in angle brackets, a prefixed
  * name or an absolute IRI. Null for anything else, such as an expression.
  */
@@ -2513,6 +2508,11 @@ export function resolveName(
 /** Whether text is in functional-style syntax: a constructor such as `ObjectSomeValuesFrom(`. */
 export const isFunctional = (s: string) => /^\s*[A-Z][A-Za-z]*\s*\(/.test(s);
 
+/**
+ * What a typed value names: an entity among `options` by its shown name, an IRI in angle
+ * brackets, a prefixed name, an absolute IRI, or else a functional-style expression when
+ * it has a parenthesis. Null when it is none of these.
+ */
 export function resolveInput(
   text: string,
   options: { iri: string; name: string }[],

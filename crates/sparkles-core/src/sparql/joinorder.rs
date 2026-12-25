@@ -3187,12 +3187,12 @@ impl Scratch {
 /// The phases a checked plan reports before it admits the program's tables, a round's
 /// tables, and the growth of either.
 pub(super) const PREPARE_PHASE: &str = "reserving join order tables";
+pub(super) const ROUND_PHASE: &str = "reserving join order round";
+pub(super) const GROW_PHASE: &str = "growing join order table";
 /// The phases a checked plan reports before it admits the group's variables and
 /// filters, and then its join models.
 pub(super) const GROUP_PHASE: &str = "reserving join order group";
 pub(super) const MODELS_PHASE: &str = "reserving join order models";
-pub(super) const ROUND_PHASE: &str = "reserving join order round";
-pub(super) const GROW_PHASE: &str = "growing join order table";
 /// The phases a checked plan reports before it admits the filters' variables, the
 /// parts, a round's reused buffers, the rebuilt plan's lists, and the copy of an input
 /// that filters are placed on to cost it.

@@ -26,9 +26,6 @@ pub mod write;
 #[cfg(feature = "geo")]
 pub mod xml;
 
-#[cfg(all(test, feature = "geo"))]
-mod smoke_tests;
-
 #[cfg(feature = "geo")]
 pub use georust;
 

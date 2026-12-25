@@ -8732,20 +8732,6 @@ pub(super) const RECORD_SLACK: usize = 64 * 1024;
 /// the sides kept before it.
 const FOLD_PRUNE: usize = 4096;
 
-/// Derives the conclusions of a product that is not ground (item 969): the union of one
-/// premise from every list with `base`, list after list. Each step keeps the unions it
-/// makes once, and, up to [`FOLD_PRUNE`] of them, only those that no other union of the
-/// step contains. A union that contains another gives only conclusions that the other's
-/// conclusions subsume, since the unions of both with the premises of the later lists
-/// contain each other in the same way, and the store keeps no clause that another
-/// subsumes. The products of the Pred rule on `ore_ont_14817` of ORE 2015 have up to a
-/// million choices whose unions are a few thousand sets of literals, of which a few dozen
-/// are least. Past [`FOLD_PRUNE`] unions of the steps before the last, each further one
-/// counts as a derived conclusion for the run's bound, as each choice the product derives
-/// does, and a last step past that many derives its unions as it makes them, so that a
-/// bounded run does not build a wide product's steps unbounded. Each step's sets are charged to
-/// the memory budget as they grow, and what a step drops is released when it ends. The
-/// answer is whether the run goes on.
 /// Target callback for [`drain`] / [`fold`], polymorphic over any [`Sink`] so internal RAII
 /// reservation [`Guard`] wrappers pass through without locking the closure to one sink type.
 pub(super) trait Deriver {
@@ -9091,6 +9077,20 @@ fn fold<S: Sink, D: Deriver>(
     )
 }
 
+/// Derives the conclusions of a product that is not ground (item 969): the union of one
+/// premise from every list with `base`, list after list. Each step keeps the unions it
+/// makes once, and, up to [`FOLD_PRUNE`] of them, only those that no other union of the
+/// step contains. A union that contains another gives only conclusions that the other's
+/// conclusions subsume, since the unions of both with the premises of the later lists
+/// contain each other in the same way, and the store keeps no clause that another
+/// subsumes. The products of the Pred rule on `ore_ont_14817` of ORE 2015 have up to a
+/// million choices whose unions are a few thousand sets of literals, of which a few dozen
+/// are least. Past [`FOLD_PRUNE`] unions of the steps before the last, each further one
+/// counts as a derived conclusion for the run's bound, as each choice the product derives
+/// does, and a last step past that many derives its unions as it makes them, so that a
+/// bounded run does not build a wide product's steps unbounded. Each step's sets are charged to
+/// the memory budget as they grow, and what a step drops is released when it ends. The
+/// answer is whether the run goes on.
 #[allow(clippy::too_many_arguments)]
 fn fold_with<S: Sink, D: Deriver>(
     ix: &Index,

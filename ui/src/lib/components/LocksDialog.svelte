@@ -3,6 +3,7 @@
   import { toasts } from '$lib/app.svelte';
   import * as b from '$lib/backups';
   import { fmtRelative, fmtTime } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
 
   let {
@@ -16,19 +17,28 @@
   let error = $state<string | null>(null);
   let breaking = $state<string | null>(null);
 
+  const runs = new LatestRun();
+
   async function load() {
     if (!repository) return;
+    const owns = runs.claim('locks');
     try {
-      locks = await b.listLocks(repository);
+      const list = await b.listLocks(repository);
+      if (!owns()) return;
+      locks = list;
       error = null;
     } catch (e) {
-      error = api.errorMessage(e);
+      if (owns()) error = api.errorMessage(e);
     }
   }
 
+  // one dialog serves every repository: a new one starts without the locks, the error and
+  // the pending read of the one before
   $effect(() => {
-    if (!repository) return;
+    runs.abortAll();
     locks = null;
+    error = null;
+    if (!repository) return;
     void load();
   });
 

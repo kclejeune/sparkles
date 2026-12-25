@@ -4779,8 +4779,7 @@ fn topk_boundary(
     }
 }
 
-/// Read the next rows of a monotone piece from its best end, keeping those that can
-/// still be among the first k; returns the rows scanned.
+/// The bytes charged for a top-k table of `rows` rows and `width` columns.
 fn topk_table_bytes(rows: usize, width: usize) -> u64 {
     128 + width as u64 * (size_of::<VarId>() * 2 + size_of::<Vec<Id>>()) as u64
         + super::ctx::table_bytes(rows, width)
@@ -4806,6 +4805,8 @@ fn topk_take_rows<'ctx>(
     Ok(out)
 }
 
+/// Read the next rows of a monotone piece from its best end, keeping those that can
+/// still be among the first k; returns the rows scanned.
 fn topk_step(
     ctx: &Ctx,
     spec: &OrderedTopK,
@@ -5796,11 +5797,6 @@ fn compatible(l: &Table, r: &Table, i: usize, j: usize, shared: &[(usize, usize)
     })
 }
 
-/// The rows of a join from left row indices `li` and right row indices `rj` (`NO_ROW`
-/// for none). The left side's unbound shared variables take the right row's values. Each
-/// column is allocated at exactly the row count, since the algorithm join admits the
-/// table's bytes before it is built and a column grown from empty would take the
-/// allocator's minimum capacity instead for a few rows.
 /// Exact byte footprint allocated by [`materialize`] for `rows` rows and `width` columns,
 /// including `Table::vars`, column `Vec` headers, `hash::columns` gather mapping, and column
 /// payloads.
@@ -5816,6 +5812,11 @@ pub(super) fn materialize_bytes(rows: usize, width: usize) -> u64 {
     meta.saturating_add(data)
 }
 
+/// The rows of a join from left row indices `li` and right row indices `rj` (`NO_ROW`
+/// for none). The left side's unbound shared variables take the right row's values. Each
+/// column is allocated at exactly the row count, since the algorithm join admits the
+/// table's bytes before it is built and a column grown from empty would take the
+/// allocator's minimum capacity instead for a few rows.
 pub(super) fn materialize(l: &Table, r: &Table, lay: &JoinLayout, li: &[u32], rj: &[u32]) -> Table {
     let mut t = Table::new(lay.vars.clone());
     for col in &mut t.cols {
@@ -16426,9 +16427,6 @@ fn text_vector(ctx: &Ctx, pred: Id, text: &str) -> Result<std::sync::Arc<[f32]>>
     result
 }
 
-/// Top-k vector search (`spk:vectorSearch`). With `input` (a variable query or
-/// `candidates:join`), the search runs once per distinct query and joins with the input
-/// rows; else it is a leaf.
 /// Distinct subjects of a join's left side at most, for which the text search on its
 /// right side is restricted to those subjects (a filter of the search).
 pub(super) const TEXT_PUSHDOWN_SUBJECTS: usize = 4096;
@@ -16840,6 +16838,9 @@ fn vector_rejoin_cancels_inside_a_single_ranked_group() {
     }
 }
 
+/// Top-k vector search (`spk:vectorSearch`). With `input` (a variable query or
+/// `candidates:join`), the search runs once per distinct query and joins with the input
+/// rows; else it is a leaf.
 pub(super) fn vector_search<'ctx>(
     ctx: &'ctx Ctx,
     spec: &super::plan::VectorSpec,

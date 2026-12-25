@@ -192,14 +192,14 @@ struct SessionCreation {
     sub: Option<String>,
 }
 
-/// Drop the oldest session of the owner that holds the most (of those tied, the one
-/// with the oldest session); returns its digest.
 /// The authority fence a session issuance holds.
 enum Fence<'a> {
     Issue(sparkles::access::authority::AuthorityIssue<'a>),
     Revocation(sparkles::access::authority::AuthorityRevocation<'a>),
 }
 
+/// Drop the oldest session of the owner that holds the most (of those tied, the one
+/// with the oldest session); returns its digest.
 fn evict_one(map: &mut HashMap<[u8; 32], SessionRecord>) -> Option<[u8; 32]> {
     // owner → (sessions, oldest seq, its digest)
     let mut owners: HashMap<String, (usize, u64, [u8; 32])> = HashMap::new();

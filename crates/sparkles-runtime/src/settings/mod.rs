@@ -639,13 +639,13 @@ fn parse_lock(s: &str) -> Result<(&'static str, Vec<String>), String> {
 
 // ---------------------------------------------------------------- resolution ------
 
-/// The layers and the effective value of one kind for one dataset (§4).
 impl std::fmt::Debug for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name)
     }
 }
 
+/// The layers and the effective value of one kind for one dataset (§4).
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub kind: &'static Kind,

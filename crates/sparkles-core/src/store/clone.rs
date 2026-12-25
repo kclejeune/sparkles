@@ -611,9 +611,6 @@ impl Store {
         Ok((store, report))
     }
 
-    /// Take the snapshot to clone, with the blank-node counter and the prefixes, under
-    /// the writer lock (no commit falls in between), and lease its generation when its
-    /// files may be shared.
     /// The time of a clone's root commit: the store's clock, never before the commit
     /// the clone copies. A cloned write therefore never enters a state of the clone
     /// that precedes the write's own commit, even when the clock runs behind (spec C27
@@ -626,6 +623,9 @@ impl Store {
         self.now_ms().max(copied)
     }
 
+    /// Take the snapshot to clone, with the blank-node counter and the prefixes, under
+    /// the writer lock (no commit falls in between), and lease its generation when its
+    /// files may be shared.
     fn clone_capture(
         &self,
         opts: &CloneOptions,

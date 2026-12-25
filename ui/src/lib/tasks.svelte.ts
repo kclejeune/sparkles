@@ -18,6 +18,7 @@ type Listener = (tasks: api.Task[]) => void;
 class TaskFeed {
   tasks = $state<api.Task[]>([]);
   error = $state<string | null>(null);
+  /** Whether `tasks` is a list the server answered since the poller started. */
   loaded = $state(false);
   #listeners = new Set<Listener>();
   #request = 0;
@@ -42,6 +43,8 @@ class TaskFeed {
         this.#request++;
         this.#poller?.stop();
         this.#poller = null;
+        // the list ages from here on, and the next subscriber must not take it as current
+        this.loaded = false;
       }
     };
   }
@@ -58,13 +61,12 @@ class TaskFeed {
       if (request !== this.#request) return false;
       list.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
       this.tasks = list;
+      this.loaded = true;
       this.error = null;
     } catch (e) {
       if (request !== this.#request) return false;
       this.error = api.errorMessage(e);
       return false;
-    } finally {
-      if (request === this.#request) this.loaded = true;
     }
     for (const fn of this.#listeners) fn(this.tasks);
     return this.tasks.some(taskActive);

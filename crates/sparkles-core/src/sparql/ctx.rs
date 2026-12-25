@@ -2338,13 +2338,13 @@ impl Ctx {
         *self.failed.lock() = Some((node as *const _ as usize, info));
     }
 
-    /// The plan of the failed node `node`, when the failure came from it.
     /// Forget the plan of a failure that the executor recovered from, such as a LIMIT's
     /// whole run that a budget refused before the LIMIT pulled its input instead.
     pub(super) fn clear_failed(&self) {
         *self.failed.lock() = None;
     }
 
+    /// The plan of the failed node `node`, when the failure came from it.
     pub(super) fn take_failed(&self, node: &super::plan::Node) -> Option<super::exec::PlanInfo> {
         let mut f = self.failed.lock();
         match &*f {
@@ -5683,12 +5683,6 @@ impl Ctx {
         shard.map.insert(id, v.clone());
     }
 
-    /// Grow `reservation` to cover `used` bytes, a step ahead within `cap`. The step is
-    /// [`EAGER_STEP`], or a sixty-fourth of a smaller memory budget. When the
-    /// budget or the pool cannot give the step, state that the query needs (`exact`)
-    /// takes exactly what it needs, while an optional cache declines, so that it never
-    /// takes the last room an operator needs. The charge stays with the context until it
-    /// drops. A refusal changes nothing.
     /// The step in which state charged a value at a time grows its reservation:
     /// [`EAGER_STEP`], or a sixty-fourth of a smaller memory budget and at least 256
     /// bytes. A small budget takes small steps, so that the slack of the steps never
@@ -5698,6 +5692,12 @@ impl Ctx {
         (self.mem_limit / 64).clamp(256, EAGER_STEP)
     }
 
+    /// Grow `reservation` to cover `used` bytes, a step ahead within `cap`. The step is
+    /// [`EAGER_STEP`], or a sixty-fourth of a smaller memory budget. When the
+    /// budget or the pool cannot give the step, state that the query needs (`exact`)
+    /// takes exactly what it needs, while an optional cache declines, so that it never
+    /// takes the last room an operator needs. The charge stays with the context until it
+    /// drops. A refusal changes nothing.
     #[cold]
     #[inline(never)]
     pub(crate) fn grow_reservation(
@@ -6510,8 +6510,6 @@ impl Drop for StrictDecodeGuard<'_> {
     }
 }
 
-/// Estimated memory held by a running operator (its input tables), released when the
-/// guard drops, also while an error unwinds.
 /// Held memory credit for template-only variable names and `Ctx::var_names`
 /// vector backing growth. Separate vector and text charges allow admitting the
 /// full replacement vector while the old vector is still live and dropping old
@@ -6523,6 +6521,8 @@ pub(crate) struct VarCharge<'a> {
     text_bytes: u64,
 }
 
+/// Estimated memory held by a running operator (its input tables), released when the
+/// guard drops, also while an error unwinds.
 pub struct Charge<'a> {
     ctx: &'a Ctx,
     bytes: std::cell::Cell<u64>,

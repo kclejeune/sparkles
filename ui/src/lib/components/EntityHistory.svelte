@@ -114,7 +114,9 @@
       return;
     }
     open = c.seq;
-    if (diffs[c.seq]) return;
+    // opening a commit again reads its changes again after a failed read
+    if (diffs[c.seq] && !(diffs[c.seq] instanceof Error)) return;
+    delete diffs[c.seq];
     const mine = epoch;
     const key = `diff:${c.seq}`;
     const owns = runs.claim(key);

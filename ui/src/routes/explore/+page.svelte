@@ -208,6 +208,8 @@
       } else if (urlDs && urlDs !== app.current && !app.datasetsLoaded) {
         app.setDataset(urlDs);
         lastDs = urlDs;
+        // the dataset effect takes `lastDs` as read, so the starters are read here
+        void loadStarters(urlDs);
       }
     });
   });
@@ -2400,14 +2402,20 @@
 
   /** Named graphs of the dataset (schema graph selector). */
   let namedGraphs = $state<string[]>([]);
+  const starterRuns = new Generation();
   async function loadStarters(name: string) {
+    // the page stays mounted across datasets, so the graphs and a late answer may be of the
+    // one before, or of an earlier visit to this one
+    const run = starterRuns.bump();
+    namedGraphs = [];
     try {
       const s = await api.datasetStats(name);
+      if (!starterRuns.isCurrent(run)) return;
       namedGraphs = s.graphs
         .map((g) => g.name)
         .filter((g): g is string => !!g && g !== INFERRED_GRAPH);
     } catch {
-      namedGraphs = [];
+      // the selector still offers the default graph and the union
     }
   }
 

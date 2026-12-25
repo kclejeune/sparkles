@@ -12983,10 +12983,11 @@ impl<'m> PseudoCache<'m> {
     }
 }
 
-/// Cache of live-node atom labels harvested from complete clash-free models,
-/// indexed by atom so refutation checks only scan models containing the subject atom.
+/// The most labels that a [`ModelCache`] keeps.
 const MAX_HARVESTED: usize = 4096;
 
+/// Cache of live-node atom labels harvested from complete clash-free models,
+/// indexed by atom so refutation checks only scan models containing the subject atom.
 struct ModelCache {
     labels: Vec<Box<[u32]>>,
     by_atom: Vec<Vec<u32>>,

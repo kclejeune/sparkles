@@ -1932,13 +1932,12 @@ impl Column {
     }
 }
 
-/// A page belongs to exactly one segment, column and aligned ordinal interval.
-/// Direct mapping evicts just one page on collision. The byte limit covers both
-/// the slot directory and every allocated page, including partially filled ones.
+/// A text column of one segment.
 type ColumnKey = (tantivy::index::SegmentId, Column);
 const ORDINALS: usize = 256;
 const ID_CACHE_BYTES: usize = 16 << 20;
 type PageSlot = Option<Box<OrdinalPage>>;
+/// A page belongs to exactly one segment, column and aligned ordinal interval.
 struct OrdinalPage {
     key: ColumnKey,
     base: u64,
@@ -1948,6 +1947,8 @@ struct OrdinalPage {
 #[derive(Default)]
 pub(crate) struct IdCache(parking_lot::Mutex<IdCacheState>);
 
+/// Direct mapping evicts just one page on collision. The byte limit covers both
+/// the slot directory and every allocated page, including partially filled ones.
 #[derive(Default)]
 struct IdCacheState {
     generation: u64,

@@ -1451,10 +1451,11 @@ fn embedding(ctx: &Ctx, values: &[f32], ctl: &Control) -> Result<Id> {
     literal(ctx, &text.bytes, crate::vector::DATATYPE, ctl)
 }
 
-/// Table columns own exact capacities until their backing moves to the private carrier.
+/// The position of a column of a [`Builder`].
 struct Col {
     pos: usize,
 }
+/// Table columns own exact capacities until their backing moves to the private carrier.
 struct Builder<'a> {
     vars: Buffer<VarId>,
     cols: Buffer<Buffer<Id>>,
@@ -1574,8 +1575,7 @@ fn summary_row(
     b.finish(1, ctx)
 }
 
-/// The indexes of the nodes to report, best first by `key` when a limit asks for the top
-/// rows, else in node order.
+/// `source` in a buffer charged to `ctl`.
 fn copied<T: Copy>(name: &'static str, source: &[T], ctl: &Control) -> Result<Buffer<T>> {
     let mut out = Buffer::new(name, source.len(), ctl)?;
     out.extend(source)?;
@@ -1601,6 +1601,8 @@ fn selected(n: usize, mut keep: impl FnMut(usize) -> bool, ctl: &Control) -> Res
     }
     Ok(out)
 }
+/// The indexes of the nodes to report, best first by `key` when a limit asks for the top
+/// rows, else in node order.
 fn pick(
     n: usize,
     limit: Option<usize>,

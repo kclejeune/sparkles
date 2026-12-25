@@ -14,8 +14,6 @@ pub(super) fn with_commit(mut r: Response, ds: &Dataset, seq: u64) -> Response {
     r
 }
 
-/// The client asked for a commit receipt: `receipt=true`, or an `Accept` that names the
-/// Sparkles media type (`*/*` does not count).
 /// The `Sparkles-Commit-Message` of a request, or why it is invalid (MCP writes and
 /// stored-query versions).
 pub fn commit_message_header(h: &HeaderMap) -> Result<Option<Arc<str>>, String> {
@@ -27,6 +25,8 @@ pub fn commit_message_header(h: &HeaderMap) -> Result<Option<Arc<str>>, String> 
     })
 }
 
+/// The client asked for a commit receipt: `receipt=true`, or an `Accept` that names the
+/// Sparkles media type (`*/*` does not count).
 pub(super) fn receipt_wanted(params: &Params, headers: &HeaderMap) -> bool {
     params.get("receipt").is_some_and(truthy) || params_wants_sparkles(headers)
 }

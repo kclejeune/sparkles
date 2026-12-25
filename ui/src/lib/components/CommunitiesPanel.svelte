@@ -11,6 +11,7 @@
   import { toasts } from '$lib/app.svelte';
   import { fmtInt, fmtRelative } from '$lib/format';
   import { displayIri } from '$lib/rdf';
+  import { LatestRun } from '$lib/supersede';
   import * as gr from '$lib/graphrag';
   import CommunityReport from './CommunityReport.svelte';
   import CommunityTreemap from './CommunityTreemap.svelte';
@@ -106,12 +107,14 @@
     return keep(forest);
   });
 
+  const loads = new LatestRun();
+
   async function load() {
-    const ctx = context;
+    const owns = loads.claim('status');
     loading = true;
     try {
       const [s, l] = await Promise.all([gr.status(ds), gr.communities(ds)]);
-      if (ctx !== context) return;
+      if (!owns()) return;
       st = s;
       list = l;
       error = null;
@@ -121,9 +124,9 @@
         detail = null;
       }
     } catch (e) {
-      error = e;
+      if (owns()) error = e;
     } finally {
-      loading = false;
+      if (owns()) loading = false;
     }
   }
 
@@ -165,6 +168,10 @@
       detail = null;
       st = null;
       list = null;
+      // a pending load of the dataset before sets neither its error nor its busy flag here
+      loads.abortAll();
+      error = null;
+      loading = false;
       if (!onMain) return;
       void load();
       void findRunning();

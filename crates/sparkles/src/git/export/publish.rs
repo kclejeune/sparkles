@@ -82,12 +82,7 @@ pub(super) fn serialize_pending_bounded(
     Ok(bytes)
 }
 
-/// Build a canonical tree in an isolated staging directory, assemble its Git tree object in
-/// an isolated temporary `GIT_INDEX_FILE` (never reading or writing `.git/index`), create a
-/// single-parent/orphan commit via `git commit-tree`, record a crash-recoverable pending
-/// publication journal, advance the target ref via compare-and-swap `git update-ref`,
-/// persist `mapping_path`, sync the working tree byte-exact without filters, and clear the
-/// pending journal.
+/// Inputs of [`build_and_publish_commit`].
 pub(super) struct PublishCommitRequest<'a> {
     pub(super) clean_repo: &'a Path,
     pub(super) canon_repo: &'a Path,
@@ -114,6 +109,12 @@ pub(super) struct PublishCommitRequest<'a> {
     pub(super) pending_path: &'a Path,
 }
 
+/// Build a canonical tree in an isolated staging directory, assemble its Git tree object in
+/// an isolated temporary `GIT_INDEX_FILE` (never reading or writing `.git/index`), create a
+/// single-parent/orphan commit via `git commit-tree`, record a crash-recoverable pending
+/// publication journal, advance the target ref via compare-and-swap `git update-ref`,
+/// persist `mapping_path`, sync the working tree byte-exact without filters, and clear the
+/// pending journal.
 pub(super) fn build_and_publish_commit(
     req: PublishCommitRequest<'_>,
 ) -> GitResult<(String, CommitMappingEntry)> {

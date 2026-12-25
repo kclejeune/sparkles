@@ -2401,7 +2401,6 @@ fn model_iri(pair: Option<&crate::models::Pair>) -> NamedNode {
     }
 }
 
-/// Run a claims ingestion of a document.
 /// The run's deadline and cancellation as a task control.
 fn control_of(r: &Run) -> Control {
     Control {
@@ -2442,6 +2441,7 @@ fn extract_and_link(
     Ok((ex, linked))
 }
 
+/// Run a claims ingestion of a document.
 pub(super) fn run(r: &mut Run, req: &Request) -> Result<Value, Failed> {
     let ctx = r.ctx;
     let t = target(r, req)?;

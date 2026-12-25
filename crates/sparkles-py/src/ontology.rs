@@ -192,7 +192,7 @@ fn profiles_json(ob: Option<&Bound<'_, PyAny>>) -> PyResult<J> {
     Ok(J::Array(out))
 }
 
-/// The members that name the ontology.
+/// The `imports` argument: whether to follow imports, or the name of a mode.
 #[derive(FromPyObject)]
 enum ReadImports {
     Follow(bool),
@@ -208,6 +208,7 @@ impl From<ReadImports> for J {
     }
 }
 
+/// The members that name the ontology.
 fn base(
     graph: Option<&Bound<'_, PyAny>>,
     imports: impl Into<J>,

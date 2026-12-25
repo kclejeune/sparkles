@@ -10177,7 +10177,7 @@ fn cached_store(n: usize, cache_bytes: u64) -> Store {
 /// which a cursor does not read in place from the index. Each row weighs 24 bytes.
 const BOUND_ROWS: &str = "SELECT ?s ?o ?x WHERE { ?s <urn:p> ?o BIND(?o + 1 AS ?x) }";
 
-/// The rows of a cursor run to its end.
+/// A cursor over the rows of `text`, in batches of `batch_rows` rows.
 fn cache_cursor(s: &Store, text: &str, opts: &QueryOptions, batch_rows: usize) -> QueryCursor {
     select_cursor(s.snapshot(), text, opts, &options(batch_rows)).unwrap()
 }
@@ -10213,6 +10213,7 @@ fn an_eager_entry_answers_a_cursor() {
     assert_eq!(c, eager.application_rows());
 }
 
+/// The rows of a cursor run to its end.
 fn streamed_rows(s: &Store, text: &str) -> Vec<Vec<Option<Term>>> {
     cache_cursor(s, text, &QueryOptions::default(), 8)
         .collect()

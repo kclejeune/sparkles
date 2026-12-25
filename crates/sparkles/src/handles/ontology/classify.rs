@@ -1501,7 +1501,7 @@ fn lookup_iri_admitted(
     found
 }
 
-/// The logical axioms of an ontology, in its order.
+/// The memory account that the parts of one ontology operation share.
 pub(super) type Working = Arc<parking_lot::Mutex<crate::reasoning::memory::Memory>>;
 
 pub(super) fn working(opts: &QueryOptions, opened: &Opened) -> Working {
@@ -1521,6 +1521,7 @@ pub(super) fn stage_assertion(memory: &Working, axiom: &Axiom) -> Result<()> {
         .grow((2 * sparkles_owl::classify::axiom_copy_bytes(&axiom.kind)) as u64)
 }
 
+/// The logical axioms of an ontology, in its order.
 pub(crate) fn logical_axioms(o: &sparkles_owl::read::Ontology) -> Vec<&AxiomKind> {
     o.axioms
         .keys()
@@ -2846,7 +2847,7 @@ impl Ontologies {
 
 #[cfg(test)]
 thread_local! {
-    /// Makes the next admission on this thread time out, as a full pool would.
+    /// Makes the next kept classification on this thread answer as a partial one.
     pub(super) static FORCE_PARTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FLIGHT_WAIT_NOTIFY: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
     /// Runs once on this thread just before the next kept flight takes its lock.
@@ -2854,6 +2855,7 @@ thread_local! {
     pub(super) static BEFORE_FLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     #[allow(clippy::type_complexity)]
     pub(super) static BEFORE_ADMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Makes the next admission on this thread time out, as a full pool would.
     pub(super) static REFUSE_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes the next kept classification on this thread answer as one whose modules'
     /// pass the deadline stopped.
@@ -2880,11 +2882,11 @@ thread_local! {
     pub(super) static RETYPED_REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Makes the next remap of retyped triples stop as a cancellation at its first poll.
     pub(super) static RETYPED_REMAP_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Makes a diff with retyped IRIs take the full scan, as it did before the remap, so
-    /// that a test can compare the two on one binary.
     /// Sets the request's cancel flag once a remap of retyped triples succeeds, after
     /// every poll of the remap itself.
     pub(super) static RETYPED_REMAP_CANCEL_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes a diff with retyped IRIs take the full scan, as it did before the remap, so
+    /// that a test can compare the two on one binary.
     pub(super) static RETYPED_REMAP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Counts capacity changes inside the retained-map patch insertion loop.
     pub(super) static RETAINED_PATCH_LOOP_RESIZES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3849,10 +3851,7 @@ pub(crate) fn file_working(opts: &QueryOptions) -> Working {
     ))
 }
 
-/// Runs a classification on the threads of `par` under the options' deadline,
-/// cancellation and memory budget, with the rules, the partial answer and the expansion
-/// strategy that `c` asks for.
-///
+/// What one kept classification flight classifies, and under which options.
 pub(super) struct KeptFlightRequest<'a> {
     pub(super) opened: &'a Opened,
     pub(super) req: &'a OntologyRequest,
@@ -3884,6 +3883,10 @@ pub(super) struct SaturateRun<'a> {
     pub(super) reused_credit: u64,
 }
 
+/// Runs a classification on the threads of `par` under the options' deadline,
+/// cancellation and memory budget, with the rules, the partial answer and the expansion
+/// strategy that the request asks for.
+///
 /// The modules' pass ([`Classification::cover`]) runs after the saturation under the same
 /// bounds, with the `dropped` axioms, and answers the one of them it reports as left out.
 /// The triples that `unmapped` then counts are left out too.

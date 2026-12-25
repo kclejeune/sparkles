@@ -6,6 +6,7 @@
   import { fmtInt, fmtRelative } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
   import { poll, type PollRetry } from '$lib/poll';
+  import { Generation } from '$lib/supersede';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import { validImportLimit } from '$lib/reasoning-ux';
   import InferenceSettings from './InferenceSettings.svelte';
@@ -48,28 +49,56 @@
 
   // --- status ----------------------------------------------------------------
   let status = $state<api.ReasoningStatus | null>(null);
+  /** Why the last read failed, while the status read before it stays shown. */
+  let statusError = $state<string | null>(null);
   let now = $state(Date.now());
+  /** Every read and write of the status, so that only the newest one sets it. */
+  const statusRuns = new Generation();
+  let statusOf = '';
 
   async function loadStatus(retry?: PollRetry) {
-    try {
-      status = await api.reasonStatus(target, retry);
-    } catch {
-      // older servers have no status route: fall back to the dataset info
+    const run = statusRuns.bump();
+    if (statusOf !== target) {
+      // the last status stays through a failed read, but not that of another dataset or branch
+      statusOf = target;
       status = null;
+      statusError = null;
+    }
+    try {
+      const read = await api.reasonStatus(target, retry);
+      if (!statusRuns.isCurrent(run)) return;
+      status = read;
+      statusError = null;
+    } catch (e) {
+      if (!statusRuns.isCurrent(run)) return;
+      // older servers have no status route: fall back to the dataset info
+      const missing = api.routeMissing(e);
+      if (missing) status = null;
+      statusError = missing ? null : api.errorMessage(e);
     }
   }
 
   let savingAuto = $state(false);
   /** Turn the dataset's own automatic re-runs on or off, or (null) follow the server. */
   async function setAuto(enabled: boolean | null) {
+    const t = target;
+    // a read in flight may have seen the setting before this write
+    const run = statusRuns.bump();
     savingAuto = true;
     try {
-      status =
-        enabled == null
-          ? await api.clearAutoReasoning(target)
-          : await api.setAutoReasoning(target, enabled);
+      const saved =
+        enabled == null ? await api.clearAutoReasoning(t) : await api.setAutoReasoning(t, enabled);
+      if (statusRuns.isCurrent(run)) {
+        status = saved;
+        statusError = null;
+      } else if (t === target) {
+        // a read overlapped the write, and only another one tells which of them is newer
+        await loadStatus();
+      }
     } catch (e) {
       toasts.error('Could not change automatic re-runs', e);
+      // the write gave up the read that was in flight
+      if (t === target) void loadStatus();
     } finally {
       savingAuto = false;
     }
@@ -92,13 +121,15 @@
     const p = poll(
       async (retry) => {
         await loadStatus(retry);
-        return !!status?.auto.scheduledAt;
+        // a failed read backs off, and is tried again until one succeeds
+        return !statusError && !!status?.auto.scheduledAt;
       },
       {
         interval: 2000,
         idle: 5000,
         maxIdle: 60_000,
-        when: () => !!(status?.auto.scheduledAt || (status?.auto.enabled && status.stale)),
+        when: () =>
+          !!(statusError || status?.auto.scheduledAt || (status?.auto.enabled && status.stale)),
         target: () => panel,
         immediate: false,
       },
@@ -182,6 +213,13 @@
     {/if}
   </div>
   <div class="panel-body reason">
+    {#if statusError}
+      <p class="error-box" role="alert">
+        <strong>Could not read the reasoning status.</strong>
+        {statusError}
+        <button class="btn sm" type="button" onclick={() => void loadStatus()}>Retry</button>
+      </p>
+    {/if}
     {#if r}
       <div class="status" class:stale={stale !== false}>
         <span class="line">

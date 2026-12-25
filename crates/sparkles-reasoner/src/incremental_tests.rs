@@ -2255,9 +2255,6 @@ fn check_lookups(c: &Closure, snap: &Arc<Snapshot>, what: &str) -> usize {
     answers.len()
 }
 
-/// Random changes, each followed by an incremental run checked against a full run.
-/// Some steps undo the previous one, and some reach their state through an earlier
-/// commit, so the remembered lookups take in several commits at once.
 /// The change an update reports against the closures around it: a derived fact
 /// that was not in the old closure is an addition, a fact of the old closure that no
 /// longer holds is a removal, an addition is a live derived fact, and a removed fact
@@ -2314,6 +2311,9 @@ fn check_change(
     }
 }
 
+/// Random changes, each followed by an incremental run checked against a full run.
+/// Some steps undo the previous one, and some reach their state through an earlier
+/// commit, so the remembered lookups take in several commits at once.
 fn differential(text: &str, owl: bool, lists: bool, seed: u64, steps: usize) -> (usize, usize) {
     let v = Vocab::new();
     let mut r = Rng(seed);

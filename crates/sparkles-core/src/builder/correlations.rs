@@ -481,15 +481,7 @@ impl Piece {
     }
 }
 
-/// Count the node sets of the generation in `dir`, whose SPO and OPS are written, on
-/// `threads` threads, with at most `seen` distinct sets counted while a pass runs.
-///
-/// The result does not depend on `threads` or on the order the threads meet the nodes.
-/// When the data has at most `seen` distinct signatures, one pass counts them all
-/// exactly. Otherwise the first pass also fills a count-min sketch of the nodes per
-/// signature, and a second pass counts exactly the `seen` signatures with the most nodes
-/// by the sketch, ties broken by a stable hash of the signature. Either way every kept
-/// signature holds all its nodes and the remainder all the others.
+/// [`node_sets_with_links`] under the default build options, without the links.
 #[cfg(test)]
 pub(crate) fn node_sets_seen(
     dir: &Path,
@@ -510,6 +502,17 @@ pub(crate) fn node_sets_seen(
     .map(|(sets, rest, _)| (sets, rest))
 }
 
+/// Count the node sets of the generation in `dir`, whose SPO and OPS are written, on
+/// `threads` threads, with at most `seen` distinct sets counted while a pass runs.
+///
+/// The result does not depend on `threads` or on the order the threads meet the nodes.
+/// When the data has at most `seen` distinct signatures, one pass counts them all
+/// exactly. Otherwise the first pass also fills a count-min sketch of the nodes per
+/// signature, and a second pass counts exactly the `seen` signatures with the most nodes
+/// by the sketch, ties broken by a stable hash of the signature. Either way every kept
+/// signature holds all its nodes and the remainder all the others.
+///
+/// The links between the kept sets are sampled for `predicates`.
 pub(crate) fn node_sets_with_links(
     dir: &Path,
     rdf_type: Option<u64>,

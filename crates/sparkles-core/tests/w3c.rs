@@ -725,9 +725,7 @@ fn cursor_answer(
     Ok(answer)
 }
 
-/// The answer of the reference evaluator, which parses the test's data files itself.
-/// A query that it does not evaluate is an error that starts with `reference
-/// unsupported`.
+/// `t` with `f` applied to each blank node, also inside triple terms.
 fn rename_term(t: Term, f: &dyn Fn(&oxrdf::BlankNode) -> oxrdf::BlankNode) -> Term {
     match t {
         Term::BlankNode(b) => Term::BlankNode(f(&b)),
@@ -758,6 +756,9 @@ fn rename_quad(q: Quad, f: &dyn Fn(&oxrdf::BlankNode) -> oxrdf::BlankNode) -> Qu
     }
 }
 
+/// The answer of the reference evaluator, which parses the test's data files itself.
+/// A query that it does not evaluate is an error that starts with `reference
+/// unsupported`.
 fn reference_answer(
     m: &Manifest,
     action: &NamedOrBlankNode,

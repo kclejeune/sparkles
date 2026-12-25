@@ -617,11 +617,12 @@ mod on {
         }))
     }
 
+    /// The most boxes sampled per layer.
+    const LAYER_SAMPLE: usize = 128;
+
     /// Stratify the sample by predicate before applying the subject and graph
     /// restrictions. Base rows follow configuration order. Recent rows can mix
     /// predicates, so take a bounded sample of their physical positions directly.
-    const LAYER_SAMPLE: usize = 128;
-
     fn layer_boxes(ctx: &Ctx, node: &Node, var: VarId) -> Result<Vec<[f64; 4]>> {
         let mut boxes = Vec::with_capacity(LAYER_SAMPLE);
         let Kind::Scan(scan) = &node.kind else {

@@ -317,7 +317,6 @@ impl OwnerEntry {
     }
 }
 
-/// `sha256:` and the lowercase hex SHA-256 digest of `bytes`.
 /// [`settings_digest`] of the concatenation of `parts`, without concatenating them.
 pub fn settings_digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     use sha2::{Digest, Sha256};
@@ -335,6 +334,7 @@ pub fn settings_digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> S
     out
 }
 
+/// `sha256:` and the lowercase hex SHA-256 digest of `bytes`.
 pub fn settings_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;

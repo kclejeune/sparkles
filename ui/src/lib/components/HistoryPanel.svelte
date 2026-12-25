@@ -83,6 +83,8 @@
   async function reload() {
     const owns = runs.claim('history');
     loading = true;
+    // the reload supersedes a page of older commits, which then leaves its flag alone
+    loadingOlder = false;
     try {
       const p = await api.commits(target, { limit: PAGE });
       if (!owns()) return;
@@ -97,7 +99,8 @@
   }
 
   async function loadOlder() {
-    if (!page) return;
+    // a pending reload replaces the list the page would extend
+    if (!page || loading) return;
     const before = nextBefore(page, shown);
     if (before == null) return;
     const owns = runs.claim('history');
@@ -559,7 +562,7 @@
         </span>
         <span class="spacer"></span>
         {#if more}
-          <button class="btn sm" onclick={loadOlder} disabled={loadingOlder}>
+          <button class="btn sm" onclick={loadOlder} disabled={loading || loadingOlder}>
             {#if loadingOlder}<span class="spinner"></span>{:else}<Icon
                 name="chevronDown"
                 size={13}

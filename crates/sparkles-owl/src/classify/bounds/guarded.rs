@@ -2003,6 +2003,10 @@ fn strengthened(
     Ok(horn(&k, s)?.then_some((k, width)))
 }
 
+pub(super) type SpecializeOut = (Vec<K>, Vec<K>);
+pub(super) type RefutationTables = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+type DiffInds = (Vec<(u32, u32)>, Vec<u32>);
+
 /// Specializes guarded existential clauses `L ⊑ ∃p.F` for subclasses `A ⊑ L` that also
 /// carry universal restrictions `A ⊑ ∀p.G`:
 /// - When `G` is Horn, `O ⊨ A ⊑ ∃p.(F ⊓ G)` is emitted as a Horn axiom for `L⁺` and `U`,
@@ -2013,10 +2017,6 @@ fn strengthened(
 ///   added as a guarded clause, together with `A ⊑ W_{orig}` in `extra_witness` so `A` is
 ///   exempt from the parent `L ⊑ ∃p.F` clause (since any element of `A` satisfies the
 ///   stronger specialized clause and hence `∃p.F`).
-pub(super) type SpecializeOut = (Vec<K>, Vec<K>);
-pub(super) type RefutationTables = (Vec<(u32, u32)>, Vec<(u32, u32)>);
-type DiffInds = (Vec<(u32, u32)>, Vec<u32>);
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn specialize_existentials(
     plain: &[&K],

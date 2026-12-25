@@ -592,7 +592,6 @@ pub enum Kind {
         aggs: Vec<(VarId, Agg)>,
         weight_vars: Vec<VarId>,
     },
-    /// `COUNT(*)` over a single scan answered from index metadata
     /// `COUNT(*)` over a join: counts matching pairs without materializing them. `keys`
     /// are the join's, so that a cursor can run the join itself and count its rows.
     CountJoin {
@@ -619,6 +618,7 @@ pub enum Kind {
     CountJoinRuns {
         var: VarId,
     },
+    /// `COUNT(*)` over a single scan answered from index metadata
     CountScan {
         spec: ScanSpec,
         var: VarId,

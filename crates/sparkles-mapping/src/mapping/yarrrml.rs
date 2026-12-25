@@ -391,11 +391,11 @@ fn file_decl(
     Ok(SourceDecl { kind, iterator })
 }
 
-/// One translated mapping before its joins are resolved: the triples maps of each
-/// (source, subject) pair, and the joins of its objects by mapping name.
 /// A join by name: the parent mapping and the (child, parent) references.
 type NamedJoin = (String, Vec<(String, String)>);
 
+/// One translated mapping before its joins are resolved: the triples maps of each
+/// (source, subject) pair, and the joins of its objects by mapping name.
 struct Pending {
     name: String,
     maps: Vec<TriplesMap>,

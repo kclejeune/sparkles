@@ -95,10 +95,10 @@ const MAX_CHANGES: u32 = 256;
 /// List cells read per list before an instance counts as unknown.
 const MAX_LIST: usize = 1 << 16;
 
-/// The working bound of the products and sums of one fact's evaluation.
 /// The most unions one premise of a rule instance adds to the product of the others.
 const MAX_UNIONS: usize = 1 << 14;
 
+/// The working bound of the products and sums of one fact's evaluation.
 fn pool_cap(max: usize) -> usize {
     (max * 4).max(64)
 }

@@ -1011,8 +1011,9 @@ pub(crate) struct Session {
     snap: Arc<Snapshot>,
     terms: Terms,
     compiled: Compiled,
-    /// whether the demand program rewrites linear recursion (see [`demand::transform`])
+    /// the closure over representatives that the demands read, once it is prepared
     representatives: Option<representatives::Representatives>,
+    /// whether the demand program rewrites linear recursion (see [`demand::transform`])
     rewrite_linear: bool,
     graphs: Vec<Id>,
     _graphs_held: Held,
@@ -1703,8 +1704,6 @@ impl Session {
         Ok((map, held))
     }
 
-    /// The equality table of the session's derived facts, with the charge for building
-    /// it, or `None` when it is not kept (see [`Session::cache_equality`]).
     /// The facts of [`equality_table`](Self::equality_table), for tests.
     #[cfg(test)]
     pub(crate) fn equality_facts_for_tests(&self) -> Option<Vec<[u64; 3]>> {
@@ -1726,6 +1725,8 @@ impl Session {
         program_rules(source, None, terms, budget, &mut w, &stop).map(|_compiled| budget.used())
     }
 
+    /// The equality table of the session's derived facts, with the charge for building
+    /// it, or `None` when it is not kept (see [`Session::cache_equality`]).
     fn equality_table(&self) -> Option<(Table, Held)> {
         let g = self.graph.as_ref().expect("graph made");
         // a relation fact is left out: the handle of its tail is a local term whose
@@ -1944,9 +1945,6 @@ impl Session {
             && closure.saturating_mul(1024) <= self.budget.available())
     }
 
-    /// Specialize the rules to the schema (see [`crate::specialize`]), the first time a
-    /// demand derives: the schema comes from the table cache or a pass of its own, and the
-    /// query's program is made again over the specialized rules.
     /// Make this session's view the anchor of later and earlier commits whose differing
     /// quads `rules`, the rules its program is made from, cannot read or give (spec F17
     /// §6.2). Only a session that holds the view's facts and nothing else yet anchors, as
@@ -1987,6 +1985,9 @@ impl Session {
         Ok(())
     }
 
+    /// Specialize the rules to the schema (see [`crate::specialize`]), the first time a
+    /// demand derives: the schema comes from the table cache or a pass of its own, and the
+    /// query's program is made again over the specialized rules.
     fn ensure_program(&mut self) -> Result<()> {
         if self.specialized {
             return Ok(());

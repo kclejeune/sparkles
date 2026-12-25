@@ -175,13 +175,13 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
     Ok(warning.response((StatusCode::ACCEPTED, Json(task)).into_response()))
 }
 
-/// Whether `p` may see task `t`: read on its dataset or the dataset it creates;
-/// `server-admin` for a server-scoped task (no dataset).
 /// The figures of the cache of view-only algorithm runs, for `/metrics`.
 pub fn algo_view_metrics(out: &mut String) {
     algo::view::metrics(out);
 }
 
+/// Whether `p` may see task `t`: read on its dataset or the dataset it creates;
+/// `server-admin` for a server-scoped task (no dataset).
 fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task) -> bool {
     // a background view-only run is followed by the callers that started or joined it,
     // whose view may be restricted

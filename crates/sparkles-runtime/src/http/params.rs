@@ -272,8 +272,6 @@ pub fn update_timeout(st: &AppState, params: &Params) -> Option<Duration> {
         .or(st.limits.update_timeout)
 }
 
-/// A cancellation flag and the guard that sets it when dropped: kept in a handler's
-/// future, it stops the engine work of a request whose client disconnected.
 /// A streamed response body that holds its request's cancel guard, so that the
 /// producer keeps running while the body is read and stops once the body is dropped.
 pub struct CancelBody<G = CancelOnDrop> {
@@ -301,6 +299,8 @@ impl<G: Unpin> http_body::Body for CancelBody<G> {
     }
 }
 
+/// A cancellation flag and the guard that sets it when dropped: kept in a handler's
+/// future, it stops the engine work of a request whose client disconnected.
 pub fn cancel_on_drop() -> (Arc<AtomicBool>, CancelOnDrop) {
     let cancel = Arc::new(AtomicBool::new(false));
     (cancel.clone(), CancelOnDrop(cancel))

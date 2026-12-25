@@ -432,9 +432,10 @@ fn dangling(id: Id) -> Error {
     Error::Corrupt(format!("dangling id {id:?} in a diff"))
 }
 
-/// The net changes found so far: each effective change toggles its quad.
+/// Reserves that many more bytes for a diff, or refuses them.
 type DiffAdmission<'a> = &'a dyn Fn(u64) -> Result<()>;
 
+/// The net changes found so far: each effective change toggles its quad.
 struct Net<'o> {
     admission: Option<DiffAdmission<'o>>,
     map: FxHashMap<QuadKey, bool>,

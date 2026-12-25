@@ -1473,26 +1473,6 @@ struct Pending {
     negative_claims: Vec<NamedNode>,
 }
 
-/// Append `decisions` under the review policy `policy` of the evidence settings, as one
-/// commit of the evidence owner on `logical`, which is `main` or one of its branches.
-/// `read` is asked what the caller may read on a dataset and branch, by their current
-/// names, as [`Resolution::all`] describes.
-///
-/// `options.if_head` is required, and every read is made at that head. The caller needs
-/// update and read grants on the policy's decisions, supports and output graphs, read
-/// access to each target and, for an acceptance, to every evidence link of the target
-/// with its reference and what that names, and to every negative claim of the same
-/// proposition in the policy's evidence boundary. Such a record it cannot read answers
-/// as the target being unavailable.
-///
-/// Refusals, which write nothing: invalid input, `policy-changed` for another policy
-/// version, `head-changed`, `evidence-unavailable` for a target that is unreadable,
-/// missing or outside the policy's boundary, `target-changed` for another target digest,
-/// `decision-superseded` when `supersedes` is not the target's current decision,
-/// `target-withdrawn` for an acceptance of a withdrawn claim, `evidence-conflict` for an
-/// acceptance a `refuse` policy meets with contrary evidence, `projection-unavailable`
-/// when a protection of the policy's projection changed, `idempotency-conflict` and
-/// `authority-changed`.
 /// Review result paired with the exact commit timestamp and policy definition bound by
 /// the operation's settings capability (or proved from the original configuration/records
 /// on replay; `None` when replay metadata cannot prove the original policy).
@@ -1521,6 +1501,18 @@ struct ReplayPolicyInfo {
     maps: Option<NamedNode>,
 }
 
+/// Inputs of [`resolve_replay_policy`].
+struct ReplayPolicyQuery<'a> {
+    main: &'a Dataset,
+    logical: &'a Dataset,
+    origin_branch: Uuid,
+    commit: u64,
+    policy_name: &'a str,
+    policy_version: u32,
+    preparation: &'a crate::access::Preparation,
+    visibility: &'a PreparedReplayVisibility<'a>,
+}
+
 /// Resolve the original policy metadata for a contract review replay from the bound
 /// historical configuration at `(origin_branch, At::Commit(commit))`.
 ///
@@ -1533,17 +1525,6 @@ struct ReplayPolicyInfo {
 /// `LegacyUnbound` pre-activation commit, or foreign lineage), omits the optional policy
 /// reference (`Ok(None)`) rather than returning unproved metadata or reading unmasked
 /// records, while preserving the authenticated replay itself.
-struct ReplayPolicyQuery<'a> {
-    main: &'a Dataset,
-    logical: &'a Dataset,
-    origin_branch: Uuid,
-    commit: u64,
-    policy_name: &'a str,
-    policy_version: u32,
-    preparation: &'a crate::access::Preparation,
-    visibility: &'a PreparedReplayVisibility<'a>,
-}
-
 fn resolve_replay_policy(query: ReplayPolicyQuery<'_>) -> Result<Option<ReplayPolicyInfo>> {
     let ReplayPolicyQuery {
         main,
@@ -2441,6 +2422,26 @@ pub(super) struct ReviewRequest<'a> {
     pub(super) control: &'a Control,
 }
 
+/// Append `decisions` under the review policy `policy_name` of the evidence settings, as
+/// one commit of the evidence owner on `logical`, which is `main` or one of its branches.
+/// `read` is asked what the caller may read on a dataset and branch, by their current
+/// names, as [`Resolution::all`] describes.
+///
+/// `options.if_head` is required, and every read is made at that head. The caller needs
+/// update and read grants on the policy's decisions, supports and output graphs, read
+/// access to each target and, for an acceptance, to every evidence link of the target
+/// with its reference and what that names, and to every negative claim of the same
+/// proposition in the policy's evidence boundary. Such a record it cannot read answers
+/// as the target being unavailable.
+///
+/// Refusals, which write nothing: invalid input, `policy-changed` for another policy
+/// version, `head-changed`, `evidence-unavailable` for a target that is unreadable,
+/// missing or outside the policy's boundary, `target-changed` for another target digest,
+/// `decision-superseded` when `supersedes` is not the target's current decision,
+/// `target-withdrawn` for an acceptance of a withdrawn claim, `evidence-conflict` for an
+/// acceptance a `refuse` policy meets with contrary evidence, `projection-unavailable`
+/// when a protection of the policy's projection changed, `idempotency-conflict` and
+/// `authority-changed`.
 #[allow(clippy::too_many_arguments)]
 pub fn review(
     catalog: Option<&Catalog>,

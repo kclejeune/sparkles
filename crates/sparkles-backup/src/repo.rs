@@ -502,13 +502,13 @@ fn check_destination(cfg: &RepoConfig, p: &OutboundPolicy) -> Result<()> {
     Ok(())
 }
 
-/// Resolves the host names of a repository's connections through an outbound policy
-/// (every address must be allowed; the connection goes to exactly those addresses).
 /// Every host name and every address: excluded from the placeholder proxy of
 /// repositories under an outbound policy.
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 const NO_PROXY_EXCLUDES: &str = "*,0.0.0.0/0,::/0";
 
+/// Resolves the host names of a repository's connections through an outbound policy
+/// (every address must be allowed; the connection goes to exactly those addresses).
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 #[derive(Debug)]
 struct PolicyResolver(std::panic::AssertUnwindSafe<OutboundPolicy>);

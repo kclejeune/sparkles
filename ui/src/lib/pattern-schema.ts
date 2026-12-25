@@ -35,6 +35,9 @@ export const PAGE = 1000;
 export const HOLD = 10_000;
 /** Profiles kept per commit (§4.6). */
 export const PROFILES = 50;
+/** How long a failed profile read waits before the next one, doubling up to the second. */
+export const RETRY_MS = 1000;
+export const MAX_RETRY_MS = 60_000;
 
 /**
  * The schema of one dataset at one state, read once and paged on demand. `error` says why
@@ -96,13 +99,20 @@ export class SchemaSource {
     }
   }
 
-  /** The profile of a class, fetched once per commit, at most `PROFILES` kept. */
+  /**
+   * The profile of a class, fetched once per commit, at most `PROFILES` kept. Null is the
+   * server's answer that it has none, and a failed read rejects and is not kept.
+   */
   profile(cls: string, signal?: AbortSignal): Promise<ClassProfile | null> {
     const key = `${this.commit ?? ''}|${cls}`;
     let p = this.profiles.get(key);
     if (!p) {
-      p = this.api.profile(this.ds, cls, { at: this.at, signal }).catch(() => null);
-      this.profiles.set(key, p);
+      const read = this.api.profile(this.ds, cls, { at: this.at, signal });
+      p = read;
+      this.profiles.set(key, read);
+      read.catch(() => {
+        if (this.profiles.get(key) === read) this.profiles.delete(key);
+      });
       while (this.profiles.size > PROFILES)
         this.profiles.delete(this.profiles.keys().next().value!);
     }
@@ -122,11 +132,13 @@ export class SchemaSource {
 /**
  * The profiles the pane holds for one schema source. A class is asked for once; a request
  * on its way is never evicted, and beyond `limit` answers the oldest answered one goes, so
- * redraws while answers arrive never ask again for what is coming.
+ * redraws while answers arrive never ask again for what is coming. A failed request is not an
+ * answer: the class is asked for again, no sooner than a delay that grows with each failure.
  */
 export class ProfileCache {
   private answered = new Map<string, ClassProfile | null>();
   private asking = new Set<string>();
+  private failed = new Map<string, { times: number; until: number }>();
 
   constructor(
     private fetch: (cls: string) => Promise<ClassProfile | null>,
@@ -137,17 +149,24 @@ export class ProfileCache {
    * arrives. */
   get(cls: string, onload: () => void): ClassProfile | null {
     if (this.answered.has(cls)) return this.answered.get(cls) ?? null;
-    if (!this.asking.has(cls)) {
+    if (!this.asking.has(cls) && Date.now() >= (this.failed.get(cls)?.until ?? 0)) {
       this.asking.add(cls);
-      void this.fetch(cls)
-        .catch(() => null)
-        .then((p) => {
+      void this.fetch(cls).then(
+        (p) => {
           this.asking.delete(cls);
+          this.failed.delete(cls);
           this.answered.set(cls, p);
           while (this.answered.size > this.limit)
             this.answered.delete(this.answered.keys().next().value!);
           onload();
-        });
+        },
+        () => {
+          this.asking.delete(cls);
+          const times = (this.failed.get(cls)?.times ?? 0) + 1;
+          const wait = Math.min(RETRY_MS * 2 ** (times - 1), MAX_RETRY_MS);
+          this.failed.set(cls, { times, until: Date.now() + wait });
+        },
+      );
     }
     return null;
   }

@@ -743,20 +743,6 @@ fn shared_payload_does_not_skip_interner_handle_admission() {
 }
 
 #[test]
-fn compiled_numeric_owner_sizes_are_recorded() {
-    println!(
-        "numeric owner sizes: Number={} Value={} DataVal={} CanonicalBigNumber={} NumericLedger={} Group={} Extra={}",
-        size_of::<Number>(),
-        size_of::<Value>(),
-        size_of::<DataVal>(),
-        size_of::<CanonicalBigNumber>(),
-        size_of::<NumericLedger>(),
-        size_of::<super::super::saturate::Group>(),
-        size_of::<super::super::saturate::Extra>()
-    );
-}
-
-#[test]
 fn a_parallel_numeric_memory_stop_cannot_merge_an_axiom_away() {
     // Unit builds deliberately lower PARALLEL_AXIOMS to 64. The pool accepts ordinary
     // chunk/name growth and refuses only the much larger numeric workspace grant.

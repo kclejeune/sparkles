@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ClassProfile, SchemaSummary } from './api';
 import { effectivePrefixes, filtersOf, type PatternAnswer, type PatternOk } from './pattern';
 import { constant, expression, formOf, formsFor, kindOf, XSD, type Op } from './pattern-filters';
@@ -7,7 +7,9 @@ import {
   datatypesOf,
   localName,
   narrow,
+  MAX_RETRY_MS,
   ProfileCache,
+  RETRY_MS,
   rankPredicates,
   SchemaSource,
   varName,
@@ -205,6 +207,46 @@ describe('the filter forms', () => {
       await Promise.resolve();
     }
     expect(asked).toBe(30);
+  });
+
+  it('asks for a profile again after a failed read, and keeps an answer of none', async () => {
+    vi.useFakeTimers();
+    try {
+      const { api } = fakeApi();
+      const read = vi
+        .fn<SchemaApi['profile']>()
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue(null);
+      const s = new SchemaSource({ ...api, profile: read }, 'ds');
+      const cache = new ProfileCache((c) => s.profile(c));
+      const onload = vi.fn();
+      const get = async () => {
+        cache.get(`${EX}C`, onload);
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      await get();
+      // a redraw at once does not ask again
+      await get();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(onload).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await get();
+      expect(read).toHaveBeenCalledTimes(2);
+      // the second failure waits twice as long
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await get();
+      expect(read).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await get();
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(onload).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(MAX_RETRY_MS);
+      await get();
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pages one request at a time per list (review round 1)', async () => {

@@ -249,8 +249,6 @@ fn consolidate(s: Sols) -> Sols {
         .collect()
 }
 
-/// The pattern's solutions over `data`, by brute force, with bag weights and exact
-/// polynomials.
 /// A stored quad: subject, predicate, object and graph, 0 for the default graph.
 type Quad = (u8, u8, u8, u8);
 
@@ -281,6 +279,8 @@ impl Data {
     }
 }
 
+/// The pattern's solutions over `data`, by brute force, with bag weights and exact
+/// polynomials.
 fn eval(q: &Q, data: &Data) -> Sols {
     match q {
         Q::Bgp(ps) => {

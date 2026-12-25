@@ -102,14 +102,14 @@ struct PrepSlot {
     next: usize,
 }
 
+type PrepHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
+
 /// Bounded LRU cache of [`Prepared`] geometries for spatial joins (single-owner per Rayon
 /// worker or per pull of a resumable cursor).
 ///
 /// Memory admission is optional: if a new prepared structure cannot fit within the
 /// query's remaining memory budget, caching is skipped and the caller falls back cleanly
 /// to unprepared evaluation without failing the query.
-type PrepHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
-
 pub(crate) struct PreparedCache {
     map: PrepHashMap<PrepKey, usize>,
     slots: Vec<PrepSlot>,

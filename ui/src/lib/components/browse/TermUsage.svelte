@@ -5,8 +5,10 @@
   // it. Each list shows its first subjects, and More reads further pages through SPARQL in
   // IRI order, by an offset of its own, skipping the subjects already shown.
   import { INCOMING_WORDS, PAGE, type Incoming, type Linker, type MentionGroup } from '$lib/browse';
+  import { errorMessage } from '$lib/api';
   import type { AxiomJson } from '$lib/ontology';
   import type { PrefixMap } from '$lib/rdf';
+  import { Generation } from '$lib/supersede';
   import AxiomProse from './AxiomProse.svelte';
 
   let {
@@ -43,10 +45,13 @@
 
   const lists = $derived(incoming.filter((i) => !skip.includes(i.property)));
   /** Subjects read past the first page, by list, with the SPARQL offset each has reached. */
-  type Extra = { items: string[]; offset: number; done: boolean; busy: boolean };
+  type Extra = { items: string[]; offset: number; done: boolean; busy: boolean; error?: string };
   let extra = $state<Record<string, Extra>>({});
+  /** Bumped with the entity, so that a page read for the one before is dropped. */
+  const generation = new Generation();
   $effect(() => {
     void iri;
+    generation.bump();
     extra = {};
   });
   const count = $derived(total + lists.reduce((n, i) => n + i.count, 0) + (usage?.count ?? 0));
@@ -56,7 +61,8 @@
     if (!more) return;
     const key = keyOf(kind, i);
     const was = extra[key] ?? { items: [], offset: 0, done: false, busy: false };
-    extra[key] = { ...was, busy: true };
+    const gen = generation.current;
+    extra[key] = { ...was, busy: true, error: undefined };
     try {
       const seen = new Set([...i.subjects, ...was.items]);
       const items = [...was.items];
@@ -65,6 +71,7 @@
       // a page can hold only subjects the first page showed, so read on until one is new
       while (!done && items.length === was.items.length) {
         const got = await more(kind, i.property, offset);
+        if (!generation.isCurrent(gen)) return;
         offset += got.length;
         done = got.length < PAGE;
         for (const s of got) if (!seen.has(s)) (seen.add(s), items.push(s));
@@ -76,8 +83,8 @@
         done: done || (!i.more && i.subjects.length + items.length >= i.count),
         busy: false,
       };
-    } catch {
-      extra[key] = { ...was, busy: false };
+    } catch (e) {
+      if (generation.isCurrent(gen)) extra[key] = { ...was, busy: false, error: errorMessage(e) };
     }
   }
   const heading = (i: Incoming) =>
@@ -104,6 +111,7 @@
   <div class="grp" data-property={i.property}>
     <h3>{h} <span class="count-badge">{i.count.toLocaleString('en-US')}</span></h3>
     {@render subjectList([...i.subjects, ...(ex?.items ?? [])])}
+    {#if ex?.error}<p class="error-box" role="alert">Could not read more. {ex.error}</p>{/if}
     {#if more && (i.more || left > 0) && !ex?.done}
       <button class="more-btn" type="button" disabled={ex?.busy} onclick={() => readMore(kind, i)}
         >{ex?.busy

@@ -2557,7 +2557,6 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// Whether an expression calls BNODE, which needs each solution numbered.
 /// The variables in scope of `p`, the only ones that its solutions can bind.
 fn in_scope(p: &GraphPattern) -> HashSet<Variable> {
     let mut out = HashSet::new();
@@ -2567,6 +2566,7 @@ fn in_scope(p: &GraphPattern) -> HashSet<Variable> {
     out
 }
 
+/// Whether an expression calls BNODE, which needs each solution numbered.
 fn reads_bnode(e: &Expression) -> bool {
     format!("{e:?}").contains("BNode")
 }

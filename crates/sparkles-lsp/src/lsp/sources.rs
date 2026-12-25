@@ -112,9 +112,7 @@ impl Sources {
     }
 }
 
-/// `GET {server}/$/prefixes/{dataset}` with the token of `SPARKLES_TOKEN` or the saved
-/// login. Plain `http` is refused for hosts other than loopback, as in every remote
-/// command.
+/// The saved logins, with a warning when others can read the file.
 #[cfg(feature = "auth")]
 fn load_credentials() -> anyhow::Result<sparkles_client::credentials::Credentials> {
     let p = sparkles_client::credentials::path()?;
@@ -128,6 +126,9 @@ fn load_credentials() -> anyhow::Result<sparkles_client::credentials::Credential
     Ok(sparkles_client::credentials::Credentials::load_from(&p)?)
 }
 
+/// `GET {server}/$/prefixes/{dataset}` with the token of `SPARKLES_TOKEN` or the saved
+/// login. Plain `http` is refused for hosts other than loopback, as in every remote
+/// command.
 #[cfg(feature = "auth")]
 fn read(src: &ServerSource) -> anyhow::Result<BTreeMap<String, String>> {
     use anyhow::Context;

@@ -1014,10 +1014,7 @@ impl Resized {
     }
 }
 
-/// `F geo:hasDefaultGeometry G` for every `F` of the input graphs with exactly one
-/// `geo:hasGeometry` (`G`) and no `geo:hasDefaultGeometry` (Jena's
-/// `applyDefaultGeometry`), sorted, with their charge to `budget`. Two scans of the
-/// input graphs, one per property.
+/// Fail when the run was cancelled or its analysis context refuses to go on.
 fn check_run_controls(opts: &ReasonOptions) -> anyhow::Result<()> {
     if let Some(context) = &opts.analysis {
         context.check()?;
@@ -1086,6 +1083,10 @@ fn default_geometries(
     default_geometries_controlled(base, terms, budget, || Ok(()))
 }
 
+/// `F geo:hasDefaultGeometry G` for every `F` of the input graphs with exactly one
+/// `geo:hasGeometry` (`G`) and no `geo:hasDefaultGeometry` (Jena's
+/// `applyDefaultGeometry`), sorted, with their charge to `budget`. Two scans of the
+/// input graphs, one per property.
 fn default_geometries_controlled(
     base: &facts::Base,
     terms: &Terms,
@@ -1227,9 +1228,7 @@ fn push_admitted<T>(
     Ok(())
 }
 
-/// Sort `values` ascending in `O(values.len())` time using bounded-pass 8-bit LSD radix
-/// sort (skipping uniform byte lanes), charging the single scratch buffer against `held`
-/// and polling `check` each pass.
+/// What a reconciliation did before a cancellation stopped it, for tests.
 #[cfg(test)]
 #[derive(Clone, Copy, Default, Debug)]
 struct ReconcileCancelProgress {
@@ -1289,6 +1288,9 @@ impl Drop for ShrinkGuard<'_> {
     }
 }
 
+/// Sort `values` ascending in `O(values.len())` time using bounded-pass 8-bit LSD radix
+/// sort (skipping uniform byte lanes), charging the single scratch buffer against `held`
+/// and polling `check` each pass.
 fn radix_sort_u64(
     values: &mut Vec<u64>,
     held: &mut Held,
@@ -2605,7 +2607,6 @@ fn rebuild_expanded_relations(
     Ok(true)
 }
 
-/// The rules of a profile with the axioms of the vocabularies of `extras`.
 /// The profile or vocabulary each rule of [`profile_rules`] comes from, by its name.
 pub(crate) fn rule_sources(profile: &Profile, extras: &Extras) -> anyhow::Result<Vec<String>> {
     let mut out = vec![profile.name().to_string(); profile.rules()?.len()];
@@ -2615,6 +2616,7 @@ pub(crate) fn rule_sources(profile: &Profile, extras: &Extras) -> anyhow::Result
     Ok(out)
 }
 
+/// The rules of a profile with the axioms of the vocabularies of `extras`.
 pub(crate) fn profile_rules(profile: &Profile, extras: &Extras) -> anyhow::Result<Vec<Rule>> {
     let mut rules = profile
         .rules()
@@ -3965,15 +3967,6 @@ type LockedChanges<'s> = (
     Option<bool>,
 );
 
-/// Take the writer lock, with the input graphs resolved in the state it locks, and the
-/// changes since `inc.since` up to that state.
-///
-/// The commit diff takes the writer lock itself, so the changes are read before. A commit
-/// that lands in between makes them stale. A closure kept in memory then gives the
-/// changes from its deltas, under the lock; otherwise the lock is released and they are
-/// read again, up to three times. The changes are those of the input graphs that the
-/// state before the lock resolves; when the locked state resolves others, the run is a
-/// full one.
 /// A maintained `shacl-af` run before its write.
 struct MaintainedShaclAf {
     d: Derivation,
@@ -4250,6 +4243,15 @@ fn reason_write_options(opts: &ReasonOptions) -> sparkles_core::guard::WriteOpti
     }
 }
 
+/// Take the writer lock, with the input graphs resolved in the state it locks, and the
+/// changes since `inc.since` up to that state.
+///
+/// The commit diff takes the writer lock itself, so the changes are read before. A commit
+/// that lands in between makes them stale. A closure kept in memory then gives the
+/// changes from its deltas, under the lock; otherwise the lock is released and they are
+/// read again, up to three times. The changes are those of the input graphs that the
+/// state before the lock resolves; when the locked state resolves others, the run is a
+/// full one.
 fn lock_with_changes<'s>(
     store: &'s Store,
     inc: Incremental<'_>,

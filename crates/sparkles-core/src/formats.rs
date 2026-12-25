@@ -1473,9 +1473,6 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     settings_max_format(s, v)
 }
 
-/// The version of a settings file's JSON object, from its member: absent is 1. A
-/// version newer than this build writes is refused, since the file may mean something
-/// this build would misread.
 /// Refuse `version` of `what` in a dataset that records `recorded_reader` unless
 /// that is the reader of configuration history. Only activation writes the
 /// versions that need it (logs 2, generation `commit.json` 2, `managed.json` 3
@@ -1648,6 +1645,9 @@ fn check_origin_version(dir: &std::path::Path, reader: Option<u32>) -> Result<()
     Ok(())
 }
 
+/// The version of a settings file's JSON object, from its member: absent is 1. A
+/// version newer than this build writes is refused, since the file may mean something
+/// this build would misread.
 pub fn check_settings(name: &str, v: &serde_json::Value) -> Result<u32> {
     let s = registered(name);
     let member = s.member;

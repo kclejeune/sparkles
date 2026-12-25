@@ -400,8 +400,6 @@ fn run_update(
             .aggregate_errors
             .unwrap_or_else(|| store.aggregate_errors()),
     };
-    // the request's cancellation and deadline also end the wait for the writer lock
-    // and the write guard
     // graphs named by constants are checked before the writer lock is taken
     if let Some(access) = opts.graphs.as_ref() {
         for op in &parsed.operations {
@@ -416,6 +414,8 @@ fn run_update(
             check_constant_graphs(access, op)?;
         }
     }
+    // the request's cancellation and deadline also end the wait for the writer lock
+    // and the write guard
     if wopts.cancel.is_none() {
         wopts.cancel = opts.cancel.clone();
     }

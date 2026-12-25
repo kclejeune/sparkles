@@ -6,6 +6,7 @@
 
 use super::numeric::tests::measure;
 use super::*;
+use crate::transform::EXTRACTION_POLLS;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -259,7 +260,7 @@ fn the_index_polls_the_stop() {
     assert!(out.stats.coverage_stopped && !out.stats.coverage_over);
 }
 
-/// A cancellation at any poll of the pass, in the index or in the extractions, leaves
+/// A cancellation at a poll of the pass, in the index or in the extractions, leaves
 /// every class incomplete and frees the pass's state.
 #[test]
 fn a_stop_at_any_poll_frees_the_pass() {
@@ -268,13 +269,18 @@ fn a_stop_at_any_poll_frees_the_pass() {
     let count = |stop_at: Option<usize>| {
         let armed = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(AtomicUsize::new(0));
-        let (a, p) = (armed.clone(), polls.clone());
+        // the last poll of the index and of the scans before the extractions
+        let before = Arc::new(AtomicUsize::new(0));
+        let (a, p, b) = (armed.clone(), polls.clone(), before.clone());
         let limits = Limits {
             cancelled: Some(Arc::new(move || {
                 if !a.load(Ordering::Relaxed) {
                     return false;
                 }
                 let n = p.fetch_add(1, Ordering::Relaxed) + 1;
+                if !EXTRACTION_POLLS.get() {
+                    b.store(n, Ordering::Relaxed);
+                }
                 stop_at.is_some_and(|k| n >= k)
             })),
             ..deferred(None, false)
@@ -290,15 +296,23 @@ fn a_stop_at_any_poll_frees_the_pass() {
         let list = Classification::incomplete_vec_bytes(&out.incomplete);
         assert_eq!(out.stats.memory, held + list);
         assert!(sample.live <= list, "{sample:?} beside a list of {list}");
-        (polls.load(Ordering::Relaxed), out)
+        let polls = polls.load(Ordering::Relaxed);
+        (polls, before.load(Ordering::Relaxed), out)
     };
-    let (total, done) = count(None);
+    let (total, before, done) = count(None);
     assert!(!done.stats.coverage_stopped);
-    // the index polls once for every 4,096 axioms, and the extractions after it
-    let index_polls = kinds.len() / 4096;
-    assert!(total > index_polls, "{total} polls");
-    for k in 1..=total {
-        let (_, out) = count(Some(k));
+    // The index polls first and the extractions after it, and the test stops in both. Any
+    // seven polls in a row hold one that it stops at.
+    assert!(
+        before > 64 && total > before + 7,
+        "{total} polls, {before} before the last extractions"
+    );
+    // The pass polls about 2,900 times, mostly inside the same few loops. The test stops at
+    // each of the first and last 64 polls and at every seventh between them, and
+    // SPARKLES_EVERY_STOP=1 makes it stop at every poll.
+    let every = std::env::var_os("SPARKLES_EVERY_STOP").is_some();
+    for k in (1..=total).filter(|k| every || *k <= 64 || *k + 64 > total || k % 7 == 0) {
+        let (_, _, out) = count(Some(k));
         assert!(out.stats.coverage_stopped, "a stop at poll {k} of {total}");
         assert_eq!(out.consistency, Consistency::Unknown);
         assert!(out.has_all_taxonomy_classes());

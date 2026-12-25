@@ -18,6 +18,7 @@
     type TreeNode,
   } from '$lib/browse';
   import * as api from '$lib/api';
+  import { Generation } from '$lib/supersede';
 
   let {
     target,
@@ -61,7 +62,11 @@
   let openRows = $state<Record<string, boolean>>({});
   let siblingsOpen = $state(false);
 
+  /** Bumped when the levels start over, so that a read begun before is dropped. */
+  const generation = new Generation();
+
   $effect(() => {
+    generation.bump();
     // a new entity starts with its own children and nothing else open
     levels = {
       [iri]: {
@@ -79,6 +84,7 @@
   async function load(of: string, more = false) {
     const was = levels[of];
     if (was?.loading) return;
+    const gen = generation.current;
     const offset = more && was ? was.items.length : 0;
     levels[of] = {
       items: was?.items ?? [],
@@ -95,9 +101,11 @@
         offset,
         lang: langs,
       });
+      if (!generation.isCurrent(gen)) return;
       const items = more ? [...(was?.items ?? []), ...h.children] : h.children;
       levels[of] = { items, total: h.total, next: h.next, loading: false, error: null };
     } catch (e) {
+      if (!generation.isCurrent(gen)) return;
       levels[of] = { ...levels[of], loading: false, error: api.errorMessage(e) };
     }
   }

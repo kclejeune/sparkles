@@ -165,11 +165,7 @@ export const FUNCTIONS = [
 const KW = new Set(KEYWORDS);
 const FN = new Set(FUNCTIONS);
 
-/**
- * GeoSPARQL and Jena spatial terms, Jena's composite datatype functions and ARQ's
- * property functions, offered after their prefix whatever the dataset holds:
- * namespace → [local name, whether it is a function (inserted with `(`)].
- */
+/** The simple features, Egenhofer and RCC8 relation names. */
 const RELATIONS = ['Equals', 'Disjoint', 'Intersects', 'Touches', 'Within', 'Contains']
   .concat(['Overlaps', 'Crosses'])
   .map((r) => `sf${r}`)
@@ -179,6 +175,11 @@ const RELATIONS = ['Equals', 'Disjoint', 'Intersects', 'Touches', 'Within', 'Con
     ),
   )
   .concat(['eq', 'dc', 'ec', 'po', 'tppi', 'tpp', 'ntpp', 'ntppi'].map((r) => `rcc8${r}`));
+/**
+ * GeoSPARQL and Jena spatial terms, Jena's composite datatype functions and ARQ's
+ * property functions, offered after their prefix whatever the dataset holds:
+ * namespace → [local name, whether it is a function (inserted with `(`)].
+ */
 export const SPATIAL_TERMS: Record<string, [string, boolean][]> = {
   'http://www.opengis.net/def/function/geosparql/': [
     ...RELATIONS,
