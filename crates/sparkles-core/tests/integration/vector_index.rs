@@ -1067,24 +1067,31 @@ fn a_projection_file_is_read_only_for_its_own_state() {
     assert!(s.save_vector_projection(&p).unwrap());
     let pca = vector::ProjectionMethod::Pca;
     let none = |_: u64| Ok(());
+    let go = || Ok(());
     // the bytes are heard before the columns are read, and a refusal is passed on
     let heard = std::sync::Mutex::new(0);
-    s.load_vector_projection("emb", pca, &|b| {
+    let hear = |b: u64| {
         *heard.lock().unwrap() = b;
         Ok(())
-    })
-    .unwrap()
-    .expect("the file is of the head");
+    };
+    s.load_vector_projection("emb", pca, &hear, &go)
+        .unwrap()
+        .expect("the file is of the head");
     assert_eq!(*heard.lock().unwrap(), p.bytes());
     assert!(
-        s.load_vector_projection("emb", pca, &|_| Err(sparkles_core::Error::invalid("no")))
-            .is_err()
+        s.load_vector_projection(
+            "emb",
+            pca,
+            &|_| Err(sparkles_core::Error::invalid("no")),
+            &go
+        )
+        .is_err()
     );
     drop(s);
 
     let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
     let r = s
-        .load_vector_projection("emb", pca, &none)
+        .load_vector_projection("emb", pca, &none, &go)
         .unwrap()
         .expect("the file outlives a restart");
     assert_eq!(r.subjects, p.subjects);
@@ -1099,7 +1106,7 @@ fn a_projection_file_is_read_only_for_its_own_state() {
     // no file was written for the other method
     let neighbours = vector::ProjectionMethod::Neighbours;
     assert!(
-        s.load_vector_projection("emb", neighbours, &none)
+        s.load_vector_projection("emb", neighbours, &none, &go)
             .unwrap()
             .is_none()
     );
@@ -1112,7 +1119,7 @@ fn a_projection_file_is_read_only_for_its_own_state() {
     let refused = |bytes: &[u8]| {
         std::fs::write(&file, bytes).unwrap();
         assert!(
-            s.load_vector_projection("emb", pca, &none)
+            s.load_vector_projection("emb", pca, &none, &go)
                 .unwrap()
                 .is_none()
         );
@@ -1137,14 +1144,21 @@ fn a_projection_file_is_read_only_for_its_own_state() {
     // the next projection replaces a file that cannot be used
     assert!(s.save_vector_projection(&projection(&s)).unwrap());
     assert!(
-        s.load_vector_projection("emb", pca, &none)
+        s.load_vector_projection("emb", pca, &none, &go)
             .unwrap()
             .is_some()
     );
     // a commit ends its use, and dropping the index removes it
     load(&s, "<urn:x> <urn:p> <urn:y> .\n".into());
     assert!(
-        s.load_vector_projection("emb", pca, &none)
+        s.load_vector_projection("emb", pca, &none, &go)
+            .unwrap()
+            .is_none()
+    );
+    // and nothing is admitted for a file that will not be read
+    let refuse = |_: u64| Err(sparkles_core::Error::invalid("no"));
+    assert!(
+        s.load_vector_projection("emb", pca, &refuse, &go)
             .unwrap()
             .is_none()
     );
@@ -1172,4 +1186,178 @@ fn a_store_in_memory_writes_no_projection() {
     s.create_vector_index("emb", config(0)).unwrap();
     s.wait_vector_index("emb").unwrap();
     assert!(!s.save_vector_projection(&projection(&s)).unwrap());
+}
+
+/// A persistent store with index `emb` and its written projection, and the projection's file.
+fn projected(
+    dir: &std::path::Path,
+    vs: &[Vec<f32>],
+) -> (Store, vector::Projection, std::path::PathBuf) {
+    let s = store_with(Store::open(dir, StoreOptions::default()).unwrap(), vs);
+    s.create_vector_index("emb", config(0)).unwrap();
+    s.wait_vector_index("emb").unwrap();
+    let p = projection(&s);
+    assert!(s.save_vector_projection(&p).unwrap());
+    let file = walk(dir)
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|x| x == "spkp"))
+        .expect("a projection file");
+    (s, p, file)
+}
+
+/// The file whose size was admitted is the file read, even when another one replaces it at
+/// its path in between.
+#[test]
+fn a_projection_is_read_from_the_file_that_was_admitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, p, file) = projected(dir.path(), &clustered(200, 5));
+    let go = || Ok(());
+    let replace = |_: u64| {
+        let other = file.with_extension("other");
+        std::fs::write(&other, b"another file").unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        Ok(())
+    };
+    let pca = vector::ProjectionMethod::Pca;
+    let r = s
+        .load_vector_projection("emb", pca, &replace, &go)
+        .unwrap()
+        .expect("the admitted file");
+    assert_eq!((r.subjects, r.xy), (p.subjects, p.xy));
+    assert_eq!(std::fs::read(&file).unwrap(), b"another file");
+}
+
+/// A cancellation or a deadline ends the read of a projection with its own error, at any
+/// piece, and leaves the file for the next read.
+#[test]
+fn a_stopped_read_of_a_projection_is_no_damage() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, file) = projected(dir.path(), &clustered(200, 5));
+    let good = std::fs::read(&file).unwrap();
+    let pca = vector::ProjectionMethod::Pca;
+    let calls = AtomicUsize::new(0);
+    let count = || {
+        calls.fetch_add(1, SeqCst);
+        Ok(())
+    };
+    s.load_vector_projection("emb", pca, &|_| Ok(()), &count)
+        .unwrap()
+        .expect("the file is of the head");
+    let all = calls.load(SeqCst);
+    // before the admission, before each of the four columns of points, and at the end
+    assert!(all >= 6, "{all}");
+    for stop in 0..all {
+        calls.store(0, SeqCst);
+        let late = || match calls.fetch_add(1, SeqCst) {
+            n if n < stop => Ok(()),
+            _ => Err(sparkles_core::Error::Timeout),
+        };
+        let r = s.load_vector_projection("emb", pca, &|_| Ok(()), &late);
+        assert!(matches!(r, Err(sparkles_core::Error::Timeout)), "{stop}");
+    }
+    let cancelled = || Err(sparkles_core::Error::Cancelled);
+    let r = s.load_vector_projection("emb", pca, &|_| Ok(()), &cancelled);
+    assert!(matches!(r, Err(sparkles_core::Error::Cancelled)));
+    assert_eq!(std::fs::read(&file).unwrap(), good);
+}
+
+/// The full check and a load apply the columns' rules across the pieces they read.
+#[test]
+fn a_projection_file_is_checked_across_its_pieces() {
+    use vector::projection_file::{PIECE, check_files};
+    let dir = tempfile::tempdir().unwrap();
+    let (s, p, file) = projected(dir.path(), &clustered(PIECE + 100, 5));
+    let n = p.subjects.len();
+    assert_eq!(n, PIECE + 100);
+    let gen_dir = file.parent().unwrap().parent().unwrap();
+    assert!(check_files(gen_dir, true).is_empty());
+    let good = std::fs::read(&file).unwrap();
+    let at = 16 + u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
+    // each change is written with a checksum that fits it
+    let refused = |change: &dyn Fn(&mut [u8])| {
+        let mut bad = good.clone();
+        change(&mut bad[at..]);
+        let end = bad.len() - 4;
+        let mut crc = flate2::Crc::new();
+        crc.update(&bad[..end]);
+        bad[end..].copy_from_slice(&crc.sum().to_le_bytes());
+        std::fs::write(&file, bad).unwrap();
+        let found = check_files(gen_dir, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "inconsistent columns");
+        // the headers alone show nothing
+        assert!(check_files(gen_dir, false).is_empty());
+        let pca = vector::ProjectionMethod::Pca;
+        let r = s.load_vector_projection("emb", pca, &|_| Ok(()), &|| Ok(()));
+        assert!(r.unwrap().is_none());
+    };
+    // the first subject of the second piece repeats the last of the first
+    refused(&|b| b.copy_within((PIECE - 1) * 8..PIECE * 8, PIECE * 8));
+    // the last position is not a number
+    refused(&|b| b[n * 16 - 4..n * 16].copy_from_slice(&f32::NAN.to_le_bytes()));
+    // the last class is none of the file's
+    refused(&|b| b[n * 20 - 4..n * 20].copy_from_slice(&7u32.to_le_bytes()));
+    std::fs::write(&file, &good).unwrap();
+    assert!(check_files(gen_dir, true).is_empty());
+}
+
+/// A branch keeps no projection file and leaves its base's files alone, while it reads the
+/// base's generation and after its own compaction.
+#[test]
+fn a_branch_leaves_the_projection_files_of_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _, file) = projected(dir.path(), &clustered(80, 7));
+    let index = file.with_file_name("emb.spkv");
+    let before = (
+        std::fs::read(&file).unwrap(),
+        std::fs::read(&index).unwrap(),
+    );
+    let pca = vector::ProjectionMethod::Pca;
+    let files = || {
+        walk(dir.path())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|x| x == "spkp"))
+            .collect::<Vec<_>>()
+    };
+    for (name, compacted) in [("linked", false), ("unlinked", true)] {
+        s.create_branch(name, &Default::default()).unwrap();
+        let work = s.branch(name).unwrap();
+        work.wait_vector_index("emb").unwrap();
+        if compacted {
+            load(&work, "<urn:x> <urn:p> <urn:y> .\n".into());
+            work.compact().unwrap();
+            work.wait_vector_index("emb").unwrap();
+        }
+        assert_eq!(
+            work.snapshot().generation.linked().is_none(),
+            compacted,
+            "{name}"
+        );
+        let loaded = || {
+            work.load_vector_projection("emb", pca, &|_| Ok(()), &|| Ok(()))
+                .unwrap()
+        };
+        assert!(loaded().is_none(), "{name}");
+        assert!(!work.save_vector_projection(&projection(&work)).unwrap());
+        assert!(loaded().is_none(), "{name}");
+        assert_eq!(files(), std::slice::from_ref(&file), "{name}");
+        // replaced, then dropped
+        let mut changed = config(0);
+        changed.hnsw.as_mut().unwrap().m = 10;
+        work.create_vector_index("emb", changed).unwrap();
+        work.wait_vector_index("emb").unwrap();
+        work.drop_vector_index("emb").unwrap();
+        assert_eq!(files(), std::slice::from_ref(&file), "{name}");
+        let after = (
+            std::fs::read(&file).unwrap(),
+            std::fs::read(&index).unwrap(),
+        );
+        assert!(after == before, "{name}");
+    }
+    // the base still reads its own, and drops it with its index
+    let r = s.load_vector_projection("emb", pca, &|_| Ok(()), &|| Ok(()));
+    assert!(r.unwrap().is_some());
+    s.drop_vector_index("emb").unwrap();
+    assert!(files().is_empty());
 }

@@ -255,11 +255,13 @@ impl Store {
         gv.set_configured(Arc::new(file.indexes));
         gv.remove_built(name);
         self.embed_configure(name, None);
-        if let Some(dir) = self.vector_dir(&snap) {
-            gv.with_files(|| {
-                persist::remove(&dir, Some(name));
-                projection_file::remove(&dir, name);
-            });
+        // a linked branch reads its base's index file, which stays the base's
+        let borrowed = snap.generation.linked().is_some() || snap.generation._base.is_some();
+        if !borrowed && let Some(dir) = self.vector_dir(&snap) {
+            gv.with_files(|| persist::remove(&dir, Some(name)));
+        }
+        if let Some(dir) = self.own_vector_dir(&snap) {
+            gv.with_files(|| projection_file::remove(&dir, name));
         }
         Ok(())
     }
@@ -540,10 +542,12 @@ impl Store {
         Ok(out)
     }
 
-    /// The directory of `snap`'s index files when this store writes them. A linked branch
-    /// reads its base's files and writes none.
+    /// The directory of `snap`'s projection files when this store keeps them. A branch keeps
+    /// none. The files beside a linked one are its base's, and one that a compaction
+    /// unlinked is treated the same, so that its projections do not depend on its history.
     fn own_vector_dir(&self, snap: &Snapshot) -> Option<std::path::PathBuf> {
         (self.opts.vector_files
+            && !self.is_branch()
             && snap.generation.linked().is_none()
             && snap.generation._base.is_none())
         .then(|| self.vector_dir(snap))
@@ -606,14 +610,17 @@ impl Store {
     }
 
     /// The projection of index `name` by `method` that was written at the head's own
-    /// commit, or `None`. `admit` hears its bytes before they are read, and its error
-    /// refuses them. A file of another state, a damaged one and one of an unknown format
-    /// version are left alone, and the next projection computed replaces them.
+    /// commit, or `None`. `admit` hears the bytes of a file that matches the head and the
+    /// index before its points are read, and its error refuses them. `check` is called
+    /// between the pieces read, and its error stops the read. A file of another state, a
+    /// damaged one and one of an unknown format version are left alone, and the next
+    /// projection computed replaces them.
     pub fn load_vector_projection(
         &self,
         name: &str,
         method: crate::vector::ProjectionMethod,
         admit: crate::vector::projection::Admit<'_>,
+        check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Option<crate::vector::Projection>> {
         let snap = self.snapshot();
         let Some(cfg) = (self.vector.indexes.read().get(name)).map(|e| e.config.clone()) else {
@@ -625,21 +632,6 @@ impl Store {
             return Ok(None);
         };
         let path = projection_file::file_of(&dir, name, method);
-        let unused = |p: projection_file::Problem| {
-            use projection_file::Problem;
-            match p {
-                Problem::Missing | Problem::Other => {}
-                p => {
-                    tracing::warn!(target: "sparkles::store::vector", "projection file {}: {p}; it is not used", path.display())
-                }
-            }
-            Ok(None)
-        };
-        let bytes = match projection_file::bytes(&path) {
-            Ok(b) => b,
-            Err(p) => return unused(p),
-        };
-        admit(bytes)?;
         let expect = projection_file::Expect {
             identity: &identity,
             index: name,
@@ -648,9 +640,15 @@ impl Store {
             metric: cfg.metric,
             dimension: cfg.dimension,
         };
-        match projection_file::read(&path, &expect, &snap) {
+        use projection_file::{Failure, Problem};
+        match projection_file::load(&path, &expect, &snap, admit, check) {
             Ok(p) => Ok(Some(p)),
-            Err(p) => unused(p),
+            Err(Failure::Stopped(e)) => Err(e),
+            Err(Failure::File(Problem::Missing | Problem::Other)) => Ok(None),
+            Err(Failure::File(p)) => {
+                tracing::warn!(target: "sparkles::store::vector", "projection file {}: {p}; it is not used", path.display());
+                Ok(None)
+            }
         }
     }
 

@@ -23,7 +23,7 @@
 //!     u32    CRC-32 of every byte before it
 //! ```
 //!
-//! [`read`] refuses an unknown version before it looks at anything after it, and checks
+//! [`load`] refuses an unknown version before it looks at anything after it, and checks
 //! the file's length against the header's counts before it allocates. A file is written to
 //! a temporary name, synced and renamed.
 
@@ -208,20 +208,53 @@ pub fn write(path: &Path, identity: &Identity, p: &Projection) -> crate::error::
     crate::store::sync_dir(dir)
 }
 
-/// `n` values of `N` bytes, decoded in pieces, so that the reader holds little besides them.
-fn values<const N: usize, T>(
+/// Why [`load`] answers no projection: the file cannot be used, or the caller stopped the
+/// read, by a refusal of its bytes, a cancellation or a deadline.
+#[derive(Debug)]
+pub enum Failure {
+    File(Problem),
+    Stopped(crate::error::Error),
+}
+
+impl From<Problem> for Failure {
+    fn from(p: Problem) -> Failure {
+        Failure::File(p)
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Failure {
+        Failure::File(e.into())
+    }
+}
+
+/// Stops a long read with its error, between two pieces of a column.
+type Check<'a> = &'a (dyn Fn() -> crate::error::Result<()> + Sync);
+
+/// The most values of a column decoded at once.
+pub const PIECE: usize = 8192;
+
+/// Pass `n` values of `N` bytes to `each` in pieces of at most [`PIECE`], so that the
+/// reader itself holds one piece. `check` is called before every piece.
+fn pieces<const N: usize, T>(
     r: &mut impl Read,
     n: usize,
+    check: Check<'_>,
     of: impl Fn([u8; N]) -> T,
-) -> std::io::Result<Vec<T>> {
-    let mut out = Vec::with_capacity(n);
-    let mut buf = vec![0u8; N * n.min(8192)];
-    while out.len() < n {
-        let k = (n - out.len()).min(8192);
+    mut each: impl FnMut(T),
+) -> Result<(), Failure> {
+    let mut buf = vec![0u8; N * n.min(PIECE)];
+    let mut left = n;
+    while left > 0 {
+        check().map_err(Failure::Stopped)?;
+        let k = left.min(PIECE);
         r.read_exact(&mut buf[..k * N])?;
-        out.extend(buf[..k * N].as_chunks::<N>().0.iter().map(|c| of(*c)));
+        for c in buf[..k * N].as_chunks::<N>().0 {
+            each(of(*c));
+        }
+        left -= k;
     }
-    Ok(out)
+    Ok(())
 }
 
 struct Opened {
@@ -265,51 +298,7 @@ fn open(path: &Path) -> Result<Opened, Problem> {
     Ok(Opened { file: r, header })
 }
 
-/// The bytes a projection of `path` would hold in memory, from its header alone.
-pub fn bytes(path: &Path) -> Result<u64, Problem> {
-    let h = open(path)?.header;
-    Ok(h.points * super::projection::BYTES_PER_POINT + h.classes * 16)
-}
-
-/// Read every column and verify the checksum and the columns' own rules.
-fn body(o: Opened) -> Result<(Header, Columns), Problem> {
-    let Opened {
-        file: mut r,
-        header,
-    } = o;
-    let (n, m) = (header.points as usize, header.classes as usize);
-    let subjects = values(&mut r, n, u64::from_le_bytes)?;
-    let xy = values(&mut r, n, |b: [u8; 8]| {
-        let f = |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("four bytes"));
-        [f(0), f(4)]
-    })?;
-    let classes = values(&mut r, n, u32::from_le_bytes)?;
-    let priority = values(&mut r, n, u32::from_le_bytes)?;
-    let class_ids = values(&mut r, m, u64::from_le_bytes)?;
-    let class_counts = values(&mut r, m, u64::from_le_bytes)?;
-    let sum = r.crc.sum();
-    let mut stored = [0u8; 4];
-    r.inner.read_exact(&mut stored)?;
-    if u32::from_le_bytes(stored) != sum {
-        return Err(Problem::Damaged("checksum mismatch".into()));
-    }
-    if !subjects.windows(2).all(|w| w[0] < w[1])
-        || !xy.iter().flatten().all(|v| v.is_finite())
-        || !classes.iter().all(|&c| c == NO_CLASS || (c as usize) < m)
-    {
-        return Err(Problem::Damaged("inconsistent columns".into()));
-    }
-    let columns = Columns {
-        subjects,
-        xy,
-        classes,
-        priority,
-        class_ids,
-        class_counts,
-    };
-    Ok((header, columns))
-}
-
+/// The columns of a file, kept as they are read.
 struct Columns {
     subjects: Vec<u64>,
     xy: Vec<[f32; 2]>,
@@ -319,11 +308,99 @@ struct Columns {
     class_counts: Vec<u64>,
 }
 
-/// Read the projection of `path` when it is the one `expect` describes. `snap` must be the
+impl Columns {
+    fn of(points: usize, classes: usize) -> Columns {
+        Columns {
+            subjects: Vec::with_capacity(points),
+            xy: Vec::with_capacity(points),
+            classes: Vec::with_capacity(points),
+            priority: Vec::with_capacity(points),
+            class_ids: Vec::with_capacity(classes),
+            class_counts: Vec::with_capacity(classes),
+        }
+    }
+}
+
+/// Read every column and verify the checksum and the columns' own rules. The values go to
+/// `keep`. Without it, the read holds one piece of a column at a time.
+fn columns(
+    r: &mut Summed<BufReader<std::fs::File>>,
+    header: &Header,
+    check: Check<'_>,
+    mut keep: Option<&mut Columns>,
+) -> Result<(), Failure> {
+    let (n, m) = (header.points as usize, header.classes as usize);
+    let mut consistent = true;
+    let mut last: Option<u64> = None;
+    pieces(r, n, check, u64::from_le_bytes, |s| {
+        consistent &= last.is_none_or(|l| l < s);
+        last = Some(s);
+        if let Some(k) = &mut keep {
+            k.subjects.push(s);
+        }
+    })?;
+    let point = |b: [u8; 8]| {
+        let f = |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("four bytes"));
+        [f(0), f(4)]
+    };
+    pieces(r, n, check, point, |p| {
+        consistent &= p.iter().all(|v| v.is_finite());
+        if let Some(k) = &mut keep {
+            k.xy.push(p);
+        }
+    })?;
+    pieces(r, n, check, u32::from_le_bytes, |c| {
+        consistent &= c == NO_CLASS || (c as usize) < m;
+        if let Some(k) = &mut keep {
+            k.classes.push(c);
+        }
+    })?;
+    pieces(r, n, check, u32::from_le_bytes, |v| {
+        if let Some(k) = &mut keep {
+            k.priority.push(v);
+        }
+    })?;
+    pieces(r, m, check, u64::from_le_bytes, |v| {
+        if let Some(k) = &mut keep {
+            k.class_ids.push(v);
+        }
+    })?;
+    pieces(r, m, check, u64::from_le_bytes, |v| {
+        if let Some(k) = &mut keep {
+            k.class_counts.push(v);
+        }
+    })?;
+    let sum = r.crc.sum();
+    let mut stored = [0u8; 4];
+    r.inner.read_exact(&mut stored)?;
+    // the checksum first: a changed byte is damage, whatever rule it also breaks
+    if u32::from_le_bytes(stored) != sum {
+        return Err(Problem::Damaged("checksum mismatch".into()).into());
+    }
+    if !consistent {
+        return Err(Problem::Damaged("inconsistent columns".into()).into());
+    }
+    Ok(())
+}
+
+/// Load the projection of `path` when it is the one `expect` describes. `snap` must be the
 /// state of `expect.identity`, since its dictionary names the points.
-pub fn read(path: &Path, expect: &Expect<'_>, snap: &Snapshot) -> Result<Projection, Problem> {
-    let o = open(path)?;
-    let h = &o.header;
+///
+/// The file is opened once. `admit` hears the bytes that the projection holds in memory,
+/// after the header proved to be the expected one and before a column is read, so a file of
+/// another state is never paid for and one renamed over `path` meanwhile is never read.
+/// `check` is called between the pieces of the columns.
+pub fn load(
+    path: &Path,
+    expect: &Expect<'_>,
+    snap: &Snapshot,
+    admit: super::projection::Admit<'_>,
+    check: Check<'_>,
+) -> Result<Projection, Failure> {
+    let Opened {
+        mut file,
+        header: h,
+    } = open(path)?;
     if h.identity != *expect.identity
         || h.index != expect.index
         || h.method != expect.method
@@ -331,10 +408,16 @@ pub fn read(path: &Path, expect: &Expect<'_>, snap: &Snapshot) -> Result<Project
         || h.metric != expect.metric
         || h.dimension != expect.dimension
     {
-        return Err(Problem::Other);
+        return Err(Problem::Other.into());
     }
-    let (h, c) = body(o)?;
+    check().map_err(Failure::Stopped)?;
+    // `open` found the same sum in the file's length, so it does not overflow
+    admit(h.points * super::projection::BYTES_PER_POINT + h.classes * 16)
+        .map_err(Failure::Stopped)?;
+    let mut c = Columns::of(h.points as usize, h.classes as usize);
+    columns(&mut file, &h, check, Some(&mut c))?;
     let bounds = super::projection::bounds_of(&c.xy);
+    check().map_err(Failure::Stopped)?;
     Ok(Projection {
         index: h.index,
         method: h.method,
@@ -356,8 +439,19 @@ pub fn read(path: &Path, expect: &Expect<'_>, snap: &Snapshot) -> Result<Project
     })
 }
 
+/// Verify the whole of `path` without keeping its columns.
+fn verify(path: &Path) -> Result<(), Problem> {
+    let mut o = open(path)?;
+    match columns(&mut o.file, &o.header, &|| Ok(()), None) {
+        Ok(()) => Ok(()),
+        Err(Failure::File(p)) => Err(p),
+        Err(Failure::Stopped(e)) => Err(Problem::Damaged(e.to_string())),
+    }
+}
+
 /// Check a generation's projection files (`sparkles check`): the header and length of each,
-/// and with `full` the checksum. Returns (file name, problem) per bad file.
+/// and with `full` the checksum and the columns, which are read in pieces and not kept.
+/// Returns (file name, problem) per bad file.
 pub fn check_files(gen_dir: &Path, full: bool) -> Vec<(String, String)> {
     let Ok(rd) = std::fs::read_dir(super::persist::dir_of(gen_dir)) else {
         return Vec::new();
@@ -368,7 +462,11 @@ pub fn check_files(gen_dir: &Path, full: bool) -> Vec<(String, String)> {
         if p.extension().is_none_or(|x| x != EXT) {
             continue;
         }
-        let r = open(&p).and_then(|o| if full { body(o).map(|_| ()) } else { Ok(()) });
+        let r = if full {
+            verify(&p)
+        } else {
+            open(&p).map(|_| ())
+        };
         if let Err(problem) = r {
             out.push((
                 e.file_name().to_string_lossy().into_owned(),

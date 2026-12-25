@@ -394,12 +394,15 @@ fn find(
 
 /// The projection an earlier run left beside the index, kept in memory again: of `method`,
 /// or of the first method that has one. It covers the whole dataset, so it answers no view.
+/// `ctl` carries the request's cancellation and deadline, whose error ends the read and
+/// leaves nothing in memory.
 fn reload(
     st: &crate::state::AppState,
     ds: &crate::state::Dataset,
     index: &str,
     method: Option<ProjectionMethod>,
     request: Option<&sparkles::sparql::pool::PoolGrant>,
+    ctl: &sparkles::task::Control,
 ) -> ApiResult<Option<Arc<Held>>> {
     let methods = match method {
         Some(m) => vec![m],
@@ -428,7 +431,9 @@ fn reload(
             }
             Ok(())
         };
-        if let Some(p) = ds.store.load_vector_projection(index, m, &admit)? {
+        let check = || ctl.check();
+        if let Some(p) = (ds.store).load_vector_projection(index, m, &admit, &check)? {
+            ctl.check()?;
             let key = key_of(ds, index, m, None);
             return keep(st, key, p, grant.into_inner()).map(Some);
         }
@@ -491,6 +496,18 @@ pub async fn list(
     .await
 }
 
+/// The cancellation and the deadline of a request.
+fn request_control(
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+) -> sparkles::task::Control {
+    sparkles::task::Control {
+        cancel: sparkles::task::Cancel::from_flag(cancel),
+        deadline: Some(deadline),
+        ..Default::default()
+    }
+}
+
 /// The controls and the memory of a view's work that ends with the request: the request's
 /// own admission grant pays for it.
 fn request_preparation(
@@ -498,11 +515,7 @@ fn request_preparation(
     deadline: Instant,
     request: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
 ) -> ApiResult<Preparation> {
-    let ctl = sparkles::task::Control {
-        cancel: sparkles::task::Cancel::from_flag(cancel),
-        deadline: Some(deadline),
-        ..Default::default()
-    };
+    let ctl = request_control(cancel, deadline);
     match request {
         Some(grant) => Preparation::with_grant(ctl, u64::MAX, grant),
         None => Preparation::new(ctl, u64::MAX),
@@ -946,7 +959,7 @@ pub async fn answer(
         let viewed = match view {
             None => None,
             Some(v) => {
-                let prep = request_preparation(cancel, deadline, request.clone())?;
+                let prep = request_preparation(cancel.clone(), deadline, request.clone())?;
                 let head = ds2.store.snapshot();
                 Some((view_key(&v, &head, &prep).map_err(view_error)?, head.commit))
             }
@@ -955,7 +968,10 @@ pub async fn answer(
             .as_ref()
             .map(|((key, _), commit)| (key.as_str(), *commit));
         let kept = match find(&st, &ds2, &name, method, wanted) {
-            None if wanted.is_none() => reload(&st, &ds2, &name, method, request.as_deref())?,
+            None if wanted.is_none() => {
+                let ctl = request_control(cancel, deadline);
+                reload(&st, &ds2, &name, method, request.as_deref(), &ctl)?
+            }
             kept => kept,
         };
         let Some(proj) = kept else {
@@ -1136,6 +1152,59 @@ mod tests {
         assert_eq!(pool.stats().waiting, 0);
         drop(busy);
         assert_eq!(pool.granted(), 0);
+    }
+
+    /// Reading a projection's file ends with the request: a deadline answers a timeout, a
+    /// cancellation is passed on, and neither keeps anything in memory or touches the file.
+    #[test]
+    fn a_reload_ends_with_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), 512 << 20);
+        let kind = crate::state::DbType::Persistent;
+        let ds = st.attach("d", kind, None).unwrap();
+        let text = "<http://ex/a> <http://ex/emb> \"[1, 0, 0]\"^^<urn:x-sparkles:vector> .\n\
+                    <http://ex/b> <http://ex/emb> \"[0, 1, 0]\"^^<urn:x-sparkles:vector> .\n\
+                    <http://ex/c> <http://ex/emb> \"[0, 0, 1]\"^^<urn:x-sparkles:vector> .\n";
+        let nt = oxrdfio::RdfFormat::NTriples;
+        let source = sparkles::io::Source::from_bytes(text.as_bytes().to_vec(), nt, None);
+        ds.store.load(&[source]).unwrap();
+        let cfg = sparkles::vector::VectorIndexConfig::new("http://ex/emb", 3);
+        ds.store.create_vector_index("e", cfg).unwrap();
+        assert_eq!(ds.store.wait_vector_index("e").unwrap().state, "ready");
+        let p = ds
+            .store
+            .vector_projection(
+                "e",
+                &ProjectionConfig::default(),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|_| {},
+            )
+            .unwrap();
+        assert!(ds.store.save_vector_projection(&p).unwrap());
+        drop(p);
+        let pool = st.catalog.pool().unwrap().clone();
+        let before = pool.granted();
+
+        let status = |ctl: &sparkles::task::Control| {
+            let refused = reload(&st, &ds, "e", None, None, ctl).err().unwrap();
+            assert_eq!(kept(&st).0, 0);
+            refused.into_response().status()
+        };
+        let late = sparkles::task::Control {
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert_eq!(status(&late), StatusCode::REQUEST_TIMEOUT);
+        let cancelled = sparkles::task::Control::default();
+        cancelled.cancel.cancel();
+        assert!(!status(&cancelled).is_success());
+        assert_eq!(pool.granted(), before);
+
+        let free = sparkles::task::Control::default();
+        let read = reload(&st, &ds, "e", None, None, &free).ok().flatten();
+        assert_eq!(read.expect("the file is whole").projection.len(), 3);
+        assert_eq!(kept(&st).0, 1);
     }
 
     /// Kept projections leave the pool room for the initial grant of a request.
