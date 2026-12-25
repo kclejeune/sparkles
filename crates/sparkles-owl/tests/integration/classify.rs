@@ -636,9 +636,9 @@ fn assertions_on_properties_with_ranges_are_complete() {
 // The ontologies of `assertions_on_properties_with_ranges_are_complete`,
 // `a_range_on_an_asserted_property_reaches_the_individual`,
 // `a_range_reached_through_has_value_reaches_the_individual` and
-// `the_top_and_bottom_properties` are in the agreement record of roadmap item 604. HermiT,
-// Konclude and Whelk agree on them, and ELK 0.6.0 misses all but the last, as the
-// classifier did before item 587 added the rules for individuals.
+// `one_range_that_clashes_with_an_assertion_is_inconsistent` are in the agreement record of
+// roadmap item 604. HermiT, Konclude and Whelk agree on them, and ELK 0.6.0 misses all but
+// the last, as the classifier did before item 587 added the rules for individuals.
 
 fn ind(s: &str) -> Individual {
     Individual::named(format!("http://ex.org/{s}"))

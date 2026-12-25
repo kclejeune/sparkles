@@ -16410,7 +16410,11 @@ impl Saturation {
             // the stop the pass saw, which a cancellation polled once does not repeat
             let stopped = std::cell::RefCell::new(None);
             horn::absorb(&mut ix, &|| {
+                #[cfg(test)]
+                horn::ABSORB_POLLS.set(true);
                 let r = poll(limits);
+                #[cfg(test)]
+                horn::ABSORB_POLLS.set(false);
                 let stop = r.is_err();
                 if let Err(e) = r {
                     *stopped.borrow_mut() = Some(e);
