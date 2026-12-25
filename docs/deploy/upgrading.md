@@ -10,7 +10,7 @@ keep the matching binary, a verified backup and original source data whenever up
 database.
 
 ```mermaid
-flowchart LR
+flowchart TD
     fmt["Inspect formats + restore drill"] --> chk["migrate --check"]
     chk -->|"supported"| mig["migrate --keep-old (Preserve previous copy)"]
     chk -->|"unsupported"| reload["Dump and reload fresh dir"]

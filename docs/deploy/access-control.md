@@ -9,7 +9,7 @@ unless authentication is configured or `--allow-open-network` is passed. Configu
 authentication and grants before exposing the server to shared networks.
 
 ```mermaid
-flowchart LR
+flowchart TD
     req["Caller request"] --> auth["Auth (Basic, Bearer, OIDC, mTLS)"]
     auth --> acl["Unioned grants (dataset, graph, triple)"]
     acl --> guard["Policy and outbound guards"]

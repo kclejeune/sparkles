@@ -22,7 +22,7 @@ Sparkles maps RDF and `.ofn` files into structural OWL 2 axioms and classifies n
 How does a curation edit move from logical classification to a checked ontology release?
 
 ```mermaid
-flowchart LR
+flowchart TD
     edit["Ontology edit (.ofn or workbench)"] --> classify["OWL 2 classification (--strict)"]
     classify -->|"unsatisfiable class"| debug["Unsatisfiability proof and axiom fix"]
     classify -->|"no unsatisfiable classes"| shacl["SHACL metadata validation"]

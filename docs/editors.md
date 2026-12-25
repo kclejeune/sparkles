@@ -15,7 +15,7 @@ feature), and read the nearest `.sparklesfmt.toml`.
 | Formatter command | Format on save through stdin/stdout or in-place writes with ignore rules. | Format-only plugins such as conform or apheleia. |
 
 ```mermaid
-flowchart LR
+flowchart TD
     ed["Editor buffer"] --> lsp["sparkles lsp stdio"]
     ed --> fmt["sparkles fmt --stdin-filepath"]
     cfg[".sparklesfmt.toml"] --> lsp

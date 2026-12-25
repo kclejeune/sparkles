@@ -33,7 +33,7 @@ The per-branch index folds case, diacritics, and punctuation across labels, syno
 Sparkles stores dense vectors as RDF literals and pairs exact scoring with memory-mapped filtered HNSW indexes. How does hybrid search combine keyword relevance with semantic similarity in one SPARQL query?
 
 ```mermaid
-flowchart LR
+flowchart TD
     text["Full-text BM25<br/>(text:query)"] --> rrf["Reciprocal rank fusion & top-k<br/>(spk:hybridSearch)"]
     vec["Filtered HNSW<br/>(spk:vectorSearch)"] --> rrf
     rrf --> join["SPARQL join"]

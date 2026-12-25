@@ -9,7 +9,7 @@ lint and compare RDF. The same formatter, linter and query engine power local sh
 editors and CI pipelines.
 
 ```mermaid
-flowchart LR
+flowchart TD
     cfg[".sparklesfmt.toml"] --> core["Shared Sparkles Core (fmt, lint, engine)"]
     core --> cli["Terminal CLI"]
     core --> lsp["LSP server"]

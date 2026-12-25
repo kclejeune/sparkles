@@ -22,7 +22,7 @@ Services, owners, libraries, and advisories share one versioned graph. Dependenc
 How does a security advisory connect to affected teams and a verified remediation diff?
 
 ```mermaid
-flowchart LR
+flowchart TD
     cve["Advisory (CVE)"] -->|affects| lib["Library (canonical)"]
     alias["Library alias"] -->|aliasOf| lib
     svcA["Checkout (team-commerce)"] -->|dependsOn| svcB["Payments (team-billing)"]

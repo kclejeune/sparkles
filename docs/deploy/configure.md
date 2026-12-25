@@ -9,7 +9,7 @@ settings stored inside the data directory. Resolve and inspect the effective lim
 opening production traffic.
 
 ```mermaid
-flowchart LR
+flowchart TD
     env["Flags and env vars (restart)"] --> merge["Startup merge"]
     file["--settings (Locked defaults and overrides)"] --> merge
     ds["Per-dataset settings (API)"] --> merge

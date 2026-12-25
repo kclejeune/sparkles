@@ -9,7 +9,7 @@ preserves the primary's commit numbers and refuses local writes with `403`. Use 
 to scale read traffic or maintain a warm standby; failover requires manual promotion.
 
 ```mermaid
-flowchart LR
+flowchart TD
     pri["Primary main branch"] -->|"verified capture"| boot["Replica bootstrap"]
     pri -->|"Async commit stream"| rep["Read replica (403 on writes)"]
     boot --> rep

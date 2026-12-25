@@ -9,7 +9,7 @@ directory. Choose the packaging target that matches your host, update cadence an
 secret-management model.
 
 ```mermaid
-flowchart LR
+flowchart TD
     pkg["Docker, Helm, NixOS, or Source"] --> srv["sparkles serve (single writer)"]
     srv --> lock["Exclusive sparkles.lock + data dir"]
     srv -->|"async main stream"| rep["Optional read replicas"]

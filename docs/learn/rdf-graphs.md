@@ -18,7 +18,7 @@ An RDF graph is a set of directed, labeled edges. Each edge is a **triple** with
 positions in fixed order:
 
 ```mermaid
-flowchart LR
+flowchart TD
     subj["Subject (Source Node)"] -->|"Predicate (Directed Edge Label)"| obj["Object (Target Node or Literal)"]
 ```
 
@@ -87,7 +87,7 @@ Repeating `ops:billing-api` and `ops:ledger-db` links those statements into one 
 graph (labels omitted):
 
 ```mermaid
-flowchart LR
+flowchart TD
     checkout["ops:checkout"] -->|"rdf:type"| service["ops:Service"]
     checkout -->|"ops:dependsOn"| billing["ops:billing-api"]
     billing -->|"rdf:type"| service
@@ -190,7 +190,7 @@ Keeping the curated catalog separate from live telemetry splits the alias link a
 graph boundary:
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph defaultGraph["Default graph (platform catalog)"]
         rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
         co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]

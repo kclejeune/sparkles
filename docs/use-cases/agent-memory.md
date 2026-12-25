@@ -22,7 +22,7 @@ Sparkles writes agent assertions through a validated path into per-source named 
 How does a remembered claim move from extraction to audited recall and later replacement?
 
 ```mermaid
-flowchart LR
+flowchart TD
     extract["Agent claim and quote"] --> check["Schema and entity checks"]
     check -->|"unknown predicate"| reject["422 error (nothing written)"]
     check -->|"valid"| claims["Per-source named graph + PROV-O reifier"]

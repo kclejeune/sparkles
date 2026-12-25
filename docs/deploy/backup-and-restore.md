@@ -10,7 +10,7 @@ recovery key whenever repository encryption is enabled, and verify restores befo
 relying on any capture or starting an upgrade.
 
 ```mermaid
-flowchart LR
+flowchart TD
     db["Live or stopped DB"] --> cap["Commit-pinned manifest + blobs"]
     cap --> repo["Local disk or S3 repository"]
     repo --> ver["Verify (--level restore)"]

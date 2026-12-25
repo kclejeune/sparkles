@@ -9,7 +9,7 @@ execution while keeping large datasets within bounded RAM. Measure startup allow
 `--dry-run` before sizing a host or container limit.
 
 ```mermaid
-flowchart LR
+flowchart TD
     ram["Available RAM or cgroup cap"] --> cache["Caches (up to 25%)"]
     ram --> pool["Shared query pool"]
     pool --> spill["Bounded disk spill (--spill-dir)"]

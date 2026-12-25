@@ -13,7 +13,7 @@ before switching production traffic.
 Which stages stay identical across source engines, and where do vendor features diverge?
 
 ```mermaid
-flowchart LR
+flowchart TD
   S["Source store or tables"] --> E["Export N-Quads or CSV/Parquet"]
   E --> L["Bulk load into fresh Sparkles store"]
   L --> C["Configure rules, shapes and grants"]

@@ -13,7 +13,7 @@ Sparkles derives facts through materialized rule closures, Fuseki-compatible RDF
 Stored materialization, query-time derivation, and query rewriting trade write cost, memory, and query latency against each other. When does each mode execute relative to writes and queries?
 
 ```mermaid
-flowchart LR
+flowchart TD
     data["Asserted data"] --> mat["Rule closure refresh<br/>(rdfs, owl-rl, Jena, Datalog)"]
     mat --> inf["urn:x-sparkles:inferred"]
     inf --> ans["Query answers"]

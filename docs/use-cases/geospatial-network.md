@@ -22,7 +22,7 @@ Sparkles stores coordinates as `geo:wktLiteral` (plus GeoJSON, GML, and KML) tri
 How does a single query locate the substation closest to an outage and compute the shortest weighted path supplying it from reserve power?
 
 ```mermaid
-flowchart LR
+flowchart TD
     fault["Outage coordinate (WKT)"] --> knn["GeoSPARQL k-NN (Hilbert R-tree)"]
     knn --> target["Faulted substation"]
     reserve["Reserve station"] --> route["SERVICE path:search (Dijkstra over grid:km)"]

@@ -19,7 +19,7 @@ A basic triple pattern replaces one or more terms with variables. Matching the p
 against stored edges binds each variable to the corresponding nodes:
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph pattern["SPARQL pattern"]
         q1["ops:checkout"] -.->|"ops:dependsOn"| qv["?dep"]
     end

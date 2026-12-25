@@ -16,7 +16,7 @@ How do labeled property-graph nodes, relationships and edge properties translate
 triples and triple terms?
 
 ```mermaid
-flowchart LR
+flowchart TD
   N1["LPG node: Person with name Ada"] --> R1["IRI subject: ex:ada a ex:Person ; ex:name Ada"]
   E1["LPG edge: WORKS_AT with since 2022"] --> R2["RDF 1.2 triple term: ex:ada ex:worksAt ex:acme with ex:since 2022"]
 ```
