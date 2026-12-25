@@ -11,7 +11,8 @@ import { downloadFormats, resultLength } from './query-result';
 import type { CommitGraphPage } from './commit-graph';
 import type { GateVerdict } from './merge-gate';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
-import { confirmedUpload, mappingPart, tableParams, type UploadDestination } from './upload';
+import { confirmedUpload, mappingPart, tableParams } from './upload';
+import type { UploadDestination, UploadRevision } from './upload';
 
 export type DatasetType = 'persistent' | 'mem';
 
@@ -2002,6 +2003,51 @@ export type UploadResult = {
 };
 
 /**
+ * A write on the condition that the branch is still at the reviewed head, whose receipt
+ * must name that branch and the commit after it. XHR follows 307/308 before the caller can
+ * inspect the response, while fetch can refuse the redirect before resending the body.
+ */
+async function reviewedWrite(
+  ds: string,
+  revision: UploadRevision,
+  url: string,
+  init: { method: 'POST' | 'PUT'; body: FormData | File; signal?: AbortSignal },
+): Promise<UploadResult> {
+  if (!revision.supported) throw new Error('Conditional uploads are unavailable.');
+  const csrf = await csrfFor(init.method);
+  init.signal?.throwIfAborted();
+  // a File body sends its own type as Content-Type, and a form its boundary
+  const headers = new Headers({
+    Accept: 'application/json',
+    'If-Match': `W/"${revision.branchId}:${revision.head}:ttl"`,
+  });
+  if (csrf) headers.set(CSRF_HEADER, csrf);
+  const res = await fetch(url, { ...init, headers, redirect: 'error' });
+  // The caller handles a 401 only while it still owns this request.
+  if (!res.ok) throw await toError(res);
+  const body = await res.json().catch(() => null);
+  if (!confirmedUpload(ds, revision, res.status, body, (key) => res.headers.get(key)))
+    throw new ApiError(0, 'The upload receipt could not be verified.');
+  return { ...body, receipt: receiptOf(body) };
+}
+
+/**
+ * Replace every graph of a branch with one RDF file (`PUT /{ds}/data` without a graph), in
+ * one commit and only while the branch is at the reviewed head.
+ */
+export const replaceDataset = (
+  ds: string,
+  file: File,
+  revision: UploadRevision,
+  signal?: AbortSignal,
+) =>
+  reviewedWrite(ds, revision, branchPath(`/${enc(ds)}/data?receipt=true`), {
+    method: 'PUT',
+    body: file,
+    signal,
+  });
+
+/**
  * Reviewed uploads refuse redirects and report indeterminate progress. Other uploads
  * use XHR for byte progress. All request a receipt. `tables` maps the CSV and TSV
  * files: `base` and `key` go in the query string, and a mapping or template file in the
@@ -2033,29 +2079,8 @@ export async function upload(
   if (opts.dryRun) params = params ? `${params}&dryRun=true` : 'dryRun=true';
   const url = branchPath(`/${enc(ds)}/upload?receipt=true${params ? `&${params}` : ''}`);
   const revision = opts.revision;
-  if (revision && revision !== 'unreviewed') {
-    if (!revision.supported) throw new Error('Conditional uploads are unavailable.');
-    // XHR follows 307/308 before the caller can inspect the response. Fetch
-    // can refuse the redirect before resending the multipart body.
-    const headers = new Headers({
-      Accept: 'application/json',
-      'If-Match': `W/"${revision.branchId}:${revision.head}:ttl"`,
-    });
-    if (csrf) headers.set(CSRF_HEADER, csrf);
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: form,
-      signal: opts.signal,
-      redirect: 'error',
-    });
-    // The upload draft handles a 401 only while it still owns this request.
-    if (!res.ok) throw await toError(res);
-    const body = await res.json().catch(() => null);
-    if (!confirmedUpload(ds, revision, res.status, body, (key) => res.headers.get(key)))
-      throw new ApiError(0, 'The upload receipt could not be verified.');
-    return { ...body, receipt: receiptOf(body) };
-  }
+  if (revision && revision !== 'unreviewed')
+    return reviewedWrite(ds, revision, url, { method: 'POST', body: form, signal: opts.signal });
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);

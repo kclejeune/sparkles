@@ -2064,6 +2064,27 @@ async function handleUpload(req, res, ds, url) {
   send(res, 200, out, 'application/json', headers);
 }
 
+/** `PUT /{ds}/data` without a graph: every graph is replaced in one commit. */
+function handleReplace(req, res, ds, p, media) {
+  const precondition = ifMatchFails(req, ds);
+  if (precondition) return fail(res, 412, precondition, { code: 'precondition-failed' });
+  const next = new ox.Store();
+  try {
+    next.load(p.get('__body').toString('utf8'), { format: media });
+  } catch (e) {
+    return send(res, 400, parseErr(e));
+  }
+  const before = quadSet(ds);
+  for (const q of ds.store.match()) ds.store.delete(q);
+  for (const q of next.match()) ds.store.add(q);
+  const receipt = commitWrite(ds, 'gsp-put', before);
+  const out = { count: next.size, tripleCount: next.size, quadCount: next.size };
+  const headers = commitHeaders(ds, receipt.commit.seq);
+  if (wantsReceipt(req, new URL(req.url, 'http://mock').searchParams))
+    return send(res, 200, { ...out, ...receipt }, 'application/x-sparkles+json', headers);
+  send(res, 200, out, 'application/json', headers);
+}
+
 // ---------------------------------------------------------------------------
 // tasks
 
@@ -3462,7 +3483,14 @@ const server = http.createServer(async (req, res) => {
           'application/n-quads',
         );
       }
-      return fail(res, 405, 'Only GET is mocked for the Graph Store Protocol');
+      // a PUT without a graph replaces the whole dataset
+      if (
+        req.method === 'PUT' &&
+        !url.searchParams.has('graph') &&
+        !url.searchParams.has('default')
+      )
+        return handleReplace(req, res, ds, p, media);
+      return fail(res, 405, 'Only GET and a PUT of the dataset are mocked for the Graph Store');
     }
     return fail(res, 404, `Unknown endpoint ${path}`);
   } catch (e) {
