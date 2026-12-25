@@ -129,6 +129,8 @@
   that started a run can follow and cancel that task and sees no other task of the branch.
   A run publishes nothing when its branch is renamed or the access policy changes after the
   server accepted it.
+- **Branches share stored mappings.** A run with `?branch=NAME` finds the mappings of the
+  dataset and writes to that branch. It previously answered `404`.
 - **Template lookups keep blank nodes.** A blank node that a CONSTRUCT template reads with
   a lookup stays the stored node in uploads, Graph Store table bodies and `sparkles load
   --lookup`, as in stored mapping runs. Each input file still has its own blank nodes, and

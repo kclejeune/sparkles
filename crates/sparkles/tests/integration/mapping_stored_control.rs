@@ -196,3 +196,47 @@ fn unstopped_stored_run_publishes_and_records() {
         Some(run.receipt.commit.seq)
     );
 }
+
+#[test]
+fn branches_share_the_stored_mappings_of_their_dataset() {
+    let (_dir, inputs) = input(3);
+    let root = tempfile::tempdir().unwrap();
+    let persistent = Dataset::open(root.path().join("db")).unwrap();
+    for (kind, ds) in [("memory", Dataset::memory()), ("persistent", persistent)] {
+        ds.store()
+            .create_branch("dev", &Default::default())
+            .unwrap();
+        // the branch is open before its dataset stores the mapping
+        let dev = ds.branch("dev").unwrap();
+        let def = |description: &str| Definition {
+            kind: "yarrrml".into(),
+            text: MAPPING.into(),
+            description: Some(description.into()),
+        };
+        ds.mappings()
+            .put("m", def("main"), Change::default())
+            .unwrap();
+        let run = dev
+            .mappings()
+            .run(
+                "m",
+                None,
+                &inputs,
+                &RunOptions::default(),
+                false,
+                &WriteOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(run.stats.quads, 3, "{kind}");
+        // the run writes to the branch alone, and both handles see its record
+        assert_eq!((ds.len(), dev.len()), (0, 3), "{kind}");
+        assert_eq!(ds.mappings().last_run("m").unwrap().quads, 3, "{kind}");
+        let saved = dev
+            .mappings()
+            .put("m", def("dev"), Change::default())
+            .unwrap();
+        assert_eq!(saved.stored.version.version, 2, "{kind}");
+        let current = ds.mappings().get("m", None).unwrap();
+        assert_eq!(current.version.version, 2, "{kind}");
+    }
+}

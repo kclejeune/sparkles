@@ -260,8 +260,8 @@ pub struct DatasetState {
     pub(crate) jobs: crate::jobs::Runtime,
     /// the stored queries (`queries.json`), which the merge gate reads too
     pub queries: Arc<crate::stored::Catalog>,
-    /// the stored mappings (`mappings.json`)
-    pub mappings: crate::stored_mappings::Catalog,
+    /// the stored mappings (`mappings.json`), which a branch shares with its dataset
+    pub mappings: Arc<crate::stored_mappings::Catalog>,
     /// the named projections of graph algorithms (`algo.json`)
     pub algo: Arc<crate::algo::catalog::Catalog>,
     /// the GraphQL configuration (`graphql.json`)
@@ -867,13 +867,21 @@ impl Dataset {
         };
         let rdfs = crate::reasoning::rdfs::load(&store);
         let query_reasoning = crate::reasoning::setting::load(&store);
-        let mappings = crate::stored_mappings::Catalog::open_or_broken(store.root());
-        if let Some(e) = mappings.broken() {
-            tracing::error!(
-                "stored mappings of {}: {e}; they cannot be changed until it is fixed",
-                shown()
-            );
-        }
+        // Stored mappings are per dataset (spec F19 §8): a branch uses the open catalog of
+        // the dataset it belongs to, so a change through either is seen by both.
+        let mappings = match owner.as_ref().and_then(StateReference::upgrade) {
+            Some(owner) => owner.mappings.clone(),
+            None => {
+                let own = crate::stored_mappings::Catalog::open_or_broken(store.root());
+                if let Some(e) = own.broken() {
+                    tracing::error!(
+                        "stored mappings of {}: {e}; they cannot be changed until it is fixed",
+                        shown()
+                    );
+                }
+                Arc::new(own)
+            }
+        };
         let algo = Arc::new(crate::algo::catalog::Catalog::open_or_broken(store.root()));
         if let Some(e) = algo.broken() {
             tracing::error!(

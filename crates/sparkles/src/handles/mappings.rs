@@ -8,7 +8,8 @@ use crate::mapping::{self, Inputs, MappingKind, RunOptions, Stats};
 use crate::stored::Version;
 use crate::stored_mappings::{Change, Definition, LastRun, Saved, Stored};
 
-/// The dataset's stored mappings (from [`Dataset::mappings`]).
+/// The dataset's stored mappings (from [`Dataset::mappings`]). The branches of a dataset
+/// share them, and a run through a branch's handle writes to that branch.
 #[derive(Clone)]
 pub struct StoredMappings {
     pub(crate) ds: Dataset,

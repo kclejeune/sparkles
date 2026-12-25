@@ -4927,7 +4927,9 @@ apply to parameter binding, execution and metadata reads.
 A dataset can keep [named mappings](specs/F19-mappings-and-virtual-graphs/README.md) in `mappings.json` in its directory, with versions as
 stored queries have, and backups and clones include the file. A mapping is R2RML, RML
 (the rml.io vocabulary or RML-Core), YARRRML, CSVW metadata or a CONSTRUCT template. It
-is parsed and checked before it is stored, so a stored mapping always parses.
+is parsed and checked before it is stored, so a stored mapping always parses. The
+branches of a dataset share its stored mappings, and `?branch=NAME` on a run selects the
+branch that it writes to.
 
 | Method | Path | Result |
 |---|---|---|
