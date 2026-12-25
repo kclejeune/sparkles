@@ -42,7 +42,8 @@ beside **Explain** (updates hide the selector). **Auto** reads compatible fresh 
 outside OWL 2 QL. Ask, empty-result diagnosis, facets and lenses follow the chosen mode.
 The Ask field and Explore's facets show the same selector, and a badge names the mode of
 each answer or count that does not use the dataset's default. Rows whose bindings identify
-a derived triple offer **Why?**.
+a derived triple offer **Why?**. The server's Ask history does not store the mode, so an
+answer reopened from it shows no badge and **Show rows** reads the dataset default.
 
 ## GraphQL page
 
@@ -58,8 +59,13 @@ its own configuration, and a new branch starts without one.
   starting document.
 - **Configuration** shows the mapping schema, the graphs read, the limits, whether
   mutations are generated, and the kept versions. Changing it needs admin access. An
-  admin can draft a schema from shapes or data, edit it and save it. A save is refused
-  when another version was installed since the form was opened, and the edits are kept.
+  admin can draft a schema from shapes or data, edit it and save it. **Draft options**
+  choose the shapes graph, or the graph, classes, fewest instances, support and inferences
+  of a draft from data. A save is refused when another version was installed since the form
+  was opened, and the edits are kept.
+
+The browser keeps the document and its variables for each account, dataset and branch.
+Unsaved configuration edits are kept the same way until the page is reloaded.
 
 A mutation runs directly or from **Preview changes**, which shows the triples it would
 add and remove and commits only if the branch still has the commit that was previewed. The

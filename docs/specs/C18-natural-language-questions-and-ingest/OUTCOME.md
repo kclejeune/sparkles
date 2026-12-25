@@ -2196,6 +2196,10 @@ format 1 record, Stop, clarification, the drawer on Browse with the keyboard alo
 the phone sheet. Server tests cover threads, format 1 round trips, refusal of a newer or
 damaged history, and readers with fewer grants than the asker and with masking.
 
+The Ask history record does not store the reasoning mode and profile of a question, so a
+turn reopened from the server's history shows no mode and its **Show rows** reads the
+dataset default. Item 1763 covers storing them.
+
 ## An `ask` MCP tool (item 488)
 
 Delivered on 2026-11-26. The MCP server now exposes the checked, self-repairing Ask

@@ -159,7 +159,11 @@ reasoning choice and `explain`. It shows the response as JSON or tables, the err
 their locations, the groups as SPARQL, the timing and a mutation's commit. A mutation's
 preview is a dry run, and its commit sends the previewed revision as `If-Match`. The
 Configuration tab drafts, saves, reopens and removes versions with the `ETag` of the
-version it was opened on. Five choices differ from §14.2.
+version it was opened on. A draft takes the shapes graph, or the graph, classes, fewest
+instances, support and materialized inferences of §3.5. A mutation's preview reads with the
+reasoning that its commit sends. Documents, variables and unsaved configurations are kept
+per caller, dataset and branch, so another account in the same browser does not see them. A
+mutation whose reply is lost or unreadable is reported as possibly committed. Five choices differ from §14.2.
 
 - The document editor has its own highlighter, SDL reader and completion instead of
   `cm6-graphql`, which adds no dependency. It completes from `/{ds}/graphql/schema`, so it
@@ -176,9 +180,11 @@ version it was opened on. Five choices differ from §14.2.
 The past-commit selector, validation while typing and a check of a configuration before it
 is installed remain under item 37.
 
-The mock server's browser tests cover queries, variables, error locations, previews, a
-moved head, configuration conflicts and a reader without write access. The page was not
-tested in a browser against a native server.
+Browser tests against the mock server cover queries, variables, error locations, previews
+with their commit, drafts with options, a change of account, questions asked beside the
+page and a reader without write access. A moved head, a configuration conflict and lost
+replies are covered only by the unit tests of the page's state and requests. The page was
+not tested in a browser against a native server.
 
 ### Roadmap follow-ups (2026-10-12)
 
