@@ -1453,6 +1453,123 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
     }
 }
 
+/// Writes that change no data on a protected branch: a prefix the dataset lacks is refused
+/// by the preview and by the write, and one it has is accepted by both.
+#[tokio::test]
+async fn protected_prefix_changes_are_previewed_as_they_are_published() {
+    const SAME: &str = "<urn:b> <urn:p> \"2\" .\n";
+    let s = server();
+    let ds = create_review(&s).await;
+    ds.store.set_prefix("reviewed", "urn:reviewed:").unwrap();
+    s.ds().store.set_branch_protected("review", true).unwrap();
+    let review = Review::of(&ds);
+    let prefixes = ds.store.prefixes();
+    let tag = review.tag();
+    let behind = Review {
+        head: review.head + 1,
+        ..review
+    }
+    .tag();
+    let turtle = |prefix: &str| format!("@prefix {prefix} .\n{SAME}");
+    let patch = "application/rdf-patch";
+    for (method, path, media, body, refused) in [
+        (
+            "PUT",
+            "/data?graph=urn:g",
+            TTL,
+            turtle("reviewed: <urn:reviewed:>"),
+            false,
+        ),
+        (
+            "PUT",
+            "/data?graph=urn:g",
+            TTL,
+            turtle("fresh: <urn:fresh:>"),
+            true,
+        ),
+        (
+            "PUT",
+            "/data?graph=urn:g",
+            TTL,
+            turtle("reviewed: <urn:other:>"),
+            true,
+        ),
+        (
+            "POST",
+            "/data?graph=urn:g",
+            TTL,
+            turtle("reviewed: <urn:reviewed:>"),
+            false,
+        ),
+        (
+            "POST",
+            "/data?graph=urn:g",
+            TTL,
+            turtle("fresh: <urn:fresh:>"),
+            true,
+        ),
+        (
+            "POST",
+            "/patch?",
+            patch,
+            "PA \"reviewed\" <urn:reviewed:> .\n".into(),
+            false,
+        ),
+        ("POST", "/patch?", patch, "PD \"absent\" .\n".into(), false),
+        (
+            "POST",
+            "/patch?",
+            patch,
+            "PA \"fresh\" <urn:fresh:> .\n".into(),
+            true,
+        ),
+        ("POST", "/patch?", patch, "PD \"reviewed\" .\n".into(), true),
+    ] {
+        for dry in ["true", "false"] {
+            let what = format!("{method} {path} {body} dryRun={dry}");
+            let uri = format!("/d@review{path}&dryRun={dry}&receipt=true");
+            let send = async |tag: &str| {
+                let headers = [("content-type", media), ("if-match", tag)];
+                call(&s.app, method, &uri, &headers, &body).await
+            };
+            // a stale tag is reported before the protection
+            let r = send(&behind).await;
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "{what}: {}",
+                r.text()
+            );
+            let r = send(&tag).await;
+            if refused {
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}: {}", r.text());
+                assert_eq!(r.json()["code"], "branch-protected", "{what}");
+            } else {
+                assert!(r.status.is_success(), "{what}: {} {}", r.status, r.text());
+                assert_eq!(r.json()["committed"], false, "{what}");
+            }
+            if dry == "true" && !refused {
+                assert_eq!(r.json()["outcome"], "no-change", "{what}");
+            }
+            assert_eq!(ds.store.prefixes(), prefixes, "{what}");
+            assert_eq!(ds.store.head_commit().seq, review.head, "{what}");
+        }
+    }
+    // a patch needs no condition to be held to the protection
+    for dry in ["true", "false"] {
+        let r = call(
+            &s.app,
+            "POST",
+            &format!("/d@review/patch?dryRun={dry}"),
+            &[("content-type", patch)],
+            "PA \"fresh\" <urn:fresh:> .\n",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        assert_eq!(ds.store.prefixes(), prefixes);
+    }
+}
+
 /// Stop each ordinary write just after its commit is published, change the branch, and
 /// let the handler answer. The commit is earned, so the answer is its receipt, and the
 /// body and the headers name the branch the write was published on.

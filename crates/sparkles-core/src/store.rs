@@ -10840,7 +10840,7 @@ impl Store {
         txn.force = first_load;
         if first_load || o.stages_transactional_load_prefixes() {
             txn.stage_prefixes(prefixes);
-            txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
+            txn.source_prefixes_only = !txn.is_dirty();
             return with_early_refusal(txn.commit_with_hook(hook), early)
                 .map(|r| (parsed as u64, r))
                 .map_err(SparqlLoadError::Store);
@@ -11088,7 +11088,7 @@ impl Store {
         // come between the data and its prefixes.
         if o.stages_transactional_load_prefixes() {
             txn.stage_prefixes(prefixes);
-            txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
+            txn.source_prefixes_only = !txn.is_dirty();
             let r = with_early_refusal(txn.commit(), early)?;
             return Ok((n, r));
         }
@@ -11884,10 +11884,9 @@ impl Store {
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
         let prepared = match (&bulk.prefix_edits, &edit_eval) {
-            (Some(edits), Some(eval)) => {
-                debug_assert!(combined_prefixes.is_empty(), "a patch loads no sources");
-                Some(self.prepare_prefix_edits(edits, eval))
-            }
+            // A patch loads no sources, so the built prefixes are those the dataset had
+            // when the build started. The edits apply to the live map instead.
+            (Some(edits), Some(eval)) => Some(self.prepare_prefix_edits(edits, eval)),
             _ if !combined_prefixes.is_empty() => Some(self.prepare_added_prefixes_with_eval(
                 &combined_prefixes,
                 &bulk.required_prefixes,
@@ -15057,6 +15056,9 @@ impl WriteTxn<'_> {
                 self.store.failpoint("before-publish-gate");
                 let publish_gate = self.store.check_publish_gated(&self.opts)?;
                 drop(publish_gate);
+                if self.net_ins == 0 && self.net_del == 0 && !self.force {
+                    self.check_protected_prefixes()?;
+                }
                 return Err(Error::DryRun(Box::new(self.preview_log(&dr)?)));
             }
             if self.net_ins == 0 && self.net_del == 0 && !self.force {
@@ -15076,7 +15078,7 @@ impl WriteTxn<'_> {
                     let eval = self.store.evaluate_edits(&edits);
                     self.store.failpoint("before-publish-gate");
                     let _publish_gate = self.store.check_publish_gated(&self.opts)?;
-                    self.store.apply_prefix_edits(&edits, &eval)?;
+                    self.store.apply_prefix_edits(&edits, &eval, self.kind)?;
                 } else if !self.staged_prefixes.is_empty() {
                     let staged = std::mem::take(&mut self.staged_prefixes);
                     let filter_rejected = self.store.evaluate_prefix_filter(&staged);
@@ -15255,6 +15257,33 @@ impl WriteTxn<'_> {
             check,
         )?;
         Ok((receipt, published_snap))
+    }
+
+    /// Refuse a dry run that changes no data where the write would be refused for its
+    /// prefixes on a protected branch, by the rules that publication applies. A failed
+    /// precondition comes first in the write, so the preview reports that instead.
+    fn check_protected_prefixes(&self) -> Result<()> {
+        let store = self.store;
+        if self.opts.preview_as_new_branch
+            || self.merge.is_some()
+            || self.check_precondition().is_err()
+        {
+            return Ok(());
+        }
+        let Err(refused) = store.check_protected(self.kind) else {
+            return Ok(());
+        };
+        let changes = if let Some(edits) = &self.prefix_edits {
+            let eval = store.evaluate_edits(edits);
+            let prepared = store.prepare_prefix_edits(edits, &eval)?;
+            prepared.next.is_some()
+        } else {
+            let cur = store.prefixes.lock();
+            self.staged_prefixes
+                .iter()
+                .any(|(name, iri)| cur.get(name) != Some(iri))
+        };
+        if changes { Err(refused) } else { Ok(()) }
     }
 
     /// Whether this commit joins a group. A commit of a store with group commit on that

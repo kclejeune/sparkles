@@ -345,15 +345,19 @@ pub(super) fn reviewed_write(
 
 /// [`reviewed_write`] for an ordinary write that names the state it expects, whether by
 /// `If-Match`, `If-None-Match`, `ifHead` or `expect`. The caller has set the precondition
-/// of `opts`. A dry run publishes nothing, and a write without a precondition keeps the
-/// unconditional behaviour, so neither binds the branch name.
+/// of `opts`. A write without a precondition keeps the unconditional behaviour. A dry run
+/// publishes nothing, so it binds no branch name, but it stages its prefixes to be
+/// refused where the write would be.
 pub(super) fn conditional_write(
     ds: &Arc<Dataset>,
     opts: &mut sparkles::guard::WriteOptions,
 ) -> Option<ServingSource> {
-    (opts.precondition.is_some() && opts.dry_run.is_none())
-        .then(|| reviewed_write(ds, opts))
-        .flatten()
+    opts.precondition.as_ref()?;
+    if opts.dry_run.is_some() {
+        opts.stage_transactional_load_prefixes();
+        return None;
+    }
+    reviewed_write(ds, opts)
 }
 
 /// A form may select its branch in the request body.

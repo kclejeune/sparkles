@@ -4632,8 +4632,10 @@ Fuseki.
 
 Prefixes are not data, so `PA` and `PD` rows change the prefix map without a commit of
 their own. In a patch that also changes data they are published with its commit, and a
-patch that changes only prefixes answers `"committed": false`. A graph term on them is accepted and does not narrow the change,
-because a dataset has one prefix map, as in Jena.
+patch that changes only prefixes answers `"committed": false`. A protected branch refuses
+such a patch with `403 branch-protected`, unless its rows leave the prefix map as it is.
+A graph term on them is accepted and does not narrow the change, because a dataset has
+one prefix map, as in Jena.
 
 A `prev` header whose value is the IRI of a commit of this dataset,
 `<urn:uuid:<dataset id>#commit:<n>>`, is a precondition. The patch applies only if commit

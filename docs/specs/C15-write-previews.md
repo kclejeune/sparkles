@@ -863,7 +863,9 @@ For Apply with a single `LOAD`, for conditional uploads and for conditional Grap
 writes, transactional loads and replacements stage the parsed prefixes on the write
 transaction. The `PA` and `PD` rows of every RDF Patch are staged as ordered edits in the
 same way. The existing
-publication checks cover prefix-only changes too. Even an empty prefix map
+publication checks cover prefix-only changes too. A protected branch refuses them, and
+the dry run of the same conditional write or patch makes the same decision without
+changing the prefix map. Even an empty prefix map
 skips the separate post-commit update that could report a missing branch after
 the write succeeded. The Rust method `WriteOptions::stage_transactional_load_prefixes`
 opts into this behavior. It is hidden from generated documentation but remains

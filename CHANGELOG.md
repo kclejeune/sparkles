@@ -106,7 +106,11 @@
   nothing to a server that does not advertise previews of the write.
 - RDF Patches now evaluate `If-Match` and `If-None-Match`, and SPARQL updates evaluate
   `If-None-Match`. A stored update checks `If-Match` together with `ifHead`. Every
-  conditional write also refuses a branch that was renamed or replaced before it commits.
+  write with one of these conditions, or with a patch's `expect`, also refuses a branch
+  that was renamed or replaced before it commits. The `prev` header of an RDF Patch by
+  itself checks only the head.
+- A protected branch refuses an RDF Patch that changes only prefixes, and the preview of a
+  conditional write reports the refusal of its prefixes.
 - The prefix rows of an RDF Patch, and the prefixes of a conditional Graph Store `PUT`, are
   published together with the write's commit.
 

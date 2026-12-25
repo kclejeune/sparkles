@@ -523,16 +523,19 @@ impl Store {
     }
 
     /// Install the edits of a patch that changes no data. The caller holds the
-    /// publication gate, and the branch stays live until the map is saved.
+    /// publication gate, and the branch stays live until the map is saved. A protected
+    /// branch refuses edits that would change the map, as it refuses changes of data.
     pub(super) fn apply_prefix_edits(
         &self,
         edits: &PrefixEdits,
         eval: &PrefixEditEval,
+        kind: CommitKind,
     ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let _fence = self.lock_branch_publish_fence()?;
         let mut prepared = self.prepare_prefix_edits(edits, eval)?;
         if let Some(next) = prepared.next.take() {
+            self.check_protected(kind)?;
             self.save_prefixes(&next)?;
             *prepared.cur = next;
             self.bump_query_config_revision();
