@@ -4256,7 +4256,7 @@ fn extension_charged<'c>(
                 join_charged_strings(&sep, 1..args.len(), args, row, ctx)
             }
             "bnode" => {
-                let id = eval(&args[0], row, ctx)?.into_id(ctx);
+                let id = eval(args.first().ok_or(TypeError)?, row, ctx)?.into_id(ctx);
                 if ctx.kind(id) != TermKind::BNode {
                     return Err(TypeError);
                 }

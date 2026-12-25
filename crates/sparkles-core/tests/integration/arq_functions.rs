@@ -296,6 +296,12 @@ fn library_functions_match_arq() {
             "\"YWJjQGZp\"^^xsd:base64Binary",
         ),
         ("afn:collation(\"fi\", \"a\")", "\"a\""),
+        ("DATATYPE(afn:bnode(BNODE())) = xsd:string", "true"),
+        ("afn:bnode(<http://ex/a>)", ""),
+        // ARQ refuses a query that gives it another number of arguments than one, and a
+        // missing argument is an error here
+        ("afn:bnode()", ""),
+        ("afn:eval(afn:bnode)", ""),
         ("afn:print(\"x\")", "true"),
         ("afn:wait(1)", "true"),
         (

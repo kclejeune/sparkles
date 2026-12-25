@@ -3577,7 +3577,10 @@ prefixes are `fn:` for `http://www.w3.org/2005/xpath-functions#`, `math:` for
   `date`, `timezone`, `system-timezone`, `adjust-to-timezone`, `version`, `collation`,
   `eval`, `print`, `execTime` and `wait`. `afn:localname` and `afn:namespace` split an
   IRI as Jena does, before the longest XML name at its end, so the local name of
-  `<http://ex/a/1x>` is `x`.
+  `<http://ex/a/1x>` is `x`. `afn:bnode(?b)` gives the label of a blank node as a string,
+  and any other term is an error. ARQ refuses a query that calls it without an argument,
+  while in Sparkles that call is an error as well, so its `BIND` leaves the variable
+  unbound.
 * `cdt:` has the functions of Jena's composite datatypes, described in
   [ARQ syntax extensions](#arq-syntax-extensions).
 * `spk:` has the vector functions `cosine`, `dot`, `euclidean` and `dimension` (see
