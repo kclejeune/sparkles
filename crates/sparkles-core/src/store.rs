@@ -65,6 +65,8 @@ mod diff;
 mod diff_groups;
 mod embed;
 pub(crate) mod family;
+#[doc(hidden)]
+pub mod family_log;
 #[cfg(test)]
 mod family_tests;
 mod geo;

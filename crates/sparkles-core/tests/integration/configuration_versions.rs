@@ -412,3 +412,59 @@ fn cloning_an_ordinary_store_still_works() {
     store.clone_to(&destination, &Default::default()).unwrap();
     drop(Store::open(&destination, StoreOptions::default()).unwrap());
 }
+
+/// The files of a dataset directory with their contents.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path, bytes);
+            }
+        }
+    }
+    out
+}
+
+/// A dataset or a log of an ordered family belongs to a later release. Opening it is
+/// refused before any file is created, repaired or removed.
+#[test]
+fn family_preflight_is_read_only() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("db");
+    drop(ordinary(&root));
+    let wal = current(&root).join("wal.log");
+    let original = std::fs::read(&wal).unwrap();
+    let mut log = original.clone();
+    log[8..12].copy_from_slice(&sparkles_core::formats::WAL_FAMILY_VERSION.to_le_bytes());
+    let dataset = root.join("dataset.json");
+    let mut newer = json(&dataset);
+    newer["minimumReader"] = sparkles_core::formats::FAMILY_READER.into();
+    let newer = serde_json::to_vec(&newer).unwrap();
+    let ordinary = std::fs::read(&dataset).unwrap();
+
+    for (log, dataset_file) in [(&log, &ordinary), (&original, &newer), (&log, &newer)] {
+        std::fs::write(&wal, log).unwrap();
+        std::fs::write(&dataset, dataset_file).unwrap();
+        let before = tree(&root);
+        let refused = Store::open(&root, StoreOptions::default()).err();
+        assert!(
+            matches!(refused, Some(sparkles_core::Error::Unsupported(_))),
+            "{refused:?}"
+        );
+        let after = tree(&root);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        assert!(before == after, "a refused open changed a file");
+    }
+    std::fs::write(&wal, &original).unwrap();
+    std::fs::write(&dataset, &ordinary).unwrap();
+    Store::open(&root, StoreOptions::default()).unwrap();
+}

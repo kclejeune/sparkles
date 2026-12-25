@@ -378,6 +378,15 @@ pub const WAL: FileKind = FileKind {
 /// not: version 2 with `WAL_CONTROL` records (spec C26 §7).
 pub const WAL_CONTROL_VERSION: u32 = 3;
 
+/// The write-ahead log version of a member of an ordered family: version 3 with the
+/// position and hash of [`crate::store::family_log::stamp`] in every transaction (spec F10
+/// §13.3). This build defines its transactions and refuses a log that has it.
+pub const WAL_FAMILY_VERSION: u32 = 4;
+
+/// The dataset reader that an ordered family will require. This build does not read it, so
+/// it refuses such a dataset before it opens a file for writing.
+pub const FAMILY_READER: u32 = crate::commit::DATASET_READER + 1;
+
 /// The control log at the dataset root (spec C26 §7, [`crate::control`]).
 pub const CONTROL_LOG: FileKind = FileKind {
     id: "control-log",
