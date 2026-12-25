@@ -12,6 +12,33 @@ use std::sync::Arc;
 const SUB: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 const RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 
+/// Set in the process that [`alone`] starts.
+const ALONE: &str = "SPARKLES_CROSS_COMMIT_ALONE";
+
+/// Whether this process runs only the calling test, named `test`. Otherwise run it in a
+/// process of its own, check that it passed there and answer `false`, and the caller
+/// returns. The projection cache and its bounded queue of anchors belong to the process,
+/// so a test under `cargo test` that projects many graphs at the same time can evict the
+/// anchor another test expects to reuse.
+fn alone(test: &str) -> bool {
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let path = format!("sparql::cache::cross_commit_tests::{test}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &path, "--test-threads", "1"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains(" 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 fn store() -> Store {
     Store::in_memory(StoreOptions {
         result_cache_min_ms: 0.0,
@@ -752,6 +779,9 @@ const WCC: &str = "PREFIX algo:<urn:x-sparkles:algo#> SELECT ?n ?c WHERE { GRAPH
 
 #[test]
 fn projections_are_reused_across_writes_to_other_graphs_and_predicates() {
+    if !alone("projections_are_reused_across_writes_to_other_graphs_and_predicates") {
+        return;
+    }
     let s = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
     for i in 0..40 {
@@ -792,6 +822,9 @@ fn projections_are_reused_across_writes_to_other_graphs_and_predicates() {
 
 #[test]
 fn projections_follow_class_and_weight_dependencies() {
+    if !alone("projections_follow_class_and_weight_dependencies") {
+        return;
+    }
     let s = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
     for i in 0..20 {
@@ -928,6 +961,9 @@ fn algo_peak(s: &Store, text: &str) -> u64 {
 /// builds the projection within the limit instead of failing.
 #[test]
 fn projection_reuse_past_the_memory_limit_builds_instead() {
+    if !alone("projection_reuse_past_the_memory_limit_builds_instead") {
+        return;
+    }
     // every term the later writes use is known before the projection is cached, so a
     // write to graph B alone proves
     let load = |s: &Store| {
@@ -982,9 +1018,6 @@ fn projection_reuse_past_the_memory_limit_builds_instead() {
 
 // ------------------------------------------------------------- pin lifetimes ------
 
-/// Set in the process that [`pins_live_only_with_admitted_cache_entries`] starts.
-const ALONE: &str = "SPARKLES_CROSS_COMMIT_PINS_ALONE";
-
 /// A pin lives only in an entry that a cache admitted: none is kept while the caches are
 /// off, and evicting or clearing an entry releases its pin. The check counts every pin of
 /// the process and turns the process-wide projection cache off, so it runs in a process
@@ -993,23 +1026,7 @@ const ALONE: &str = "SPARKLES_CROSS_COMMIT_PINS_ALONE";
 fn pins_live_only_with_admitted_cache_entries() {
     use crate::algo;
     use crate::sparql::algosvc::projection_anchors;
-    if std::env::var_os(ALONE).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sparql::cache::cross_commit_tests::pins_live_only_with_admitted_cache_entries",
-                "--test-threads",
-                "1",
-            ])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains(" 1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if !alone("pins_live_only_with_admitted_cache_entries") {
         return;
     }
     let load = |s: &Store| {
