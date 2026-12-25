@@ -360,13 +360,11 @@ fn a11_names() {
     );
     let e = two.refusal(q, &options);
     assert_eq!(e["code"], "cypher-ambiguous-name");
-    let text = e.to_string();
-    for iri in [
-        "http://xmlns.com/foaf/0.1/Person",
-        "http://schema.example/Person",
-    ] {
-        assert!(text.contains(iri), "{text}");
-    }
+    // a candidate is a prefixed name where a prefix is declared, and else an IRI
+    assert_eq!(
+        e["candidates"],
+        json!(["<http://schema.example/Person>", "foaf:Person"])
+    );
     for db in [&one, &two] {
         for name in ["`<http://xmlns.com/foaf/0.1/Person>`", "foaf::Person"] {
             let a = db

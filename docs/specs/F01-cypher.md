@@ -241,7 +241,8 @@ A bare name resolves by the first rule that applies.
    of. For a relationship type or a property key, they are the predicates the view uses.
    The local name is the part after the last `#`, `/` or `:`, compared case-sensitively.
    One candidate resolves the name. Several candidates are a compile error,
-   `cypher-ambiguous-name`, which lists them as prefixed names.
+   `cypher-ambiguous-name`, which lists each as a prefixed name, or as `<iri>` when no
+   declared prefix fits.
 4. **No match.** The name resolves to nothing. As in Cypher, a pattern with an unknown
    label or type matches no rows and a property with an unknown key is null. The response
    carries the notification `unknown-name` (§7.4).
@@ -1159,7 +1160,7 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
   declares the prefix `foaf`,
   `MATCH (p:Person)-[:knows]->(f) RETURN f.name` resolves through local names. When a
   second vocabulary also defines `Person`, the query fails with `cypher-ambiguous-name`
-  and lists both IRIs. `` MATCH (p:`<http://xmlns.com/foaf/0.1/Person>`) `` and
+  and lists both classes. `` MATCH (p:`<http://xmlns.com/foaf/0.1/Person>`) `` and
   `MATCH (p:foaf::Person)` succeed in both cases. An unknown label returns no rows with
   the notification `unknown-name`.
 - **A12. Round-trip names.** Every name in `labels(n)`, `type(r)` and `keys(n)` of every
