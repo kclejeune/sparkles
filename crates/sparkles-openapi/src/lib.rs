@@ -912,6 +912,24 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
             "A lower limit on the levels a DESCRIBE follows.",
         ),
         (
+            "jsonld",
+            "jsonld",
+            string_enum(&["expand", "compact", "flatten", "frame"]),
+            "The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too.",
+        ),
+        (
+            "jsonldContext",
+            "jsonld-context",
+            string(),
+            "The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`.",
+        ),
+        (
+            "jsonldFrame",
+            "jsonld-frame",
+            string(),
+            "The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`.",
+        ),
+        (
             "gspDefault",
             "default",
             boolean(),

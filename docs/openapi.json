@@ -259,6 +259,36 @@
           "type": "string"
         }
       },
+      "jsonld": {
+        "description": "The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too.",
+        "in": "query",
+        "name": "jsonld",
+        "schema": {
+          "enum": [
+            "expand",
+            "compact",
+            "flatten",
+            "frame"
+          ],
+          "type": "string"
+        }
+      },
+      "jsonldContext": {
+        "description": "The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`.",
+        "in": "query",
+        "name": "jsonld-context",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "jsonldFrame": {
+        "description": "The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`.",
+        "in": "query",
+        "name": "jsonld-frame",
+        "schema": {
+          "type": "string"
+        }
+      },
       "kind": {
         "description": "The dataset or server-wide settings kind.",
         "in": "path",
@@ -51742,6 +51772,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           }
         ],
         "responses": {
@@ -51982,6 +52021,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           }
         ],
         "responses": {
@@ -52190,6 +52238,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           }
         ],
         "responses": {
@@ -52424,6 +52481,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           }
         ],
         "responses": {
@@ -52661,6 +52727,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           }
         ],
         "responses": {
@@ -78196,6 +78271,15 @@
             "$ref": "#/components/parameters/describeMaxDepth"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
@@ -78584,6 +78668,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
@@ -80357,6 +80450,15 @@
             "$ref": "#/components/parameters/format"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/at"
           },
           {
@@ -80468,6 +80570,15 @@
           },
           {
             "$ref": "#/components/parameters/format"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/at"
@@ -81653,6 +81764,15 @@
             "$ref": "#/components/parameters/format"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/at"
           },
           {
@@ -81764,6 +81884,15 @@
           },
           {
             "$ref": "#/components/parameters/format"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/at"
@@ -85123,6 +85252,15 @@
             "$ref": "#/components/parameters/describeMaxDepth"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
@@ -85290,6 +85428,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
@@ -86157,6 +86304,15 @@
             "$ref": "#/components/parameters/describeMaxDepth"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
@@ -86324,6 +86480,15 @@
           },
           {
             "$ref": "#/components/parameters/describeMaxDepth"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
@@ -88471,6 +88636,15 @@
             "$ref": "#/components/parameters/format"
           },
           {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
+          },
+          {
             "$ref": "#/components/parameters/at"
           },
           {
@@ -88579,6 +88753,15 @@
           },
           {
             "$ref": "#/components/parameters/format"
+          },
+          {
+            "$ref": "#/components/parameters/jsonld"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldContext"
+          },
+          {
+            "$ref": "#/components/parameters/jsonldFrame"
           },
           {
             "$ref": "#/components/parameters/at"

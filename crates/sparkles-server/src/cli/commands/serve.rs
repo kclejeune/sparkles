@@ -252,6 +252,15 @@ pub struct ServeArgs {
         help_heading = "Search, reasoning, and validation"
     )]
     pub map_style_url: Option<String>,
+    /// Serve the JSON-LD context or frame at IRI from FILE (repeatable). A request for a
+    /// compacted, flattened or framed response can then name it, and so can another
+    /// registered context. The server fetches no JSON-LD document.
+    #[arg(
+        long,
+        value_name = "IRI=FILE",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub jsonld_context: Vec<String>,
     // the ceilings of GraphQL requests
     #[cfg(feature = "graphql")]
     #[command(flatten, next_help_heading = "Optional services and models")]
@@ -944,6 +953,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         geo_op_vertices,
         no_geo_rewrite,
         map_style_url,
+        jsonld_context,
         schema_max_entries,
         schema_statistics_above,
         #[cfg(feature = "graphql")]
@@ -1116,6 +1126,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     if let Some(url) = &map_style_url {
         ui::map_style_origin(url)?;
     }
+    let jsonld_contexts = crate::tools::jsonld::local_documents(&jsonld_context)?;
     // the files `--watch-config` reloads on change, taken before they move: every file
     // that a SIGHUP reads again
     let reloadable: Vec<PathBuf> = [
@@ -1212,6 +1223,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.cors_origins = cors_origin;
     st.hosts = hosts;
     st.map_style_url = map_style_url;
+    st.jsonld_contexts = Arc::new(jsonld_contexts);
     if let Some(w) = auth::proxy_host_warning(&st, !public_host.is_empty()) {
         tracing::warn!(target: "sparkles", "{w}");
     }

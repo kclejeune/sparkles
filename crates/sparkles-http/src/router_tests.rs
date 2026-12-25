@@ -39,6 +39,7 @@ mod temporal;
 use helpers::*;
 mod index_admin;
 mod inline;
+mod jsonld;
 mod loads;
 mod mappings;
 mod query_defaults;

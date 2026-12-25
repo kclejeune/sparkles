@@ -53,12 +53,17 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/ld/ns/{prefix}/{*local}", get(resolve_ns_local))
 }
 
-const DESCRIBE_PARAMS: [&str; 5] = [
+/// The parameters that a redirect and the links to other representations keep: those of
+/// DESCRIBE, and those that select a JSON-LD form.
+const DESCRIBE_PARAMS: [&str; 8] = [
     "describe",
     "describe-labels",
     "describe-reifiers",
     "describe-max-triples",
     "describe-max-depth",
+    "jsonld",
+    "jsonld-context",
+    "jsonld-frame",
 ];
 
 fn describe_extra(params: &Params) -> Vec<(String, String)> {

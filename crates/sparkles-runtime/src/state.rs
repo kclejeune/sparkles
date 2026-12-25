@@ -642,6 +642,9 @@ pub struct AppState {
     /// the MapLibre style of the UI's maps (`serve --map-style-url`); `None`: the
     /// bundled basemap
     pub map_style_url: Option<String>,
+    /// the JSON-LD contexts and frames that a request may name by IRI
+    /// (`serve --jsonld-context`); no other is loaded
+    pub jsonld_contexts: Arc<sparkles::jsonld::MapLoader>,
     /// Fuseki's Graph Store direct naming (`serve --gsp-direct-naming`): `/{ds}/{path}`
     /// names the graph whose IRI is the request URL
     pub gsp_direct_naming: GspDirectNaming,
@@ -1506,6 +1509,7 @@ impl AppState {
             hosts: crate::exposure::Hosts::default(),
             listener: Default::default(),
             map_style_url: None,
+            jsonld_contexts: Default::default(),
             gsp_direct_naming: GspDirectNaming::default(),
             allow_unvalidated_writes: false,
             http_compression: Default::default(),
@@ -1632,6 +1636,7 @@ impl AppState {
             hosts: crate::exposure::Hosts::default(),
             listener: Default::default(),
             map_style_url: None,
+            jsonld_contexts: Default::default(),
             gsp_direct_naming: GspDirectNaming::default(),
             allow_unvalidated_writes: false,
             http_compression: Default::default(),

@@ -129,6 +129,9 @@ fn query_params(o: Op) -> Op {
         "describeReifiers",
         "describeMaxTriples",
         "describeMaxDepth",
+        "jsonld",
+        "jsonldContext",
+        "jsonldFrame",
         "aggregateErrors",
         "minCommit",
         "minCommitWait",
@@ -436,6 +439,9 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
             .q_bool("rdfs", "Set false to read stored triples without the RDFS closure.")
             .params(&[
                 "format",
+                "jsonld",
+                "jsonldContext",
+                "jsonldFrame",
                 "at",
                 "reasoning",
                 "receipt",

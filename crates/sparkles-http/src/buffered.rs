@@ -102,6 +102,7 @@ pub fn text(text: String, mut memory: MemoryCharge) -> sparkles::Result<Bytes> {
 mod tests {
     use super::*;
     use sparkles::sparql::pool::QueryPool;
+    #[cfg(feature = "fmt")]
     #[test]
     fn slow_text_receiver_retains_only_the_formatted_buffer() {
         let pool = QueryPool::new(16 << 20);

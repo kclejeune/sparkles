@@ -36,7 +36,6 @@ mod aggerrors;
 pub mod algo;
 pub mod branches;
 mod budgets;
-#[cfg(any(feature = "fmt", feature = "graphql"))]
 mod buffered;
 pub use sparkles_runtime::http::caller;
 mod changes;
@@ -65,6 +64,7 @@ pub mod inline;
 mod merge_requests;
 pub use sparkles::jena_formats;
 mod gsp_csv;
+mod jsonld;
 #[cfg(feature = "fmt")]
 pub mod lint;
 mod live;
@@ -665,6 +665,12 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
     let app = app.merge(extra.router);
     let app = app
+        // the JSON-LD form that a request selects, next to the handlers so that every
+        // other layer sees the finished response
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            jsonld::forms,
+        ))
         // replication fencing, minCommit wait and Sparkles-Replication header (inside auth
         // so hidden datasets stay 404)
         .layer(axum::middleware::from_fn_with_state(

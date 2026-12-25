@@ -259,9 +259,8 @@ pub fn run(
             };
             let mut body = Vec::new();
             remote::client::query_to(target, &q, accept, timeout, &params, &mut body)?;
-            let body = serde_json::from_slice(&body).context("reading the server's JSON-LD")?;
-            let document = plan.document(&body, None)?;
-            return report::read_stdout(|out| tools::jsonld::write_document(&document, out));
+            let result = Collector::read(plan, &body).context("reading the server's JSON-LD")?;
+            return report::read_stdout(|out| result.finish(out));
         }
     };
     if at.is_some() && matches!(local, QueryLocal::Memory(_)) {

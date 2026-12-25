@@ -779,6 +779,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     if let Some(url) = &a.map_style_url {
         ui::map_style_origin(url)?;
     }
+    crate::tools::jsonld::local_documents(&a.jsonld_context)?;
     #[cfg(feature = "fmt")]
     ensure!(a.format_timeout > 0., "--format-timeout must be positive");
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");

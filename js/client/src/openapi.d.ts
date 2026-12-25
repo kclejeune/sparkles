@@ -17197,6 +17197,12 @@ export interface components {
         ifNoneMatch: string;
         /** @description The absolute term IRI, percent-encoded twice. */
         iri: string;
+        /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+        jsonld: "expand" | "compact" | "flatten" | "frame";
+        /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+        jsonldContext: string;
+        /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+        jsonldFrame: string;
         /** @description The dataset or server-wide settings kind. */
         kind: "gate" | "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "backup" | "models" | "notifications" | "connections";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
@@ -22655,6 +22661,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
             };
             header?: never;
             path?: never;
@@ -22747,6 +22759,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
             };
             header?: never;
             path?: never;
@@ -22824,6 +22842,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
             };
             header?: never;
             path: {
@@ -22917,6 +22941,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
             };
             header?: never;
             path: {
@@ -23010,6 +23040,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
             };
             header?: never;
             path: {
@@ -33479,6 +33515,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -33702,6 +33744,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -34337,6 +34385,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
@@ -34711,6 +34765,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
@@ -35000,6 +35060,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
@@ -35066,6 +35132,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
@@ -36403,6 +36475,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -36497,6 +36575,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -36841,6 +36925,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -36935,6 +37025,12 @@ export interface operations {
                 "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
                 /** @description A lower limit on the levels a DESCRIBE follows. */
                 "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
                 "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
@@ -37584,6 +37680,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
@@ -37950,6 +38052,12 @@ export interface operations {
                 rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
+                /** @description The form of a JSON-LD response, which this parameter also selects as the syntax. The `profile` parameter of `application/ld+json` in `Accept` names a form too. */
+                jsonld?: components["parameters"]["jsonld"];
+                /** @description The context of `jsonld=compact` or `jsonld=flatten`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-context"?: components["parameters"]["jsonldContext"];
+                /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
+                "jsonld-frame"?: components["parameters"]["jsonldFrame"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */

@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use oxrdf::Quad;
+use oxrdfio::{RdfFormat, RdfParser};
 use serde_json::Value;
 use sparkles::jsonld::{self, Form, JsonLdError, MapLoader, Options};
 use std::io::Write;
@@ -59,22 +60,27 @@ impl JsonLdArgs {
                 Some(Form::Framed(read_json(frame)?))
             }
         };
-        let mut loader = MapLoader::new();
-        for entry in &self.jsonld_context {
-            let (iri, file) = entry
-                .rsplit_once('=')
-                .with_context(|| format!("--jsonld-context {entry}: expected IRI=FILE"))?;
-            oxiri::Iri::parse(iri).map_err(|e| anyhow::anyhow!("--jsonld-context {entry}: {e}"))?;
-            loader.insert(iri, read_json(Path::new(file))?);
-        }
         Ok(Some(JsonLd {
             form,
             options: Options {
-                loader: Arc::new(loader),
+                loader: Arc::new(local_documents(&self.jsonld_context)?),
                 ..Options::default()
             },
         }))
     }
+}
+
+/// The documents of `--jsonld-context IRI=FILE` options.
+pub fn local_documents(entries: &[String]) -> Result<MapLoader> {
+    let mut loader = MapLoader::new();
+    for entry in entries {
+        let (iri, file) = entry
+            .rsplit_once('=')
+            .with_context(|| format!("--jsonld-context {entry}: expected IRI=FILE"))?;
+        oxiri::Iri::parse(iri).map_err(|e| anyhow::anyhow!("--jsonld-context {entry}: {e}"))?;
+        loader.insert(iri, read_json(Path::new(file))?);
+    }
+    Ok(loader)
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -128,7 +134,7 @@ impl JsonLd {
 }
 
 /// Print a document.
-pub fn write_document(document: &Value, w: &mut dyn Write) -> Result<()> {
+fn write_document(document: &Value, w: &mut dyn Write) -> Result<()> {
     serde_json::to_writer_pretty(&mut *w, document)
         .map_err(std::io::Error::from)
         .context("writing the output")?;
@@ -158,6 +164,26 @@ impl<'a> Collector<'a> {
             document: None,
             failed: false,
         }
+    }
+
+    /// The quads and the prefixes of a JSON-LD response.
+    pub fn read(plan: &'a JsonLd, text: &[u8]) -> Result<Collector<'a>> {
+        let format = RdfFormat::JsonLd {
+            profile: Default::default(),
+        };
+        let mut parser = RdfParser::from_format(format).lenient().for_slice(text);
+        let mut collector = Collector::new(plan, []);
+        while let Some(quad) = parser.next() {
+            // the prefixes are in scope while the parser is inside the document
+            if collector.quads.is_empty() {
+                collector.prefixes = parser
+                    .prefixes()
+                    .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
+                    .collect();
+            }
+            collector.push(quad?)?;
+        }
+        Ok(collector)
     }
 
     pub fn push(&mut self, quad: Quad) -> Result<()> {

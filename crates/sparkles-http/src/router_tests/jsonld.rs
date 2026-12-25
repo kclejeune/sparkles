@@ -1,0 +1,217 @@
+//! JSON-LD forms selected with `Accept` or with URL parameters.
+
+use super::*;
+
+const PEOPLE: &str = "/ds/sparql?query=CONSTRUCT%20WHERE%20%7B%3Fs%20%3Chttp%3A%2F%2Fxmlns.com%2Ffoaf%2F0.1%2Fname%3E%20%3Fn%7D";
+const CONTEXT: &str = "%7B%22name%22%3A%22http%3A%2F%2Fxmlns.com%2Ffoaf%2F0.1%2Fname%22%7D";
+
+fn profile(form: &str) -> String {
+    format!("application/ld+json;profile=\"http://www.w3.org/ns/json-ld#{form}\"")
+}
+
+fn with_contexts() -> Server {
+    let s = server_with(
+        StoreOptions::default(),
+        |state| {
+            let mut documents = sparkles::jsonld::MapLoader::new();
+            documents
+                .insert(
+                    "http://ctx.test/people",
+                    json!({"@context": {"@vocab": "http://xmlns.com/foaf/0.1/"}}),
+                )
+                .insert(
+                    "http://ctx.test/frame",
+                    json!({
+                        "@context": "http://ctx.test/people",
+                        "@id": "http://example.org/alice"
+                    }),
+                );
+            state.jsonld_contexts = Arc::new(documents);
+        },
+        Some(("ds", DbType::Mem)),
+    );
+    let ds = s.state.get("ds").unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            DATA.as_bytes().to_vec(),
+            oxrdfio::RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    s
+}
+
+#[tokio::test]
+async fn the_accept_profile_selects_the_form() {
+    let s = server();
+    let r = get_accept(&s.app, PEOPLE, Some(&profile("expanded"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.content_type, profile("expanded"));
+    assert_eq!(
+        r.json(),
+        json!([
+            {
+                "@id": "http://example.org/alice",
+                "http://xmlns.com/foaf/0.1/name": [{"@value": "Alice"}]
+            },
+            {
+                "@id": "http://example.org/bob",
+                "http://xmlns.com/foaf/0.1/name": [{"@value": "Bob"}]
+            }
+        ])
+    );
+    let r = get_accept(&s.app, PEOPLE, Some(&profile("compacted"))).await;
+    assert_eq!(r.content_type, profile("compacted"));
+    assert_eq!(r.json()["@graph"].as_array().unwrap().len(), 2);
+    // without a profile the response is as before, and other syntaxes are left alone
+    let r = get_accept(&s.app, PEOPLE, Some("application/ld+json")).await;
+    assert_eq!(r.content_type, "application/ld+json");
+    let both = format!("text/turtle, {};q=0.5", profile("expanded"));
+    let r = get_accept(&s.app, PEOPLE, Some(&both)).await;
+    assert!(r.content_type.starts_with("text/turtle"), "{}", r.text());
+    // a frame has to come with the request
+    let r = get_accept(&s.app, PEOPLE, Some(&profile("framed"))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+#[tokio::test]
+async fn parameters_select_the_form_context_and_frame() {
+    let s = with_contexts();
+    let uri = format!("{PEOPLE}&jsonld=compact&jsonld-context={CONTEXT}");
+    let r = get_accept(&s.app, &uri, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.content_type, profile("compacted"));
+    assert_eq!(
+        r.json(),
+        json!({
+            "@context": {"name": "http://xmlns.com/foaf/0.1/name"},
+            "@graph": [
+                {"@id": "http://example.org/alice", "name": "Alice"},
+                {"@id": "http://example.org/bob", "name": "Bob"}
+            ]
+        })
+    );
+
+    let uri = format!("{PEOPLE}&jsonld-frame=http://ctx.test/frame");
+    let r = get_accept(&s.app, &uri, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.content_type, profile("framed"));
+    assert_eq!(
+        r.json(),
+        json!({
+            "@context": "http://ctx.test/people",
+            "@id": "http://example.org/alice",
+            "name": "Alice"
+        })
+    );
+
+    // a query sent as a body takes the parameters of the URL
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/ds/sparql?jsonld=expand",
+            Some("application/sparql-query"),
+            "DESCRIBE <http://example.org/carol>",
+        ),
+    )
+    .await;
+    assert_eq!(r.content_type, profile("expanded"), "{}", r.text());
+    assert_eq!(r.json()[0]["@id"], "http://example.org/carol");
+}
+
+#[tokio::test]
+async fn nothing_outside_the_registered_documents_is_loaded() {
+    let s = with_contexts();
+    for parameters in [
+        "jsonld=compact&jsonld-context=http://127.0.0.1:1/context",
+        "jsonld-frame=file:///etc/passwd",
+        // a remote context inside an inline one
+        "jsonld=compact&jsonld-context=%7B%22%40context%22%3A%22http%3A%2F%2F127.0.0.1%3A1%2F%22%7D",
+        "jsonld=tree",
+        "jsonld=frame",
+        "jsonld=expand&jsonld-context=%7B%7D",
+        "jsonld=compact&jsonld-context=%7B",
+    ] {
+        let r = get_accept(&s.app, &format!("{PEOPLE}&{parameters}"), None).await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "{parameters}: {}",
+            r.text()
+        );
+        assert_eq!(r.json()["code"], "invalid-jsonld", "{parameters}");
+    }
+}
+
+#[tokio::test]
+async fn graph_store_reads_take_a_form_and_lose_the_tag_of_the_plain_document() {
+    let s = server();
+    let plain = Request::get("/ds/data?default")
+        .header(header::ACCEPT, "application/ld+json")
+        .body(Body::empty())
+        .unwrap();
+    let (r, headers) = send_h(&s.app, plain).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let tag = headers[header::ETAG].clone();
+    let selected = |method: &str| {
+        Request::builder()
+            .method(method)
+            .uri("/ds/data?graph=http://example.org/g1")
+            .header(header::ACCEPT, profile("flattened"))
+            .header(header::IF_NONE_MATCH, tag.clone())
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (r, headers) = send_h(&s.app, selected("GET")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.content_type, profile("flattened"));
+    assert!(!headers.contains_key(header::ETAG));
+    assert!(headers.contains_key("sparkles-commit"));
+    assert_eq!(
+        r.json(),
+        json!([
+            {
+                "@id": "http://example.org/dave",
+                "@type": ["http://example.org/Person"],
+                "http://xmlns.com/foaf/0.1/age": [{"@value": "unknown"}]
+            }
+        ])
+    );
+    let (r, headers) = send_h(&s.app, selected("HEAD")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], profile("flattened"));
+    assert!(r.body.is_empty());
+    // the whole dataset keeps its graphs
+    let r = get_accept(&s.app, "/ds/data?jsonld=expand", None).await;
+    let graphs = r.json();
+    let named = graphs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["@id"] == "http://example.org/g1")
+        .unwrap();
+    assert_eq!(named["@graph"][0]["@id"], "http://example.org/dave");
+}
+
+#[tokio::test]
+async fn a_result_past_the_response_budget_is_refused() {
+    let s = server_with(
+        StoreOptions::default(),
+        |state| state.limits.max_result_bytes = Some(64),
+        Some(("ds", DbType::Mem)),
+    );
+    let query = "CONSTRUCT { ?s <http://example.org/p> ?o } \
+                 WHERE { VALUES (?s ?o) { (<http://example.org/a> \"a long enough value\") } }";
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/ds/sparql?jsonld=expand",
+            Some("application/sparql-query"),
+            query,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+}

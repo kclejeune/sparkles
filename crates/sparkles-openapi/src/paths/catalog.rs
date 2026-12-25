@@ -233,6 +233,9 @@ pub(super) fn resources(p: &mut Paths) {
                 "describeReifiers",
                 "describeMaxTriples",
                 "describeMaxDepth",
+                "jsonld",
+                "jsonldContext",
+                "jsonldFrame",
             ])
             .resp_h("200", "The negotiated HTML or bounded DESCRIBE RDF representation.", Some(ld_content()), ld_headers.clone())
             .json_h("406", "No supported representation matches `Accept`.", "Error", ld_vary_header.clone())
