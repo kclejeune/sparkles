@@ -175,6 +175,29 @@ mod contexts {
     }
 
     #[test]
+    fn the_url_of_a_context_loses_its_dot_segments() {
+        let mut loader = MapLoader::new();
+        loader.insert(
+            "https://c.test/context",
+            json!({"@context": {"a": "http://a.test/"}}),
+        );
+        let options = Options {
+            loader: Arc::new(loader),
+            base: Some("http://b.test/dir/doc".into()),
+            ..options()
+        };
+        let url = "https://c.test/a/../context";
+        for context in [json!(url), json!({"@import": url})] {
+            // an identifier with a scheme stays as it is
+            let input = json!({"@context": context, "@id": "http://i.test/x/../y", "a": 1});
+            assert_eq!(
+                expand(&input, &options).unwrap(),
+                json!([{"@id": "http://i.test/x/../y", "http://a.test/": [{"@value": 1}]}])
+            );
+        }
+    }
+
+    #[test]
     fn keywords_cannot_be_defined() {
         expand_fails(
             json!({"@context": {"@id": "http://a.test/"}}),
@@ -467,6 +490,38 @@ mod security {
             };
             let error = from_rdf(&quads, &cancelled).unwrap_err();
             assert!(matches!(error, JsonLdError::Cancelled), "{item}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_long_path_can_be_cancelled() {
+        let path = "a/".repeat(100_000);
+        let node = |id: String| json!([{"@id": id, "http://p.test/": [{"@value": 1}]}]);
+        let relative = node(path.clone());
+        let absolute = node(format!("http://b.test/{path}"));
+        let with_base = Options {
+            base: Some("http://b.test/".into()),
+            ..options()
+        };
+        assert_eq!(expand(&relative, &with_base).unwrap(), absolute);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // the caller gives up while the path is being looked at
+        let cancelled = |after: usize| {
+            let polls = polls.clone();
+            polls.store(0, std::sync::atomic::Ordering::Relaxed);
+            Options {
+                cancel: Some(Arc::new(move || {
+                    polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= after
+                })),
+                ..with_base.clone()
+            }
+        };
+        let error = expand(&relative, &cancelled(100)).unwrap_err();
+        assert!(matches!(error, JsonLdError::Cancelled), "{error}");
+        // compaction splits the path and then resolves what it made of it
+        for after in [100, 500] {
+            let error = compact(&absolute, &json!({}), &cancelled(after)).unwrap_err();
+            assert!(matches!(error, JsonLdError::Cancelled), "{error}");
         }
     }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many steps run between two cancellation checks.
-const CANCEL_EVERY: u64 = 256;
+pub(super) const CANCEL_EVERY: u64 = 256;
 /// Stack kept free before a nested step, and the segment added when less is left.
 const STACK_RED_ZONE: usize = 256 << 10;
 const STACK_SEGMENT: usize = 2 << 20;

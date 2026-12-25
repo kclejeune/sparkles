@@ -2,7 +2,7 @@
 
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::inverse::Inverse;
-use super::iri::resolve;
+use super::iri::{resolve, resolve_url, resolved_size};
 use super::options::Processor;
 use super::value::{
     Map, has_keyword_form, has_scheme, is_blank, is_iri_or_blank, is_keyword, items, single,
@@ -273,17 +273,12 @@ impl Expansion<'_> {
         }
     }
 
-    fn text(&self) -> String {
+    fn text(&self, p: &Processor<'_>) -> Result<String> {
         match self {
-            Expansion::Joined(a, b) => [*a, *b].concat(),
-            Expansion::Resolved(base, reference) => resolve(Some(base), reference),
+            Expansion::Joined(a, b) => Ok([*a, *b].concat()),
+            Expansion::Resolved(base, reference) => resolve(p, Some(base), reference),
         }
     }
-}
-
-/// What resolving a reference takes: the result, and the path before its dot segments go.
-fn resolved_size(base: Option<&str>, reference: &str) -> usize {
-    2 * (base.map_or(0, str::len) + reference.len()) + 1
 }
 
 /// The parts of a possible compact IRI: around the first colon, which is not the first
@@ -348,7 +343,7 @@ impl Processor<'_> {
             return Ok(None);
         };
         self.charge_bytes(expansion.size() as u64)?;
-        Ok(Some(expansion.text()))
+        expansion.text(self).map(Some)
     }
 
     /// Expand a property, a type or another string that names a term (`vocab` true and
@@ -376,7 +371,7 @@ impl Processor<'_> {
     /// A reference in a context, resolved against the IRI of that context.
     fn resolve(&self, base: Option<&str>, reference: &str) -> Result<String> {
         self.charge_bytes(resolved_size(base, reference) as u64)?;
-        Ok(resolve(base, reference))
+        resolve_url(self, base, reference)
     }
 
     /// The context that an operation starts with, which holds nothing but the base IRI.

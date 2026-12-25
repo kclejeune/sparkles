@@ -452,7 +452,7 @@ impl Processor<'_> {
             let slashes = |s: &str| s.bytes().filter(|b| *b == b'/').count();
             let segments = slashes(base) + slashes(iri) + 2;
             self.charge_bytes((segments * (2 * size_of::<&str>() + 3)) as u64)?;
-            let relative = relativize(base, iri);
+            let relative = relativize(self, base, iri)?;
             return Ok(if has_keyword_form(&relative) {
                 format!("./{relative}")
             } else {
