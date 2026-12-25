@@ -737,7 +737,7 @@ fn private_queries_persist_under_their_owner() {
         .unwrap();
     let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
     let j: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(j["format"], 2);
+    assert_eq!(j["format"], FORMAT);
     assert!(j["queries"].as_object().unwrap().is_empty());
     assert!(j["private"]["alice"]["q"].is_object());
     let c2 = Catalog::open(Some(dir.path())).unwrap();
