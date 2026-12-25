@@ -77,6 +77,7 @@ const KEYWORDS: Record<string, string[]> = {
   '/admin/tokens': ['access tokens', 'api keys'],
   '/admin/backups': ['backup', 'snapshots', 'restore'],
   '/admin/replication': ['replica', 'follower', 'primary', 'failover', 'promote'],
+  '/admin/storage': ['compaction', 'generations', 'disk', 'bytes per branch'],
   '/workbench/ontology': ['editor', 'owl', 'classes', 'dl query', 'edit ontology'],
   '/workbench/thesaurus': ['editor', 'skos', 'concepts', 'edit thesaurus'],
 };

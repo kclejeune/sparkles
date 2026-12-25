@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Console replication and storage pages
+
+- Added **Admin > Replication** to the web console, with a dataset's role, lag, last
+  contact and known replicas, and confirmed pause, resume, reseed, promote and demote
+  actions.
+- Added **Admin > Storage**, with a dataset's disk use, quota, compaction progress, index
+  generations and bytes per branch. Both pages tell a failed, refused or unsupported read
+  apart from an empty one.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

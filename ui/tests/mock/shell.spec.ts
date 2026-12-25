@@ -417,6 +417,7 @@ const PAGES = [
   '/ui/admin/backups',
   '/ui/admin/server',
   '/ui/admin/replication?ds=uni',
+  '/ui/admin/storage?ds=uni',
 ];
 
 for (const [name, viewport] of Object.entries({ large: LARGE, medium: MEDIUM, phone: PHONE })) {

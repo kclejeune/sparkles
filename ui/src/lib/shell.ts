@@ -36,6 +36,7 @@ const CARRIES_DATASET = new Set([
   '/similar/map',
   '/memory',
   '/admin/replication',
+  '/admin/storage',
 ]);
 
 /** The Admin group's pages; Backups only for a caller who may see backups. */
@@ -44,6 +45,7 @@ export function adminPages(backupsVisible: boolean): NavLink[] {
     { href: '/admin/server', label: 'Server', icon: 'server' },
     ...(backupsVisible ? [{ href: '/admin/backups', label: 'Backups', icon: 'archive' }] : []),
     { href: '/admin/replication', label: 'Replication', icon: 'swap' },
+    { href: '/admin/storage', label: 'Storage', icon: 'database' },
     { href: '/admin/tokens', label: 'Tokens', icon: 'key' },
   ];
 }
