@@ -608,6 +608,8 @@ fn load_reports_progress_on_stderr_unless_quiet() {
         let out = Command::new(BIN)
             .current_dir(dir.path())
             .env_remove("RUST_LOG")
+            // The log lines have colors even on a pipe, and only the progress is checked.
+            .env("NO_COLOR", "1")
             .args(["load", "--create"])
             .args(args)
             .output()
