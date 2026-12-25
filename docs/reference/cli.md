@@ -108,8 +108,8 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 
 | Command | Purpose | Key flags and defaults | Lock / ownership |
 |---|---|---|---|
-| `branch` | `list`, `create`, `show`, `delete`, `protect` branches. | `--loc` or `--server --dataset`. | Local lock or HTTP. |
-| `merge` | Merge a source branch into `--branch` (`main`). | `--loc` or `--server --dataset`, source branch. | Write lock or HTTP. |
+| `branch` | `list`, `create`, `show`, `delete`, `protect` branches. `gate get`, `set` and `runs` manage the [suites that merges must pass](../USAGE.md#merge-gates). | `--loc` or `--server --dataset`. | Local lock or HTTP. |
+| `merge` | Merge a source branch into `--into` (`main`). The `--gate-override-…` options [override a failing gate](../USAGE.md#merge-gates). | `--loc` or `--server --dataset`, source branch. | Write lock or HTTP. |
 | `revert` | Undo an earlier commit with a new commit. | `--loc` or `--server --dataset`, commit selector. | Write lock or HTTP. |
 | `cherry-pick` | Apply one commit from another branch. | `--loc` or `--server --dataset`, commit selector. | Write lock or HTTP. |
 | `snapshot` | Manage snapshots and retention (`list`, `create`, `delete`, `history`, `retain`, `schedule`, `gc`, `catalog`). | `--loc PATH`, `--branch NAME`. | Local lock. |
@@ -181,6 +181,7 @@ separate usage errors, negative findings, conflicts and failures.
 | `compare` | `1`, `2` | `1` when inputs differ; `2` on error. |
 | `fmt --check`, `lint` | `1`, `2` | `1` for changes or findings; `2` on tool error. |
 | `merge`, `revert`, `cherry-pick` | `2` | Branch conflicts prevented completion. |
+| `merge` | `1` | A required gate suite refused the merge or its dry run. The verdict is on stdout. |
 | Local `update --dry-run` | `0`, `1` | `0` admitted/no-change; `1` refusal (stdout) or error (stderr). |
 | Local `update`/`load` guard refusal | `3` | Validation guard rejected commit; findings on stderr. |
 | Remote `update`, `load`, `patch` refusal | `1` | Server refused write; HTTP status on stderr. |

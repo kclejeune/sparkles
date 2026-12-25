@@ -6363,8 +6363,9 @@ without graph restrictions, since its detail holds the verdict and any conflicts
 task names the incarnations of both branches, and the queued merge is bound to them. Once
 a branch is deleted or renamed and another is listed under the name, only server admins
 see the task, including the caller who started it. MCP merges and dry runs use the same
-server and dataset gate limits as HTTP merges. CLI merges also run the gate.
-An override is given through the HTTP API. An MCP caller whose access
+server and dataset gate limits as HTTP merges. `sparkles merge` on a local directory runs
+the gate with the default limits, and an override there or through an embedded library
+needs the same reason, checks, heads and branch ids ([USAGE](USAGE.md#merge-gates)). An MCP caller whose access
 is limited to some graphs or triples cannot merge into a branch that requires gate
 suites. The merge answers `forbidden`, also when the suites were required after the
 merge started, and the gate does not run.

@@ -3289,7 +3289,7 @@ UUID, requests cancellation, reads deliveries and manages recurring definitions.
 A replay with the same key and payload returns the original run.
 
 The gate handle reads and sets required suite IRIs by branch and pages through
-previous runs. A gate override through `gate.merge` requires `source`, `target`,
+previous runs. The [C interface](#merge-gates-from-c) offers the same operations. A gate override through `gate.merge` requires `source`, `target`,
 `expectSource`, `expectTarget`, `expectSourceId`, `expectTargetId`, a nonempty
 `reason` and the blocking check IRIs in `checks`. The two IDs pin branch identity
 and the two commit numbers pin the compared heads.
@@ -3519,7 +3519,8 @@ guard against concurrent head movement, `--exempt IRI` (or dataset-wide `branch 
 `--replay` fast-forwards by replaying source commits individually with their kind, message
 and author, while `--squash` applies changes as one commit without a second parent so the
 source retains independent history. `--dry-run` previews the merge without committing.
-Exit status is 0 on merge or already up-to-date, 2 on conflicts, and 1 on other errors.
+Exit status is 0 on merge or already up-to-date, 2 on conflicts, and 1 on other errors,
+which include a merge or a dry run that a [required gate suite](#merge-gates) refuses.
 
 When two branches have merged into each other, they can have several best common
 ancestors. If those ancestors' changes combine without conflicts, the merge combines
@@ -3569,6 +3570,44 @@ A branch costs almost nothing while it stays linked. Its memory then holds the u
 delta at the starting commit, and its first compaction builds a full index, about what a
 clone costs. `--max-branches` (64) limits the branches of a dataset, and the dataset's
 storage quota covers every branch.
+
+### Merge gates
+
+A protected branch can require [gate suites](API.md#required-gate-suites) on every merge.
+`branch gate set` pins each suite at the revision the branch holds now and replaces the
+earlier list, and `--clear` removes the requirement. `branch gate get` lists the suites
+with their state, and `branch gate runs` pages through the records of past merges:
+
+```sh
+sparkles branch protect --loc db main
+sparkles branch gate set --loc db main urn:example:release
+sparkles branch gate get --loc db main
+sparkles branch gate runs --loc db main --limit 20 --format json
+```
+
+A merge that fails a suite writes nothing, exits with status 1 and prints the verdict. When
+an administrator can override it, the output ends with the options that do:
+
+```
+GATE  <urn:example:release> failed
+  blocked by <urn:example:release#no-bad>
+An administrator of the target can override it with:
+  --gate-override-reason REASON \
+  --expect-source 57 --expect-source-id 0f1e… \
+  --expect-target 61 --expect-target-id 7a2b… \
+  --gate-override-check 'urn:example:release#no-bad'
+nothing merged
+```
+
+The override needs a reason, every blocking check, both heads and both branch ids, so it
+cannot apply to other data than the verdict judged. A suite that is missing, invalid or
+changed since it was required was not judged, and no override covers it.
+
+Each command also takes `--server URL --dataset NAME`. The server requires `read` on the
+branch to list suites and runs, and `admin` to change them or to override a gate, and the
+run record names the authenticated caller. With `--loc` the operating system's access to
+the directory is the only check, and the record names `local:` and the login name.
+`--format json` prints the documents of the HTTP API.
 
 ## Finding paths
 
@@ -8378,6 +8417,28 @@ The other classes are `SparklesInvalidException`, `SparklesWriteRejectedExceptio
   SPARQL Update in Sparkles or of bulk loads, as in TDB2.
 * A query keeps its whole result in native memory while Jena reads it. That memory is
   outside the Java heap and `-Xmx`, and `Sparkles.MAX_MEMORY_BYTES` bounds it.
+
+## Merge gates from C
+
+The native library of the JVM bindings, `libsparkles_ffi`, also exports a small C interface
+for the [merge gates](#merge-gates) of an existing database. The header
+[`sparkles.h`](../crates/sparkles-ffi/include/sparkles.h) documents every function, status
+and ownership rule, and [`gate.c`](../crates/sparkles-ffi/examples/gate.c) is a complete
+program that lists a gate and its runs:
+
+```sh
+cargo build --release --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target
+cc -std=c11 -I crates/sparkles-ffi/include crates/sparkles-ffi/examples/gate.c \
+  -L target/release -lsparkles_ffi -o gate
+LD_LIBRARY_PATH=target/release ./gate db main
+```
+
+`sparkles_gate_get`, `sparkles_gate_set` and `sparkles_gate_runs` return JSON.
+`sparkles_gate_merge` merges with an override and takes the request of the other embedded
+gate handles. A refusal by the gate has the status `SPARKLES_REJECTED` and the code
+`gate-failed`, and `sparkles_error_details` returns the verdict with the branch ids, heads
+and blocking checks that an override names. The interface holds the directory's lock while
+a dataset is open and has full authority over it, so it checks no identity.
 
 ## JavaScript and TypeScript
 

@@ -25,6 +25,19 @@
 - Reasoning no longer refuses an input of more than 2,147,483,647 triples. One relation
   that a closure operator computes may hold up to 4,294,967,295 distinct edges.
 
+### Merge gates in the CLI and C
+
+- Added `sparkles branch gate get`, `set` and `runs`, which manage the gate suites of a
+  protected branch and list its gated merges, on a local directory and on a server.
+- Added `--gate-override-reason`, `--gate-override-check`, `--expect-source-id` and
+  `--expect-target-id` to `sparkles merge`. A merge or dry run that its gate refuses now
+  prints the verdict and exits with status 1, and a dry run used to exit with status 0.
+- Added a C interface for merge gates to the native library of the JVM bindings, with the
+  header `crates/sparkles-ffi/include/sparkles.h`.
+- Refusals of `sparkles merge` now include their stable code, such as `head-moved`.
+- Fixed `sparkles merge --server` with only one of `--expect-source` and
+  `--expect-target`, which the server refused.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

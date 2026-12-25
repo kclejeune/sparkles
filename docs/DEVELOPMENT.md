@@ -72,7 +72,7 @@ between commits without a migration path.
 | `crates/sparkles-office`, `crates/sparkles-memory-import` | Office document conversion and coding-agent memory/transcript importers | — |
 | `crates/sparkles-client` | Rust HTTP client for remote SPARQL endpoints | jena-rdfconnection (remote) |
 | `crates/sparkles-py` | Python package (PyO3, separate Cargo workspace) | — |
-| `crates/sparkles-ffi`, `jvm/` | JVM bindings: UniFFI/JNI native library and Kotlin `sparkles-jena` SDK | jena-tdb2 `DatasetGraphTDB` |
+| `crates/sparkles-ffi`, `jvm/` | JVM bindings and the C gate interface: UniFFI/JNI native library and Kotlin `sparkles-jena` SDK | jena-tdb2 `DatasetGraphTDB` |
 | `crates/sparkles-node`, `js/` | Node-API addon, RDF/JS contracts and TypeScript engine and client packages | — |
 | `vendor/spargebra` | Oxigraph's SPARQL parser, vendored with fixes ([PATCHED.md](../vendor/spargebra/PATCHED.md)) | ARQ grammar |
 | `vendor/oxrdfxml` | Oxigraph's RDF/XML parser, vendored to write canonical XML literals ([PATCHED.md](../vendor/oxrdfxml/PATCHED.md)) | RIOT RDF/XML |
@@ -859,6 +859,13 @@ for the same reasons as `crates/sparkles-py`. UniFFI's bindings generator, with 
 template engine and object-file reader, is a binary of the crate behind the `bindgen`
 feature, so the generated Kotlin and the library's scaffolding always come from the same
 UniFFI version. `mise run jvm:lock` refreshes the lock from the root one.
+
+The library also exports the C interface of `crates/sparkles-ffi/include/sparkles.h`, which
+is written by hand in `crates/sparkles-ffi/src/c_api.rs`. `SPARKLES_C_ABI_VERSION` rises
+with a change that breaks a compiled caller, such as a changed signature, a reused status
+value or a changed meaning. A new function or status leaves it alone. The crate's tests
+compare the header with the library's functions, statuses and version, and compile
+`crates/sparkles-ffi/examples/gate.c` as strict C11 where `cc` is installed.
 
 `mise run jvm:native` (`scripts/jvm-native.sh`) builds the library in release mode in the
 root `target` directory and writes its generated Kotlin to `target/jvm/uniffi`.

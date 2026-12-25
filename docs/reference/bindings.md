@@ -286,3 +286,21 @@ The Node.js addon uses the system allocator instead of mimalloc. Close datasets 
 `await ds.close()` (in `finally`) and close iterators stopped early to release native
 handles and `sparkles.lock`. After a disconnected HTTP write, inspect commit history
 before retrying. See [JavaScript and TypeScript](../USAGE.md#javascript-and-typescript).
+
+## C (`libsparkles_ffi`)
+
+The native library of the JVM bindings exports a C interface for the merge gates of an
+existing database. It opens no new databases and runs no queries or updates. The header is
+[`crates/sparkles-ffi/include/sparkles.h`](../../crates/sparkles-ffi/include/sparkles.h),
+and [Merge gates from C](../USAGE.md#merge-gates-from-c) shows how to build against it.
+
+| Functions | Purpose |
+|---|---|
+| `sparkles_abi_version` | Compare the loaded library with `SPARKLES_C_ABI_VERSION`, which rises only when a compiled caller would break. |
+| `sparkles_dataset_open`, `sparkles_dataset_close` | Hold an existing directory and its lock. `SPARKLES_OPEN_READ_ONLY` refuses every write through the handle. |
+| `sparkles_operation_new`, `_cancel`, `_free` | Cancel calls from another thread and bound their time with a deadline. |
+| `sparkles_gate_get`, `_set`, `_runs`, `_merge` | Read and set required suites, page through run records and merge with an override. Results are JSON. |
+| `sparkles_error_status`, `_code`, `_message`, `_details` | Read an error. Codes match the other bindings, and the details of `gate-failed` hold the verdict. |
+
+The caller frees each returned string, error and handle with the library's own function.
+Null and non-UTF-8 arguments are refused, and a panic becomes the status `SPARKLES_PANIC`.

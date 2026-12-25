@@ -142,7 +142,7 @@ dataset beyond loopback.
 |---|---|
 | Restrict access | [Grants](server/README.md#access-control-and-security) apply per dataset, graph, branch, endpoint or triple. |
 | Offer fixed operations | [Stored queries and updates](USAGE.md#stored-queries) take typed parameters. [GraphQL](USAGE.md#graphql) access is read-only. |
-| Protect a branch | [Gate suites](API.md#required-gate-suites) must pass before a merge. A suite can combine SHACL shapes with SPARQL and lint checks. |
+| Protect a branch | [Gate suites](API.md#required-gate-suites) must pass before a merge. A suite can combine SHACL shapes with SPARQL and lint checks. HTTP, MCP, the [CLI](USAGE.md#merge-gates), the bindings and [C](USAGE.md#merge-gates-from-c) manage it. |
 | Track source vocabularies | The [resource catalog](server/README.md#resource-catalog) records downloads, versions and redistribution licences, and proposes version updates. |
 | Publish IRIs | [Linked-data publishing](server/README.md#linked-data-publishing) serves HTML to browsers and RDF to other clients at the same address. |
 

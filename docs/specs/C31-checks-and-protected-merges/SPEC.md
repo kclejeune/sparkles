@@ -192,7 +192,16 @@ returns even a failing verdict without publishing. The preview rolls back intern
 terms and blank node allocations on every exit. Entailment previews pin both named
 branch identities across planning and simulation. A dry run also judges the candidate.
 MCP, Python, Node.js and the JVM expose required suites, run history and
-administrator overrides. Gate management in the CLI and C remains open ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
+administrator overrides, and so do the CLI and a C interface (item 1376).
+`sparkles branch gate` prints the documents of the gate routes for a local directory and
+for a server. `sparkles merge` returns the verdict of a refused merge, and its override
+options need both heads and both branch ids, as the API does. On a server the caller's
+access level decides. A local override records `local:` and the user's login name, since
+whoever holds the directory has full authority over it. The C interface is a small
+hand-written set of functions in the native library of the JVM bindings, with its own
+version number and the header `crates/sparkles-ffi/include/sparkles.h`. It runs the
+operations of the other embedded gate handles, and an error carries the verdict of a
+refused merge as JSON. Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1138 adds `chk:LintCheck` for a stored query pinned by version and digest or
