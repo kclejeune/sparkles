@@ -2829,9 +2829,17 @@ mod index_impl {
             id: EntityId,
             tdoc: &TantivyDocument,
         ) -> Result<EntityDocument> {
-            if let Some(raw_field) = self.fields.raw_fields
-                && let Some(bytes) = tdoc.get_first(raw_field).and_then(|v| v.as_bytes())
-            {
+            // an index whose schema stores the fields stores them for every entity
+            if let Some(raw_field) = self.fields.raw_fields {
+                let bytes = tdoc
+                    .get_first(raw_field)
+                    .and_then(|v| v.as_bytes())
+                    .ok_or_else(|| {
+                        EntityError::CorruptMetadata(format!(
+                            "the stored fields of entity {:?} are missing",
+                            id.subject
+                        ))
+                    })?;
                 let fields = decode_raw_fields(bytes)?;
                 return Ok(EntityDocument { id, fields });
             }
@@ -3762,10 +3770,7 @@ mod index_impl {
                 return Ok(None);
             };
             let final_query = self.build_search_query(&searcher, query, opts)?;
-            match final_query.explain(&searcher, addr) {
-                Ok(exp) => Ok(Some(exp.to_pretty_json())),
-                Err(_) => Ok(None),
-            }
+            explained(final_query.explain(&searcher, addr))
         }
 
         fn open_segment_id_cols(
@@ -3996,12 +4001,24 @@ mod index_impl {
                         .map(|b| self.decode_subject_bytes(b))
                         .or_else(|| v.as_str().map(str::to_owned))
                 })
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    EntityError::CorruptMetadata("an entity document has no stored subject".into())
+                })?;
             let graph = tdoc
                 .get_first(self.fields.graph)
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| DEFAULT_GRAPH_IRI.to_owned());
             Ok(EntityId { subject, graph })
+        }
+    }
+
+    /// The text of a score explanation, `None` for a document that the query does not
+    /// match, which every scorer answers with an invalid argument.
+    fn explained(r: tantivy::Result<tantivy::query::Explanation>) -> Result<Option<String>> {
+        match r {
+            Ok(exp) => Ok(Some(exp.to_pretty_json())),
+            Err(tantivy::TantivyError::InvalidArgument(_)) => Ok(None),
+            Err(e) => Err(tantivy_err(e)),
         }
     }
 
@@ -4054,6 +4071,71 @@ mod index_impl {
             }
         }
         tdoc
+    }
+
+    #[cfg(test)]
+    mod failed_read_tests {
+        use super::*;
+
+        fn index() -> EntityIndex {
+            let mut index = EntityIndex::in_ram(EntityConfig::single_field(None)).unwrap();
+            let field = index.config.fields[0].name.clone();
+            index
+                .index_entities_streaming([
+                    EntityDocument::new(EntityId::new("ex:a")).with_field(&field, "acid")
+                ])
+                .unwrap();
+            index.commit().unwrap();
+            index
+        }
+
+        #[test]
+        fn a_document_without_its_stored_fields_is_corrupt() {
+            let index = index();
+            let e = index
+                .extract_stored_entity(EntityId::new("ex:a"), &TantivyDocument::default())
+                .unwrap_err();
+            assert!(matches!(e, EntityError::CorruptMetadata(_)), "{e}");
+        }
+
+        #[test]
+        fn a_document_without_a_subject_is_corrupt() {
+            let mut index = index();
+            let writer = index.writer.as_mut().unwrap();
+            writer.delete_all_documents().unwrap();
+            writer.add_document(TantivyDocument::default()).unwrap();
+            writer.commit().unwrap();
+            index.reader.reload().unwrap();
+            let absent = || IdColumn {
+                bytes: None,
+                numbers: None,
+            };
+            let e = index
+                .read_entity_id_streaming(
+                    &index.reader.searcher(),
+                    DocAddress::new(0, 0),
+                    &absent(),
+                    &absent(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .unwrap_err();
+            assert!(matches!(e, EntityError::CorruptMetadata(_)), "{e}");
+        }
+
+        #[test]
+        fn only_a_document_that_does_not_match_has_no_explanation() {
+            let index = index();
+            let explain = |q: &str| {
+                index
+                    .explain(q, &EntitySearchOptions::new(), &EntityId::new("ex:a"))
+                    .unwrap()
+            };
+            assert!(explain("acid").is_some());
+            assert!(explain("base").is_none());
+            let failed = tantivy::TantivyError::SystemError("a read failed".into());
+            assert!(explained(Err(failed)).is_err());
+        }
     }
 }
 
