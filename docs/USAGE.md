@@ -4002,6 +4002,10 @@ is also how a screen reader reads the picture. With the picture focused, `Tab` m
 through the largest nodes on screen, `Enter` opens one, the arrow keys pan, `+` and `−`
 zoom and `0` fits the picture.
 
+**Build a query** in the details of a selected class opens the query page on the instances
+of that class, such as `?person a ex:Person`, with [the Pattern pane](#the-pattern-pane)
+open beside the text. When the overview shows a past state, the query reads that state.
+
 The counts are those the signed-in user may read: a user limited to some graphs or
 under protections of triples sees the classes, groups and members of their own view
 only. Opening a large group runs queries under the user's timeout and memory budget, and
@@ -4127,7 +4131,8 @@ values and handles are 44 px targets.
 editor and binds the variable chosen beside the button, which starts as the result column
 that holds the most selected entities. In Explore it opens a new query with the selected
 entities and their labels. A block holds at most 1,000 entities, the first ones selected,
-and a note says how many were left out.
+and a note says how many were left out. [The Pattern pane](#the-pattern-pane) draws the
+block as a node whose panel adds and removes values.
 
 ## The embedding map
 
@@ -4182,13 +4187,18 @@ with its predicate, a variable predicate is dashed, and a simple path such as
 `ex:partOf+` labels its edge with the path. `?x a ex:Person` puts the class under the
 node instead of drawing an edge. A filter over one variable and constants, such as
 `STRSTARTS(?name, "A")`, is a chip on its variable, and an `OPTIONAL` group is a dashed
-hull around the nodes only it binds. The strip under the drawing lists the projection,
-`DISTINCT`, `LIMIT`, `OFFSET` and the other solution modifiers.
+hull around the nodes only it binds. `GRAPH`, `MINUS`, `FILTER NOT EXISTS` and each branch
+of a `UNION` are tinted hulls with a labelled handle, the two negations in red, and their
+edges take the colour of their group. A `VALUES` of one variable is a node joined to that
+variable. The strip under the drawing lists the projection, `DISTINCT`, `LIMIT`, `OFFSET`
+and the other solution modifiers.
 
-The pane draws any query that parses, but it edits only a part of SPARQL: triple
-patterns, filters and one level of `OPTIONAL`. Everything else, such as `BIND`, `MINUS`,
-`UNION`, `GRAPH`, subqueries, `SERVICE` and `VALUES`, is a locked block. A locked block
-shows its kind and its text, comments included, and dotted lines join it to the
+The pane draws any query that parses, but it edits only a part of SPARQL. That part holds
+triple patterns, filters, one level of `OPTIONAL`, `UNION`, nested groups and `GRAPH`. It
+also holds `VALUES` with one variable and at most 1,000 terms, and `MINUS` and
+`FILTER NOT EXISTS` around triple patterns alone. Everything else, such as `BIND`,
+subqueries, `SERVICE`, `FILTER EXISTS`, a `UNION` inside a `UNION` and a `VALUES` of
+several variables, is a locked block. A locked block shows its kind and its text, comments included, and dotted lines join it to the
 variables it shares. The editor edits locked blocks, and edits made in the pane never
 change their text.
 
@@ -4235,6 +4245,17 @@ A locked block is deleted only after a confirmation that shows its text. A locke
 that uses a variable nothing binds any more gets a red border and the note "uses ?y, which
 nothing binds now".
 
+An edge's panel also places the edge in a group. **Minus** and **Not exists** keep only the
+solutions without the edge, and need another pattern in the group that shares a variable
+with it. **Graph…** asks for a variable or a graph IRI and matches the edge in that named
+graph. **Or…** asks for a second predicate and writes a `UNION` of the two. **Take out of**
+moves the edge back into the surrounding group. The panel of a group's handle adds an edge
+in the group, adds another branch to a `UNION`, changes the graph of a `GRAPH`, and deletes
+the group with its contents. A group that holds a locked block is deleted only after the
+block is. A group also goes when its last triple does. **Values** in a variable's panel
+gives the variable a list of values, and the panel of a `VALUES` node lists the first 50 of
+them and adds or removes one at a time.
+
 The strip under the drawing has a checkbox per variable, and the first change turns
 `SELECT *` into the list of variables. It also sets `DISTINCT`, `LIMIT` and `OFFSET`.
 **Count matches** runs `SELECT (COUNT(*) AS ?n)` over the pattern with a five-second
@@ -4276,7 +4297,9 @@ and draws nothing.
 
 **Plan on pattern** draws the plan of the query that ran on its pattern. The switch is in
 the toolbar of the Plan tab and in the header of the Pattern tab and the Pattern pane. It
-is one setting for all three, kept per viewer.
+is one setting for all three, kept per viewer. The handle of a `MINUS`, a `UNION` or a
+`FILTER NOT EXISTS` of the `WHERE` group shows the numbers of the operator that evaluates
+it when it is the only block of its kind and the plan has one such operator.
 
 | Element | What it shows |
 |---|---|

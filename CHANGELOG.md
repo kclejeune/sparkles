@@ -32,6 +32,15 @@
   ontology, rules or shapes are marked on the slider, in the list and in the commit
   graph.
 
+### Visual query builder
+
+- **More of SPARQL on the Pattern canvas (`101`).** The query page's Pattern pane draws and
+  edits `UNION` and nested groups, `GRAPH`, inline `VALUES` of one variable, `MINUS` and
+  `FILTER NOT EXISTS`, which were locked blocks. An edge moves into or out of a group from
+  its panel, and a group's handle adds edges and branches. **Build a query** on a class of
+  the Explore overview opens the pane on the instances of that class.
+  [Usage](docs/USAGE.md#the-pattern-pane)
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

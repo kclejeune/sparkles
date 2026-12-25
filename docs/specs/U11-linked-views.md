@@ -606,11 +606,10 @@ selects it. The selection lasts across the result's views and ends with the next
 the result map no longer clears it when its tab closes, and its own selection bar gave way
 to the page's.
 
-**Use in query.** U08 Phase 3's inline `VALUES` is not built, so Phase 2 adds a `values-add`
+**Use in query.** U08 Phase 3's inline `VALUES` was not built, so Phase 2 added a `values-add`
 edit to `ui/src/lib/pattern-edits.ts`. It writes `VALUES ?v { … }` as the first item of the
 `WHERE` group, six terms to a line in a long block, and R3 checks that the only change is
-that one block. The Pattern canvas shows it as a locked block until Phase 3 of U08 gives it
-a form. The selection bar's **Use in query** takes the first 1,000 selected IRIs in the
+that one block. U08 Phase 3 has since given the block a panel on the Pattern canvas. The selection bar's **Use in query** takes the first 1,000 selected IRIs in the
 order they were selected, since only the embedding map has a centre to measure distance
 from, and says how many were left out. On the query page it binds the variable chosen
 beside the button. The choice follows the result column that holds the most selected

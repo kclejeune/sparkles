@@ -1,23 +1,21 @@
 # U08: A two-way visual query builder
 
-> **Status:** implemented in part (Phases 1–2)
+> **Status:** implemented
 >
-> **Phases:** Phase 1 shipped on 2026-10-23, with the splice core of Phase 2. Phase 1
-> draws the pattern graph of any query, from the editor's text or from a query that ran.
-> Phase 2 makes the canvas an editor of the same text: variables, IRIs, literals and
-> predicates picked from the schema, filters, optional parts and simple paths, with every
-> change written back to the text as a small splice and every text change redrawn. Its
-> splices for adding and deleting a triple and for optional on an edge shipped with Phase
-> 1, and the rest of it is not built. Phase 3 adds `UNION`, `GRAPH`, inline `VALUES`,
-> `MINUS` and `FILTER NOT EXISTS` to the part of SPARQL the canvas edits, and starting a
-> pattern from a class in the Explore overview. It is not built.
+> **Phases:** Phase 1 draws the pattern graph of any query, from the editor's text or from
+> a query that ran. Phase 2 makes the canvas an editor of the same text: variables, IRIs,
+> literals and predicates picked from the schema, filters, optional parts and simple
+> paths, with every change written back to the text as a small splice and every text
+> change redrawn. Phase 3 adds `UNION`, `GRAPH`, inline `VALUES`, `MINUS` and
+> `FILTER NOT EXISTS` to the part of SPARQL the canvas edits, and starting a pattern from
+> a class in the Explore overview.
 >
 > **User docs:** [Usage: The Pattern pane](../USAGE.md#the-pattern-pane) ·
 > [Features](../visualization/README.md#web-ui)
 >
 > This is the design as written before implementation, with the answers to open
 > questions 1 and 2 of §10. The [Outcome](#outcome) section at the end records how
-> Phase 1 landed.
+> each phase landed.
 
 This design was written from the W3C SPARQL 1.1 Query Recommendation and the SPARQL 1.2
 working drafts, the public documentation of Sparnatural and of Neo4j Bloom as examples of
@@ -65,8 +63,8 @@ ranges the parser reports, so every byte it does not touch stays as it was.
 
 **Non-goals**
 
-- Editing aggregates, grouping, subqueries, `MINUS`, `EXISTS`, `SERVICE`, `BIND` or
-  update requests on the canvas. They are locked blocks, which the editor edits.
+- Editing aggregates, grouping, subqueries, `EXISTS`, `SERVICE`, `BIND` or update
+  requests on the canvas. They are locked blocks, which the editor edits.
 - A layout format in the query text. Positions are kept beside the text (§4.4), so the
   text a person copies is plain SPARQL.
 - Replacing U03. Explore's pattern selection stays the way to start from data, and it
@@ -281,10 +279,10 @@ The canvas edits these constructs, and only these.
 | `UNION` (Phase 3) | Branches of groups in the subset | Each branch is a tinted lane. A union nested in a union is locked. |
 | `GRAPH` (Phase 3) | A graph IRI or variable around groups in the subset | Drawn as a labelled hull. |
 | `VALUES` inline (Phase 3) | One variable with up to 1,000 terms | U11's lasso writes this form. Several variables lock the block. |
+| `MINUS`, `FILTER NOT EXISTS` (Phase 3) | A basic graph pattern of the subset | Drawn as red-tinted hulls. One that holds anything else, such as a filter, is locked. |
 | `LIMIT`, `OFFSET` | Numbers | |
 
-Everything else is locked. That covers `BIND`, `MINUS`, `EXISTS` and `NOT EXISTS`,
-subqueries, `SERVICE`, `LATERAL`, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, a
+Everything else is locked. That covers `BIND`, `FILTER EXISTS`, subqueries, `SERVICE`, `LATERAL`, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, a
 trailing `VALUES`, `FROM` clauses and every construct of a newer SPARQL draft that the
 parser accepts and this table does not list.
 
@@ -530,8 +528,9 @@ Phase 1 shipped on 2026-10-23 under [ROADMAP](../ROADMAP.md) item 101. Phase 2's
 core shipped with it, ahead of the rest of Phase 2, so that the round-trip properties and
 the shared undo history could be tested on real edits. That core adds a triple, deletes a
 triple and turns optional on or off for an edge. The rest of Phase 2 shipped later on
-2026-10-23, and its section below describes it. Phase 3 is not built and stays under
-item 101.
+2026-10-23, and its section below describes it. Phase 3 shipped on 2026-12-24 and closed
+item 101, and its section describes it too. The classification that follows is the one of
+Phase 1.
 
 **The pattern export.** The classification is `sparkles_fmt::pattern`, which reads the
 lossless tree of X02 and answers a `Pattern` with byte ranges. The browser module's third
@@ -713,6 +712,73 @@ the schema failure note. `ui/tests/e2e/pattern.spec.ts` covers A1, A6, a count a
 on a real server. The mock server's class profiles now count literal datatypes and
 incoming predicates, as the real route does. The four code reviews of Phase 2 found 20, 9, 3 and 0
 problems, and each fix has a regression test in Vitest or the mock suite.
+
+**Phase 3.** The classifier's groups gained the kinds `graph`, `union`, `union-branch`,
+`minus` and `not-exists`, and its items gained `values`. A union has no braces of its own,
+so its items are its branches, and each branch after the first carries the range of the
+`UNION` before it. A nested group `{ … }` is a union of one branch, which the canvas calls
+a group, so that it needs no kind of its own and takes a second branch the same way. The
+contents of §4.1 are read as follows. The `WHERE` group, a branch and a `GRAPH` hold the
+whole subset. An `OPTIONAL` holds triples and filters, and a `MINUS` or a
+`FILTER NOT EXISTS` holds triples alone and at least one of them. A union anywhere inside
+a union, a `GRAPH` inside a `GRAPH`, and a branch or a `GRAPH` that is a subquery are
+locked whole. Any other element outside the subset is a locked block inside its branch or
+`GRAPH`, which stays editable around it. A `VALUES` is in the subset with one variable and
+at most 1,000 IRIs and literals, with or without brackets around each term. `UNDEF` and
+triple terms lock it.
+
+Each group is a tinted hull with a small labelled handle, which is a node of the canvas.
+The handle gives the group a place in the focus order and a panel, and an edge into a
+group that has no node of its own has something to stand in. Hulls nest as the groups do.
+A node bound in several groups sits in the innermost hull that holds all its uses, so the
+subject of a `UNION`'s branches sits outside both lanes, and the edges are coloured by
+their group to show where each one belongs. The lanes of a union alternate between two
+tints. A `VALUES` is a node joined to its variable by a dotted line. Handles are keyed
+`g:<kind>:<n>` and `VALUES` blocks `vs:<variable>:<n>`, both by their order in the text.
+A form opened from a handle closes when typing changes the groups, since the key could
+then name another one.
+
+The edits keep the splice core and its R3 check. An edge's panel moves its triple into a
+`MINUS`, a `FILTER NOT EXISTS` or a `GRAPH`, writes an alternative predicate beside it in
+a `UNION`, and takes it out into the group around its own. A move into a `GRAPH` joins a
+`GRAPH` of that name in the same group when there is one. A `MINUS` is written after
+everything that binds a variable it uses, because its place in the group decides what it
+takes away from. A move into either negation is refused when no other pattern of the
+group shares a variable with the triple, since such a `MINUS` removes nothing and such a
+`NOT EXISTS` tests the whole dataset. An alternative is refused where it would nest a union
+in a union, and where the edge's branch holds more than the edge, because the rest of the
+branch would then apply to one alternative only. A handle's panel adds an edge in its
+group, adds a branch to its union, renames the graph and deletes the group. Deleting is
+refused while the group holds a locked block, so locked text still goes only after its own
+confirmation. A group that loses its last triple goes with it, as do a branch's `UNION`
+and a union without branches. The terms of a `VALUES` are added and removed one at a time,
+and the last one cannot be removed, because an empty `VALUES` matches nothing. The panel
+lists the first 50.
+
+A new triple still goes to the group that owns its subject. A filter goes after the
+binding triple of the outermost group, as in Phase 2, and never into a `MINUS` or a
+`NOT EXISTS`, whose variables are also left out of the projection. Deleting a node that
+names a `GRAPH` is refused. **Use in query** and **Apply to query** of
+[U11](U11-linked-views.md) read the new kinds, and a `VALUES` that **Use in query** writes
+opens in the same panel. The plan overlay of [U04](U04-live-query-profiling.md) matches the
+patterns inside a `GRAPH` by the graph's name, and gives the handle of a `MINUS`, a `UNION`
+or a `FILTER NOT EXISTS` of the `WHERE` group its operator's numbers.
+
+**Build a query** is a button in the details of a class of the Explore overview. It opens a
+new editor tab with `SELECT * WHERE { ?person a ex:Person . }`, named by §2.2's rule for
+variables, with the pane open and focused. A build from a past state of the overview keeps
+that state, and on a phone the **Pattern** tab is in front.
+
+The canvas offers no way to write a union in a union, a filter, `OPTIONAL` or `VALUES` in a
+negation, or a `VALUES` of several variables. These follow from §4.1, and the editor writes
+them.
+
+In Rust, the classifier's tests cover each new kind, what locks it and the ranges of its
+parts, and the fixture `phase3` of `pattern-fixtures.json` holds them together.
+`ui/src/lib/pattern-groups.test.ts` checks the drawing, every edit's exact text and its
+refusals, and R2 and R3 over 40 seeded sequences of edits of every kind.
+`ui/tests/mock/pattern-groups.spec.ts` covers the moves, the alternative and its branches,
+`VALUES`, a stale form, **Build a query** and the 390 px layout.
 
 **Tests.** In Rust, `crates/sparkles-fmt/tests/integration/pattern.rs` checks the classification of
 each construct, the ranges of `;` and `,` lists, paths, modifiers, the other query forms,

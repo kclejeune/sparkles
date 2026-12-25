@@ -207,7 +207,7 @@ every later extension or compatibility goal is built.
 | [U05](U05-notebooks.md) | RDF-backed notebooks of Markdown, SPARQL, parameter, Ask, chart and map cells with history, branches, commit pinning, MCP tools and Jupyter/Markdown export. | specified |
 | [U06](U06-large-graph-rendering.md) | WebGL graph renderer using sigma.js and ForceAtlas2 for up to 100,000 nodes, class-level overviews, server-side community grouping and semantic zoom. | implemented in part (Phases 1–2) |
 | [U07](U07-data-quality-and-schema-diagram.md) | Per-commit SHACL/ShEx quality timeline tracking introducing commits, plus a schema diagram with observed/declared cardinalities, Mermaid export and graph badges. | implemented in part (Phase 4) |
-| [U08](U08-visual-query-builder.md) | Two-way visual query canvas synced with the SPARQL editor via text splices, schema-backed predicates and locked blocks for unsupported syntax. | implemented in part (Phases 1–2) |
+| [U08](U08-visual-query-builder.md) | Two-way visual query canvas synced with the SPARQL editor via text splices, schema-backed predicates and locked blocks for unsupported syntax. | implemented |
 | [U09](U09-path-finder.md) | Shortest, all-shortest and k-shortest path finder animated in Explore and query graphs, with reifier weights, excluded predicates and hub degree limits. | implemented |
 | [U10](U10-canvas-lenses.md) | Graph canvas lenses for node size, colour, badges, dashed inferred edges, cached F14 algorithm metrics and inferred-edge derivation trees. | implemented (Phases 1–3) |
 | [U11](U11-linked-views.md) | Selection-linked map arcs, server-computed facet histograms and vector-index embedding maps whose brushes and lassos filter the query and graph. | implemented in part (Phases 1–3, partial) |

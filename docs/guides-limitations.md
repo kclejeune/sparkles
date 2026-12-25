@@ -91,9 +91,9 @@ This page consolidates the current technical and operational boundaries across a
 - Thesaurus trees page large hierarchies and display cross-dataset mapping labels, while `skosxl:labelRelation` and multi-graph notes or members stay read-only.
 - Derived frames are read-only, while Browse renders structured OWL and collection fields alongside SKOS-XL summaries.
 - Writes enforce branch grants and entity history includes blank-node commits, while co-editing does not broadcast across the store.
-- In the Pattern pane, `UNION`, `GRAPH`, inline `VALUES`, `MINUS`, and `FILTER NOT EXISTS` stay text-locked without server formatting fallback, and **Plan on pattern** shows completed or explained plans only.
+- The Pattern pane keeps subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, unions inside unions and multi-variable `VALUES` as locked text without server formatting fallback, and **Plan on pattern** shows completed or explained plans only.
 - Graph layout runs client-side without server caching or binary transfer, the overview does not group by named graph, and WebGL omits interactive badges, parallel predicates, and self-loops.
-- Explore maps and facets apply the selected branch and bucket short date ranges by month, while the Pattern pane locks `VALUES` from **Use in query**.
+- Explore maps and facets apply the selected branch and bucket short date ranges by month.
 - The embedding map lacks saved Leiden colouring, `Shift+M`, and restricted-caller support.
 - The validation overlay revalidates up to 1,500 drawn nodes, requires unrestricted access, and omits quality timelines and schema diagrams.
 - Query helpers honor the selected reasoning mode and profile, while Ask checks and facets continue to read materialized inferences.

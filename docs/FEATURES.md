@@ -179,6 +179,12 @@ opens any of them.
 | Define constraints | The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor) writes SHACL and validates samples. |
 | Edit records | [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) are generated from shapes. A save fails if another commit changed the same field. |
 
+The query page's [Pattern pane](USAGE.md#the-pattern-pane) draws a query as a graph and
+writes edits back to its text. It edits triple patterns, filters, `OPTIONAL`, `UNION`,
+`GRAPH`, `VALUES`, `MINUS` and `FILTER NOT EXISTS`, and keeps the rest of the query as
+locked text. **Build a query** opens it from a class of the
+[Explore overview](USAGE.md#the-explore-overview).
+
 The dataset page manages views, running queries, durable jobs and validation guards.
 Large restricted views count against [read-view preparation limits](server/README.md#read-view-preparation-limits).
 
