@@ -11,13 +11,20 @@
 //! restart gives it the same one, and a rename states the `id` that the settings API
 //! returned. A revision names the content of an entry, so every material edit has
 //! another one and a rename has the same one.
+//!
+//! A reports graph belongs to the configuration whose build wrote it. The graph records
+//! that identity itself, in the commit that writes the reports, so that a copy of
+//! the reports carries it and no change of the settings can hand one configuration's reports
+//! and reviews to another one ([`graph_conflict`]).
 
+use super::guard::{gr, with_predicate};
 use super::settings::{Budget, ByteBound, GraphragSettings, RefreshMode};
 use crate::settings::{Providers, Typed};
 use crate::state::{AppState, Dataset};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use sparkles::store::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -29,8 +36,12 @@ pub const MAX_CONFIGURATIONS: usize = 64;
 /// The longest configuration name, in bytes.
 pub const MAX_NAME_BYTES: usize = 64;
 /// The start of the message, and the error code, of two configurations that would write
-/// the same reports graph.
+/// the same reports graph, and of one whose reports graph holds another one's reports.
 pub const REPORT_GRAPH_CONFLICT: &str = "report-graph-conflict";
+
+/// A guarded graph that nothing writes, for a reader whose configuration has no reports
+/// graph of its own. No configuration may name a graph under this prefix.
+pub const NO_REPORTS_GRAPH: &str = "urn:x-sparkles:graphrag:footprint:none";
 
 const NAMED_MEMBERS: [&str; 2] = ["configurations", "defaultConfiguration"];
 
@@ -65,6 +76,12 @@ pub struct Identity {
     /// settings is the configuration's own share. `None` in the single form, whose
     /// `budget.tokensPerDay` is the dataset's.
     pub dataset_tokens_per_day: Option<u64>,
+    /// why the reports graph is not this configuration's, when it holds another one's
+    /// reports. The configuration then reads as disabled.
+    pub graph_conflict: Option<String>,
+    /// the configuration is enabled, and it only reads as disabled because the owner of its
+    /// reports graph could not be read
+    pub reports_unreadable: bool,
 }
 
 impl Default for Identity {
@@ -75,6 +92,8 @@ impl Default for Identity {
             revision: String::new(),
             is_default: true,
             dataset_tokens_per_day: None,
+            graph_conflict: None,
+            reports_unreadable: false,
         }
     }
 }
@@ -129,7 +148,13 @@ struct Named {
 
 /// The value of the `graphrag` settings kind in either form.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Document(Form);
+pub struct Document {
+    form: Form,
+    /// the configurations whose reports graph is another one's, with the reason
+    conflicts: BTreeMap<Uuid, String>,
+    /// the conflicts are those of a store whose owner records could not be read
+    unreadable: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Form {
@@ -139,7 +164,7 @@ enum Form {
 
 impl Default for Document {
     fn default() -> Document {
-        Document(Form::Single(Box::default()))
+        Document::of(Form::Single(Box::default()))
     }
 }
 
@@ -164,6 +189,14 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Document {
+    fn of(form: Form) -> Document {
+        Document {
+            form,
+            conflicts: BTreeMap::new(),
+            unreadable: false,
+        }
+    }
+
     fn from_value(v: Value) -> Result<Document, String> {
         let named = is_named_form(&v);
         let Value::Object(mut m) = v else {
@@ -173,7 +206,7 @@ impl Document {
         let default = m.remove("defaultConfiguration");
         if !named {
             return serde_json::from_value(Value::Object(m))
-                .map(|s| Document(Form::Single(Box::new(s))))
+                .map(|s| Document::of(Form::Single(Box::new(s))))
                 .map_err(|e| e.to_string());
         }
         let Some(Value::Object(entries)) = entries else {
@@ -220,7 +253,7 @@ impl Document {
                 serde_json::from_value(Value::Object(e)).map_err(|e| at(e.to_string()))?;
             out.insert(name, Entry { id, settings });
         }
-        Ok(Document(Form::Named(Named {
+        Ok(Document::of(Form::Named(Named {
             default,
             budget,
             entries: out,
@@ -228,7 +261,7 @@ impl Document {
     }
 
     fn to_value(&self) -> Result<Value, serde_json::Error> {
-        match &self.0 {
+        match &self.form {
             Form::Single(s) => serde_json::to_value(s),
             Form::Named(n) => {
                 let mut entries = Map::new();
@@ -248,12 +281,24 @@ impl Document {
 
     /// Whether the settings are in the named form.
     pub fn is_named(&self) -> bool {
-        matches!(self.0, Form::Named(_))
+        matches!(self.form, Form::Named(_))
     }
 
     /// Every configuration, by name.
     pub fn all(&self) -> Vec<GraphragSettings> {
-        match &self.0 {
+        let mut all = self.composed();
+        for s in &mut all {
+            if let Some(why) = self.conflicts.get(&s.identity.id) {
+                s.identity.reports_unreadable = self.unreadable && s.enabled;
+                s.enabled = false;
+                s.identity.graph_conflict = Some(why.clone());
+            }
+        }
+        all
+    }
+
+    fn composed(&self) -> Vec<GraphragSettings> {
+        match &self.form {
             Form::Single(s) => {
                 let mut s = (**s).clone();
                 s.identity = Identity {
@@ -283,10 +328,10 @@ impl Document {
     /// The named form with the single form's configuration as its one entry, the same
     /// identity and the same daily cap. `None` when the form is named already.
     pub fn migrated(&self) -> Option<Document> {
-        let Form::Single(s) = &self.0 else {
+        let Form::Single(s) = &self.form else {
             return None;
         };
-        Some(Document(Form::Named(Named {
+        Some(Document::of(Form::Named(Named {
             default: DEFAULT_NAME.into(),
             budget: s.budget.clone(),
             entries: [(
@@ -302,7 +347,7 @@ impl Document {
 
     /// The checks of the values, of either form.
     pub fn check(&self) -> Result<(), String> {
-        let n = match &self.0 {
+        let n = match &self.form {
             Form::Single(s) => return s.check(),
             Form::Named(n) => n,
         };
@@ -371,6 +416,8 @@ impl Named {
             revision: revision_of(&e.settings),
             is_default: name == self.default,
             dataset_tokens_per_day: Some(self.budget.tokens_per_day),
+            graph_conflict: None,
+            reports_unreadable: false,
         };
         s.budget.tokens_per_build = s.budget.tokens_per_build.min(self.budget.tokens_per_build);
         s.budget.provider_counting &= self.budget.provider_counting;
@@ -434,8 +481,97 @@ pub fn tidy_layer(layer: &mut Value, declared: &Value) {
     }
 }
 
+/// The predicate by which a reports graph names the configuration whose reports it holds.
+/// The graph of the default identity has none, as before configurations were named.
+fn owner_predicate() -> String {
+    gr("reportConfiguration")
+}
+
+/// The statement in `graph` that it holds the reports of configuration `id`, which every
+/// commit of a build writes. `None` for the default identity.
+pub fn owner_quad(graph: &str, id: Uuid) -> Option<oxrdf::Quad> {
+    (id != default_id()).then(|| {
+        let g = oxrdf::NamedNode::new_unchecked(graph);
+        oxrdf::Quad::new(
+            g.clone(),
+            oxrdf::NamedNode::new_unchecked(owner_predicate()),
+            oxrdf::Literal::new_simple_literal(id.to_string()),
+            g,
+        )
+    })
+}
+
+/// Why the reports graph of `s` is not its own in `snap`: the graph names another
+/// configuration, or it holds reports that name none, which are the default identity's.
+/// A graph that cannot be read counts as another one's.
+pub fn graph_conflict(snap: &Snapshot, s: &GraphragSettings) -> Option<String> {
+    let (id, graph) = (s.identity.id, &s.reports_graph);
+    let owners = || -> sparkles::Result<Vec<String>> {
+        let Some(g) = snap.lookup_iri(graph) else {
+            return Ok(Vec::new());
+        };
+        let mut owners = Vec::new();
+        for [_, _, o, at] in with_predicate(snap, &owner_predicate())? {
+            if at == g {
+                owners.push(match snap.term(o) {
+                    Some(oxrdf::Term::Literal(l)) => l.value().to_string(),
+                    _ => "unknown".into(),
+                });
+            }
+        }
+        // the default identity records nothing, so its reports are the ones without a
+        // record; its own graph needs no look at them
+        if owners.is_empty()
+            && id != default_id()
+            && with_predicate(snap, &gr("disclosure"))?
+                .iter()
+                .any(|q| q[3] == g)
+        {
+            owners.push(default_id().to_string());
+        }
+        Ok(owners)
+    };
+    let held = match owners() {
+        Ok(o) => o
+            .iter()
+            .find(|o| Uuid::parse_str(o).ok() != Some(id))
+            .map(|o| format!("holds the reports of the configuration with id {o}"))?,
+        Err(e) => format!("cannot be read ({e})"),
+    };
+    Some(format!(
+        "{REPORT_GRAPH_CONFLICT}: the reports graph {graph} of configuration {} (id {id}) {held}; state that id to rename its configuration, name another reportsGraph, or drop the graph to discard its reports",
+        s.identity.name,
+    ))
+}
+
+impl Document {
+    /// Find the configurations whose reports graph holds another one's reports in `snap`.
+    fn with_conflicts(mut self, snap: &Snapshot) -> Document {
+        self.conflicts = self
+            .composed()
+            .iter()
+            .filter_map(|s| Some((s.identity.id, graph_conflict(snap, s)?)))
+            .collect();
+        self.unreadable = !self.conflicts.is_empty()
+            && [owner_predicate(), gr("disclosure")]
+                .iter()
+                .any(|p| with_predicate(snap, p).is_err());
+        self
+    }
+
+    /// Why an enabled configuration may not have its reports graph in `snap`.
+    pub fn conflict_in(&self, snap: &Snapshot) -> Option<String> {
+        self.composed()
+            .iter()
+            .filter(|s| s.enabled)
+            .find_map(|s| graph_conflict(snap, s))
+    }
+}
+
 /// The dataset's configurations. In the named form, a document that no longer validates
-/// reads as disabled, since an ambiguous one could mix the outputs of two audiences.
+/// reads as disabled, since an ambiguous one could mix the outputs of two audiences. A
+/// configuration whose reports graph holds another one's reports reads as disabled too,
+/// however the settings came to name that graph.
 pub fn document(st: &AppState, ds: &Dataset) -> Document {
     let d: Document = crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
     if d.is_named()
@@ -444,7 +580,7 @@ pub fn document(st: &AppState, ds: &Dataset) -> Document {
         tracing::warn!(target: "sparkles::graphrag", dataset = %ds.name, "GraphRAG is off: {e}");
         return Document::default();
     }
-    d
+    d.with_conflicts(&ds.store.snapshot())
 }
 
 /// The settings of the dataset's default configuration.

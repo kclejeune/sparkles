@@ -88,7 +88,11 @@ pub(super) async fn groups(
         req.check_branch(&ds.store.branch_name())?;
         // the default report configuration (spec C22b)
         let settings = sparkles_runtime::graphrag::configurations::selected(&st, &ds);
-        req.default_reports_graph(&settings.reports_graph);
+        // a graph with another configuration's reports is not the default one's
+        req.default_reports_graph(match settings.identity.graph_conflict {
+            None => &settings.reports_graph,
+            Some(_) => sparkles_runtime::graphrag::configurations::NO_REPORTS_GRAPH,
+        });
     }
     let params = Params::from_query(&uri);
     let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);

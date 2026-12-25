@@ -337,54 +337,99 @@ pub async fn write(
         .then(|| crate::http::main_dataset(&st, &ds.name))
         .transpose()?;
     blocking(move || {
-        let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
-        let lock = st.settings.write_lock(&ds.name, kind);
-        let _g = lock.lock();
-        // The same lock serializes model edits and declared settings reloads.
-        let model_lock = ingest_confirmation.as_ref().map(|_| st.settings.write_lock("", &super::MODELS));
-        let _model_guard = model_lock.as_ref().map(|lock| lock.lock());
-        let models = st.models();
-        let providers = Providers::Checked(models.as_deref());
-        let declared = st.settings.declared();
-        let rt = runtime(&st, &ds, kind).map_err(internal)?;
-        let current = super::index::current_codec(kind, &ds);
-        let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);
-        let owner = format!("/{}", ds.name);
-        let new = plan(&cur, op, if_match.as_deref(), &owner)?;
-        let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
-        if let Err(e) = &r.status {
-            let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
-            if std::ptr::eq(kind, &super::GRAPHRAG) && e.starts_with(conflict) {
-                return Err(err_code(StatusCode::CONFLICT, conflict, e.clone()));
-            }
-            return Err(bad(format!("{}: {e}", kind.name)));
-        }
-        if let Some(confirmed) = ingest_confirmation {
-            check_ingest_confirmation(&cur, &r, models.as_deref(), &confirmed)?;
-        }
-        if super::prefixes::is(kind) {
-            let n = super::prefixes::entries(&r.runtime);
-            let max = st.store_opts.max_prefixes;
-            if max > 0 && n > max && n > super::prefixes::entries(&cur.runtime) {
-                return Err(bad(format!(
-                    "the dataset would have {n} prefixes and removals, more than the {max} allowed; remove one first"
-                )));
-            }
-        }
-        if r.runtime != cur.runtime {
-            let owner_dataset = owner_dataset.as_deref().unwrap_or(&ds);
-            super::log::check(owner_dataset)?;
-            store_runtime(&st, owner_dataset, kind, &r.runtime).map_err(|e| {
-                match e.downcast_ref::<sparkles::Error>() {
-                    Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
-                    _ => internal(e),
-                }
-            })?;
-            super::log::record(&st, owner_dataset, kind.name, &cur.runtime, &r.runtime, &author);
-        }
-        Ok(r)
+        apply(
+            &st,
+            &ds,
+            kind,
+            op,
+            if_match.as_deref(),
+            ingest_confirmation.as_ref(),
+            owner_dataset.as_deref(),
+            &author,
+        )
     })
     .await
+}
+
+/// [`write`] once its body and headers are read, on a thread that may block. `owner_dataset`
+/// is the dataset that stores the layer when it is not `ds`. A change is recorded in the
+/// settings history.
+#[allow(clippy::too_many_arguments)]
+pub fn apply(
+    st: &AppState,
+    ds: &Dataset,
+    kind: &'static Kind,
+    op: Op,
+    if_match: Option<&str>,
+    ingest_confirmation: Option<&Value>,
+    owner_dataset: Option<&Dataset>,
+    author: &str,
+) -> ApiResult<Resolved> {
+    let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let lock = st.settings.write_lock(&ds.name, kind);
+    let _g = lock.lock();
+    // The same lock serializes model edits and declared settings reloads.
+    let model_lock = ingest_confirmation
+        .as_ref()
+        .map(|_| st.settings.write_lock("", &super::MODELS));
+    let _model_guard = model_lock.as_ref().map(|lock| lock.lock());
+    let models = st.models();
+    let providers = Providers::Checked(models.as_deref());
+    let declared = st.settings.declared();
+    let rt = runtime(st, ds, kind).map_err(internal)?;
+    let current = super::index::current_codec(kind, ds);
+    let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);
+    let owner = format!("/{}", ds.name);
+    let new = plan(&cur, op, if_match, &owner)?;
+    let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
+    if let Err(e) = &r.status {
+        let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
+        if std::ptr::eq(kind, &super::GRAPHRAG) && e.starts_with(conflict) {
+            return Err(err_code(StatusCode::CONFLICT, conflict, e.clone()));
+        }
+        return Err(bad(format!("{}: {e}", kind.name)));
+    }
+    // no write hands a graph with one configuration's reports to another one
+    if std::ptr::eq(kind, &super::GRAPHRAG)
+        && r.runtime != cur.runtime
+        && let Some(e) = r
+            .typed::<crate::graphrag::configurations::Document>(&ds.name)
+            .conflict_in(&ds.store.snapshot())
+    {
+        let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
+        return Err(err_code(StatusCode::CONFLICT, conflict, e));
+    }
+    if let Some(confirmed) = ingest_confirmation {
+        check_ingest_confirmation(&cur, &r, models.as_deref(), confirmed)?;
+    }
+    if super::prefixes::is(kind) {
+        let n = super::prefixes::entries(&r.runtime);
+        let max = st.store_opts.max_prefixes;
+        if max > 0 && n > max && n > super::prefixes::entries(&cur.runtime) {
+            return Err(bad(format!(
+                "the dataset would have {n} prefixes and removals, more than the {max} allowed; remove one first"
+            )));
+        }
+    }
+    if r.runtime != cur.runtime {
+        let owner_dataset = owner_dataset.unwrap_or(ds);
+        super::log::check(owner_dataset)?;
+        store_runtime(st, owner_dataset, kind, &r.runtime).map_err(|e| {
+            match e.downcast_ref::<sparkles::Error>() {
+                Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
+                _ => internal(e),
+            }
+        })?;
+        super::log::record(
+            st,
+            owner_dataset,
+            kind.name,
+            &cur.runtime,
+            &r.runtime,
+            author,
+        );
+    }
+    Ok(r)
 }
 
 fn check_ingest_confirmation(

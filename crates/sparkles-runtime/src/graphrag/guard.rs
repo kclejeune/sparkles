@@ -552,7 +552,7 @@ fn iri(t: Option<oxrdf::Term>) -> Option<String> {
 }
 
 /// The `[s, p, o, g]` quads with predicate `p`.
-fn with_predicate(snap: &Snapshot, p: &str) -> sparkles::Result<Vec<[Id; 4]>> {
+pub(super) fn with_predicate(snap: &Snapshot, p: &str) -> sparkles::Result<Vec<[Id; 4]>> {
     let Some(pid) = snap.lookup_iri(p) else {
         return Ok(Vec::new());
     };

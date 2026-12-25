@@ -99,7 +99,13 @@ fn not_enabled() -> crate::http::ApiError {
 fn readable(st: &AppState, ds: &Dataset, p: &Principal, q: &Selector) -> Option<GraphragSettings> {
     configurations::document(st, ds)
         .select(q.config.as_deref())
-        .filter(|s| proven(ds, p, &s.reports_graph))
+        .filter(|s| has_reports(ds, p, s))
+}
+
+/// Whether the caller may read the reports of `s`: its graph holds them and no other
+/// configuration's, and is proven for the caller.
+fn has_reports(ds: &Dataset, p: &Principal, s: &GraphragSettings) -> bool {
+    s.identity.graph_conflict.is_none() && proven(ds, p, &s.reports_graph)
 }
 
 /// Add the configuration `s` to an answer about its reports, in the named form or when
@@ -240,6 +246,13 @@ async fn start(
     let ds = dataset(&st, &name)?;
     let b: BuildBody = body(&b)?;
     let settings = chosen(&st, &ds, &q)?;
+    if let Some(why) = &settings.identity.graph_conflict {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            configurations::REPORT_GRAPH_CONFLICT,
+            why.clone(),
+        ));
+    }
     if !settings.enabled {
         return Err(not_enabled());
     }
@@ -350,36 +363,34 @@ async fn post_migrate(
     if !doc.select(None).is_some_and(|s| s.enabled) {
         return Err(not_enabled());
     }
-    if let Some(id) = st.active_task(build::TASK_KIND, &ds.name) {
-        return Err(err(
-            StatusCode::CONFLICT,
-            format!(
-                "a {} task of /{name} is queued or running (task {id}), which the migration would stop",
-                build::TASK_KIND
-            ),
-        ));
-    }
-    let body = serde_json::to_vec(&next)
+    let body = serde_json::to_value(&next)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // a settings change since the read is refused instead of overwritten
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        axum::http::header::IF_MATCH,
-        cur.etag.parse().map_err(|_| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the settings have no tag",
+    // no build starts between the check for one and the new settings, and a settings
+    // change since the read is refused instead of overwritten
+    let (ds2, author) = (ds.clone(), p.id());
+    blocking(move || {
+        build::while_idle(&st, &ds2, || {
+            crate::settings::http::apply(
+                &st,
+                &ds2,
+                &crate::settings::GRAPHRAG,
+                crate::settings::http::Op::Put(body),
+                Some(&cur.etag),
+                None,
+                None,
+                &author,
             )
-        })?,
-    );
-    crate::settings::http::write(
-        st.clone(),
-        ds.clone(),
-        &crate::settings::GRAPHRAG,
-        crate::settings::http::Write::Put(body.into()),
-        &headers,
-        p.id(),
-    )
+        })
+        .map_err(|id| {
+            err(
+                StatusCode::CONFLICT,
+                format!(
+                    "a {} task of /{name} is queued or running (task {id}), which the migration would stop",
+                    build::TASK_KIND
+                ),
+            )
+        })?
+    })
     .await?;
     Ok(answer(true, &next))
 }
@@ -420,7 +431,7 @@ async fn get_status(
         let found = doc.select(q.config.as_deref());
         let visible = found
             .as_ref()
-            .is_some_and(|s| proven(&ds, &p, &s.reports_graph));
+            .is_some_and(|s| has_reports(&ds, &p, s));
         // an answer that differed between a hidden configuration and none would tell a
         // reader that the hidden one exists
         if !visible && !admin && (doc.is_named() || q.config.is_some()) {
@@ -451,7 +462,11 @@ async fn get_status(
         }
         if !visible {
             out["available"] = false.into();
-            out["reason"] = UNAVAILABLE.into();
+            // whose reports the graph holds is for an administrator to know
+            out["reason"] = match &s.identity.graph_conflict {
+                Some(why) if admin => why.as_str().into(),
+                _ => UNAVAILABLE.into(),
+            };
             return Ok(out);
         }
         out["available"] = true.into();
@@ -534,7 +549,7 @@ fn listed(doc: &Document, ds: &Dataset, p: &Principal, admin: bool) -> Value {
     doc.all()
         .iter()
         .filter_map(|s| {
-            let available = proven(ds, p, &s.reports_graph);
+            let available = has_reports(ds, p, s);
             (admin || available).then(|| {
                 let mut v = s.identity.json();
                 v["enabled"] = s.enabled.into();
@@ -1180,7 +1195,9 @@ const MAX_INBOX_REPORTS: usize = 50;
 /// configuration.
 pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value> {
     let s = configurations::selected(st, ds);
-    if !s.enabled {
+    // reports that cannot be read show no owner either, which disables their configuration
+    let unreadable = s.identity.reports_unreadable;
+    if !s.enabled && !unreadable {
         return None;
     }
     let admin = p.can(&ds.name, Level::Admin);
@@ -1204,6 +1221,11 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
         return Some(out);
     }
     out["available"] = true.into();
+    if unreadable {
+        let why = s.identity.graph_conflict.as_deref().unwrap_or_default();
+        report_error(&mut out, ds, REPORTS_UNREADABLE, why);
+        return Some(out);
+    }
     let graph = &s.reports_graph;
     let opts = caller_options(st, ds, p);
     let q = format!(

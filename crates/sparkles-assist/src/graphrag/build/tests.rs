@@ -300,6 +300,28 @@ async fn a_refresh_rewrites_only_changed_communities() {
     .unwrap();
 }
 
+/// A language that is not a tag gives plain literals, which a refresh keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_language_that_is_no_tag_does_not_rewrite_for_ever() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    tokio::task::spawn_blocking(move || {
+        f.run(settings(json!({})), Mode::Build).unwrap();
+        let s = settings(json!({ "language": "plain English" }));
+        let o = f.run(s.clone(), Mode::Refresh).unwrap();
+        assert_eq!((o.written, o.kept), (2, 0), "{o:?}");
+        let o = f.run(s, Mode::Refresh).unwrap();
+        assert_eq!((o.written, o.kept), (0, 2), "{o:?}");
+        // a tag is compared without regard to case
+        let o = f.run(settings(json!({ "language": "EN" })), Mode::Refresh);
+        assert_eq!(o.unwrap().written, 2);
+        let o = f.run(settings(json!({ "language": "en" })), Mode::Refresh);
+        assert_eq!(o.unwrap().written, 0);
+    })
+    .await
+    .unwrap();
+}
+
 /// Phase 3 and A4 with `refresh.mode: "auto"`: the loop starts no refresh while the
 /// changes since the build stay below the fraction, starts one once they pass it after
 /// the debounce, and its own commit of reports starts none.

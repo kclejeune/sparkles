@@ -178,6 +178,15 @@ struct Out<'a> {
     quads: Vec<Quad>,
 }
 
+/// The tag that a report's text has when it is written in `language`, which is empty for
+/// a setting that is not a language tag.
+pub fn language_tag(language: &str) -> String {
+    Literal::new_language_tagged_literal("", language)
+        .ok()
+        .and_then(|l| l.language().map(str::to_string))
+        .unwrap_or_default()
+}
+
 impl Out<'_> {
     fn add(&mut self, s: &str, p: &str, o: impl Into<Term>) {
         self.quads

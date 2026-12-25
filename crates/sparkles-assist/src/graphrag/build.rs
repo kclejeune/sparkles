@@ -1273,6 +1273,8 @@ fn missing_chunks<'a>(
 struct Existing {
     report: Option<String>,
     status: Option<Status>,
+    /// the language tag of the report's summary, empty for a plain literal
+    language: Option<String>,
 }
 
 /// What a run decided for a community.
@@ -2980,10 +2982,11 @@ impl Run<'_> {
     ) -> Result<(HashMap<String, Existing>, BTreeMap<String, Existing>), RunError> {
         let g = self.graph();
         let q = format!(
-            "SELECT ?c ?r ?s WHERE {{ GRAPH <{g}> {{ ?c a <{}> . OPTIONAL {{ ?c <{}> ?r . OPTIONAL {{ ?r <{}> ?s }} }} }} }}",
+            "SELECT ?c ?r ?s ?l WHERE {{ GRAPH <{g}> {{ ?c a <{}> . OPTIONAL {{ ?c <{}> ?r . OPTIONAL {{ ?r <{}> ?s }} OPTIONAL {{ ?r <{}> ?t BIND(LANG(?t) AS ?l) }} }} }} }}",
             super::guard::gr("Community"),
             super::guard::gr("report"),
             super::guard::gr("status"),
+            super::guard::gr("summary"),
         );
         let mut all: BTreeMap<String, Existing> = BTreeMap::new();
         for r in rows(view, &self.ds.store, &q, &QueryOptions::default())? {
@@ -2997,6 +3000,9 @@ impl Run<'_> {
             }
             if let Some(Term::Literal(s)) = &r[2] {
                 e.status = Status::parse(s.value());
+            }
+            if let Some(Term::Literal(l)) = &r[3] {
+                e.language = Some(l.value().to_string());
             }
         }
         Ok((all.clone().into_iter().collect(), all))
@@ -3085,6 +3091,7 @@ impl Run<'_> {
         // the run's policy, its recorded pairs ended or the state does not match it; a
         // parent of one is rewritten too (spec C25, "Reports on accepted evidence")
         let mut forced = vec![false; prep.nodes.len()];
+        let language = store::language_tag(&self.settings.language);
         // communities the previous run left for a later one
         let pending: HashSet<&str> = previous
             .last_build
@@ -3120,6 +3127,16 @@ impl Run<'_> {
             };
             if matches!(e.status, None | Some(Status::Failed) | Some(Status::Stale)) {
                 why[i] = Why::Retry;
+                continue;
+            }
+            // a report in another language than the setting's says the same facts, so no
+            // fact would show the change
+            if e.language
+                .as_ref()
+                .is_some_and(|l| !l.eq_ignore_ascii_case(&language))
+            {
+                forced[i] = true;
+                why[i] = Why::Forced;
                 continue;
             }
             // an entity joined or left
@@ -3601,9 +3618,20 @@ impl Drop for AutoTaskGuard {
     }
 }
 
+/// Run `f` while no GraphRAG task of the dataset is queued or running and none can be
+/// admitted. The error is the id of the active task, and `f` did not run then.
+pub fn while_idle<T>(st: &AppState, ds: &Dataset, f: impl FnOnce() -> T) -> Result<T, String> {
+    let _admission = ADMISSION.lock();
+    match st.active_task(TASK_KIND, &ds.name) {
+        Some(id) => Err(id),
+        None => Ok(f()),
+    }
+}
+
 /// Start a run as a task of kind [`TASK_KIND`], unless a GraphRAG task of the dataset is
 /// queued or running, whose id the error holds. `trigger` names why an automatic
-/// refresh started (§5), and the task's message says so.
+/// refresh started (§5), and the task's message says so. The run uses the configuration
+/// of `settings` as it is at admission, since a migration may have named it since.
 pub fn spawn(
     st: &Arc<AppState>,
     ds: Arc<Dataset>,
@@ -3621,6 +3649,9 @@ pub fn spawn(
     if let Some(id) = st.active_task(TASK_KIND, &ds.name) {
         return Err(id);
     }
+    let settings = configurations::document(st, &ds)
+        .by_id(settings.identity.id)
+        .unwrap_or(settings);
     #[cfg(test)]
     if is_auto {
         fire_build_hook(BuildHookPoint::SpawnPublish, &ds.name);
@@ -3981,7 +4012,9 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         .unwrap_or(0)
         .max(1);
     let graph = r.graph().to_string();
-    let fp_quads = prep.footprint.quads(&graph);
+    let mut fp_quads = prep.footprint.quads(&graph);
+    // the graph says whose reports it holds in the commit that writes them
+    fp_quads.extend(configurations::owner_quad(&graph, r.settings.identity.id));
     let fp_iri = prep.footprint.iri();
     for depth in (0..depths).rev() {
         r.check()?;

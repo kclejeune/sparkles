@@ -522,10 +522,8 @@ async fn on_disk(f: &Fixture, db: &std::path::Path) -> std::sync::Arc<crate::sta
         "principal": "reports",
         "projection": { "graphs": [ORG] }
     });
-    assert_eq!(
-        patch(&f.app, "/$/settings/disk/graphrag", s).await,
-        StatusCode::OK
-    );
+    // a request is refused while the owner of the reports graph cannot be read
+    crate::settings::store_runtime(&f.st, &ds, &crate::settings::GRAPHRAG, &s).unwrap();
     ds
 }
 
@@ -901,4 +899,260 @@ async fn another_configurations_build_leaves_the_automatic_refresh_due() {
     assert!(t["detail"]["trigger"].is_string(), "{t}");
     assert_eq!(t["detail"]["configuration"]["name"], "external", "{t}");
     assert_eq!(t["detail"]["written"], 1, "{t}");
+}
+
+/// The settings as they may come to stand without a settings request, such as from a
+/// restored file.
+fn store(f: &super::super::build::tests::Fixture, v: &Value) {
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    crate::settings::store_runtime(&f.st, &ds, &crate::settings::GRAPHRAG, v).unwrap();
+}
+
+async fn communities(app: &axum::Router, query: &str) -> Value {
+    let uri = format!("/$/graphrag/org/communities{query}");
+    call(app, "GET", &uri, None).await.1
+}
+
+/// Every statement of a reports graph.
+fn triples(f: &super::super::build::tests::Fixture, graph: &str) -> Vec<Vec<String>> {
+    f.rows(&format!(
+        "SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}"
+    ))
+}
+
+const EXTERNAL: &str = "urn:x-sparkles:graphrag:external";
+const INTERNAL: &str = "urn:x-sparkles:graphrag:internal";
+
+/// A reports graph with one configuration's reports is never another one's, whichever
+/// way the settings come to name it (spec C22b §3, A10).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reports_graph_stays_with_its_configuration() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    let both = two(json!({}), json!({}));
+    put(&f.app, both.clone()).await;
+    build(&f.app, "").await;
+    build(&f.app, "?config=internal").await;
+    let list = communities(&f.app, "").await;
+    let rep = list["communities"][0]["report"]["iri"].clone();
+    let review = json!({ "report": rep, "status": "reviewed" });
+    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (external, internal) = (triples(&f, EXTERNAL), triples(&f, INTERNAL));
+
+    // a rename that does not state the id would start an empty history on these reports
+    let mut renamed = both.clone();
+    let entry = renamed["configurations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("external")
+        .unwrap();
+    renamed["configurations"]["partners"] = entry;
+    renamed["defaultConfiguration"] = json!("partners");
+    // each of two configurations would show the other one's reports
+    let mut swapped = both.clone();
+    swapped["configurations"]["external"]["reportsGraph"] = json!(INTERNAL);
+    swapped["configurations"]["internal"]["reportsGraph"] = json!(EXTERNAL);
+    // and so would the single form
+    let mut single = both["configurations"]["external"].clone();
+    single["enabled"] = json!(true);
+    for (v, queries) in [
+        (&renamed, vec!["", "?config=partners"]),
+        (&swapped, vec!["", "?config=external", "?config=internal"]),
+        (&single, vec!["", "?config=default"]),
+    ] {
+        store(&f, &both);
+        let (s, b) = put(&f.app, v.clone()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(b["code"], "report-graph-conflict", "{b}");
+        let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+        assert_eq!(
+            st["reports"]["reviewed"], 1,
+            "the settings are unchanged: {st}"
+        );
+        // settings that a request did not write mix nothing either
+        store(&f, v);
+        for q in queries {
+            let list = communities(&f.app, q).await;
+            assert_eq!(list["available"], false, "{q}: {list}");
+            let (_, st) = call(&f.app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+            assert_eq!(st["available"], false, "{q}: {st}");
+            assert_eq!(st["enabled"], false, "{q}: {st}");
+            let why = st["reason"].as_str().unwrap();
+            assert!(why.starts_with("report-graph-conflict"), "{why}");
+            for route in ["build", "refresh"] {
+                let uri = format!("/$/graphrag/org/{route}{q}");
+                let (s, b) = call(&f.app, "POST", &uri, Some(json!({ "confirm": true }))).await;
+                assert_eq!(s, StatusCode::CONFLICT, "{b}");
+                assert_eq!(b["code"], "report-graph-conflict", "{b}");
+            }
+            let review = json!({ "report": rep, "status": "rejected" });
+            let uri = format!("/$/graphrag/org/review{q}");
+            let (s, _) = call(&f.app, "POST", &uri, Some(review)).await;
+            assert_eq!(s, StatusCode::NOT_FOUND);
+        }
+        let (_, inbox) = call(&f.app, "GET", "/$/memory/org/inbox", None).await;
+        assert!(inbox["communities"].is_null(), "{inbox}");
+        assert_eq!(triples(&f, EXTERNAL), external);
+        assert_eq!(triples(&f, INTERNAL), internal);
+    }
+
+    // with the id, the rename keeps the reports and their reviews
+    store(&f, &both);
+    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    renamed["configurations"]["partners"]["id"] = st["configuration"]["id"].clone();
+    let (s, b) = put(&f.app, renamed.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, st) = call(&f.app, "GET", "/$/graphrag/org?config=partners", None).await;
+    assert_eq!(st["reports"]["reviewed"], 1, "{st}");
+
+    // a new configuration takes the graph once its reports are dropped
+    let mut fresh = renamed;
+    let id = "6f1e4e0c-8f0e-4a53-9a57-0a3f0f6f2f11";
+    fresh["configurations"]["partners"]["id"] = json!(id);
+    let (s, _) = put(&f.app, fresh.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    sparkles::sparql::update::update(
+        &ds.store,
+        &format!("DROP GRAPH <{EXTERNAL}>"),
+        &Default::default(),
+    )
+    .unwrap();
+    let (s, b) = put(&f.app, fresh).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = build(&f.app, "?config=partners").await;
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+}
+
+/// The reports of the single form, which name no configuration, are the default
+/// identity's.
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_from_before_named_configurations_keep_their_owner() {
+    const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
+    let f = fixture(4);
+    f.allow_rows().await;
+    enable(&f.app).await;
+    build(&f.app, "").await;
+    let held = triples(&f, REPORTS);
+    assert!(
+        !held
+            .iter()
+            .any(|t| t[1].contains(&gr("reportConfiguration"))),
+        "the single form writes what it wrote before"
+    );
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["external"]["reportsGraph"] = json!(REPORTS);
+    let (s, b) = put(&f.app, v.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["code"], "report-graph-conflict", "{b}");
+    v["configurations"]["external"]["id"] =
+        json!(crate::graphrag::configurations::default_id().to_string());
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let list = communities(&f.app, "").await;
+    assert_eq!(list["communities"].as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(triples(&f, REPORTS), held);
+}
+
+/// A change of the language rewrites reports whose facts are the same, and a reviewed
+/// one is superseded by one that waits for review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_rewrites_reports_of_another_language() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    put(&f.app, two(json!({}), json!({}))).await;
+    build(&f.app, "").await;
+    let list = communities(&f.app, "").await;
+    let rep = list["communities"][0]["report"]["iri"].clone();
+    let review = json!({ "report": rep, "status": "reviewed" });
+    call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["external"]["language"] = json!("fr");
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let refresh = || async {
+        let uri = "/$/graphrag/org/refresh";
+        let (s, t) = call(&f.app, "POST", uri, Some(json!({ "confirm": true }))).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{t}");
+        finished(&f.app, t["id"].as_str().unwrap()).await
+    };
+    let t = refresh().await;
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+    let langs = f.rows(&format!(
+        "SELECT ?l WHERE {{ GRAPH <{EXTERNAL}> {{ ?c <{}> ?r . ?r <{}> ?s BIND(LANG(?s) AS ?l) }} }}",
+        gr("report"),
+        gr("summary"),
+    ));
+    assert_eq!(langs, [["\"fr\""], ["\"fr\""]]);
+    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    assert_eq!(st["reports"]["unreviewed"], 2, "{st}");
+    assert_eq!(st["reports"]["reviewed"], 0, "{st}");
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let id = st["configuration"]["id"].as_str().unwrap().parse().unwrap();
+    let state = super::super::build::state_for(&f.st, &ds, id).unwrap();
+    assert_eq!(
+        json!(state.configuration.unwrap().revision),
+        st["configuration"]["revision"]
+    );
+    // the reports have the setting's language now
+    let sent = f.mock.requests().len();
+    let t = refresh().await;
+    assert_eq!(t["detail"]["kept"], 2, "{t}");
+    assert_eq!(f.mock.requests().len(), sent);
+}
+
+/// A build that was admitted first refuses the migration, and one that was asked for
+/// first and admitted after it runs under the named configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_and_an_admission_take_turns() {
+    use super::super::build::{self as builds, Mode};
+    use crate::graphrag::configurations::{document, selected};
+    let f = fixture(4);
+    f.allow_rows().await;
+    enable(&f.app).await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let (s, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{task}");
+    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/migrate", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(!document(&f.st, &ds).is_named(), "nothing was migrated");
+    let id = task["id"].as_str().unwrap();
+    call(&f.app, "DELETE", &format!("/$/tasks/{id}"), None).await;
+    finished(&f.app, id).await;
+
+    // the request read the single form, and the migration holds the admission
+    let read = selected(&f.st, &ds);
+    assert!(!read.identity.is_named());
+    let (st, ds2) = (f.st.clone(), ds.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let admitted = builds::while_idle(&st, &ds2, || {
+            let (st3, ds3) = (st.clone(), ds2.clone());
+            let rt = tokio::runtime::Handle::current();
+            let t = std::thread::spawn(move || {
+                let _rt = rt.enter();
+                builds::spawn(&st3, ds3, read, Mode::Build, true, None)
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!t.is_finished(), "a build was admitted beside a migration");
+            let next = document(&st, &ds2).migrated().unwrap();
+            crate::settings::store_runtime(
+                &st,
+                &ds2,
+                &crate::settings::GRAPHRAG,
+                &serde_json::to_value(&next).unwrap(),
+            )
+            .unwrap();
+            t
+        })
+        .unwrap();
+        admitted.join().unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    let t = finished(&f.app, &task.id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+    assert_eq!(t["detail"]["configuration"]["name"], "default", "{t}");
 }
