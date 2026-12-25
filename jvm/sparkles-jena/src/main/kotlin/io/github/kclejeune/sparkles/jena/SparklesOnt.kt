@@ -717,45 +717,9 @@ public data class DlQuery @JvmOverloads public constructor(
     /** classify by the OWL 2 EL rules alone, as ELK does */
     public val elOnly: Boolean = false,
 ) {
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public constructor(
-        expression: String,
-        syntax: String?,
-        reasoning: String?,
-        answers: List<String>?,
-        limit: Int,
-        threads: Int,
-        mask: Int,
-        @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
-    ) : this(
-        expression = expression,
-        syntax = if (mask and 0x2 != 0) "manchester" else syntax!!,
-        reasoning = if (mask and 0x4 != 0) "auto" else reasoning!!,
-        answers = if (mask and 0x8 != 0) emptyList() else answers!!,
-        limit = if (mask and 0x10 != 0) 1000 else limit,
-        threads = if (mask and 0x20 != 0) 0 else threads,
-        elOnly = false,
-    )
-
     init {
         require(limit > 0 && threads >= 0)
     }
-
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public fun copy(
-        expression: String = this.expression,
-        syntax: String = this.syntax,
-        reasoning: String = this.reasoning,
-        answers: List<String> = this.answers,
-        limit: Int = this.limit,
-        threads: Int = this.threads,
-    ): DlQuery = copy(expression, syntax, reasoning, answers, limit, threads, this.elOnly)
 
     internal fun into(j: JsonObject) {
         j.put("expression", expression)
@@ -796,83 +760,10 @@ public data class ClassifyQuery @JvmOverloads public constructor(
     /** classify by the OWL 2 EL rules alone, as ELK does */
     public val elOnly: Boolean = false,
 ) {
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public constructor(
-        assertions: Boolean,
-        about: String?,
-        nodes: Boolean,
-        limit: Int,
-        offset: Long,
-        threads: Int,
-        target: String?,
-        message: String?,
-        partial: Boolean,
-        expansion: String?,
-        projection: String?,
-        languages: List<String>?,
-        strict: Boolean,
-        mask: Int,
-        @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
-    ) : this(
-        // an omitted selector reads the assertions, as the primary constructor does
-        assertions = if (mask and 0x0001 != 0) true else assertions,
-        about = if (mask and 0x0002 != 0) null else about,
-        nodes = if (mask and 0x0004 != 0) false else nodes,
-        limit = if (mask and 0x0008 != 0) 100 else limit,
-        offset = if (mask and 0x0010 != 0) 0 else offset,
-        threads = if (mask and 0x0020 != 0) 0 else threads,
-        target = if (mask and 0x0040 != 0) null else target,
-        message = if (mask and 0x0080 != 0) null else message,
-        partial = if (mask and 0x0100 != 0) false else partial,
-        expansion = if (mask and 0x0200 != 0) null else expansion,
-        projection = if (mask and 0x0400 != 0) null else projection,
-        languages = if (mask and 0x0800 != 0) emptyList() else languages!!,
-        strict = if (mask and 0x1000 != 0) false else strict,
-        elOnly = false,
-    )
-
     init {
         require(limit > 0 && offset >= 0 && threads >= 0)
         require(expansion == null || expansion == "cautious" || expansion == "eager")
     }
-
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public fun copy(
-        assertions: Boolean = this.assertions,
-        about: String? = this.about,
-        nodes: Boolean = this.nodes,
-        limit: Int = this.limit,
-        offset: Long = this.offset,
-        threads: Int = this.threads,
-        target: String? = this.target,
-        message: String? = this.message,
-        partial: Boolean = this.partial,
-        expansion: String? = this.expansion,
-        projection: String? = this.projection,
-        languages: List<String> = this.languages,
-        strict: Boolean = this.strict,
-    ): ClassifyQuery = copy(
-        assertions,
-        about,
-        nodes,
-        limit,
-        offset,
-        threads,
-        target,
-        message,
-        partial,
-        expansion,
-        projection,
-        languages,
-        strict,
-        this.elOnly,
-    )
 
     internal fun into(j: JsonObject) {
         j.put("assertions", assertions)
@@ -952,81 +843,6 @@ public data class KeptClassificationQuery @JvmOverloads public constructor(
     /** read the result of classification with assertions */
     public val assertions: Boolean = false,
 ) {
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public constructor(
-        part: String?,
-        about: String?,
-        offset: Long,
-        limit: Int,
-        resultId: String?,
-        languages: List<String>?,
-        mask: Int,
-        @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
-    ) : this(
-        part = if (mask and 0x01 != 0) "status" else part!!,
-        about = if (mask and 0x02 != 0) null else about,
-        offset = if (mask and 0x04 != 0) 0 else offset,
-        limit = if (mask and 0x08 != 0) 100 else limit,
-        resultId = if (mask and 0x10 != 0) null else resultId,
-        languages = if (mask and 0x20 != 0) emptyList() else languages!!,
-        elOnly = false,
-    )
-
-    @Deprecated(
-        message = "Binary compatibility with pre-elOnly callers.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public fun copy(
-        part: String = this.part,
-        about: String? = this.about,
-        offset: Long = this.offset,
-        limit: Int = this.limit,
-        resultId: String? = this.resultId,
-        languages: List<String> = this.languages,
-    ): KeptClassificationQuery = copy(part, about, offset, limit, resultId, languages, this.elOnly, this.assertions)
-
-    @Deprecated(
-        message = "Binary compatibility with callers before the assertions selector.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public constructor(
-        part: String?,
-        about: String?,
-        offset: Long,
-        limit: Int,
-        resultId: String?,
-        languages: List<String>?,
-        elOnly: Boolean,
-        mask: Int,
-        @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
-    ) : this(
-        part = if (mask and 0x01 != 0) "status" else part!!,
-        about = if (mask and 0x02 != 0) null else about,
-        offset = if (mask and 0x04 != 0) 0 else offset,
-        limit = if (mask and 0x08 != 0) 100 else limit,
-        resultId = if (mask and 0x10 != 0) null else resultId,
-        languages = if (mask and 0x20 != 0) emptyList() else languages!!,
-        elOnly = mask and 0x40 == 0 && elOnly,
-        assertions = false,
-    )
-
-    @Deprecated(
-        message = "Binary compatibility with callers before the assertions selector.",
-        level = DeprecationLevel.HIDDEN,
-    )
-    public fun copy(
-        part: String = this.part,
-        about: String? = this.about,
-        offset: Long = this.offset,
-        limit: Int = this.limit,
-        resultId: String? = this.resultId,
-        languages: List<String> = this.languages,
-        elOnly: Boolean = this.elOnly,
-    ): KeptClassificationQuery = copy(part, about, offset, limit, resultId, languages, elOnly, this.assertions)
-
     internal fun into(j: JsonObject) {
         require(limit in 1..1000 && offset >= 0)
         j.put("part", part)

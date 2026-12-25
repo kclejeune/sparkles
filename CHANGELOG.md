@@ -4595,11 +4595,11 @@ existing response fields.
   their existing defaults; downstream exhaustive struct literals or patterns must include
   `el_only` or `..`. In the JVM bindings (`io.github.kclejeune.sparkles.jena`),
   `DlQuery`, `ClassifyQuery` and `KeptClassificationQuery` add `elOnly: Boolean = false`
-  at the end of their primary constructors while preserving pre-694 JVM binary linkage
-  and Java `@JvmOverloads` constructors; Kotlin callers invoking untyped callable
-  references (`::DlQuery`, `q::copy`) without an expected function type and Java source
-  callers of `copy(...)` must pass `elOnly`. HTTP, CLI, Python and Node.js contracts
-  remain backwards compatible.
+  at the end of their primary constructors and keep the Java `@JvmOverloads` constructors.
+  Code compiled against an earlier build of the JVM bindings must be recompiled. Kotlin
+  callers invoking untyped callable references (`::DlQuery`, `q::copy`) without an expected
+  function type and Java source callers of `copy(...)` must pass `elOnly`. HTTP, CLI,
+  Python and Node.js contracts remain backwards compatible.
 - Layered dataset settings responses can return `evidence` as the `kind`.
   Clients that exhaustively handle the former kinds can regenerate their types
   from the updated OpenAPI document. Dataset administrators can declare and lock
@@ -4615,9 +4615,6 @@ existing response fields.
   as unmapped, so an ontology with a rule answers incomplete even when the rule has no
   atom list, whose triples already counted. Pass `assertions: false`,
   `?assertions=false` or `--no-assertions` to classify the terminology alone as before.
-  Kotlin code compiled against the `ClassifyQuery` constructor from before `elOnly` that
-  omitted `assertions` reads the assertions too, as source compiled against the current
-  constructor does.
 
 The unreleased Rust snapshot, mask and access-control surface changed under roadmap item
 1307; HTTP and CLI wire contracts are unchanged:
