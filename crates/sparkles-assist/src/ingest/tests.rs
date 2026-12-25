@@ -1518,6 +1518,104 @@ async fn retention_task() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
 }
 
+/// A session graph written between retention's scan and its deletion is judged again: a
+/// recent fact keeps it, and a write elsewhere does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_a_graph_written_after_its_scan() {
+    use super::pipeline::{Approval, Ctx, Progress};
+    struct WriteBeforeDelete<F: Fn(usize)>(std::cell::Cell<usize>, F);
+    impl<F: Fn(usize)> Progress for WriteBeforeDelete<F> {
+        fn status(&self, s: super::Status, _: f32, _: Option<String>) {
+            if s == super::Status::Writing {
+                (self.1)(self.0.get());
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        fn estimate(&self, _: &Value) {}
+        fn confirm(&self) -> bool {
+            false
+        }
+        fn approval(&self, _: Approval) {}
+    }
+    let (st, app) = app(None);
+    memory(&app, json!({})).await;
+    let org = st.get("org").unwrap();
+    let stamp = |g: &str, at: &str| {
+        format!(
+            "<{AGENTS}agent-7/sessions/{g}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> . }}\n"
+        )
+    };
+    let load = |trig: String| {
+        org.store
+            .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+            .unwrap();
+    };
+    load(
+        ["s1", "s2", "s3"]
+            .map(|g| stamp(g, "2020-01-01T00:00:00Z"))
+            .concat(),
+    );
+    let now = chrono::Utc::now().to_rfc3339();
+    let progress = WriteBeforeDelete(Default::default(), |i| match i {
+        // a recent fact in the graph about to be deleted
+        0 => load(stamp("s1", &now)),
+        // a write to a graph that retention does not cover
+        1 => load("<urn:other> { <urn:a> <urn:b> <urn:c> . }".into()),
+        _ => {}
+    });
+    let cfg = crate::mcp::rest::config(&st, crate::mcp::rest::Mode::Write);
+    let server = crate::mcp::McpServer::new(st.clone(), cfg);
+    let p = crate::auth::Principal::local();
+    let ctx = Ctx {
+        server: &server,
+        models: None,
+        principal: &p,
+        progress: &progress,
+        deadline: std::time::Instant::now() + Duration::from_secs(60),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pdf: crate::ingest::runtime(&st).pdf.clone(),
+        request_id: String::new(),
+    };
+    let req = super::maintain::RetentionRequest {
+        dataset: "org".into(),
+        after: Some("365d".into()),
+        graphs: None,
+        require_consolidated: Some(false),
+        dry_run: false,
+        scheduled: false,
+    };
+    let (out, _) = tokio::task::block_in_place(|| super::maintain::retention(&ctx, &req));
+    let out = out.unwrap();
+    let iri = |g: &str| format!("{AGENTS}agent-7/sessions/{g}");
+    for (g, kept) in [("s1", true), ("s2", false), ("s3", false)] {
+        assert_eq!(
+            ask(
+                &app,
+                &format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", iri(g))
+            )
+            .await,
+            kept,
+            "{g}: {out}"
+        );
+    }
+    let deleted: Vec<&str> = out["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["graph"].as_str().unwrap())
+        .collect();
+    assert_eq!(deleted, [iri("s2"), iri("s3")], "{out}");
+    assert_eq!(out["delete"], json!([iri("s2"), iri("s3")]), "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    let s1 = out["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["graph"] == iri("s1"))
+        .unwrap();
+    assert_eq!(s1["kept"], "recent", "{out}");
+}
+
 /// §7.8: the values of an IRI column that names an existing class are linked with
 /// `link_entities`. An exact link goes into the mapping's lookup and replaces the minted
 /// IRI, an ambiguous value is listed with its candidates and stays minted, and the

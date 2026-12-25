@@ -15536,7 +15536,11 @@ that of its newest `xsd:dateTime` under a `prov:`, `mem:`, `dcterms:modified` or
 `DROP SILENT GRAPH`, one commit per graph, unless `requireConsolidated` is on and one of
 its facts appears in no reviewed graph. The result lists each graph with `delete: true`
 or the reason it stays: `recent`, `no-time`, `unconsolidated` or `too-many-facts` (more
-than 5,000). The `outcome` is `deleted`, `dry-run` or `nothing-to-delete`. A deleted
+than 5,000). Each deletion holds only while the dataset is as the pass read it. After
+another write the pass reads the graph again, so a graph that gained a recent or
+unconsolidated fact stays, and one that another writer removed is listed as `gone`. A
+graph whose deletion keeps meeting other writes stays until the next pass and is listed in
+`errors` with `precondition-failed`. The `outcome` is `deleted`, `dry-run` or `nothing-to-delete`. A deleted
 graph stays in history and backups.
 
 #### Open review items

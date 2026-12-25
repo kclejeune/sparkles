@@ -23,6 +23,7 @@ use super::{Status, Task};
 use crate::assist::{ConsolidationMode, memory_settings};
 use crate::auth::{Level, Principal};
 use crate::http::{AdminBody, ApiResult, err, err_code};
+use crate::mcp::errors::ToolError;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -49,6 +50,8 @@ const DEADLINE: Duration = Duration::from_secs(3600);
 const TICK: Duration = Duration::from_secs(60);
 /// The default schedule of retention.
 const RETENTION_EVERY: &str = "1d";
+/// The attempts to delete one graph while other writes keep moving the head.
+const DELETE_ATTEMPTS: usize = 10;
 /// The state of the schedules, per dataset.
 const STATE_FILE: &str = "maintenance.json";
 
@@ -523,7 +526,7 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
         json!({ "after": after, "graphs": graphs, "requireConsolidated": require }),
         None,
     )?;
-    let delete: Vec<String> = scan["delete"]
+    let mut delete: Vec<String> = scan["delete"]
         .as_array()
         .into_iter()
         .flatten()
@@ -546,27 +549,101 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let n = delete.len();
-    for (i, g) in delete.iter().enumerate() {
+    // the state in which the graphs were judged, moved on by each deletion
+    let mut head = scan["commit"].clone();
+    for (i, g) in delete.clone().iter().enumerate() {
         r.check()?;
         ctx.progress.status(
             Status::Writing,
             0.2 + 0.79 * i as f32 / n as f32,
             Some(format!("graph {} of {n}", i + 1)),
         );
-        let u = json!({
-            "update": format!("DROP SILENT GRAPH <{g}>"),
-            "message": format!("Retention: delete the session graph <{g}>, older than {after}"),
-        });
-        match r.tool("sparql_update", u, None) {
-            Ok(v) => deleted.push(json!({ "graph": g, "commit": v["commit"] })),
+        match delete_judged(r, g, &after, require, &mut head) {
+            Ok(Judged::Deleted(commit)) => deleted.push(json!({ "graph": g, "commit": commit })),
+            Ok(Judged::Kept(why)) => {
+                delete.retain(|d| d != g);
+                if let Some(e) = out["graphs"]
+                    .as_array_mut()
+                    .and_then(|l| l.iter_mut().find(|e| e["graph"] == g.as_str()))
+                {
+                    *e = why;
+                }
+            }
             Err(e) => errors.push(json!({ "graph": g, "code": e.code, "message": e.message })),
         }
     }
+    if delete.is_empty() {
+        out["outcome"] = "nothing-to-delete".into();
+    }
+    out["delete"] = delete.into();
     out["deleted"] = deleted.into();
     if !errors.is_empty() {
         out["errors"] = errors.into();
     }
     Ok(out)
+}
+
+/// What became of a graph that a retention scan selected.
+enum Judged {
+    /// the commit that deleted it
+    Deleted(Value),
+    /// a write since the scan keeps it: its entry in a new scan
+    Kept(Value),
+}
+
+/// Delete the graph `g` if it is as it was at the commit `head`, where a scan selected it.
+/// After another write, `g` is scanned again and deleted only when it is selected again.
+fn delete_judged(
+    r: &Run,
+    g: &str,
+    after: &str,
+    require: bool,
+    head: &mut Value,
+) -> Result<Judged, ToolError> {
+    let mut pinned = true;
+    for attempt in 1.. {
+        let mut u = json!({
+            "update": format!("DROP SILENT GRAPH <{g}>"),
+            "message": format!("Retention: delete the session graph <{g}>, older than {after}"),
+        });
+        if pinned {
+            u["ifHead"] = head.clone();
+        }
+        match r.tool("sparql_update", u, None) {
+            Ok(v) => {
+                if v["reviewRequired"] != true {
+                    *head = v["commit"].clone();
+                }
+                return Ok(Judged::Deleted(v["commit"].clone()));
+            }
+            Err(e) if &*e.code == "precondition-failed" && attempt < DELETE_ATTEMPTS => {}
+            Err(e) => return Err(e),
+        }
+        let scan = r.tool(
+            "memory_retention_scan",
+            json!({ "after": after, "graphs": [g], "requireConsolidated": require }),
+            None,
+        )?;
+        let selected = scan["delete"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|d| d == g));
+        if !selected {
+            let entry = scan["graphs"]
+                .as_array()
+                .and_then(|l| l.iter().find(|e| e["graph"] == g))
+                .cloned();
+            // a graph that is gone has no entry
+            return Ok(Judged::Kept(
+                entry.unwrap_or_else(|| json!({ "graph": g, "kept": "gone" })),
+            ));
+        }
+        // `main` did not move, so the write that was refused goes to another branch: the
+        // memory settings hold this caller's updates for review, and the merge of that
+        // branch is checked on its own
+        pinned = *head != scan["commit"];
+        *head = scan["commit"].clone();
+    }
+    unreachable!("the last attempt returns")
 }
 
 // --- tasks ----------------------------------------------------------------------------
