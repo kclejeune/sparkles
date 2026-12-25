@@ -92,7 +92,8 @@ four disjoint term kinds:
   datasets.
 - **Literals:** scalar values paired with a datatype IRI, such as `"Checkout API"@en`
   for language-tagged text, `"2026-09-15"^^xsd:date` for dates, or bare numbers and
-  booleans. Typed literals compare by value, so `99.9` equals `99.90`.
+  booleans. Typed literals compare by value where the datatype defines equality, so `99.9`
+  equals `99.90`.
 - **Blank nodes:** unnamed local entities written inline with `[ ... ]` or `_:name`, for
   small composite values that external datasets never reference by name. Labels like
   `_:b0` are scoped to one file, though one dataset can share a blank node across named
@@ -106,9 +107,9 @@ ops:checkout ops:maintenanceWindow [ ops:weekday "Sunday" ; ops:durationMinutes 
 
 ## Statements about statements
 
-Operational facts go stale without a source and verification date. Splitting every edge
-attribute into a join table breaks readability and scatters history. RDF 1.2 attaches
-per-statement metadata directly after the object using `{| ... |}`:
+Operational facts go stale without a source and verification date. Moving every edge
+attribute into a separate join table obscures the link and spreads provenance across
+tables. RDF 1.2 attaches per-statement metadata directly after the object using `{| ... |}`:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -162,7 +163,7 @@ Keeping the curated catalog separate from live telemetry splits an alias link ac
 graph boundary:
 
 ```mermaid
-flowchart TD
+flowchart LR
     subgraph defaultGraph["Default graph (platform catalog)"]
         rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
         co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]
@@ -239,10 +240,11 @@ sparkles serve
 
 Open
 [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
-for the built-in service operations and agent-memory preset with starter queries (a larger
-71-quad dataset with its own IRIs). To run the exact lesson examples below in `/ui/query`,
-save the TriG block above as `ops-memory.trig`, create a dataset on `/ui/datasets`, and
-load it through **Upload data**.
+for the built-in service operations and agent-memory preset with starter queries. It
+shares the `https://ops.example/` namespace (reusing names such as `ops:checkout` and
+`ops:Service`) while holding a different 71-quad dataset. To run the exact lesson
+examples below in `/ui/query`, save the TriG block above as `ops-memory.trig`, create a
+separate dataset on `/ui/datasets`, and load it through **Upload data**.
 
 ## Standard vocabularies
 

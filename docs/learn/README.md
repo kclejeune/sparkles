@@ -4,10 +4,10 @@ description: Introduction to knowledge graphs, global identifiers, RDF, SPARQL, 
 
 # Introduction to the Semantic Web
 
-Operational knowledge breaks down when relational tables lock schemas inside one team and
-vector indexes store opaque text chunks without identity or rules. A Semantic Web
-knowledge graph models a domain as directed, typed edges where every entity and edge type
-carries a global identifier, and domain rules live beside the data in the same format.
+Relational tables lock schemas inside one application, and vector indexes store text
+chunks without entity identity or formal rules. A Semantic Web knowledge graph models a
+domain as directed, typed edges where every entity and edge type carries a global
+identifier, and domain rules live beside the data in the same format.
 
 ## Knowledge graphs and global identity
 

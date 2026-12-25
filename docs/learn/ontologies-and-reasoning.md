@@ -28,10 +28,13 @@ To inspect OWL classification and SHACL shapes interactively with zero setup, st
 `sparkles serve` and open
 [http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo).
 It loads a heart-disorder ontology and a `NamedClassLabelShape` graph ready for
-**Workbench → Ontology** and **Workbench → Shapes**. To follow the exact operations policy
-below, upload `ops-memory.trig` from
+**Workbench → Ontology** and **Workbench → SHACL shapes**.
+
+To follow the exact operations policy below, create a fresh dataset (for example
+`ops-rules`) on `/ui/datasets` and upload `ops-memory.trig` from
 [RDF graphs](rdf-graphs.md#named-graphs-and-the-operations-dataset) alongside the Turtle
-snippets below on `/ui/datasets`.
+snippets below. Using a fresh dataset keeps the SPARQL page's migration update from
+changing these results.
 
 ## Derived facts and proofs
 
@@ -64,7 +67,8 @@ flowchart TD
     req --> conflict
 ```
 
-Save this policy as `ops-policy.ttl` and upload it beside `ops-memory.trig`:
+Save this policy as `ops-policy.ttl` and upload it beside `ops-memory.trig` in the fresh
+`ops-rules` dataset:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -87,8 +91,16 @@ ops:RequiresHumanApproval a owl:Class .
 ops:AutoDeployEligible a owl:Class ; owl:disjointWith ops:RequiresHumanApproval .
 ```
 
-With **Demand** or **Materialized** selected in the Query page **Reasoning selector**, the
-compliance query needs no property path and no alias handling:
+Reasoning reads only the default graph unless configured, and the `owl:sameAs` link
+lives in `https://ops.example/telemetry-feed`. In the dataset page's reasoning panel:
+
+1. Choose **OWL 2 RL** as the profile.
+2. Open **Input graphs and imports** and tick **Configure inputs for this run**.
+3. Select `default` and `https://ops.example/telemetry-feed` under **Data graphs**.
+4. Click **Materialize inferences**.
+
+With **Materialized** selected in the Query page **Reasoning selector**, the compliance
+query needs no property path and no alias handling:
 
 ```sparql
 SELECT ?service WHERE { ?service a ops:RequiresHumanApproval } ORDER BY ?service
@@ -96,7 +108,8 @@ SELECT ?service WHERE { ?service a ops:RequiresHumanApproval } ORDER BY ?service
 
 Four resources match even though no source tagged them directly: `ops:billing-api`,
 `ops:checkout`, `ops:payments-gateway`, and `ops:refund-worker`. Selecting a derived edge
-or clicking **Why?** in Explore traces the proof back to the source graph of every step:
+or clicking **Why?** in Explore displays the derivation tree (shown here in text
+rendering):
 
 ```text
 derivation 1 of 1 (depth 4, from commit 2):
@@ -133,10 +146,11 @@ Suppose an agent reads an outdated ticket and writes an eligible-to-deploy claim
 INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }
 ```
 
-The statement is syntactically valid RDF, so parsers accept it. When OWL 2 RL diagnostics
-run over the default graph and `ops:telemetry-feed` (see
-[Reasoning and validation](../reasoning/README.md)), Sparkles catches the disjoint-class
-conflict:
+The statement is syntactically valid RDF, so parsers accept it. Return to the dataset
+page's reasoning panel, click **Materialize inferences** again, and run **Consistency
+checks** with **Use inferences** enabled (see
+[Reasoning and validation](../reasoning/README.md) for CLI and HTTP routes). The check
+reports the disjoint-class conflict (text rendering):
 
 ```text
 cax-dw         ops:refund-worker is an instance of the disjoint classes ops:AutoDeployEligible and ops:RequiresHumanApproval (uses inferences)
@@ -165,8 +179,8 @@ might supply a runbook later. Under the **closed-world assumption (CWA)**, opera
 checks confirm that required fields exist in the current snapshot.
 
 **SHACL** (Shapes Constraint Language) stores closed-world contracts as RDF shapes so they
-version beside the data. Upload this shape or inspect it in **Workbench → Shapes**
-(`/ui/workbench/shapes`):
+version beside the data. Upload this shape or inspect it in
+**Workbench → SHACL shapes** (`/ui/workbench/shapes`):
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -183,7 +197,9 @@ ops:ServiceShape a sh:NodeShape ;
                   sh:message "Every service needs exactly one runbook IRI." ] .
 ```
 
-Validating the dataset reports the missing field with focus node and path:
+Choose **All targets in the sample graph** in **SHACL shapes** (the page defaults to
+**Explicit focus nodes**). Validating the dataset reports the missing field with focus
+node and path (text rendering):
 
 ```text
 conforms: false (1 result)
@@ -200,7 +216,8 @@ commits land.
 
 Richer logic costs more time and memory. W3C standardized RDFS, three polynomial-time
 **OWL 2 profiles** (RL, EL, QL), and full **OWL 2 DL**, alongside the **SWRL** W3C Member
-Submission (conjunctive query answering stays NP-complete across all three profiles).
+Submission (conjunctive query answering stays NP-complete in query complexity across all
+three profiles).
 
 | Profile | Primary focus | Key tradeoff |
 |---|---|---|
@@ -209,7 +226,7 @@ Submission (conjunctive query answering stays NP-complete across all three profi
 | **OWL 2 EL** | Large class taxonomies and definitions. | No inverse properties, unions, negation, or general cardinality. |
 | **OWL 2 QL** | Query-time rewriting on read-heavy stores. | No transitivity, property chains, or counting. |
 | **OWL 2 DL** | Full decidable logic (unions, complements, cardinality). | Trades away polynomial worst-case bounds. |
-| **DL-safe SWRL** | Literal comparisons (`swrlb:`) inside OWL 2 RL rules. | Individual variables stay bound to named graph individuals. |
+| **DL-safe SWRL** | Literal comparisons (`swrlb:`) inside OWL 2 RL rules. | Individual variables stay bound to named individuals in the graph. |
 
 Where OWL 2 RL reasoned over running instances above, OWL 2 EL classifies **class
 definitions** before any instance exists. Upload `ops-classes.ttl` and run **Inferred →

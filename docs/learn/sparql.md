@@ -225,9 +225,10 @@ WHERE  { ops:billing-api ops:dependsOn ops:ledger-db }
 ```
 
 The RDF 1.2 reifier attached to the retired edge stays in history without re-asserting
-the deleted triple. Because Sparkles versions every commit, pinning a snapshot before an
-update lets audits replay the exact pre-migration answer using the Query page time slider
-or an `--at` revision selector:
+the deleted triple. Because Sparkles versions every commit, create a named snapshot
+(`before-migration`) in the dataset page's **Snapshots** panel (**New snapshot**) before
+running the update. Audits replay the pre-migration answer with the Query page time slider
+or by entering `snapshot:before-migration` in the **At** field under **Options**:
 
 ```mermaid
 flowchart TD
@@ -238,14 +239,17 @@ flowchart TD
     live --> meta["Old reifier kept as history"]
 ```
 
-See [Time travel and snapshots](../storage/versioning.md#time-travel-and-snapshots) for
+Because this update replaces `ops:ledger-db` with `ops:token-vault`, use a fresh dataset
+such as `ops-rules` when continuing to the reasoning lesson. See
+[Time travel and snapshots](../storage/versioning.md#time-travel-and-snapshots) for
 commit numbers, named snapshots, timestamps, and dry-run update previews.
 
 ## Search, graph analysis, and visual queries
 
 Sparkles exposes full-text search, vector similarity, spatial predicates, graph
-algorithms, and commit history directly as SPARQL patterns so scores join with triples. On
-a dataset with a full-text index, `text:query` ranks matching `rdfs:label` values by BM25:
+algorithms, and commit history directly as SPARQL patterns so scores join with triples.
+Enable indexing first through **Enable…** in the dataset page's **Full-text search**
+panel; `text:query` then ranks matching `rdfs:label` values by BM25:
 
 ```sparql
 PREFIX text: <http://jena.apache.org/text#>
