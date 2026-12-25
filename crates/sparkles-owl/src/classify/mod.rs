@@ -76,6 +76,7 @@
 mod admission_test;
 mod bounds;
 mod certified;
+pub mod consequences;
 mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;

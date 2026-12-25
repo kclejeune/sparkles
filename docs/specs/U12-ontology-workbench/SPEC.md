@@ -537,6 +537,10 @@ These points settle what the candidate phase left open.
   branch cannot be read by its stored status with a null `sourceHead` and never as
   approved.
 
+A release branch that requires a suite with a `chk:ConservativityCheck` (item 1730) also
+reports what a change request does to the entailments over the vocabulary's existing
+terms, as the [C31 Outcome](../C31-checks-and-protected-merges/SPEC.md#outcome) describes.
+
 Graph-precise governance of several vocabularies on one branch (1655), a link to C30's
 catalog vocabularies (1656), notifications of reviews through C21 (1657), management
 through the CLI, MCP and the bindings (1658) and an inline diff in the review page (1659)

@@ -65,6 +65,52 @@ fn a_failing_merge_is_refused_with_each_failed_check() {
     assert!(runs(&ds.store().snapshot()).unwrap().is_empty());
 }
 
+#[cfg(feature = "ontology")]
+#[test]
+fn a_merge_that_changes_an_existing_entailment_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let terms = "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+    ds.update(&format!(
+        "{terms} INSERT DATA {{ GRAPH <urn:onto> {{ <urn:A> a owl:Class . <urn:B> a owl:Class }} }}"
+    ))
+    .unwrap();
+    ds.update(&format!(
+        "PREFIX chk: <urn:x-sparkles:checks#>
+         INSERT DATA {{ GRAPH <{SUITE}> {{
+           <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+           <{CHECK}> a chk:ConservativityCheck ; chk:graph <urn:onto> .
+         }} }}"
+    ))
+    .unwrap();
+    ds.set_branch_protected(MAIN, true).unwrap();
+    require(ds.store(), MAIN, &[SUITE.to_string()]).unwrap();
+    ds.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = ds.branch("dev").unwrap();
+    // a new class below an old one is conservative
+    dev.update(&format!(
+        "{terms} INSERT DATA {{ GRAPH <urn:onto> {{ <urn:N> a owl:Class ; rdfs:subClassOf <urn:A> }} }}"
+    ))
+    .unwrap();
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
+    // a subsumption between two old classes is not, although no class is added or removed
+    dev.update(&format!(
+        "{terms} INSERT DATA {{ GRAPH <urn:onto> {{ <urn:A> rdfs:subClassOf <urn:B> }} }}"
+    ))
+    .unwrap();
+    let head = ds.store().snapshot().commit;
+    let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("not refused by the gate: {e}");
+    };
+    let result = &v.suites[0].report_json["results"][0];
+    assert_eq!(result["type"], "ConservativityCheck", "{result}");
+    // N and A each gain B
+    assert_eq!(result["findings"], 2, "{result}");
+    assert_eq!(ds.store().snapshot().commit, head);
+}
+
 #[test]
 fn a_passing_merge_records_its_run_and_a_changed_suite_makes_it_stale() {
     let (_dir, ds) = gated();

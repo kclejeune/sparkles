@@ -173,6 +173,13 @@
 - The page shows the last run with its warnings and the earlier runs that the branch's commits
   record.
 
+### Conservativity checks for merges
+
+- Added `chk:ConservativityCheck` to gate suites. It classifies a protected branch's
+  ontology before and after a merge and reports each subsumption between existing classes,
+  unsatisfiable class and type of an existing individual that the merge adds or loses. It
+  applies to merge requests and vocabulary change requests alike.
+
 ### DESCRIBE callbacks and parallel LATERAL
 
 - Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,

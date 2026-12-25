@@ -122,7 +122,7 @@ combining newly scoped operational work with items promoted from later tiers.
 - **Product, AI, ontology and web workbench:** ship live query profiling and
   verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), OWL-to-SHACL write guards (1330), agent memory ergonomics and
-  compiled briefs (1332), semantic conservativity gates (1730), syntactic
+  compiled briefs (1332), syntactic
   locality modules (1731), zero-copy projection export (1334) and watch
   extensions (806, 807, 808, 821). Decide the on-disk format of
   embedding-map projections (142).

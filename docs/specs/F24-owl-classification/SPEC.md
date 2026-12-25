@@ -4581,6 +4581,24 @@ The [external bridge](../../API.md#ontology-review-and-refactoring) exports a
 flattened ontology to an operator-installed sandbox. Only a successful, consistent
 version 1 taxonomy response can reach the revision-checked provenance writer.
 
+### Conservativity comparison (item 1730)
+
+`sparkles_owl::classify::consequences` compares two classified ontologies over a
+signature. The consequences are the subsumptions between the signature's named classes,
+its unsatisfiable classes and the named types of its individuals. An unsatisfiable class
+is reported once and not as a subclass of every other class, and an inconsistent side is
+reported alone. A name that a side lacks is unconstrained there, so only the classes
+equivalent to `owl:Thing` hold it. The comparison walks the ancestors of one class at a
+time, polls its caller and charges the lists it holds before they grow.
+
+The gate check of
+[C31](../C31-checks-and-protected-merges/SPEC.md#outcome) takes the signature from the
+state before the change. The guarantee is deductive conservativity for this finite set of
+consequences. It is weaker than conservativity for every OWL 2 axiom over the signature,
+which is undecidable for the expressive description logics, and an incomplete
+classification can miss a difference, which the check reports. Property hierarchies and
+property assertions remain in [item 1786](../../ROADMAP-DETAILS.md#tier-3-big-bets).
+
 ### Diagonal role atoms in Tier D
 
 Item 1285 adds positive and negative self restrictions and reflexive roles to the

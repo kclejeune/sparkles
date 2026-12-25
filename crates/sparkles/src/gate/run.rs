@@ -428,9 +428,71 @@ fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
                 unreachable!("an unavailable check does not run")
             }
         }
+        CheckKind::Conservativity {
+            graphs,
+            assertions,
+            require_complete,
+        } => {
+            #[cfg(feature = "ontology")]
+            {
+                conservativity(graphs, *assertions, *require_complete, inputs, bound)
+            }
+            #[cfg(not(feature = "ontology"))]
+            {
+                let _ = (graphs, assertions, require_complete);
+                unreachable!("an unavailable check does not run")
+            }
+        }
         CheckKind::Query(q) => query(q, inputs, bound),
         CheckKind::LintShapes(_) | CheckKind::LintStored(_) => lint(&c.kind, inputs, bound),
     }
+}
+
+/// The consequences over the names of the state before the change that the change adds or
+/// takes away. The first message counts them, the next list the first of them, and the last
+/// says when a classification was incomplete.
+#[cfg(feature = "ontology")]
+fn conservativity(
+    graphs: &[oxrdf::NamedNode],
+    assertions: bool,
+    require_complete: bool,
+    inputs: &Inputs<'_>,
+    bound: &Bound<'_>,
+) -> Outcome {
+    let request = crate::handles::ontology::classify::conservativity::ConservativityRequest {
+        assertions,
+        require_complete,
+        list: MAX_MESSAGES - 2,
+    };
+    let answer = crate::handles::ontology::check_conservativity(
+        inputs.before,
+        inputs.after,
+        graphs,
+        &request,
+        &bound.query_options(),
+    )
+    .map_err(|e| failure(&e.into()))?;
+    let found = answer.added.saturating_add(answer.lost);
+    let mut messages = Vec::new();
+    if found > 0 {
+        messages.push(format!(
+            "the change adds {} and loses {} consequences over the {} names the ontology had",
+            answer.added, answer.lost, answer.names
+        ));
+        messages.extend(answer.listed);
+    }
+    let incomplete = match (answer.complete_before, answer.complete_after) {
+        (true, true) => None,
+        (false, true) => Some("the state before the change"),
+        (true, false) => Some("the state after the change"),
+        (false, false) => Some("both states"),
+    };
+    if let Some(which) = incomplete {
+        messages.push(format!(
+            "the classification of {which} is incomplete, so a difference can be missing"
+        ));
+    }
+    Ok((found, messages, Vec::new()))
 }
 
 fn result(c: &Check, outcome: Outcome, t0: Instant) -> CheckResult {

@@ -92,8 +92,8 @@ property set and the join's metadata and child storage.
 
 Item 1136 delivered gate suites and required checks. Item 627 delivered the
 separate [governed vocabulary workflow](../U12-ontology-workbench/SPEC.md#outcome).
-Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the
-shared conservativity contract. [Item 459](../../ROADMAP-DETAILS.md#tier-3-big-bets) indexes remaining phases.
+Items 1138 and 1139 cover lint and general proposed merges. Item 1730
+delivered the shared conservativity check. [Item 459](../../ROADMAP-DETAILS.md#tier-3-big-bets) indexes remaining phases.
 
 A suite is stored in the named graph whose name is its IRI, and a protected branch pins
 each suite it requires at its revision in `branches.json`. A table that requires suites needs
@@ -264,6 +264,19 @@ item 1164 so SPARQL result decoders, SHACL node expressions and SPARQL constrain
 ShEx node tests and OWL RL diagnostics fail closed on undecodable IDs.
 [Item 1163](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks an opt-in assertion-aware
 mode in Wave G.
+
+Item 1730 added `chk:ConservativityCheck`. It classifies the ontology of the state a
+merge starts from and that of the candidate through the same fail-closed reader, one after
+the other, so that one state's saturation is freed before the other is built. The
+comparison covers the subsumptions between named classes, the unsatisfiable classes and
+the named types of individuals over the names of the first state, as the
+[F24 Outcome](../F24-owl-classification/SPEC.md#conservativity-comparison-item-1730)
+describes. Every difference is a finding and the result lists a bounded sample. The check
+shares the gate's deadline, cancellation and memory budget. Merge requests and vocabulary
+change requests both evaluate the target branch's suites, so one check kind serves both
+and neither has a conservativity setting of its own. The comparison of property
+hierarchies and property assertions is
+[item 1786](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 The storage format of the comments phase is chosen, and the ontology editor's
 discussions of item 618 use it, as the

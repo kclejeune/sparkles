@@ -3112,6 +3112,41 @@ pub(crate) fn check_terminology(
     opts: &QueryOptions,
 ) -> Result<sparkles_owl::classify::Classification> {
     let work = classify::file_working(opts);
+    let opened = open_terminology(snap, graphs, true, opts, &work)?;
+    classify::check_terminology(&opened, opts, &work)
+}
+
+/// The consequences over the names of `before` that the ontology of `graphs` gains or
+/// loses in `after` (roadmap item 1730). A graph that `before` lacks is empty there, so
+/// that a change that adds a vocabulary is judged, while `after` must hold every graph.
+pub(crate) fn check_conservativity(
+    before: &Arc<Snapshot>,
+    after: &Arc<Snapshot>,
+    graphs: &[oxrdf::NamedNode],
+    c: &classify::conservativity::ConservativityRequest,
+    opts: &QueryOptions,
+) -> Result<classify::conservativity::Conservativity> {
+    let opts = &*crate::overview::one_deadline(opts)?;
+    let work = classify::file_working(opts);
+    classify::conservativity::check_conservativity(
+        &|work| open_terminology(before, graphs, false, opts, work),
+        &|work| open_terminology(after, graphs, true, opts, work),
+        c,
+        opts,
+        &work,
+    )
+}
+
+/// Open the asserted terminology of `graphs` and their local imports with a strict read,
+/// charged to `work`. An unresolved import and a mapping error are refused, and so is a
+/// selected graph without triples when `present` asks for each to hold some.
+fn open_terminology(
+    snap: &Arc<Snapshot>,
+    graphs: &[oxrdf::NamedNode],
+    present: bool,
+    opts: &QueryOptions,
+    work: &classify::Working,
+) -> Result<Opened> {
     work.lock().grow(
         1024 + graphs
             .iter()
@@ -3139,7 +3174,7 @@ pub(crate) fn check_terminology(
         return Err(Error::invalid("the terminology has unresolved imports"));
     }
     let ids: Vec<_> = resolved.graphs.iter().map(|g| g.id(snap)).collect();
-    if !graphs.is_empty() {
+    if present && !graphs.is_empty() {
         for id in &ids {
             check(opts)?;
             let id = id.ok_or_else(|| Error::invalid("a selected terminology graph is missing"))?;
@@ -3173,7 +3208,7 @@ pub(crate) fn check_terminology(
         rules_search: parking_lot::Mutex::new(()),
         rl: Default::default(),
     });
-    let opened = Opened {
+    Ok(Opened {
         origin_ontology: ontology.clone(),
         ontology,
         snapshot: snap.clone(),
@@ -3188,8 +3223,7 @@ pub(crate) fn check_terminology(
         inferences: None,
         inner: Arc::new(inner),
         request_bytes: 0,
-    };
-    classify::check_terminology(&opened, opts, &work)
+    })
 }
 
 /// Read the terminology of the graphs `graph_ids` (`None`: a graph without quads or one

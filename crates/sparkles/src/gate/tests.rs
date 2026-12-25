@@ -671,6 +671,50 @@ fn a_check_past_its_bound_never_passes() {
 }
 
 #[test]
+fn a_conservativity_check_parses_its_graphs_and_flags() {
+    let kind = |more: &str| {
+        suite(&format!(
+            "<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:ConservativityCheck {more} ."
+        ))
+        .unwrap()
+        .checks()[0]
+            .kind
+            .clone()
+    };
+    let expected = |graphs: &[&str], assertions, require_complete| CheckKind::Conservativity {
+        graphs: graphs
+            .iter()
+            .map(|g| NamedNode::new_unchecked(*g))
+            .collect(),
+        assertions,
+        require_complete,
+    };
+    assert_eq!(kind(""), expected(&[], true, false));
+    assert_eq!(kind("; chk:assertions true"), expected(&[], true, false));
+    assert_eq!(kind("; chk:assertions false"), expected(&[], false, false));
+    assert_eq!(
+        kind("; chk:graph <urn:b>, <urn:a> ; chk:requireComplete true"),
+        expected(&["urn:a", "urn:b"], true, true)
+    );
+    assert_eq!(kind("").type_name(), "ConservativityCheck");
+    assert_eq!(kind("").available(), cfg!(feature = "ontology"));
+    for (more, says) in [
+        ("; chk:assertions \"no\"", "chk:assertions takes a boolean"),
+        ("; chk:graph \"urn:a\"", "chk:graph takes IRIs"),
+        ("; chk:graph chk:DefaultGraph", "names an ontology graph"),
+        ("; chk:inferences true", "does not take chk:inferences"),
+    ] {
+        refused(
+            &format!(
+                "<urn:s> a chk:Suite ; chk:check <urn:c> .
+                 <urn:c> a chk:ConservativityCheck {more} ."
+            ),
+            says,
+        );
+    }
+}
+
+#[test]
 #[cfg(not(feature = "ontology"))]
 fn the_unsatisfiable_classes_check_requires_ontology() {
     // a valid, consistent terminology with no exclusions or imports, which a classifier
@@ -2063,4 +2107,206 @@ fn lint_shapes_uses_the_target_literals_even_when_the_source_removes_them() {
         run_on(&lint, &after, &after).results[0].status,
         Status::Error
     );
+}
+
+#[cfg(feature = "ontology")]
+const TERMS: &str = "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+    PREFIX : <urn:>";
+
+/// The result of a conservativity check with the properties `more` on the change `edit` of
+/// an ontology with the classes A, B and C, where B is a C and x is an A.
+#[cfg(feature = "ontology")]
+fn conservativity_of(more: &str, setup: &str, edit: &str) -> CheckResult {
+    let ds = Dataset::memory();
+    let (before, after) = states(
+        &ds,
+        &format!(
+            "{TERMS} INSERT DATA {{ :A a owl:Class . :B a owl:Class ; rdfs:subClassOf :C .
+             :C a owl:Class . :x a owl:NamedIndividual , :A . {setup} }}"
+        ),
+        &format!("{TERMS} {edit}"),
+    );
+    let suite = suite(&format!(
+        "<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:ConservativityCheck {more} ."
+    ))
+    .unwrap();
+    run_on(&suite, &before, &after).results.remove(0)
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_change_is_conservative_when_it_only_describes_new_names() {
+    for edit in [
+        "INSERT DATA { :New a owl:Class ; rdfs:subClassOf :A . :y a owl:NamedIndividual , :New }",
+        // the subsumption already holds through B
+        "INSERT DATA { :A rdfs:label \"a\" . :B rdfs:subClassOf :C , owl:Thing }",
+        // an unsatisfiable class of its own
+        "INSERT DATA { :New a owl:Class ; rdfs:subClassOf owl:Nothing }",
+    ] {
+        let r = conservativity_of("; chk:requireComplete true", "", edit);
+        assert_eq!(r.status, Status::Passed, "{edit}: {r:?}");
+        assert!(r.messages.is_empty(), "{edit}: {r:?}");
+    }
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_change_of_an_existing_consequence_is_reported_with_its_direction() {
+    let lines = |r: &CheckResult| -> Vec<String> { r.messages[1..].to_vec() };
+    // no class is added or removed, and the old names still gain and lose consequences
+    let r = conservativity_of("", "", "INSERT DATA { :A rdfs:subClassOf :B }");
+    assert_eq!((r.status, r.findings), (Status::Failed, 4), "{r:?}");
+    assert!(
+        r.messages[0].starts_with("the change adds 4 and loses 0 consequences over the 4 names"),
+        "{r:?}"
+    );
+    assert_eq!(
+        lines(&r),
+        [
+            "added SubClassOf(<urn:A> <urn:B>)",
+            "added SubClassOf(<urn:A> <urn:C>)",
+            "added ClassAssertion(<urn:B> <urn:x>)",
+            "added ClassAssertion(<urn:C> <urn:x>)",
+        ]
+    );
+    let r = conservativity_of("", "", "DELETE DATA { :B rdfs:subClassOf :C }");
+    assert_eq!(lines(&r), ["lost SubClassOf(<urn:B> <urn:C>)"]);
+    // a new class that bridges two old ones changes what holds between them
+    let bridge = "INSERT DATA { :New a owl:Class ; rdfs:subClassOf :B . :A rdfs:subClassOf :New }";
+    let r = conservativity_of("; chk:assertions false", "", bridge);
+    assert_eq!(
+        lines(&r),
+        [
+            "added SubClassOf(<urn:A> <urn:B>)",
+            "added SubClassOf(<urn:A> <urn:C>)",
+        ]
+    );
+    // a class that no longer can have an instance
+    let r = conservativity_of("", "", "INSERT DATA { :B rdfs:subClassOf owl:Nothing }");
+    assert_eq!(r.findings, 1, "{r:?}");
+    assert!(r.messages[1].contains("<urn:B>"), "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_reads_the_assertions_unless_told_otherwise() {
+    // x is an A and a B, so the disjointness contradicts the assertions alone
+    let edit = "INSERT DATA { :A owl:disjointWith :B }";
+    let r = conservativity_of("", ":x a :B .", edit);
+    assert_eq!((r.status, r.findings), (Status::Failed, 1), "{r:?}");
+    let r = conservativity_of("; chk:assertions false", ":x a :B .", edit);
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_names_the_state_it_cannot_judge() {
+    let incomplete = "<http://www.w3.org/2003/11/swrl#body> a owl:AnnotationProperty .
+        :rule <http://www.w3.org/2003/11/swrl#body> rdf:nil .";
+    let r = conservativity_of("; chk:requireComplete true", incomplete, "INSERT DATA { }");
+    assert_eq!(r.code, Some("input-invalid"), "{r:?}");
+    assert!(r.messages[0].contains("before the change"), "{r:?}");
+    let add = format!("INSERT DATA {{ {incomplete} }}");
+    let r = conservativity_of("; chk:requireComplete true", "", &add);
+    assert_eq!(r.code, Some("input-invalid"), "{r:?}");
+    assert!(r.messages[0].contains("after the change"), "{r:?}");
+    // without the flag the check runs, passes and says what it could have missed
+    let r = conservativity_of("", "", &add);
+    assert_eq!((r.status, r.messages.len()), (Status::Passed, 1), "{r:?}");
+    assert!(r.messages[0].contains("incomplete"), "{r:?}");
+    let import = "INSERT DATA { :o a owl:Ontology ; owl:imports :absent }";
+    let r = conservativity_of("", "", import);
+    assert_eq!(r.status, Status::Error, "{r:?}");
+
+    // a vocabulary the change adds has no names to conserve, and one it drops is missing
+    let ds = Dataset::memory();
+    let graph = format!(
+        "{TERMS} INSERT DATA {{ GRAPH :onto {{ :A a owl:Class ; rdfs:subClassOf :B . :B a owl:Class }} }}"
+    );
+    let (without, with) = states(&ds, "", &graph);
+    let suite = suite(
+        "<urn:s> a chk:Suite ; chk:check <urn:c> .
+         <urn:c> a chk:ConservativityCheck ; chk:graph <urn:onto> .",
+    )
+    .unwrap();
+    let r = run_on(&suite, &without, &with).results.remove(0);
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    let r = run_on(&suite, &with, &without).results.remove(0);
+    assert_eq!(r.code, Some("input-invalid"), "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_lists_a_bounded_sample_of_every_finding() {
+    let mut classes = String::new();
+    for i in 0..60 {
+        classes.push_str(&format!(":K{i} a owl:Class . "));
+    }
+    let mut edit = String::from("INSERT DATA { ");
+    for i in 0..60 {
+        edit.push_str(&format!(":K{i} rdfs:subClassOf :A . "));
+    }
+    edit.push('}');
+    let r = conservativity_of("", &classes, &edit);
+    assert_eq!(r.findings, 60, "{r:?}");
+    assert_eq!(r.messages.len(), super::run::MAX_MESSAGES - 1, "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_obeys_its_controls() {
+    let ds = Dataset::memory();
+    ds.update(&format!(
+        "{TERMS} INSERT DATA {{ :A a owl:Class ; rdfs:subClassOf :B . :B a owl:Class }}"
+    ))
+    .unwrap();
+    let snap = ds.store().snapshot();
+    let suite =
+        suite("<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:ConservativityCheck .")
+            .unwrap();
+    for max_memory_bytes in [0, 2048] {
+        gate_budget_refusal(&run_with_controls(
+            &suite,
+            &snap,
+            &GateControls {
+                budgets: crate::Budgets {
+                    max_memory_bytes: Some(max_memory_bytes),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+    }
+    let expired = run_with_controls(
+        &suite,
+        &snap,
+        &GateControls {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(expired.code, Some("check-timeout"), "{expired:?}");
+    let cancelled = run_with_controls(
+        &suite,
+        &snap,
+        &GateControls {
+            cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            ..Default::default()
+        },
+    );
+    assert_eq!(cancelled.code, Some("check-cancelled"), "{cancelled:?}");
+    // the memory of both classifications goes back to the pool
+    let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+    let pooled = run_with_controls(
+        &suite,
+        &snap,
+        &GateControls {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(pooled.status, Status::Passed, "{pooled:?}");
+    assert_eq!(pool.granted(), 0);
 }

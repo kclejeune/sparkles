@@ -6521,9 +6521,42 @@ A protected branch can require gate suites on every merge into it. A protected b
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
 [reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
 stored in the named graph whose name is the suite's IRI. Suites can combine SHACL,
-ShEx, SPARQL, lint and `chk:UnsatisfiableClassesCheck` checks. The last uses the
-fail-closed OWL terminology reader, refuses unmapped structural constructors and
-normalizes repeated operands uniformly.
+ShEx, SPARQL, lint, `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` checks.
+The last two use the fail-closed OWL terminology reader, which refuses unmapped structural
+constructors and normalizes repeated operands uniformly.
+
+A `chk:ConservativityCheck` finds the entailments over existing names that a merge
+changes. It classifies the ontology of the target's head and that of the merged result,
+and compares them over the named classes and individuals of the first. Each subsumption
+between two of those classes, unsatisfiable class and named type of an individual that
+only one state entails is a finding, even when the merge adds or removes no class.
+Consequences about names that the merge introduces are not findings. When one state is
+inconsistent and the other is not, that is the only finding.
+
+| Property | Meaning |
+|---|---|
+| `chk:graph` | The graphs of the ontology, read with their imports. The default graph is read without one. A graph that the target lacks counts as empty, and one that the result lacks fails the check. |
+| `chk:assertions` | `false` compares the terminologies alone and leaves out individuals. The default is `true`. |
+| `chk:requireComplete` | `true` fails the check when the classification of either state left an axiom out. The default is `false`, which reports the gap in a message. |
+
+The first message counts the added and lost consequences, and up to 18 more list them as
+`added SubClassOf(<A> <B>)` or `lost ClassAssertion(<A> <x>)`. `findings` counts every one.
+Mapping errors and unresolved imports in either state fail the check, as do the check's
+deadline and memory budget. Property hierarchies, property assertions and anonymous class
+expressions are not compared.
+
+```turtle
+@prefix chk: <urn:x-sparkles:checks#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+<urn:release> a chk:Suite ; chk:check <urn:conservative> .
+<urn:conservative> a chk:ConservativityCheck ;
+  chk:graph <urn:vocabulary> ;
+  chk:requireComplete true ;
+  chk:severity sh:Violation .
+```
+
+An intended change of meaning passes with a gate override of the check, or with a
+severity of `sh:Warning`, which reports the differences and does not block.
 
 A `chk:LintCheck` uses the vocabulary `urn:x-sparkles:checks#`. It lints a stored query
 identified by `chk:storedQuery`, `chk:storedQueryVersion` and `chk:storedQueryDigest`,

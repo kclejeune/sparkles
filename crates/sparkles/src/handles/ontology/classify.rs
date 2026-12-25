@@ -4029,6 +4029,7 @@ fn retained_saturation_shrinks_to_its_current_size() {
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 }
 
+pub mod conservativity;
 mod external;
 pub use external::{EXTERNAL_DL_ADDRESS_SPACE, EXTERNAL_DL_TMPFS};
 mod justify;

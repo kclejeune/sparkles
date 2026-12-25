@@ -129,11 +129,12 @@ it. Setting `record` to `false` in the configuration removes the history and kee
 
 ## Gate suite validation
 
-Gate suites validate candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, and `chk:UnsatisfiableClassesCheck` OWL terminology checks ([gate suites API](../API.md#required-gate-suites)).
+Gate suites validate candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, and the OWL checks `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` ([gate suites API](../API.md#required-gate-suites)).
 
 - **Linting and previews:** `chk:LintCheck` lints stored queries or shapes' embedded queries. Merge previews report blocking and advisory findings before publication.
 - **Restrictions:** embedded SHACL queries read only the candidate default graph; both SHACL queries and gate ShEx refuse `SERVICE`, and gate ShEx also refuses semantic actions and fixed blank-node selectors.
-- **OWL and receipts:** unsatisfiability checks use the fail-closed OWL reader. Protected branches require pinned suites under the writer lock and finite budgets (unless overridden by admin for exact heads), recording a receipt marked stale when inputs change.
+- **Conservativity:** `chk:ConservativityCheck` classifies the target and the merged result and reports each subsumption, unsatisfiable class and individual type over the target's names that a merge adds or loses. It covers merge requests and vocabulary change requests, since both run the branch's suites.
+- **OWL and receipts:** the OWL checks use the fail-closed OWL reader. Protected branches require pinned suites under the writer lock and finite budgets (unless overridden by admin for exact heads), recording a receipt marked stale when inputs change.
 
 ## Schema discovery and drafted shapes
 

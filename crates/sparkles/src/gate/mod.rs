@@ -22,7 +22,9 @@
 //! `chk:shapeMap`), `chk:DiagnosticsCheck` (OWL RL diagnostics, `chk:diagnostic` ids, none
 //! for all), `chk:UnsatisfiableClassesCheck` (the unsatisfiable classes of the asserted
 //! terminology of the `chk:graph` graphs, the default graph without one, and their imports,
-//! with `chk:requireComplete`) and
+//! with `chk:requireComplete`), `chk:ConservativityCheck` (what the change adds to or takes
+//! from the entailments over the names the ontology of the `chk:graph` graphs already had,
+//! with `chk:assertions` and `chk:requireComplete`) and
 //! `chk:QueryCheck`, a query that must return nothing (`chk:query` text, or
 //! `chk:storedQuery` with `chk:storedQueryVersion` and `chk:storedQueryDigest`, the
 //! `sha256:` digest of its text). A stored query without its digest parses, so that a store
@@ -67,6 +69,16 @@
 //! individual of two disjoint classes, is found by a `chk:DiagnosticsCheck` when it matches
 //! a contradiction pattern the diagnostics support, or by a SHACL check whose shapes
 //! describe it.
+//!
+//! The conservativity check requires the ontology feature too. It classifies the ontology of
+//! the state the change starts from and that of the candidate, and compares the
+//! subsumptions between named classes, the unsatisfiable classes and the named types of
+//! individuals over the classes and individuals of the first. Each consequence that only
+//! one state has is a finding, whether or not the triples of the change mention its names,
+//! while a consequence about a name that the change introduces is not. A selected graph that
+//! the first state lacks is empty there, and one that the candidate lacks fails the check.
+//! `chk:assertions false` compares the terminologies alone. Property hierarchies, property
+//! assertions and anonymous class expressions are not compared.
 //!
 //! [`run`] reads the inputs of a check, a shapes graph or a stored query, from the state
 //! the merge starts from and never from the candidate, so a merge cannot weaken the checks
@@ -222,6 +234,15 @@ pub enum CheckKind {
         graphs: Vec<NamedNode>,
         require_complete: bool,
     },
+    /// the consequences over the names of the state before the change that the asserted
+    /// ontology of `graphs` (empty: the default graph) and its imports gains or loses
+    Conservativity {
+        graphs: Vec<NamedNode>,
+        /// classify the assertions too and compare the types of individuals, unless
+        /// `chk:assertions false`
+        assertions: bool,
+        require_complete: bool,
+    },
     /// a query that must return no solutions, `false` or no triples
     Query(Query),
 }
@@ -234,6 +255,7 @@ impl CheckKind {
             CheckKind::Shex { .. } => "ShexCheck",
             CheckKind::Diagnostics { .. } => "DiagnosticsCheck",
             CheckKind::UnsatisfiableClasses { .. } => "UnsatisfiableClassesCheck",
+            CheckKind::Conservativity { .. } => "ConservativityCheck",
             CheckKind::Query(_) => "QueryCheck",
             CheckKind::LintStored(_) | CheckKind::LintShapes(_) => "LintCheck",
         }
@@ -245,7 +267,9 @@ impl CheckKind {
             CheckKind::Shacl { .. } => cfg!(feature = "shacl"),
             CheckKind::Shex { .. } => cfg!(feature = "shex"),
             CheckKind::Diagnostics { .. } => cfg!(feature = "reasoning"),
-            CheckKind::UnsatisfiableClasses { .. } => cfg!(feature = "ontology"),
+            CheckKind::UnsatisfiableClasses { .. } | CheckKind::Conservativity { .. } => {
+                cfg!(feature = "ontology")
+            }
             CheckKind::Query(_) => true,
             CheckKind::LintStored(_) | CheckKind::LintShapes(_) => cfg!(feature = "fmt"),
         }
@@ -307,6 +331,7 @@ fn allowed(kind: &str) -> &'static [&'static str] {
         "ShexCheck" => &["schema", "shapeMap"],
         "DiagnosticsCheck" => &["diagnostic", "inferences"],
         "UnsatisfiableClassesCheck" => &["graph", "requireComplete"],
+        "ConservativityCheck" => &["graph", "assertions", "requireComplete"],
         "LintCheck" => &[
             "shapesGraph",
             "storedQuery",
@@ -323,12 +348,13 @@ fn allowed(kind: &str) -> &'static [&'static str] {
     }
 }
 
-const CHECK_TYPES: [&str; 6] = [
+const CHECK_TYPES: [&str; 7] = [
     "LintCheck",
     "ShaclCheck",
     "ShexCheck",
     "DiagnosticsCheck",
     "UnsatisfiableClassesCheck",
+    "ConservativityCheck",
     "QueryCheck",
 ];
 
@@ -765,7 +791,7 @@ fn check(s: &str, kind: &str, props: &Props) -> Result<Check, SuiteError> {
                 inferences: inferences()?,
             }
         }
-        "UnsatisfiableClassesCheck" => {
+        "UnsatisfiableClassesCheck" | "ConservativityCheck" => {
             let mut graphs = Vec::new();
             for t in props
                 .get(&ns("graph"))
@@ -784,9 +810,18 @@ fn check(s: &str, kind: &str, props: &Props) -> Result<Check, SuiteError> {
                 }
             }
             graphs.sort();
-            CheckKind::UnsatisfiableClasses {
-                graphs,
-                require_complete: boolean("requireComplete")?,
+            let require_complete = boolean("requireComplete")?;
+            if kind == "ConservativityCheck" {
+                CheckKind::Conservativity {
+                    graphs,
+                    assertions: !props.contains_key(&ns("assertions")) || boolean("assertions")?,
+                    require_complete,
+                }
+            } else {
+                CheckKind::UnsatisfiableClasses {
+                    graphs,
+                    require_complete,
+                }
             }
         }
         "LintCheck" if one(props, &ns("shapesGraph"), s)?.is_some() => {
