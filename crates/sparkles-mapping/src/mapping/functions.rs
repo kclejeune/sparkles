@@ -345,7 +345,7 @@ impl RunContext {
         // the standard library takes the keys of its hashers from the operating system
         let (a, b) = (std::hash::RandomState::new(), std::hash::RandomState::new());
         let mut seed = [0u8; 32];
-        for (i, chunk) in seed.chunks_exact_mut(8).enumerate() {
+        for (i, chunk) in seed.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let keyed = if i % 2 == 0 { &a } else { &b };
             chunk.copy_from_slice(&keyed.hash_one(i).to_le_bytes());
         }
