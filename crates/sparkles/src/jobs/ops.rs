@@ -134,6 +134,17 @@ pub struct Submission {
     pub retry_of: Option<Uuid>,
 }
 
+/// What must still hold for [`Jobs::submit_when`] to admit a new run. A replay of a known
+/// idempotency key under the expected definition returns its run without the check of
+/// `predecessor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmissionFence {
+    /// The definition's revision, which also fixes its kind.
+    pub revision: Option<String>,
+    /// The run that must still be the newest requested run of an analysis.
+    pub predecessor: Option<Uuid>,
+}
+
 impl Submission {
     pub fn new(definition: &str, payload: serde_json::Value, idempotency_key: &str) -> Submission {
         Submission {
@@ -807,6 +818,7 @@ pub(super) fn jobs_disabled(error: &Error) -> bool {
 /// What a submission checked before it took the writer.
 pub(super) struct Staging<'a> {
     pub(super) refresh: Option<&'a super::analysis::Manifest>,
+    pub(super) predecessor: Option<Uuid>,
     pub(super) timing: Option<super::analysis::Timing>,
     pub(super) s: &'a Submission,
     pub(super) caller: &'a Caller,
@@ -1383,7 +1395,20 @@ impl Jobs {
         caller: &Caller,
         durable_submitter: bool,
     ) -> Result<Submitted> {
-        self.submit_checked(s, caller, durable_submitter, None, None, || Ok(()))
+        self.submit_when(s, caller, durable_submitter, &SubmissionFence::default())
+    }
+
+    /// [`submit_with_delivery_authority`](Self::submit_with_delivery_authority), only
+    /// while `fence` holds under the writer that admits the run. A submission that the
+    /// fence refuses is a conflict and stores nothing.
+    pub fn submit_when(
+        &self,
+        s: &Submission,
+        caller: &Caller,
+        durable_submitter: bool,
+        fence: &SubmissionFence,
+    ) -> Result<Submitted> {
+        self.submit_checked(s, caller, durable_submitter, fence, None, || Ok(()))
     }
 
     /// [`submit`](Self::submit), only while the definition's revision is `revision`. A
@@ -1397,7 +1422,11 @@ impl Jobs {
         revision: &str,
         caller: &Caller,
     ) -> Result<Submitted> {
-        self.submit_checked(s, caller, true, Some(revision), None, || Ok(()))
+        let fence = SubmissionFence {
+            revision: Some(revision.into()),
+            ..Default::default()
+        };
+        self.submit_checked(s, caller, true, &fence, None, || Ok(()))
     }
 
     pub(super) fn submit_checked<G>(
@@ -1405,7 +1434,7 @@ impl Jobs {
         s: &Submission,
         caller: &Caller,
         durable_submitter: bool,
-        revision: Option<&str>,
+        fence: &SubmissionFence,
         refresh: Option<&super::analysis::Manifest>,
         authorize: impl FnOnce() -> Result<G>,
     ) -> Result<Submitted> {
@@ -1423,7 +1452,11 @@ impl Jobs {
         })?;
         // The writer admits the run only under the definition read here, so this check
         // holds through the commit.
-        if revision.is_some_and(|r| def.revision() != r) {
+        if fence
+            .revision
+            .as_ref()
+            .is_some_and(|r| def.revision() != *r)
+        {
             return Err(Error::Conflict(format!(
                 "definition {:?} changed since the submission was prepared",
                 s.definition
@@ -1431,6 +1464,11 @@ impl Jobs {
         }
         Self::may_submit(def, &s.definition, caller)?;
         Self::check_kind(def, &s.payload)?;
+        if fence.predecessor.is_some() && def.kind != super::KIND_ANALYSIS {
+            return Err(Error::invalid(
+                "only the submission of an analysis names an expected predecessor",
+            ));
+        }
         // The server's worker authorizes a built-in run again when it starts it, from the
         // submitter's identity alone, so a credential that cannot be resolved again
         // cannot submit one. The check reads the definition that admission uses.
@@ -1537,6 +1575,7 @@ impl Jobs {
         let staged = self.stage_submission(
             Staging {
                 refresh,
+                predecessor: fence.predecessor,
                 timing,
                 s,
                 caller,
@@ -2003,7 +2042,7 @@ impl Jobs {
         builtin: bool,
         authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
     ) -> Result<Option<Claimed>> {
-        self.claim_filtered(definitions, caller, builtin, None, authorize)
+        self.claim_filtered(definitions, caller, builtin, None, None, authorize)
     }
 
     /// Check a dedicated worker's kind against the definition under the writer.
@@ -2015,7 +2054,27 @@ impl Jobs {
         kind: &str,
         authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
     ) -> Result<Option<Claimed>> {
-        self.claim_filtered(definitions, caller, false, Some(kind), authorize)
+        self.claim_filtered(definitions, caller, false, Some(kind), None, authorize)
+    }
+
+    /// [`claim_kind_with_fence`](Self::claim_kind_with_fence) of the run `run` of
+    /// `definition` alone, or `None` while that run is not ready. No other run is leased.
+    pub fn claim_run_with_fence<G>(
+        &self,
+        run: Uuid,
+        definition: &str,
+        caller: &Caller,
+        kind: &str,
+        authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
+    ) -> Result<Option<Claimed>> {
+        self.claim_filtered(
+            &[definition.to_owned()],
+            caller,
+            false,
+            Some(kind),
+            Some(run),
+            authorize,
+        )
     }
 
     fn claim_filtered<G>(
@@ -2024,6 +2083,7 @@ impl Jobs {
         caller: &Caller,
         builtin: bool,
         kind: Option<&str>,
+        only: Option<Uuid>,
         authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
     ) -> Result<Option<Claimed>> {
         // only the server's own worker runs a built-in kind
@@ -2104,6 +2164,9 @@ impl Jobs {
             for (seq, id) in index.ready(name, now) {
                 if bytes >= FRAME_BUDGET || chosen.is_some_and(|(best, _, _)| best <= seq) {
                     break;
+                }
+                if only.is_some_and(|only| only != id) {
+                    continue;
                 }
                 let Some(run) = l.run_header(id)? else {
                     continue;
@@ -2887,7 +2950,10 @@ impl Jobs {
                 Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}"))
             })?
         };
-        let revision = (view.kind == super::KIND_ANALYSIS).then_some(view.revision.as_str());
+        let fence = SubmissionFence {
+            revision: (view.kind == super::KIND_ANALYSIS).then(|| view.revision.clone()),
+            predecessor: None,
+        };
         self.submit_checked(
             &Submission {
                 definition: view.definition,
@@ -2904,7 +2970,7 @@ impl Jobs {
             },
             caller,
             durable_submitter,
-            revision,
+            &fence,
             None,
             || Ok(()),
         )

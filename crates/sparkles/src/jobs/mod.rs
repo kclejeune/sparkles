@@ -46,7 +46,7 @@ pub use classify::{Checkpoint as ClassifyCheckpoint, ClassifyPayload, ClassifyRu
 pub use ledger::{AttemptView, PublicationView, RecoveryPhase, RunView, State};
 pub use ops::{
     Claimed, Failure, ListFilter, Publication, Published, Recovered, RecoveryStatus, RecoveryView,
-    Renewed, RunPage, Submission, Submitted,
+    Renewed, RunPage, Submission, SubmissionFence, Submitted,
 };
 pub use outbox::{
     Delivery, DeliveryClaim, DeliveryEvent, DeliveryInput, DeliveryOutcome, DeliveryReadAccess,
@@ -366,6 +366,16 @@ fn status_from(
     })
 }
 
+/// What must still hold for [`Jobs::configure_when`] to record settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsFence {
+    /// The [`SettingsStatus::revision`] that the new settings were derived from.
+    pub revision: Option<u64>,
+    /// An analysis whose newest requested run must have ended, whoever owns it. A run
+    /// that is accepted under another revision of its definition is never claimed.
+    pub idle_analysis: Option<String>,
+}
+
 impl Jobs {
     fn main(&self) -> Result<&Dataset> {
         if self.ds.store().is_branch() {
@@ -412,6 +422,17 @@ impl Jobs {
     /// registered is refused. An overdue retry fails even if the definition has
     /// been disabled or removed.
     pub fn configure(&self, settings: &Settings) -> Result<SettingsStatus> {
+        self.configure_when(settings, &SettingsFence::default())
+    }
+
+    /// [`configure`](Self::configure), only while `fence` holds. The fence is checked
+    /// under the writer that every submission takes, so no run can be admitted between
+    /// the check and the new settings.
+    pub fn configure_when(
+        &self,
+        settings: &Settings,
+        fence: &SettingsFence,
+    ) -> Result<SettingsStatus> {
         let ds = self.main()?;
         let store = ds.store();
         let _effects = self.runtime().effect_gate.read();
@@ -419,6 +440,18 @@ impl Jobs {
         let canonical = settings.canonical();
         let snapshot = store.managed_snapshot()?;
         let revision = snapshot.as_ref().map_or(0, |s| s.graphs.revision);
+        if fence.revision.is_some_and(|expected| expected != revision) {
+            return Err(Error::Conflict(format!(
+                "the jobs settings are at revision {revision}, not the expected one; read them again"
+            )));
+        }
+        // Refuse before the first configuration changes the dataset's format. The
+        // decision is made again under the writer.
+        let admit = || match &fence.idle_analysis {
+            Some(name) => self.require_idle_analysis(name),
+            None => Ok(()),
+        };
+        admit()?;
         let current = snapshot
             .as_ref()
             .and_then(|s| s.graphs.owners.get(&OwnerKind::Jobs));
@@ -454,7 +487,8 @@ impl Jobs {
             store.require_dataset_reader(settings.required_reader())?;
         }
         let entry = OwnerEntry::for_settings(settings.profile, Vec::new(), &canonical);
-        let graphs = store.enable_managed_at(OwnerKind::Jobs, entry, &canonical, revision)?;
+        let graphs =
+            store.enable_managed_when(OwnerKind::Jobs, entry, &canonical, revision, admit)?;
         status_from(Some(&graphs), Some(&canonical), store.control_enabled())
     }
 

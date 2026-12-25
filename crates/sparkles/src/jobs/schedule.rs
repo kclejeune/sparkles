@@ -561,6 +561,7 @@ impl Jobs {
                     &mut ledger,
                     Staging {
                         refresh: None,
+                        predecessor: None,
                         timing: None,
                         s: &s,
                         caller,

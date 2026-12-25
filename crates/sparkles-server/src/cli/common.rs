@@ -294,7 +294,24 @@ pub(crate) fn send_remote_request(
     dataset: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<reqwest::blocking::Response> {
+    send_remote_request_within(r, method, path, dataset, body, None)
+}
+
+/// [`send_remote_request`] that fails with a timeout when the whole answer takes longer
+/// than `limit`.
+#[cfg(feature = "auth")]
+fn send_remote_request_within(
+    r: &crate::remote::Remote,
+    method: reqwest::Method,
+    path: &str,
+    dataset: Option<&str>,
+    body: Option<&serde_json::Value>,
+    limit: Option<std::time::Duration>,
+) -> Result<reqwest::blocking::Response> {
     let mut req = r.req(method, path);
+    if let Some(limit) = limit {
+        req = req.timeout(limit);
+    }
     if let Some(b) = body {
         req = req
             .header("content-type", "application/json")
@@ -314,6 +331,32 @@ pub(crate) fn send_remote_json(
 ) -> Result<serde_json::Value> {
     use crate::remote::JsonBody;
     send_remote_request(r, method, path, dataset, body)?.json_value()
+}
+
+/// `GET` a JSON answer, `None` when it did not arrive within `limit`.
+#[cfg(feature = "auth")]
+pub(crate) fn get_remote_json_within(
+    r: &crate::remote::Remote,
+    path: &str,
+    dataset: Option<&str>,
+    limit: Option<std::time::Duration>,
+) -> Result<Option<serde_json::Value>> {
+    use crate::remote::JsonBody;
+    let answer = send_remote_request_within(r, reqwest::Method::GET, path, dataset, None, limit)
+        .and_then(JsonBody::json_value);
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if limit.is_some()
+                && e.chain().any(|c| {
+                    c.downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                }) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Open a remote client for `server`/`dataset` and send a request, returning the checked

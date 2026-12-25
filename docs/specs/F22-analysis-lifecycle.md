@@ -446,24 +446,27 @@ Item 901 (`bda913505`) added `sparkles analysis define|run|status|results|reconc
 server. It uses the jobs settings and run routes, so the `/$/analyses` routes of §8 were
 not added. The differences from §8 are these:
 
-* **Definitions.** `define` reads the jobs settings and writes them back without
-  `If-Match`. It refuses to change a definition whose run has not ended, since a run
-  accepted under an earlier revision is never claimed.
+* **Definitions.** `define` reads the jobs settings and writes them back under an
+  `expect` object in place of `If-Match`. `Jobs::configure_when` checks the registry
+  revision and the analysis's newest requested run under the writer that admits
+  submissions. It refuses while that run has not ended, since a run accepted under an
+  earlier revision is never claimed. The check covers private runs of other
+  administrators, and its refusal does not identify them.
 * **Evaluation.** A local command claims and evaluates its run in the process through
   `Jobs::evaluate_analysis_with_fence`, which the background reconciler also uses. On a
   server the reconciler evaluates the run.
 * **Task identity.** No process-local task wraps a durable run, so `run` and `reconcile`
   return the run's UUID and its `/$/jobs/{ds}/{run}` route in place of a task link.
 * **Reconciliation.** `reconcile` submits the newest run's plan again under a key derived
-  from that run, so a repeated request does not queue a second run. It always recomputes
-  in full.
+  from that run, so a repeated request does not queue a second run. `Jobs::submit_when`
+  admits the run only under the inspected definition revision and while the inspected run
+  is still the newest requested one. It always recomputes in full.
 
 ### Remaining scope
 
 * **MCP and web UI workflows (item 901).** The MCP `get_job` tool returns an analysis run
   without its manifest, freshness or assessment, and neither MCP nor the web UI defines,
-  runs or reconciles an analysis. A conditional write of the jobs settings for `define`
-  belongs to the same item.
+  runs or reconciles an analysis.
 * **Phase 3 incremental analysis maintenance (item 340, Wave G).** Maintain eligible
   analyses incrementally over [F13](F13-incremental-views-and-provenance.md) graph views
   and per-fact provenance once item 17 ships.

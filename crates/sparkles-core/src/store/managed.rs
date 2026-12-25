@@ -245,6 +245,7 @@ impl Store {
             settings,
             None,
             &crate::guard::WriteOptions::default(),
+            || Ok(()),
         )
     }
 
@@ -266,6 +267,30 @@ impl Store {
             settings,
             Some(expected),
             &crate::guard::WriteOptions::default(),
+            || Ok(()),
+        )
+    }
+
+    /// [`enable_managed_at`](Self::enable_managed_at) only while `admit` allows it. The
+    /// check runs under the writer lock of main after every pending commit of main is
+    /// durable, and the lock is kept until the registry is installed, so no commit of
+    /// main can change what `admit` read. A refusal writes nothing. `admit` must not
+    /// take a writer of the dataset.
+    pub fn enable_managed_when(
+        &self,
+        owner: OwnerKind,
+        entry: OwnerEntry,
+        settings: &[u8],
+        expected: u64,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<ManagedGraphs> {
+        self.enable_managed_checked(
+            owner,
+            entry,
+            settings,
+            Some(expected),
+            &crate::guard::WriteOptions::default(),
+            admit,
         )
     }
 
@@ -281,7 +306,7 @@ impl Store {
         expected: u64,
         options: &crate::guard::WriteOptions,
     ) -> Result<ManagedGraphs> {
-        self.enable_managed_checked(owner, entry, settings, Some(expected), options)
+        self.enable_managed_checked(owner, entry, settings, Some(expected), options, || Ok(()))
     }
 
     /// Monotonic counter incremented on every managed-graph registry publication or
@@ -324,6 +349,7 @@ impl Store {
         settings: &[u8],
         expected: Option<u64>,
         options: &crate::guard::WriteOptions,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<ManagedGraphs> {
         options.check()?;
         if !owner.supports_profile(entry.profile) {
@@ -371,6 +397,7 @@ impl Store {
                     "the managed-graph registry is at revision {revision}, not {expected}; read it again"
                 )));
             }
+            admit()?;
             let mut graphs = current.map_or_else(
                 || ManagedGraphs {
                     revision: 0,

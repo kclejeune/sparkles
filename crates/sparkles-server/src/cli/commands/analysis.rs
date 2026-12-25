@@ -7,15 +7,31 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
 use sparkles::jobs::analysis::{Executor, Plan};
-use sparkles::jobs::{Caller, Definition, Jobs, KIND_ANALYSIS, Settings};
+use sparkles::jobs::{
+    Caller, Definition, Jobs, KIND_ANALYSIS, Settings, SettingsFence, Submission, SubmissionFence,
+};
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(feature = "auth")]
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The principal of a server that runs without authentication, so that the server can
 /// go on with an analysis that was defined while it was stopped.
 const LOCAL_PRINCIPAL: &str = "urn:x-sparkles:principal:local";
+
+/// The longest `--wait`, one day.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `--wait`, checked before the command changes anything.
+fn wait_seconds(s: &str) -> Result<Duration, String> {
+    s.parse::<f64>()
+        .ok()
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .filter(|wait| *wait <= MAX_WAIT)
+        .ok_or_else(|| format!("give seconds from 0 to {}", MAX_WAIT.as_secs()))
+}
 
 #[derive(Args, Debug)]
 pub struct AnalysisArgs {
@@ -62,8 +78,8 @@ pub enum AnalysisCmd {
         #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
         /// Wait up to this many seconds for the server to finish the run
-        #[arg(long, value_name = "SECONDS")]
-        wait: Option<f64>,
+        #[arg(long, value_name = "SECONDS", value_parser = wait_seconds)]
+        wait: Option<Duration>,
     },
     /// Show the definition with its newest run, or one run by its id
     Status {
@@ -77,8 +93,8 @@ pub enum AnalysisCmd {
     Reconcile {
         name: String,
         /// Wait up to this many seconds for the server to finish the run
-        #[arg(long, value_name = "SECONDS")]
-        wait: Option<f64>,
+        #[arg(long, value_name = "SECONDS", value_parser = wait_seconds)]
+        wait: Option<Duration>,
     },
 }
 
@@ -189,17 +205,32 @@ impl Target {
         Ok((status, settings))
     }
 
-    fn configure(&self, settings: &Settings) -> Result<J> {
+    /// Record settings derived from registry revision `revision`, only while no run of
+    /// the analysis `name` is pending. The caller may not see such a run, since it is
+    /// private to its owner, so the store decides under the writer.
+    fn configure(&self, settings: &Settings, revision: u64, name: &str) -> Result<J> {
         match self {
-            Target::Local(jobs) => Ok(serde_json::to_value(jobs.configure(settings)?)?),
+            Target::Local(jobs) => {
+                let fence = SettingsFence {
+                    revision: Some(revision),
+                    idle_analysis: Some(name.into()),
+                };
+                Ok(serde_json::to_value(
+                    jobs.configure_when(settings, &fence)?,
+                )?)
+            }
             #[cfg(feature = "auth")]
-            Target::Remote { remote, dataset } => Self::send(
-                remote,
-                dataset,
-                reqwest::Method::PUT,
-                "/settings",
-                Some(&serde_json::to_value(settings)?),
-            ),
+            Target::Remote { remote, dataset } => {
+                let mut body = serde_json::to_value(settings)?;
+                body["expect"] = json!({ "revision": revision, "idleAnalysis": name });
+                Self::send(
+                    remote,
+                    dataset,
+                    reqwest::Method::PUT,
+                    "/settings",
+                    Some(&body),
+                )
+            }
         }
     }
 
@@ -222,14 +253,38 @@ impl Target {
         }
     }
 
-    fn submit(&self, name: &str, principal: &str, plan: &Plan, key: &str) -> Result<Uuid> {
+    /// Submit `plan` under the definition that this command read, and only as the
+    /// successor of `after` when it is given. Either change since then is a conflict.
+    fn submit(
+        &self,
+        name: &str,
+        def: &Definition,
+        plan: &Plan,
+        key: &str,
+        after: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let revision = def.revision();
         match self {
-            Target::Local(jobs) => Ok(jobs
-                .submit_analysis(name, plan, key, &owner(principal)?)?
-                .run),
+            Target::Local(jobs) => {
+                let submission = Submission::new(name, serde_json::to_value(plan)?, key);
+                let fence = SubmissionFence {
+                    revision: Some(revision),
+                    predecessor: after,
+                };
+                let caller = owner(&def.submitters[0])?;
+                Ok(jobs.submit_when(&submission, &caller, true, &fence)?.run)
+            }
             #[cfg(feature = "auth")]
             Target::Remote { remote, dataset } => {
-                let body = json!({ "definition": name, "payload": plan, "idempotencyKey": key });
+                let mut body = json!({
+                    "definition": name,
+                    "payload": plan,
+                    "idempotencyKey": key,
+                    "expectedRevision": revision,
+                });
+                if let Some(after) = after {
+                    body["expectedPredecessor"] = json!(after);
+                }
                 let submitted =
                     Self::send(remote, dataset, reqwest::Method::POST, "", Some(&body))?;
                 run_id(&submitted["run"])
@@ -237,58 +292,129 @@ impl Target {
         }
     }
 
-    /// The newest visible run of the definition, in `state` when one is given.
-    fn newest(&self, name: &str, principal: &str, state: Option<&str>) -> Result<Option<Uuid>> {
-        let page = match self {
+    /// A page of the visible runs of the definition, newest first.
+    fn page(
+        &self,
+        name: &str,
+        principal: &str,
+        state: Option<&str>,
+        cursor: Option<u64>,
+    ) -> Result<J> {
+        const LIMIT: usize = 20;
+        match self {
             Target::Local(jobs) => {
                 let filter = sparkles::jobs::ListFilter {
                     state: state
                         .map(|s| serde_json::from_value(s.into()))
                         .transpose()?,
                     definition: Some(name.into()),
-                    limit: Some(1),
+                    limit: Some(LIMIT),
                 };
-                serde_json::to_value(jobs.list_page(&filter, &owner(principal)?, None)?)?
+                Ok(serde_json::to_value(jobs.list_page(
+                    &filter,
+                    &owner(principal)?,
+                    cursor,
+                )?)?)
             }
             #[cfg(feature = "auth")]
             Target::Remote { remote, dataset } => {
                 let name = crate::cli::common::percent_encode(name);
                 let state = state.map(|s| format!("&state={s}")).unwrap_or_default();
+                let cursor = cursor.map(|c| format!("&cursor={c}")).unwrap_or_default();
                 Self::send(
                     remote,
                     dataset,
                     reqwest::Method::GET,
-                    &format!("?limit=1&definition={name}{state}"),
+                    &format!("?limit={LIMIT}&definition={name}{state}{cursor}"),
                     None,
-                )?
+                )
             }
-        };
-        match page["runs"].get(0) {
-            Some(run) => run_id(&run["id"]).map(Some),
-            None => Ok(None),
         }
+    }
+
+    /// The first answer of `pick` over the visible analysis runs of the definition,
+    /// newest first. The name may also have runs of another kind, from before it was
+    /// an analysis.
+    fn find<T>(
+        &self,
+        name: &str,
+        principal: &str,
+        state: Option<&str>,
+        pick: impl Fn(Uuid) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut cursor = None;
+        loop {
+            let page = self.page(name, principal, state, cursor)?;
+            for run in page["runs"].as_array().into_iter().flatten() {
+                if run["kind"] == KIND_ANALYSIS
+                    && let Some(found) = pick(run_id(&run["id"])?)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            cursor = page["nextCursor"].as_u64();
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn newest(&self, name: &str, principal: &str) -> Result<Option<Uuid>> {
+        self.find(name, principal, None, |id| Ok(Some(id)))
+    }
+
+    /// The run whose result is installed: the one published result that no later one
+    /// has superseded.
+    fn installed(&self, name: &str, principal: &str) -> Result<Option<J>> {
+        self.find(name, principal, Some("succeeded"), |id| {
+            let view = self.get(id, principal)?;
+            Ok(installed(&view).then_some(view))
+        })
     }
 
     /// A run with its `analysis` member, as `GET /$/jobs/{ds}/{id}` answers it.
     fn get(&self, run: Uuid, principal: &str) -> Result<J> {
-        match self {
+        self.get_within(run, principal, None)?
+            .with_context(|| format!("the server did not answer about run {run}"))
+    }
+
+    /// [`get`](Self::get), or `None` when a server does not answer within `limit`.
+    fn get_within(&self, run: Uuid, principal: &str, limit: Option<Duration>) -> Result<Option<J>> {
+        let view = match self {
             Target::Local(jobs) => {
+                let _ = limit;
                 let caller = owner(principal)?;
-                let found = jobs
+                let view = jobs
                     .get(run, &caller)?
-                    .zip(jobs.analysis_status(run, &caller)?);
-                let (view, status) =
-                    found.with_context(|| format!("run {run} is not a visible analysis run"))?;
+                    .with_context(|| format!("run {run} is not a visible analysis run"))?;
                 let mut view = serde_json::to_value(view)?;
-                view["analysis"] = serde_json::to_value(status)?;
-                Ok(view)
+                if let Some(status) = jobs.analysis_status(run, &caller)? {
+                    view["analysis"] = serde_json::to_value(status)?;
+                }
+                view
             }
             #[cfg(feature = "auth")]
             Target::Remote { remote, dataset } => {
-                let path = format!("/{run}");
-                Self::send(remote, dataset, reqwest::Method::GET, &path, None)
+                let path = format!(
+                    "/$/jobs/{}/{run}",
+                    crate::cli::common::percent_encode(dataset)
+                );
+                let answer = crate::cli::common::get_remote_json_within(
+                    remote,
+                    &path,
+                    Some(dataset),
+                    limit,
+                )?;
+                match answer {
+                    Some(view) => view,
+                    None => return Ok(None),
+                }
             }
+        };
+        if view["kind"] != KIND_ANALYSIS || !view["analysis"].is_object() {
+            bail!("run {run} is not a visible analysis run");
         }
+        Ok(Some(view))
     }
 
     /// The durable identity of a run. No process-local task stands for it.
@@ -311,19 +437,24 @@ impl Target {
         name: &str,
         def: &Definition,
         run: Uuid,
-        wait: Option<f64>,
+        wait: Option<Duration>,
     ) -> Result<(J, Option<String>)> {
         let principal = &def.submitters[0];
+        let why = |view: &J| (view["state"] != "succeeded").then(|| ended(view));
         match self {
             Target::Local(jobs) => {
                 let _ = wait;
+                let view = self.get(run, principal)?;
+                // a repeated key can name a run that ended before another one started
+                if terminal(&view) {
+                    let why = why(&view);
+                    return Ok((view, why));
+                }
                 let caller = owner(principal)?;
-                let claimed = jobs.claim_kind_with_fence(
-                    &[name.to_owned()],
-                    &caller,
-                    KIND_ANALYSIS,
-                    |_, _| Ok(Some(())),
-                )?;
+                let claimed =
+                    jobs.claim_run_with_fence(run, name, &caller, KIND_ANALYSIS, |_, _| {
+                        Ok(Some(()))
+                    })?;
                 let error = match claimed {
                     Some(c) => jobs.evaluate_analysis_with_fence(
                         &c,
@@ -334,29 +465,41 @@ impl Target {
                     None => None,
                 };
                 let view = self.get(run, principal)?;
-                let why = (view["state"] != "succeeded").then(|| match error {
-                    Some(e) => format!("{}: {e}", ended(&view)),
-                    None => ended(&view),
+                let why = why(&view).map(|why| match error {
+                    Some(e) => format!("{why}: {e}"),
+                    None => why,
                 });
                 Ok((view, why))
             }
             #[cfg(feature = "auth")]
             Target::Remote { .. } => {
-                let wait = Duration::try_from_secs_f64(wait.unwrap_or(0.0))
-                    .context("--wait is not a number of seconds")?;
-                let start = std::time::Instant::now();
-                loop {
+                let Some(wait) = wait.filter(|w| !w.is_zero()) else {
                     let view = self.get(run, principal)?;
+                    let why = terminal(&view).then(|| why(&view)).flatten();
+                    return Ok((view, why));
+                };
+                let start = Instant::now();
+                let left = || wait.saturating_sub(start.elapsed());
+                let mut last = None;
+                while !left().is_zero() {
+                    let Some(view) = self.get_within(run, principal, Some(left()))? else {
+                        break;
+                    };
                     if terminal(&view) {
-                        let why = (view["state"] != "succeeded").then(|| ended(&view));
+                        let why = why(&view);
                         return Ok((view, why));
                     }
-                    let left = wait.saturating_sub(start.elapsed());
-                    if left.is_zero() {
-                        let why = (!wait.is_zero()).then(|| ended(&view));
-                        return Ok((view, why));
+                    last = Some(view);
+                    std::thread::sleep(left().min(Duration::from_millis(250)));
+                }
+                match last {
+                    Some(view) => {
+                        let why = ended(&view);
+                        Ok((view, Some(why)))
                     }
-                    std::thread::sleep(left.min(Duration::from_millis(250)));
+                    None => bail!(
+                        "the server accepted run {run} but did not report it within --wait; read it with `analysis status {name} --run {run}`"
+                    ),
                 }
             }
         }
@@ -406,6 +549,12 @@ fn terminal(run: &J) -> bool {
         run["state"].as_str(),
         Some("succeeded" | "failed" | "cancelled")
     )
+}
+
+/// Whether the result of the run `view` is the installed one.
+fn installed(view: &J) -> bool {
+    let analysis = &view["analysis"];
+    !analysis["assessment"].is_null() && analysis["freshness"] != "superseded"
 }
 
 /// How a run that did not succeed stands, for an error message.
@@ -497,7 +646,7 @@ fn define(
     if changed {
         // a run accepted under the old revision could never be claimed again
         if let Some(d) = &old
-            && let Some(run) = target.newest(name, &d.submitters[0], None)?
+            && let Some(run) = target.newest(name, &d.submitters[0])?
         {
             let view = target.get(run, &d.submitters[0])?;
             if !terminal(&view) {
@@ -509,7 +658,10 @@ fn define(
         }
         settings.enabled = true;
         settings.definitions.insert(name.to_owned(), def.clone());
-        revision = target.configure(&settings)?["revisions"][name].clone();
+        let read = status["revision"]
+            .as_u64()
+            .context("the jobs settings name no revision")?;
+        revision = target.configure(&settings, read, name)?["revisions"][name].clone();
     }
     Ok((
         json!({ "name": name, "definition": def, "revision": revision, "changed": changed }),
@@ -522,11 +674,11 @@ fn run_report(target: &Target, name: &str, action: &str, view: J) -> Result<J> {
     Ok(json!({ "name": name, "action": action, "run": view, "job": job }))
 }
 
-fn reconcile(target: &Target, name: &str, wait: Option<f64>) -> Result<Report> {
+fn reconcile(target: &Target, name: &str, wait: Option<Duration>) -> Result<Report> {
     let (status, settings) = target.settings()?;
     let def = definition(&settings, name)?;
     let principal = &def.submitters[0];
-    let Some(id) = target.newest(name, principal, None)? else {
+    let Some(id) = target.newest(name, principal)? else {
         bail!("{name} has no run to reconcile; start one with `analysis run`");
     };
     let view = target.get(id, principal)?;
@@ -538,14 +690,8 @@ fn reconcile(target: &Target, name: &str, wait: Option<f64>) -> Result<Report> {
                 .context("this release cannot read the run's plan")?;
             // The key names the run it replaces, so a repeated request returns one run.
             let key = format!("analysis-reconcile/{id}");
-            match target.submit(name, principal, &plan, &key) {
-                Ok(run) => ("recompute", run),
-                // the server's own reconciler can queue the refresh first
-                Err(e) => match target.newest(name, principal, None)? {
-                    Some(run) if run != id => ("pending", run),
-                    _ => return Err(e),
-                },
-            }
+            let run = target.submit(name, def, &plan, &key, Some(id))?;
+            ("recompute", run)
         }
     };
     let (view, why) = target.finish(name, def, id, wait)?;
@@ -572,7 +718,7 @@ fn execute(target: &Target, cmd: &AnalysisCmd) -> Result<Report> {
                 Some(key) => key.clone(),
                 None => format!("cli-{}", Uuid::new_v4()),
             };
-            let run = target.submit(name, &def.submitters[0], &plan, &key)?;
+            let run = target.submit(name, def, &plan, &key, None)?;
             let (view, why) = target.finish(name, def, run, *wait)?;
             Ok((run_report(target, name, "run", view)?, why))
         }
@@ -582,7 +728,7 @@ fn execute(target: &Target, cmd: &AnalysisCmd) -> Result<Report> {
             let principal = &def.submitters[0];
             let id = match run {
                 Some(id) => Some(*id),
-                None => target.newest(name, principal, None)?,
+                None => target.newest(name, principal)?,
             };
             let mut out = json!({
                 "name": name,
@@ -603,11 +749,9 @@ fn execute(target: &Target, cmd: &AnalysisCmd) -> Result<Report> {
         AnalysisCmd::Results { name } => {
             let (_, settings) = target.settings()?;
             let principal = &definition(&settings, name)?.submitters[0];
-            // One generation is pending at a time, so the newest success is installed.
-            let Some(id) = target.newest(name, principal, Some("succeeded"))? else {
+            let Some(view) = target.installed(name, principal)? else {
                 bail!("{name} has no installed result");
             };
-            let view = target.get(id, principal)?;
             let analysis = &view["analysis"];
             Ok((
                 json!({
@@ -617,7 +761,7 @@ fn execute(target: &Target, cmd: &AnalysisCmd) -> Result<Report> {
                     "commit": analysis["manifest"]["commit"],
                     "checkedCommit": analysis["checkedCommit"],
                     "head": analysis["head"],
-                    "job": target.job(id),
+                    "job": target.job(run_id(&view["id"])?),
                 }),
                 None,
             ))
@@ -799,9 +943,8 @@ mod tests {
 
         // a queued run would be stranded under the old revision
         let plan = PlanArgs::default().plan().unwrap();
-        target(&ds)
-            .submit("facts", LOCAL_PRINCIPAL, &plan, "k")
-            .unwrap();
+        let def = &settings.definitions["facts"];
+        target(&ds).submit("facts", def, &plan, "k", None).unwrap();
         let e = defined(&ds, "facts", &["urn:g"]).unwrap_err();
         assert!(e.to_string().contains("queued"), "{e}");
     }
@@ -894,6 +1037,168 @@ mod tests {
             out["run"]["analysis"]["assessment"]["conclusion"]["value"],
             4
         );
+    }
+
+    #[test]
+    fn a_wait_is_checked_when_the_command_is_parsed() {
+        assert_eq!(wait_seconds("1.5"), Ok(Duration::from_millis(1500)));
+        assert_eq!(wait_seconds("0"), Ok(Duration::ZERO));
+        for bad in ["-1", "NaN", "inf", "1e300", "86401", "soon", ""] {
+            assert!(wait_seconds(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `facts` with its first run evaluated.
+    fn evaluated(ds: &sparkles::Dataset) -> Uuid {
+        ds.update("INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> 1 } }")
+            .unwrap();
+        defined(ds, "facts", &["urn:g"]).unwrap();
+        let (out, why) = execute(&target(ds), &count("facts")).unwrap();
+        assert_eq!(why, None);
+        run_id(&out["run"]["id"]).unwrap()
+    }
+
+    fn facts(ds: &sparkles::Dataset) -> Definition {
+        ds.jobs().settings().unwrap().settings.definitions["facts"].clone()
+    }
+
+    #[test]
+    fn a_replayed_run_leaves_the_pending_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = sparkles::Dataset::open(dir.path()).unwrap();
+        evaluated(&ds);
+        let t = target(&ds);
+        let keyed = AnalysisCmd::Run {
+            name: "facts".into(),
+            plan: PlanArgs::default(),
+            idempotency_key: Some("again".into()),
+            wait: None,
+        };
+        let (first, _) = execute(&t, &keyed).unwrap();
+        let plan = PlanArgs::default().plan().unwrap();
+        let def = facts(&ds);
+        let pending = t.submit("facts", &def, &plan, "pending", None).unwrap();
+        let (replayed, why) = execute(&t, &keyed).unwrap();
+        assert_eq!(why, None);
+        assert_eq!(replayed["run"]["id"], first["run"]["id"]);
+        let state = |id| t.get(id, LOCAL_PRINCIPAL).unwrap()["state"].clone();
+        assert_eq!(state(pending), "queued");
+        // evaluating the requested run leases that run
+        let (view, why) = t.finish("facts", &def, pending, None).unwrap();
+        assert_eq!(
+            (view["id"].as_str(), why),
+            (Some(&*pending.to_string()), None)
+        );
+        assert_eq!(state(pending), "succeeded");
+    }
+
+    #[test]
+    fn a_reconciliation_does_not_replace_a_newer_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = sparkles::Dataset::open(dir.path()).unwrap();
+        let inspected = evaluated(&ds);
+        let t = target(&ds);
+        let def = facts(&ds);
+        // another client evaluates another plan after this one read the newest run
+        let newer = AnalysisCmd::Run {
+            name: "facts".into(),
+            plan: PlanArgs {
+                predicate: Some("urn:q".into()),
+                ..Default::default()
+            },
+            idempotency_key: None,
+            wait: None,
+        };
+        let (newer, _) = execute(&t, &newer).unwrap();
+        let plan = PlanArgs::default().plan().unwrap();
+        let e = t
+            .submit("facts", &def, &plan, "late", Some(inspected))
+            .unwrap_err();
+        assert!(e.to_string().contains("predecessor"), "{e}");
+        let newest = t.newest("facts", LOCAL_PRINCIPAL).unwrap().unwrap();
+        assert_eq!(json!(newest), newer["run"]["id"]);
+
+        // the name now belongs to another kind, which would accept any payload
+        let mut settings = ds.jobs().settings().unwrap().settings;
+        settings
+            .definitions
+            .insert("facts".into(), Definition::quads(vec!["urn:g".into()]));
+        ds.jobs().configure(&settings).unwrap();
+        assert!(t.submit("facts", &def, &plan, "late", None).is_err());
+        let any = Default::default();
+        let runs = ds.jobs().list(&any, &owner(LOCAL_PRINCIPAL).unwrap());
+        assert!(runs.unwrap().iter().all(|r| r.kind == KIND_ANALYSIS));
+    }
+
+    #[test]
+    fn runs_from_before_the_name_was_an_analysis_are_not_its_results() {
+        use sparkles::jobs::Publication;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = sparkles::Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings
+            .definitions
+            .insert("facts".into(), Definition::quads(vec!["urn:g".into()]));
+        jobs.configure(&settings).unwrap();
+        let caller = owner(LOCAL_PRINCIPAL).unwrap();
+        let old = jobs
+            .submit(&Submission::new("facts", json!({}), "old"), &caller)
+            .unwrap()
+            .run;
+        let lease = jobs.claim(&[], &caller).unwrap().unwrap();
+        jobs.publish(
+            old,
+            &lease.token,
+            &Publication::new(Uuid::new_v4()),
+            &caller,
+        )
+        .unwrap();
+        settings.definitions.clear();
+        jobs.configure(&settings).unwrap();
+        defined(&ds, "facts", &["urn:g"]).unwrap();
+        let t = target(&ds);
+        let results = AnalysisCmd::Results {
+            name: "facts".into(),
+        };
+        let status = |run| AnalysisCmd::Status {
+            name: "facts".into(),
+            run,
+        };
+        let e = execute(&t, &results).unwrap_err();
+        assert!(e.to_string().contains("no installed result"), "{e}");
+        assert!(execute(&t, &status(None)).unwrap().0["run"].is_null());
+        let e = execute(&t, &status(Some(old))).unwrap_err();
+        assert!(e.to_string().contains("not a visible analysis"), "{e}");
+
+        // a failed or pending successor leaves the installed result in place
+        let (first, _) = execute(&t, &count("facts")).unwrap();
+        let plan = PlanArgs::default().plan().unwrap();
+        t.submit("facts", &facts(&ds), &plan, "next", None).unwrap();
+        let (out, _) = execute(&t, &results).unwrap();
+        assert_eq!(out["job"]["run"], first["run"]["id"]);
+    }
+
+    /// A server that accepts connections and never answers cannot hold `--wait`.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn a_silent_server_does_not_outlast_the_wait() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let t = Target::Remote {
+            remote: crate::remote::Remote::open(Some(&url), false).unwrap(),
+            dataset: "ds".into(),
+        };
+        let def = Definition::analysis(LOCAL_PRINCIPAL.into(), vec!["urn:g".into()]);
+        let start = Instant::now();
+        let e = t
+            .finish("facts", &def, Uuid::nil(), Some(Duration::from_millis(200)))
+            .unwrap_err();
+        assert!(e.to_string().contains("--wait"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

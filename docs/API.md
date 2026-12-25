@@ -16496,7 +16496,11 @@ dataset reader 13.
 ```
 
 `GET` and `PUT /$/jobs/{ds}/settings` read and record the settings and need `admin` on
-the dataset. A definition's revision is the digest of its canonical JSON. A run keeps the
+the dataset. A `PUT` may carry an `expect` object beside the settings. Its `revision` is
+the `revision` of the response that the new settings were derived from, and its
+`idleAnalysis` names an analysis whose newest requested run must have ended, even when
+that run is private to another administrator. Both are checked under the writer that
+admits submissions, and a mismatch is `409` and changes nothing. A definition's revision is the digest of its canonical JSON. A run keeps the
 revision it was accepted under, with the attempts and retry horizon of that revision, and
 a run whose definition changed or was removed is not claimed until the definition is
 restored or the run is cancelled. An expired lease or a restart still judges such a run
@@ -16535,7 +16539,10 @@ same key with the same payload, checkpoint, input set and retried run answers `2
 the existing run and `replayed: true`, while another request under the key is `409
 idempotency-conflict`. JSON whitespace, member order and the order of the inputs do not
 change the request's digest. A definition that changes between the check of the request
-and the commit is `409`, and nothing is stored.
+and the commit is `409`, and nothing is stored. A submission may also carry
+`expectedRevision`, the definition's revision, and for an analysis
+`expectedPredecessor`, the run that must still be its newest requested run. A new run
+that does not meet them is `409`, and neither is part of the request's digest.
 
 `POST /$/jobs/{ds}/claim` leases the first submitted eligible run of the caller's
 permitted definitions, optionally restricted by `definitions`, and answers its payload,

@@ -28,8 +28,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value as J, json};
 use sparkles::jobs::{
-    Caller, DeliveryReadAccess, Failure, ListFilter, Publication, Settings, State as RunState,
-    Submission,
+    Caller, DeliveryReadAccess, Failure, ListFilter, Publication, Settings, SettingsFence,
+    State as RunState, Submission, SubmissionFence,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -185,6 +185,10 @@ fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> ApiResult<T>
             format!("a job request has format 1, not {f}"),
         ));
     }
+    typed(value, what)
+}
+
+fn typed<T: for<'de> Deserialize<'de>>(value: J, what: &str) -> ApiResult<T> {
     serde_json::from_value(value).map_err(|e| {
         err_code(
             StatusCode::BAD_REQUEST,
@@ -242,15 +246,35 @@ async fn get_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json
     Ok(Json(settings_json(status)))
 }
 
+/// The `expect` member of a settings request. A server that does not know it refuses the
+/// request, so a client never mistakes an unconditional write for a conditional one.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedSettings {
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    idle_analysis: Option<String>,
+}
+
 async fn put_settings(
     State(st): St,
     Path(name): Path<String>,
     AdminBody(bytes): AdminBody,
 ) -> ApiResult<Json<J>> {
     writable(&st)?;
-    let settings: Settings = parse(&bytes, "jobs settings")?;
+    let mut body: J = parse(&bytes, "jobs settings")?;
+    let expected: ExpectedSettings = match body.as_object_mut().and_then(|o| o.remove("expect")) {
+        Some(expect) => typed(expect, "expected jobs settings")?,
+        None => ExpectedSettings::default(),
+    };
+    let fence = SettingsFence {
+        revision: expected.revision,
+        idle_analysis: expected.idle_analysis,
+    };
+    let settings: Settings = typed(body, "jobs settings")?;
     let ds = main_dataset(&st, &name)?;
-    let status = blocking(move || Ok(ds.dataset.jobs().configure(&settings)?)).await?;
+    let status = blocking(move || Ok(ds.dataset.jobs().configure_when(&settings, &fence)?)).await?;
     Ok(Json(settings_json(status)))
 }
 
@@ -269,6 +293,10 @@ struct SubmitRequest {
     inputs: Vec<InputRef>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<String>,
+    #[serde(default)]
+    expected_predecessor: Option<Uuid>,
 }
 
 /// A commit a run reads, by its branch id and sequence number.
@@ -304,6 +332,10 @@ async fn submit(
     let c = caller(&st, &name, &p);
     #[cfg(feature = "ontology")]
     let dataset_name = name.clone();
+    let fence = SubmissionFence {
+        revision: r.expected_revision,
+        predecessor: r.expected_predecessor,
+    };
     let submission = Submission {
         definition: r.definition,
         payload: r.payload,
@@ -325,11 +357,10 @@ async fn submit(
         #[cfg(feature = "ontology")]
         classify::check_submission(&st, &ds, &dataset_name, &submission.definition, &p)?;
         refuse_reserved_definition(&ds.dataset, &submission.definition)?;
-        Ok(ds.dataset.jobs().submit_with_delivery_authority(
-            &submission,
-            &c,
-            has_durable_identity(&p),
-        )?)
+        Ok(ds
+            .dataset
+            .jobs()
+            .submit_when(&submission, &c, has_durable_identity(&p), &fence)?)
     })
     .await?;
     let location = format!("/$/jobs/{name}/{}", s.run);
@@ -1338,6 +1369,81 @@ mod tests {
         configure(&bob);
         check(alice, false).await;
         check(bob, false).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_requests_are_fenced_by_the_store() {
+        use sparkles::jobs::Definition;
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.create("d", crate::state::DbType::Persistent).unwrap();
+        let jobs = ds.dataset.jobs();
+        let me = caller(&st, "d", &Principal::local());
+        let other = Caller::admin(oxrdf::NamedNode::new_unchecked("urn:analyst"));
+        let define = |owner: &Caller, graph: &str| {
+            let mut settings = Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.definitions.insert(
+                "count".into(),
+                Definition::analysis(owner.principal.as_str().into(), vec![graph.into()]),
+            );
+            settings
+        };
+        let put = async |settings: &Settings, expect: J| {
+            let mut body = json!(settings);
+            body["expect"] = expect;
+            let bytes = serde_json::to_vec(&body).unwrap();
+            put_settings(State(st.clone()), Path("d".into()), AdminBody(bytes.into())).await
+        };
+        jobs.configure(&define(&other, "urn:g")).unwrap();
+        let read = jobs.settings().unwrap();
+        let plan = json!({"executor":{"kind":"count"}});
+        let private = jobs
+            .submit(&Submission::new("count", plan.clone(), "private"), &other)
+            .unwrap()
+            .run;
+        // the caller cannot see the run, and its edit is still refused
+        assert!(jobs.get(private, &me).unwrap().is_none());
+        let edited = define(&me, "urn:more");
+        let expect = json!({"revision": read.revision, "idleAnalysis": "count"});
+        let refused = put(&edited, expect.clone()).await;
+        assert!(matches!(refused, Err(e) if e.0 == StatusCode::CONFLICT));
+        assert_eq!(jobs.settings().unwrap(), read);
+        let unknown = put(&edited, json!({"idle": "count"})).await;
+        assert!(matches!(unknown, Err(e) if e.0 == StatusCode::BAD_REQUEST));
+        jobs.cancel(private, &me).unwrap();
+        assert!(put(&edited, expect.clone()).await.is_ok());
+        let stale = put(&edited, expect).await;
+        assert!(matches!(stale, Err(e) if e.0 == StatusCode::CONFLICT));
+
+        let revision = jobs.settings().unwrap().revisions["count"].clone();
+        let post = async |key: &str, revision: &str, predecessor: Uuid| {
+            let body = json!({
+                "definition": "count", "payload": plan, "idempotencyKey": key,
+                "expectedRevision": revision, "expectedPredecessor": predecessor,
+            });
+            let bytes = serde_json::to_vec(&body).unwrap();
+            submit(
+                State(st.clone()),
+                Path("d".into()),
+                Extension(Principal::local()),
+                AdminBody(bytes.into()),
+            )
+            .await
+        };
+        for (revision, predecessor) in [
+            (revision.as_str(), Uuid::new_v4()),
+            ("sha256:other", private),
+        ] {
+            let refused = post("next", revision, predecessor).await;
+            assert!(matches!(refused, Err(e) if e.0 == StatusCode::CONFLICT));
+        }
+        let accepted = post("next", &revision, private).await.ok().unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]

@@ -18431,6 +18431,15 @@
             "description": "A registered definition's name.",
             "type": "string"
           },
+          "expectedPredecessor": {
+            "description": "Only for an analysis. The run that must still be its newest requested run, or a new run is refused with `409`.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedRevision": {
+            "description": "The definition's revision. Refused with `409` when the definition has changed.",
+            "type": "string"
+          },
           "format": {
             "const": 1
           },
@@ -18637,6 +18646,22 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "expect": {
+            "additionalProperties": false,
+            "description": "Only in a request. What must still hold when the settings are recorded, or the request is refused with `409` and changes nothing. A response omits it.",
+            "properties": {
+              "idleAnalysis": {
+                "description": "An analysis whose newest requested run must have ended, whoever owns it.",
+                "type": "string"
+              },
+              "revision": {
+                "description": "The registry revision that the request's settings were derived from.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
           },
           "format": {
             "const": 1

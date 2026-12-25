@@ -127,6 +127,10 @@ fn a_server_evaluates_analyses_and_links_their_jobs() {
     insert("urn:a");
 
     let defined = analysis(dir, &at, &["define", "facts", "--graph", "urn:g"]);
+    // an invalid wait is refused before anything is submitted
+    let bad = [&["analysis", "run", "facts", "--wait", "NaN"][..], &at].concat();
+    expect(dir, &bad, 2);
+    assert!(analysis(dir, &at, &["status", "facts"])["run"].is_null());
     assert_eq!(
         defined["definition"]["submitters"][0],
         "urn:x-sparkles:principal:local"

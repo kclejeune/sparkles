@@ -10331,6 +10331,13 @@ export interface components {
             checkpoint?: string;
             /** @description A registered definition's name. */
             definition: string;
+            /**
+             * Format: uuid
+             * @description Only for an analysis. The run that must still be its newest requested run, or a new run is refused with `409`.
+             */
+            expectedPredecessor?: string;
+            /** @description The definition's revision. Refused with `409` when the definition has changed. */
+            expectedRevision?: string;
             /** @constant */
             format?: 1;
             /** @description Scoped to the dataset, the branch, the caller and the definition revision. */
@@ -10411,6 +10418,13 @@ export interface components {
                 };
             };
             enabled: boolean;
+            /** @description Only in a request. What must still hold when the settings are recorded, or the request is refused with `409` and changes nothing. A response omits it. */
+            expect?: {
+                /** @description An analysis whose newest requested run must have ended, whoever owns it. */
+                idleAnalysis?: string;
+                /** @description The registry revision that the request's settings were derived from. */
+                revision?: number;
+            };
             /** @constant */
             format: 1;
             /** @description The size of the dataset's control state past which a submission is refused with `jobs-overloaded`. It bounds admission only. Default 256 MiB. */

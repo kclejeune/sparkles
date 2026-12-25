@@ -8,7 +8,7 @@ use super::ledger::{self, Ledger, Run, now_ms};
 use super::ops::Staging;
 use super::{
     Caller, Claimed, Definition, DeliveryInput, Failure, Jobs, KIND_ANALYSIS, Publication,
-    Published, Submission, Submitted, canonical_json, digest_hex,
+    Published, Submission, SubmissionFence, Submitted, canonical_json, digest_hex,
 };
 use crate::access::Preparation;
 use crate::history::{At, HistoryOptions};
@@ -298,6 +298,22 @@ pub(super) fn collectible(state: &ControlState, run: &Run) -> Result<Option<Vec<
 }
 
 impl Jobs {
+    /// Refuse while the newest requested run of the analysis `name` has not ended. The
+    /// answer does not depend on who owns the run and does not identify it.
+    pub(super) fn require_idle_analysis(&self, name: &str) -> Result<()> {
+        let state = self.published()?;
+        if let Some(id) = read::<Uuid>(&state, &target(name))?
+            && Ledger::new(&state)
+                .run_header(id)?
+                .is_some_and(|r| !r.state.terminal())
+        {
+            return Err(Error::Conflict(format!(
+                "a run of the analysis {name:?} has not ended; let it end or cancel it first"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn stage_analysis(
         &self,
         t: &mut WriteTxn<'_>,
@@ -336,6 +352,11 @@ impl Jobs {
             }
         } else if st.s.idempotency_key.starts_with("analysis-refresh/") {
             return Err(Error::invalid("reserved analysis refresh key"));
+        }
+        if st.predecessor.is_some_and(|p| requested != Some(p)) {
+            return Err(Error::Conflict(
+                "another run of the analysis was requested since the expected predecessor".into(),
+            ));
         }
         if timing
             .observation_expiry
@@ -866,7 +887,10 @@ impl Jobs {
             &request,
             caller,
             true,
-            Some(&m.job_revision),
+            &SubmissionFence {
+                revision: Some(m.job_revision.clone()),
+                ..Default::default()
+            },
             Some(&m),
             authorize_now,
         )

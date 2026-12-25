@@ -156,6 +156,10 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
             "maxOutputQuads": int() => "The most quads one publication holds. Default 100000.",
             "concurrency": int() => "The most runs of the definition leased at once. Default 1.",
         }).max_props(256) => "The registered definitions by name.",
+        "expect": closed_schema! {
+            "revision": int0() => "The registry revision that the request's settings were derived from.",
+            "idleAnalysis": string() => "An analysis whose newest requested run must have ended, whoever owns it.",
+        } => "Only in a request. What must still hold when the settings are recorded, or the request is refused with `409` and changes nothing. A response omits it.",
     }};
     put_closed! { put, "JobsSettingsStatus", "The settings and the state of the ledger's control keyspace.", a => {
         *"settings": sref("JobsSettings"),
@@ -173,6 +177,8 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
         "checkpoint": string() => "The source checkpoint the run starts from.",
         "inputs": inputs() => "Commits the run reads, pinned by a source hold until the run is terminal.",
         "message": string() => "A message for the submission. A submission makes no commit, so it is not recorded.",
+        "expectedRevision": string() => "The definition's revision. Refused with `409` when the definition has changed.",
+        "expectedPredecessor": id("Only for an analysis. The run that must still be its newest requested run, or a new run is refused with `409`."),
     }};
     put_closed! { put, "JobSubmitted", "The durable receipt of a submission.", a => {
         *"run": id("The run's id."),

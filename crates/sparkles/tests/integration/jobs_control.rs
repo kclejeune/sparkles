@@ -309,6 +309,131 @@ mod analysis {
     }
 
     #[test]
+    fn a_fenced_edit_sees_another_administrators_private_run() {
+        use sparkles::jobs::SettingsFence;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let other = Caller::admin(NamedNode::new_unchecked("urn:other"));
+        let read = jobs.settings().unwrap();
+        let run = jobs
+            .submit_analysis("inventory", &plan(), "private", &owner())
+            .unwrap()
+            .run;
+        // the other administrator sees no run, so only the store can refuse the edit
+        assert!(jobs.list(&Default::default(), &other).unwrap().is_empty());
+        let mut edited = read.settings.clone();
+        edited.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:analyst".into(), vec![G.into(), "urn:more".into()]),
+        );
+        let fence = SettingsFence {
+            revision: Some(read.revision),
+            idle_analysis: Some("inventory".into()),
+        };
+        let refused = |fence: &SettingsFence| {
+            let e = jobs.configure_when(&edited, fence).unwrap_err();
+            assert!(matches!(e, sparkles::Error::Conflict(_)), "{e}");
+            assert!(!e.to_string().contains(&run.to_string()), "{e}");
+            assert_eq!(jobs.settings().unwrap(), read);
+        };
+        refused(&fence);
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        refused(&fence);
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &prepared, &owner())
+            .unwrap();
+        // settings derived from an earlier revision are refused as well
+        refused(&SettingsFence {
+            revision: Some(read.revision + 1),
+            ..fence.clone()
+        });
+        let changed = jobs.configure_when(&edited, &fence).unwrap();
+        assert_eq!(changed.settings, edited);
+        assert!(jobs.configure_when(&read.settings, &fence).is_err());
+    }
+
+    #[test]
+    fn a_fenced_edit_and_a_submission_never_strand_a_run() {
+        use sparkles::jobs::SettingsFence;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        for round in 0..20 {
+            let read = jobs.settings().unwrap();
+            let mut edited = read.settings.clone();
+            edited.definitions.insert(
+                "inventory".into(),
+                Definition::analysis("urn:analyst".into(), vec![G.into(), format!("urn:{round}")]),
+            );
+            let fence = SettingsFence {
+                revision: Some(read.revision),
+                idle_analysis: Some("inventory".into()),
+            };
+            let start = std::sync::Barrier::new(2);
+            let (run, edit) = std::thread::scope(|s| {
+                let submitting = s.spawn(|| {
+                    start.wait();
+                    ds.jobs()
+                        .submit_analysis("inventory", &plan(), &format!("k{round}"), &owner())
+                });
+                start.wait();
+                let edit = jobs.configure_when(&edited, &fence);
+                (submitting.join().unwrap(), edit)
+            });
+            if let Ok(run) = run {
+                let revision = &jobs.settings().unwrap().revisions["inventory"];
+                let view = jobs.get(run.run, &owner()).unwrap().unwrap();
+                assert_eq!(view.revision, *revision, "round {round}: {edit:?}");
+                jobs.cancel(run.run, &owner()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_fenced_submission_follows_only_the_expected_run_and_revision() {
+        use sparkles::jobs::SubmissionFence;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let revision = jobs.settings().unwrap().revisions["inventory"].clone();
+        let submit = |key: &str, revision: &str, predecessor| {
+            let submission =
+                Submission::new("inventory", serde_json::to_value(plan()).unwrap(), key);
+            let fence = SubmissionFence {
+                revision: Some(revision.into()),
+                predecessor,
+            };
+            jobs.submit_when(&submission, &owner(), true, &fence)
+        };
+        // no run was requested yet, so none can be the predecessor
+        assert!(submit("early", &revision, Some(Uuid::new_v4())).is_err());
+        let first = submit("first", &revision, None).unwrap().run;
+        jobs.cancel(first, &owner()).unwrap();
+        let second = submit("second", &revision, Some(first)).unwrap();
+        assert!(!second.replayed);
+        jobs.cancel(second.run, &owner()).unwrap();
+        for (revision, predecessor) in [
+            (revision.as_str(), Some(first)),
+            ("sha256:other", Some(second.run)),
+        ] {
+            let e = submit("late", revision, predecessor).unwrap_err();
+            assert!(matches!(e, sparkles::Error::Conflict(_)), "{e}");
+        }
+        // the refusals released their input holds and a known key still replays
+        assert!(ds.store().source_holds().unwrap().is_empty());
+        assert_eq!(
+            submit("second", &revision, Some(first)).unwrap().run,
+            second.run
+        );
+    }
+
+    #[test]
     fn retry_cannot_transfer_an_analysis_plan_to_a_replacement_definition() {
         let dir = tempfile::tempdir().unwrap();
         let ds = Dataset::open(dir.path()).unwrap();
