@@ -2889,6 +2889,7 @@ impl AppState {
             tasks: self.tasks.clone(),
             id,
             cancel,
+            done: Default::default(),
             ended: false,
             _slot: slot,
             _permit: permit,
@@ -3054,26 +3055,31 @@ fn failure_text(id: &str, e: &anyhow::Error) -> String {
 fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
     // the log event of a failure is written before the list is locked
     let r = r.map_err(|e| (!rooted_in_cancel(&e)).then(|| failure_text(id, &e)));
-    let mut tasks = tasks.lock();
-    if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-        t.finished_at = Some(now());
-        t.progress = Some(1.0);
-        t.phase = None;
-        t.estimated_remaining_ms = None;
-        t.cancellable = false;
-        match r {
-            Ok(msg) => {
-                t.state = task_state::DONE.into();
-                t.message = Some(msg);
-            }
-            Err(None) => {
-                t.state = task_state::CANCELLED.into();
-                t.message = Some("cancelled".into());
-            }
-            Err(Some(message)) => {
-                t.state = task_state::FAILED.into();
-                t.message = Some(message);
-            }
+    if let Some(t) = tasks.lock().iter_mut().find(|t| t.id == id) {
+        end_task(t, r);
+    }
+}
+
+/// Record the end of a task: its message, the text of its failure, or `Err(None)` when it
+/// was cancelled.
+fn end_task(t: &mut Task, r: std::result::Result<String, Option<String>>) {
+    t.finished_at = Some(now());
+    t.progress = Some(1.0);
+    t.phase = None;
+    t.estimated_remaining_ms = None;
+    t.cancellable = false;
+    match r {
+        Ok(msg) => {
+            t.state = task_state::DONE.into();
+            t.message = Some(msg);
+        }
+        Err(None) => {
+            t.state = task_state::CANCELLED.into();
+            t.message = Some("cancelled".into());
+        }
+        Err(Some(message)) => {
+            t.state = task_state::FAILED.into();
+            t.message = Some(message);
         }
     }
 }
@@ -3145,6 +3151,7 @@ pub struct ExportTask {
     tasks: Arc<Mutex<Vec<Task>>>,
     id: String,
     cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     ended: bool,
     _slot: ExportSlot,
     _permit: crate::lifecycle::Permit,
@@ -3160,7 +3167,15 @@ impl ExportTask {
         self.cancel.clone()
     }
 
-    /// Record how the export ended, with its `detail` when it succeeded.
+    /// Set once the export has ended as done, and never for one whose cancellation was
+    /// accepted.
+    pub fn done_flag(&self) -> Arc<AtomicBool> {
+        self.done.clone()
+    }
+
+    /// Record how the export ended, with its `detail` when it succeeded. The lock of the
+    /// task list orders this with cancel requests, so an export whose cancellation was
+    /// accepted ends as cancelled.
     pub fn finish(mut self, result: sparkles::Result<(String, serde_json::Value)>) {
         self.end(result);
     }
@@ -3169,13 +3184,19 @@ impl ExportTask {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
-        let result = result.map(|(message, detail)| {
-            if let Some(t) = self.tasks.lock().iter_mut().find(|t| t.id == self.id) {
+        let (message, detail) = match result {
+            Ok(sent) => sent,
+            Err(e) => return finish(&self.tasks, &self.id, Err(e.into())),
+        };
+        if let Some(t) = self.tasks.lock().iter_mut().find(|t| t.id == self.id) {
+            if self.cancel.load(Ordering::Relaxed) {
+                end_task(t, Err(None));
+            } else {
                 t.detail = Some(detail);
+                self.done.store(true, Ordering::Release);
+                end_task(t, Ok(message));
             }
-            message
-        });
-        finish(&self.tasks, &self.id, result.map_err(Into::into));
+        }
     }
 }
 

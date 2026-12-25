@@ -526,6 +526,28 @@ async fn cancelling_an_export_withdraws_its_queued_archive() {
     assert!(body.is_err(), "the archive was still sent");
 }
 
+/// A shutdown ends an export whose whole archive waits for its reader, small or streamed.
+#[tokio::test]
+async fn a_shutdown_withdraws_an_unread_archive() {
+    for data in [DATA.to_owned(), literals(80)] {
+        let dir = tempfile::tempdir().unwrap();
+        let st = source(dir.path(), &data, |st| {
+            st.stream_idle_timeout = Duration::from_secs(600);
+        });
+        let request = empty_req("GET", "/$/export/prod");
+        let r = router(st.clone()).oneshot(request).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let task = find(&st, EXPORT_TASK).unwrap();
+        assert!(task.active(), "{task:?}");
+        let stop = sparkles_runtime::startup::StopFlag::unset();
+        sparkles_runtime::startup::begin_shutdown(&st, &stop);
+        assert_eq!(ended(&st, &task.id).await.state, "cancelled");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+        assert!(body.is_err(), "the archive was still sent");
+    }
+}
+
 /// An archive small enough for one buffer keeps its task and its slot until it is
 /// delivered, and ends with the task and at the deadline until then.
 #[tokio::test]

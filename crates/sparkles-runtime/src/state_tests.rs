@@ -231,6 +231,34 @@ mod unit_tests {
     }
 
     #[test]
+    fn an_export_whose_cancellation_was_accepted_does_not_end_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let id = uuid::Uuid::new_v4();
+        for cancelled in [false, true] {
+            let export = st.start_export("ds", id, ("main".into(), id)).unwrap();
+            let (task, done) = (export.id().to_owned(), export.done_flag());
+            if cancelled {
+                assert!(matches!(st.cancel_task(&task), Some(Ok(_))));
+            }
+            // the last byte was sent before the export saw the request
+            export.finish(Ok(("sent".into(), serde_json::json!({ "bytes": 1 }))));
+            assert_eq!(done.load(Ordering::Acquire), !cancelled);
+            let tasks = st.tasks.lock();
+            let ended = tasks.iter().find(|t| t.id == task).unwrap();
+            let expected = if cancelled {
+                task_state::CANCELLED
+            } else {
+                task_state::DONE
+            };
+            assert_eq!(ended.state, expected);
+            assert_eq!(ended.detail.is_some(), !cancelled);
+        }
+    }
+
+    #[test]
     fn delete_and_rename_wait_for_a_short_lived_holder() {
         let dir = tempfile::tempdir().unwrap();
         let st =

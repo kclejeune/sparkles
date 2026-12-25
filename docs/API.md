@@ -2107,8 +2107,9 @@ loopback and refuse redirects. The outbound policy and upload size limits apply.
 
 An export is listed on the source server as an `export` task until its last byte
 is sent. Cancelling that task, closing the connection or passing the deadline
-stops it, and the response then ends without the archive's trailer, even if the
-reader has fallen behind. The task belongs to the exported branch, and cancelling
+stops it, and the response then breaks off instead of completing, even if the
+reader has fallen behind. A cancellation that was accepted never leaves the client with a
+complete response. The task belongs to the exported branch, and cancelling
 it needs `admin` on that branch. The deadline is the server's default timeout, or
 the `timeout` query parameter in seconds, capped at `--max-timeout`. It counts from
 the request. The export byte limit applies as well.

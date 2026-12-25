@@ -1101,6 +1101,37 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
 }
 
+/// The body of an archive export. It ends cleanly only for a task that ended as done, so
+/// a client never gets a complete archive from an export whose cancellation was accepted.
+struct ExportBody {
+    inner: axum::body::BodyDataStream,
+    done: Arc<AtomicBool>,
+    /// dropped after `inner`, when the client leaves
+    _cancel: CancelOnDrop,
+}
+
+impl futures_util::Stream for ExportBody {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let item = std::task::ready!(futures_util::Stream::poll_next(
+            std::pin::Pin::new(&mut this.inner),
+            cx
+        ));
+        std::task::Poll::Ready(match item {
+            // the task ends before its body does
+            None if !this.done.load(std::sync::atomic::Ordering::Acquire) => Some(Err(
+                axum::Error::new(std::io::Error::other("the export was cancelled")),
+            )),
+            item => item,
+        })
+    }
+}
+
 /// `GET /$/export/{ds}[?branch=&at=&timeout=]`: stream one snapshot as an archive. The
 /// export is listed as a task until its last byte is sent, so that cancelling the task,
 /// closing the connection or passing the deadline each stop it. It takes one of the
@@ -1146,7 +1177,7 @@ pub(super) async fn export(
             return Ok(refused);
         }
     };
-    let cancel = task.cancel_flag();
+    let (cancel, done) = (task.cancel_flag(), task.done_flag());
     // Dropped with this future or with the response body, whichever the client leaves.
     let guard = sparkles_runtime::obs::CancelOnDrop(cancel.clone());
     let opts = sparkles::store::CloneOptions {
@@ -1191,8 +1222,9 @@ pub(super) async fn export(
         stream::Serialized::Whole { body, .. } => axum::body::Body::from(body),
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => body,
     };
-    let body = axum::body::Body::new(params::CancelBody {
-        inner: body,
+    let body = axum::body::Body::from_stream(ExportBody {
+        inner: body.into_data_stream(),
+        done,
         _cancel: guard,
     });
     let mut response = (
