@@ -758,7 +758,7 @@ async fn proxy_token_owners_follow_their_groups() {
     let dave = |groups: &'static str| [("remote-user", "dave"), ("remote-groups", groups)];
     let w = call_from(
         &s.app,
-        proxy,
+        proxy.clone(),
         "GET",
         "/$/whoami",
         &dave("sparkles,kg-editors"),
@@ -769,14 +769,22 @@ async fn proxy_token_owners_follow_their_groups() {
     let csrf = w["csrfToken"].as_str().unwrap().to_string();
     let mut h = dave("sparkles,kg-editors").to_vec();
     h.push(("x-sparkles-csrf", &csrf));
-    let t = mint_with(&s, proxy, &h).await;
+    let t = mint_with(&s, proxy.clone(), &h).await;
     let write = || async { update_as(&s.app, "wiki", &bearer(&t), INSERT).await.status };
     assert_eq!(write().await, StatusCode::OK);
-    call_from(&s.app, proxy, "GET", "/$/whoami", &dave("sparkles"), "").await;
+    call_from(
+        &s.app,
+        proxy.clone(),
+        "GET",
+        "/$/whoami",
+        &dave("sparkles"),
+        "",
+    )
+    .await;
     assert_eq!(write().await, StatusCode::NOT_FOUND);
     call_from(
         &s.app,
-        proxy,
+        proxy.clone(),
         "GET",
         "/$/whoami",
         &dave("sparkles,kg-editors"),
