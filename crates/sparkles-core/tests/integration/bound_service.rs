@@ -1193,37 +1193,80 @@ fn check_allowed_precedes_key_decode_and_silent_project_is_admitted() {
 /// deduplication / remote result buffers cleanly, even under `SERVICE SILENT`.
 #[test]
 fn memory_budget_refuses_oversized_bound_service_even_when_silent() {
-    let mut remote_nt = String::new();
-    let mut local_nt = String::new();
+    const ROWS: usize = 80;
     let big = "x".repeat(4096);
-    for i in 0..80 {
-        local_nt.push_str(&format!("<urn:big/{i}/{big}> <urn:k> 1 .\n"));
-        remote_nt.push_str(&format!("<urn:big/{i}/{big}> <urn:v> \"{big}\" .\n"));
-    }
-    let remote_store = store_from_nt(&remote_nt);
-    let local_store = store_from_nt(&local_nt);
-    let mock = MockServiceHandler::start(remote_store);
-
-    let pool = QueryPool::new(64 * 1024);
-    let mut opts = service_opts();
-    opts.pool = Some(pool);
-    opts.max_memory_bytes = Some(64 * 1024);
-
-    let q_silent = format!(
-        "SELECT ?s ?v WHERE {{ ?s <urn:k> 1 . SERVICE SILENT <{}> {{ ?s <urn:v> ?v }} }}",
-        mock.url()
-    );
-    let err = match query(local_store.snapshot(), &q_silent, &opts) {
-        Ok(_) => panic!("expected Memory BudgetExceeded"),
-        Err(e) => e,
+    let silent = |mock: &MockServiceHandler| {
+        format!(
+            "SELECT ?s ?v WHERE {{ ?s <urn:k> 1 . SERVICE SILENT <{}> {{ ?s <urn:v> ?v }} }}",
+            mock.url()
+        )
     };
+    // every key fits one bound request
+    let bound_opts = || {
+        let mut opts = service_opts();
+        opts.outbound.service_bulk_size = ROWS;
+        opts.outbound.service_bulk_max = ROWS;
+        opts
+    };
+    let assert_refused = |local: &Store, q: &str| {
+        let mut opts = bound_opts();
+        opts.pool = Some(QueryPool::new(64 * 1024));
+        opts.max_memory_bytes = Some(64 * 1024);
+        let err = match query(local.snapshot(), q, &opts) {
+            Ok(r) => panic!("expected Memory BudgetExceeded, got {} rows", r.len()),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory
+            ),
+            "expected Memory BudgetExceeded, got {err:?}"
+        );
+    };
+
+    // 1. Long local keys exceed the budget in the deduplication buffers, before a request.
+    let local_nt: String = (0..ROWS)
+        .map(|i| format!("<urn:big/{i}/{big}> <urn:k> 1 .\n"))
+        .collect();
+    let mock = MockServiceHandler::start(store_from_nt(""));
+    assert_refused(&store_from_nt(&local_nt), &silent(&mock));
+    assert!(mock.reset().is_empty(), "the keys alone exceed the budget");
+
+    // 2. Short keys fit, and the endpoint's answer is what exceeds the budget. `SILENT`
+    // hides an endpoint's failure and must not turn this refusal into unbound rows.
+    let mut local_nt = String::new();
+    let mut remote_nt = String::new();
+    for i in 0..ROWS {
+        local_nt.push_str(&format!("<urn:k/{i}> <urn:k> 1 .\n"));
+        remote_nt.push_str(&format!("<urn:k/{i}> <urn:v> \"{i}{big}\" .\n"));
+    }
+    let local_store = store_from_nt(&local_nt);
+    let mock = MockServiceHandler::start(store_from_nt(&remote_nt));
+    let q = silent(&mock);
+    // the same query answers every row when memory allows it
+    let rows = query(local_store.snapshot(), &q, &bound_opts()).unwrap();
+    assert_eq!(rows.len(), ROWS);
     assert!(
-        matches!(
-            err,
-            Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory
-        ),
-        "expected Memory BudgetExceeded, got {err:?}"
+        rows.table()
+            .column(1)
+            .unwrap()
+            .iter()
+            .all(|v| !v.is_undef())
     );
+    mock.reset();
+    assert_refused(&local_store, &q);
+    let requests = mock.reset();
+    assert_eq!(requests.len(), 1, "the refusal must come from the answer");
+    assert!(requests[0].query.contains("VALUES"), "{requests:?}");
+    assert_eq!(requests[0].rows_returned, ROWS);
+    // and an endpoint failure under the same budget is still hidden
+    mock.set_fail_always(true);
+    let mut opts = bound_opts();
+    opts.max_memory_bytes = Some(64 * 1024);
+    let rows = query(local_store.snapshot(), &q, &opts).unwrap();
+    assert_eq!(rows.len(), ROWS);
+    assert!(rows.table().column(1).unwrap().iter().all(|v| v.is_undef()));
 }
 
 /// In-process `LocalEndpoints` federation works identically with bound joins.
