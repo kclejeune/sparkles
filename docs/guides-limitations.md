@@ -70,7 +70,7 @@ This page consolidates the current technical and operational boundaries across a
 ## Libraries, server and operations
 
 - In the Rust HTTP client, untyped admin routes covering change feeds, clones, merges, search, reasoning, validation, and settings use `call_json`, and callers pace rate limits themselves.
-- Server release workflows target seven Linux (glibc and static musl), macOS, and Windows targets with bundled Mozilla root CA fallback; JVM musl, PyPy, free-threaded CPython, and WebAssembly database builds remain unavailable.
+- Server release workflows target six Linux (glibc and static musl), Apple silicon macOS, and Windows targets with bundled Mozilla root CA fallback; JVM musl, PyPy, free-threaded CPython, and WebAssembly database builds remain unavailable.
 - Python mappings support cancellation and timeouts, and `sparkles.aio` covers all 26 `Dataset` handles plus bulk loads, patches, clones, and backups.
 - The JVM binding runs Java functions in ARQ, failed algorithm write-backs can leave partial batches, and stored queries omit list parameters.
 - Python, Node.js, and JVM bindings expose views, live queries, stored updates, kept-classification selectors, durable job read/submit/cancel controls, and query-time reasoning settings; binding worker lease operations and parameterized plan reuse remain open.

@@ -48,7 +48,6 @@ jobs:
           - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, runtime: alpine}
           - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, runtime: alpine}
           - {target: aarch64-apple-darwin, runner: macos-15, runtime: native}
-          - {target: x86_64-apple-darwin, runner: macos-15-intel, runtime: native}
           - {target: x86_64-pc-windows-msvc, runner: windows-2025, runtime: native}
     env:
       GH_TOKEN: ${{ github.token }}

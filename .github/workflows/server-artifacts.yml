@@ -15,7 +15,7 @@ on:
         default: true
   push:
     branches: [main]
-    # Only the files that decide how the server is packaged. Seven targets take about 16
+    # Only the files that decide how the server is packaged. Six targets take about 13
     # runner-hours, so engine, UI and dependency changes wait for the daily run, and a
     # release tag always builds every target. docs/openapi.json is left out because it
     # changes with the engine, and sparkles-openapi's spec_parity test checks it in ci.yml.
@@ -205,7 +205,6 @@ jobs:
       matrix:
         include:
           - {target: aarch64-apple-darwin, runner: macos-15}
-          - {target: x86_64-apple-darwin, runner: macos-15-intel}
           - {target: x86_64-pc-windows-msvc, runner: windows-2025}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
@@ -230,18 +229,7 @@ jobs:
         with: {python-version: '3.13'}
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: {cache: false, rustflags: ''}
-      # Boxington publishes Apple silicon archives only. Bootstrap the same
-      # pinned tool from crates.io before building the Intel server with mbx.
-      - if: matrix.runner == 'macos-15-intel'
-        run: |
-          cargo install --locked --version '=1.29.1' mbx
-          mbx setup --yes
-          shim="$HOME/.local/share/mbx/bin"
-          if [[ ! -x "$shim/cargo" ]]; then shim="$HOME/Library/Application Support/mbx/bin"; fi
-          test -x "$shim/cargo"
-          echo "$shim" >> "$GITHUB_PATH"
       - uses: jdx/mr-boxington-action@v1.7.3
-        if: matrix.runner != 'macos-15-intel'
         with:
           backend: local
           version: 1.29.1

@@ -69,8 +69,8 @@ The release machinery that exists is partial:
   user can verify, and the registries' own signing (PyPI attestations, npm provenance,
   Maven Central's PGP signatures) is used where it exists.
 * The platform matrix covers Linux (glibc and musl, x86_64 and arm64), macOS (arm64 and
-  x86_64) and Windows x86_64 for the server and every binding, with PyPy and
-  free-threaded CPython wheels.
+  x86_64) and Windows x86_64 for every binding, with PyPy and free-threaded CPython
+  wheels. The server covers the same platforms except macOS x86_64.
 * Each on-disk file kind has a version that its reader checks. A release opens the
   databases of the releases inside a stated window, either directly or after an
   in-place upgrade, and tests prove it against fixtures written by those releases.
@@ -181,7 +181,6 @@ offline. A database outside the window gets the same refusal with `sparkles dump
 | `x86_64-unknown-linux-musl` | `ubuntu-24.04`, Alpine container | static |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm`, Alpine container | static |
 | `aarch64-apple-darwin` | `macos-15` | macOS 11 or later |
-| `x86_64-apple-darwin` | `macos-15-intel` | macOS 11 or later (Phase 2) |
 | `x86_64-pc-windows-msvc` | `windows-2025` | Phase 2 |
 
 The glibc builds use the manylinux 2.28 image that the Python wheels already use, so the
@@ -456,7 +455,7 @@ triples, run a SELECT and an ASK, check the answers, and for the server, check
 
 | Artifact | Runners or images |
 |---|---|
-| Server tarball | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `macos-15-intel`, `windows-2025`; containers `debian:11`, `rockylinux:8`, `alpine:3` for the musl build. The script also runs `sha256sum --check` and `gh attestation verify`. |
+| Server tarball | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2025`; containers `debian:11`, `rockylinux:8`, `alpine:3` for the musl build. The script also runs `sha256sum --check` and `gh attestation verify`. |
 | Image | `docker run` on amd64 and arm64 runners, waiting for the health check to report healthy; the `-ocr` image converts a one-page PDF |
 | Helm chart | `scripts/helm-smoke.sh` against a kind cluster with the published chart and image |
 | PyPI | `pip install sparkles-rdf==X.Y.Z` with CPython 3.10 and 3.14 on each OS, 3.14t, PyPy 3.11, and `python:3.13-alpine` |
@@ -507,8 +506,8 @@ attestations, images on GHCR, the Helm chart as an OCI artifact, crates.io publi
 `--version` build info, the smoke workflow for what exists, and switching on the three
 publish variables for the first release.
 
-**Phase 2 (M–L).** Windows CI for the workspace, then Windows and Intel macOS for the
-server and every binding, musl JVM natives, PyPy and free-threaded wheels.
+**Phase 2 (M–L).** Windows CI for the workspace, then Windows for the server
+and Windows and Intel macOS for every binding, musl JVM natives, PyPy and free-threaded wheels.
 
 **Phase 3 (M).** Version markers on `wal.log`, `config.json` and the settings files,
 `formats.rs`, `writtenBy`, readable sets for the index format, `sparkles migrate`,
@@ -664,7 +663,10 @@ acceptance is hosted publication and verification of public installs.
 
 ### Server distributions and provenance
 
-Item 59 adds the seven server targets in section 3.1 to the candidate workflow.
+Item 59 adds the six server targets in section 3.1 to the candidate workflow.
+The matrix first included Intel macOS as a seventh target. It was removed because the
+server does not support that platform and its build held a scarce runner for over three
+hours. The language bindings still build for Intel macOS when a release is tagged.
 Each distribution includes the production UI, formatter Wasm, generated documentation,
 notices and an unsigned build record. The collector checks the source identity,
 platform, executable, debug symbols and checksums before signing. GNU binaries must
