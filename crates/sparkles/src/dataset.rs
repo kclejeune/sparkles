@@ -822,7 +822,18 @@ impl Dataset {
                 .or_else(|| store.root().map(|r| r.display().to_string()))
                 .unwrap_or_else(|| "(memory)".into())
         };
-        let queries = Arc::new(crate::stored::Catalog::open_or_broken(store.root()));
+        // a new in-memory clone brings its source's validation and stored queries
+        let cloned = match &store {
+            StoreHandle::Own(s) => s.take_cloned_settings(),
+            StoreHandle::Branch(_) => Vec::new(),
+        };
+        let queries = cloned
+            .iter()
+            .find(|(name, _)| name == crate::stored::FILE)
+            // the clone was refused if these bytes do not parse
+            .and_then(|(_, bytes)| crate::stored::Catalog::from_settings(bytes).ok())
+            .unwrap_or_else(|| crate::stored::Catalog::open_or_broken(store.root()));
+        let queries = Arc::new(queries);
         if let Some(e) = queries.broken() {
             tracing::error!(
                 "stored queries of {}: {e}; they cannot be changed until it is fixed",
@@ -834,8 +845,14 @@ impl Dataset {
         if let StoreHandle::Own(s) = &store {
             crate::gate::merge::install_with_catalog(s, queries.clone());
         }
-        let (validation, guard_error) = match crate::write_guard::install(&store) {
-            Ok(g) => (g, None),
+        let installed = match store.root() {
+            Some(_) => crate::write_guard::install(&store),
+            None => crate::write_guard::install_cloned(&store, &cloned),
+        };
+        let (validation, guard_error) = match installed {
+            Ok(Some(g)) => (Some(g), None),
+            // a clone of an in-memory dataset whose own guard is missing
+            Ok(None) => (None, store.guard_missing_reason()),
             Err(e) => {
                 let why = e.to_string();
                 tracing::error!(

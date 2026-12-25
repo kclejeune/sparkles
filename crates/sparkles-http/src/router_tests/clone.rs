@@ -718,3 +718,78 @@ async fn archive_publication_and_task_cancellation_are_exclusive() {
         assert_eq!(dir.path().join("databases/copy").exists(), !cancel_first);
     }
 }
+
+/// A `type=mem` clone validates its writes and runs the stored queries of its source, and a
+/// change of either dataset's settings stays there.
+#[cfg(all(feature = "shacl", feature = "shex"))]
+#[tokio::test]
+async fn memory_clones_validate_writes_and_run_stored_queries() {
+    let guards = [
+        json!({ "mode": "reject", "shapes": { "inline":
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . \
+             <urn:S> a sh:NodeShape ; sh:targetClass <urn:P> ; \
+             sh:property [ sh:path <urn:name> ; sh:minCount 1 ] ." } }),
+        json!({ "language": "shex", "mode": "reject",
+            "schema": { "inline": "<urn:S> { <urn:name> . }", "format": "shexc" },
+            "shapeMap": "{FOCUS a <urn:P>}@<urn:S>" }),
+    ];
+    for guard in guards {
+        let dir = tempfile::tempdir().unwrap();
+        let st = prod(dir.path());
+        let app = router(st.clone());
+        let put = async |uri: &str, body: J| {
+            let req = Request::put(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let r = send(&app, req).await;
+            assert!(r.status.is_success(), "{uri}: {}", r.text());
+        };
+        let update = async |ds: &str, text: &str| {
+            let req = Request::post(format!("/{ds}/update"))
+                .header(header::CONTENT_TYPE, "application/sparql-update")
+                .body(Body::from(text.to_owned()))
+                .unwrap();
+            send(&app, req).await.status
+        };
+        let people = async |ds: &str| {
+            let r = get_uri(&app, &format!("/{ds}/queries/people")).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            r.json()["results"]["bindings"].as_array().unwrap().len()
+        };
+        put("/$/validation/prod", guard).await;
+        put(
+            "/$/queries/prod/people",
+            json!({ "query": "SELECT ?s { ?s a <urn:P> }" }),
+        )
+        .await;
+        let head = st.get("prod").unwrap().store.head_commit().seq;
+
+        let (r, _) = post(&app, "/$/datasets/prod/clone?name=scratch&type=mem").await;
+        let t = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
+        assert_eq!(t.state, "done", "{t:?}");
+
+        let config = async |ds: &str| {
+            get_uri(&app, &format!("/$/validation/{ds}")).await.json()["config"].clone()
+        };
+        assert!(config("scratch").await.is_object());
+        let refused = update("scratch", "INSERT DATA { <urn:bad> a <urn:P> }").await;
+        assert_eq!(refused, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(people("scratch").await, 0);
+        let good = "INSERT DATA { <urn:a> a <urn:P> ; <urn:name> \"a\" }";
+        assert_eq!(update("scratch", good).await, StatusCode::OK);
+        assert_eq!((people("scratch").await, people("prod").await), (1, 0));
+
+        // the clone's settings are its own
+        let r = send(&app, empty_req("DELETE", "/$/validation/scratch")).await;
+        assert!(r.status.is_success(), "{}", r.text());
+        let r = send(&app, empty_req("DELETE", "/$/queries/scratch/people")).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+        let bad = "INSERT DATA { <urn:bad> a <urn:P> }";
+        assert_eq!(update("scratch", bad).await, StatusCode::OK);
+        assert!(config("prod").await.is_object());
+        assert_eq!(people("prod").await, 0);
+        assert_eq!(st.get("prod").unwrap().store.head_commit().seq, head);
+        assert_eq!(update("prod", bad).await, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}

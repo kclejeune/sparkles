@@ -1089,7 +1089,7 @@ protections (`428`).
   paused `view.json` of format 2 that older releases refuse, until a rebuild resumes it,
   writes format 1 again, and its principal and stored query resolve again. A definition
   is at most 1 MiB. Checkpoints are not carried, and a resumed view is built from the
-  data. In-memory clones carry no views, which item 401 tracks.
+  data. In-memory clones carry the definitions paused too.
 - PUT starts a `view-build` task that waits for the first evaluation on the worker,
   rather than running the evaluation in the task.
 

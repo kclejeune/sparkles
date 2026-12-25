@@ -1072,6 +1072,22 @@ struct FileDoc {
 }
 
 impl FileDoc {
+    /// The document of the bytes of a [`FILE`].
+    fn parse(bytes: &[u8]) -> Result<FileDoc> {
+        let v: Value =
+            serde_json::from_slice(bytes).map_err(|e| invalid(format!("{FILE}: {e}")))?;
+        // a newer format is Unsupported, a malformed file is not
+        crate::formats::check_settings(FILE, &v)?;
+        let mut doc: FileDoc =
+            serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?;
+        doc.place_private();
+        Ok(doc)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queries.is_empty() && self.private.values().all(BTreeMap::is_empty)
+    }
+
     /// Remove and return the entry `name` of `slot`.
     fn take(&mut self, name: &str, slot: &Slot) -> Option<Entry> {
         match slot {
@@ -1207,16 +1223,7 @@ impl Catalog {
     pub fn open(root: Option<&Path>) -> Result<Catalog> {
         let doc = match root {
             Some(r) => match std::fs::read(r.join(FILE)) {
-                Ok(b) => {
-                    let v: serde_json::Value =
-                        serde_json::from_slice(&b).map_err(|e| invalid(format!("{FILE}: {e}")))?;
-                    // a newer format is Unsupported, a malformed file is not
-                    crate::formats::check_settings(FILE, &v)?;
-                    let mut doc: FileDoc =
-                        serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?;
-                    doc.place_private();
-                    doc
-                }
+                Ok(b) => FileDoc::parse(&b)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
                     format: FORMAT,
                     ..Default::default()
@@ -1233,6 +1240,27 @@ impl Catalog {
             doc: RwLock::new(doc),
             broken: None,
         })
+    }
+
+    /// The in-memory catalog of the bytes of a [`FILE`], with every version it keeps. It
+    /// is independent of the catalog the bytes came from.
+    pub fn from_settings(bytes: &[u8]) -> Result<Catalog> {
+        Ok(Catalog {
+            root: None,
+            doc: RwLock::new(FileDoc::parse(bytes)?),
+            broken: None,
+        })
+    }
+
+    /// The bytes of this catalog's [`FILE`], or `None` when it has no queries. They hold
+    /// the private queries too, so they are only for a copy of the whole dataset.
+    pub fn settings_bytes(&self) -> Result<Option<Vec<u8>>> {
+        self.writable()?;
+        let doc = self.doc.read();
+        if doc.is_empty() {
+            return Ok(None);
+        }
+        crate::formats::settings_to_vec(FILE, &*doc).map(Some)
     }
 
     /// [`Catalog::open`], or, when the file cannot be read, an empty catalog that refuses
@@ -1260,15 +1288,7 @@ impl Catalog {
             return Ok(());
         };
         let doc = match std::fs::read(root.join(FILE)) {
-            Ok(b) => {
-                let v: serde_json::Value =
-                    serde_json::from_slice(&b).map_err(|e| invalid(format!("{FILE}: {e}")))?;
-                crate::formats::check_settings(FILE, &v)?;
-                let mut doc: FileDoc =
-                    serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?;
-                doc.place_private();
-                doc
-            }
+            Ok(b) => FileDoc::parse(&b)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
                 format: FORMAT,
                 ..Default::default()
@@ -1352,7 +1372,7 @@ impl Catalog {
             return Ok(());
         };
         let path = root.join(FILE);
-        if doc.queries.is_empty() && doc.private.values().all(BTreeMap::is_empty) {
+        if doc.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),

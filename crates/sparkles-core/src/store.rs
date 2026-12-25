@@ -9982,6 +9982,11 @@ impl Store {
         *self.guard_missing_reason.write() = reason;
     }
 
+    /// Why the guard this dataset requires could not be installed, if it could not.
+    pub fn guard_missing_reason(&self) -> Option<String> {
+        self.guard_missing_reason.read().clone()
+    }
+
     /// Mark whether this dataset requires a guard (set with its configuration).
     pub fn set_guard_required(&self, required: bool) {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());

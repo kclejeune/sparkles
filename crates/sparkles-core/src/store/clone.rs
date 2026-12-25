@@ -151,6 +151,8 @@ struct Capture {
     files: Option<(PathBuf, LeaseGuard)>,
     /// the managed definitions current when the snapshot was taken
     definitions: Vec<super::DefinitionFile>,
+    /// the write-time validation and stored query files at that time
+    settings: super::definitions::ClonedSettings,
     /// the managed-graph registry's files (see [`crate::managed`]) at that time
     managed: Vec<(&'static str, Vec<u8>)>,
     /// captured configuration-history state and source provenance, when activated
@@ -348,16 +350,18 @@ impl Store {
             write_atomic(&dir.join(file), &cfg)?;
         }
         // write-time validation stays configured (the clone judges its first write in
-        // full), and the stored queries, the named projections and the GraphQL configuration come
-        // along
+        // full), and the stored queries, the named projections and the GraphQL
+        // configuration come along
+        for (f, bytes) in &cap.settings {
+            write_atomic(&dir.join(f), bytes)?;
+        }
         if let Some(root) = &self.root {
-            for f in crate::guard::config::FILES.iter().chain([
-                &crate::stored::FILE,
-                &crate::stored_mappings::FILE,
-                &crate::algo::catalog::FILE,
-                &"graphql.json",
-                &"gate.json",
-            ]) {
+            for f in [
+                crate::stored_mappings::FILE,
+                crate::algo::catalog::FILE,
+                "graphql.json",
+                "gate.json",
+            ] {
                 match std::fs::read(root.join(f)) {
                     Ok(b) => write_atomic(&dir.join(f), &b)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -436,8 +440,11 @@ impl Store {
     /// `store_opts`. Its base is a generation in a temporary directory, as an
     /// in-memory store's is after a bulk load, which the store removes when it is
     /// dropped. The full-text, spatial and vector indexes are configured as in this
-    /// store and built again; write-time validation and stored queries are not
-    /// carried over. A clone over `store_opts.max_memory_bytes` fails with `507`.
+    /// store and built again. The write-time validation and the stored queries of a
+    /// persistent store come along for the dataset that adopts the clone. Until then a
+    /// clone that requires validation refuses writes. An in-memory store keeps neither
+    /// itself, so its dataset passes them on.
+    /// A clone over `store_opts.max_memory_bytes` fails with `507`.
     pub fn clone_to_memory(
         &self,
         opts: &CloneOptions,
@@ -593,6 +600,7 @@ impl Store {
         report(opts, 0.95, "configuring indexes");
         store.copy_memory_requests(&cap.definitions)?;
         store.seed_cloned_views(&cap.definitions)?;
+        store.seed_cloned_settings(cap.settings)?;
         self.configure_indexes(&store)?;
         report(opts, 1.0, "done");
         let report = CloneReport {
@@ -609,6 +617,26 @@ impl Store {
             rebuild_reason: built.reason,
         };
         Ok((store, report))
+    }
+
+    /// The write-time validation and stored query files of this store's directory. An
+    /// in-memory store has none: its dataset holds them.
+    fn clone_settings(&self) -> Result<super::definitions::ClonedSettings> {
+        let Some(root) = &self.root else {
+            return Ok(Vec::new());
+        };
+        let mut files = Vec::new();
+        for f in crate::guard::config::FILES
+            .into_iter()
+            .chain([crate::stored::FILE])
+        {
+            match std::fs::read(root.join(f)) {
+                Ok(b) => files.push((f.to_string(), b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(files)
     }
 
     /// The time of a clone's root commit: the store's clock, never before the commit
@@ -668,7 +696,17 @@ impl Store {
             local_commit: Option<super::managed_history::Bytes>,
             local_meta: Option<super::managed_history::Bytes>,
         }
-        let (snap, source_cut, sources, next_bnode, lease, definitions, managed, locked_activated) = {
+        let (
+            snap,
+            source_cut,
+            sources,
+            next_bnode,
+            lease,
+            definitions,
+            settings,
+            managed,
+            locked_activated,
+        ) = {
             let w = self.lock_writer(&write_opts)?;
             let snap = self.snapshot();
             let source_cut = match &opts.at {
@@ -693,6 +731,9 @@ impl Store {
                             .is_ok_and(|r| allowed.get(&r.id) == Some(&r.revision))
                 });
             }
+            // the lock also keeps a configuration together with the shapes or schema it
+            // names
+            let settings = self.clone_settings()?;
             let (managed, locked_activated) = if self.configuration_activated() {
                 let state = self.managed_state_shared();
                 let is_installed = matches!(
@@ -792,6 +833,7 @@ impl Store {
                 w.next_bnode,
                 lease,
                 definitions,
+                settings,
                 managed,
                 locked_activated,
             )
@@ -1033,6 +1075,7 @@ impl Store {
             prefixes: self.prefixes(),
             files,
             definitions,
+            settings,
             managed,
             activated,
         }))

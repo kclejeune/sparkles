@@ -50,6 +50,8 @@ mod mapping_native_control;
 mod mapping_stored_control;
 #[cfg(all(feature = "shacl", feature = "shex"))]
 mod memory_branches;
+#[cfg(all(feature = "shacl", feature = "shex"))]
+mod memory_clone_settings;
 #[cfg(feature = "ontology")]
 mod ontology_file;
 #[cfg(feature = "ontology")]

@@ -226,13 +226,13 @@
   cross-platform binding workflows for Linux, macOS and Windows on x64 and arm64.
 - **Server, SERVICE, cloning, history, previews and tabular imports (`F2` Part 2).**
   Added the `SERVICE` cache admin route, host-scoped Prometheus metrics and
-  `imports=fetch` cancellation, preserved paused views in in-memory clones, added local
-  `load`/`patch`/`infer` previews and general `If-Match` commit preconditions for SPARQL
-  Update, added remote branch relinking and archive clone transfers, ran
-  `GET /$/export/{ds}` as a cancellable `export` task that takes a `timeout` and shares a
-  remote clone's deadline, made archive uploads cancellable, restored snapshot
-  text indexes from history-enabled backups, and added CSVW `strict` and `warn` error
-  modes.
+  `imports=fetch` cancellation, preserved paused views, write-time validation and stored
+  queries in in-memory clones, added local `load`/`patch`/`infer` previews and general
+  `If-Match` commit preconditions for SPARQL Update, added remote branch relinking and
+  archive clone transfers, ran `GET /$/export/{ds}` as a cancellable `export` task that
+  takes a `timeout` and shares a remote clone's deadline, made archive uploads
+  cancellable, restored snapshot text indexes from history-enabled backups, and added CSVW
+  `strict` and `warn` error modes.
 - **Graphalytics reference harness and `algo:` completion (`8`).** Extended the
   Graphalytics reference adapter and native runner to CDLP, LCC and weighted SSSP, so all
   six algorithms are compared through `SERVICE algo:` on both example graphs, and added

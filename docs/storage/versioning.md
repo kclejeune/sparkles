@@ -120,7 +120,8 @@ renames and deletions and records merge intents for crash recovery.
 ![Merge preview showing two conflicts](../images/merge.png)
 
 Local clones carry their views paused with reason `cloned`, including clones in
-memory. For [archive transfer](../API.md#archive-transfer), the source and
+memory. An in-memory clone also validates its writes and runs stored queries as its
+source did when it was copied. For [archive transfer](../API.md#archive-transfer), the source and
 destination can be on separate hosts. Both servers list a transfer as a task, share
 its deadline and stop it when either side cancels or disconnects.
 

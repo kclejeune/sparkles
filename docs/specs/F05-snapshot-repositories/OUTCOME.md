@@ -446,8 +446,8 @@ A persistent clone captures the definitions under the same writer lock as its sn
 It reads them before it takes the history lease of a shared generation, so a capture
 that fails leaves no lease behind. It writes them paused and syncs the files and their
 directories before it publishes `CURRENT`. `BackupCapture::write_to` syncs them the same
-way. A clone of a past state carries the current definitions. In-memory clones carry no
-view definitions, as they carry no stored queries, and roadmap item 401 tracks them.
+way. A clone of a past state carries the current definitions. In-memory clones carry the
+view definitions paused, together with the stored queries that they name.
 
 #### Remaining scope and tests
 

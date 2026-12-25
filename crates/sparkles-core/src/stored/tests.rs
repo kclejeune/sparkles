@@ -1388,3 +1388,38 @@ fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
         assert_eq!(bound.initial, vec![("v".to_string(), expected)]);
     }
 }
+
+/// A copy of a catalog's file is a catalog of its own, with every version and owner.
+#[test]
+fn settings_bytes_copy_a_catalog() {
+    let empty = Catalog::open(None).unwrap();
+    assert!(empty.settings_bytes().unwrap().is_none());
+    let source = Catalog::open(None).unwrap();
+    for q in ["ASK {}", "ASK { ?s ?p ?o }"] {
+        source
+            .put("q", def(q, json!({})), Change::default(), Viewer::TRUSTED)
+            .unwrap();
+    }
+    let mine = json!({"query": "ASK {}", "visibility": "private", "owner": "ann"});
+    source
+        .put(
+            "mine",
+            serde_json::from_value(mine).unwrap(),
+            Change::default(),
+            Viewer::TRUSTED.with_owner(Some("ann")),
+        )
+        .unwrap();
+    let bytes = source.settings_bytes().unwrap().unwrap();
+    let copy = Catalog::from_settings(&bytes).unwrap();
+    assert_eq!(copy.versions("q").unwrap().len(), 2);
+    assert!(copy.get("mine", None).is_none());
+    assert!(
+        copy.get_visible("mine", None, Viewer::user("ann"))
+            .is_some()
+    );
+    assert!(copy.delete("q", None, Viewer::TRUSTED).unwrap());
+    assert!(source.get("q", None).is_some());
+    // nothing reads a file that this build does not know
+    assert!(Catalog::from_settings(b"{}").is_err());
+    assert!(Catalog::from_settings(br#"{"format":99,"queries":{}}"#).is_err());
+}

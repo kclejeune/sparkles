@@ -398,6 +398,64 @@ fn in_memory_clones() {
     assert!(matches!(e, Error::StorageFull(_)), "{e}");
 }
 
+/// Both kinds of clone take the validation and stored query files that were current with
+/// the snapshot. A memory clone that needs validation refuses writes until a dataset adopts
+/// it.
+#[test]
+fn clones_take_the_settings_of_the_captured_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    let src = source(&root);
+    let config = crate::guard::config::CONFIG_FILE;
+    let first: [(&str, &[u8]); 2] = [
+        (config, br#"{"mode":"reject"}"#),
+        (crate::stored::FILE, br#"{"format":1,"queries":{}}"#),
+    ];
+    for (file, bytes) in first {
+        std::fs::write(root.join(file), bytes).unwrap();
+    }
+    let change = root.clone();
+    src.set_failpoint(
+        "clone-captured",
+        Some(Arc::new(move |_| {
+            std::fs::write(change.join(config), br#"{"mode":"off"}"#).unwrap();
+            let _ = std::fs::remove_file(change.join(crate::stored::FILE));
+        })),
+    );
+    let (m, _) = src
+        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
+        .unwrap();
+    assert!(m.guard_required());
+    let e = update(
+        &m,
+        "INSERT DATA { <urn:n> <urn:p> 1 }",
+        &QueryOptions::default(),
+    );
+    assert!(matches!(e, Err(Error::GuardMissing(_))));
+    let taken = m.take_cloned_settings();
+    let taken: Vec<(&str, &[u8])> = taken.iter().map(|(f, b)| (f.as_str(), &b[..])).collect();
+    assert_eq!(taken, first);
+    assert!(m.take_cloned_settings().is_empty(), "adopted once");
+
+    for (file, bytes) in first {
+        std::fs::write(root.join(file), bytes).unwrap();
+    }
+    let out = dir.path().join("dst");
+    src.clone_to(&out, &CloneOptions::default()).unwrap();
+    src.set_failpoint("clone-captured", None);
+    for (file, bytes) in first {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), bytes, "{file}");
+    }
+
+    // validation that is off asks for no guard
+    std::fs::write(root.join(config), br#"{"mode":"off"}"#).unwrap();
+    let (m, _) = src
+        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
+        .unwrap();
+    assert!(!m.guard_required());
+    upd(&m, "INSERT DATA { <urn:n> <urn:p> 1 }");
+}
+
 #[test]
 fn a_cancelled_file_clone_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();

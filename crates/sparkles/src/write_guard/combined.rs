@@ -330,8 +330,12 @@ fn prepare(
 }
 
 pub(super) fn validate_dir(dir: &std::path::Path, snap: &Arc<Snapshot>) -> Result<WriteGuard> {
-    let bytes = std::fs::read(dir.join(CONFIG_FILE))?;
-    let configs = parse_configs(serde_json::from_slice(&bytes).map_err(invalid)?)?;
+    prepare_copy(&std::fs::read(dir.join(CONFIG_FILE))?, snap)
+}
+
+/// The guards of a stored configuration, which embeds its shapes and schema, on `snap`.
+pub(super) fn prepare_copy(config: &[u8], snap: &Arc<Snapshot>) -> Result<WriteGuard> {
+    let configs = parse_configs(serde_json::from_slice(config).map_err(invalid)?)?;
     let (guard, _) = prepare(configs, snap, &sparkles_shex::NoImports, false)?;
     Ok(guard)
 }
@@ -339,13 +343,9 @@ pub(super) fn validate_dir(dir: &std::path::Path, snap: &Arc<Snapshot>) -> Resul
 pub(super) fn install(store: &Store) -> Result<WriteGuard> {
     let root = store.root().expect("persistent validation installation");
     let txn = store.guard_config_writer()?;
-    let bytes = std::fs::read(root.join(CONFIG_FILE))?;
-    let configs = parse_configs(serde_json::from_slice(&bytes).map_err(invalid)?)?;
-    let (guard, _) = prepare(
-        configs,
+    let guard = prepare_copy(
+        &std::fs::read(root.join(CONFIG_FILE))?,
         &Arc::new(txn.view()),
-        &sparkles_shex::NoImports,
-        false,
     )?;
     guard.attach(store);
     Ok(guard)

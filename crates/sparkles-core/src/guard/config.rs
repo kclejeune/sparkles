@@ -52,8 +52,19 @@ pub fn config_language(root: &Path) -> Result<Option<GuardLanguage>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let j: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| Error::Invalid(format!("{CONFIG_FILE}: {e}")))?;
+    language_of(&bytes).map(Some)
+}
+
+/// Whether the bytes of a `validation.json` turn validation off. A file that does not
+/// parse does not.
+pub fn is_off(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|j| j["mode"] == "off")
+}
+
+/// [`config_language`] of the bytes of a `validation.json`.
+pub fn language_of(bytes: &[u8]) -> Result<GuardLanguage> {
+    let j: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| Error::Invalid(format!("{CONFIG_FILE}: {e}")))?;
     // a version newer than this build writes is refused as unsupported
     crate::formats::check_settings(CONFIG_FILE, &j)?;
     if j.get("guards").is_some() {
@@ -64,12 +75,12 @@ pub fn config_language(root: &Path) -> Result<Option<GuardLanguage>> {
                 "validation.json: guards requires format 4 and no top-level language",
             ));
         }
-        return Ok(Some(GuardLanguage::Combined));
+        return Ok(GuardLanguage::Combined);
     }
     match j.get("language").and_then(serde_json::Value::as_str) {
-        None if j.get("language").is_none() => Ok(Some(GuardLanguage::Shacl)),
-        Some("shacl") => Ok(Some(GuardLanguage::Shacl)),
-        Some("shex") => Ok(Some(GuardLanguage::Shex)),
+        None if j.get("language").is_none() => Ok(GuardLanguage::Shacl),
+        Some("shacl") => Ok(GuardLanguage::Shacl),
+        Some("shex") => Ok(GuardLanguage::Shex),
         _ => Err(Error::invalid(format!(
             "{CONFIG_FILE}: language must be shacl or shex"
         ))),

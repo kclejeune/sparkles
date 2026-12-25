@@ -1951,9 +1951,13 @@ it names the inferred graph, and then marks the inferences stale, because they w
 drawn from graphs it may have left out.
 
 **In-memory clones.** With `type=mem`, the clone is a new in-memory dataset. Like every
-in-memory dataset, it stays registered after a restart but starts empty. Write-time
-validation and stored queries are not carried into an in-memory clone. An in-memory
-dataset can be cloned too, into either type.
+in-memory dataset, it stays registered after a restart but starts empty. The clone
+validates its writes and runs stored queries as the source did at the time of the copy,
+and later changes to either dataset's settings stay there. Stored mappings, named
+projections, the GraphQL configuration and gate settings are not copied. A source whose
+stored queries cannot be read refuses an in-memory clone. An in-memory dataset can be
+cloned too, into either type. Its write-time validation and stored queries reach an
+in-memory clone but not a persistent one.
 
 With `inferences=copy`, inferences that were fresh at the copied commit are fresh in the
 clone. Stale ones stay stale, with `staleReason: "inherited from source at clone time"`,
@@ -5089,7 +5093,8 @@ reads with `503 view-suspended`, and stays suspended across restarts until
 definition uses `view.json` format 2 unless branch selection, retained history or
 provenance requires format 3. Both formats preserve the suspension. A `--read-only` server refuses rebuilds with `403`. The view then
 resolves its principal and its stored query under the server's current policy, and is
-`failed` when either no longer resolves. In-memory clones carry no views.
+`failed` when either no longer resolves. In-memory clones carry the definitions suspended
+in the same way.
 
 `sparkles views --loc DB list|get|put|delete|rebuild|explain` manages the views of a
 database directory or, with `--server`, of a server (see

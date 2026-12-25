@@ -544,7 +544,41 @@ impl crate::Dataset {
             control: Some(ctl),
         })
         .map_err(crate::catalog::component)?;
+        // the store reads the settings of a persistent source from its directory; those
+        // of an in-memory source are only in its dataset
+        if self.store().root().is_none() {
+            self.seed_memory_settings(&cloned.store)?;
+        }
         ctl.check()?;
         Ok(cloned)
+    }
+
+    /// Prepare this in-memory dataset's write-time validation and stored queries for the
+    /// dataset that adopts `clone`.
+    fn seed_memory_settings(&self, clone: &Store) -> crate::Result<()> {
+        #[cfg(any(feature = "shacl", feature = "shex"))]
+        let _update = self.state().validation_update.lock();
+        let mut files = match self.write_guard() {
+            Some(guard) => {
+                let files = guard.memory_files();
+                if files.is_empty() {
+                    return Err(crate::Error::invalid(
+                        "cannot copy the dataset's write-time validation into the clone",
+                    ));
+                }
+                files
+            }
+            None => Vec::new(),
+        };
+        if let Some(bytes) = self.state().queries.settings_bytes()? {
+            files.push((crate::stored::FILE.into(), bytes));
+        }
+        clone.seed_cloned_settings(files)?;
+        // a source that refuses writes for want of its guard has a clone that does too
+        if let Some(why) = self.guard_error() {
+            clone.set_guard_required(true);
+            clone.set_guard_missing_reason(Some(why));
+        }
+        Ok(())
     }
 }

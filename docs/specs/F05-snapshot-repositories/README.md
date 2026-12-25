@@ -6,7 +6,7 @@ Per-dataset, multi-dataset and whole-server repository backups, offline catalog 
 and [admin routes](../../API.md#protected-s3-versions) export, check and restore
 external inventories of protected S3 versions under item 1336.
 
-In-memory clones of views remain under item 401, FastCDC default-on and reserved repository-zstd decisions under item 1755, and later encryption phases under item 65.
+FastCDC default-on and reserved repository-zstd decisions under item 1755, and later encryption phases under item 65.
 
 ## Documents
 

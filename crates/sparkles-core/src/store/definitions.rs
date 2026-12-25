@@ -42,12 +42,17 @@ pub trait DefinitionSource: Send + Sync {
     fn capture_definitions(&self) -> Result<Vec<DefinitionFile>>;
 }
 
-/// The registered sources of a store.
+/// The registered sources of a store, and the views and settings files a memory clone
+/// holds for the dataset that adopts it.
 #[derive(Default)]
 pub(super) struct Sources(
     parking_lot::Mutex<Vec<Weak<dyn DefinitionSource>>>,
     parking_lot::Mutex<Vec<StoredView>>,
+    parking_lot::Mutex<ClonedSettings>,
 );
+
+/// Settings files copied into a memory clone, as a database directory would name them.
+pub type ClonedSettings = Vec<(String, Vec<u8>)>;
 
 impl Store {
     /// Prepare the definitions captured with the RDF cut for the first runtime
@@ -86,6 +91,33 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// Prepare the write-time validation files and the stored queries of a memory clone
+    /// for the first dataset that adopts it, replacing what an earlier call prepared.
+    ///
+    /// The store itself has no validator. A configuration that asks for validation
+    /// therefore makes it refuse writes until the adopting dataset installs the guard,
+    /// as a persistent clone does.
+    #[doc(hidden)]
+    pub fn seed_cloned_settings(&self, files: ClonedSettings) -> Result<()> {
+        if let Some((_, bytes)) = files.iter().find(|(name, _)| name == crate::stored::FILE) {
+            // nobody could repair a file that an in-memory dataset does not have
+            crate::stored::Catalog::from_settings(bytes)?;
+        }
+        let required = files
+            .iter()
+            .find(|(name, _)| name == crate::guard::config::CONFIG_FILE)
+            .is_some_and(|(_, bytes)| !crate::guard::config::is_off(bytes));
+        self.set_guard_required(required);
+        *self.definitions.2.lock() = files;
+        Ok(())
+    }
+
+    /// Transfer the copied settings files into the adopting dataset.
+    #[doc(hidden)]
+    pub fn take_cloned_settings(&self) -> ClonedSettings {
+        std::mem::take(&mut *self.definitions.2.lock())
     }
 
     /// Transfer paused definitions into the adopting dataset's view runtime.

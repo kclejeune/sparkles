@@ -371,11 +371,7 @@ pub(crate) fn validate_dir(dir: &std::path::Path, store: &Store) -> Result<()> {
             "combined write-time validation needs both the `shacl` and `shex` features",
         )),
         #[allow(unreachable_patterns)]
-        l => Err(crate::Error::unsupported(format!(
-            "the dataset uses write-time {} validation, but Sparkles was built without the `{}` feature",
-            l.title(),
-            l.name()
-        ))),
+        l => Err(unbuilt(l)),
     }
 }
 
@@ -414,12 +410,103 @@ pub fn install(store: &Store) -> Result<Option<WriteGuard>> {
             "combined write-time validation needs both the `shacl` and `shex` features",
         )),
         #[allow(unreachable_patterns)]
-        l => Err(crate::Error::unsupported(format!(
-            "the dataset uses write-time {} validation, but Sparkles was built without the `{}` feature",
-            l.title(),
-            l.name()
-        ))),
+        l => Err(unbuilt(l)),
     }
+}
+
+/// Install the validation whose files a new in-memory clone brings from its source, as
+/// [`install`] does from a directory. The shapes or schema copy among `files` is kept
+/// inside the guard, and the first validated write judges the clone in full. An error
+/// leaves the clone refusing writes.
+pub(crate) fn install_cloned(
+    store: &Store,
+    files: &[(String, Vec<u8>)],
+) -> Result<Option<WriteGuard>> {
+    crate::gate::merge::install(store);
+    let file = |name: &str| {
+        files
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, bytes)| bytes.as_slice())
+    };
+    let Some(config) = file(crate::guard::config::CONFIG_FILE) else {
+        return Ok(None);
+    };
+    let language = crate::guard::config::language_of(config)?;
+    if crate::guard::config::is_off(config) {
+        return Ok(None);
+    }
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    let failed = |e: anyhow::Error| Error::invalid(format!("{e:#}"));
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    let guard = {
+        let snap = store.snapshot();
+        let invalid = |e: serde_json::Error| {
+            Error::invalid(format!("{}: {e}", crate::guard::config::CONFIG_FILE))
+        };
+        let text = |name: &str| {
+            file(name)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+                .ok_or_else(|| Error::invalid(format!("cannot read the source's {name}")))
+        };
+        match language {
+            #[cfg(feature = "shacl")]
+            GuardLanguage::Shacl => {
+                let mut cfg: sparkles_shacl::guard::ValidationConfig =
+                    serde_json::from_slice(config).map_err(invalid)?;
+                if cfg.shapes.file.take().is_some() {
+                    cfg.shapes.inline = Some(text(crate::guard::config::SHACL_SHAPES_FILE)?);
+                    cfg.shapes.sha256 = None;
+                }
+                let (guard, _) =
+                    sparkles_shacl::guard::prepare_detached(cfg, &snap, false).map_err(failed)?;
+                WriteGuard::Shacl(guard)
+            }
+            #[cfg(feature = "shex")]
+            GuardLanguage::Shex => {
+                let mut cfg: sparkles_shex::guard::ShexValidationConfig =
+                    serde_json::from_slice(config).map_err(invalid)?;
+                if let Some(name) = cfg.schema.file.take() {
+                    let text = text(&name)?;
+                    // before format 3 the configuration had no digest of the copy
+                    if cfg.format < 3 && cfg.schema.copy_sha256.is_none() {
+                        cfg.schema.copy_sha256 =
+                            Some(crate::guard::config::sha256_hex(text.as_bytes()));
+                    }
+                    cfg.schema.inline = Some(text);
+                }
+                let (guard, _) = sparkles_shex::guard::prepare_detached(
+                    cfg,
+                    &snap,
+                    &sparkles_shex::NoImports,
+                    false,
+                )
+                .map_err(failed)?;
+                WriteGuard::Shex(guard)
+            }
+            #[cfg(all(feature = "shacl", feature = "shex"))]
+            GuardLanguage::Combined => combined::prepare_copy(config, &snap)?,
+            #[allow(unreachable_patterns)]
+            l => return Err(unbuilt(l)),
+        }
+    };
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    {
+        guard.attach(store);
+        Ok(Some(guard))
+    }
+    #[cfg(not(any(feature = "shacl", feature = "shex")))]
+    Err(unbuilt(language))
+}
+
+/// The error of a dataset whose validation this build has no feature for.
+fn unbuilt(l: GuardLanguage) -> crate::Error {
+    crate::Error::unsupported(format!(
+        "the dataset uses write-time {} validation, but Sparkles was built without the `{}` feature",
+        l.title(),
+        l.name()
+    ))
 }
 
 #[cfg(all(test, feature = "shacl"))]

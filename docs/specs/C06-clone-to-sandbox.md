@@ -562,8 +562,9 @@ Tests between two servers cover these failures and compare the lineage, stored b
 identities, prefixes and settings with an offline archive import.
 
 Local clones preserve the committed quad snapshot, stored identity and source
-lineage under the scope below. The [completion path](#completion-path) assigns
-the remaining in-memory managed definitions to item 401. Git ref imports and planned
+lineage under the scope below. In-memory clones also carry the source's write-time
+validation and stored queries. The [completion path](#completion-path) assigns the
+settings that are still lost through memory to item 1783. Git ref imports and planned
 server remotes have their own contracts.
 
 **Delivered.** Phase 1 landed on 2026-09-30, after durable commit identity. The clone
@@ -648,8 +649,21 @@ with `forkedFrom: null`.
   in-memory dataset's is after a bulk load, so the file path applies to it too. Like
   every in-memory dataset it is registered again after a restart, empty. Its origin is
   kept in memory, and the full-text, spatial and vector indexes are configured and
-  built as on the source. Write-time validation and stored queries live in files and do
-  not carry over. In-memory datasets could already be cloned into persistent ones.
+  built as on the source. In-memory datasets could already be cloned into persistent
+  ones.
+- **Settings of in-memory clones.** A clone reads `validation.json`, the shapes or schema
+  it names and `queries.json` under the writer lock that captures its snapshot, so the
+  settings and the data belong together. Persistent clones read them at the same point.
+  An in-memory store holds the bytes until a `Dataset` adopts it, and the `Dataset` then
+  installs the guard and an independent stored-query catalog. Until then a store whose
+  configuration asks for validation refuses writes. A guard that cannot be built also
+  leaves the clone refusing writes, as on a persistent clone. A `queries.json` that
+  cannot be read refuses the clone, because an in-memory dataset has no file to repair.
+  SHACL, ShEx and combined guards keep their sources inline, so the clone's configuration
+  can be read and edited on its own. Every version of a stored query comes along, and a
+  private query stays with its owner. An in-memory source has no such files, so its
+  dataset passes on the guard and catalog that are current when the copy completes. The
+  clone's first validated write judges its whole state.
 - **Partial clones.** `graph=` (repeatable, or a JSON `graphs` array) and
   `sparkles clone --graph` copy only the graphs named. Names and patterns follow graph
   grants, through the access module's `GraphRule`. Patterns never match the inferred
@@ -701,10 +715,15 @@ Cross-server and archive cloning follow
 [F09's transfer contract](F09-branches-and-merges.md#roadmap-follow-ups-2026-10-12).
 A copy of a chosen source branch and commit keeps its quads, stored blank identities,
 prefixes, configuration and `forkedFrom` lineage, and cancellation, truncation and
-digest mismatches publish no destination. A persistent clone carries the source's view
-definitions paused, as
-[F05](F05-snapshot-repositories/OUTCOME.md#recovery-of-managed-definitions) records, and
-item 401 tracks them for in-memory clones.
+digest mismatches publish no destination. Persistent and in-memory clones carry the
+source's view definitions paused, as
+[F05](F05-snapshot-repositories/OUTCOME.md#recovery-of-managed-definitions) records.
+
+Item 1783 covers the settings that a copy through memory still loses. A persistent clone
+of an in-memory source has no write-time validation and no stored queries. An in-memory
+clone has none of its source's stored mappings, named projections, GraphQL configuration
+or gate settings. Its acceptance repeats the settings checks of in-memory clones for each
+of these, on a persistent destination also after a reopen.
 
 ### Roadmap follow-ups
 
@@ -712,4 +731,6 @@ item 401 tracks them for in-memory clones.
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 467, the operations and streaming workstream. Each phase gets its own numbered item when it is ready to start.
 
-**In-memory clone carries validation and stored queries.** Seed in-memory clones with the source's guard and stored queries. A sandbox clone behaves unlike its source. It depends on item 401.
+**Settings of in-memory clones.** In-memory clones carry write-time validation and stored
+queries, as the [Outcome](#outcome) records. Item 1783 owns the
+[settings that are still lost](#completion-path).
