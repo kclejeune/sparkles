@@ -185,10 +185,11 @@ async fn a_new_generation_moves_once_and_reports_it() {
     assert_eq!(j["last"]["bytes"], bytes);
     assert_eq!(j["cache"]["backend"], BACKEND.to_string());
     assert_eq!(j["cache"]["capacityBytes"], 1 << 24);
-    let objects = f.bucket.objects.lock().unwrap();
-    let receipts = objects.keys().filter(|k| k.starts_with("v1/receipts/"));
-    assert_eq!(receipts.count() as u64, pending);
-    drop(objects);
+    {
+        let objects = f.bucket.objects.lock().unwrap();
+        let receipts = objects.keys().filter(|k| k.starts_with("v1/receipts/"));
+        assert_eq!(receipts.count() as u64, pending);
+    }
 
     // nothing is left, so the next passes start no task
     tick(&f.st, Instant::now());
