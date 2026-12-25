@@ -129,15 +129,28 @@ MCP options.
 
 Applications that own a store directory can embed the engine in process, while multi-client
 services talk to a running server over HTTP. All language packages are built from this
-repository.
+repository; see [Libraries and integrations](../integrations/README.md#libraries-and-bindings)
+for runtime ownership rules and client compatibility.
 
-- **Rust:** embed `sparkles` in process or query remote endpoints with `sparkles-client`; see [Rust bindings](../reference/bindings.md#rust-sparkles-and-sparkles-client).
-- **Python:** build the abi3 wheel for CPython 3.10 or later (`sparkles`, `sparkles.aio`, and `rdflib`); see [Python bindings](../reference/bindings.md#python-sparkles-sparklesaio-and-rdflib).
-- **JVM and Apache Jena:** expose a dataset as a Jena `DatasetGraph` with `sparkles-jena`; see [JVM bindings](../reference/bindings.md#jvm-sparkles-jena).
-- **JavaScript and TypeScript:** embed `@sparkles-rdf/engine` in Node.js or connect over HTTP with `@sparkles-rdf/client`; see [JavaScript and TypeScript bindings](../reference/bindings.md#javascript-and-typescript-sparkles-rdfengine-and-sparkles-rdfclient).
+### Rust
 
-See [Libraries and integrations](../integrations/README.md#libraries-and-bindings) for
-runtime ownership rules and client compatibility.
+Embed `sparkles` in process or query remote endpoints with `sparkles-client`; see
+[Rust bindings](../reference/bindings.md#rust-sparkles-and-sparkles-client).
+
+### Python
+
+Build the abi3 wheel for CPython 3.10 or later (`sparkles`, `sparkles.aio`, and `rdflib`);
+see [Python bindings](../reference/bindings.md#python-sparkles-sparklesaio-and-rdflib).
+
+### JVM and Apache Jena
+
+Expose a dataset as a Jena `DatasetGraph` with `sparkles-jena`; see
+[JVM bindings](../reference/bindings.md#jvm-sparkles-jena).
+
+### JavaScript and TypeScript
+
+Embed `@sparkles-rdf/engine` in Node.js or connect over HTTP with `@sparkles-rdf/client`;
+see [JavaScript and TypeScript bindings](../reference/bindings.md#javascript-and-typescript-sparkles-rdfengine-and-sparkles-rdfclient).
 
 ## Source build
 

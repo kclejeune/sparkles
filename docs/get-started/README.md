@@ -23,7 +23,7 @@ on-disk formats and APIs can change without a migration path.
 - **AI and agent builders:** work through [Learn the Semantic Web](../learn/README.md), connect cited memory and scoped tools in [MCP, Ask and memory](../ai/README.md), and inspect [use cases](../use-cases/README.md).
 - **Ontologists and curators:** tour the [ontology workbench](../visualization/ontology-workbench.md), review [reasoning and rules](../reasoning/README.md), and enforce shapes in [SHACL and ShEx](../reasoning/validation.md).
 
-## Engineering philosophy
+## Design principles
 
 A shared model stays accurate when people and agents can test changes without guessing at
 downstream effects. Sparkles versions schemas with data and keeps reasoning and validation

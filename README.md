@@ -21,7 +21,7 @@ browser workbench in one Rust binary.
 - **AI and agent builders:** work through the operations and policy scenario in [Learn the Semantic Web](docs/learn/README.md), connect cited memory and scoped MCP tools in [AI and agents](docs/ai/README.md), and browse [use cases](docs/use-cases/README.md).
 - **Ontologists and curators:** tour the [ontology workbench](docs/visualization/ontology-workbench.md) and [UI gallery](docs/visualization/ui-tour.md), run [OWL 2 reasoning](docs/reasoning/README.md), and gate merges with [SHACL and ShEx](docs/reasoning/validation.md).
 
-## Engineering philosophy
+## Design principles
 
 - **Shared core across CLI, server, and bindings:** storage, querying, reasoning, validation, search, and versioning run in one Rust core, giving the CLI, [Fuseki-compatible HTTP server](docs/COMPARISON.md#fuseki-migration-checklist), MCP server, and [language bindings](docs/integrations/README.md#libraries-and-bindings) identical semantics.
 - **Interactive speed at graph scale:** compressed columnar storage, streaming execution with disk spill, and native Rust classification keep queries, reasoning, diffs, and search fast enough to run during an edit.

@@ -135,7 +135,7 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
   assert.ok(indexSource.includes("designPrinciples.map"));
   assert.ok(indexSource.includes("personaPaths.map"));
   assert.ok(indexSource.includes("benchmarkTabs.map"));
-  assert.ok(indexSource.includes("ontologyPreviewImg"));
+  assert.ok(indexSource.includes("image: ontologyPreviewImg"));
 
   const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
   assert.match(llmsSource, /WebMCP searches this documentation/);

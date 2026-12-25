@@ -13,13 +13,37 @@ proof tree, catches a contradictory write, and repeats a dataset workflow over H
 > **Experimental software:** Keep source data and rebuild steps. On-disk formats and APIs
 > can change without a migration path, and restores require a compatible build.
 
+## Run Sparkles
+
+[Install Sparkles](get-started/install.md) with Docker Compose, Kubernetes, Nix or a library, then start a server on port 3030.
+
+### Docker Compose
+
+[Start a container](get-started/install.md#docker-compose) with a named volume for the data.
+
+### Kubernetes (Helm)
+
+[Install the Helm chart](get-started/install.md#kubernetes-helm) with a persistent volume.
+
+### Nix and NixOS
+
+[Run the flake or the NixOS module](get-started/install.md#nix-and-nixos).
+
+### Embedded libraries and HTTP clients
+
+[Open a store from Rust, Python, the JVM or JavaScript](get-started/install.md#embedded-libraries-and-http-clients).
+
+### Build from source
+
+[The install guide](get-started/install.md#source-build) lists the toolchain and the build commands.
+
 ## Local quick start
 
 ### Prerequisites
 
-Install the `sparkles` binary on `PATH` from a [source build](get-started/install.md#source-build)
-or another [installation option](get-started/install.md), then switch to an empty working
-directory.
+Build the `sparkles` binary from [source](get-started/install.md#source-build) and add it
+to `PATH`, then switch to an empty working directory. Container images, Helm deployments,
+and `nix run` start a server directly without adding the CLI binary to the shell path.
 
 ### Initial graph and policy
 
@@ -82,7 +106,7 @@ sparkles query --loc ./ops --results csv \
   'PREFIX ops: <https://ops.example/> SELECT ?service WHERE { ?service a ops:RequiresHumanApproval } ORDER BY ?service'
 ```
 
-Two additional services now require human approval without editing any service tags.
+The query now returns two additional services even though no service tags changed.
 
 ```text
 service
@@ -186,37 +210,13 @@ curl -fsS http://localhost:3030/catalog/sparql \
 
 Open `http://localhost:3030/ui/` in a browser to browse classes and resources, run queries
 with visual profiles, inspect commit history, or start an isolated branch in the ontology
-workbench.
-
-## Installation options
-
-[Install Sparkles](get-started/install.md) with Docker Compose, Kubernetes, Nix, a library,
-or a source build.
-
-### Docker Compose
-
-[Start a container](get-started/install.md#docker-compose) with a named volume for the data.
-
-### Kubernetes (Helm)
-
-[Install the Helm chart](get-started/install.md#kubernetes-helm) with a persistent volume.
-
-### Nix and NixOS
-
-[Run the flake or the NixOS module](get-started/install.md#nix-and-nixos).
-
-### Embedded libraries and HTTP clients
-
-[Open a store from Rust, Python, the JVM, or JavaScript](get-started/install.md#embedded-libraries-and-http-clients).
-
-### Source build
-
-[The install guide](get-started/install.md#source-build) lists the toolchain and build commands.
+workbench. Container images and Nix builds include `/ui/`; source builds require the
+optional web UI build step in [source build](get-started/install.md#source-build).
 
 ## Next steps
 
 - **Semantic Web track:** continue the service operations and agent-memory scenario with named graphs, SPARQL, OWL proofs, and SHACL shapes in [Learn the Semantic Web](learn/README.md).
-- **Use cases:** explore agent memory, software operations, biomedical ontologies, and geospatial networks in [use cases](use-cases/README.md), or run the archived [museum catalog tutorial](examples/museum/README.md).
+- **Use cases:** see agent memory, software operations, biomedical ontologies, and geospatial networks in [use cases](use-cases/README.md), or run the archived [museum catalog tutorial](examples/museum/README.md).
 - **Web workbench:** browse screenshots of the query editor, graph diffs, and ontology workbench in the [UI tour](visualization/ui-tour.md).
 - **Deployment and security:** configure authentication, access control, backups, and monitoring in [Deploy](deploy/README.md).
 - **Reference and evaluation:** inspect the [CLI reference](reference/cli.md), [HTTP API](reference/http-api.md), [benchmarks](BENCHMARKS.md), and [engine comparison](COMPARISON.md).

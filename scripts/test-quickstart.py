@@ -22,7 +22,8 @@ env['PATH'] = str(root / 'target/debug') + os.pathsep + env['PATH']
 with tempfile.TemporaryDirectory(prefix='sparkles-quickstart-') as work:
     result = subprocess.run('set -eu\n' + local, shell=True, cwd=work, env=env, text=True,
                             capture_output=True, check=True, timeout=60)
-    if not result.stdout.replace('\r', '').strip().endswith('n\n1'):
+    local_out = result.stdout.replace('\r', '').strip()
+    if 'n\n1' not in local_out or not local_out.endswith('n\n2'):
         raise SystemExit(f'Unexpected local query result: {result.stdout}')
     log = Path(work) / 'server.log'
     with log.open('w') as stderr:
@@ -45,7 +46,8 @@ with tempfile.TemporaryDirectory(prefix='sparkles-quickstart-') as work:
             time.sleep(0.1)
         else:
             raise RuntimeError(f'sparkles serve exited; see {log}')
-        if result.stdout.replace('\r', '').strip() != 'n\n1':
+        http_out = result.stdout.replace('\r', '').strip()
+        if not http_out.endswith('n\n2'):
             raise RuntimeError(f'Unexpected HTTP query response: {result.stdout!r}')
     finally:
         stop_server(process, timeout=10)

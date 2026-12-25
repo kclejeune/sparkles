@@ -118,7 +118,7 @@ const personaPaths = [
 const flagshipSteps = [
   {
     title: "Merged facts and policy",
-    body: "Load service dependencies, live telemetry aliases, and OWL deployment rules into one versioned graph without join glue.",
+    body: "Load service dependencies, live telemetry aliases, and OWL deployment rules into one versioned graph linked by shared global identifiers.",
   },
   {
     title: "Derived approval with a proof",
@@ -146,7 +146,8 @@ ops:PiiStore rdfs:subClassOf ops:SensitiveStore .
   owl:onProperty ops:dependsOn ;
   owl:someValuesFrom ops:SensitiveStore ] rdfs:subClassOf ops:RequiresHumanApproval .
 ops:AutoDeployEligible a owl:Class ; owl:disjointWith ops:RequiresHumanApproval .`,
-  proof: `# sparkles infer --loc ./ops --why 'ops:refund-worker a ops:RequiresHumanApproval'
+  proof: `# Proof trace from the local quick start (commit 4 after load, infer, alias update, infer):
+# sparkles infer --loc ./ops --why 'ops:refund-worker a ops:RequiresHumanApproval'
 derivation 1 of 1 (depth 4, from commit 4):
   ops:refund-worker a ops:RequiresHumanApproval    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
     _:b0 rdfs:subClassOf ops:RequiresHumanApproval    asserted in graph default
@@ -330,7 +331,6 @@ const showcaseTabs: readonly ShowcaseTab[] = [
 const overviewCharts = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => tab.charts) ?? [];
 const fullTextCharts = getBenchmarkCharts("benchmarks/full-text")?.tabs?.flatMap((tab) => tab.charts) ?? [];
 const vectorCharts = getBenchmarkCharts("benchmarks/vector")?.charts ?? [];
-const spatialCharts = getBenchmarkCharts("benchmarks/spatial")?.charts ?? [];
 
 const pickChart = (
   pool: readonly ChartData[],
@@ -362,7 +362,7 @@ const benchmarkTabs: readonly HomeBenchmarkTab[] = [
     charts: [
       pickChart(overviewCharts, "overview-elk-go", {
         caption:
-          "The Gene Ontology's 51,986 classes are classified in this time, excluding parsing, with 8 threads on an Intel Core i5-13500.",
+          "The Gene Ontology's 51,986 classes are classified in this time, excluding parsing, with 8 threads on an Intel Core i5-13500. Whelk and HermiT are single-threaded; Konclude and HermiT derive 7 extra direct edges from GO's single inverse axiom.",
       }),
       pickChart(overviewCharts, "overview-dl-ore591"),
       pickChart(overviewCharts, "overview-nemo-lubm100"),
@@ -370,7 +370,7 @@ const benchmarkTabs: readonly HomeBenchmarkTab[] = [
     ],
   },
   {
-    label: "Search & Spatial",
+    label: "Full-Text & Vector",
     charts: [
       pickChart(fullTextCharts, "ft-10m-text-join", {
         href: "/benchmarks/full-text/",
@@ -380,13 +380,14 @@ const benchmarkTabs: readonly HomeBenchmarkTab[] = [
         href: "/benchmarks/full-text/",
         hrefLabel: "Full-text report",
       }),
+      pickChart(fullTextCharts, "ft-10m-conjunction", {
+        href: "/benchmarks/full-text/",
+        hrefLabel: "Full-text report",
+      }),
       pickChart(vectorCharts, "vec-latency", {
+        subtitle: "Sparkles only · lower is better · 1,000 queries over persistent HTTP",
         href: "/benchmarks/vector/",
         hrefLabel: "Vector report",
-      }),
-      pickChart(spatialCharts, "geo-knn", {
-        href: "/benchmarks/spatial/",
-        hrefLabel: "GeoSPARQL report",
       }),
     ],
   },
@@ -577,6 +578,7 @@ const conformance = [
             </ol>
             <div class="mt-6 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
               <a href={href("/learn/")} class="sp-link">Learn the Semantic Web →</a>
+              <a href={href("/ai/#agent-memory")} class="sp-link">Agent memory →</a>
               <a href={href("/use-cases/")} class="sp-link">Use cases →</a>
             </div>
           </div>
@@ -591,7 +593,7 @@ const conformance = [
               <Tabs syncKey="sparkles-flagship">
                 <TabItem label="Graph & policy"><a class="sp-link text-xs" href={href("/getting-started/#local-quick-start")}>Run this example locally →</a><Code code={flagshipSnippets.policy} lang="turtle" /></TabItem>
                 <TabItem label="Proof trace"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#turning-deployment-policy-into-derived-facts-and-proofs")}>Full derivation walkthrough →</a><Code code={flagshipSnippets.proof} lang="text" /></TabItem>
-                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#catching-a-contradiction-before-an-agent-acts")}>Contradiction checks and agent memory →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
+                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#catching-a-contradiction-before-an-agent-acts")}>Catching a contradiction before an agent acts →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>
