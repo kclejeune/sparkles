@@ -1,256 +1,340 @@
 ---
-description: What axioms are, how RDFS and the OWL 2 profiles differ, when to add SWRL rules, and how SHACL and ShEx validation complements open-world reasoning.
+description: Turn domain policy into OWL axioms, derive facts with formal proofs, catch contradictory agent writes, contrast open-world reasoning with closed-world SHACL validation, and choose among RDFS, OWL 2 profiles, and SWRL.
 ---
 
 # Ontologies and reasoning
 
-The path query on the [previous page](sparql.md#follow-a-path) found hidden nuts because its
-author knew that ingredients nest. Every application that asks about allergens has to
-remember the same trick. An ontology records that knowledge once, next to the data, where
-every query and every agent can use it.
+Look back at the cross-graph query on the [previous page](sparql.md#querying-across-named-graphs-and-annotations).
+To discover that `ops:refund-worker` touches customer PII, the query had to hard-code two
+pieces of domain knowledge inside the path expression: dependencies are transitive (`+`),
+and `owl:sameAs` aliases work in both directions (`owl:sameAs|^owl:sameAs`).
 
-## Vocabulary, ontology, axiom
+Hand-coding those rules into every query fails as soon as a second tool, dashboard, or
+agent queries the store and forgets one branch of the path, or when security policy adds a
+new regulated store class. An **ontology** writes those domain rules once, as RDF triples
+stored beside the data, so a reasoner computes the consequences uniformly for every query
+and catches contradictions before an agent acts on conflicting beliefs.
 
-A **vocabulary** is a set of agreed terms, such as `ex:Product` and `ex:hasIngredient`.
-Public ones include [SKOS](https://www.w3.org/TR/skos-reference/) for thesauri and
-[PROV-O](https://www.w3.org/TR/prov-o/) for provenance, and reusing them makes data easier
-to combine.
+## Vocabulary, axiom, ontology, and reasoner
 
-An **axiom** is a statement that holds everywhere in the domain, such as "butter is an
-animal product" or "an ingredient of an ingredient is an ingredient". An **ontology** is a
-vocabulary together with its axioms.
+Four terms anchor the reasoning layer of the Semantic Web:
 
-A **reasoner** computes what follows from the axioms and the data. It adds no opinions,
-and each conclusion has a proof.
+- A **vocabulary** is an agreed collection of named classes and predicates, such as
+  `ops:Service`, `ops:PiiStore`, and `ops:dependsOn`. Public vocabularies like
+  [SKOS](https://www.w3.org/TR/skos-reference/) and [PROV-O](https://www.w3.org/TR/prov-o/)
+  promote reuse across teams.
+- An **axiom** is a formal logical statement that holds everywhere in the domain, such as
+  "`ops:dependsOn` is transitive", "every `ops:PiiStore` is an `ops:SensitiveStore`", or
+  "nothing can be both `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`".
+- An **ontology** is a vocabulary paired with its axioms.
+- A **reasoner** is a deterministic inference engine that derives every fact logically
+  entailed by the axioms and data. A reasoner does not guess; every derived triple has a
+  verifiable proof back to explicit axioms and asserted facts.
 
-## Turn a definition into facts
+## Turning deployment policy into derived facts and proofs
 
-This ontology gives the bakery's terms a meaning.
+The policy ontology below uses six standard OWL and RDFS constructs, all written as plain
+Turtle triples:
+
+- **`owl:ObjectProperty`** declares that a predicate links two resources (as opposed to a
+  resource and a scalar literal).
+- **`owl:TransitiveProperty`** states that if `x` relates to `y` and `y` relates to `z`,
+  then `x` relates to `z`.
+- **`owl:Class`** declares a named class of resources.
+- **`rdfs:subClassOf`** states that every instance of the left-hand class is also an
+  instance of the right-hand class.
+- **`owl:Restriction`** with **`owl:onProperty`** and **`owl:someValuesFrom`** defines an
+  anonymous class consisting of every resource that has at least one edge along the named
+  property to a member of the target class.
+- **`owl:disjointWith`** states that two classes share no members; asserting that one
+  resource belongs to both produces a logical contradiction.
+
+Write `ops-policy.ttl`, load it alongside `ops-memory.trig` from
+[RDF graphs](rdf-graphs.md#named-graphs-and-loading-the-operations-memory) into a fresh
+database `./ops-rules`, and materialize inferences across both the default catalog and the
+live telemetry feed:
 
 ```sh
-cat > ontology.ttl <<'TTL'
-PREFIX ex:   <https://bakery.example/>
+cat > ops-policy.ttl <<'TTL'
+PREFIX ops:  <https://ops.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-# An ingredient of an ingredient is an ingredient.
-ex:hasIngredient a owl:ObjectProperty , owl:TransitiveProperty .
+# A dependency of a dependency is still a dependency.
+ops:dependsOn a owl:ObjectProperty , owl:TransitiveProperty .
 
-ex:Allergen      a owl:Class .
-ex:AnimalProduct a owl:Class .
-ex:TreeNut a owl:Class ; rdfs:subClassOf ex:Allergen .
-ex:Dairy   a owl:Class ; rdfs:subClassOf ex:Allergen , ex:AnimalProduct .
+ops:SensitiveStore a owl:Class .
+ops:PiiStore a owl:Class ; rdfs:subClassOf ops:SensitiveStore .
 
-# Anything with a tree nut ingredient contains tree nuts.
-ex:ContainsTreeNut a owl:Class .
+# Anything that depends on a sensitive store requires human approval to deploy.
+ops:RequiresHumanApproval a owl:Class .
 [ a owl:Restriction ;
-  owl:onProperty ex:hasIngredient ;
-  owl:someValuesFrom ex:TreeNut ] rdfs:subClassOf ex:ContainsTreeNut .
+  owl:onProperty ops:dependsOn ;
+  owl:someValuesFrom ops:SensitiveStore ] rdfs:subClassOf ops:RequiresHumanApproval .
 
-ex:ContainsAnimalProduct a owl:Class .
-[ a owl:Restriction ;
-  owl:onProperty ex:hasIngredient ;
-  owl:someValuesFrom ex:AnimalProduct ] rdfs:subClassOf ex:ContainsAnimalProduct .
-
-# Nothing is both vegan and made with an animal product.
-ex:VeganItem a owl:Class ; owl:disjointWith ex:ContainsAnimalProduct .
+# No service can both require human approval and be eligible for auto-deploy.
+ops:AutoDeployEligible a owl:Class ; owl:disjointWith ops:RequiresHumanApproval .
 TTL
-sparkles load --create --loc ./bakery-rules bakery.trig ontology.ttl
-sparkles infer run --loc ./bakery-rules --profile owl-rl
+sparkles load --create --loc ./ops-rules ops-memory.trig ops-policy.ttl
+sparkles infer run --loc ./ops-rules --profile owl-rl \
+  --data-graph default --data-graph https://ops.example/telemetry-feed
 ```
 
-The question no longer needs a path.
+Now the compliance question needs no property path and no manual alias traversal:
 
 ```sh
-sparkles query --loc ./bakery-rules 'SELECT ?item WHERE { ?item a ex:ContainsTreeNut }'
+sparkles query --loc ./ops-rules \
+  'SELECT ?service WHERE { ?service a ops:RequiresHumanApproval } ORDER BY ?service'
 ```
 
-It returns `ex:croissant` and `ex:frangipane`, neither of which anybody labelled.
-Asking why returns the derivation, down to the asserted recipe lines.
+Sparkles returns four resources that nobody explicitly tagged with
+`ops:RequiresHumanApproval`: `ops:billing-api`, `ops:checkout`, `ops:payments-gateway`, and
+`ops:refund-worker`.
+
+Asking why `ops:refund-worker` requires human approval prints the exact derivation tree
+across both graphs:
 
 ```sh
-sparkles infer --loc ./bakery-rules --why 'ex:croissant a ex:ContainsTreeNut'
+sparkles infer --loc ./ops-rules --why 'ops:refund-worker a ops:RequiresHumanApproval'
 ```
 
 ```text
-ex:croissant a ex:ContainsTreeNut    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
-  _:b1 rdfs:subClassOf ex:ContainsTreeNut    asserted in graph default
-  ex:croissant a _:b1    derived by cls-svf1 (owl-rl, OWL 2 RL cls-svf1)
-    _:b1 owl:someValuesFrom ex:TreeNut    asserted in graph default
-    _:b1 owl:onProperty ex:hasIngredient    asserted in graph default
-    ex:almondFlour a ex:TreeNut    asserted in graph default
-    ex:croissant ex:hasIngredient ex:almondFlour    derived by prp-trp (owl-rl, OWL 2 RL prp-trp)
-      ex:hasIngredient a owl:TransitiveProperty    asserted in graph default
-      ex:croissant ex:hasIngredient ex:frangipane    asserted in graph default
-      ex:frangipane ex:hasIngredient ex:almondFlour    asserted in graph default
+derivation 1 of 1 (depth 4, from commit 2):
+  ops:refund-worker a ops:RequiresHumanApproval    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
+    _:b2 rdfs:subClassOf ops:RequiresHumanApproval    asserted in graph default
+    ops:refund-worker a _:b2    derived by cls-svf1 (owl-rl, OWL 2 RL cls-svf1)
+      _:b2 owl:someValuesFrom ops:SensitiveStore    asserted in graph default
+      _:b2 owl:onProperty ops:dependsOn    asserted in graph default
+      ops:ledger-db a ops:SensitiveStore    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
+        ops:PiiStore rdfs:subClassOf ops:SensitiveStore    asserted in graph default
+        ops:ledger-db a ops:PiiStore    asserted in graph default
+      ops:refund-worker ops:dependsOn ops:ledger-db    derived by prp-trp (owl-rl, OWL 2 RL prp-trp)
+        ops:dependsOn a owl:TransitiveProperty    asserted in graph default
+        ops:refund-worker ops:dependsOn ops:billing-api    derived by eq-rep-o (owl-rl, OWL 2 RL eq-rep-o)
+          ops:payments-gateway owl:sameAs ops:billing-api    asserted in graph https://ops.example/telemetry-feed
+          ops:refund-worker ops:dependsOn ops:payments-gateway    asserted in graph default
+        ops:billing-api ops:dependsOn ops:ledger-db    asserted in graph default
 ```
 
-That proof is what makes a derived answer auditable. A reviewer who disagrees with the
-conclusion can point at the exact axiom or recipe line to change.
+Read from bottom to top, the proof is completely auditable: `eq-rep-o` merges the
+`owl:sameAs` alias from `ops:telemetry-feed`, `prp-trp` chains the transitive dependency to
+`ops:ledger-db`, `cax-sco` promotes `ops:PiiStore` to `ops:SensitiveStore`, and `cls-svf1`
+fires the existential restriction. If an engineer disputes the conclusion, the proof points
+to the exact axiom or source triple to fix.
 
-## Catch a contradiction
+## Catching a contradiction before an agent acts
 
-Suppose an agent reads a marketing page and records the croissant as vegan.
+Suppose a deployment agent reads an outdated ticket calling `ops:refund-worker` a low-risk
+worker and records it as eligible for automatic deployment:
 
 ```sh
-sparkles update --loc ./bakery-rules 'INSERT DATA { ex:croissant a ex:VeganItem }'
-sparkles infer run --loc ./bakery-rules --profile owl-rl --check
+sparkles update --loc ./ops-rules 'INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }'
+sparkles infer run --loc ./ops-rules --profile owl-rl --check
 ```
 
-The statement is valid RDF with a real class and a real product, so a syntax check passes.
-The reasoner knows about the butter inside the frangipane.
+The statement is syntactically valid RDF using real classes and a real service, so parsers
+accept it. Because `sparkles infer run` remembers the input graphs recorded in the previous
+run, it updates inferences incrementally and immediately flags the disjoint-class conflict:
 
 ```text
-cax-dw         ex:croissant is an instance of the disjoint classes ex:ContainsAnimalProduct and ex:VeganItem (uses inferences)
+cax-dw         ops:refund-worker is an instance of the disjoint classes ops:AutoDeployEligible and ops:RequiresHumanApproval (uses inferences)
 violations-found: 1 finding (19 checks; this is not a full OWL consistency check)
 ```
 
-The command exits with status 1, which lets a script or a review step stop there. These
-checks look for known kinds of conflict in the derived facts, and
-[classification](../reasoning/owl-classification.md#owl-2-classification) tests consistency
-for the axioms it covers.
+The command exits with status `1`, giving a CI gate, script, or agent workflow a hard stop
+before an automated deployment proceeds. These diagnostics test 19 OWL 2 RL inconsistency
+patterns over derived facts; for full consistency checking over richer class axioms, see
+[OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification).
 
-## Open world, closed world
+## Open-world reasoning vs closed-world validation
 
-OWL assumes that data may be incomplete. If the graph says nothing about nuts in the
-cinnamon bun, the reasoner concludes nothing. It does not conclude that the bun is
-nut-free. This **open-world assumption** suits knowledge gathered from many sources, where
-a missing fact is usually just unknown.
+Notice what the reasoner did **not** complain about: `ops:refund-worker` has no
+`ops:runbook`, and `ops:status-page` has no recorded PII dependency.
 
-Applications also need the opposite check. A product page cannot render without a price,
-and no OWL axiom will complain that one is missing, because the price might exist
-elsewhere. Validation treats the data at hand as complete and reports what is absent.
+OWL operates under the **open-world assumption (OWA)**. In an open world, an absent triple
+means *unknown*, not *false*. Because another repository or telemetry stream might later
+supply `ops:refund-worker`'s runbook, OWL treats the missing edge as normal incomplete
+knowledge rather than an error. Similarly, the absence of a PII link on `ops:status-page`
+does not entail that `ops:status-page` is proven PII-free.
 
-| | Reasoning with RDFS and OWL | Validation with SHACL and ShEx |
-|---|---|---|
-| Question | What else must be true? | Is this data fit for use? |
-| Missing value | Unknown | Violation, when the shape requires it |
-| Result | New facts, or a contradiction | A report that names each failing node |
+Operational pipelines also need the opposite guarantee: the **closed-world assumption
+(CWA)**. Before paging an engineer or rendering a service catalog page, the store must
+verify that required fields actually exist in the current snapshot.
 
-### Validate with SHACL
+- **RDFS and OWL reasoning** answers "what else follows logically from these facts and
+  axioms?" Missing values are treated as unknown, and the output is new derived triples or a
+  logical contradiction.
+- **SHACL and ShEx validation** answers "does the data at hand satisfy our structural
+  contract?" Missing required values are violations, and the output is a structured report
+  naming every failing node and path.
 
-A SHACL shape states what each product record needs.
+### Validating completeness with SHACL
+
+**SHACL** (Shapes Constraint Language) defines closed-world constraints as RDF shapes. Each
+`sh:NodeShape` targets a set of nodes (`sh:targetClass ops:Service`) and declares property
+constraints (`sh:path`, `sh:minCount`, `sh:maxCount`, `sh:nodeKind`, `sh:uniqueLang`):
 
 ```sh
-cat > shapes.ttl <<'TTL'
-PREFIX ex:   <https://bakery.example/>
+cat > ops-shapes.ttl <<'TTL'
+PREFIX ops:  <https://ops.example/>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX sh:   <http://www.w3.org/ns/shacl#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-ex:ProductShape a sh:NodeShape ;
-    sh:targetClass ex:Product ;
+ops:ServiceShape a sh:NodeShape ;
+    sh:targetClass ops:Service ;
     sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:uniqueLang true ] ;
-    sh:property [ sh:path ex:price ; sh:minCount 1 ; sh:maxCount 1 ;
-                  sh:datatype xsd:decimal ; sh:minExclusive 0 ;
-                  sh:message "Every product needs exactly one price above zero." ] .
+    sh:property [ sh:path ops:owner ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ops:runbook ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:nodeKind sh:IRI ;
+                  sh:message "Every service needs exactly one runbook IRI." ] .
 TTL
-sparkles shacl validate --loc ./bakery-rules --shapes shapes.ttl --format text
+sparkles shacl validate --loc ./ops-rules --shapes ops-shapes.ttl --format text
 ```
 
-The report names `https://bakery.example/bun` and the missing price. Reasoning and
-validation work well in that order, since shapes can test inferred facts as well as
-asserted ones.
+Sparkles exits with status `1` and pinpoints the exact defect:
 
-SHACL and ShEx overlap. SHACL suits rules and reports that live beside the data as RDF,
-with targets that select what to check. ShEx describes the shape of a record in a compact
-grammar and suits data exchange contracts. Sparkles can enforce either one as a
-[write guard](../reasoning/validation.md#write-time-validation) that rejects bad commits.
+```text
+conforms: false (1 result)
+  [Violation] MinCountConstraintComponent focus=<https://ops.example/refund-worker> path=<https://ops.example/runbook> shape=_:... : Every service needs exactly one runbook IRI.
+```
 
-## Choose a language
+Running reasoning before validation is a productive pattern because SHACL shapes can
+validate inferred class memberships alongside asserted triples.
 
-More expressive axioms cost more to reason over. OWL 2 defines three profiles that each
-give up some features to keep reasoning tractable, and picking one mostly depends on where
-the size and the complexity are.
+**ShEx** (Shape Expressions) solves the same closed-world problem with a compact
+grammar-like syntax suited to data-exchange schemas, whereas SHACL lives natively as RDF
+triples alongside the graph. Sparkles can enforce either language as a
+[write-time validation guard](../reasoning/validation.md#write-time-validation) that rejects
+non-conforming commits before they land.
 
-| Language | Reach for it when | Example it handles | What it leaves out |
-|---|---|---|---|
-| **RDFS** | Class and property hierarchies are enough. | Dairy is an allergen. | Disjointness, transitivity and definitions by restriction |
-| **OWL 2 RL** | Instance data is large and queries need derived facts. | The croissant contains a tree nut. | Inventing unnamed individuals, such as "some supplier exists" |
-| **OWL 2 EL** | The ontology has a very large class hierarchy, as in medicine or biology. | Every almond croissant recipe is a nut recipe. | Inverse properties, unions, negation and general counting |
-| **OWL 2 QL** | Facts stay as they are and queries expand to cover the schema. | Every product has a supplier, even an unrecorded one. | Transitivity, property chains and counting |
-| **OWL 2 DL** | Definitions need unions, complements or counting. | A nut-free item is a product that is not a nut item. | Guaranteed fast reasoning in the worst case |
+## Choosing a reasoning language
 
-RDFS or OWL 2 RL is a sensible place to start for application data, since both add facts
-that ordinary SPARQL can read. Sparkles can store those facts ahead of time or
-[derive them during a query](../reasoning/README.md#choosing-a-reasoning-mode).
+More expressive logic costs more time and memory to decide. Rather than forcing every
+application into worst-case exponential reasoning, W3C standardized RDFS, three tractable
+polynomial-time **OWL 2 profiles** (RL, EL, and QL), full **OWL 2 DL**, and rule extensions
+like **SWRL**. Picking the right tier depends on where the size and logical complexity sit.
 
-### Reason about definitions with EL
+### RDFS
 
-The RL example worked on one croissant in the data. EL reasons about the classes
-themselves, before any croissant exists.
+RDFS covers class and property hierarchies (`rdfs:subClassOf`, `rdfs:subPropertyOf`),
+`rdfs:domain`, and `rdfs:range`. Choose RDFS when taxonomy inheritance is enough and rules
+do not require transitivity, `owl:sameAs`, existential restrictions, or disjointness.
+
+### OWL 2 RL (Rule Language)
+
+OWL 2 RL targets large instance graphs where applications want derived facts materialized
+for fast SPARQL queries. It handles transitivity, `owl:sameAs`, inverse properties,
+disjointness checks, and existential restrictions on the left-hand side of `rdfs:subClassOf`
+— everything used in `ops-policy.ttl`. To stay polynomial and rule-based, it omits
+existential conclusions that invent unnamed individuals ("every service must have some
+unrecorded owner"). For most application and agent-memory graphs, RDFS or OWL 2 RL is the
+right starting point.
+
+### OWL 2 EL (Existential Language)
+
+OWL 2 EL targets ontologies with very large class hierarchies — tens or hundreds of
+thousands of classes, common in medicine and engineering taxonomies. It classifies
+subclass relationships in polynomial time even when existential restrictions appear on both
+sides of subclass and equivalence axioms, and it supports property chains. It leaves out
+inverse properties, class unions, negation, and general cardinality counting.
+
+Unlike the RL example above, which reasoned about specific running services, EL reasons
+about **class definitions themselves** before any instance exists:
 
 ```sh
-cat > recipes.ttl <<'TTL'
-PREFIX ex:   <https://bakery.example/>
+cat > ops-classes.ttl <<'TTL'
+PREFIX ops:  <https://ops.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-ex:hasIngredient a owl:ObjectProperty , owl:TransitiveProperty .
-ex:TreeNut     a owl:Class .
-ex:AlmondFlour a owl:Class ; rdfs:subClassOf ex:TreeNut .
+ops:dependsOn a owl:ObjectProperty , owl:TransitiveProperty .
+ops:SensitiveStore a owl:Class .
+ops:PiiStore a owl:Class ; rdfs:subClassOf ops:SensitiveStore .
 
-# Every frangipane contains some almond flour.
-ex:Frangipane a owl:Class ; rdfs:subClassOf
-    [ a owl:Restriction ; owl:onProperty ex:hasIngredient ;
-      owl:someValuesFrom ex:AlmondFlour ] .
+# Every billing service depends on some PII store.
+ops:BillingService a owl:Class ; rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty ops:dependsOn ;
+      owl:someValuesFrom ops:PiiStore ] .
 
-# Every almond croissant contains some frangipane.
-ex:AlmondCroissant a owl:Class ; rdfs:subClassOf
-    [ a owl:Restriction ; owl:onProperty ex:hasIngredient ;
-      owl:someValuesFrom ex:Frangipane ] .
+# Every checkout service depends on some billing service.
+ops:CheckoutService a owl:Class ; rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty ops:dependsOn ;
+      owl:someValuesFrom ops:BillingService ] .
 
-ex:ContainsTreeNut a owl:Class ; owl:equivalentClass
-    [ a owl:Restriction ; owl:onProperty ex:hasIngredient ;
-      owl:someValuesFrom ex:TreeNut ] .
+ops:RequiresHumanApproval a owl:Class ; owl:equivalentClass
+    [ a owl:Restriction ; owl:onProperty ops:dependsOn ;
+      owl:someValuesFrom ops:SensitiveStore ] .
 TTL
-sparkles ontology classify recipes.ttl --el-only
+sparkles ontology classify ops-classes.ttl --el-only
 ```
 
-The output includes `SubClassOf(ex:AlmondCroissant ex:ContainsTreeNut)`, a relationship that
-no line of the file states. Computing the full hierarchy this way is called
-**classification**. It is how large medical ontologies keep hundreds of thousands of
-classes in order.
+The output contains `SubClassOf(ops:CheckoutService ops:RequiresHumanApproval)`, an
+architectural fact that no line of `ops-classes.ttl` states explicitly. Computing the full
+inferred class hierarchy from definitions alone is called **classification**.
 
-### Add rules with SWRL
+### OWL 2 QL (Query Language)
 
-Some knowledge reads best as an if-then rule. OWL alone cannot compare two values of the
-same product, but a SWRL rule can.
+OWL 2 QL targets read-heavy stores that want to keep instance data untouched and answer
+schema-aware queries by **rewriting** each incoming SPARQL query against lightweight class
+and property axioms at query time. It handles basic existential claims on the right-hand
+side of subclass axioms, while omitting transitivity, property chains, and counting.
+
+### OWL 2 DL (Description Logic)
+
+OWL 2 DL is the full decidable description logic underlying OWL 2. Choose OWL 2 DL when
+definitions genuinely require class unions (`owl:unionOf`), complements
+(`owl:complementOf`), or exact cardinality restrictions — for example, defining an audited
+class using negation or exact counts. That expressiveness trades away guaranteed
+polynomial-time worst-case bounds.
+
+### DL-safe SWRL (Semantic Web Rule Language)
+
+Some operational policies read naturally as if-then rules comparing two numeric values on
+the same entity — something pure OWL class axioms cannot express. For example, freezing
+deployments whenever a service's observed error rate exceeds its configured error budget:
 
 ```text
-price(?p, ?x) ∧ cost(?p, ?y) ∧ swrlb:lessThan(?x, ?y) → SoldAtALoss(?p)
+errorRate(?s, ?r) ∧ errorBudget(?s, ?b) ∧ swrlb:greaterThan(?r, ?b) → FreezeDeploy(?s)
 ```
 
-Sparkles runs [DL-safe SWRL rules](../reasoning/README.md#dl-safe-swrl-rules) with the
-OWL 2 RL profile. DL-safe means that a rule applies to individuals named in the data,
-which keeps reasoning decidable.
+Sparkles evaluates [DL-safe SWRL rules](../reasoning/README.md#dl-safe-swrl-rules) alongside
+the OWL 2 RL profile. **DL-safe** means rule variables bind only to individuals explicitly
+named in the graph, keeping execution decidable and predictable.
 
-## Put it to work with an agent
+## Putting ontologies and guardrails to work with an agent
 
-An agent that writes to a graph benefits from the same division of labour as a person. The
-ontology tells it what the terms mean, the reasoner finds what its claim implies, and
-validation tells it which field to fix.
+Formal semantics gives an autonomous agent deterministic guardrails that do not rely on a
+language model remembering every rule in its prompt:
 
-1. The agent proposes changes on a [scratch branch](../ai/README.md#mcp-server) through MCP.
-2. A [guard or gate](../reasoning/validation.md#choosing-a-validation-layer) checks the
-   shapes and returns a report that the agent can act on.
-3. An [entailment diff](../reasoning/README.md#explanations-entailment-diffs-and-justifications)
-   shows a reviewer which conclusions would change.
-4. The merge publishes the data and the ontology in one commit.
-
-None of these checks depends on the model being right, which is why they are worth having.
+1. **Stage edits on a branch.** The agent writes proposed facts or policy changes to an
+   isolated [branch](../storage/versioning.md#branches-and-merges) through the
+   [MCP server](../ai/README.md#mcp-server) or CLI without affecting live readers.
+2. **Enforce closed-world contracts.** A
+   [SHACL or ShEx write guard](../reasoning/validation.md#choosing-a-validation-layer)
+   validates required fields and returns structured violation messages the agent can repair.
+3. **Inspect consequences before merging.** Run `--check`, query proofs with `--why`, or
+   generate an
+   [entailment diff](../reasoning/README.md#explanations-entailment-diffs-and-justifications)
+   to see exactly which derived conclusions appear or disappear — or review asserted and
+   inferred class trees side by side in the
+   [ontology workbench](../visualization/ontology-workbench.md).
+4. **Publish atomically.** Merging the branch commits data, axioms, and shapes together as
+   one auditable revision.
 
 ## Go deeper in Sparkles
 
 - [Reasoning and validation](../reasoning/README.md) covers materialization, incremental
-  maintenance, query-time derivation and custom rules.
-- [OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification) explains
-  the EL and DL tiers and how a result reports its completeness.
-- [SHACL, ShEx and write guards](../reasoning/validation.md) covers validation from one-off
-  reports to protected branches, and can
-  [draft shapes](../reasoning/validation.md#schema-discovery-and-drafted-shapes) from
-  existing data.
-- The [ontology workbench](../visualization/ontology-workbench.md) edits classes, thesauri
-  and shapes in the browser with asserted and inferred trees together.
-- The [museum ontology tutorial](../examples/museum/ontology-and-validation.md) follows an
-  unintended inference from its cause to a corrected merge.
+  maintenance, [choosing a reasoning mode](../reasoning/README.md#choosing-a-reasoning-mode),
+  explanations, entailment diffs, and DL-safe SWRL rules.
+- [OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification) details
+  the EL and DL classifiers, DL queries, and completeness reporting.
+- [SHACL, ShEx, and write guards](../reasoning/validation.md) covers validation reports,
+  [write-time validation](../reasoning/validation.md#write-time-validation), and
+  [drafting shapes](../reasoning/validation.md#schema-discovery-and-drafted-shapes) from
+  existing graphs.
+- The [ontology workbench](../visualization/ontology-workbench.md) edits OWL classes, SKOS
+  thesauri, and SHACL shapes in the browser with live classification.
+- The [museum ontology and validation tutorial](../examples/museum/ontology-and-validation.md)
+  walks through tracing an unintended `owl:sameAs` inference from a branch preview to a
+  corrected merge.
