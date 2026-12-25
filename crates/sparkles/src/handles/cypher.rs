@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 pub use sparkles_cypher::settings::{NameMap, check_language, check_namespace};
 pub use sparkles_cypher::{
     Answer, Batch, Code, Cursor, CypherError, Diagnostic, Explained, Format, Mode, MultiValued,
-    Node, Notification, Options, Path, Prepared, QueryResultsFormat, Relationship, Scalar,
-    Settings, Value as CypherValue,
+    Node, Notification, Options, Parameter, Parameters, Path, Prepared, QueryResultsFormat,
+    Relationship, Scalar, Settings, Value as CypherValue,
 };
 use std::sync::Arc;
 
@@ -66,11 +66,11 @@ impl Cypher {
 
     /// [`prepare`](Self::prepare) against a snapshot the caller holds. The dataset's
     /// prefixes apply when `opts` has none.
-    pub fn prepare_on(
+    pub fn prepare_on<'p>(
         &self,
         snap: Arc<Snapshot>,
         text: &str,
-        parameters: &Map<String, Value>,
+        parameters: impl Into<Parameters<'p>>,
         opts: &Options,
     ) -> std::result::Result<Prepared, CypherError> {
         let state = self.ds.state();

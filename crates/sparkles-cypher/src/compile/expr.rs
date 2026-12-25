@@ -98,7 +98,7 @@ impl Compiler<'_> {
         if let Some(c) = self.converted.get(name) {
             return Ok(c.clone());
         }
-        let Some(v) = self.params.get(name) else {
+        let Some(c) = self.params.constant(name, &mut self.meter)? else {
             return Err(Diagnostic::new(
                 Code::Parameter,
                 "MissingParameter",
@@ -107,7 +107,6 @@ impl Compiler<'_> {
             .at(pos)
             .into());
         };
-        let c = Const::from_json(v, &mut self.meter)?;
         self.converted.insert(name.to_string(), c.clone());
         Ok(c)
     }

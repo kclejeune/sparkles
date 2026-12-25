@@ -22,6 +22,8 @@ pub enum Const {
     Str(Arc<str>),
     List(Arc<[Const]>),
     Map(Arc<[(Arc<str>, Const)]>),
+    /// a literal of a type that neither the text of a query nor JSON has, such as a date
+    Typed(Arc<Literal>),
 }
 
 /// The bytes of a shared text besides its characters.
@@ -232,6 +234,7 @@ impl Size {
             Const::Float(x) if *x == 0.0 || (1e-5..1e16).contains(&x.abs()) => Tally::plain(32),
             Const::Float(_) => Tally::plain(352),
             Const::Str(s) => Tally::of(s),
+            Const::Typed(l) => return Size::literal(l, None),
             Const::List(_) | Const::Map(_) => Tally::default(),
         };
         let (term, json) = match c {
@@ -358,7 +361,100 @@ pub(crate) fn long(text: &str) -> bool {
     text.len() >= LONG
 }
 
+/// A parameter with its Cypher type, for a protocol whose values say more than JSON does.
+/// The caller has admitted the memory of the value itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Parameter {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    String(Arc<str>),
+    /// a literal of another type, such as `xsd:date`
+    Literal(Arc<Literal>),
+    List(Vec<Parameter>),
+    Map(Vec<(Arc<str>, Parameter)>),
+}
+
+/// The parameters of a request.
+#[derive(Clone, Copy, Debug)]
+pub enum Parameters<'a> {
+    Json(&'a serde_json::Map<String, J>),
+    Typed(&'a [(Arc<str>, Parameter)]),
+}
+
+impl<'a> From<&'a serde_json::Map<String, J>> for Parameters<'a> {
+    fn from(map: &'a serde_json::Map<String, J>) -> Self {
+        Parameters::Json(map)
+    }
+}
+
+impl<'a> From<&'a [(Arc<str>, Parameter)]> for Parameters<'a> {
+    fn from(list: &'a [(Arc<str>, Parameter)]) -> Self {
+        Parameters::Typed(list)
+    }
+}
+
+impl Parameters<'_> {
+    /// The constant of the parameter `name`, or `None` when the request has none.
+    pub(crate) fn constant(&self, name: &str, meter: &mut Meter) -> Result<Option<Const>> {
+        match self {
+            Parameters::Json(map) => map
+                .get(name)
+                .map(|v| Const::from_json(v, meter))
+                .transpose(),
+            Parameters::Typed(list) => list
+                .iter()
+                .find(|(n, _)| **n == *name)
+                .map(|(_, v)| Const::from_parameter(v, meter))
+                .transpose(),
+        }
+    }
+}
+
 impl Const {
+    /// The constant of a typed parameter, admitted before it is built. A text is shared
+    /// with the parameter.
+    fn from_parameter(v: &Parameter, meter: &mut Meter) -> Result<Const> {
+        Ok(match v {
+            Parameter::Null => Const::Null,
+            Parameter::Boolean(b) => Const::Bool(*b),
+            Parameter::Integer(n) => {
+                meter.many(1, 20 + TEXT)?;
+                Const::Int(n.to_string().into())
+            }
+            Parameter::Float(x) => Const::Float(*x),
+            Parameter::String(s) => {
+                // the plan keeps the text after the request's message is gone
+                meter.many(1, s.len() + TEXT)?;
+                Const::Str(s.clone())
+            }
+            Parameter::Literal(l) => {
+                meter.many(1, l.value().len() + 2 * TEXT)?;
+                Const::Typed(l.clone())
+            }
+            Parameter::List(items) => {
+                meter.many(items.len(), 2 * size_of::<Const>())?;
+                let mut out = Vec::with_capacity(items.len());
+                for v in items {
+                    meter.tick()?;
+                    out.push(Const::from_parameter(v, meter)?);
+                }
+                Const::List(out.into())
+            }
+            Parameter::Map(entries) => {
+                meter.many(entries.len(), 2 * size_of::<(Arc<str>, Const)>())?;
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    meter.tick()?;
+                    meter.many(1, k.len() + TEXT)?;
+                    out.push((k.clone(), Const::from_parameter(v, meter)?));
+                }
+                Const::Map(out.into())
+            }
+        })
+    }
+
     /// The constant of a JSON value, admitted before it is built.
     pub fn from_json(v: &J, meter: &mut Meter) -> Result<Const> {
         Ok(match v {
@@ -401,6 +497,7 @@ impl Const {
         // the term and its allocations
         96 + match self {
             Const::Str(s) => s.len() as u64,
+            Const::Typed(l) => (l.value().len() + l.datatype().as_str().len()) as u64,
             c => Size::scalar(c).text.total(),
         }
     }
@@ -465,6 +562,7 @@ impl Const {
             Const::Int(n) => Literal::new_typed_literal(&**n, xsd::INTEGER),
             Const::Float(x) => Literal::from(*x),
             Const::Str(s) => Literal::new_simple_literal(&**s),
+            Const::Typed(l) => (**l).clone(),
             Const::List(items) => {
                 let terms = items
                     .iter()
@@ -523,6 +621,7 @@ impl Hash for Same<'_> {
             Const::Bool(b) => b.hash(state),
             Const::Int(s) | Const::Str(s) => s.hash(state),
             Const::Float(x) => x.to_bits().hash(state),
+            Const::Typed(l) => l.hash(state),
             Const::List(l) => l.iter().for_each(|c| Same(c).hash(state)),
             Const::Map(m) => m.iter().for_each(|(k, c)| {
                 k.hash(state);

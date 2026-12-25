@@ -14,8 +14,8 @@ use crate::read::Reader;
 use crate::row::{Batch, element_id};
 use crate::settings::{MultiValued, Settings};
 use crate::shape::{self, Shown};
+use crate::value::Parameters;
 use oxrdf::{Literal, NamedNode, Term, Variable};
-use serde_json::{Map, Value as J};
 use sparkles_core::sparql::evidence::Reading;
 use sparkles_core::sparql::output::{OutputBudget, OwnedRow};
 use sparkles_core::sparql::reasoning::Applied;
@@ -64,12 +64,12 @@ pub struct Prepared {
 }
 
 /// Parse and compile a query against a snapshot.
-pub fn prepare(
+pub fn prepare<'p>(
     snap: Arc<Snapshot>,
     facts: &FactsCache,
     settings: Arc<Settings>,
     text: &str,
-    parameters: &Map<String, J>,
+    parameters: impl Into<Parameters<'p>>,
     options: &Options,
 ) -> Result<Prepared> {
     let started = Instant::now();
@@ -124,7 +124,7 @@ pub fn prepare(
     );
     let held = Meter::new(&reader.budget)?;
     let plan = depth::with_stack(STACK, || {
-        compile(&ast, &names, parameters, &config, &reader, held)
+        compile(&ast, &names, parameters.into(), &config, &reader, held)
     })?;
     reader.budget.check()?;
     Ok(Prepared {

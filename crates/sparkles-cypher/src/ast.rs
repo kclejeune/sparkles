@@ -300,11 +300,44 @@ pub enum Clause {
         list: Expr,
         var: Var,
     },
+    /// `CALL db.labels() YIELD label` and its kin
+    Schema {
+        schema: Schema,
+        var: Var,
+    },
     With {
         body: Projection,
         filter: Option<Expr>,
     },
     Return(Projection),
+}
+
+/// A procedure that lists names of the caller's view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schema {
+    Labels,
+    RelationshipTypes,
+    PropertyKeys,
+}
+
+impl Schema {
+    pub fn named(name: &str) -> Option<Schema> {
+        Some(match name {
+            "db.labels" => Schema::Labels,
+            "db.relationshipTypes" => Schema::RelationshipTypes,
+            "db.propertyKeys" => Schema::PropertyKeys,
+            _ => return None,
+        })
+    }
+
+    /// The column it yields.
+    pub fn column(self) -> &'static str {
+        match self {
+            Schema::Labels => "label",
+            Schema::RelationshipTypes => "relationshipType",
+            Schema::PropertyKeys => "propertyKey",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

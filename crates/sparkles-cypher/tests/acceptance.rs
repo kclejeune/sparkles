@@ -1623,3 +1623,120 @@ fn lists_compare_and_sort_by_their_elements() {
         [json!([[], [null, 1]])]
     );
 }
+
+/// The schema procedures of spec F29 §8.2: the names of the view, alone and inside a
+/// query.
+#[test]
+fn schema_procedures_list_the_names_of_the_view() {
+    let db = db("");
+    assert_eq!(
+        db.rows("CALL db.labels()"),
+        [json!(["Company"]), json!(["Manager"]), json!(["Person"])]
+    );
+    assert_eq!(db.get("CALL db.labels")["data"]["fields"], json!(["label"]));
+    // a predicate is a type for its nodes and a key for its literals
+    assert_eq!(
+        db.rows("CALL db.relationshipTypes()"),
+        [json!(["KNOWS"]), json!(["WORKS_FOR"])]
+    );
+    assert_eq!(
+        db.rows("CALL db.propertyKeys() YIELD *"),
+        [
+            json!(["age"]),
+            json!(["name"]),
+            json!(["role"]),
+            json!(["since"])
+        ]
+    );
+    let joined = db.get(
+        "MATCH (m:Manager) CALL db.labels() YIELD label AS l WHERE l STARTS WITH 'P' \
+         RETURN m.name AS name, l",
+    );
+    assert_eq!(joined["data"]["fields"], json!(["name", "l"]));
+    assert_eq!(rows(&joined), [json!(["Carol", "Person"])]);
+    assert_eq!(
+        db.rows("CALL db.labels() YIELD label RETURN count(*) AS n"),
+        [json!([3])]
+    );
+    refusals(
+        &db,
+        &[
+            ("CALL db.labels() RETURN 1", "UnexpectedSyntax"),
+            ("CALL db.labels(1)", "InvalidNumberOfArguments"),
+            ("CALL db.labels() YIELD name", "UndefinedVariable"),
+            ("CALL db.indexes()", "UnsupportedFeature"),
+            (
+                "MATCH (label) CALL db.labels() YIELD label RETURN 1",
+                "VariableAlreadyBound",
+            ),
+        ],
+    );
+}
+
+/// A parameter with a Cypher type keeps the type that JSON cannot say.
+#[test]
+fn typed_parameters_keep_their_types() {
+    use oxrdf::{Literal, NamedNode};
+    use sparkles_cypher::Parameter;
+    let db = db("ex:alice ex:born \"1990-05-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n");
+    let date = Literal::new_typed_literal(
+        "1990-05-01",
+        NamedNode::new("http://www.w3.org/2001/XMLSchema#date").unwrap(),
+    );
+    let list = [
+        ("d".into(), Parameter::Literal(Arc::new(date.clone()))),
+        ("x".into(), Parameter::Float(f64::INFINITY)),
+        ("n".into(), Parameter::Integer(i64::MIN)),
+        (
+            "m".into(),
+            Parameter::Map(vec![(
+                "l".into(),
+                Parameter::List(vec![
+                    Parameter::Null,
+                    Parameter::Boolean(true),
+                    Parameter::String("a".into()),
+                    Parameter::Literal(Arc::new(date)),
+                ]),
+            )]),
+        ),
+    ];
+    let run = |query: &str| -> Vec<Vec<String>> {
+        prepare(
+            db.store.snapshot(),
+            &db.facts,
+            db.settings.clone(),
+            query,
+            &list[..],
+            &Options::default(),
+        )
+        .and_then(|p| p.run(true))
+        .unwrap()
+        .rows()
+        .map(|r| {
+            r.iter()
+                .map(|v| match v {
+                    Value::Literal(l) => l.to_string(),
+                    v => format!("{v:?}"),
+                })
+                .collect()
+        })
+        .collect()
+    };
+    assert_eq!(
+        run("MATCH (p:Person) WHERE p.born = $d RETURN p.name, $d"),
+        [[
+            "\"Alice\"",
+            "\"1990-05-01\"^^<http://www.w3.org/2001/XMLSchema#date>"
+        ]]
+    );
+    assert_eq!(
+        run("RETURN $x, $n, $n = -9223372036854775808"),
+        [[
+            "\"INF\"^^<http://www.w3.org/2001/XMLSchema#double>",
+            "\"-9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+        ]]
+    );
+    assert!(run("RETURN $m.l AS l")[0][0].contains("1990-05-01"));
+    assert_eq!(run("UNWIND $m.l AS v RETURN v").len(), 4);
+}

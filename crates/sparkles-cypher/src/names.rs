@@ -17,7 +17,7 @@ use sparkles_core::access::GraphAccess;
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::store::Snapshot;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
@@ -42,6 +42,10 @@ pub struct ViewFacts {
     pub has_reifiers: bool,
     /// what the numbers of a predicate need as join keys, read when a query first asks
     numbers: Mutex<HashMap<NamedNode, Numbers>>,
+    /// the predicates with a node as an object, and those with a literal, read when a
+    /// query first lists them
+    linking: OnceLock<Vec<NamedNode>>,
+    keys: OnceLock<Vec<NamedNode>>,
 }
 
 /// Which numbers a predicate has that equal another number whose double differs from
@@ -135,6 +139,44 @@ impl ViewFacts {
         };
         self.numbers.lock().insert(p.clone(), found);
         Ok(found)
+    }
+
+    /// The predicates that are a relationship type of the view.
+    pub(crate) fn linking(&self, reader: &Reader) -> Result<Vec<NamedNode>> {
+        self.having(reader, &self.linking, |v| {
+            alg::not(alg::call(Function::IsLiteral, vec![v]))
+        })
+    }
+
+    /// The predicates that are a property key of the view.
+    pub(crate) fn keys(&self, reader: &Reader) -> Result<Vec<NamedNode>> {
+        self.having(reader, &self.keys, |v| {
+            alg::call(Function::IsLiteral, vec![v])
+        })
+    }
+
+    /// The predicates that have an object which passes a test. The search for one stops
+    /// at the first.
+    fn having(
+        &self,
+        reader: &Reader,
+        known: &OnceLock<Vec<NamedNode>>,
+        test: impl Fn(alg::E) -> alg::E,
+    ) -> Result<Vec<NamedNode>> {
+        if let Some(found) = known.get() {
+            return Ok(found.clone());
+        }
+        let (s, v) = (Variable::new_unchecked("s"), Variable::new_unchecked("v"));
+        let mut meter = Meter::new(&reader.budget)?;
+        let mut found = Vec::new();
+        for p in self.predicates() {
+            let read = alg::bgp(vec![alg::tp(s.clone(), p.clone(), v.clone())]);
+            if reader.any(alg::filter(read, Some(test(alg::var(&v)))), &v)? {
+                meter.many(2, p.as_str().len() + 64)?;
+                found.push(p.clone());
+            }
+        }
+        Ok(known.get_or_init(|| found).clone())
     }
 
     /// Whether `n.p` has at most one value for every node of the view.

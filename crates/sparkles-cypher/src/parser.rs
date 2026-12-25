@@ -232,6 +232,11 @@ impl Parser<'_> {
                 self.need_keyword("AS")?;
                 let var = self.var()?;
                 out.push(Clause::Unwind { list, var });
+            } else if let Some((schema, end)) = self.schema() {
+                self.at = end;
+                if self.procedure(pos, schema, &mut out)? {
+                    return Ok(out);
+                }
             } else if self.keyword("WITH") {
                 let body = self.projection(pos)?;
                 let filter = self.filter()?;
@@ -260,6 +265,102 @@ impl Parser<'_> {
         }
     }
 
+    /// The schema procedure that a `CALL` at the cursor names, and the token after it.
+    fn schema(&self) -> Option<(Schema, usize)> {
+        let (Tok::Ident(db), Tok::Ident(name)) = (self.ahead(1), self.ahead(3)) else {
+            return None;
+        };
+        if !self.at_keyword("CALL") || *self.ahead(2) != Tok::Punct(".") {
+            return None;
+        }
+        Schema::named(&format!("{db}.{name}")).map(|s| (s, self.at + 4))
+    }
+
+    /// The rest of a call after the name of its procedure. A call that is a whole query
+    /// returns what it yields, and the answer says whether this one is.
+    fn procedure(&mut self, pos: Pos, schema: Schema, out: &mut Vec<Clause>) -> Result<bool> {
+        let ends = |p: &Self| matches!(p.peek(), Tok::End | Tok::Punct(";"));
+        let alone = out.is_empty();
+        if self.punct("(") {
+            if !self.at_punct(")") {
+                return Err(syntax(
+                    self.pos(),
+                    "InvalidNumberOfArguments",
+                    format!("the procedure for {} takes no argument", schema.column()),
+                ));
+            }
+            self.next();
+        } else if !(alone && ends(self)) {
+            return Err(self.unexpected("'('"));
+        }
+        let mut var = Var {
+            name: schema.column().to_string(),
+            pos,
+        };
+        let mut filter = None;
+        if self.keyword("YIELD") {
+            let star = alone && self.punct("*");
+            if !star {
+                let column = self.var()?;
+                if column.name != schema.column() {
+                    return Err(syntax(
+                        column.pos,
+                        "UndefinedVariable",
+                        format!(
+                            "the procedure yields {}, not '{}'",
+                            schema.column(),
+                            column.name
+                        ),
+                    ));
+                }
+                var = if self.keyword("AS") {
+                    self.var()?
+                } else {
+                    column
+                };
+            }
+            filter = self.filter()?;
+            if star && !ends(self) {
+                return Err(self.unexpected("the end of the query after YIELD *"));
+            }
+        } else if !(alone && ends(self)) {
+            return Err(self.unexpected("YIELD after a procedure inside a query"));
+        }
+        let whole = |star: bool, items: Vec<Item>| Projection {
+            distinct: false,
+            star,
+            items,
+            order: Vec::new(),
+            skip: None,
+            limit: None,
+            pos,
+        };
+        out.push(Clause::Schema {
+            schema,
+            var: var.clone(),
+        });
+        if filter.is_some() {
+            out.push(Clause::With {
+                body: whole(true, Vec::new()),
+                filter,
+            });
+        }
+        if !(alone && ends(self)) {
+            return Ok(false);
+        }
+        let item = Item {
+            expr: Expr {
+                kind: Kind::Var(var.name.clone()),
+                pos: var.pos,
+                depth: 1,
+            },
+            text: var.name,
+            alias: None,
+        };
+        out.push(Clause::Return(whole(false, vec![item])));
+        Ok(true)
+    }
+
     /// Refuse the clause at the cursor by name when Cypher has it and Sparkles does not.
     fn refuse_clause(&self) -> Result<()> {
         let Tok::Ident(word) = self.peek() else {
@@ -284,7 +385,8 @@ impl Parser<'_> {
             ),
             "CALL" => refuse(
                 "CALL",
-                "procedures are not supported. The schema route lists classes and predicates.",
+                "there is no such procedure. The procedures are db.labels(), \
+                 db.relationshipTypes() and db.propertyKeys().",
             ),
             "MANDATORY" if next("MATCH") => {
                 refuse("MANDATORY MATCH", "MANDATORY MATCH is not supported")

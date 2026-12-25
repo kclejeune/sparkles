@@ -17,10 +17,9 @@ use crate::meter::Meter;
 use crate::names::{Names, Role};
 use crate::read::Reader;
 use crate::settings::MultiValued;
-use crate::value::{Const, MAX_LEVELS, Same, Seen, Size, bounded, too_deep};
+use crate::value::{Const, MAX_LEVELS, Parameters, Same, Seen, Size, TEXT, bounded, too_deep};
 use alg::{E, P};
 use oxrdf::{NamedNode, Term, Variable};
-use serde_json::{Map, Value as J};
 use spargebra::Query as Algebra;
 use spargebra::algebra::{AggregateExpression, AggregateFunction, OrderExpression};
 use spargebra::term::GroundTerm;
@@ -94,6 +93,7 @@ impl Ty {
             Const::Str(_) => Ty::Plain,
             Const::List(_) => Ty::List,
             Const::Map(_) => Ty::Any,
+            Const::Typed(_) => Ty::Stored,
         }
     }
 }
@@ -453,7 +453,7 @@ pub struct Config {
 
 pub(crate) struct Compiler<'a> {
     names: &'a Names,
-    params: &'a Map<String, J>,
+    params: Parameters<'a>,
     config: &'a Config,
     /// reads what the names do not say about the data
     reader: &'a Reader,
@@ -487,7 +487,7 @@ pub(crate) struct Compiler<'a> {
 pub fn compile(
     query: &Query,
     names: &Names,
-    params: &Map<String, J>,
+    params: Parameters<'_>,
     config: &Config,
     reader: &Reader,
     meter: Meter,
@@ -724,6 +724,7 @@ impl Compiler<'_> {
                     self.matching(&mut t, *optional, parts, filter.as_ref())?;
                 }
                 Clause::Unwind { list, var } => self.unwind(&mut t, list, var)?,
+                Clause::Schema { schema, var } => self.schema(&mut t, *schema, var)?,
                 Clause::With { body, filter } => self.with(&mut t, body, filter.as_ref())?,
                 Clause::Return(body) => {
                     let (fields, shapes) = self.returning(&mut t, body, dedupe)?;
@@ -740,6 +741,43 @@ impl Compiler<'_> {
             "InvalidClauseComposition",
             "a read-only query must end with RETURN",
         ))
+    }
+
+    /// The names of the caller's view, one row for each (spec F29 §8.2).
+    fn schema(&mut self, t: &mut Table, schema: Schema, name: &Var) -> Result<()> {
+        if find(&t.scope, &name.name).is_some() {
+            return Err(semantic(
+                name.pos,
+                "VariableAlreadyBound",
+                format!("the variable '{}' is already in scope", name.name),
+            ));
+        }
+        let facts = self.names.facts.clone();
+        let (role, found) = match schema {
+            Schema::Labels => (Role::Label, facts.classes().cloned().collect()),
+            Schema::RelationshipTypes => (Role::Type, facts.linking(self.reader)?),
+            Schema::PropertyKeys => (Role::Key, facts.keys(self.reader)?),
+        };
+        self.meter.many(found.len(), 2 * size_of::<String>())?;
+        let mut shown = Vec::with_capacity(found.len());
+        for iri in &found {
+            let text = self.names.show(role, iri);
+            self.meter.many(1, text.len() + TEXT)?;
+            shown.push(text);
+        }
+        shown.sort_unstable();
+        self.meter.rows(shown.len())?;
+        self.meter
+            .many(shown.len(), 2 * size_of::<Vec<Option<GroundTerm>>>())?;
+        let mut rows = Vec::with_capacity(shown.len());
+        for text in shown {
+            rows.push(vec![self.cell(&Const::Str(text.into()), name.pos)?]);
+        }
+        let v = self.var(&name.name);
+        t.join(alg::values(vec![v.clone()], rows));
+        t.scope
+            .push((name.name.clone(), Binding::Cell(v, Ty::Plain)));
+        Ok(())
     }
 
     fn unwind(&mut self, t: &mut Table, list: &Expr, name: &Var) -> Result<()> {

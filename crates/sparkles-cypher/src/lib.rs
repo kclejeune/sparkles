@@ -33,3 +33,4 @@ pub use row::{Batch, Node, Path, Relationship, Scalar, Value};
 pub use run::{Answer, Cursor, Explained, Options, Prepared, prepare};
 pub use settings::{Catalog, DEFAULT_MAX_PATH_LENGTH, MultiValued, Settings};
 pub use sparesults::QueryResultsFormat;
+pub use value::{Parameter, Parameters};
