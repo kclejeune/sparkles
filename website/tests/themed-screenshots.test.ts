@@ -105,6 +105,14 @@ async function loadAstroSatteri() {
   };
 }
 
+async function loadAstroImageImportResolver() {
+  const websiteDir = path.resolve(import.meta.dirname, "..");
+  const modPath = path.join(websiteDir, "node_modules/astro/dist/assets/utils/resolveImports.js");
+  return (await import(pathToFileURL(modPath).href)) as {
+    imageSrcToImportId: (imageSrc: string, filePath: string) => string | undefined;
+  };
+}
+
 describe("themedScreenshots HAST plugin", () => {
   test("wraps paired local images with one accessible role=img label for both themes", () => {
     const fx = makeFixture();
@@ -155,20 +163,23 @@ describe("themedScreenshots HAST plugin", () => {
         localImagePaths,
       );
 
-      // Must emit ../images/sub/light/target.png (the validated canonical sibling),
-      // never ../images/light/alias.png (the decoy at the symlink's directory).
+      // Must emit ../images/sub/light/target.png and ../images/sub/target.png
+      // (the validated canonical assets), never ../images/light/alias.png.
       assert.match(html, /src="\.\.\/images\/sub\/light\/target\.png"/);
+      assert.match(html, /src="\.\.\/images\/sub\/target\.png"/);
       assert.doesNotMatch(html, /images\/light\/alias\.png/);
       assert.equal(localImagePaths.has("../images/sub/light/target.png"), true);
+      assert.equal(localImagePaths.has("../images/sub/target.png"), true);
     } finally {
       fx.cleanup();
     }
   });
 
-  test("registers exact decoded light paths through the full Astro Sätteri pipeline including suffixed links", async () => {
+  test("registers canonical dark and light paths through Astro Sätteri and asset import resolution for suffixed links", async () => {
     const fx = makeFixture();
     try {
       const { createSatteriMarkdownProcessor } = await loadAstroSatteri();
+      const { imageSrcToImportId } = await loadAstroImageImportResolver();
       const processor = await createSatteriMarkdownProcessor({
         syntaxHighlight: false,
         hastPlugins: [themedScreenshots({ site: fx.site })],
@@ -176,22 +187,36 @@ describe("themedScreenshots HAST plugin", () => {
 
       const rootFile = path.join(fx.docsDir, "root-page.md");
       const rendered = await processor.render(
-        "![Root shot](images/paired.png?v=1#top)\n\n![Plain shot](images/paired.png)",
+        "![Root shot](images/paired.png?v=1#top)",
         { fileURL: pathToFileURL(rootFile) },
       );
 
-      assert.ok(
-        rendered.metadata.localImagePaths.includes("images/light/paired.png"),
-        "localImagePaths should contain the canonical light image path without suffix",
+      assert.deepEqual(
+        [...rendered.metadata.localImagePaths].sort(),
+        ["images/light/paired.png", "images/paired.png"],
+        "both dark and light paths should be normalized without query/fragment suffixes",
       );
       assert.doesNotMatch(
         rendered.code,
-        /src="images\/light\/paired\.png/,
-        "Astro's image-marker plugin should mark every emitted light <img> with __ASTRO_IMAGE_",
+        /\ssrc="images\//,
+        "Astro's image-marker plugin should mark both dark and light <img> elements with __ASTRO_IMAGE_",
       );
-      const markers = [...rendered.code.matchAll(/__ASTRO_IMAGE_="([^"]+)"/g)];
-      const lightMarkers = markers.filter((m) => m[1]!.includes("images/light/paired.png"));
-      assert.equal(lightMarkers.length, 2, "both plain and suffixed images should emit Astro-marked light siblings");
+      const markers = [...rendered.code.matchAll(/__ASTRO_IMAGE_="([^"]+)"/g)].map((m) =>
+        JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&")) as {
+          src: string;
+        },
+      );
+      assert.deepEqual(
+        markers.map((m) => m.src),
+        ["images/light/paired.png", "images/paired.png"],
+      );
+      for (const { src } of markers) {
+        const importId = imageSrcToImportId(src, "docs/root-page.md");
+        assert.ok(
+          importId && importId.startsWith(`${src}?`),
+          `Astro imageSrcToImportId should accept normalized path ${src}`,
+        );
+      }
     } finally {
       fx.cleanup();
     }
@@ -270,6 +295,17 @@ describe("themedScreenshots HAST plugin", () => {
       );
       assert.throws(
         () => render("![Broken](../images/broken.png)", file, fx.site),
+        PublicationBoundaryError,
+      );
+
+      // A .png symlink in docs/images/light/ resolving to a non-.png asset (e.g. SVG) is rejected.
+      fs.writeFileSync(path.join(fx.docsDir, "images", "sneaky.png"), "dark-bytes");
+      fs.symlinkSync(
+        path.join(fx.docsDir, "images", "diagram.svg"),
+        path.join(fx.docsDir, "images", "light", "sneaky.png"),
+      );
+      assert.throws(
+        () => render("![Sneaky](../images/sneaky.png)", file, fx.site),
         PublicationBoundaryError,
       );
     } finally {
@@ -422,23 +458,31 @@ describe("docsLoader light-image dev watcher", () => {
       const initialDigest = entries.get("guides/page")?.digest;
       assert.deepEqual(renderCalls, ["guides/page", "root-page"]);
 
+      const emitAndAwait = async (event: string, targetPath: string) => {
+        const listeners = watcher.listeners(event) as Array<(value: string) => unknown>;
+        assert.ok(listeners.length > 0, `expected listener registered for ${event}`);
+        const results = listeners.map((fn) => fn(targetPath));
+        assert.ok(
+          results.some((r) => r instanceof Promise),
+          `watcher ${event} listener should return an awaitable Promise`,
+        );
+        await Promise.all(results);
+      };
+
       const addedLight = path.join(lightDir, "dark-only.png");
       fs.writeFileSync(addedLight, "new-light-bytes");
-      watcher.emit("add", addedLight);
-      await new Promise((r) => setTimeout(r, 30));
+      await emitAndAwait("add", addedLight);
 
       assert.deepEqual(renderCalls, ["guides/page", "root-page", "guides/page"]);
       const afterAddDigest = entries.get("guides/page")?.digest;
       assert.notEqual(afterAddDigest, initialDigest, "adding a light image should change page digest");
 
       fs.writeFileSync(addedLight, "updated-light-bytes");
-      watcher.emit("change", addedLight);
-      await new Promise((r) => setTimeout(r, 30));
+      await emitAndAwait("change", addedLight);
       assert.deepEqual(renderCalls, ["guides/page", "root-page", "guides/page", "guides/page"]);
 
       fs.unlinkSync(addedLight);
-      watcher.emit("unlink", addedLight);
-      await new Promise((r) => setTimeout(r, 30));
+      await emitAndAwait("unlink", addedLight);
       assert.deepEqual(renderCalls, [
         "guides/page",
         "root-page",

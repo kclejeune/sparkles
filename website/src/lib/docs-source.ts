@@ -699,21 +699,26 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
         `${candidate} resolves to ${real}, outside the public asset directories (${assetDirs.map((d) => `docs/${d}/`).join(", ")})`,
       );
     }
+    if (path.extname(real).toLowerCase() !== ".png") {
+      throw new PublicationBoundaryError(
+        `${candidate} resolves to ${real}, which is not a .png screenshot`,
+      );
+    }
     return real;
   }
 
   /**
-   * Resolve a Markdown `<img>` `src` written in `fromFile` to its paired
-   * light-mode sibling (`<dir>/light/<file>`) when both live inside the public
-   * asset directories and the light sibling exists on disk. The emitted
-   * `lightSrc` is always derived from the validated canonical `lightReal` path
-   * (with no query/fragment suffix) so aliased or symlinked primaries can
-   * never emit a different asset than the one validated.
+   * Resolve a Markdown `<img>` `src` written in `fromFile` to its canonical
+   * dark primary and paired light-mode sibling (`<dir>/light/<file>`) when
+   * both live inside the public asset directories and the light sibling exists
+   * on disk. Both emitted URLs are derived from the validated canonical paths
+   * (with no query/fragment suffix) so aliased, symlinked, or suffixed
+   * primaries resolve cleanly through Astro's asset import pipeline.
    */
   function pairedLightImage(
     src: string,
     fromFile: string,
-  ): { lightSrc: string; lightReal: string } | undefined {
+  ): { darkSrc: string; lightSrc: string; lightReal: string } | undefined {
     if (!src || SCHEME.test(src) || src.startsWith("//") || src.startsWith("/")) return undefined;
     const match = /^([^?#]*)([?#].*)?$/.exec(src);
     const pathname = match?.[1] ?? src;
@@ -743,9 +748,13 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     } catch {
       fromDir = path.dirname(fromFile);
     }
-    const rel = toPosix(path.relative(fromDir, lightReal));
-    const lightSrc = rel.split("/").map(encodeURIComponent).join("/");
-    return { lightSrc, lightReal };
+    const relativeEncoded = (target: string) =>
+      toPosix(path.relative(fromDir, target)).split("/").map(encodeURIComponent).join("/");
+    return {
+      darkSrc: relativeEncoded(primaryReal),
+      lightSrc: relativeEncoded(lightReal),
+      lightReal,
+    };
   }
 
   /** The URL an export uses for a checked local image: a copy the build serves. */

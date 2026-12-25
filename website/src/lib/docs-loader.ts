@@ -181,11 +181,11 @@ export function docsLoader(
         return true;
       };
 
-      watcher.on("add", (added) => {
-        void reloadLightImage(added);
+      watcher.on("add", async (added) => {
+        await reloadLightImage(added);
       });
-      watcher.on("unlink", (removed) => {
-        void reloadLightImage(removed);
+      watcher.on("unlink", async (removed) => {
+        await reloadLightImage(removed);
       });
       watcher.on("change", async (changed) => {
         const resolved = path.resolve(changed);

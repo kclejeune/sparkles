@@ -252,13 +252,20 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
         if (!pair) return;
 
         const astro = ctx.data.astro as { localImagePaths?: Set<string> } | undefined;
-        let decodedLight = pair.lightSrc;
-        try {
-          decodedLight = decodeURI(pair.lightSrc);
-        } catch {
-          // Keep as written.
+        const decodePath = (value: string): string => {
+          try {
+            return decodeURI(value);
+          } catch {
+            return value;
+          }
+        };
+        if (astro?.localImagePaths) {
+          if (/[?#]/.test(rawSrc)) {
+            astro.localImagePaths.delete(decodePath(rawSrc));
+          }
+          astro.localImagePaths.add(decodePath(pair.darkSrc));
+          astro.localImagePaths.add(decodePath(pair.lightSrc));
         }
-        astro?.localImagePaths?.add(decodedLight);
 
         const { src: _src, alt, className: _className, class: _rawClass, ...rest } = props;
         const classAttr = (extra: string) => [...new Set([...existingClasses, extra])].join(" ");
@@ -290,7 +297,7 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
               tagName: "img",
               properties: {
                 ...rest,
-                src: rawSrc,
+                src: pair.darkSrc,
                 alt: "",
                 "aria-hidden": "true",
                 class: classAttr("sp-shot-dark"),
