@@ -503,23 +503,14 @@ pub(super) fn renameat2_noreplace_path(src: &Path, dst: &Path) -> io::Result<()>
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let cb = CString::new(dst.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    // SAFETY: `ca` and `cb` are valid NUL-terminated C strings passed to Linux `renameat2`
-    // with `AT_FDCWD` and `RENAME_NOREPLACE`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            ca.as_ptr(),
-            libc::AT_FDCWD,
-            cb.as_ptr(),
-            libc::RENAME_NOREPLACE as libc::c_uint,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &ca,
+        rustix::fs::CWD,
+        &cb,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from)
 }
 
 pub(super) fn replacement_moveout_name(lock_token: &str, rel: &str) -> String {

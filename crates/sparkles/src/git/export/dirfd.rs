@@ -1,12 +1,20 @@
 //! Unix `openat`/`*at` directory-descriptor primitives for symlink-safe worktree operations.
 
 use super::*;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub(super) const MAX_SYMLINK_TARGET_BYTES: usize = 64 * 1024;
+
+/// How every directory is opened: a symlink in place of the directory is refused.
+const OPEN_DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 /// Verified directory file descriptor pinned via `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 /// All descendant traversals and leaf mutations execute relative to this descriptor so a
@@ -23,25 +31,16 @@ impl VerifiedDir {
                 path: path.display().to_string(),
                 reason: "directory path contains NUL".into(),
             })?;
-        // SAFETY: `cpath` is a valid NUL-terminated path passed to `open`.
-        let raw = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(GitError::UnsafePath {
+        let fd = rustix::fs::open(&cpath, OPEN_DIR, Mode::empty()).map_err(|e| {
+            if e == Errno::LOOP {
+                GitError::UnsafePath {
                     path: path.display().to_string(),
                     reason: "directory root must not be a symlink".into(),
-                });
+                }
+            } else {
+                GitError::io(path, e.into())
             }
-            return Err(GitError::io(path, err));
-        }
-        // SAFETY: `raw` is a newly opened valid file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        })?;
         Ok(Self {
             fd,
             display_path: path.to_path_buf(),
@@ -60,13 +59,8 @@ impl VerifiedDir {
     }
 
     pub(super) fn dev_ino(&self) -> GitResult<(u64, u64)> {
-        // SAFETY: `libc::stat` is a plain C struct for which all-zero bytes are valid.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `self.fd` is a valid open directory fd and `st` is valid writable memory.
-        let rc = unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) };
-        if rc != 0 {
-            return Err(GitError::io(&self.display_path, io::Error::last_os_error()));
-        }
+        let st =
+            rustix::fs::fstat(&self.fd).map_err(|e| GitError::io(&self.display_path, e.into()))?;
         #[allow(clippy::unnecessary_cast)]
         Ok((st.st_dev as u64, st.st_ino as u64))
     }
@@ -139,13 +133,8 @@ impl VerifiedDir {
     }
 
     pub(super) fn create_private_dir(&self, name: &CStr) -> GitResult<Self> {
-        // SAFETY: name is a single generated component and the parent fd is live.
-        if unsafe { libc::mkdirat(self.raw_fd(), name.as_ptr(), 0o700) } != 0 {
-            return Err(GitError::io(
-                self.child_display(name),
-                io::Error::last_os_error(),
-            ));
-        }
+        rustix::fs::mkdirat(&self.fd, name, Mode::from_raw_mode(0o700))
+            .map_err(|e| GitError::io(self.child_display(name), e.into()))?;
         self.open_slot_dir(name)?
             .ok_or_else(|| GitError::io(self.child_display(name), io::ErrorKind::NotFound.into()))
     }
@@ -156,32 +145,20 @@ impl VerifiedDir {
     }
 
     pub(super) fn remove_private_dir(&self, name: &CStr) -> io::Result<()> {
-        // SAFETY: both arguments are live, and AT_REMOVEDIR only removes an empty directory.
-        if unsafe { libc::unlinkat(self.raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        // REMOVEDIR only removes an empty directory.
+        rustix::fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
     }
 
     pub(super) fn create_exclusive(&self, name: &CStr) -> GitResult<File> {
-        // SAFETY: the fd and name are live. O_EXCL creates a new directory entry.
-        let raw = unsafe {
-            libc::openat(
-                self.raw_fd(),
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw < 0 {
-            return Err(GitError::io(
-                self.child_display(name),
-                io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: openat returned a newly owned descriptor.
-        Ok(unsafe { File::from_raw_fd(raw) })
+        // EXCL creates a new directory entry.
+        rustix::fs::openat(
+            &self.fd,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map(File::from)
+        .map_err(|e| GitError::io(self.child_display(name), e.into()))
     }
 
     pub(super) fn has_leaf(&self, name: &CStr) -> GitResult<bool> {
@@ -222,8 +199,10 @@ impl VerifiedDir {
         let right = other
             .lstat_at(other_name)
             .map_err(|e| GitError::io(other.child_display(other_name), e))?;
-        Ok(left.st_mode & libc::S_IFMT == libc::S_IFREG
-            && (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
+        Ok(
+            FileType::from_raw_mode(left.st_mode) == FileType::RegularFile
+                && (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino),
+        )
     }
 
     pub(super) fn raw_fd(&self) -> std::os::fd::RawFd {
@@ -231,13 +210,7 @@ impl VerifiedDir {
     }
 
     pub(super) fn sync_io(&self) -> io::Result<()> {
-        // SAFETY: `self.fd` is a valid open directory descriptor.
-        let rc = unsafe { libc::fsync(self.fd.as_raw_fd()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        rustix::fs::fsync(&self.fd).map_err(io::Error::from)
     }
 
     pub(super) fn sync(&self) -> GitResult<()> {
@@ -258,69 +231,32 @@ impl VerifiedDir {
             path: rel_for_err.to_string(),
             reason: "path segment contains NUL".into(),
         })?;
-        let open_once = || {
-            // SAFETY: `self.fd` is a valid directory fd and `cname` is a NUL-terminated segment.
-            unsafe {
-                libc::openat(
-                    self.fd.as_raw_fd(),
-                    cname.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            }
+        let open_once = || rustix::fs::openat(&self.fd, &cname, OPEN_DIR, Mode::empty());
+        let refused = |e: Errno| match e {
+            Errno::LOOP => GitError::UnsafePath {
+                path: rel_for_err.to_string(),
+                reason: format!("symlink component {segment:?} is not allowed"),
+            },
+            Errno::NOTDIR => GitError::UnsafePath {
+                path: rel_for_err.to_string(),
+                reason: format!("ancestor component {segment:?} is not a directory"),
+            },
+            _ => GitError::io(self.display_path.join(segment), e.into()),
         };
-        let mut raw = open_once();
-        if raw < 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::ELOOP) => {
-                    return Err(GitError::UnsafePath {
-                        path: rel_for_err.to_string(),
-                        reason: format!("symlink component {segment:?} is not allowed"),
-                    });
+        let fd = match open_once() {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(Errno::NOENT) => {
+                match rustix::fs::mkdirat(&self.fd, &cname, Mode::from_raw_mode(0o777)) {
+                    Ok(()) => self.sync()?,
+                    // another process created it, and the second open checks what it is
+                    Err(Errno::EXIST) => {}
+                    Err(e) => return Err(GitError::io(self.display_path.join(segment), e.into())),
                 }
-                Some(libc::ENOTDIR) => {
-                    return Err(GitError::UnsafePath {
-                        path: rel_for_err.to_string(),
-                        reason: format!("ancestor component {segment:?} is not a directory"),
-                    });
-                }
-                Some(libc::ENOENT) => {
-                    if !create {
-                        return Ok(None);
-                    }
-                    // SAFETY: `self.fd` is a valid directory fd and `cname` is NUL-terminated.
-                    let mrc = unsafe { libc::mkdirat(self.fd.as_raw_fd(), cname.as_ptr(), 0o777) };
-                    if mrc == 0 {
-                        self.sync()?;
-                    } else {
-                        let merr = io::Error::last_os_error();
-                        if merr.kind() != io::ErrorKind::AlreadyExists {
-                            return Err(GitError::io(self.display_path.join(segment), merr));
-                        }
-                    }
-                    raw = open_once();
-                    if raw < 0 {
-                        let err2 = io::Error::last_os_error();
-                        return match err2.raw_os_error() {
-                            Some(libc::ELOOP) => Err(GitError::UnsafePath {
-                                path: rel_for_err.to_string(),
-                                reason: format!("symlink component {segment:?} is not allowed"),
-                            }),
-                            Some(libc::ENOTDIR) => Err(GitError::UnsafePath {
-                                path: rel_for_err.to_string(),
-                                reason: format!(
-                                    "ancestor component {segment:?} is not a directory"
-                                ),
-                            }),
-                            _ => Err(GitError::io(self.display_path.join(segment), err2)),
-                        };
-                    }
-                }
-                _ => return Err(GitError::io(self.display_path.join(segment), err)),
+                open_once().map_err(refused)?
             }
-        }
-        // SAFETY: `raw` is a newly opened valid directory fd.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            Err(e) => return Err(refused(e)),
+        };
         Ok(Some(Self {
             fd,
             display_path: self.display_path.join(segment),
@@ -352,46 +288,28 @@ impl VerifiedDir {
         Ok(Some((cur, leaf_c)))
     }
 
-    pub(super) fn lstat_at(&self, name: &CStr) -> io::Result<libc::stat> {
-        // SAFETY: `libc::stat` is a plain C struct for which all-zero bytes are valid.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `self.fd` is a valid directory fd, `name` is NUL-terminated, `st` is writable.
-        let rc = unsafe {
-            libc::fstatat(
-                self.fd.as_raw_fd(),
-                name.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc == 0 {
-            Ok(st)
-        } else {
-            Err(io::Error::last_os_error())
-        }
+    pub(super) fn lstat_at(&self, name: &CStr) -> io::Result<Stat> {
+        rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)
     }
 
     pub(super) fn open_regular_file_at(&self, name: &CStr, label: &str) -> GitResult<(File, u64)> {
-        // SAFETY: `self.fd` is a valid directory fd and `name` is NUL-terminated.
-        let raw = unsafe {
-            libc::openat(
-                self.fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(GitError::UnsafePath {
+        let fd = rustix::fs::openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            if e == Errno::LOOP {
+                GitError::UnsafePath {
                     path: label.to_string(),
                     reason: "symlink is not allowed".into(),
-                });
+                }
+            } else {
+                GitError::io(self.child_display(name), e.into())
             }
-            return Err(GitError::io(self.child_display(name), err));
-        }
-        // SAFETY: `raw` is a newly opened valid file descriptor.
-        let file = unsafe { File::from_raw_fd(raw) };
+        })?;
+        let file = File::from(fd);
         let meta = file
             .metadata()
             .map_err(|e| GitError::io(self.child_display(name), e))?;
@@ -408,20 +326,7 @@ impl VerifiedDir {
         let mut cap = 256usize;
         loop {
             let mut buf = vec![0u8; cap];
-            // SAFETY: `self.fd` is a valid directory fd, `name` is NUL-terminated, and
-            // `buf` has length `cap`.
-            let n = unsafe {
-                libc::readlinkat(
-                    self.fd.as_raw_fd(),
-                    name.as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let n = n as usize;
+            let n = rustix::fs::readlinkat_raw(&self.fd, name, &mut buf[..])?;
             if n < buf.len() {
                 buf.truncate(n);
                 return Ok(Some(buf));
@@ -444,23 +349,14 @@ impl VerifiedDir {
             path: name_str.clone(),
             reason: "staging name contains NUL".into(),
         })?;
-        // SAFETY: `self.fd` is a valid directory fd and `cname` is NUL-terminated.
-        let raw = unsafe {
-            libc::openat(
-                self.fd.as_raw_fd(),
-                cname.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o666 as libc::c_uint,
-            )
-        };
-        if raw < 0 {
-            return Err(GitError::io(
-                self.display_path.join(&name_str),
-                io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: `raw` is a newly created valid file descriptor.
-        let mut file = unsafe { File::from_raw_fd(raw) };
+        let fd = rustix::fs::openat(
+            &self.fd,
+            &cname,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(|e| GitError::io(self.display_path.join(&name_str), e.into()))?;
+        let mut file = File::from(fd);
         let staged_dir = self.try_clone()?;
         let mut handle = StagedAtFile {
             dir: staged_dir,
@@ -510,21 +406,8 @@ impl VerifiedDir {
         new_dir: &VerifiedDir,
         new_name: &CStr,
     ) -> io::Result<()> {
-        // SAFETY: Both directory fds are valid and both names are NUL-terminated.
-        let rc = unsafe {
-            libc::linkat(
-                self.fd.as_raw_fd(),
-                old_name.as_ptr(),
-                new_dir.fd.as_raw_fd(),
-                new_name.as_ptr(),
-                0,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        rustix::fs::linkat(&self.fd, old_name, &new_dir.fd, new_name, AtFlags::empty())
+            .map_err(io::Error::from)
     }
 
     pub(super) fn rename_at(
@@ -533,20 +416,7 @@ impl VerifiedDir {
         new_dir: &VerifiedDir,
         new_name: &CStr,
     ) -> io::Result<()> {
-        // SAFETY: Both directory fds are valid and both names are NUL-terminated.
-        let rc = unsafe {
-            libc::renameat(
-                self.fd.as_raw_fd(),
-                old_name.as_ptr(),
-                new_dir.fd.as_raw_fd(),
-                new_name.as_ptr(),
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        rustix::fs::renameat(&self.fd, old_name, &new_dir.fd, new_name).map_err(io::Error::from)
     }
 
     pub(super) fn rename_noreplace_at(
@@ -563,42 +433,16 @@ impl VerifiedDir {
         if test_hooks::crosses_simulated_mount(&self.display_path, &new_dir.display_path) {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // SAFETY: Both directory fds are valid and both names are NUL-terminated.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    self.fd.as_raw_fd(),
-                    old_name.as_ptr(),
-                    new_dir.fd.as_raw_fd(),
-                    new_name.as_ptr(),
-                    libc::RENAME_NOREPLACE as libc::c_uint,
-                )
-            };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: Both directory fds are valid and both names are NUL-terminated.
-            let rc = unsafe {
-                libc::renameatx_np(
-                    self.fd.as_raw_fd(),
-                    old_name.as_ptr(),
-                    new_dir.fd.as_raw_fd(),
-                    new_name.as_ptr(),
-                    libc::RENAME_EXCL,
-                )
-            };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
+            rustix::fs::renameat_with(
+                &self.fd,
+                old_name,
+                &new_dir.fd,
+                new_name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -608,13 +452,7 @@ impl VerifiedDir {
     }
 
     pub(super) fn unlink_at(&self, name: &CStr) -> io::Result<()> {
-        // SAFETY: `self.fd` is a valid directory fd and `name` is NUL-terminated.
-        let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()).map_err(io::Error::from)
     }
 
     pub(super) fn child_display(&self, name: &CStr) -> PathBuf {
