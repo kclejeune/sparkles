@@ -3735,12 +3735,15 @@ European languages and uses the root locale's for any other tag, so
 
 **Other functions of ARQ's library.** `afn:eval(f, args…)` is `fn:apply`.
 `afn:system-timezone()` is the offset of the server's local timezone as an
-`xsd:dayTimeDuration`, and `afn:nowtz()` is `NOW()` in that timezone. `afn:version()` is
-the Sparkles version. `afn:wait(ms)` sleeps that many milliseconds and returns `true`,
-stopping early when the query is cancelled or times out. Three of them differ from ARQ.
-`afn:collation(c, s)` returns `s`, so it orders by code point where ARQ orders by the
-locale's collator. `afn:print(x)` and `afn:execTime()` return `true` without printing, as
-a server has no console for them.
+`xsd:dayTimeDuration`, and `afn:nowtz()` is `NOW()` in that timezone. On Unix the `TZ`
+environment variable names the timezone, as a zone in the system's time zone database or as
+a POSIX rule, and `/etc/localtime` applies when `TZ` is unset. An empty `TZ` is UTC, and a
+value that is neither a zone nor a rule falls back to the system's timezone. The `TZDIR`
+variable is not read. `afn:version()` is the Sparkles version. `afn:wait(ms)` sleeps that
+many milliseconds and returns `true`, stopping early when the query is cancelled or times
+out. Three of them differ from ARQ. `afn:collation(c, s)` returns `s`, so it orders by code
+point where ARQ orders by the locale's collator. `afn:print(x)` and `afn:execTime()` return
+`true` without printing, as a server has no console for them.
 
 **Dates, times and durations.** Besides SPARQL's arithmetic on dateTimes and durations,
 `+` and `-` add a duration to a date or a time and subtract one from it, and subtract two

@@ -337,24 +337,15 @@ pub fn java_substring(s: &str, start: i64, end: Option<i64>) -> EvalResult<Strin
 }
 
 /// The local system timezone's offset from UTC, in seconds (UTC where it is unknown).
+///
+/// `TZ` names the zone and `/etc/localtime` holds it when `TZ` is unset. An empty `TZ` is
+/// UTC. A `TZ` that is neither a zone nor a POSIX rule falls back to the system's zone.
 pub fn local_offset() -> i64 {
     #[cfg(unix)]
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as libc::time_t);
-        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-        // SAFETY: localtime_r writes the broken-down time into `tm`, which outlives the
-        // call, and reads only `now`
-        let ok = unsafe { !libc::localtime_r(&now, tm.as_mut_ptr()).is_null() };
-        if ok {
-            // SAFETY: localtime_r succeeded, so it initialized `tm`
-            let offset = unsafe { tm.assume_init() }.tm_gmtoff;
-            // a c_long, which is narrower than i64 on some targets
-            #[allow(clippy::useless_conversion)]
-            return i64::from(offset);
-        }
+        i64::from(chrono::Local::now().offset().local_minus_utc())
     }
+    #[cfg(not(unix))]
     0
 }
 
@@ -581,6 +572,49 @@ pub fn split_xml(iri: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offset is read in a child process, since `TZ` is process-wide.
+    #[cfg(unix)]
+    #[test]
+    fn local_offset_follows_tz() {
+        const EXPECTED: &str = "SPARKLES_TEST_LOCAL_OFFSET";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(local_offset(), expected.parse::<i64>().unwrap());
+            return;
+        }
+        let mut cases = vec![
+            ("", 0),
+            ("UTC0", 0),
+            ("EST5", -18_000),
+            ("IST-5:30", 19_800),
+            ("<+0545>-5:45", 20_700),
+        ];
+        // The named zones need the system's time zone database.
+        if ["/usr/share/zoneinfo", "/etc/zoneinfo"]
+            .iter()
+            .any(|dir| std::path::Path::new(dir).join("Asia/Kolkata").exists())
+        {
+            cases.extend([("Asia/Kolkata", 19_800), (":Asia/Kolkata", 19_800)]);
+        }
+        for (tz, expected) in cases {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sparql::fnlib::tests::local_offset_follows_tz",
+                    "--nocapture",
+                ])
+                .env("TZ", tz)
+                .env(EXPECTED, expected.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "TZ={tz:?}\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn splits_iris_as_jena() {
