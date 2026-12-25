@@ -195,6 +195,7 @@ mise run ui:mock        # mock API server for UI work without the Rust backend
 mise run ui:test        # UI unit tests (Vitest)
 mise run ui:e2e         # UI end-to-end tests (Playwright; Chromium from `nix develop`)
 mise run ui:e2e:mock    # UI end-to-end tests against the mock backend
+mise run ui:perf:gpu    # frame times of the embedding map on this host's GPU
 mise run py:build       # Python wheel (crates/sparkles-py) into target/wheels with maturin
 mise run py:sdist       # Python source distribution into target/wheels
 mise run py:test        # build Python extension and run pytest suite (in ci, with py:lint)

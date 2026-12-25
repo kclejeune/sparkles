@@ -25,3 +25,13 @@ The pages' structure is known only to tests/perf/adapter.ts. The changed UI need
   - rows as [role=tree] li[role=treeitem][data-id=IRI] with aria-rowcount on the tree,
   - window.__perfHook (nodeCount, drawnCount, nodeIds, expand, renderer) on Explore.
 The baseline builds the hook from the Cytoscape instance.
+
+Frame times of the linked views on a GPU (docs/specs/U11-linked-views.md, A9)
+
+     GPU_CHROMIUM=/path/to/chromium PERF_OUT=DIR mise run ui:perf:gpu
+
+It builds the UI, serves it against the mock backend with 50,000 points and needs no server.
+The checks are 30 frames per second or more in a pan with density shading, and at most 100 ms
+from the release of a lasso over 20,000 points to the next painted frame, as medians of five
+runs. A WebGL renderer in software fails the run instead of being measured. GPU_ANGLE names
+ANGLE's back end where the default (gl-egl, or metal on macOS) finds no GPU.

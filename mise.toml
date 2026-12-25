@@ -335,6 +335,12 @@ depends = ["ui:e2e:browsers", "ui:wasm"]
 dir = "ui"
 run = "pnpm e2e:mock"
 
+[tasks."ui:perf:gpu"]
+description = "Frame times of the embedding map on the host's GPU against U11's A9 targets (not part of ci; it fails on a software renderer); GPU_CHROMIUM names another Chromium"
+depends = ["ui:install"]
+dir = "ui"
+run = "pnpm perf:gpu"
+
 [tasks."ui:fmt"]
 description = "Format the UI (oxfmt)"
 depends = ["ui:install"]
