@@ -1,7 +1,7 @@
 //! The index format of a new dataset, and the datasets that keep another one.
 
 use super::*;
-use crate::builder::{BuildOptions, IndexFormat};
+use crate::builder::{BuildOptions, IndexFormat, MIN_PLAN_BYTES};
 use crate::io::{RdfFormat, Source};
 use crate::sparql::QueryOptions;
 use crate::sparql::update::update;
@@ -103,7 +103,7 @@ fn one_store_cannot_select_lsm() {
 }
 
 #[test]
-fn a_new_dataset_builds_format6_by_bulk_load_and_by_compaction() {
+fn a_new_dataset_is_partitioned_by_bulk_load_and_by_compaction() {
     if !default_writer() {
         return;
     }
@@ -135,20 +135,63 @@ fn a_new_dataset_builds_format6_by_bulk_load_and_by_compaction() {
     }
 }
 
+/// A partitioned dataset that lost all its quads and terms rebuilds partitioned, also
+/// when it is opened with options that start new datasets flat.
 #[test]
-fn a_format6_dataset_survives_losing_every_quad() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Partitioned))).unwrap();
-    s.load(&[source(DATA)]).unwrap();
-    update(&s, "CLEAR ALL", &QueryOptions::default()).unwrap();
-    s.compact().unwrap();
-    assert_eq!(s.snapshot().len(), 0);
-    insert(&s, "urn:again");
-    s.compact().unwrap();
-    let expected = dump(&s);
-    assert_eq!(expected.len(), 1);
-    drop(s);
-    sound(dir.path(), &expected);
+fn an_emptied_partitioned_dataset_stays_partitioned() {
+    for reopened in [None, Some(IndexFormat::Flat)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), bulk(Some(IndexFormat::Partitioned))).unwrap();
+        s.load(&[source(DATA)]).unwrap();
+        drop(s);
+        let s = Store::open(dir.path(), bulk(reopened)).unwrap();
+        update(&s, "CLEAR ALL", &QueryOptions::default()).unwrap();
+        // a full build drops the unused terms, which a partial one keeps
+        s.compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+        let meta = s.snapshot().generation.meta.clone();
+        assert_eq!((meta.quads, meta.terms), (0, 0));
+        assert!(meta.directory.is_some(), "{reopened:?}");
+        insert(&s, "urn:again");
+        s.compact().unwrap();
+        assert!(s.snapshot().generation.meta.directory.is_some());
+        s.load(&[source(DATA)]).unwrap();
+        assert!(s.snapshot().generation.meta.directory.is_some());
+        let expected = dump(&s);
+        assert_eq!(expected.len(), 3);
+        drop(s);
+        sound(dir.path(), &expected);
+    }
+}
+
+/// An emptied flat dataset is like a new one, which takes the format of its options.
+#[test]
+fn an_emptied_flat_dataset_takes_the_selected_format() {
+    if !default_writer() {
+        return;
+    }
+    for (selected, expected_format) in [(None, 6), (Some(IndexFormat::Flat), 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), bulk(Some(IndexFormat::Flat))).unwrap();
+        s.load(&[source(DATA)]).unwrap();
+        update(&s, "CLEAR ALL", &QueryOptions::default()).unwrap();
+        s.compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.snapshot().generation.meta.terms, 0);
+        drop(s);
+        let s = Store::open(dir.path(), bulk(selected)).unwrap();
+        s.load(&[source(DATA)]).unwrap();
+        assert_eq!(format(&s), expected_format);
+        let expected = dump(&s);
+        drop(s);
+        sound(dir.path(), &expected);
+    }
 }
 
 #[test]
@@ -166,7 +209,7 @@ fn a_dataset_keeps_the_format_it_was_built_with() {
     insert(&s, "urn:later");
     s.compact().unwrap();
     assert_eq!(format(&s), 5);
-    // an explicit conversion does, and a later Format 5 selection does not undo it
+    // an explicit conversion does, and a later selection of flat does not undo it
     s.compact_with(&CompactOptions::new().with_format6(true))
         .unwrap();
     assert_eq!(format(&s), 6);
@@ -179,23 +222,46 @@ fn a_dataset_keeps_the_format_it_was_built_with() {
     assert_eq!(dump(&s).len(), expected.len() + 1);
 }
 
-/// A compaction limited below the smallest partitioned build plan streams a Format 5
-/// generation, as it did before Format 6 became the default.
+/// A compaction limited below the smallest partitioned build plan streams a flat
+/// generation, whether the dataset is new or partitioned already. A limit that holds the
+/// plan keeps the layout.
 #[test]
-fn a_small_memory_limit_keeps_the_flat_build() {
+fn a_memory_limit_below_the_smallest_partitioned_plan_builds_flat() {
     if !default_writer() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), bulk(None)).unwrap();
-    insert(&s, "urn:first");
-    s.compact_with(&CompactOptions {
-        max_memory_bytes: Some(64 << 20),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(format(&s), 5);
-    assert_eq!(s.snapshot().len(), 1);
+    for populated in [false, true] {
+        for (limit, expected_format) in [(64 << 20, 5), (MIN_PLAN_BYTES, 6)] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = Store::open(dir.path(), bulk(None)).unwrap();
+            if populated {
+                s.load(&[source(DATA)]).unwrap();
+                assert_eq!(format(&s), 6);
+            }
+            insert(&s, "urn:first");
+            let expected = dump(&s);
+            let report = s
+                .compact_with(&CompactOptions {
+                    max_memory_bytes: Some(limit),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(report.mode, "full", "{report:?}");
+            assert_eq!(
+                format(&s),
+                expected_format,
+                "populated={populated} limit={limit}"
+            );
+            assert_eq!(dump(&s), expected);
+            // the flat generation is an ordinary one, which later commits keep
+            insert(&s, "urn:second");
+            s.compact().unwrap();
+            assert_eq!(format(&s), expected_format);
+            let expected = dump(&s);
+            drop(s);
+            sound(dir.path(), &expected);
+        }
+    }
 }
 
 #[test]
@@ -220,8 +286,8 @@ fn rebuilt_clones_and_archive_imports_choose_their_format() {
         ..Default::default()
     };
     for (kind, options, expected_format) in [
-        ("six", bulk(None), 6),
-        ("five", bulk(Some(IndexFormat::Flat)), 5),
+        ("partitioned", bulk(None), 6),
+        ("flat", bulk(Some(IndexFormat::Flat)), 5),
     ] {
         let s = Store::open(&dir.path().join(kind), options.clone()).unwrap();
         s.load(&[source(DATA)]).unwrap();

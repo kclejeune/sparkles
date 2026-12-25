@@ -1610,6 +1610,14 @@ impl Store {
             partitioned = o.clone().with_format6(true);
             &partitioned
         } else {
+            if !o.format6 && relink.is_none() && snap0.generation.meta.directory.is_some() {
+                tracing::warn!(
+                    target: "sparkles::store::compaction",
+                    limit = o.max_memory_bytes,
+                    "the memory limit is below the smallest partitioned build, so this \
+                     compaction writes a flat generation"
+                );
+            }
             o
         };
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
@@ -2437,12 +2445,14 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the generation that replaces `base` is partitioned (Format 6 or 7). A
-    /// persistent dataset keeps the layout of a base that holds data, and an empty base
-    /// takes [`BuildOptions::index_format`](crate::builder::BuildOptions::index_format).
+    /// Whether the generation that replaces `base` is partitioned (`partitioned` or
+    /// `lsm`). A persistent dataset keeps a partitioned base's layout, even once the base
+    /// holds nothing, and a flat base's while it holds data. An empty flat base, which
+    /// every new dataset starts with, takes
+    /// [`BuildOptions::index_format`](crate::builder::BuildOptions::index_format).
     /// A memory limit below the smallest partitioned build plan selects the streaming
-    /// Format 5 build, which can honour it, unless a process-wide writer switch or a
-    /// Format 7 base requires a partitioned one.
+    /// flat build, which can honour it, whatever the base's layout is. The exceptions are
+    /// a process-wide writer switch and an `lsm` base, which require a partitioned build.
     pub(super) fn builds_partitioned(&self, base: &Generation, limit: Option<u64>) -> bool {
         let meta = &base.meta;
         if meta.prefer_virtual_gspo() || meta.format_version == crate::format6::runs::VERSION {
@@ -2450,11 +2460,7 @@ impl Store {
         }
         self.root.is_some()
             && limit.is_none_or(|bytes| bytes >= crate::builder::MIN_PLAN_BYTES)
-            && if meta.quads == 0 && meta.terms == 0 {
-                self.default_partitioned()
-            } else {
-                meta.directory.is_some()
-            }
+            && (meta.directory.is_some() || (empty && self.default_partitioned()))
     }
 
     /// Whether a new persistent dataset starts with a partitioned base (`partitioned` or
@@ -2462,6 +2468,7 @@ impl Store {
     pub(super) fn default_partitioned(&self) -> bool {
         self.opts
             .build
+        let empty = meta.quads == 0 && meta.terms == 0;
             .index_format
             .unwrap_or_else(crate::builder::IndexFormat::process_default)
             != crate::builder::IndexFormat::Flat
