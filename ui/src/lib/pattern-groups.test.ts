@@ -293,6 +293,14 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
         );
       });
 
+      it('out of an OPTIONAL that no longer uses one of its variables', () => {
+        const text = q('?s ex:r ?z .', 'OPTIONAL { ?s ex:p ?x . ?x ex:q ?y FILTER(?x > 1) }');
+        const want = q('?s ex:r ?z .', '?s ex:p ?x .', 'OPTIONAL {  ?x ex:q ?y FILTER(?x > 1) }');
+        const id = edge(text, 'ex:p');
+        expect(run(text, { kind: 'move', edge: id, to: 'out' })).toBe(want);
+        expect(run(text, { kind: 'optional', edge: id })).toBe(want);
+      });
+
       it('into an OPTIONAL', () => {
         expect(run(M, { kind: 'optional', edge: id })).toBe(
           q('OPTIONAL { ?s ex:p ?x . }', 'MINUS { ?s ex:q ?o }'),

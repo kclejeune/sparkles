@@ -1193,12 +1193,9 @@ function readers(p: PatternOk, moved?: Triple, weak?: Triple): Reader[] {
       const scoped =
         item.type === 'filter' || (item.type === 'group' && item.kind === 'not-exists');
       if (scoped || ordered(item)) {
-        const says =
-          item.type === 'group'
-            ? item.items
-                .filter((i) => i !== moved)
-                .map((i) => (i.type === 'triple' ? signature(i.s, i.p, i.o) : textOf(i)))
-            : [textOf(item)];
+        // what stays of a group that holds the moved triple, and so what it still reads
+        const parts = item.type === 'group' ? item.items.filter((i) => i !== moved) : [item];
+        const says = parts.map((i) => (i.type === 'triple' ? signature(i.s, i.p, i.o) : textOf(i)));
         const sees = scoped ? whole : before;
         // a group that only held the moved triple goes with it
         if (says.length > 0)
@@ -1210,7 +1207,7 @@ function readers(p: PatternOk, moved?: Triple, weak?: Triple): Reader[] {
                 : item.type === 'locked'
                   ? `The locked ${item.kind}`
                   : `The ${groupLabel(here)}`,
-            levels: new Map(varsOf(item).map((v) => [v, sees.get(v) ?? 0])),
+            levels: new Map(parts.flatMap(varsOf).map((v) => [v, sees.get(v) ?? 0])),
           });
       }
       if (item.type === 'group' && !negated(here))
