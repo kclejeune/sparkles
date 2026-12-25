@@ -71,9 +71,9 @@ and maps.
 `FOREACH`, `LOAD CSV`), which need a separate follow-up spec. The Bolt protocol and
 Neo4j driver compatibility are outside the design of this spec and are specified in
 [F29](F29-bolt-protocol/README.md) under roadmap item 1791. Procedures and user-defined
-functions, apart from three schema procedures in Phase 2. Shortest-path functions, which
-wait for the path search of F07. Spatial and full temporal support. Schema constraints
-and indexes. A stored property-graph copy of the data.
+functions, apart from the three schema procedures that ship with F29. Shortest-path
+functions, which wait for the path search of F07. Spatial and full temporal support.
+Schema constraints and indexes. A stored property-graph copy of the data.
 
 ## 2. The property-graph view of RDF
 
@@ -119,15 +119,23 @@ value. §4.4 defines what `n.p` means when a node has several values.
 
 A **relationship** of type `p` from node `s` to node `o` exists for each asserted triple
 `s p o` where `o` is an IRI or a blank node and `p` is neither `rdf:type` nor
-`rdf:reifies`. Its identity depends on whether the triple has reifiers.
+`rdf:reifies`. Its identity is an RDF triple term, and which one depends on whether the
+triple has reifiers.
 
 - **A triple with no reifier** is one relationship. Its identity is the triple term
   `<<( s p o )>>`. RDF has set semantics, so there is at most one such relationship per
   type and pair of nodes.
 - **A triple with reifiers** is one relationship per reifier. A reifier is a resource
   `r` with a triple `r rdf:reifies <<( s p o )>>`, which RDF 1.2 calls a reifying
-  triple. Each reifier is the identity of one relationship, and the bare triple adds no
-  further relationship.
+  triple. The identity of the relationship is the triple term of that reifying triple,
+  `<<( r rdf:reifies <<( s p o )>> )>>`. The bare triple adds no further relationship.
+
+The identity holds the reifier and the triple, because neither is enough alone. One triple
+can have several reifiers, and RDF 1.2 also lets one reifier reify several triples. A
+reifier of two asserted triples gives two relationships with different identities, which
+share the reifier's properties. The two forms cannot be confused, since `rdf:reifies` is
+never a relationship type. Neither can equal a node's identity, since a triple term is not
+a node.
 
 This is how the view represents **parallel relationships**. Two employments of one
 person at one company are one asserted triple with two reifiers, and Cypher sees two
@@ -150,9 +158,10 @@ reification does not assert the triple, and a relationship that the data does no
 would be a surprise in `MATCH`. Question 1 of §16 records this as decided.
 
 A reifier is also a resource. It is the subject of `rdf:reifies` and of its annotation
-triples, so it is a node with properties, usually without labels or relationships. The
-view does not hide it, because doing so would cost an anti-join on every unconstrained
-node pattern. Question 2 of §16 records this as decided.
+triples, so it is a node with properties, usually without labels or relationships. Its
+identity as a node is its IRI or blank node, which differs from the identity of every
+relationship it reifies. The view does not hide it, because doing so would cost an
+anti-join on every unconstrained node pattern. Question 2 of §16 records this as decided.
 
 ### 2.5 Relationship properties
 
@@ -275,7 +284,7 @@ a client can paste a returned name into a query.
 | Date, LocalDateTime, DateTime, LocalTime, Time | `xsd:date`, `xsd:dateTime` without a timezone, `xsd:dateTime` with one, `xsd:time` without and with one. |
 | Duration | `xsd:duration`, `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. |
 | Node | An IRI or a blank node in a node position. |
-| Relationship | A reifier, or a triple term for a relationship without one (§2.4). |
+| Relationship | The triple term that is its identity, which includes the reifier when there is one (§2.4). |
 | Path | Built by the result shaper from the nodes and relationships of a pattern (§6.3). |
 | List | A list built by `collect()` or a list literal (§4.7). Not an RDF term. |
 | Map | A map literal, a map projection or a parameter. Not an RDF term. |
@@ -314,10 +323,10 @@ each.
   error. Cypher equality compiles to `COALESCE(a = b, false)` when both sides are bound
   and to null otherwise. Where the compiler can see that both sides are bound and of
   comparable types, it emits plain `=`, which keeps key-level filter evaluation.
-- **Language tags.** `'Berlin' = n.name` is false when the value is `"Berlin"@en`,
-  because the RDF terms differ. Neptune treats language-tagged literals the same way.
-  `toString(n.name) = 'Berlin'` compares the lexical form. Question 4 of §16 records strict
-  term equality as decided.
+- **Language tags.** `'Berlin' = n.name` is false when the value is `"Berlin"@en`. A
+  language-tagged string equals only a string with the same text and the same tag.
+  Neptune treats language-tagged literals the same way. `toString(n.name) = 'Berlin'`
+  compares the lexical form. Question 4 of §16 records this strictness as decided.
 - **Nulls in `ORDER BY`.** Cypher sorts null last in ascending order and first in
   descending order. SPARQL sorts unbound first. `ORDER BY x` compiles to
   `ORDER BY (!BOUND(?x)) ?x`, and `ORDER BY x DESC` to `ORDER BY DESC(!BOUND(?x)) DESC(?x)`.
@@ -325,6 +334,19 @@ each.
   of types. The Neo4j manual gives it as maps, nodes, relationships, lists, paths, the
   temporal types, strings, booleans and numbers, with null last. When the compiler
   cannot prove that a sort key has one type, it adds a type-rank key before the value.
+
+Equality is SPARQL's `=` operator and not RDF term identity. The operator mapping compares
+numbers by value across datatypes, so the `xsd:integer` `34` equals the `xsd:decimal`
+`34.0` and the `xsd:double` `3.4E1`. It compares booleans and dates and times by value too.
+`<>` is the negation of this equality, and `IN` and simple `CASE` apply it to each
+candidate.
+
+An inline property map and a join with an `UNWIND` column have the same equality. A plain
+triple pattern or a `VALUES` join matches RDF terms, which would miss `34.0` for a stored
+`34`. The compiler therefore uses term matching only for `xsd:string` values, where both
+notions agree. For any other value it binds the property to a variable and filters with
+`=`. A join of a property with a numeric `UNWIND` column first joins on a key that equal
+values always share, and then applies `=`, so it does not become a cross product.
 
 `DISTINCT`, grouping keys and `UNION` compare values as RDF terms, as SPARQL does. Where
 Cypher's equivalence and RDF term identity differ, as they can for numerically equal
@@ -406,7 +428,10 @@ a query.
 | object | a map, usable through `$map.key` |
 
 A parameter cannot be a node. `WHERE elementId(n) = $iri` and `WHERE id(n) = $iri`
-compile to a binding of `?n` to that IRI, which is a single index lookup.
+compile to a binding of `?n` to that IRI, which is a single index lookup. For a
+relationship, `WHERE elementId(r) = $id` parses the identifier of §5.4 and binds the
+endpoints, the type and the reifier. A string that is not an identifier of the variable's
+kind matches nothing, so a node's identifier never finds a relationship.
 
 ### 4.7 Lists and maps
 
@@ -443,7 +468,7 @@ slicing, and `multi-valued=list`.
 | `UNWIND` | 1 | Of a list literal, a list parameter, `range()` with constant bounds, a list of maps from a parameter, or null. `UNWIND` of a computed list is Phase 2. |
 | `UNION`, `UNION ALL` | 1 | The parts must return the same column names. |
 | `EXPLAIN`, `PROFILE` | 1 | Prefixes that return the plan without running the query, or the plan with actual counts (§7.3). |
-| `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` | 2, delivered early with F29 | Answered from the statistics of the view, with names as in §3.3. |
+| `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` | With F29 | Shipped by item 1791 in Slice 2. Answered from the statistics of the view, with names as in §3.3. |
 | `EXISTS { … }`, `COUNT { … }` | 2 | Subquery expressions of Neo4j 5 and GQL. |
 | Quantified path patterns, `((a)-[:R]->(b)){1,3}` | 2 | The GQL form of variable-length patterns. |
 | `shortestPath`, `allShortestPaths`, `ANY SHORTEST` | 3 | Through the path search of F07. These are Neo4j and GQL extensions, not part of openCypher 9. |
@@ -459,13 +484,13 @@ Clauses that change data, `CALL` of other procedures, `CALL { … }` subqueries,
 |---|---|
 | `(n)` alone | The node set of §2.1, the distinct subjects and resource objects of relationships. This is a full scan, as it is in a property-graph database. |
 | `(n:A:B)` | `?n rdf:type A . ?n rdf:type B`. |
-| `(n {k: v})` | `?n k v`, with the existential reading of §4.4. |
+| `(n {k: v})` | `?n k v` for a string, and `?n k ?x` with the filter `?x = v` for any other value (§4.3). Both have the existential reading of §4.4. |
 | `(a)-[:T]->(b)` | `?a T ?b` with `?b` restricted to IRIs and blank nodes, plus the reifier lookup when identity matters (§6.2). |
 | `(a)<-[:T]-(b)` | `?b T ?a`. |
 | `(a)-[:T]-(b)` | The union of both directions. |
 | `(a)-[:T1\|T2]->(b)` | `?a ?t ?b` with `VALUES ?t { T1 T2 }`. |
 | `(a)-[r]->(b)` | `?a ?t ?b` with `?t` neither `rdf:type` nor `rdf:reifies`, and `?b` an IRI or a blank node. |
-| `(a)-[r:T {k: v}]->(b)` | The reifier lookup is required, and `?r k v` holds on the reifier. |
+| `(a)-[r:T {k: v}]->(b)` | The reifier lookup is required, and the reifier has the property `k` with the value `v`, compared as for a node. |
 | `p = (a)-[:T]->(b)-[:U]->(c)` | The pattern, with the path built by the result shaper. |
 
 Within one `MATCH` clause, two relationship variables, including anonymous ones, never
@@ -534,8 +559,15 @@ An untyped variable-length pattern, `-[*1..3]->`, uses every predicate except
 
 `elementId()` of a node is its IRI, or its blank-node label `_:b…`, which identifies the
 same stored blank node when it comes back as a parameter, as for SPARQL initial bindings.
-`elementId()` of a relationship is its reifier's IRI or label, or the triple term in
-N-Triples syntax, `<<( <s> <p> <o> )>>`.
+`elementId()` of a relationship is its identity of §2.4 in canonical N-Triples syntax. A
+relationship without a reifier has the form `<<( <s> <p> <o> )>>`. A relationship with one
+has the form
+`<<( <r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <s> <p> <o> )>> )>>`.
+
+Every identifier is unique within the view and can be parsed back into the entity. A
+relationship's starts with `<<(`, which no IRI or blank-node label does. A node that is the
+reifier of two relationships therefore gives three different identifiers, one for the node
+and one for each relationship.
 
 ### 5.5 Aggregation
 
@@ -619,7 +651,8 @@ SELECT ?name ?f ?k WHERE {
   ?p ex:KNOWS ?f .
   ?f a ex:Person .
   OPTIONAL { ?k_r rdf:reifies <<( ?p ex:KNOWS ?f )>> }
-  BIND (COALESCE(?k_r, TRIPLE(?p, ex:KNOWS, ?f)) AS ?k)
+  BIND (TRIPLE(?p, ex:KNOWS, ?f) AS ?k_t)
+  BIND (IF(BOUND(?k_r), TRIPLE(?k_r, rdf:reifies, ?k_t), ?k_t) AS ?k)
   ?p ex:age ?p_age .
   FILTER (isLITERAL(?p_age) && ?p_age > 30)
   OPTIONAL { ?p ex:name ?name FILTER isLITERAL(?name) }
@@ -636,7 +669,11 @@ The translation follows these rules.
 - **Labels and types** become triple patterns. The restriction of `?f` to resources is
   dropped, because `?f a ex:Person` already makes `?f` a subject.
 - **Relationship identity.** The `OPTIONAL` reifier lookup and the `BIND` give `?k` one
-  value per relationship, as §2.4 defines. When the view has no `rdf:reifies` triples,
+  value per relationship, as §2.4 defines. `?k` holds the reifier and the triple, so
+  uniqueness inequalities, written `!sameTerm(?k1, ?k2)`, `DISTINCT`, grouping and
+  `count(DISTINCT k)` stay correct when one reifier has several triples. An inequality can
+  compare the reifiers and endpoints directly and leave the terms unbuilt. When the view
+  has no `rdf:reifies` triples,
   the compiler leaves both out and binds `?k` to the triple term. When the relationship
   has no variable, no property map and its multiplicity cannot show, as under `DISTINCT`
   or in a pattern predicate, it leaves out the lookup as well.
@@ -651,7 +688,8 @@ The translation follows these rules.
 - **`UNWIND`** of constants or parameters is a `VALUES` block. A list of maps from a
   parameter becomes one column per key the query reads, so
   `UNWIND $rows AS row MATCH (n {name: row.name})` is one `VALUES` block with a `?row_name`
-  column joined with the pattern.
+  column. A column of strings joins with the pattern directly, and a column with other
+  values joins by the equality of §4.3.
 - **`UNION`** is SPARQL `UNION`, and `UNION` without `ALL` adds `DISTINCT`.
 - **Identifiers.** Generated variable names never collide with user variables, and the
   projection keeps the user's column names and order.
@@ -663,9 +701,9 @@ solution table by id and builds what the algebra cannot.
 
 - **Nodes.** For the distinct nodes of the returned rows, one batched lookup reads their
   `rdf:type` objects and literal-valued triples through the caller's view.
-- **Relationships.** For each relationship, the shaper has the reifier or triple term,
-  the endpoints and the type from the algebra, and reads the reifier's literal-valued
-  triples.
+- **Relationships.** For each relationship, the identity from the algebra holds the
+  endpoints, the type and the reifier if there is one. The shaper reads the reifier's
+  literal-valued triples.
 - **Paths, lists and maps** that the final `RETURN` builds from variables.
 - **Late properties.** A property that appears only in the final `RETURN`, and in no
   `WHERE`, `ORDER BY`, `WITH` or aggregate, is not joined in the algebra. The shaper reads
@@ -757,7 +795,9 @@ RDF terms use a SPARQL format.
 
 **SPARQL results** (`application/sparql-results+json`, `+xml`, `text/csv`,
 `text/tab-separated-values`) carry exact RDF terms. A node is its IRI or blank node. A
-relationship is its reifier, or a triple term in the SPARQL 1.2 JSON form. A list is a
+relationship is the triple term of §2.4, in the SPARQL 1.2 JSON form for that format. The
+term of a relationship with a reifier has the reifier as its subject and the relationship's
+triple as its object, so no format loses either. A list is a
 `spk:list` literal, whose lexical form keeps the RDF term of each element, and a map is
 an `rdf:JSON` literal. These formats let SPARQL tooling, and the UI's result table,
 read Cypher results.
@@ -1010,8 +1050,6 @@ will record the counts.
 - A path enumeration operator for unbounded and undirected variable-length patterns,
   with trail semantics, under the budgets.
 - Quantified path patterns, `EXISTS { … }` and `COUNT { … }`.
-- `CALL db.labels()`, `db.relationshipTypes()` and `db.propertyKeys()`, which F29 needs and
-  delivers ahead of the rest of this phase.
 - Temporal constructors and arithmetic, and `percentileCont` and `percentileDisc`.
 - The MCP tool and the UI.
 
@@ -1062,8 +1100,10 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
   whose `k.since` is null.
 - **A5. Parallel relationships.** `MATCH (:Person {name: 'Carol'})-[w:WORKS_FOR]->(c)
   RETURN w.role ORDER BY w.role` returns `"Advisor"` and `"Engineer"`, and
-  `RETURN count(w)` returns 2. The two `elementId(w)` values are the IRIs of `ex:job1`
-  and `ex:job2`.
+  `RETURN count(w)` returns 2. The two `elementId(w)` values differ only in the reifier. The
+  first is `<<( <http://example.org/job1>
+  <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://example.org/carol>
+  <http://example.org/WORKS_FOR> <http://example.org/acme> )>> )>>` on one line.
 - **A6. Identity of unannotated relationships.** For `MATCH (:Person {name: 'Bob'})-[k]->(m)
   RETURN elementId(k), type(k)`, the identifier is
   `<<( <http://example.org/bob> <http://example.org/KNOWS> <http://example.org/carol> )>>`
@@ -1106,11 +1146,27 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
   notification `unknown-name`, exactly as if the predicate did not exist. When a node has
   properties in a hidden graph, `RETURN n` leaves them out.
 - **A17. SPARQL formats.** A5 with `Accept: application/sparql-results+json` returns the
-  reifier IRIs for `w`, and A6 returns a `triple` term for `k`.
+  two `triple` terms for `w` whose subjects are `ex:job1` and `ex:job2`, and A6 returns the
+  `triple` term of Bob's relationship for `k`.
 - **A18. Budgets.** A query over a budget fails with `507` and the same body as SPARQL,
   and a timeout gives `408`.
 - **A19. TCK.** `mise run test:tck` passes every in-scope scenario or excludes it for a
   listed reason.
+- **A20. One reifier of two triples.** With the added triple `ex:carol ex:LEADS ex:acme ~
+  ex:job1`, `MATCH (:Person {name: 'Carol'})-[r:WORKS_FOR|LEADS]->(c) RETURN elementId(r),
+  r.role` returns three rows with three different identifiers, and two of them have the role
+  `"Engineer"`. `RETURN count(DISTINCT r)` returns 3. Each identifier passed back as
+  `WHERE elementId(r) = $id` returns its own row only.
+- **A21. A reifier as a node.** With the data of A20, `MATCH (n {role: 'Engineer'}) RETURN
+  elementId(n)` returns `http://example.org/job1`, which equals none of the identifiers of
+  A20. `MATCH ()-[r]->() WHERE elementId(r) = $id` with that value returns no rows, and
+  `MATCH (n) WHERE elementId(n) = $id` with an identifier of A20 returns none either.
+- **A22. Equality.** `RETURN 1 = 1.0 AS a, 1 <> 1.0 AS b, 1 IN [1.0] AS c` returns true,
+  false and true. `MATCH (p:Person {age: 34.0}) RETURN p.name` returns Alice, as do
+  `WHERE p.age = 34.0` and the parameter `34.0`, although the stored value is an
+  `xsd:integer`. `UNWIND [34.0, 41] AS a MATCH (p:Person {age: a}) RETURN elementId(p)`
+  returns Alice's and Bob's nodes. `MATCH (c:Company {name: 'ACME'})` returns no rows,
+  because the stored name is `"ACME"@en`, and `WHERE toString(c.name) = 'ACME'` finds it.
 
 ## 15. Rejected alternatives
 
@@ -1170,10 +1226,11 @@ resolution. The other questions remain open.
    The decision keeps `first` as the default, with the least value in SPARQL order and the
    `multi-valued-property` notification. Phase 2 adds `list` as an option.
 4. **Strings and language tags.** Should `n.name = 'Berlin'` match `"Berlin"@en`?
-   Matching would be friendlier for RDF data with tagged labels and would break the rule
-   that equality compares RDF terms. The decision is no. Equality compares RDF terms strictly,
-   as Neptune does, so `'Berlin' = "Berlin"@en` is false. `languages=` chooses among tagged
-   values, and `toString()` compares without the tag.
+   Matching would be friendlier for RDF data with tagged labels and would depart from
+   SPARQL's `=`. The decision is no. Equality is strict about language tags, as in Neptune,
+   so `'Berlin' = "Berlin"@en` is false. `languages=` chooses among tagged values, and
+   `toString()` compares without the tag. Numbers still compare by value across datatypes, as
+   SPARQL's `=` does, so `1 = 1.0` is true (§4.3).
 5. **Path multiplicity default.** Is reachability with a notification the right default
    for unbounded patterns, or should the default be strict until Phase 2's path operator
    exists?
@@ -1296,7 +1353,8 @@ Bolt v5 bridge, because drivers, `cypher-shell` and Neo4j Browser are useful for
 alone. [F29](F29-bolt-protocol/README.md) specifies it under roadmap item 1791.
 
 **Schema procedures.** `CALL db.labels()`, `db.relationshipTypes()` and `db.propertyKeys()`
-move from Phase 2 to the Bolt slice, since client tools call them when they connect.
+are no longer part of Phase 2. They ship in Slice 2 under item 1791, since client tools call
+them when they connect.
 
 ### Approved decisions
 
@@ -1305,7 +1363,7 @@ The maintainer approved these decisions before implementation.
 | Decision | Section |
 |---|---|
 | Read-only Cypher and read-only Bolt ship first. Write clauses fail with a clean unsupported or access-mode error, and Cypher writes get a separate follow-up spec. | §5.6, [F29 §6.4](F29-bolt-protocol/SPEC.md#64-access-mode-and-writes) |
-| `multi-valued=first` is the default in Phase 1, Phase 2 adds `multi-valued=list`, and equality compares RDF terms strictly, including language tags. | §4.3, §4.4 |
+| `multi-valued=first` is the default in Phase 1, Phase 2 adds `multi-valued=list`, and equality is strict about language tags. Numbers compare by value across datatypes, as SPARQL's `=` does. | §4.3, §4.4 |
 | Only asserted triples are relationships, and reifiers are visible to unconstrained node patterns. | §2.4 |
 | Cypher and Bolt reads use C12's existing `query` endpoint class. | §9 |
 
@@ -1319,7 +1377,8 @@ The work ships in three slices, and each one is usable without the next.
 | 2 | 1791 | The Bolt v5 bridge of [F29](F29-bolt-protocol/README.md) in the `sparkles-bolt` crate, with integration tests against the official Neo4j drivers, and the three schema procedures. |
 | 3 | 20 | Phases 2 and 3 of this spec. Engine lists, unbounded path enumeration, the MCP `cypher_query` tool, the UI's Cypher tab, `POST /db/{ds}/query/v2`, stored Cypher queries and `shortestPath` through F07. |
 
-Slice 2 builds on Slice 1, so Phase 1 keeps the interfaces that
+Among the slices, Slice 2 depends on Slice 1 only, and Slice 3 on Slice 1 only. Item 1791 is not
+part of item 465 and does not wait for it. Phase 1 keeps the interfaces that
 [F29 §10](F29-bolt-protocol/SPEC.md#10-implementation-shape) names. The compiler accepts a
 caller-supplied snapshot, the shaper yields typed values before serialization, a query opens
 as a cursor, and errors keep structured codes and positions.
@@ -1351,7 +1410,7 @@ as a cursor, and errors keep structured codes and positions.
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 465, the interop and query surfaces workstream. Each phase gets its own numbered item when it is ready to start.
 
-**Bolt protocol.** Item 1791 holds this phase, and [F29](F29-bolt-protocol/README.md) is its spec. It depends on item 20.
+**Bolt protocol.** This is no longer a phase of item 465. Item 1791 owns it independently, and [F29](F29-bolt-protocol/README.md) is its spec. It depends on Slice 1 of item 20 and not on Slice 3.
 
 **ISO GQL frontend.** Add a GQL frontend sharing item 20's property-graph lowering. F01 and F07 borrow only GQL path modes. It depends on item 20.
 

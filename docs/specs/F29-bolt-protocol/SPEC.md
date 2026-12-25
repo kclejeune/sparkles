@@ -2,7 +2,7 @@
 
 > **Status:** specified.
 >
-> **Roadmap:** [item 1791](../../ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent), which depends on item 20.
+> **Roadmap:** [item 1791](../../ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent), which depends on Slice 1 of item 20 and on item 63 for two TLS features (§2.2). It is separate from item 465.
 >
 > **User docs:** none, because nothing is built.
 
@@ -175,8 +175,14 @@ it. A `Duration` holds the months of the XSD value, and its seconds split into d
 `PT24H`. WKT literals stay strings, and the bridge never sends `Point2D` or `Point3D`.
 
 A node's `element_id` is `elementId()` of [F01 §5.4](../F01-cypher.md#54-expressions-and-functions),
-which is an IRI or a blank-node label. A relationship's is its reifier, or the triple term
-in N-Triples syntax. These identifiers are stable and work as query parameters.
+which is an IRI or a blank-node label. A relationship's is a triple term in N-Triples
+syntax, which contains the relationship's triple and its reifier when it has one.
+
+No two entities of a transaction share an `element_id`. A reifier that annotates two triples
+gives two relationships with different identifiers, and the same reifier returned as a node
+has a third. The identifiers are stable, can be parsed back into the entity and work as
+query parameters. A relationship's `start_node_element_id` and `end_node_element_id` are the
+identifiers of its nodes.
 
 Bolt also requires a legacy integer `id`. Sparkles has no integer identity to expose, since
 its internal ids change with compaction. The bridge sends the first 53 bits of the SHA-256
@@ -204,10 +210,29 @@ documented rounding, because F01 classes it as a Float. `toString()` returns its
 | `DateTimeZoneId` | `xsd:dateTime` in UTC at the same instant, without the zone name |
 | `Duration` | `xsd:duration` |
 
-An offset that is not a whole number of minutes, or a `Duration` whose months and seconds
-have opposite signs, has no XSD form and is refused. `Bytes`, points, nodes, relationships,
-paths and unknown structures are refused as well. Each refusal is a `TypeError` that names
-the parameter. Parameters become terms in the algebra and are never spliced into text.
+XSD's temporal types are narrower than Bolt's, so some values change their form and others
+are refused.
+
+* **Offsets.** XSD allows offsets from -14:00 to +14:00 in whole minutes. A `Time` or
+  `DateTime` with a larger offset, or one that is not a whole number of minutes, is refused.
+* **Named zones.** XSD has no zone names. A `DateTimeZoneId` keeps its instant and comes back
+  as a `DateTime` with offset 0. The zone name is not read, so an unknown name is not an
+  error.
+* **Durations.** XSD stores one count of months and one of seconds under a single sign. Days
+  of 86,400 seconds, seconds and nanoseconds are first added into one signed amount without
+  overflow. The `Duration` is refused when that amount and the months have opposite signs,
+  and zero agrees with either sign. The signs of days, seconds and nanoseconds may differ
+  from each other. One month, one day and -3,600 seconds are valid as `P1MT23H`, while one
+  month and -1 day are refused.
+* **Returned durations.** Each field of a returned `Duration` carries the sign of the whole.
+  Seconds stay within one day and nanoseconds within one second. A duration of 90,000
+  seconds comes back as 1 day and 3,600 seconds.
+* **Ranges.** A time of day outside 24 hours, nanoseconds of a date-time outside
+  0 to 999,999,999, and a value beyond the range of the engine's XSD types are refused.
+
+`Bytes`, points, nodes, relationships, paths and unknown structures are refused as well. Each
+refusal is a `TypeError` that names the parameter. Parameters become terms in the algebra and
+are never spliced into text.
 
 ## 4. State machine
 
@@ -245,9 +270,26 @@ Each connection has a reader and an executor. The reader decodes messages into a
 queue while the executor works, so that a `RESET`, a `GOODBYE` or a closed socket is seen
 during a long query. Requests run and are answered strictly in order.
 
-A `RESET` sets the cancellation flag of the running query when it is read. Requests queued
-before it are answered with `IGNORED`, and the `RESET` itself is answered with `SUCCESS`
-once every cursor and the transaction are closed.
+A `RESET` sets the cancellation flag of the running request when it is read. Every request
+still gets exactly one summary, and the summaries keep the order of the requests.
+
+1. The interrupted request is answered with `IGNORED`. This also holds for a `PULL` that has
+   already sent some `RECORD` messages. No `RECORD` follows the `IGNORED`, and the client
+   drops the earlier ones, which are tentative until a `SUCCESS`.
+2. Each request queued between it and the `RESET` is answered with `IGNORED` and does not run.
+3. The `RESET` is answered with `SUCCESS {}` once every cursor and the transaction are closed.
+
+An interrupted request never gets a `FAILURE` because of the `RESET`. A request that had
+already chosen its `SUCCESS` or `FAILURE` when the `RESET` was read keeps it. The choice is
+made once, so a race gives one of the two summaries and never both. A `RECORD` that is partly
+written is completed first, because a message cut short would corrupt the stream. A `RESET`
+that finds no request running or queued gets only its own `SUCCESS`.
+
+The protocol documentation defines `IGNORED` for requests handled in its `INTERRUPTED` state
+and does not name the summary of the request that was running. `IGNORED` is this bridge's
+choice, since the request did not finish and nothing went wrong with it. Other causes of
+cancellation, such as a timeout, a budget or an administrator, end the request with the
+`FAILURE` of §9.
 
 The queue holds at most 1,024 messages and twice the message ceiling in bytes. A client
 that exceeds either gets a `FAILURE` and a closed connection. Pausing the reader instead
@@ -355,7 +397,8 @@ returns nothing. Both do the same work, because the transaction has no changes.
 
 A pinned snapshot keeps the files of its generation on disk after a compaction. The
 transaction idle timeout and the transaction deadline of §7.3 therefore bound how long a
-client can hold one. An open transaction counts as use of the dataset for `--idle-unload`.
+client can hold one. With `--max-timeout 0` and no `tx_timeout`, only the idle timeout does.
+An open transaction counts as use of the dataset for `--idle-unload`.
 
 ### 6.4 Access mode and writes
 
@@ -464,12 +507,29 @@ fields for the per-request budget overrides, and the bridge invents none.
 
 Time is wall-clock time from the `RUN` or `BEGIN`, including the client's pauses.
 
-* An auto-commit query has the server's `--timeout`. `tx_timeout` in milliseconds replaces
-  it, up to `--max-timeout`, as `timeout=` does over HTTP.
-* A transaction has `tx_timeout` as its deadline, or `--max-timeout` without one. Each of its
-  queries also has the `--timeout` deadline, cut short by the transaction's.
+* An auto-commit query has the server's `--timeout`. A `tx_timeout` in the `RUN` replaces it.
+* A transaction has the `tx_timeout` of its `BEGIN` as its deadline, or `--max-timeout`
+  without one. Each of its queries also has the `--timeout` deadline, cut short by the
+  transaction's. A `tx_timeout` in a `RUN` inside a transaction is ignored.
+* `--max-timeout` caps `tx_timeout` in `BEGIN` and in an auto-commit `RUN` alike. A larger
+  value is lowered to the cap and not refused, as `timeout=` is over HTTP.
 * A `tx_timeout` of zero asks for no limit and gets `--max-timeout`. A negative one is
   refused.
+* `--max-timeout 0` means unlimited. A positive `tx_timeout` then applies as sent, and a
+  `tx_timeout` of zero gives no deadline. A `BEGIN` without one has no transaction deadline
+  either, while its queries keep `--timeout`. `--bolt-transaction-idle-timeout` still ends a
+  transaction or a paused result that the client has abandoned.
+
+A deadline also runs while a cursor is paused between two `PULL` requests. When it passes, the
+server closes the cursor at once and releases its snapshot, memory grant and spill files. In a
+transaction it closes the other cursors and the transaction as well. Bolt lets a server send
+only answers, so nothing is sent at that moment. The next request that is not a `RESET` or a
+`GOODBYE` gets the timeout `FAILURE`, and the connection is then in `FAILED`. A `RESET`
+gets its `SUCCESS` and clears the pending failure.
+
+The code is `TransactionTimedOutClientConfiguration` when the deadline that passed is the
+client's own `tx_timeout`. It is `TransactionTimedOut` when the deadline is `--timeout` or
+`--max-timeout`, which includes a `tx_timeout` lowered to the cap.
 
 `tx_metadata` is attached to the entry in `/$/running`, limited to 2 KiB. It does not reach
 the access log or metric labels, because applications put identifiers in it.
@@ -518,8 +578,8 @@ not listed, because a dataset can have many short-lived ones.
 The three `db.` procedures belong to the Cypher frontend, which answers them from the
 statistics of the caller's view with names as in
 [F01 §3.3](../F01-cypher.md#33-names-in-results). They work the same over `/{ds}/cypher` and
-combine with other clauses through `CALL … YIELD`. F01 listed them for its Phase 2, and this
-slice brings them forward.
+combine with other clauses through `CALL … YIELD`. This slice ships them, and F01's phases do
+not include them.
 
 Any other `CALL` or `SHOW` fails with a clean unsupported error and leaves the connection
 usable after a `RESET`. The conformance run of §12 records which statements each pinned
@@ -553,8 +613,8 @@ used only where the same request can succeed later. Bolt 5.4 and 5.6 receive `co
 | Parameter of a refused type, `cypher-multi-valued-property` | `Neo.ClientError.Statement.TypeError` | `22N01`, `22G03` |
 | Malformed, foreign-format or lost bookmark | `Neo.ClientError.Transaction.InvalidBookmark` | `08N12` |
 | Bookmark not reached in time | `Neo.TransientError.Transaction.BookmarkTimeout` | `08N13` |
-| Server timeout | `Neo.ClientError.Transaction.TransactionTimedOut` | `25N14` |
-| Client's `tx_timeout` | `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | `25N14` |
+| Server timeout, or a `tx_timeout` lowered to the cap | `Neo.ClientError.Transaction.TransactionTimedOut` | `25N14` |
+| Client's `tx_timeout`, when not lowered to the cap (§7.3) | `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | `25N14` |
 | `memory` budget | `Neo.ClientError.General.TransactionOutOfMemoryError` | `51N73` |
 | Other per-query budgets, transaction idle timeout, administrator cancel | `Neo.ClientError.Transaction.Terminated` | `25N14` |
 | Server memory pool in use | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` | `51N72` |
@@ -574,8 +634,26 @@ F01's notifications map to status objects in the same way.
 | `unknown-name` for a label, type or key | `01N50`, `01N51`, `01N52` | `WARNING` |
 | `multi-valued-property`, `path-multiplicity`, `hint-ignored`, `value-as-string` | `03N42` | `INFORMATION` |
 
-A result starts its `statuses` with `00000` when it had rows and `02000` when it had none.
-The severity and classification filters of `HELLO`, `BEGIN` and `RUN` apply to both forms.
+The final `SUCCESS` of every result has exactly one outcome status in `statuses`.
+
+| Outcome | GQLSTATUS |
+|---|---|
+| The query produced at least one row, sent by `PULL` or skipped by `DISCARD` | `00000` |
+| The query ran to its end and produced no row | `02000` |
+| `EXPLAIN`, which does not run the query | `00001` |
+| `DISCARD {n: -1}` closed the cursor before it produced a row or reached its end | `00001` |
+
+An empty result and an omitted one are therefore different. `02000` states that nothing
+matched, and `00001` states that the client did not ask for the rows.
+
+`statuses` is sorted by the precedence that Neo4j publishes, and its first entry is the
+primary status. No data (`02`) comes first, then warnings (`01`), then successful completion
+(`00`), then informational conditions (`03`). Entries of one class keep the order in which the
+query raised them. A query with rows, an unknown label and a multi-valued property reports
+`01N50`, `00000` and `03N42` in that order.
+
+The severity and classification filters of `HELLO`, `BEGIN` and `RUN` apply to notifications
+in both forms. They never remove the outcome status.
 
 ## 10. Implementation shape
 
@@ -679,11 +757,21 @@ The examples use the data of [F01 §14](../F01-cypher.md#14-acceptance-examples)
   settings returns one `Node` with label `Person`, `name` `["Bob", "Robert"]`, `age` 41 and
   `element_id` `http://example.org/bob`. The summary reports a read query on database `t`.
 - **B4. Relationships and paths.** `MATCH p = (:Person {name: 'Carol'})-[:WORKS_FOR]->(c)
-  RETURN p` returns two paths whose relationships have the element ids of `ex:job1` and
-  `ex:job2`.
-- **B5. Values.** Each row of §3.2 and §3.4 survives a round trip through a `RETURN $v` or a
-  stored literal in all five drivers. The integer `9223372036854775808` arrives as a string
-  with `value-as-string`. A `Bytes` parameter fails with `TypeError`.
+  RETURN p` returns two paths whose relationships have different element ids, which are those
+  of F01's A5. With the data of F01's A20, one transaction returns the three relationships and
+  the node `ex:job1`, and the four `element_id` values are distinct. Each one passed back
+  through `elementId()` finds its own entity.
+- **B5. Values.** Every row of §3.2 and §3.4 is tested in all five drivers, through `RETURN $v`
+  or a stored literal, against the outcome that those sections document.
+  - Null, booleans, 64-bit integers, floats, strings, lists, maps, dates, local times, local
+    date-times, and times and date-times with offsets of whole minutes up to ±14:00 come back
+    unchanged.
+  - A date-time in `Europe/Berlin` comes back as the same instant with offset 0. A duration of
+    90,000 seconds comes back as 1 day and 3,600 seconds. One month, one day and -3,600 seconds
+    come back as one month and 82,800 seconds. An `xsd:decimal` arrives as the nearest double.
+  - The stored integer `9223372036854775808` arrives as a string with `value-as-string`.
+  - `Bytes`, the offsets +14:01, -18:00 and +01:00:30, and a duration of one month and -1 day
+    each fail with a `TypeError` that names the parameter.
 - **B6. Streaming.** `PULL {n: 2}` on a four-row result returns two records and
   `has_more: true`. After the first `PULL {n: 1000}` of a ten-million-row scan, server memory
   stays within the cursor's budget while the client waits. `DISCARD {n: -1}` then returns
@@ -710,9 +798,43 @@ The examples use the data of [F01 §14](../F01-cypher.md#14-acceptance-examples)
   transaction with `AuthorizationExpired`.
 - **B13. Access control.** F01's A16 gives the same answers over Bolt. A grant for the
   `gsp-r` endpoint alone does not admit a Bolt query.
-- **B14. RESET.** A `RESET` sent while a long aggregation runs gets its `SUCCESS` once the
-  query has stopped. The requests queued before it are `IGNORED`, and `/$/running` no longer
-  lists the query.
+- **B14. RESET.** The test reads the raw messages and compares the whole transcript, so an
+  extra, missing or reordered summary fails it. `/$/running` does not list the query after the
+  last `SUCCESS`, and a new `RUN` on the connection works.
+
+  A client sends five requests while a long aggregation has produced no row:
+
+  ```
+  C: RUN "MATCH (a)-->(b)-->(c) RETURN count(*) AS n" {} {}
+  C: PULL {"n": -1}
+  C: RUN "RETURN 1 AS x" {} {}
+  C: PULL {"n": -1}
+  C: RESET
+  S: SUCCESS {"fields": ["n"], ...}
+  S: IGNORED
+  S: IGNORED
+  S: IGNORED
+  S: SUCCESS {}
+  ```
+
+  The same holds after partial delivery. The client sends the `RESET` once it has read two
+  records of a long scan. The server may send more records before it reads the `RESET`, and
+  none after the `IGNORED`:
+
+  ```
+  C: RUN "MATCH (a)-->(b) RETURN elementId(a) AS a" {} {}
+  C: PULL {"n": -1}
+  S: SUCCESS {"fields": ["a"], ...}
+  S: RECORD [...]
+  S: RECORD [...]
+  C: RESET
+  S: RECORD [...]    (zero or more)
+  S: IGNORED
+  S: SUCCESS {}
+  ```
+
+  A `RESET` sent after a `PULL {n: 2}` has been answered with `has_more: true` gets one
+  `SUCCESS {}` and no `IGNORED`.
 - **B15. Routing.** `neo4j://host:7687` connects with all five drivers in read and default
   mode. The routing table has the advertised address in all three roles.
 - **B16. Tools.** `cypher-shell` and Neo4j Browser connect, list the readable datasets and
@@ -725,6 +847,23 @@ The examples use the data of [F01 §14](../F01-cypher.md#14-acceptance-examples)
 - **B18. TLS.** `bolt+s://` works with the server's certificate, and a certificate renewed on
   disk is used by new connections. With the CNSA 2.0 profile of item 63 selected, a client that
   offers only classical groups fails in the TLS handshake.
+- **B19. Timeout cap.** The server runs with `--timeout 2 --max-timeout 5`. After
+  `BEGIN {tx_timeout: 3600000}` and 6 seconds, the next `RUN` fails with `TransactionTimedOut`.
+  An auto-commit `RUN` of a query that needs a minute, with the same `tx_timeout`, fails with
+  that code after 5 seconds. `tx_timeout: 0` behaves the same in both forms. With
+  `--timeout 2 --max-timeout 0`, the transaction still accepts a `RUN` after 6 seconds, and the
+  auto-commit query completes.
+- **B20. Deadline of a paused cursor.** An auto-commit `RUN` with `tx_timeout: 1000` and
+  `PULL {n: 1}` returns one record and `has_more: true`. After 2 seconds without a message,
+  `/$/running` does not list the query, and its snapshot and memory are released. The next
+  `PULL` gets a `FAILURE` with `TransactionTimedOutClientConfiguration`, and the connection
+  works again after a `RESET`. The same `tx_timeout` on `BEGIN` gives the same result for a
+  paused cursor in a transaction, and a `COMMIT` in place of the `PULL` fails too.
+- **B21. Status order.** On Bolt 5.8, the codes in `statuses` are exactly these. `MATCH
+  (n:Nope) RETURN n` gives `02000`, `01N50`, and `EXPLAIN` of it gives `01N50`, `00001`.
+  `MATCH (p:Person) WHERE p.age > 35 RETURN p.name` gives `00000`, `03N42`.
+  `MATCH (p:Person) OPTIONAL MATCH (p)-[:NOPE]->(x) RETURN p.name` gives `01N51`, `00000`,
+  `03N42`. `DISCARD {n: -1}` straight after the `RUN` of a long scan gives `00001`.
 
 ## 14. Rejected alternatives
 
@@ -774,7 +913,8 @@ capabilities are described by the spec status and Outcome.
 
 - **Protocol.** The design is clean-room work from the public Bolt documentation at
   neo4j.com/docs/bolt, checked on 2026-12-25. The pages used are the handshake, message, server
-  state, structure semantics, PackStream, connection hints and version compatibility pages.
+  state, structure semantics, PackStream, connection hints, message exchange examples, version 5
+  state transition and version compatibility pages.
 - **Status codes.** The Neo4j status code reference at neo4j.com/docs/status-codes, checked on
   2026-12-25, for the error list, the GQL error list and the notification list.
 - **Client behavior.** The Neo4j operations manual for `dbms.components()` and
