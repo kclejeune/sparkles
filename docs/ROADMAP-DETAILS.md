@@ -121,7 +121,7 @@ remain intact for post-merge re-baseline in Wave G.
 Waves D through F organize the core v1 work into **29 workstreams**
 (`D2`–`D4`, `D6`–`D11`, `E1`–`E12`, `F1`, `F2` and `F4`–`F9`) across **9 parallel execution batches**,
 paired with the [pre-0.1.0 expanded release queue](#pre-010-expanded-release-queue). Wave G holds
-**271 evidence-gated post-release items** and the remaining deferred tail phases of
+**272 evidence-gated post-release items** and the remaining deferred tail phases of
 narrowed v1 umbrellas so that multi-quarter rewrites and speculative breadth do
 not block the initial release. The existing correctness, conformance,
 performance and resource gates apply throughout.
@@ -290,16 +290,16 @@ Receipt v1 server and UI wiring (`FMT-10`).
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
-Wave G retains **271 deferred post-release items** and the remaining deferred
+Wave G retains **272 deferred post-release items** and the remaining deferred
 tail phases of the narrowed v1 umbrellas. Work moves from Wave G into an
 active release only when post-v1 workloads demonstrate concrete demand and the
 prerequisites in each spec or in [extension decisions](specs/EXTENSION-DECISIONS.md) are met.
 
-#### Deferred post-release clusters (271 items)
+#### Deferred post-release clusters (272 items)
 
 | Cluster | Deferred items | Scope and adoption gate |
 |---|---:|---|
-| **Distributed operation, security and platform breadth** | 22 | `20`, `28`, `30`, `44`, `66`, `72`, `74`, `92`, `460`, `463`, `464`, `465`, `466`, `467`, `468`, `1223`, `1329`, `1333`, `1732`, `1733`, `1734`, `1780`. Replication phases (`66`, `74`), audit and erasure (`466`), openCypher/GQL/Bolt (`20`, `465`), WASM local-first (`44`), QBE/notebooks (`28`, `30`), two-way Git remotes (`460`), formal verification (`1223`), ShEx 2.2 / SHACL 1.2 draft boundaries (`465`), document trees and pre-parsed import contracts (`1329`, `1333`), offline derivation certificates (`1732`), SSSOM semantic certification (`1733`), TPTP/SMT export (`1734`), Format 7 `lsm` promotion blockers (`1780`), and extension-decision pursuits (portable read receipts, executable merge answer contracts, Arrow result batches). |
+| **Distributed operation, security and platform breadth** | 23 | `20`, `28`, `30`, `44`, `66`, `72`, `74`, `92`, `460`, `463`, `464`, `465`, `466`, `467`, `468`, `1223`, `1329`, `1333`, `1732`, `1733`, `1734`, `1780`, `1784`. Replication phases (`66`, `74`), audit and erasure (`466`), openCypher/GQL/Bolt (`20`, `465`), WASM local-first (`44`), QBE/notebooks (`28`, `30`), two-way Git remotes (`460`), formal verification (`1223`), ShEx 2.2 / SHACL 1.2 draft boundaries (`465`), document trees, pre-parsed import contracts and an optional external Firecrawl ingest adapter (`1329`, `1333`, `1784`), offline derivation certificates (`1732`), SSSOM semantic certification (`1733`), TPTP/SMT export (`1734`), Format 7 `lsm` promotion blockers (`1780`), and extension-decision pursuits (portable read receipts, executable merge answer contracts, Arrow result batches). |
 | **Maritime sensor fusion and Demo 2.2** | 5 | `995`, `997`, `998`, `999`, `1000`. Spatiotemporal kinematic indexing, moving-window retraction, uncertainty scores and Demo 2.2 (gated on item `1000` demonstrating engine demand; sustained writes `996` stay in Wave E). |
 | **Virtual graphs and cloud mapping sources** | 3 | `43`, `230`, `237`. Ontop-class SQL/Parquet/Iceberg virtual-graph pushdown (`43`), PostgreSQL/DuckDB connectors (`230`) and cloud object-store Parquet (`237`). |
 | **Post-merge executor, cold-read and alignment backlogs** | 35 | `160`, `241`, `276`, `291`, `292`, `299`, `495`–`497`, `510`, `511`, `513`, `516`, `573`, `574`, `696`, `763`, `857`, `949`, `952`, `1080`, `1106`, `1128`, `1129`, `1143`, `1154`, `1155`, `1157`, `1235`, `1237`, `1239`, `1273`, `1274`, `1321`–`1322`. Bounded cross-pipeline exchange (`857`), pulled first-row cost recovery (`952`), FSST and dense-export cold reads (`160`, `513`, `516`, `573`, `574`, `1273`, `1274`), confirmed pre-merge alignment/small-cost checks (`291`, `292`, `299`, `511`, `696`, `763`, `1143`, `1237`) re-evaluated once the `453` merge settles, and minor cursor/oracle follow-ups. |
@@ -1827,6 +1827,7 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 1764 | **X17 tiered-segment server configuration, transfer scheduling, production S3 adapter, shared-flight cancellation and crash images.** Wire server backend configuration and background transfer scheduling onto the delivered X17 library tiering layer, add a production S3 `SegmentBackend` adapter, cancel shared-flight cache fills when all waiters drop, and add process-crash image coverage across tier sync boundaries. Report tier status over HTTP so that the console's Storage page can show it. | [X17](specs/X17-tiered-segments/SPEC.md#outcome) | M |
 | 1765 | **Key-probe filtered target preflight and cancellation-mid-sample test.** Add filtered target row-budget preflight in `PrefixScan::plan` (`keyprobe.rs:404-407`) and add a regression test covering cancellation mid-sample. | [X15](specs/X15-join-algorithms-and-estimation/SPEC.md#outcome) | S |
 | 1770 | **Evidence and rank detail for the citation view.** `recall` reads the main branch only and returns the fused rank of a hit without its text and vector ranks, so the console cannot show the passages behind an answer on another branch or explain a recalled entity by list. A community search does not say which index ranked its reports either. Read a named branch in `recall`, return the component ranks, and return the source commit of the reports with a global answer. | [C22](specs/C22-graph-rag-community-summaries.md#outcome) | S |
+| 1784 | **External Firecrawl web-scraping and site-crawling ingest adapter.** Provide an optional external Firecrawl web-scraping and site-crawling ingest adapter using a user-installed `firecrawl-local` or `firecrawl` CLI binary or a local or hosted Firecrawl v2 HTTP API. Feed scraped Markdown and HTML into the `C18` ingest pipeline without linking AGPL-3.0 crates into Sparkles. Follows the initial release. | [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md) | S–M |
 
 ## Tier 6: later operational completion
 
