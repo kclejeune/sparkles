@@ -1,12 +1,14 @@
 //! The functions of RML function maps and YARRRML `fn` entries (spec F19 §7.3): a fixed
 //! table of GREL and IDLab functions, under the IRIs and parameter predicates of their
 //! published FnO descriptions, and Sparkles' own `urn:x-sparkles:fn:` functions, which
-//! name SPARQL 1.1 functions by their keyword with the
-//! parameters `urn:x-sparkles:fn:arg1`, `arg2` and so on. Any other function fails when
+//! name every SPARQL 1.1 function by its keyword with the parameters
+//! `urn:x-sparkles:fn:arg1`, `arg2` and so on. Any other function fails when
 //! the mapping is read, with the suggestion to use a CONSTRUCT template, where every
 //! SPARQL function is available.
 
 use super::source::{Cell, Dt};
+use oxrdf::vocab::xsd;
+use oxrdf::{BlankNode, Literal, NamedNode, Term};
 use std::borrow::Cow;
 
 pub const GREL: &str = "http://users.ugent.be/~bjdmeest/function/grel.ttl#";
@@ -221,7 +223,7 @@ pub fn table() -> Vec<Function> {
             required: match *k {
                 "SUBSTR" | "REGEX" => 2,
                 "REPLACE" => 3,
-                "CONCAT" | "COALESCE" => 0,
+                "CONCAT" | "COALESCE" | "BNODE" => 0,
                 "ROUND" | "ABS" | "CEIL" | "FLOOR" => 1,
                 _ => *n,
             },
@@ -288,7 +290,188 @@ const SPK_FUNCTIONS: &[(&str, usize, &str)] = &[
     ("CEIL", 1, "SPARQL CEIL"),
     ("FLOOR", 1, "SPARQL FLOOR"),
     ("ROUND", 1, "SPARQL ROUND"),
+    ("IRI", 1, "SPARQL IRI, relative to the mapping's base IRI"),
+    ("URI", 1, "SPARQL URI, the same as IRI"),
+    (
+        "BNODE",
+        1,
+        "SPARQL BNODE: a new blank node, or one node per string within a row",
+    ),
+    ("RAND", 0, "SPARQL RAND, a new number for each row"),
+    ("NOW", 0, "SPARQL NOW, one time for the whole run"),
+    ("UUID", 0, "SPARQL UUID, a new IRI for each row"),
+    ("STRUUID", 0, "SPARQL STRUUID, a new string for each row"),
 ];
+
+/// Functions that read the run: its base IRI, its time, its random seed, or the row.
+pub(super) fn run_function(iri: &str) -> bool {
+    row_function(iri) || matches!(iri.strip_prefix(SPK), Some("IRI" | "URI" | "NOW"))
+}
+
+/// Functions whose value belongs to one row of one source.
+pub(super) fn row_function(iri: &str) -> bool {
+    matches!(
+        iri.strip_prefix(SPK),
+        Some("BNODE" | "RAND" | "UUID" | "STRUUID")
+    )
+}
+
+/// A function call of a mapping: its term map, and its position among the term map's
+/// calls. A parent's subject compiled again for a join has the same calls.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CallSite {
+    pub term_map: usize,
+    pub call: usize,
+}
+
+/// The row a call is evaluated for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CallRow {
+    pub source: usize,
+    /// the row's number in its source, from 1
+    pub row: u64,
+}
+
+/// What is fixed for one run of a mapping. The random functions derive their values from
+/// the seed, the call and the row, so a row read twice for a join gives the same value.
+pub(super) struct RunContext {
+    seed: [u8; 32],
+    now: Term,
+}
+
+impl RunContext {
+    pub(super) fn new() -> RunContext {
+        use std::hash::BuildHasher;
+        // the standard library takes the keys of its hashers from the operating system
+        let (a, b) = (std::hash::RandomState::new(), std::hash::RandomState::new());
+        let mut seed = [0u8; 32];
+        for (i, chunk) in seed.chunks_exact_mut(8).enumerate() {
+            let keyed = if i % 2 == 0 { &a } else { &b };
+            chunk.copy_from_slice(&keyed.hash_one(i).to_le_bytes());
+        }
+        RunContext {
+            seed,
+            now: Literal::new_typed_literal(
+                oxsdatatypes::DateTime::now().to_string(),
+                xsd::DATE_TIME,
+            )
+            .into(),
+        }
+    }
+
+    fn random(&self, site: CallSite, at: CallRow) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(self.seed);
+        for n in [
+            site.term_map as u64,
+            site.call as u64,
+            at.source as u64,
+            at.row,
+        ] {
+            h.update(n.to_le_bytes());
+        }
+        let mut out = [0u8; 32];
+        for (o, b) in out.iter_mut().zip(h.finalize().iter()) {
+            *o = *b;
+        }
+        out
+    }
+
+    /// Call a [`run_function`]. An argument without a value is `None`, and `args` is
+    /// empty for a call without parameters. `base` resolves relative IRIs.
+    pub(super) fn call(
+        &self,
+        iri: &str,
+        args: &[Option<Term>],
+        base: Option<&str>,
+        site: CallSite,
+        at: CallRow,
+    ) -> Result<Option<Term>, String> {
+        let name = iri.strip_prefix(SPK).ok_or("expected SPARQL function")?;
+        let string = |t: &Term| match t {
+            Term::Literal(l) if l.datatype() == xsd::STRING => Ok(l.value().to_owned()),
+            _ => Err(format!("{name} needs a plain string, got {t}")),
+        };
+        Ok(Some(match name {
+            "IRI" | "URI" => match args.first().and_then(Option::as_ref) {
+                None => return Ok(None),
+                Some(t @ Term::NamedNode(_)) => t.clone(),
+                Some(t) => resolve(&string(t)?, base)?.into(),
+            },
+            "BNODE" => match args.first() {
+                None => {
+                    BlankNode::new_unchecked(format!("u{}c{}r{}", site.term_map, site.call, at.row))
+                        .into()
+                }
+                Some(None) => return Ok(None),
+                Some(Some(t)) => {
+                    let mut label = format!("n{}r{}x", at.source, at.row);
+                    escape_label(&string(t)?, &mut label);
+                    BlankNode::new_unchecked(label).into()
+                }
+            },
+            "NOW" => self.now.clone(),
+            "RAND" => {
+                let bits = self.random(site, at)[..8]
+                    .iter()
+                    .fold(0u64, |n, b| (n << 8) | u64::from(*b));
+                // 53 bits fill the mantissa, so the number is below 1
+                let x = (bits >> 11) as f64 / (1u64 << 53) as f64;
+                Literal::new_typed_literal(super::source::canonical_double(x), xsd::DOUBLE).into()
+            }
+            "UUID" => {
+                NamedNode::new_unchecked(format!("urn:uuid:{}", uuid(self.random(site, at)))).into()
+            }
+            "STRUUID" => Literal::new_simple_literal(uuid(self.random(site, at))).into(),
+            _ => return Err(format!("unknown run function <{iri}>")),
+        }))
+    }
+}
+
+/// `s` as an IRI, resolved against `base` when it is relative.
+fn resolve(s: &str, base: Option<&str>) -> Result<NamedNode, String> {
+    if oxiri::Iri::parse(s).is_ok() {
+        return Ok(NamedNode::new_unchecked(s));
+    }
+    let Some(base) = base else {
+        return Err(format!(
+            "{s:?} is not an absolute IRI, and the mapping has no base IRI"
+        ));
+    };
+    oxiri::Iri::parse(base)
+        .and_then(|b| b.resolve(s))
+        .map(|iri| NamedNode::new_unchecked(iri.into_inner()))
+        .map_err(|e| format!("{s:?} does not resolve against the base {base}: {e}"))
+}
+
+/// A version 4 UUID from random bytes.
+fn uuid(random: [u8; 32]) -> String {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&random[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// Append `s` to a blank node label, with every byte a label may not hold escaped.
+pub(super) fn escape_label(s: &str, out: &mut String) {
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+}
 
 /// The function of the table with `iri`.
 pub fn lookup(iri: &str) -> Option<Function> {
@@ -431,8 +614,7 @@ pub(super) fn term_function(iri: &str) -> bool {
 
 /// Only callers that explicitly need lexical values should flatten an RDF
 /// result. In particular, DATATYPE returns a named node to an enclosing call.
-pub(super) fn lexical(t: &oxrdf::Term) -> Cell<'_> {
-    use oxrdf::Term;
+pub(super) fn lexical(t: &Term) -> Cell<'_> {
     match t {
         Term::Literal(l) => Cell {
             lex: Cow::Borrowed(l.value()),
@@ -445,11 +627,7 @@ pub(super) fn lexical(t: &oxrdf::Term) -> Cell<'_> {
     }
 }
 
-pub(super) fn call_terms(
-    iri: &str,
-    args: &[Option<oxrdf::Term>],
-) -> Result<Option<oxrdf::Term>, String> {
-    use oxrdf::{Literal, Term};
+pub(super) fn call_terms(iri: &str, args: &[Option<Term>]) -> Result<Option<Term>, String> {
     let name = iri.strip_prefix(SPK).ok_or("expected SPARQL function")?;
     let first = args.first().and_then(Option::as_ref);
     let boolean = |value: bool| Term::Literal(Literal::from(value));
@@ -668,6 +846,9 @@ pub fn call(iri: &str, args: &[Vec<String>]) -> Result<Vec<Cell<'static>>, Strin
         });
     }
     if let Some(name) = iri.strip_prefix(SPK) {
+        if run_function(iri) {
+            return Err(format!("{name} needs the run of a mapping"));
+        }
         if term_function(iri) {
             let terms: Vec<_> = args
                 .iter()
@@ -898,8 +1079,8 @@ mod tests {
 
     #[test]
     fn temporal_and_term_functions() {
-        assert_eq!(SPK_FUNCTIONS.len(), 45);
-        assert_eq!(table().len(), 73);
+        assert_eq!(SPK_FUNCTIONS.len(), 52);
+        assert_eq!(table().len(), 80);
         let f = |k: &str| format!("{SPK}{k}");
         let date = &["2024-02-29T13:04:05.75-05:30"][..];
         for (k, v) in [
@@ -939,6 +1120,93 @@ mod tests {
             Some(oxrdf::vocab::xsd::INTEGER.into_owned().into())
         );
         assert!(call(&f("STRLANG"), &[vec!["x".into()], vec!["bad tag".into()]]).is_err());
+    }
+
+    #[test]
+    fn run_functions() {
+        let (run, other) = (RunContext::new(), RunContext::new());
+        let f = |k: &str| format!("{SPK}{k}");
+        let site = CallSite {
+            term_map: 3,
+            call: 1,
+        };
+        let row = |source, row| CallRow { source, row };
+        let string = |s: &str| Some(Term::from(Literal::new_simple_literal(s)));
+        let call = |run: &RunContext, k: &str, args: &[Option<Term>], site, at| {
+            run.call(&f(k), args, Some("http://e/a/b"), site, at)
+        };
+        let get = |k: &str, args: &[Option<Term>], at| {
+            call(&run, k, args, site, at).unwrap().unwrap().to_string()
+        };
+        // a space cannot be in an IRI
+        assert!(call(&run, "IRI", &[string("c d")], site, row(0, 1)).is_err());
+        for (s, iri) in [("http://x/y", "http://x/y"), ("c", "http://e/a/c")] {
+            assert_eq!(get("URI", &[string(s)], row(0, 1)), format!("<{iri}>"));
+        }
+        assert_eq!(call(&run, "IRI", &[None], site, row(0, 1)), Ok(None));
+        let number = Some(Term::from(Literal::from(5i64)));
+        assert!(call(&run, "IRI", std::slice::from_ref(&number), site, row(0, 1)).is_err());
+        assert!(
+            run.call(&f("IRI"), &[string("c")], None, site, row(0, 1))
+                .is_err()
+        );
+
+        // one node per string, row and source, and a node of its own for each bare call
+        let named = |s: &str, at| get("BNODE", &[string(s)], at);
+        assert_eq!(named("a b", row(0, 1)), named("a b", row(0, 1)));
+        let nodes = [
+            named("a b", row(0, 1)),
+            named("a_20b", row(0, 1)),
+            named("a b", row(0, 2)),
+            named("a b", row(1, 1)),
+            get("BNODE", &[], row(0, 1)),
+            get("BNODE", &[], row(0, 2)),
+        ];
+        let distinct: std::collections::BTreeSet<_> = nodes.iter().collect();
+        assert_eq!(distinct.len(), nodes.len(), "{nodes:?}");
+        for n in &nodes {
+            assert!(BlankNode::new(n.strip_prefix("_:").unwrap()).is_ok(), "{n}");
+        }
+        assert_eq!(call(&run, "BNODE", &[None], site, row(0, 1)), Ok(None));
+        assert!(
+            call(
+                &run,
+                "BNODE",
+                std::slice::from_ref(&number),
+                site,
+                row(0, 1)
+            )
+            .is_err()
+        );
+
+        assert_eq!(get("NOW", &[], row(0, 1)), get("NOW", &[], row(4, 9)));
+        for k in ["RAND", "UUID", "STRUUID"] {
+            let v = get(k, &[], row(0, 1));
+            assert_eq!(v, get(k, &[], row(0, 1)), "{k}");
+            assert_ne!(v, get(k, &[], row(0, 2)), "{k}");
+            let next = CallSite {
+                term_map: 3,
+                call: 2,
+            };
+            for (run, site) in [(&run, next), (&other, site)] {
+                let w = call(run, k, &[], site, row(0, 1)).unwrap().unwrap();
+                assert_ne!(v, w.to_string(), "{k}");
+            }
+        }
+        for r in 0..200 {
+            let Some(Term::Literal(l)) = call(&run, "RAND", &[], site, row(0, r)).unwrap() else {
+                panic!("RAND is a literal")
+            };
+            let x: f64 = l.value().parse().unwrap();
+            assert!((0.0..1.0).contains(&x), "{x}");
+            assert!(sparkles_core::xsd::is_valid(&l), "{l}");
+        }
+        let id = get("UUID", &[], row(0, 1));
+        let shape =
+            "^<urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}>$";
+        assert!(regex::Regex::new(shape).unwrap().is_match(&id), "{id}");
+        // the lexical interface has no run
+        assert!(super::call(&f("NOW"), &[]).is_err());
     }
 
     #[test]

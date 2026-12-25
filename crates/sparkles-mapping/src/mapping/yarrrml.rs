@@ -642,6 +642,7 @@ fn subject(cx: &Cx, y: &Yaml, path: &str) -> Result<TermMap> {
     match y {
         Yaml::Hash(_) => {
             let mut value = None;
+            let mut is_function = false;
             let mut tt = TermType::Iri;
             for (k, v) in entries(
                 y,
@@ -662,16 +663,18 @@ fn subject(cx: &Cx, y: &Yaml, path: &str) -> Result<TermMap> {
                             }
                         }
                     }
-                    "function" | "fn" => {
-                        return Ok(TermMap {
-                            value: Value::Function(Box::new(function(cx, y, path)?)),
-                            term_type: tt,
-                            datatype: None,
-                            language: None,
-                        });
-                    }
+                    "function" | "fn" => is_function = true,
                     _ => {}
                 }
+            }
+            // the type can come after the function
+            if is_function {
+                return Ok(TermMap {
+                    value: Value::Function(Box::new(function(cx, y, path)?)),
+                    term_type: tt,
+                    datatype: None,
+                    language: None,
+                });
             }
             let v = value.ok_or_else(|| {
                 Error::invalid(format!("YARRRML {path}: a subject needs a value"))

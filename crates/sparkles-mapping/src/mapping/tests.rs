@@ -659,6 +659,75 @@ mappings:
             "{out:?}"
         );
     }
+
+    /// A joined SQL statement does not keep the parent's row, so a value of one row on
+    /// either side keeps the join in memory.
+    #[test]
+    fn a_random_parent_subject_is_never_joined_in_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("j.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE child (id INTEGER PRIMARY KEY, k INTEGER);
+             INSERT INTO parent VALUES (1, 'Z'), (2, 'A');
+             INSERT INTO child VALUES (8, 2), (9, 1);",
+        )
+        .unwrap();
+        drop(c);
+        let mapping = |parent: &str| {
+            let y = format!(
+                r#"
+prefixes:
+  spk: "urn:x-sparkles:fn:"
+mappings:
+  parent:
+    sources:
+      - access: urn:x-sparkles:connection:db
+        query: SELECT * FROM parent
+    s: {parent}
+    po:
+      - [http://e/name, $(name)]
+  child:
+    sources:
+      - access: urn:x-sparkles:connection:db
+        query: SELECT * FROM child
+    s: http://e/$(id)
+    po:
+      - p: http://e/parent
+        o:
+          mapping: parent
+          condition:
+            function: equal
+            parameters:
+              - [str1, $(k)]
+              - [str2, $(id)]
+"#
+            );
+            parse(&y, MappingKind::Yarrrml, None).unwrap()
+        };
+        let joined = |m: &Mapping| {
+            exec::describe_joins(m)
+                .concat()
+                .contains("one SQL statement")
+        };
+        assert!(joined(&mapping("http://e/p/$(id)")));
+        let m = mapping("{function: spk:UUID}");
+        assert!(!joined(&m));
+        let inputs = Inputs {
+            connections: vec![NamedConnection {
+                name: "db".into(),
+                connection: Connection::Sqlite { path: db },
+                jdbc_dsn: None,
+            }],
+            ..Default::default()
+        };
+        let out = nquads(&m, &inputs, &RunOptions::default()).unwrap();
+        for (child, name) in [(8, "\"A\""), (9, "\"Z\"")] {
+            let parent = object_of(&out, &format!("<http://e/{child}>"), "parent");
+            assert_eq!(object_of(&out, parent, "name"), name, "{out:?}");
+        }
+    }
 }
 
 #[cfg(feature = "mapping-parquet")]
@@ -1779,4 +1848,168 @@ fn function_maps_keep_rdf_results_and_argument_maps() {
             "{expr}: {out:?}"
         );
     }
+}
+
+/// The object of the one triple of `out` with this subject and predicate.
+fn object_of<'a>(out: &'a BTreeSet<String>, s: &str, p: &str) -> &'a str {
+    let start = format!("{s} <http://e/{p}> ");
+    let mut found = out.iter().filter_map(|l| l.strip_prefix(&start));
+    let o = found
+        .next()
+        .unwrap_or_else(|| panic!("no {start}: {out:?}"));
+    assert!(found.next().is_none(), "several {start}: {out:?}");
+    o.strip_suffix(" .").unwrap()
+}
+
+#[test]
+fn run_functions_keep_blank_nodes_random_values_and_the_time_in_their_scope() {
+    let mapping = r#"
+base: "http://base.org/dir/"
+prefixes:
+  ex: "http://e/"
+  spk: "urn:x-sparkles:fn:"
+mappings:
+  p:
+    sources: [p.csv~csv]
+    s: ex:$(id)
+    po:
+      - {p: ex:named, o: {function: spk:BNODE, parameters: [[spk:arg1, $(name)]]}}
+      - {p: ex:again, o: {function: spk:BNODE, parameters: [[spk:arg1, $(name)]]}}
+      - {p: ex:bare, o: {function: spk:BNODE}}
+      - {p: ex:bare2, o: {function: spk:BNODE}}
+      - {p: ex:rand, o: {function: spk:RAND}}
+      - {p: ex:rand2, o: {function: spk:RAND}}
+      - {p: ex:now, o: {function: spk:NOW}}
+      - {p: ex:year, o: {function: spk:YEAR, parameters: [[spk:arg1, {function: spk:NOW}]]}}
+      - {p: ex:uuid, o: {function: spk:UUID}}
+      - {p: ex:struuid, o: {function: spk:STRUUID}}
+      - {p: ex:iri, o: {function: spk:IRI, parameters: [[spk:arg1, $(rel)]]}}
+      - {p: ex:blank, o: {function: spk:ISBLANK, parameters: [[spk:arg1, {function: spk:BNODE}]]}}
+  q:
+    sources: [q.csv~csv]
+    s: ex:$(id)
+    po:
+      - {p: ex:named, o: {function: spk:BNODE, parameters: [[spk:arg1, $(name)]]}}
+"#;
+    let fs = [
+        ("p.csv", "id,name,rel\n1,Ann,../x\n2,Ann,http://y/z\n3,,\n"),
+        ("q.csv", "id,name\n4,Ann\n"),
+    ];
+    let out = run_text(MappingKind::Yarrrml, mapping, &fs).unwrap();
+    let get = |s: u32, p: &str| object_of(&out, &format!("<http://e/{s}>"), p);
+    // a string names one node within its row, and another in every other row and source
+    assert_eq!(get(1, "named"), get(1, "again"));
+    let nodes = [
+        get(1, "named"),
+        get(2, "named"),
+        get(4, "named"),
+        get(1, "bare"),
+        get(1, "bare2"),
+        get(2, "bare"),
+        get(3, "bare"),
+    ];
+    assert!(nodes.iter().all(|n| n.starts_with("_:")), "{nodes:?}");
+    assert_eq!(nodes.iter().collect::<BTreeSet<_>>().len(), nodes.len());
+    // an argument without a value gives nothing
+    for p in ["named", "iri"] {
+        let start = format!("<http://e/3> <http://e/{p}> ");
+        assert!(!out.iter().any(|l| l.starts_with(&start)), "{out:?}");
+    }
+    for p in ["rand", "uuid", "struuid"] {
+        assert_ne!(get(1, p), get(2, p), "{p}");
+    }
+    assert_ne!(get(1, "rand"), get(1, "rand2"));
+    assert!(get(1, "rand").ends_with("^^<http://www.w3.org/2001/XMLSchema#double>"));
+    assert!(get(1, "uuid").starts_with("<urn:uuid:"));
+    assert!(get(1, "struuid").starts_with('"'));
+    // one time for the run
+    assert_eq!(get(1, "now"), get(2, "now"));
+    assert!(get(1, "now").ends_with("^^<http://www.w3.org/2001/XMLSchema#dateTime>"));
+    assert_eq!(get(1, "year")[1..5], get(1, "now")[1..5]);
+    assert_eq!(get(1, "iri"), "<http://base.org/x>");
+    assert_eq!(get(2, "iri"), "<http://y/z>");
+    assert!(get(1, "blank").starts_with("\"true\""));
+    // another run draws new values
+    let other = run_text(MappingKind::Yarrrml, mapping, &fs).unwrap();
+    for p in ["rand", "uuid"] {
+        assert_ne!(object_of(&other, "<http://e/1>", p), get(1, p), "{p}");
+    }
+}
+
+#[test]
+fn a_join_finds_the_parents_blank_node_and_random_iri() {
+    for (call, blank) in [("BNODE", true), ("UUID", false)] {
+        let subject = if blank {
+            "{function: spk:BNODE, type: blank}"
+        } else {
+            "{function: spk:UUID}"
+        };
+        let mapping = format!(
+            r#"
+prefixes:
+  ex: "http://e/"
+  spk: "urn:x-sparkles:fn:"
+mappings:
+  c:
+    sources: [customer.csv~csv]
+    s: {subject}
+    po:
+      - [ex:name, $(name)]
+  o:
+    sources: [orders.csv~csv]
+    s: ex:$(id)
+    po:
+      - p: ex:customer
+        o:
+          mapping: c
+          condition:
+            function: equal
+            parameters:
+              - [str1, $(customer)]
+              - [str2, $(id)]
+"#
+        );
+        let fs = [("customer.csv", CUSTOMERS), ("orders.csv", ORDERS)];
+        let out = run_text(MappingKind::Yarrrml, &mapping, &fs).unwrap();
+        let ann = object_of(&out, "<http://e/10>", "customer");
+        assert_eq!(ann.starts_with("_:"), blank, "{call}: {ann}");
+        assert_eq!(object_of(&out, "<http://e/11>", "customer"), ann, "{call}");
+        assert_eq!(object_of(&out, ann, "name"), "\"Ann\"", "{call}");
+        let bob = object_of(&out, "<http://e/12>", "customer");
+        assert_eq!(object_of(&out, bob, "name"), "\"Bob\"", "{call}");
+    }
+}
+
+#[test]
+fn run_functions_refuse_the_wrong_term_kind() {
+    let run = |subject: &str, object: &str| {
+        let mapping = format!(
+            r#"
+prefixes:
+  ex: "http://e/"
+  spk: "urn:x-sparkles:fn:"
+mappings:
+  p:
+    sources: [p.csv~csv]
+    s: {subject}
+    po:
+      - {{p: ex:p, o: {object}}}
+"#
+        );
+        run_text(MappingKind::Yarrrml, &mapping, &[("p.csv", "id\na b\n")])
+    };
+    let e = run("{function: spk:BNODE}", "x").unwrap_err().to_string();
+    assert!(e.contains("blank node term type"), "{e}");
+    let iri = "{function: spk:IRI, parameters: [[spk:arg1, $(id)]]}";
+    let e = run("ex:s", iri).unwrap_err().to_string();
+    assert!(e.contains("not an absolute IRI"), "{e}");
+    // COALESCE passes over the error, as SPARQL does
+    let fallback =
+        format!("{{function: spk:COALESCE, parameters: [[spk:arg1, {iri}], [spk:arg2, none]]}}");
+    let out = run("ex:s", &fallback).unwrap();
+    assert_eq!(object_of(&out, "<http://e/s>", "p"), "\"none\"");
+    let e = run("ex:s", "{function: spk:RAND, parameters: [[spk:arg1, x]]}")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("has no parameter"), "{e}");
 }

@@ -58,16 +58,22 @@ items 230, 233 and 234. Virtual graphs are item 43.
   other join reads the parent into a hash table charged to the run's memory budget, and
   past the budget the run fails with the join's name and the parent's row count. The
   command line runs without a budget, and the server charges the query memory budget.
-* **Functions.** RML function maps and YARRRML `function` entries support 73 function names.
+* **Functions.** RML function maps and YARRRML `function` entries support 80 function names.
   28 are GREL and IDLab functions, with the IRIs and parameter predicates of their
-  published FnO descriptions. The other 45 use `urn:x-sparkles:fn:KEYWORD` and
-  `argN` parameters. The 25 new SPARQL names include `ISURI` as an alias of `ISIRI`.
-  `IF` and `COALESCE` preserve the RDF term of the selected argument, including
-  its datatype or language tag. `DATATYPE` returns an IRI.
-  §7.3 asked for every SPARQL function by its
-  keyword, and the rest of them are roadmap item 236. An unknown function fails when the
-  mapping is read and suggests a CONSTRUCT template. `sparkles map check --functions`
-  lists them.
+  published FnO descriptions. The other 52 use `urn:x-sparkles:fn:KEYWORD` and
+  `argN` parameters, and cover every SPARQL 1.1 function that is written as a call.
+  `ISURI` and `URI` are aliases of `ISIRI` and `IRI`. `EXISTS` takes a graph pattern
+  and has no function map. `IF` and `COALESCE` preserve the RDF term of the selected
+  argument, including its datatype or language tag. `DATATYPE` returns an IRI. An
+  unknown function fails when the mapping is read and suggests a CONSTRUCT template.
+  `sparkles map check --functions` lists them.
+* **Run context.** `RunContext` in `functions.rs` holds the time and a random seed of one
+  run. `RAND`, `UUID` and `STRUUID` digest the seed with the call's position in the
+  mapping, the source and the row number, so a parent's subject read again for a join has
+  the same value. `BNODE` labels its nodes from the same numbers. A join whose subject,
+  predicate or graph on either side uses one of these functions is not pushed into SQL,
+  for the reason given below for a blank node per row. A function that gives a blank node
+  in a term map of IRIs fails with a message that names the term type.
 * **Command line.** `sparkles map run`, `check`, `convert` and `draft` follow §2.1, and
   `put`, `get`, `list`, `delete` and `run` manage the mappings stored with a database
   (`--loc`) or on a server (`--server` and `--dataset`). `sparkles load --mapping` takes

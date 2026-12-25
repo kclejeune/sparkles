@@ -519,6 +519,12 @@ function descriptions during implementation, and the list is printed by
 `sparkles map check --functions`. A function the table lacks fails at load, with the
 suggestion to use a CONSTRUCT template, where every SPARQL function is available.
 
+The functions that need a run context follow SPARQL with a source row as the solution.
+`BNODE` with a string gives one node for that string within a row of a source, and `BNODE`
+without an argument gives a new node for each call and row. `NOW` is one time for the
+whole run. `RAND`, `UUID` and `STRUUID` give a new value for each call and row. `IRI` and
+`URI` resolve a relative string against the base IRI of the triples map or the run.
+
 ## 8. Stored mappings
 
 `<db>/mappings.json` holds the stored mappings in the shape of `queries.json`
@@ -960,7 +966,7 @@ CSVW metadata and cell errors can use the warning policy through the CLI
 and HTTP conversion and upload routes. Strict parsing remains the default. The
 warning policy returns diagnostics alongside the conversion or load report.
 
-Materialized mappings over the implemented CSV, TSV, JSON, local Parquet and SQLite sources are available. The JVM and Node.js bindings expose stored and direct mapping runs. JSON and JSON Lines keep numeric tokens as written. Stored HTTP writes support task handoff. Template lookups keep the identity of the dataset's blank nodes in stored runs, uploads, Graph Store tables, `sparkles load` and Python, and each input file keeps its own scope. Remaining Phase 1 gaps are items 230, 233, 234, 236 and 237. Native Rust `Dataset::run_mapping_with` carries complete structured write options through direct mapping conversion and final load while preserving the existing `run_mapping` and `RunOptions` APIs, and stored runs apply the same controls to conversion. Python direct and stored mapping runs propagate cancellation, timeouts and Python signal interrupts through the write controls. Virtual graphs remain under item 43.
+Materialized mappings over the implemented CSV, TSV, JSON, local Parquet and SQLite sources are available. The JVM and Node.js bindings expose stored and direct mapping runs. JSON and JSON Lines keep numeric tokens as written. Stored HTTP writes support task handoff. Template lookups keep the identity of the dataset's blank nodes in stored runs, uploads, Graph Store tables, `sparkles load` and Python, and each input file keeps its own scope. Function maps cover every SPARQL 1.1 function. Remaining Phase 1 gaps are items 230, 233, 234 and 237. Native Rust `Dataset::run_mapping_with` carries complete structured write options through direct mapping conversion and final load while preserving the existing `run_mapping` and `RunOptions` APIs, and stored runs apply the same controls to conversion. Python direct and stored mapping runs propagate cancellation, timeouts and Python signal interrupts through the write controls. Virtual graphs remain under item 43.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

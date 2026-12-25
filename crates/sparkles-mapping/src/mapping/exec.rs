@@ -8,7 +8,7 @@
 //! the parent's join values, charged to the memory budget, and the child's rows probe
 //! it.
 
-use super::functions;
+use super::functions::{self, CallRow, CallSite, RunContext};
 use super::model::{Dt, JoinKey, Lang, Mapping, ObjectMap, SourceKind, TermMap, TermType, Value};
 use super::source::{self, Cell, Dt as Nat, Row};
 use super::template::{Encoding, Part, iri_safe, uri_safe};
@@ -178,7 +178,7 @@ enum CValue {
     Ref(usize),
     /// the parts, and whether values are URI-safe rather than IRI-safe encoded
     Tpl(Vec<CPart>, Encoding),
-    Fn(String, Vec<(usize, CTerm)>),
+    Fn(String, Vec<(usize, CTerm)>, CallSite),
     /// a blank node per row, labelled by the generating site and the row number, so that
     /// a parent's subject read again for a join is the same node
     Fresh(usize),
@@ -217,6 +217,11 @@ enum CLang {
 /// subject map's site is its triples map's index, so that the parent's subject compiled
 /// again for a join gives the same node.
 fn compile(t: &TermMap, refs: &mut Refs, side: u8, site: usize) -> CTerm {
+    compile_calls(t, refs, side, site, &mut 0)
+}
+
+/// [`compile`], numbering the function calls of the whole term map from `calls`.
+fn compile_calls(t: &TermMap, refs: &mut Refs, side: u8, site: usize, calls: &mut usize) -> CTerm {
     let value = match &t.value {
         Value::Constant(c) => CValue::Const(c.clone()),
         Value::Reference(r) => CValue::Ref(refs.get(side, r)),
@@ -233,6 +238,8 @@ fn compile(t: &TermMap, refs: &mut Refs, side: u8, site: usize) -> CTerm {
         Value::Function(f) => {
             let def = functions::lookup(f.function.as_str());
             let params = def.map(|d| d.params).unwrap_or_default();
+            let call = *calls;
+            *calls += 1;
             CValue::Fn(
                 f.function.as_str().to_string(),
                 f.args
@@ -240,10 +247,14 @@ fn compile(t: &TermMap, refs: &mut Refs, side: u8, site: usize) -> CTerm {
                     .map(|(p, v)| {
                         (
                             params.iter().position(|q| q == p.as_str()).unwrap_or(0),
-                            compile(v, refs, side, site),
+                            compile_calls(v, refs, side, site, calls),
                         )
                     })
                     .collect(),
+                CallSite {
+                    term_map: site,
+                    call,
+                },
             )
         }
         Value::Fresh => CValue::Fresh(site),
@@ -254,14 +265,30 @@ fn compile(t: &TermMap, refs: &mut Refs, side: u8, site: usize) -> CTerm {
         tt: t.term_type,
         dt: t.datatype.as_ref().map(|d| match d {
             Dt::Constant(n) => CDt::Const(n.clone()),
-            Dt::Map(m) => CDt::Map(Box::new(compile(m, refs, side, site))),
+            Dt::Map(m) => CDt::Map(Box::new(compile_calls(m, refs, side, site, calls))),
         }),
         lang: t.language.as_ref().map(|l| match l {
             Lang::Constant(s) => CLang::Const(s.clone()),
-            Lang::Map(m) => CLang::Map(Box::new(compile(m, refs, side, site))),
+            Lang::Map(m) => CLang::Map(Box::new(compile_calls(m, refs, side, site, calls))),
         }),
         desc: t.describe(),
     }
+}
+
+/// Whether a term map's value depends on the row of its own source rather than on the
+/// row's values alone.
+fn row_scoped(t: &TermMap) -> bool {
+    let value = match &t.value {
+        Value::Fresh => true,
+        Value::Function(f) => {
+            functions::row_function(f.function.as_str())
+                || f.args.iter().any(|(_, a)| row_scoped(a))
+        }
+        _ => false,
+    };
+    value
+        || matches!(&t.datatype, Some(Dt::Map(m)) if row_scoped(m))
+        || matches!(&t.language, Some(Lang::Map(m)) if row_scoped(m))
 }
 
 /// How an object of a scan's row is made.
@@ -1144,11 +1171,16 @@ struct Plan {
     joins: Vec<String>,
 }
 
-/// No term map has this site: predicates and graphs are never blank nodes.
+/// The site of the term maps whose values never leave the run: the keys of joins.
 const NO_SITE: usize = usize::MAX;
 
+fn next(site: &mut usize) -> usize {
+    *site += 1;
+    *site - 1
+}
+
 fn plan(m: &Mapping) -> Plan {
-    // object maps that make a blank node per row get sites after the triples maps
+    // the other term maps get sites after the subjects of the triples maps
     let mut next_site = m.maps.len();
     let mut tables: Vec<Table> = Vec::new();
     let mut joins = Vec::new();
@@ -1161,26 +1193,25 @@ fn plan(m: &Mapping) -> Plan {
             let graphs = tm
                 .graphs
                 .iter()
-                .map(|g| compile(g, &mut refs, 0, NO_SITE))
+                .map(|g| compile(g, &mut refs, 0, next(&mut next_site)))
                 .collect();
             let mut pos = Vec::new();
             for (pi, po) in tm.predicate_objects.iter().enumerate() {
                 let preds = po
                     .predicates
                     .iter()
-                    .map(|p| compile(p, &mut refs, 0, NO_SITE))
+                    .map(|p| compile(p, &mut refs, 0, next(&mut next_site)))
                     .collect();
                 let pgraphs = po
                     .graphs
                     .iter()
-                    .map(|g| compile(g, &mut refs, 0, NO_SITE))
+                    .map(|g| compile(g, &mut refs, 0, next(&mut next_site)))
                     .collect();
                 let mut objs = Vec::new();
                 for o in &po.objects {
                     objs.push(match o {
                         ObjectMap::Term(t) => {
-                            next_site += 1;
-                            CObj::Term(compile(t, &mut refs, 0, next_site - 1))
+                            CObj::Term(compile(t, &mut refs, 0, next(&mut next_site)))
                         }
                         ObjectMap::Join { parent, conditions } => {
                             let p = &m.maps[*parent];
@@ -1196,10 +1227,15 @@ fn plan(m: &Mapping) -> Plan {
                             } else if let (Some(a), Some(b), Some(plain)) =
                                 (is_sql(m, s), is_sql(m, p.source), plain_conditions(conditions))
                                 && a == b
-                                // a blank node per row is labelled by the row of its own
-                                // source, which a joined statement does not keep
-                                && !matches!(tm.subject.value, Value::Fresh)
-                                && !matches!(p.subject.value, Value::Fresh)
+                                // a value of one row, such as a blank node per row, comes
+                                // from the row of its own source, which a joined
+                                // statement does not keep
+                                && ![&tm.subject, &p.subject]
+                                    .into_iter()
+                                    .chain(&tm.graphs)
+                                    .chain(&po.predicates)
+                                    .chain(&po.graphs)
+                                    .any(row_scoped)
                             {
                                 joins.push(format!(
                                     "{} → {}: one SQL statement on connection {}: {}",
@@ -1393,6 +1429,10 @@ struct Gen<'a> {
     map_base: Option<Rc<str>>,
     /// the number of the current row in its source, from 1
     row_no: u64,
+    /// the source of the current row
+    source: usize,
+    /// what the functions that need a run read
+    run: RunContext,
     only_graph: Option<&'a NamedNode>,
     check: Option<&'a super::Check>,
 }
@@ -1408,13 +1448,7 @@ fn data_error(map: &str, row: &dyn Row, t: &CTerm, m: impl std::fmt::Display) ->
 
 fn blank_label(s: &str) -> String {
     let mut out = String::from("m");
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("_{b:02x}"));
-        }
-    }
+    functions::escape_label(s, &mut out);
     out
 }
 
@@ -1498,10 +1532,10 @@ impl Gen<'_> {
                 }
                 out.extend(acc.into_iter().map(|s| (s, Nat::Str)));
             }
-            CValue::Fn(iri, args) => {
+            CValue::Fn(iri, args, site) => {
                 let n = args.iter().map(|(k, _)| k + 1).max().unwrap_or(0);
                 if Self::returns_term(iri) {
-                    if let Some(term) = self.function_term(t, iri, args, row, map)? {
+                    if let Some(term) = self.function_term(t, iri, args, *site, row, map)? {
                         let cell = functions::lexical(&term);
                         out.push((cell.lex.into_owned(), cell.dt));
                     }
@@ -1527,6 +1561,7 @@ impl Gen<'_> {
 
     fn returns_term(iri: &str) -> bool {
         functions::term_function(iri)
+            || functions::run_function(iri)
             || matches!(iri.strip_prefix(functions::SPK), Some("IF" | "COALESCE"))
     }
 
@@ -1537,6 +1572,7 @@ impl Gen<'_> {
         t: &CTerm,
         iri: &str,
         args: &[(usize, CTerm)],
+        site: CallSite,
         row: &dyn Row,
         map: &str,
     ) -> Result<Option<Term>> {
@@ -1573,7 +1609,17 @@ impl Gen<'_> {
             }
             _ => {
                 let terms = (0..n).map(first).collect::<Result<Vec<_>>>()?;
-                functions::call_terms(iri, &terms).map_err(|e| data_error(map, row, t, e))
+                let result = if functions::run_function(iri) {
+                    let base = self.map_base.as_deref().or(self.base);
+                    let at = CallRow {
+                        source: self.source,
+                        row: self.row_no,
+                    };
+                    self.run.call(iri, &terms, base, site, at)
+                } else {
+                    functions::call_terms(iri, &terms)
+                };
+                result.map_err(|e| data_error(map, row, t, e))
             }
         }
     }
@@ -1588,13 +1634,34 @@ impl Gen<'_> {
                 return Ok(());
             }
         }
-        if let CValue::Fn(iri, args) = &t.value
+        if let CValue::Fn(iri, args, site) = &t.value
             && Self::returns_term(iri)
-            && t.tt == TermType::Literal
             && t.dt.is_none()
             && t.lang.is_none()
         {
-            out.extend(self.function_term(t, iri, args, row, map)?);
+            let Some(term) = self.function_term(t, iri, args, *site, row, map)? else {
+                return Ok(());
+            };
+            out.push(match (t.tt, term) {
+                (TermType::Literal, term)
+                | (TermType::Iri, term @ Term::NamedNode(_))
+                | (TermType::BlankNode, term @ Term::BlankNode(_)) => term,
+                (TermType::Iri, Term::BlankNode(_)) => {
+                    return Err(data_error(
+                        map,
+                        row,
+                        t,
+                        "the function gives a blank node and the term map makes an IRI; set the blank node term type",
+                    ));
+                }
+                (TermType::Iri, term) => {
+                    let s = functions::lexical(&term).lex.into_owned();
+                    Term::NamedNode(self.iri(s, t, row, map)?)
+                }
+                (TermType::BlankNode, term) => Term::BlankNode(BlankNode::new_unchecked(
+                    blank_label(&functions::lexical(&term).lex),
+                )),
+            });
             return Ok(());
         }
         let mut vals = Vec::new();
@@ -2042,6 +2109,8 @@ pub fn run(
         base: opts.base.as_deref().or(m.base.as_deref()),
         map_base: None,
         row_no: 0,
+        source: 0,
+        run: RunContext::new(),
         only_graph: opts.only_graph.as_ref(),
         check: opts.check.as_ref(),
     };
@@ -2071,6 +2140,7 @@ pub fn run(
             .iter()
             .map(|k| compile(&k.term_map(), &mut refs, 0, NO_SITE))
             .collect();
+        g.source = pm.source;
         let mut src = source::open(&m.sources[pm.source], &refs.list, inputs, opts)?;
         let mut table = ParentTable::with_tracker(Rc::clone(&tracker));
         let mut n = 0u64;
@@ -2128,6 +2198,11 @@ pub fn run(
                 inputs,
                 opts,
             )?,
+        };
+        g.source = match &scan.kind {
+            ScanKind::Source(s) => *s,
+            // no value of a joined row depends on its source
+            ScanKind::Join { child_source, .. } => *child_source,
         };
         let mut n = 0u64;
         src.scan(&mut |row| {

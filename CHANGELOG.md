@@ -129,6 +129,10 @@
   --lookup`, as in stored mapping runs. Each input file still has its own blank nodes, and
   Python's `Dataset.load` takes `lookup=True`. A Graph Store `DELETE` with `lookup=true`
   removes triples that name stored blank nodes.
+- **Every SPARQL 1.1 function in function maps.** RML and YARRRML function maps gain `IRI`,
+  `URI`, `BNODE`, `RAND`, `NOW`, `UUID` and `STRUUID` under `urn:x-sparkles:fn:`. `BNODE`
+  is scoped to the row, and `NOW` is fixed for the run. A YARRRML subject keeps its `type`
+  when the key comes after `function`.
 
 ### Release board
 
