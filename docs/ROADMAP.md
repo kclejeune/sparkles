@@ -74,8 +74,7 @@ including large predicates and short WatDiv `F`/`C` queries).
 ### Wave F. Bindings parity, web UI and operational completion
 
 Remaining Wave F work closes narrow `F1` and `F2` follow-ups (worker and CLI
-analysis handles, CLI and C gate controls, Rust callback panic containment,
-sorted batch probe timing, streaming `SERVICE` and mapping gaps, cross-server clone
+analysis handles, CLI and C gate controls, sorted batch probe timing, streaming `SERVICE` and mapping gaps, cross-server clone
 cancellation and qualification, ARQ foreign `DESCRIBE` callbacks and parallel `LATERAL`
 qualification, remaining write previews and in-memory clone validation and
 stored queries), verifies hosted package and server publications including the

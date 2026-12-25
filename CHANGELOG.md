@@ -151,6 +151,9 @@
 
 ### Wave F
 
+- **Callback panic containment (`1212`).** A panic in a registered Rust scalar, aggregate
+  or property function fails the query with an execution error even when the destructor of
+  the panic payload also panics. Such a payload previously unwound out of the query.
 - **Consequence drawer.** Added one drawer over merge and editor write previews with the
   exact facts, gained and lost inferences with their proofs, shape-result changes, and
   removed supports. Stale, capped, failed and unsupported previews say so instead of

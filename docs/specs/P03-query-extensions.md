@@ -462,6 +462,33 @@ their captured-view restrictions and reject a snapshot from the wrong family.
 Destroying the cleanup sentinel must not clear an active writer or silently bypass
 the family checks.
 
+### Panic payloads during dispatch
+
+This section records roadmap item 1212. Every call into a registered Rust extension now
+handles a panic in the same way. These calls are the scalar batch call, the creation,
+add and finalization of an aggregate, the open and next calls of a property function,
+and the destruction of accumulators and streams. Dispatch previously dropped the caught
+payload, so a payload whose own destructor panicked unwound out of the query instead of
+producing an error.
+
+The shared `catch_callback` helper in `sparql/extensions.rs` frees the string messages
+that `panic!` produces and leaks any other payload without running its destructor. The
+query fails with an execution error that names the kind of callback and never includes
+the payload. An application that repeatedly raises custom payloads with `panic_any`
+therefore loses the memory of each one, which is the cost of not running a destructor
+that could unwind again.
+
+Two cases remain outside the boundary. A destructor that panics while the callback is
+already unwinding aborts the process under Rust's own rules, and builds with
+`panic = "abort"` contain no panic. The Python, Node.js and JVM bindings register no
+application callbacks, so the engine boundary is the only one that a registered
+callback crosses.
+
+`query_extensions.rs`, `query_aggregates.rs` and `query_properties.rs` raise a payload
+whose destructor panics at each of these calls and check the returned error. The
+property test covers eager queries, cursors and updates, and checks that the opened
+stream is destroyed once and that a failed update leaves no changes.
+
 ### Roadmap follow-ups
 
 #### Developer ecosystem and UI workstream
