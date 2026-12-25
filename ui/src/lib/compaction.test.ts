@@ -53,6 +53,11 @@ describe('automatic compaction', () => {
     expect(compactionSummary({ ...base, state: 'deferred', deferred: 'history' }).detail).toMatch(
       /retention window/,
     );
+    // a listed reason has its own wording instead of the server's detail
+    expect(
+      compactionSummary({ ...base, state: 'deferred', deferred: 'quota', deferredDetail: 'why' })
+        .detail,
+    ).toMatch(/quota/);
     expect(
       compactionSummary({ ...base, state: 'deferred', deferred: 'new', deferredDetail: 'why' })
         .detail,

@@ -6013,6 +6013,10 @@ export interface components {
             };
             /** @description Role lists that replace the server's for this dataset. */
             roles?: {
+                community?: {
+                    model: string;
+                    provider: string;
+                }[];
                 draft?: {
                     model: string;
                     provider: string;
@@ -6870,7 +6874,7 @@ export interface components {
              * @description `review` or `draft` from the author, or `rejected` from the author or an approver.
              * @enum {string}
              */
-            status?: "draft" | "review" | "merged" | "rejected";
+            status?: "draft" | "review" | "rejected";
             title?: string;
         };
         /** @description A review of a change request. */
@@ -7335,7 +7339,7 @@ export interface components {
             automaticRuns: number;
             dataset: string;
             /** @enum {string} */
-            deferred?: "min-interval" | "backoff" | "bulk-load" | "reasoning" | "clone" | "backup" | "restore" | "history" | "disk" | "running-limit" | "slots";
+            deferred?: "min-interval" | "backoff" | "bulk-load" | "reasoning" | "clone" | "backup" | "restore" | "history" | "disk" | "quota" | "running-limit" | "slots";
             deferredDetail?: string;
             /** @description The server's switch, the dataset's own and a writable server. */
             enabled: boolean;
@@ -12338,6 +12342,12 @@ export interface components {
                 unverified?: boolean;
             }[];
             roles: {
+                community?: {
+                    maxOutputTokens?: number;
+                    model: string;
+                    provider: string;
+                    requestTimeoutSecs?: number;
+                }[];
                 draft?: {
                     maxOutputTokens?: number;
                     model: string;
@@ -15283,14 +15293,14 @@ export interface components {
             declared: {
                 [key: string]: unknown;
             };
-            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`. */
+            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read. */
             effective: {
                 [key: string]: unknown;
             };
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "models";
+            kind: "models" | "notifications" | "connections";
             /** @description The fields that `server.locked` of the settings file locks, without the `models.` prefix. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept but ignored. */

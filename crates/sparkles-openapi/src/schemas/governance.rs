@@ -94,7 +94,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     put_closed! { put, "ChangeRequestPatch", "A change of a change request.", a => {
         "title": string(),
         "description": string(),
-        "status": status() => "`review` or `draft` from the author, or `rejected` from the author or an approver.",
+        "status": string_enum(&["draft", "review", "rejected"]) => "`review` or `draft` from the author, or `rejected` from the author or an approver.",
     }};
     put_closed! { put, "ChangeRequestReview", "A review of a change request.", a => {
         *"verdict": string_enum(&["approve", "changes", "comment"]),

@@ -123,3 +123,69 @@ pub enum OutputFormat {
     Json,
     Yaml,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn set<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        names.into_iter().map(str::to_owned).collect()
+    }
+
+    /// The value lists of the description are the runtime's own.
+    #[test]
+    fn value_lists_match_the_runtime() {
+        use crate::governance::Status;
+        let doc = build("test");
+        let schemas = &doc["components"]["schemas"];
+        let values = |schema: &str, member: &str| {
+            let list = schemas[schema]["properties"][member]["enum"].as_array();
+            let list = list.unwrap_or_else(|| panic!("{schema}.{member} has no enum"));
+            set(list.iter().map(|v| v.as_str().unwrap()))
+        };
+
+        assert_eq!(
+            values("ServerSettingsKind", "kind"),
+            set(crate::settings::SERVER_KINDS.map(|k| k.name))
+        );
+        assert_eq!(
+            values("CompactionStatus", "deferred"),
+            set(crate::compaction::DEFER_REASONS)
+        );
+
+        // a merge, not a PATCH, moves a request to `merged`
+        let status = |s: Status| {
+            serde_json::to_value(s)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let patch = values("ChangeRequestPatch", "status");
+        let mut all = patch.clone();
+        assert!(all.insert(status(Status::Merged)), "PATCH offers `merged`");
+        assert_eq!(
+            all,
+            [
+                Status::Draft,
+                Status::Review,
+                Status::Merged,
+                Status::Rejected
+            ]
+            .map(status)
+            .into()
+        );
+
+        let roles = set(crate::models::Role::ALL.map(|r| r.as_str()));
+        for schema in ["AssistantSettings", "ModelProviders", "ModelsSettings"] {
+            let map = &schemas[schema]["properties"]["roles"];
+            let map = map["$ref"].as_str().map_or(map, |r| {
+                doc.pointer(r.trim_start_matches('#')).expect("a schema")
+            });
+            let listed = map["properties"].as_object();
+            let listed = listed.unwrap_or_else(|| panic!("{schema}.roles has no members"));
+            assert_eq!(set(listed.keys().map(String::as_str)), roles, "{schema}");
+        }
+    }
+}

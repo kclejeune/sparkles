@@ -2974,6 +2974,24 @@
           "roles": {
             "description": "Role lists that replace the server's for this dataset.",
             "properties": {
+              "community": {
+                "items": {
+                  "properties": {
+                    "model": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "draft": {
                 "items": {
                   "properties": {
@@ -6047,7 +6065,6 @@
             "enum": [
               "draft",
               "review",
-              "merged",
               "rejected"
             ],
             "type": "string"
@@ -7672,6 +7689,7 @@
               "restore",
               "history",
               "disk",
+              "quota",
               "running-limit",
               "slots"
             ],
@@ -23993,6 +24011,31 @@
           },
           "roles": {
             "properties": {
+              "community": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "maxOutputTokens": {
+                      "type": "integer"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "requestTimeoutSecs": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "model"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "draft": {
                 "items": {
                   "additionalProperties": false,
@@ -33539,7 +33582,7 @@
           },
           "effective": {
             "additionalProperties": true,
-            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`.",
+            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read.",
             "type": "object"
           },
           "etag": {
@@ -33548,7 +33591,9 @@
           },
           "kind": {
             "enum": [
-              "models"
+              "models",
+              "notifications",
+              "connections"
             ],
             "type": "string"
           },

@@ -81,14 +81,7 @@ fn temporal(put: &mut dyn FnMut(&str, J)) {
 
 fn role_map(pair: J) -> J {
     let mut roles = Map::new();
-    for r in [
-        "draft",
-        "repair",
-        "summarize",
-        "extract",
-        "explain",
-        "optimize",
-    ] {
+    for (r, _, _) in super::model_settings::MODEL_ROLES {
         roles.insert(r.into(), array(pair.clone()));
     }
     type_schema("object").extra("properties", J::Object(roles))
@@ -1194,8 +1187,8 @@ fn server_settings(put: &mut dyn FnMut(&str, J)) {
     let source = string_enum(&["default", "declared", "runtime", "locked"]);
     put_obj! { put, "ServerSettingsKind", "A server-wide settings kind with its layers and sources.", "server-settings" => {
         *"scope": string_enum(&["server"]),
-        *"kind": string_enum(&["models"]),
-        *"effective": any_object("The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`."),
+        *"kind": string_enum(&["models", "notifications", "connections"]),
+        *"effective": any_object("The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read."),
         *"declared": any_object("The model configuration of `--model-config`."),
         *"runtime": any_object("The runtime layer kept in `<dataDir>/models.json`. `null` for a provider removes a declared provider."),
         *"sources": map_of(source) => "The source of each field of `effective`, by dotted path such as `providers.claude.endpoint`.",

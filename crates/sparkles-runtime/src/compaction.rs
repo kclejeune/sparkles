@@ -167,6 +167,22 @@ fn task_active(st: &AppState, id: &str) -> bool {
     st.tasks.lock().iter().any(|t| t.id == id && t.active())
 }
 
+/// Every reason a due compaction waits, as `CompactionStatus.deferred` reports it.
+pub(crate) const DEFER_REASONS: [&str; 12] = [
+    "min-interval",
+    "backoff",
+    "bulk-load",
+    "reasoning",
+    "clone",
+    "backup",
+    "restore",
+    "history",
+    "disk",
+    "quota",
+    "running-limit",
+    "slots",
+];
+
 /// What the scheduler would do for `ds` now.
 fn decide(st: &AppState, ds: &Dataset, s: &DsState, running_auto: usize, now: Instant) -> Decision {
     let ac = &st.compaction;
@@ -181,7 +197,10 @@ fn decide(st: &AppState, ds: &Dataset, s: &DsState, running_auto: usize, now: In
     let Some(trigger) = policy.verdict(&m) else {
         return Decision::Idle;
     };
-    let defer = |reason, detail: String| Decision::Deferred(trigger.clone(), reason, detail);
+    let defer = |reason, detail: String| {
+        debug_assert!(DEFER_REASONS.contains(&reason), "unlisted reason {reason}");
+        Decision::Deferred(trigger.clone(), reason, detail)
+    };
     if let Some(until) = s.backoff_until
         && until > now
     {

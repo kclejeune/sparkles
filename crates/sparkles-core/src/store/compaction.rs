@@ -424,7 +424,7 @@ pub struct CompactionMeasures {
 /// Why a due compaction should wait, as far as the store can tell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Blocker {
-    /// `running`, `bulk-load`, `backup`, `history` or `disk`
+    /// `running`, `bulk-load`, `backup`, `history`, `disk` or `quota`
     pub reason: &'static str,
     pub detail: String,
 }

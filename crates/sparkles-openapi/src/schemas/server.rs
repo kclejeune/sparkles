@@ -253,7 +253,7 @@ fn compaction(put: &mut dyn FnMut(&str, J)) {
         "triggerKind": string_enum(&["max-delta", "ratio", "delta-bytes", "wal-bytes", "idle", "age"]),
         "deferred": string_enum(&[
             "min-interval", "backoff", "bulk-load", "reasoning", "clone", "backup",
-            "restore", "history", "disk", "running-limit", "slots",
+            "restore", "history", "disk", "quota", "running-limit", "slots",
         ]),
         "deferredDetail": string(),
         "task": string() => "The running compaction task.",

@@ -1324,7 +1324,7 @@ type CompactionStatus = {
   trigger?: string;                // e.g. "delta of 31012 quads reached 31000 (10000 + 0.02 x 1050240 base quads)"
   triggerKind?: "max-delta" | "ratio" | "delta-bytes" | "wal-bytes" | "idle" | "age";
   deferred?: "min-interval" | "backoff" | "bulk-load" | "reasoning" | "clone" | "backup" | "restore"
-           | "history" | "disk" | "running-limit" | "slots";
+           | "history" | "disk" | "quota" | "running-limit" | "slots";
   deferredDetail?: string;
   task?: string;                   // the running compaction task
   measures: { generation: string; baseQuads: number; deltaQuads: number; deltaBytes: number;

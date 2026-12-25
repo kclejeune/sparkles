@@ -21,6 +21,41 @@ use super::*;
 /// The kinds that call a remote endpoint.
 const REMOTE: &[&str] = &["ollama", "openai", "anthropic"];
 
+/// The steps that call a model: name, description and the role whose list it falls back to.
+pub(super) const MODEL_ROLES: [(&str, &str, Option<&str>); 7] = [
+    (
+        "draft",
+        "Drafts the first query for a question. The first entry is used, and the server moves to the next only on signals it verifies. Off when unset.",
+        None,
+    ),
+    (
+        "repair",
+        "Drafts a new query after a diagnosis. Uses the draft list when unset. An empty list turns it off.",
+        Some("draft"),
+    ),
+    (
+        "summarize",
+        "Writes the answer from the result rows. Off when unset.",
+        None,
+    ),
+    (
+        "community",
+        "Writes GraphRAG community reports. Uses the summarize list when unset. An empty list turns it off.",
+        Some("summarize"),
+    ),
+    (
+        "extract",
+        "Extracts facts from document chunks and drafts CSV mappings. Off when unset.",
+        None,
+    ),
+    (
+        "explain",
+        "Writes the text of a query explanation. Off when unset.",
+        None,
+    ),
+    ("optimize", "Proposes query rewrites. Off when unset.", None),
+];
+
 fn titled(v: J, title: &str, description: &str) -> J {
     v.title(title).desc(description)
 }
@@ -245,41 +280,8 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         .doc("One entry of a role list: a provider and model, with optional caps.", "server-settings"),
     );
 
-    let roles: [(&str, &str, Option<&str>); 7] = [
-        (
-            "draft",
-            "Drafts the first query for a question. The first entry is used, and the server moves to the next only on signals it verifies. Off when unset.",
-            None,
-        ),
-        (
-            "repair",
-            "Drafts a new query after a diagnosis. Uses the draft list when unset. An empty list turns it off.",
-            Some("draft"),
-        ),
-        (
-            "summarize",
-            "Writes the answer from the result rows. Off when unset.",
-            None,
-        ),
-        (
-            "community",
-            "Writes GraphRAG community reports. Uses the summarize list when unset. An empty list turns it off.",
-            Some("summarize"),
-        ),
-        (
-            "extract",
-            "Extracts facts from document chunks and drafts CSV mappings. Off when unset.",
-            None,
-        ),
-        (
-            "explain",
-            "Writes the text of a query explanation. Off when unset.",
-            None,
-        ),
-        ("optimize", "Proposes query rewrites. Off when unset.", None),
-    ];
     let mut role_props = Map::new();
-    for (r, d, fallback) in roles {
+    for (r, d, fallback) in MODEL_ROLES {
         let mut v = titled(sref_array("ModelRolePair"), r, d);
         if let Some(f) = fallback {
             v = v.extra("x-sparkles-fallback", f);
@@ -291,7 +293,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         .desc(
             "The provider and model pairs each step calls, in order. Each role list is one field.",
         )
-        .extra("x-sparkles-order", json!(roles.map(|(r, _, _)| r)));
+        .extra("x-sparkles-order", json!(MODEL_ROLES.map(|(r, _, _)| r)));
 
     let routing = ordered(
         &["complexityThreshold", "exampleScore"],

@@ -1015,6 +1015,9 @@
   token again and saves the logout. Refreshed session groups that could not be saved are
   saved by the next request that asserts them, so a restart no longer restores the old
   groups.
+- The OpenAPI description lists the `community` model role, the `notifications` and
+  `connections` server settings kinds and the `quota` reason of a waiting compaction. It
+  no longer offers `merged` as a status that `PATCH` can set on a change request.
 
 ### Performance recovery
 
@@ -5510,6 +5513,12 @@ item 318). `scripts/eval-ask --profile-stages` records the Ask stage diagnostics
 each evaluation child.
 
 ### Compatibility
+
+The OpenAPI description of `PATCH` on a change request no longer lists `merged` for
+`status`. The server always refused that value with `409`, so no working request changes.
+It now lists the `quota` compaction reason and the `notifications` and `connections` server
+settings kinds, which the server already returned. A generated client that treats these
+enums as closed needs to be regenerated.
 
 `sparkles --version` keeps its one-line output. `sparkles version --verbose`
 and `sparkles version --format json` report the build and supported file

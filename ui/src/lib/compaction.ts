@@ -14,6 +14,7 @@ const DEFERRED: Record<string, string> = {
   clone: 'waiting for a clone',
   history: 'waiting: compacting now would cut the retention window short',
   disk: 'waiting for free disk space',
+  quota: 'waiting: the branch’s own index would exceed the dataset’s quota',
   'running-limit': 'waiting for another dataset’s compaction',
   slots: 'waiting for a free task slot',
 };
