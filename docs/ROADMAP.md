@@ -97,9 +97,10 @@ combining newly scoped operational work with items promoted from later tiers.
 - **Named storage formats and default switch:** expose named index formats
   (`flat`, `partitioned` and `lsm`) while preserving backward-compatible reads
   and explicit overrides. Promote the partitioned format (Format 6) to the
-  universal default after bounded partial compaction and quiet Intel timing
-  confirmations (14, 1490, 847 and 1097), with Format 7 LSM blockers tracked
-  separately (1772).
+  universal default after admitting budgeted partial compaction for partitioned
+  generations and quiet Intel timing confirmations (14, 1490, 847 and 1097)
+  under item 1772, with Format 7 LSM promotion blockers tracked under item
+  1780.
 - **Progress, ETA and live observability:** add bulk-load progress, ETA and
   per-file multi-bar reporting across core, the `/$/tasks` endpoint, CLI
   standard error in normal and quiet mode, and the Web UI (1773). Expose live
@@ -107,7 +108,7 @@ combining newly scoped operational work with items promoted from later tiers.
   CLI subcommands (1774). Unify progress, ETA and quiet-mode bars across
   indexing, compaction, reasoning, OWL classification, backup, snapshot, clone,
   dump, graph algorithms and view builds (1775).
-- **Benchmark gap closures:** close OWL 2 RL reasoning RAM parity with Nemo
+- **Benchmark gap closures:** close the OWL 2 RL reasoning RAM gap against Nemo
   0.10.1 (845, 862, 864) and reduce 16-reader resident memory below QLever (40,
   88). Close the Node.js 500k export gap against N3.js with Comunica and tiny
   embedded binding lookup overhead across Node, Python and the JVM (33, 329).
@@ -134,14 +135,17 @@ combining newly scoped operational work with items promoted from later tiers.
   GraphQL Playground UI, reasoning-aware Ask and facets, Mappings UI, schema
   diagram validation overlays, Leiden embedding-map coloring and
   restricted-caller projections (1778, 233, 120, 140, 142).
-- **Security, authentication and tiered operations:** deliver CNSA 2.0-aligned
-  TLS 1.3 defaults (`X25519MLKEM768`, `ML-KEM-1024`, `ML-DSA-87`) without
-  NSA-deprecated defaults or recommendations, alongside native CAC, PIV and
-  YubiKey X.509 principal mapping, policy OID and EKU enforcement, CRL
-  revocation and opt-in CLI PKCS#11 URI support (63). Ship hybrid post-quantum,
-  full post-quantum and classical encryption with CNSA 2.0-aligned defaults
-  (65), and wire X17 tiered-segment server configuration, transfer scheduling
-  and S3 storage integration (1764).
+- **Security, authentication and tiered operations:** deliver a default TLS 1.3
+  profile preferring hybrid post-quantum key exchange (X25519MLKEM768 and
+  SecP384r1MLKEM1024) with AES-256-GCM, SHA-384+ and non-deprecated classical
+  interoperability fallbacks, plus a selectable strict CNSA 2.0 profile using
+  pure ML-KEM-1024 key establishment and ML-DSA-87 signatures, with no
+  NSA-deprecated defaults or recommendations. Add native CAC, PIV and YubiKey
+  X.509 principal mapping, policy OID and EKU enforcement, CRL revocation and
+  opt-in CLI PKCS#11 URI support (63). Ship hybrid post-quantum, full
+  post-quantum and classical encryption with CNSA 2.0-aligned defaults (65),
+  and wire X17 tiered-segment server configuration, transfer scheduling and S3
+  storage integration (1764).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 
