@@ -691,9 +691,12 @@ pub(super) fn call<'c>(
         "cypherIn" => {
             let (x, _x) = arg(0)?;
             let mut null = false;
+            // one walk for all candidates, so that many short lists reach its checks
+            let mut walk = Walk::new(ctx);
             for i in 1..n {
+                walk.step()?;
                 match arg(i) {
-                    Ok((v, _v)) => match cypher_equals(ctx, &x, &v)? {
+                    Ok((v, _v)) => match equal(&mut walk, &x, &v)? {
                         Some(true) => return boolean(true),
                         Some(false) => {}
                         None => null = true,
@@ -1654,6 +1657,45 @@ mod tests {
             assert!(f(&ctx, &many), "{i}");
             ctx.cancel.store(true, Relaxed);
             assert!(!f(&ctx, &many), "{i}");
+        }
+    }
+
+    /// `IN` stops with the request among candidates that are each too short to reach a
+    /// check of their own.
+    #[test]
+    fn a_search_through_many_short_lists_stops_with_the_request() {
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering::Relaxed;
+        const CANDIDATES: usize = 10_000;
+        const STOP: usize = 3_000;
+        let store = Store::in_memory(Default::default());
+        let (one, two) = (number("1", "integer"), number("2", "integer"));
+        for (x, other) in [
+            (list(&one), list(&two)),
+            (list(&one), list("")),
+            (Value::Bool(true), Value::Bool(false)),
+        ] {
+            for stop in [None, Some(STOP)] {
+                let ctx = Ctx::new(store.snapshot());
+                let seen = Cell::new(0);
+                let arg = |i: usize| -> EvalResult<Arg<'_>> {
+                    seen.set(i);
+                    if Some(i) == stop {
+                        ctx.cancel.store(true, Relaxed);
+                    }
+                    Ok((if i == 0 { x.clone() } else { other.clone() }, None))
+                };
+                let found = call("cypherIn", CANDIDATES + 1, arg, &ctx);
+                if stop.is_some() {
+                    assert!(found.is_err(), "{x:?}");
+                    assert!(seen.get() < STOP + 1024, "{x:?} saw {}", seen.get());
+                } else {
+                    let found = found.ok().map(|v| v.val);
+                    assert!(matches!(found, Some(Val::V(Value::Bool(false)))), "{x:?}");
+                    assert_eq!(seen.get(), CANDIDATES);
+                }
+                assert_eq!(ctx.live_bytes(), 0);
+            }
         }
     }
 }
