@@ -40,6 +40,7 @@ use crate::store::Snapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
@@ -500,26 +501,16 @@ impl ProjectionExport {
         let columns = &columns[..self.columns(ExportTable::Edges).len()];
         let mut message = Message::new(rows, columns, ctl)?;
         let end = first + rows;
-        let (mut row, mut node, mut unchecked) = (first, cursor.node, 0usize);
-        while row < end {
-            // One node can have all the rows of the batch, and a class filter can leave
-            // long runs of nodes without any.
-            if unchecked >= CHECK_ROWS {
-                self.ctx.check()?;
-                unchecked = 0;
-            }
-            let node_end = csr.off[node + 1] as usize;
-            if node_end <= row {
-                node += 1;
-                unchecked += 1;
-                continue;
-            }
-            let run = (node_end.min(end) - row).min(CHECK_ROWS);
-            let source = (node as u32).to_le_bytes();
-            message.numbers_unpadded(std::iter::repeat_n(source, run));
-            row += run;
-            unchecked += run;
-        }
+        let node = sources(
+            &csr.off,
+            first..end,
+            cursor.node,
+            || self.ctx.check(),
+            |node, run| {
+                let source = (node as u32).to_le_bytes();
+                message.numbers_unpadded(std::iter::repeat_n(source, run));
+            },
+        )?;
         arrowipc::pad(&mut message.data);
         let targets = csr.adj[first..end].iter().map(|v| v.to_le_bytes());
         message.numbers(targets, &self.ctx)?;
@@ -546,6 +537,38 @@ impl ProjectionExport {
         out.write_all(Self::end())?;
         Ok((size + Self::end().len()) as u64)
     }
+}
+
+/// Give `emit` the sources of the edges `rows` as runs of one node, in order. `off` has the
+/// first edge of each node and the number of edges, and `node` is at or before the source
+/// of the first row. Returns the source of the last row. `check` runs before the rows and
+/// the nodes passed since the last call are more than `CHECK_ROWS`: one node can have all
+/// the rows, and a class filter can leave long runs of nodes without any.
+fn sources(
+    off: &[u64],
+    rows: Range<usize>,
+    mut node: usize,
+    check: impl Fn() -> Result<()>,
+    mut emit: impl FnMut(usize, usize),
+) -> Result<usize> {
+    let (mut row, mut unchecked) = (rows.start, 0);
+    while row < rows.end {
+        if unchecked == CHECK_ROWS {
+            check()?;
+            unchecked = 0;
+        }
+        let end = (off[node + 1] as usize).min(rows.end);
+        if end <= row {
+            node += 1;
+            unchecked += 1;
+            continue;
+        }
+        let run = (end - row).min(CHECK_ROWS - unchecked);
+        emit(node, run);
+        row += run;
+        unchecked += run;
+    }
+    Ok(node)
 }
 
 /// Bytes that are charged before they are allocated.

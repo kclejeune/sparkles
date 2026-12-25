@@ -635,6 +635,69 @@ fn cancellation_is_seen_within_the_columns_of_one_node() {
     assert!(again.as_ref() == whole.as_ref());
 }
 
+#[test]
+fn the_source_column_is_checked_within_its_interval() {
+    use std::cell::{Cell, RefCell};
+    // A node of `lead` rows before one of many leaves the second node any part of an
+    // interval, and the nodes without rows count as well.
+    for lead in [
+        0,
+        1,
+        CHECK_ROWS - 2,
+        CHECK_ROWS - 1,
+        CHECK_ROWS,
+        CHECK_ROWS + 1,
+    ] {
+        for empty in [0, 1, CHECK_ROWS - 1, 2 * CHECK_ROWS] {
+            let total = lead + 3 * CHECK_ROWS;
+            let mut off = vec![0u64, lead as u64];
+            off.extend(std::iter::repeat_n(lead as u64, empty));
+            off.push(total as u64);
+            let hub = empty + 1;
+            let (since, most, checks) = (Cell::new(0), Cell::new(0), Cell::new(0));
+            let last = Cell::new(0);
+            let written = RefCell::new(Vec::new());
+            let node = sources(
+                &off,
+                0..total,
+                0,
+                || {
+                    since.set(0);
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                },
+                |node, run| {
+                    since.set(since.get() + run);
+                    most.set(most.get().max(since.get()));
+                    last.set(node);
+                    written.borrow_mut().extend(std::iter::repeat_n(node, run));
+                },
+            )
+            .unwrap();
+            assert_eq!((node, last.get()), (hub, hub));
+            assert!(most.get() <= CHECK_ROWS, "{lead} {empty}: {}", most.get());
+            // every full interval of rows and passed nodes ends with a check
+            assert_eq!(checks.get(), (total + hub - 1) / CHECK_ROWS);
+            let written = written.into_inner();
+            assert_eq!(written.len(), total);
+            assert!(written[..lead].iter().all(|&n| n == 0));
+            assert!(written[lead..].iter().all(|&n| n == hub));
+        }
+    }
+    // an error of the check ends the column
+    let off = [0, 2 * CHECK_ROWS as u64];
+    let rows = Cell::new(0);
+    let stopped = sources(
+        &off,
+        0..2 * CHECK_ROWS,
+        0,
+        || Err(Error::Cancelled),
+        |_, run| rows.set(rows.get() + run),
+    );
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(rows.get(), CHECK_ROWS);
+}
+
 fn limited(bytes: u64) -> Control {
     Control::new(Arc::new(AtomicBool::new(false)), None, bytes)
 }
