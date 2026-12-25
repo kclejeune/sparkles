@@ -201,18 +201,15 @@ pub fn reified_facts(
     live: bool,
     limit: usize,
 ) -> Result<(Vec<ReifiedFact>, bool), Error> {
-    let values = if graphs.is_empty() {
-        String::new()
-    } else {
-        super::values_iris("g", graphs)
-    };
     let state = if live {
         format!("FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }}")
     } else {
         format!("?r <{PROV}wasInvalidatedBy> ?x")
     };
-    let q = format!(
-        "SELECT ?g ?r ?t ?time ?conf ?quote ?span ?who ?agent WHERE {{ {values} GRAPH ?g {{
+    // the reifiers of one graph, or of every graph for `?g`
+    let facts = |g: &str| {
+        format!(
+            "GRAPH {g} {{
           ?r <{RDF_REIFIES}> ?t . {state}
           FILTER(isIRI(?r) && isTRIPLE(?t) && !isTRIPLE(OBJECT(?t)) && PREDICATE(?t) != <{RDF_REIFIES}>
             && !STRSTARTS(STR(PREDICATE(?t)), \"{PROV}\") && !STRSTARTS(STR(PREDICATE(?t)), \"{SPK}\"))
@@ -222,7 +219,22 @@ pub fn reified_facts(
           OPTIONAL {{ ?r <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) }}
           OPTIONAL {{ ?r <{PROV}wasGeneratedBy> ?act . ?act <{PROV}wasAssociatedWith> ?who FILTER(STRSTARTS(STR(?who), \"urn:x-sparkles:principal:\")) }}
           OPTIONAL {{ ?r <{PROV}wasGeneratedBy> ?act2 . ?act2 <{PROV}wasAssociatedWith> ?sa . ?sa a <{PROV}SoftwareAgent> ; <http://www.w3.org/2000/01/rdf-schema#label> ?agent }}
-        }} }} ORDER BY ?time"
+        }}"
+        )
+    };
+    // a branch for each graph, so that the query reads these graphs alone. With `VALUES`
+    // it plans the filter for every graph of the dataset and reads their reifiers too
+    let source = if graphs.is_empty() {
+        facts("?g")
+    } else {
+        graphs
+            .iter()
+            .map(|g| format!("{{ {} BIND({g} AS ?g) }}", facts(&g.to_string())))
+            .collect::<Vec<_>>()
+            .join(" UNION ")
+    };
+    let q = format!(
+        "SELECT ?g ?r ?t ?time ?conf ?quote ?span ?who ?agent WHERE {{ {source} }} ORDER BY ?time"
     );
     let mut out: Vec<ReifiedFact> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -306,7 +318,7 @@ pub fn plain_facts(
     limit: usize,
 ) -> Result<Vec<ReifiedFact>, Error> {
     let unreified = format!(
-        "FILTER(!isTRIPLE(?o)) FILTER NOT EXISTS {{ ?rf <{RDF_REIFIES}> <<( ?s ?p ?o )>> }}"
+        "FILTER(!isTRIPLE(?o)) FILTER NOT EXISTS {{ GRAPH ?g {{ ?rf <{RDF_REIFIES}> <<( ?s ?p ?o )>> }} }}"
     );
     statements(r, graphs, &unreified, limit)
 }
@@ -322,15 +334,16 @@ pub fn asserted_facts(
     statements(r, graphs, "", limit)
 }
 
-/// The triples of `graphs` that pass `extra`, except memory bookkeeping: what describes
-/// the graph itself, the statements and types of the memory vocabularies, and what the
-/// server and the importer write in other vocabularies about their own records. Those
-/// records are told by what only the server and the importer write about them, so that
-/// no ordinary fact is left out: a label belongs to a commit's activity when a principal
-/// of the server is associated with it, to an agent when it acts for such a principal,
-/// and to a project of the importer. A title and format belong to a source with a content
-/// digest, and a modification time to a memory with its file. The label `assert_facts`
-/// gives a source reads like any other label, so it counts as a fact.
+/// The triples of `graphs` that pass `extra`, a filter over `?g ?s ?p ?o`, except memory
+/// bookkeeping: what describes the graph itself, the statements and types of the memory
+/// vocabularies, and what the server and the importer write in other vocabularies about
+/// their own records. Those records are told by what only the server and the importer
+/// write about them, so that no ordinary fact is left out: a label belongs to a commit's
+/// activity when a principal of the server is associated with it, to an agent when it
+/// acts for such a principal, and to a project of the importer. A title and format belong
+/// to a source with a content digest, and a modification time to a memory with its file.
+/// The label `assert_facts` gives a source reads like any other label, so it counts as a
+/// fact.
 fn statements(
     r: &Reader,
     graphs: &[NamedNode],
@@ -341,19 +354,21 @@ fn statements(
         return Ok(Vec::new());
     }
     // `?g` is unbound inside the group of its own GRAPH clause, so the filter that
-    // compares it stands outside
+    // compares it stands outside. The NOT EXISTS filters stand outside and name the graph
+    // because planning them inside takes time for every graph of the dataset.
     let q = format!(
         "SELECT ?g ?s ?p ?o WHERE {{ {} GRAPH ?g {{ ?s ?p ?o
           FILTER(!isLiteral(?s) && ?p != <{RDF_REIFIES}>
             && !STRSTARTS(STR(?p), \"{PROV}\") && !STRSTARTS(STR(?p), \"{SPK}\")
             && !(?p = <{RDF_TYPE}> && isIRI(?o) && (STRSTARTS(STR(?o), \"{PROV}\") || STRSTARTS(STR(?o), \"{SPK}\"))))
+        }} FILTER(?s != ?g)
           {extra}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{PROV}Activity> ; <{PROV}wasAssociatedWith> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{PROV}SoftwareAgent> ; <{PROV}actedOnBehalfOf> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{SPK}mem:Project> FILTER(?p = <{RDFS_LABEL}>) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; <{SPK}contentDigest> ?digest FILTER(?p IN (<{DCT}title>, <{DCT}format>)) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; <{SPK}mem:file> ?file FILTER(?p = <{DCT}modified>) }}
-        }} FILTER(?s != ?g) }} LIMIT {limit}",
+          FILTER NOT EXISTS {{ GRAPH ?g {{ ?s ?p ?o ; a <{PROV}Activity> ; <{PROV}wasAssociatedWith> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }} }}
+          FILTER NOT EXISTS {{ GRAPH ?g {{ ?s ?p ?o ; a <{PROV}SoftwareAgent> ; <{PROV}actedOnBehalfOf> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }} }}
+          FILTER NOT EXISTS {{ GRAPH ?g {{ ?s ?p ?o ; a <{SPK}mem:Project> FILTER(?p = <{RDFS_LABEL}>) }} }}
+          FILTER NOT EXISTS {{ GRAPH ?g {{ ?s ?p ?o ; <{SPK}contentDigest> ?digest FILTER(?p IN (<{DCT}title>, <{DCT}format>)) }} }}
+          FILTER NOT EXISTS {{ GRAPH ?g {{ ?s ?p ?o ; <{SPK}mem:file> ?file FILTER(?p = <{DCT}modified>) }} }}
+        }} LIMIT {limit}",
         super::values_iris("g", graphs)
     );
     let mut out = Vec::new();
