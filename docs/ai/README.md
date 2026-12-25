@@ -77,7 +77,7 @@ Sparkles stores cited facts in per-source graphs with RDF 1.2 PROV-O reifiers, r
 | `assert_facts` | `assertFacts` | `assert --file request.json` | `POST /facts` |
 | `recall` | `recall` | `recall --seed IRI --json` | `POST /recall` |
 
-Embedded calls default to 30 s (max 60 s, bounded by any earlier binding deadline) and return JSON for recall; finish manual transactions before selecting a historical revision or branch, and pass `branch` on the main handle for scratch branches. The `memory` profile includes shape templates ([replay fixture](../../testsuite/memory/demo21-core.json)); omitting the file lists write-guard target classes. The `explore` profile adds read-only impact analysis, recommendations, and path explanations.
+Embedded calls default to 30 s (max 60 s, bounded by any earlier binding deadline) and return JSON for recall; finish manual transactions before selecting a historical revision or branch, and pass `branch` on the main handle for scratch branches. The `memory` profile includes shape templates ([replay fixture](../../testsuite/memory/demo21-core.json)); omitting the file on `sparkles memory template` lists write-guard target classes. The `explore` profile adds read-only impact analysis, recommendations, and path explanations.
 
 The **Service operations and agent memory** preset loads a superseded runbook claim, its replacement ticket claim with PROV-O reifiers and quotes, four starter queries, and a direct link to Explore's Memory tab without a model or API key. Start the server and open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo) (source builds need the optional UI build):
 

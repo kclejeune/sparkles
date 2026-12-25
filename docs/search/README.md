@@ -9,6 +9,7 @@ Keyword lookup, semantic similarity, shortest paths, graph analytics, and spatia
 ```mermaid
 flowchart TD
     snap["Authorized snapshot and grants"] --> retrieval
+    snap --> graphSpatial
     subgraph retrieval["Retrieval indexes"]
         direction TB
         text["BM25 and BM25F text"]
@@ -18,8 +19,8 @@ flowchart TD
         text --> hyb
         vec --> hyb
     end
-    retrieval --> graph
-    subgraph graph["Graph and spatial"]
+    retrieval ~~~ graphSpatial
+    subgraph graphSpatial["Graph and spatial"]
         direction TB
         path["Path search (SERVICE path:search)"]
         algo["Graph algorithms (SERVICE algo:)"]

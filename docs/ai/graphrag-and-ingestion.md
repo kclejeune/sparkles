@@ -81,7 +81,7 @@ Maintained `analysis` runs record immutable input manifests, conservative read d
 
 | Area | Status | Current boundaries |
 |---|---|---|
-| Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution work today; offline replay does not publish. |
+| Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution; offline replay does not publish. |
 | GraphRAG reports | Core complete | Leiden summaries and refresh budgets; no per-audience report configs per dataset. |
 | Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync; binding worker leases, batch jobs, and CLI analysis commands remain open. |
 
