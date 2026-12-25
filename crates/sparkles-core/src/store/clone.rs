@@ -1344,7 +1344,11 @@ impl Store {
                 seen += 1;
                 if seen.is_multiple_of(65_536) {
                     check_control(opts)?;
-                    report(opts, 0.7 * seen as f32 / total as f32, "copying quads");
+                    report(
+                        opts,
+                        0.7 * seen as f32 / total as f32,
+                        &crate::task::counted("copying quads", seen, total, "quads"),
+                    );
                 }
                 Ok(true)
             },
@@ -1504,7 +1508,11 @@ fn share_generation(
         };
         method = method.max(m);
         done += len;
-        report(opts, 0.9 * done as f32 / total as f32, "copying files");
+        report(
+            opts,
+            0.9 * done as f32 / total as f32,
+            &crate::task::counted_bytes("copying files", done, total),
+        );
     }
     if let Some(d) = &meta.directory {
         d.verify(gdir, true, || check_control(opts))?;

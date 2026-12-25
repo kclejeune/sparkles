@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStoreExt, PutPayload};
 use sparkles_core::formats::READABLE_INDEX_FORMATS;
+use sparkles_core::task::counted;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -174,7 +175,8 @@ impl Repository {
             added_bytes: 0,
             added_blobs: 0,
         };
-        for source in manifests {
+        let total = manifests.len();
+        for (done, source) in manifests.into_iter().enumerate() {
             ctl.check()?;
             if options.dataset.as_ref().is_some_and(|dataset| {
                 !source.datasets().iter().any(|m| dataset == &m.dataset.name)
@@ -205,7 +207,10 @@ impl Repository {
 
             let mut copied = (*source).clone();
             transfer.until = destination.retention_deadline(guards.1)?;
-            ctl.report(0.0, &format!("copying {}", source.name));
+            ctl.report(
+                done as f32 / total as f32,
+                &counted("copying", done as u64, total as u64, "backups"),
+            );
             let mut members = std::mem::take(&mut copied.members);
             for (copied, source) in std::iter::once((&mut copied, source.as_ref()))
                 .chain(members.iter_mut().zip(&source.members))

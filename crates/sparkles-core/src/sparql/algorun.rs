@@ -848,7 +848,7 @@ pub fn run_write(
             operation.check()?;
             ctl.progress.report(
                 0.1 + 0.9 * bi as f32 / n_batches.max(1) as f32,
-                &format!("writing batch {} of {n_batches}", bi + 1),
+                &crate::task::counted("writing batches", bi as u64, n_batches as u64, "batches"),
             );
             let wo = WriteOptions {
                 cancel: Some(ctl.cancel.flag()),

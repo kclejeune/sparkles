@@ -2572,6 +2572,34 @@ fn controlled_compaction_only_reports_completion_after_publication() {
 }
 
 #[test]
+fn controlled_full_compaction_counts_the_merged_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = partial_store(dir.path(), 80, PartialMode::Off);
+    upd(&s, "INSERT DATA { <urn:zzz> <urn:q> 8 }");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut ctl = crate::task::Control::none();
+    ctl.progress = crate::task::Progress::new({
+        let events = events.clone();
+        move |f, m| events.lock().push((f, m.to_owned()))
+    });
+    let options = CompactOptions {
+        partial: Some(PartialMode::Off),
+        ..Default::default()
+    };
+    s.compact_controlled(&options, &ctl).unwrap();
+    let events = events.lock();
+    assert!(events.is_sorted_by(|a, b| a.0 <= b.0), "{events:?}");
+    let steps = events
+        .iter()
+        .filter(|(_, m)| m.contains("merging permutations"));
+    let steps: Vec<_> = steps.collect();
+    // the step itself, then the rows counted against all of them
+    assert!(steps.len() > 1, "{events:?}");
+    assert!(steps[1].1.ends_with(" rows"), "{events:?}");
+    assert!(steps[1].0 > steps[0].0 && steps[1].0 < 0.75, "{events:?}");
+}
+
+#[test]
 fn format6_corrupt_reused_frame_preserves_current_and_wal() {
     use std::fs;
     if !in_writer_profile(false) {

@@ -629,6 +629,63 @@ impl Drop for Rebuilding<'_> {
 
 // --------------------------------------------------------------- compact ------
 
+/// The fraction of a controlled compaction before its build merges the permutations, and
+/// after. The parts of the build have the weights of a staged load's merge, and the
+/// whole build ends at 0.75.
+const MERGE_PERMUTATIONS: (f32, f32) = (0.19, 0.56);
+
+/// Turns the messages of a compaction's build into fractions that never decrease.
+struct BuildProgress {
+    progress: crate::task::Progress,
+    /// the last fraction, and when the merged rows were last reported
+    last: Mutex<(f32, Option<Instant>)>,
+}
+
+impl BuildProgress {
+    fn new(progress: crate::task::Progress) -> BuildProgress {
+        BuildProgress {
+            progress,
+            last: Mutex::new((0.0, None)),
+        }
+    }
+
+    /// The build starts the step that `message` names. A build without known steps, such
+    /// as a partial one, keeps the fraction where it is.
+    fn step(&self, message: &str) {
+        let step = message.strip_prefix("streaming full compaction: ");
+        let fraction = match step.unwrap_or_default() {
+            s if s.starts_with("merging vocabulary") => 0.08,
+            s if s.contains("merging permutations") => MERGE_PERMUTATIONS.0,
+            s if s.starts_with("counting node sets") => MERGE_PERMUTATIONS.1,
+            s if s.starts_with("writing predicate patterns") => 0.64,
+            s if s.starts_with("writing reifier index") => 0.71,
+            "complete" => 0.74,
+            _ => 0.1,
+        };
+        let mut last = self.last.lock();
+        last.0 = last.0.max(fraction);
+        self.progress.report(last.0, message);
+    }
+
+    /// `done` of the `total` rows of all permutations are merged. A report within 200 ms
+    /// of another one is dropped.
+    fn merged(&self, done: u64, total: u64) {
+        const EVERY: Duration = Duration::from_millis(200);
+        let Some(mut last) = self.last.try_lock() else {
+            return;
+        };
+        if last.1.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        let (from, to) = MERGE_PERMUTATIONS;
+        let part = (done as f64 / total.max(1) as f64).min(1.0) as f32;
+        *last = (last.0.max(from + part * (to - from)), Some(Instant::now()));
+        let phase = "streaming full compaction: merging permutations";
+        self.progress
+            .report(last.0, &crate::task::counted(phase, done, total, "rows"));
+    }
+}
+
 /// How [`Store::compact_with`] builds.
 #[derive(Clone, Default)]
 pub struct CompactOptions {
@@ -655,6 +712,10 @@ pub struct CompactOptions {
     /// Binding working-set memory ceiling in bytes. Selects the admitted full builder.
     #[doc(hidden)]
     pub max_memory_bytes: Option<u64>,
+    /// Hears the rows of the old permutations that a streaming full compaction has merged,
+    /// and their total, once per block. The build threads call it at the same time.
+    #[doc(hidden)]
+    pub merged_rows: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 }
 
 impl CompactOptions {
@@ -1294,8 +1355,10 @@ impl Store {
         opts.cancel = Some(ctl.cancel.flag());
         ctl.progress.report(0.0, "compacting");
         if ctl.progress.is_some() {
-            let progress = ctl.progress.clone();
-            opts.progress = Some(Arc::new(move |message| progress.report(0.1, message)));
+            let build = Arc::new(BuildProgress::new(ctl.progress.clone()));
+            let steps = build.clone();
+            opts.progress = Some(Arc::new(move |message| steps.step(message)));
+            opts.merged_rows = Some(Arc::new(move |done, total| build.merged(done, total)));
         }
         ctl.check()?;
         let report = self.compact_inner(&opts, None, Some(ctl), false)?;
@@ -1352,6 +1415,7 @@ impl Store {
         };
         // Build before switching CURRENT. No published path names partial files.
         ctl.progress.report(0.05, "building snapshot");
+        let (mut seen, total) = (0u64, snap.len().max(1));
         let stage = tempfile::Builder::new()
             .prefix(".rebase-")
             .tempdir_in(root)?;
@@ -1365,6 +1429,13 @@ impl Store {
             self.prefixes(),
             |_| {
                 ctl.check()?;
+                seen += 1;
+                if seen.is_multiple_of(65_536) {
+                    ctl.progress.report(
+                        0.05 + 0.3 * (seen as f32 / total as f32),
+                        &crate::task::counted("building snapshot", seen, total, "quads"),
+                    );
+                }
                 Ok(true)
             },
             || ctl.progress.report(0.35, "indexing snapshot"),
@@ -3730,6 +3801,7 @@ mod streaming_full {
         mem: &'a Mutex<StreamingMemory>,
         peer_stop: &AtomicBool,
         interrupt: &InterruptFn,
+        merged: &(dyn Fn(u64) + Sync),
         #[cfg(any(test, feature = "failpoints"))] pos_pacing_state: Option<&(
             Mutex<PosPacingState>,
             parking_lot::Condvar,
@@ -3899,6 +3971,7 @@ mod streaming_full {
                 }
             };
             let n = block.len();
+            merged(n as u64);
             let c0 = &block.cols[0][..n];
             let c1 = &block.cols[1][..n];
             let c2 = &block.cols[2][..n];
@@ -4967,6 +5040,18 @@ mod streaming_full {
         if let Some(p) = &o.progress {
             p("streaming full compaction: remapping and merging permutations");
         }
+        let (rows_merged, rows_total) = (
+            AtomicU64::new(0),
+            g.meta.quads.saturating_mul(Perm::ALL.len() as u64),
+        );
+        let merged = |rows: u64| {
+            if let Some(f) = &o.merged_rows {
+                f(
+                    rows_merged.fetch_add(rows, Ordering::Relaxed) + rows,
+                    rows_total,
+                );
+            }
+        };
         interrupt()?;
 
         let mut pattern_guard = AdmitGuard::new(&mem);
@@ -5035,6 +5120,7 @@ mod streaming_full {
                         &mem,
                         peer_stop,
                         interrupt,
+                        &merged,
                         #[cfg(any(test, feature = "failpoints"))]
                         pos_pacing_state,
                     )

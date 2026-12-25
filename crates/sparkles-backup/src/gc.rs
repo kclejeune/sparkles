@@ -22,6 +22,7 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as Key;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use sparkles_core::task::counted;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -446,8 +447,10 @@ impl Repository {
                 }
             }
             let done = (i * DELETE_BATCH + batch.len()) as f32 / total as f32;
-            o.ctl
-                .report(0.65 + 0.25 * done, &format!("deleted {}", blobs(deleted)));
+            o.ctl.report(
+                0.65 + 0.25 * done,
+                &counted("deleting", deleted, total as u64, "blobs"),
+            );
         }
 
         Ok((deleted, deleted_bytes))

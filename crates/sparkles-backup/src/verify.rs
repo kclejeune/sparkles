@@ -12,6 +12,7 @@ use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as Key;
 use serde_json::json;
+use sparkles_core::task::counted;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -259,7 +260,7 @@ impl Repository {
                 done += 1;
                 ctl.report(
                     done as f32 / total.max(1) as f32 * 0.9,
-                    &format!("checked {done}/{total} blobs"),
+                    &counted("checking", done as u64, total as u64, "blobs"),
                 );
             }
         }

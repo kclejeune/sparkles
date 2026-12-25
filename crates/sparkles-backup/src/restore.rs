@@ -23,6 +23,7 @@ use serde_json::Value as J;
 use sparkles_core::check::{CheckOptions, CheckReport, Status};
 use sparkles_core::commit::ForkedFrom;
 use sparkles_core::store::{ProcessLock, Store};
+use sparkles_core::task::counted_bytes;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -675,7 +676,7 @@ impl Repository {
                     let d = done.fetch_add(size, Ordering::Relaxed) + size;
                     ctl.report(
                         0.02 + 0.85 * d as f32 / total as f32,
-                        &format!("downloading {} / {} MB", d >> 20, total >> 20),
+                        &counted_bytes("downloading", d, total),
                     );
                     Ok::<(), Failure>(())
                 }

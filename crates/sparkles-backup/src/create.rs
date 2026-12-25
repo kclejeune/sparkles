@@ -188,10 +188,10 @@ pub(crate) fn encode(plain: Bytes) -> PutPayload {
     PutPayload::from_iter([header, plain])
 }
 
-/// `uploading 120/310 MB · 14 new blobs · 3 reused`
+/// `uploading · 120 of 310 MB · 14 new blobs · 3 reused`
 fn uploading(t: &Tally, total: u64) -> String {
     format!(
-        "uploading {}/{} MB · {} new {} · {} reused",
+        "uploading · {} of {} MB · {} new {} · {} reused",
         mb(t.done_bytes),
         mb(total),
         t.new_blobs,
@@ -228,7 +228,7 @@ impl Repository {
     ///    `o.extra` added as meta files;
     /// 3. upload with `maxConcurrency` requests in flight and the upload throttle,
     ///    checking `o.ctl` between requests and every 8 MiB; progress `0.05..0.95` by
-    ///    bytes, message `uploading 120/310 MB · 14 new blobs · 3 reused`;
+    ///    bytes, message `uploading · 120 of 310 MB · 14 new blobs · 3 reused`;
     /// 4. `PUT backups/<name>.json` with `PutMode::Create` (`409 backup-exists` when a
     ///    concurrent writer took the name); progress `0.97`;
     /// 5. cache the manifest, release the lock, drop `src` (its lease).
@@ -1051,11 +1051,11 @@ mod tests {
         };
         assert_eq!(
             uploading(&t(1), 120_400_000),
-            "uploading 1.2/120 MB · 1 new blob · 3 reused"
+            "uploading · 1.2 of 120 MB · 1 new blob · 3 reused"
         );
         assert_eq!(
             uploading(&t(14), 120_400_000),
-            "uploading 1.2/120 MB · 14 new blobs · 3 reused"
+            "uploading · 1.2 of 120 MB · 14 new blobs · 3 reused"
         );
     }
 }

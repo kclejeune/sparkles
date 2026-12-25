@@ -144,7 +144,7 @@ fn counters_stay_in_the_destination(mode: WriteMode, restricted: bool) {
     let ctl = Control {
         deadline: Some(Instant::now() + Duration::from_secs(20)),
         progress: Progress::new(move |_, message| {
-            if !message.starts_with("writing batch 2 ") {
+            if !message.starts_with("writing batches · 1 of ") {
                 return;
             }
             let result = start_tx.send(()).map_err(|e| e.to_string()).and_then(|()| {
@@ -510,7 +510,7 @@ fn a_cancelled_run_says_how_far_it_got() {
     let ctl = Control {
         progress: Progress::new(move |_, m| {
             // cancel when the third batch is about to start
-            if m.starts_with("writing batch 3") {
+            if m.starts_with("writing batches · 2 of ") {
                 seen2.fetch_add(1, Ordering::Relaxed);
                 flag.cancel();
             }
@@ -860,9 +860,9 @@ mod operation_controls {
         let ctl = Control {
             progress: Progress::new(move |_, message| {
                 let wanted = if later_batch {
-                    "writing batch 2 "
+                    "writing batches · 1 of "
                 } else {
-                    "writing batch 1 "
+                    "writing batches · 0 of "
                 };
                 if message.starts_with(wanted) {
                     let _ = phase_tx.send(Instant::now());

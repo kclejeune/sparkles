@@ -355,7 +355,7 @@ async fn restore_and_verify_stop_reading_after_their_lease_is_broken() {
             &["backup".into()],
             &crate::VerifyOptions {
                 level: crate::VerifyLevel::Data,
-                ctl: break_on_first_read("checked "),
+                ctl: break_on_first_read("checking "),
                 ..Default::default()
             },
         )
