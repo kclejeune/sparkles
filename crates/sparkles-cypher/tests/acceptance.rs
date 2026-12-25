@@ -1479,7 +1479,17 @@ fn syntax_errors_have_the_details_of_opencypher() {
                 "MATCH (n) WITH [(n)-->()] AS x RETURN x",
                 "UnexpectedSyntax",
             ),
+            (
+                "MATCH (n) WITH [1, (n)-->()] AS x RETURN x",
+                "UnexpectedSyntax",
+            ),
+            ("MATCH (n) RETURN [p = (n)-->()]", "UnexpectedSyntax"),
             ("RETURN {1a: 1}", "UnexpectedSyntax"),
+            ("RETURN {ok: 1, 1a: 2}", "UnexpectedSyntax"),
+            ("RETURN {ok: [1, 2], 1a: 2}", "UnexpectedSyntax"),
+            // no key of a map, so the number is what is wrong
+            ("RETURN {ok: [1, 1a]}", "InvalidNumberLiteral"),
+            ("RETURN {ok: 1a}", "InvalidNumberLiteral"),
             ("RETURN 1 # 2", "UnexpectedSyntax"),
             // the other side of a comparison with an unknown property is still read
             (
@@ -1488,6 +1498,14 @@ fn syntax_errors_have_the_details_of_opencypher() {
             ),
         ],
     );
+    for q in [
+        "MATCH (n) RETURN [(n)-->() | 1]",
+        "MATCH (n) RETURN [(n)-->(m) WHERE m.age > 1 | m.age]",
+        "MATCH (n) RETURN [p = (n)-->() | p]",
+    ] {
+        let e = db("").refusal(q, &Options::default());
+        assert_eq!(e["code"], "cypher-unsupported", "{q}: {e}");
+    }
     // a pattern in a condition is no value
     let db = db("");
     assert_eq!(
@@ -1523,6 +1541,15 @@ fn an_aggregate_stands_beside_grouping_keys_alone() {
             (
                 "MATCH (p:Person) RETURN count(*) AS c ORDER BY p.age + count(*)",
                 "UndefinedVariable",
+            ),
+            // the constant is a key, but the name does not stand in it
+            (
+                "MATCH (p:Person) RETURN 1 AS k, count(*) AS c ORDER BY p.age + count(*) + 1",
+                "UndefinedVariable",
+            ),
+            (
+                "MATCH (p:Person) RETURN p.age + 1, count(*) AS c ORDER BY p.age + 1 + count(*)",
+                "AmbiguousAggregationExpression",
             ),
             (
                 "MATCH (p:Person) RETURN DISTINCT p.name AS n ORDER BY p.age",

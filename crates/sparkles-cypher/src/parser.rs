@@ -402,11 +402,7 @@ impl Parser<'_> {
         let first = self.at;
         let expr = self.expr()?;
         if let Some(pos) = pattern_value(&expr, false) {
-            return Err(syntax(
-                pos,
-                "UnexpectedSyntax",
-                "a pattern is a condition and not a value. Write exists((a)-->(b)) for a boolean.",
-            ));
+            return Err(no_value(pos));
         }
         let (start, end) = (self.toks[first].start, self.toks[self.at - 1].end);
         let text = self.text[start..end].trim().to_string();
@@ -889,14 +885,9 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether the token `ahead` of the cursor is a parenthesis that starts a pattern: a
-    /// relationship follows it.
-    fn at_pattern(&self, ahead: usize) -> bool {
-        let open = self.at + ahead;
-        if *self.ahead(ahead) != Tok::Punct("(") {
-            return false;
-        }
-        let close = self.closing[open];
+    /// Whether the parenthesis at the cursor starts a pattern: a relationship follows it.
+    fn at_pattern(&self) -> bool {
+        let close = self.closing[self.at];
         if close == usize::MAX {
             return false;
         }
@@ -930,7 +921,7 @@ impl Parser<'_> {
                 self.make(Kind::Param(p), pos)
             }
             Tok::Punct("(") => {
-                if self.at_pattern(0) {
+                if self.at_pattern() {
                     let part = self.element(None)?;
                     return self.make(Kind::Pattern(Box::new(part)), pos);
                 }
@@ -959,16 +950,18 @@ impl Parser<'_> {
             // comprehension
             return Err(later(pos, "list comprehensions"));
         }
-        // `[(a)-->(b) | …]` and `[p = (a)-->(b) | …]`
-        let named = matches!(self.peek(), Tok::Ident(_) | Tok::Quoted(_))
-            && *self.ahead(1) == Tok::Punct("=");
-        if self.at_pattern(if named { 2 } else { 0 }) {
-            return Err(later(pos, "pattern comprehensions"));
-        }
         let mut items = Vec::new();
         if !self.at_punct("]") {
             loop {
-                items.push(self.expr()?);
+                let item = self.expr()?;
+                if starts_comprehension(&item) {
+                    // `[(a)-->(b) | …]` and `[p = (a)-->(b) WHERE … | …]`
+                    if items.is_empty() && (self.at_punct("|") || self.at_keyword("WHERE")) {
+                        return Err(later(pos, "pattern comprehensions"));
+                    }
+                    return Err(no_value(item.pos));
+                }
+                items.push(item);
                 if !self.punct(",") {
                     break;
                 }
@@ -1140,6 +1133,25 @@ impl Parser<'_> {
             pos,
         )
     }
+}
+
+/// Whether an element of a list is a pattern, with or without a name for its path.
+fn starts_comprehension(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Pattern(_) => true,
+        Kind::Binary(Op::Eq, a, b) => {
+            matches!(a.kind, Kind::Var(_)) && matches!(b.kind, Kind::Pattern(_))
+        }
+        _ => false,
+    }
+}
+
+fn no_value(pos: Pos) -> crate::error::CypherError {
+    syntax(
+        pos,
+        "UnexpectedSyntax",
+        "a pattern is a condition and not a value. Write exists((a)-->(b)) for a boolean.",
+    )
 }
 
 /// The place of a pattern that an expression uses as a value. `test` says whether the

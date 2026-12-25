@@ -265,6 +265,8 @@ fn number(c: &mut Chars<'_>) -> Result<Tok> {
 /// The tokens after the prologue that `c` has read.
 pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
     let mut out = Vec::new();
+    // the open brackets, true for a brace
+    let mut open: Vec<bool> = Vec::new();
     meter.many(c.rest().len(), 1)?;
     loop {
         // the vector doubles when it is full
@@ -292,15 +294,16 @@ pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
                 Tok::Param(name)
             }
             Some(x) if x.is_ascii_digit() => {
-                let key = matches!(
-                    out.last(),
-                    Some(Token {
-                        tok: Tok::Punct("{"),
-                        ..
-                    })
-                );
+                let key = open.last() == Some(&true)
+                    && matches!(
+                        out.last(),
+                        Some(Token {
+                            tok: Tok::Punct("{" | ","),
+                            ..
+                        })
+                    );
                 match number(c) {
-                    // the brace opens a map, whose key has to be a name
+                    // an entry of a map starts here, and its key has to be a name
                     Err(_) if key => {
                         return Err(syntax(
                             pos,
@@ -333,6 +336,16 @@ pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
                         )
                     })?;
                 c.skip(punct.len());
+                match punct {
+                    "(" | "[" | "{" => {
+                        meter.many(1, 2)?;
+                        open.push(punct == "{");
+                    }
+                    ")" | "]" | "}" => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
                 Tok::Punct(punct)
             }
         };

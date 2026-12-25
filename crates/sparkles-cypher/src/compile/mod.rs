@@ -1005,9 +1005,15 @@ impl Compiler<'_> {
                 continue;
             };
             self.lookup(t, name, pos)?;
+            // whether the name stands inside a larger expression that is a key
             let mut whole = false;
             e.walk(&mut |x| {
-                whole |= !matches!(x.kind, Kind::Var(_) | Kind::Prop(..)) && keys.contains(&x);
+                if !matches!(x.kind, Kind::Var(_) | Kind::Prop(..)) && keys.contains(&x) {
+                    x.walk(&mut |y| {
+                        whole |= y.pos == pos
+                            && matches!(&y.kind, Kind::Var(v) | Kind::Projection(Var { name: v, .. }, _) if v == name);
+                    });
+                }
             });
             return Err(if whole {
                 ambiguous(name, pos)
