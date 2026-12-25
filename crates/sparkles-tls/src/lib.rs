@@ -1,5 +1,7 @@
 //! Trust roots shared by the CLI, server and Rust client.
 
+#![forbid(unsafe_code)]
+
 use std::io;
 use std::sync::LazyLock;
 

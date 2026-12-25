@@ -96,6 +96,8 @@
 //! [`CancellationToken`]. A deadline covers authentication, retries and body
 //! consumption. A separate transfer idle timeout limits each wait for more bytes.
 
+#![forbid(unsafe_code)]
+
 mod admin;
 mod batch;
 mod body;

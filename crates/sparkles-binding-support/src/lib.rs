@@ -1,5 +1,7 @@
 //! Shared internal helpers for the Python, Node-API and JVM language bindings.
 
+#![forbid(unsafe_code)]
+
 pub mod export;
 pub mod live_wire;
 pub mod prepared;

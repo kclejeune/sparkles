@@ -21,6 +21,8 @@
 //! Nothing here knows about embeddings: the OCR models of PDF ingestion use the same
 //! store.
 
+#![forbid(unsafe_code)]
+
 mod digest;
 mod hub;
 

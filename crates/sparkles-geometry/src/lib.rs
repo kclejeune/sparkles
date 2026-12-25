@@ -5,6 +5,8 @@
 //! With default features disabled, only the pure vocabulary, CRS tables, unit tables,
 //! and `types` compile (matching `sparkles-core` without its `geo` feature).
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 pub mod crs;

@@ -9,6 +9,8 @@
 //! ([`exec`]). The number of queries depends on the document only, never on the number
 //! of nodes in the answer.
 
+#![forbid(unsafe_code)]
+
 pub mod algebra;
 pub mod api;
 pub mod config;

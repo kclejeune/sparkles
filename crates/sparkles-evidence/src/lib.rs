@@ -6,6 +6,8 @@
 //! writer, authenticate an author, touch a store snapshot, or manufacture an
 //! availability receipt.
 
+#![forbid(unsafe_code)]
+
 pub mod canonical;
 pub mod model;
 pub mod prepare;

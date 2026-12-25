@@ -65,7 +65,7 @@ unsafe_op_in_unsafe_fn = "deny"
 dbg_macro = "deny"
 todo = "deny"
 missing_safety_doc = "deny"
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"
 large_futures = "warn"
 
 [lints]

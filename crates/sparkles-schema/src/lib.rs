@@ -25,6 +25,8 @@
 //! union graph. The caller passes the name of the graph of materialized inferences, if
 //! any, so it can be included in or kept out of the selection.
 
+#![forbid(unsafe_code)]
+
 use oxrdf::{NamedNode, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;

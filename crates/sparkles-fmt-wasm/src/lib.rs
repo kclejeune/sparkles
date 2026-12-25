@@ -14,6 +14,8 @@
 //! `mise run ui:wasm` builds it into the UI (`scripts/build-fmt-wasm.sh`). The module has
 //! no deadline (`std` reads no clock on this target): the UI formats an editor's text.
 
+#![forbid(unsafe_code)]
+
 use serde_json::{Value as J, json};
 use sparkles_fmt::Options;
 use sparkles_fmt::pattern::{Group, GroupKind, Item, Locked, Path, Pattern, PatternError, Term};

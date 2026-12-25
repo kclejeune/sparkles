@@ -23,6 +23,8 @@
 //! assert!(text.contains("ex:name xsd:string [1..1] ."));
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod lex;
 mod read;
 mod vocab;

@@ -13,6 +13,8 @@
 //! project or the harness's user directory, and skips any file whose first line is the
 //! generated marker of the brief ([`MARKER`]).
 
+#![forbid(unsafe_code)]
+
 pub mod frontmatter;
 pub mod identity;
 pub mod ids;

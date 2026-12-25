@@ -2,6 +2,8 @@
 //! (spec `docs/specs/P01-python-bindings.md`). `python/sparkles/__init__.py` re-exports
 //! it and defines the exception classes.
 
+#![forbid(unsafe_code)]
+
 /// The library's own allocations go to mimalloc when the feature is on. The host runtime keeps
 /// its own heap, so this changes only the native side's allocations.
 #[cfg(feature = "mimalloc")]
