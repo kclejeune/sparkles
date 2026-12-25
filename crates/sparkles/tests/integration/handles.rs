@@ -989,6 +989,49 @@ fn algorithms_and_named_projections() {
 }
 
 #[test]
+fn a_projection_is_exported_as_arrow_streams() {
+    use sparkles::sparql::QueryOptions;
+    use sparkles::sparql::algoexport::{ExportRequest, ExportTable};
+    let (_dir, ds) = persistent();
+    ds.update("INSERT DATA { <urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c> }")
+        .unwrap();
+    let def = sparkles::algo::catalog::ProjectionDef::from_json(
+        serde_json::json!({"predicates": ["urn:p"]}),
+    )
+    .unwrap();
+    ds.algorithms()
+        .projections()
+        .put("links", def, None, None)
+        .unwrap();
+    // the dataset's own projections are found without options that name them
+    let req = ExportRequest::from_json(serde_json::json!({"projection": "links"})).unwrap();
+    let opts = QueryOptions::default();
+    let export = ds.algorithms().export(&req, &opts).unwrap();
+    let before = ds.head_commit().seq;
+    let past = ds.snapshot();
+    ds.update("INSERT DATA { <urn:c> <urn:p> <urn:d> }")
+        .unwrap();
+    assert_eq!(export.info().commit, before);
+    assert_eq!((export.info().nodes, export.info().edges), (3, 2));
+    let bytes = |export: &sparkles::sparql::algoexport::ProjectionExport| {
+        let mut out = Vec::new();
+        for table in ExportTable::ALL {
+            export.write_ipc(table, &mut out).unwrap();
+        }
+        out
+    };
+    let head = ds.algorithms().export(&req, &opts).unwrap();
+    assert_eq!((head.info().nodes, head.info().edges), (4, 3));
+    // a snapshot gives the same bytes again
+    let again = ds
+        .algorithms()
+        .export_of(past, &req, &ds.with_query_defaults(&opts))
+        .unwrap();
+    assert_eq!(bytes(&again), bytes(&export));
+    assert_ne!(bytes(&head), bytes(&export));
+}
+
+#[test]
 fn algorithms_graphalytics_clustering_request() {
     use sparkles::sparql::{QueryOptions, algorun::AlgoRequest};
     let (_dir, ds) = persistent();

@@ -103,7 +103,7 @@ impl AlgoRequest {
     }
 }
 
-fn invalid(m: impl Into<String>) -> Error {
+pub(super) fn invalid(m: impl Into<String>) -> Error {
     Error::invalid(m)
 }
 
@@ -148,8 +148,30 @@ fn number(v: &Value, name: &str) -> Result<String> {
     }
 }
 
+/// `def` with its prefixed names written out in full.
+pub fn expand_definition(
+    mut def: ProjectionDef,
+    prefixes: &[(String, String)],
+) -> Result<ProjectionDef> {
+    if let Some(ps) = &mut def.predicates {
+        for p in ps {
+            p.iri = expand_iri(&p.iri, prefixes)?;
+        }
+    }
+    for c in &mut def.node_classes {
+        *c = expand_iri(c, prefixes)?;
+    }
+    if let Some(w) = &mut def.weight {
+        *w = expand_iri(w, prefixes)?;
+    }
+    Ok(def)
+}
+
 /// The projection parameters of a definition, as triples of the block.
-fn projection_triples(def: &ProjectionDef, prefixes: &[(String, String)]) -> Result<Vec<String>> {
+pub(super) fn projection_triples(
+    def: &ProjectionDef,
+    prefixes: &[(String, String)],
+) -> Result<Vec<String>> {
     let mut t = Vec::new();
     for p in def.predicates.iter().flatten() {
         let iri = iri_term(&expand_iri(p.iri(), prefixes)?);

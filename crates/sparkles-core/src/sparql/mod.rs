@@ -2,9 +2,11 @@
 
 pub mod aggerrors;
 pub mod aggext;
+pub mod algoexport;
 pub mod algorun;
 pub mod algosvc;
 pub mod arqpf;
+mod arrowipc;
 pub mod bignum;
 pub(crate) mod bound_service;
 pub mod cache;

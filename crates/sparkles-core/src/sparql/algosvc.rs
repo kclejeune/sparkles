@@ -2501,6 +2501,17 @@ fn projection_in_graph(
     Ok((g, false))
 }
 
+/// The projection of a call without a nested pattern, from the cache or built, for an
+/// export (see [`super::algoexport`]). `ctl` holds its memory.
+pub(super) fn exported_projection(
+    ctx: &Ctx,
+    spec: &AlgoSpec,
+    par: &Par,
+    ctl: &Control,
+) -> Result<std::sync::Arc<Graph>> {
+    projection_in_graph(ctx, spec, None, par, ctl, &spec.proj.graph).map(|(graph, _)| graph)
+}
+
 /// A cached projection, with what a later commit needs to reuse it. The cache drops the
 /// pin with the entry when it evicts or clears it, or does not admit it, and the anchor
 /// revokes it when it is replaced or evicted.

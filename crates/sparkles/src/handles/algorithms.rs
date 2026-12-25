@@ -4,6 +4,7 @@
 use crate::Dataset;
 use crate::algo::catalog::{ProjectionDef, Stored};
 use crate::error::{Error, Result};
+use crate::sparql::algoexport::{ExportRequest, ProjectionExport};
 use crate::sparql::algorun::{AlgoRequest, RunReport};
 use crate::sparql::{QueryOptions, QueryResult};
 use crate::task::Control;
@@ -101,6 +102,25 @@ impl Algorithms {
         r.output_budget().term_text(value.as_term())
     }
 
+    /// The projection of a request at the head commit, ready to be written as Arrow
+    /// tables of its nodes and edges (see [`algoexport`](crate::sparql::algoexport)). It
+    /// is what an algorithm would run on with the dataset's query defaults and the
+    /// budgets and access of `opts`, and it holds its memory until it is dropped.
+    pub fn export(&self, req: &ExportRequest, opts: &QueryOptions) -> Result<ProjectionExport> {
+        self.export_of(self.ds.snapshot(), req, &self.ds.with_query_defaults(opts))
+    }
+
+    /// [`export`](Self::export) from a transaction or historical snapshot with fully
+    /// resolved query options, as [`stats_of`](Self::stats_of) takes them.
+    pub fn export_of(
+        &self,
+        snapshot: Arc<crate::store::Snapshot>,
+        req: &ExportRequest,
+        opts: &QueryOptions,
+    ) -> Result<ProjectionExport> {
+        ProjectionExport::open(snapshot, req, &self.prefixes(), opts)
+    }
+
     /// Run a request with a `write` part: compute at the head commit and write the rows
     /// to the graph in batched commits, with a run record (see
     /// [`algorun`](crate::sparql::algorun)). `author` is recorded with the commits.
@@ -148,7 +168,7 @@ impl Projections {
         let mut prefixes: Vec<(String, String)> =
             crate::io::standard_prefixes().into_iter().collect();
         prefixes.extend(self.ds.store().prefixes());
-        let def = expand(def, &prefixes)?;
+        let def = crate::sparql::algorun::expand_definition(def, &prefixes)?;
         self.ds.state().algo.put(name, def, author, if_revision)
     }
 
@@ -163,23 +183,6 @@ impl Projections {
     pub fn error(&self) -> Option<String> {
         self.ds.state().algo.broken().map(str::to_string)
     }
-}
-
-/// `def` with its prefixed names written out in full.
-fn expand(mut def: ProjectionDef, prefixes: &[(String, String)]) -> Result<ProjectionDef> {
-    use crate::sparql::algorun::expand_iri;
-    if let Some(ps) = &mut def.predicates {
-        for p in ps {
-            p.iri = expand_iri(&p.iri, prefixes)?;
-        }
-    }
-    for c in &mut def.node_classes {
-        *c = expand_iri(c, prefixes)?;
-    }
-    if let Some(w) = &mut def.weight {
-        *w = expand_iri(w, prefixes)?;
-    }
-    Ok(def)
 }
 
 impl Dataset {
