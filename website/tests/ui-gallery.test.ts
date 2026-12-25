@@ -7,8 +7,8 @@ import { DOCS_DIR } from "../src/lib/docs-source.ts";
 
 test("visualization/ui-tour is published with the workbench guides", () => {
   const guides = DOC_SECTIONS.find((section) => section.label === "Guides");
-  const workbench = guides?.groups?.find((group) => group.label === "Workbench & Console");
-  assert.ok(workbench, "Guides should have a Workbench & Console group");
+  const workbench = guides?.groups?.find((group) => group.label === "Workbench and console");
+  assert.ok(workbench, "Guides should have a Workbench and console group");
   assert.equal(workbench.pages[0]?.id, "visualization/ui-tour");
   assert.equal(workbench.pages[1]?.id, "guides/workbench");
 

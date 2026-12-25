@@ -31,11 +31,13 @@ export interface DocPage {
   readonly description?: string;
 }
 
-/** A sidebar group of pages, optionally with nested groups after its pages. */
+/** A sidebar group of pages, optionally with an overview landing page and nested groups. */
 export interface DocSection {
   readonly label: string;
   readonly icon?: string;
   readonly collapsed?: boolean;
+  /** Landing page for this group; rendered as a uniform leading "Overview" leaf in the sidebar. */
+  readonly overview?: DocPage;
   readonly pages: readonly DocPage[];
   readonly groups?: readonly DocSection[];
   /** Additional pages that follow the nested groups in reading order. */
@@ -45,6 +47,7 @@ export interface DocSection {
 /** A top-level sidebar section, which the site home also lists. */
 export interface TopSection extends DocSection {
   readonly icon: string;
+  readonly overview: DocPage;
   /** One short sentence for the site home. */
   readonly summary: string;
 }
@@ -82,8 +85,8 @@ const GET_STARTED: TopSection = {
   label: "Get started",
   icon: "ph:rocket-launch",
   summary: "See what it is and run a first query.",
+  overview: page("get-started/index", "Sparkles overview", "get-started/README.md"),
   pages: [
-    page("get-started/index", "Sparkles overview", "get-started/README.md"),
     page("getting-started", "Quick start", "GETTING-STARTED.md"),
     page("get-started/install", "Installation", "get-started/install.md"),
     page("get-started/how-it-works", "Architecture overview", "get-started/how-it-works.md"),
@@ -92,8 +95,8 @@ const GET_STARTED: TopSection = {
 
 const USE_CASES: DocSection = {
   label: "Use cases",
+  overview: page("use-cases/index", "Use cases", "use-cases/README.md"),
   pages: [
-    page("use-cases/index", "Use cases", "use-cases/README.md"),
     page("use-cases/agent-memory", "Cited agent memory", "use-cases/agent-memory.md"),
     page("use-cases/document-qa-graphrag", "Document QA and GraphRAG", "use-cases/document-qa-graphrag.md"),
     page("use-cases/software-operations", "Software operations", "use-cases/software-operations.md"),
@@ -106,8 +109,8 @@ const LEARN: TopSection = {
   label: "Learn",
   icon: "ph:graduation-cap",
   summary: "Learn RDF, SPARQL and OWL, then find a use case.",
+  overview: page("learn/index", "Introduction to the Semantic Web", "learn/README.md"),
   pages: [
-    page("learn/index", "Introduction to the Semantic Web", "learn/README.md"),
     page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
     page("learn/sparql", "SPARQL", "learn/sparql.md"),
     page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
@@ -119,34 +122,33 @@ const GUIDES: TopSection = {
   label: "Guides",
   icon: "ph:book-open-text",
   summary: "Load, query, reason, validate and connect agents.",
-  pages: [page("guides/index", "Guides", "guides/README.md")],
+  overview: page("guides/index", "Guides", "guides/README.md"),
+  pages: [],
   groups: [
     {
-      label: "Model and load",
+      label: "Model, load and version",
       pages: [
         page("concepts", "Core concepts", "CONCEPTS.md"),
         page("storage/index", "Storage and loading", "storage/README.md"),
+        page("storage/versioning", "Versions and branches", "storage/versioning.md"),
       ],
     },
     {
-      label: "Query and profile",
+      label: "Query, search and analyze",
       pages: [
         page("querying/index", "SPARQL and execution", "querying/README.md"),
         page("querying/incremental-views", "Incremental views", "querying/incremental-views.md"),
+        page("search/index", "Text, vector and spatial search", "search/README.md"),
+        page("guides/analyze", "Paths and graph algorithms", "guides/analyze.md"),
       ],
     },
     {
-      label: "Reason and explain",
+      label: "Reason and validate",
       pages: [
         page("reasoning/index", "Reasoning and rules", "reasoning/README.md"),
         page("reasoning/owl-classification", "OWL 2 classification", "reasoning/owl-classification.md"),
+        page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md"),
       ],
-    },
-    { label: "Validate", pages: [page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md")] },
-    { label: "Search", pages: [page("search/index", "Text, vector and spatial search", "search/README.md")] },
-    {
-      label: "Version and review",
-      pages: [page("storage/versioning", "Versions and branches", "storage/versioning.md")],
     },
     {
       label: "Agents and AI",
@@ -155,18 +157,17 @@ const GUIDES: TopSection = {
         page("ai/graphrag-and-ingestion", "GraphRAG and ingestion", "ai/graphrag-and-ingestion.md"),
       ],
     },
-    { label: "Analyze", pages: [page("guides/analyze", "Paths and graph algorithms", "guides/analyze.md")] },
     {
-      label: "Workbench & Console",
+      label: "Workbench and console",
       pages: [
-        page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
+        page("visualization/ui-tour", "UI tour and gallery", "visualization/ui-tour.md"),
         page("guides/workbench", "Feature catalog", "guides/workbench.md"),
         page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
         page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
       ],
     },
     {
-      label: "CLI & Developer Tooling",
+      label: "CLI and developer tooling",
       pages: [
         page("guides/developer-tooling", "Command line and tools", "guides/developer-tooling.md"),
         page("editors", "Editor integration", "editors.md"),
@@ -180,19 +181,40 @@ const DEPLOY: TopSection = {
   label: "Deploy",
   icon: "ph:hard-drives",
   summary: "Run, secure, back up and upgrade a server.",
-  pages: [
-    page("deploy/index", "Deploy", "deploy/README.md"),
-    page("deploy/choose-a-deployment", "Deployment options", "deploy/choose-a-deployment.md"),
-    page("deploy/configure", "Configuration", "deploy/configure.md"),
-    page("deploy/access-control", "Access control", "deploy/access-control.md"),
-    page("deploy/backup-and-restore", "Backup and restore", "deploy/backup-and-restore.md"),
-    page("deploy/replication", "Replication", "deploy/replication.md"),
-    page("deploy/monitoring", "Monitoring", "deploy/monitoring.md"),
-    page("deploy/sizing", "Sizing and scale", "deploy/sizing.md"),
-    page("deploy/upgrading", "Upgrading", "deploy/upgrading.md"),
-    page("operations/index", "Server operations", "operations/README.md"),
-    page("reference/deployment", "Server & deployment options", "reference/deployment.md"),
-    page("server/index", "Access control and protocols", "server/README.md"),
+  overview: page("deploy/index", "Deploy", "deploy/README.md"),
+  pages: [],
+  groups: [
+    {
+      label: "Setup and configuration",
+      pages: [
+        page("deploy/choose-a-deployment", "Deployment options", "deploy/choose-a-deployment.md"),
+        page("deploy/configure", "Configuration", "deploy/configure.md"),
+        page("reference/deployment", "Deployment reference", "reference/deployment.md"),
+      ],
+    },
+    {
+      label: "Security and protocols",
+      pages: [
+        page("deploy/access-control", "Access control", "deploy/access-control.md"),
+        page("server/index", "Server and protocols", "server/README.md"),
+      ],
+    },
+    {
+      label: "Data protection",
+      pages: [
+        page("deploy/backup-and-restore", "Backup and restore", "deploy/backup-and-restore.md"),
+        page("deploy/replication", "Replication", "deploy/replication.md"),
+      ],
+    },
+    {
+      label: "Operations",
+      pages: [
+        page("deploy/monitoring", "Monitoring", "deploy/monitoring.md"),
+        page("deploy/sizing", "Sizing and scale", "deploy/sizing.md"),
+        page("deploy/upgrading", "Upgrading", "deploy/upgrading.md"),
+        page("operations/index", "Server operations", "operations/README.md"),
+      ],
+    },
   ],
 };
 
@@ -209,8 +231,8 @@ const REFERENCE: TopSection = {
   label: "Reference",
   icon: "ph:code",
   summary: "Look up commands, endpoints, settings and limits.",
+  overview: page("reference/index", "Reference", "reference/README.md"),
   pages: [
-    page("reference/index", "Reference", "reference/README.md"),
     page("reference/cli", "CLI reference", "reference/cli.md"),
     page("reference/http-api", "HTTP API", "reference/http-api.md"),
     page("environment", "Environment variables", "ENVIRONMENT.md"),
@@ -218,9 +240,9 @@ const REFERENCE: TopSection = {
   groups: [
     {
       label: "Libraries",
+      overview: page("integrations/index", "Libraries and integrations", "integrations/README.md"),
       pages: [
-        page("integrations/index", "Libraries and clients", "integrations/README.md"),
-        page("reference/bindings", "Language bindings & clients", "reference/bindings.md"),
+        page("reference/bindings", "Language bindings and clients", "reference/bindings.md"),
       ],
     },
     {
@@ -235,14 +257,14 @@ const REFERENCE: TopSection = {
       label: "Status",
       pages: [
         page("features", "Feature index", "FEATURES.md"),
-        page("capabilities", "Standards & compatibility", "CAPABILITIES.md"),
+        page("capabilities", "Standards and compatibility", "CAPABILITIES.md"),
       ],
     },
     {
       label: "Full specifications",
       collapsed: true,
       pages: [
-        page("usage", "Complete CLI & usage manual", "USAGE.md"),
+        page("usage", "Complete CLI and usage manual", "USAGE.md"),
         page("api", "Complete HTTP API specification", "API.md"),
       ],
     },
@@ -253,8 +275,8 @@ const BENCHMARKS: TopSection = {
   label: "Benchmarks",
   icon: "ph:chart-bar",
   summary: "See the charts, then the workloads behind them.",
+  overview: page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
   pages: [
-    page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
     page("benchmarks/reference", "Reference setup", "benchmarks/reference/README.md"),
     page("benchmarks/workloads", "Benchmark workloads", "benchmarks/README.md", "Benchmark workloads"),
   ],
@@ -319,14 +341,20 @@ const COMPARE: TopSection = {
   label: "Compare",
   icon: "ph:scales",
   summary: "Weigh other engines and plan a migration.",
-  pages: [
-    page("comparison", "Engine comparison", "COMPARISON.md"),
-    page("compare/migration", "Migration to Sparkles", "compare/migration.md"),
-    page("compare/fuseki-and-jena", "Fuseki and Jena", "compare/fuseki-and-jena.md"),
-    page("compare/qlever-and-oxigraph", "QLever and Oxigraph", "compare/qlever-and-oxigraph.md"),
-    page("compare/blazegraph-and-graphdb", "Blazegraph and GraphDB", "compare/blazegraph-and-graphdb.md"),
-    page("compare/stardog", "Stardog", "compare/stardog.md"),
-    page("compare/property-graphs", "Property graphs and Neo4j", "compare/property-graphs.md"),
+  overview: page("comparison", "Engine comparison", "COMPARISON.md"),
+  pages: [],
+  groups: [
+    {
+      label: "Migration",
+      overview: page("compare/migration", "Migration overview", "compare/migration.md"),
+      pages: [
+        page("compare/fuseki-and-jena", "Fuseki and Jena", "compare/fuseki-and-jena.md"),
+        page("compare/qlever-and-oxigraph", "QLever and Oxigraph", "compare/qlever-and-oxigraph.md"),
+        page("compare/blazegraph-and-graphdb", "Blazegraph and GraphDB", "compare/blazegraph-and-graphdb.md"),
+        page("compare/stardog", "Stardog", "compare/stardog.md"),
+        page("compare/property-graphs", "Property graphs and Neo4j", "compare/property-graphs.md"),
+      ],
+    },
   ],
 };
 
@@ -360,7 +388,12 @@ export const DOC_SECTIONS: readonly TopSection[] = DESTINATIONS.flatMap(({ secti
 export const PUBLIC_ASSET_DIRS: readonly string[] = ["images", "benchmarks/synthetic/figures"];
 
 function flatten(section: DocSection): DocPage[] {
-  return [...section.pages, ...(section.groups ?? []).flatMap(flatten), ...(section.afterGroups ?? [])];
+  return [
+    ...(section.overview ? [section.overview] : []),
+    ...section.pages,
+    ...(section.groups ?? []).flatMap(flatten),
+    ...(section.afterGroups ?? []),
+  ];
 }
 
 /** Every published page, in sidebar order. */
@@ -389,13 +422,16 @@ export function primaryNavigation(pathname: string) {
   });
 }
 
-type SidebarConfigItem = string | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean };
+type SidebarConfigItem =
+  | string
+  | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean; landing?: string };
 
 function sidebarGroup(section: DocSection): SidebarConfigItem {
   return {
     label: section.label,
     ...(section.icon ? { icon: section.icon } : {}),
     ...(section.collapsed ? { collapsed: true } : {}),
+    ...(section.overview ? { landing: routeOf(section.overview.id) } : {}),
     items: [
       ...section.pages.map((p) => p.id),
       ...(section.groups ?? []).map(sidebarGroup),

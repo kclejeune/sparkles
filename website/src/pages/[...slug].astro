@@ -1,5 +1,5 @@
 ---
-import { DOC_PAGES } from "../lib/docs-manifest";
+import { DOC_PAGES, routeOf } from "../lib/docs-manifest";
 import { workloadLinks } from "../lib/docs-source";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
@@ -32,10 +32,20 @@ const { sidebar: sidebarOn, tableOfContents: tocOn } = await getRouteFlags(entry
 
 // Keep all top-level sections navigable in the sidebar while header links highlight the active area.
 const sidebar = sidebarOn ? await getSidebar(currentSlug, { collection: entry.collection }) : false;
-const prevNext = await getPrevNext(currentSlug, {
+const rawPrevNext = await getPrevNext(currentSlug, {
   sidebarTree: sidebar === false ? [] : sidebar,
   overrides: { prev: entry.data.prev, next: entry.data.next },
 });
+const pageLabelByRoute = new Map(DOC_PAGES.map((doc) => [routeOf(doc.id), doc.label]));
+const resolvePaginationLink = (link?: { label: string; href: string }) => {
+  if (!link || link.label !== "Overview") return link;
+  const label = pageLabelByRoute.get(link.href.replace(/\/?$/, "/"));
+  return label ? { ...link, label } : link;
+};
+const prevNext = {
+  prev: resolvePaginationLink(rawPrevNext.prev),
+  next: resolvePaginationLink(rawPrevNext.next),
+};
 // Pass `collection` so versioned pages (docs-<v>) get version-prefixed
 // breadcrumb hrefs — parity with the getSidebar call above.
 const breadcrumbs = await getBreadcrumbs(currentSlug, { collection: entry.collection });

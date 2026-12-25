@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
-  DOC_PAGES, DOC_SECTIONS, primaryNavigation, routeOf, sidebarItems,
+  DOC_PAGES, DOC_SECTIONS, primaryNavigation, routeOf, sidebarItems, type DocSection,
 } from "../src/lib/docs-manifest.ts";
 import { docsSite } from "../src/lib/docs-source.ts";
 import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/lib/benchmark-charts.ts";
@@ -20,9 +20,13 @@ test("primary destinations match the sidebar and identify nested pages without p
     ["Compare", "/comparison/"],
   ]);
   assert.ok(!links.some((link) => link.active));
-  const flatten = (items: ReturnType<typeof sidebarItems>): string[] =>
-    items.flatMap((item) => typeof item === "string" ? [item] : flatten(item.items));
-  assert.deepEqual(flatten(sidebarItems()), DOC_PAGES.map((doc) => doc.id));
+  const flattenRoutes = (items: ReturnType<typeof sidebarItems>): string[] =>
+    items.flatMap((item) =>
+      typeof item === "string"
+        ? [routeOf(item)]
+        : [...(item.landing ? [item.landing] : []), ...flattenRoutes(item.items)],
+    );
+  assert.deepEqual(flattenRoutes(sidebarItems()), DOC_PAGES.map((doc) => routeOf(doc.id)));
   for (const { id } of DOC_PAGES) {
     const route = routeOf(id);
     const active = primaryNavigation(route).filter((link) => link.active);
@@ -51,13 +55,15 @@ test("the sidebar includes all seven top-level sections including Benchmarks and
 
 test("each docs section opens with a landing page that links to its focused pages", () => {
   for (const section of DOC_SECTIONS.slice(0, 5)) {
-    const [landing, ...pages] = section.pages;
-    assert.ok(landing!.sources[0].endsWith("/README.md"), section.label);
+    const landing = section.overview;
+    assert.ok(landing.sources[0].endsWith("/README.md"), section.label);
     // The Learn landing page is a lesson index with an order of its own.
     if (section.label === "Learn") continue;
-    const text = docsSite.preparePage(landing!).render;
-    const groups = (section.groups ?? []).filter((group) => !group.collapsed).map((group) => group.pages[0]!);
-    for (const { id } of [...pages, ...groups]) {
+    const text = docsSite.preparePage(landing).render;
+    const groups = (section.groups ?? [])
+      .filter((group) => !group.collapsed)
+      .map((group) => group.overview ?? group.pages[0]!);
+    for (const { id } of [...section.pages, ...groups]) {
       assert.ok(text.includes(`](${routeOf(id)}`), `${section.label} should link to ${routeOf(id)}`);
     }
   }
@@ -141,4 +147,65 @@ test("sidebar pages use noun phrases, not questions or instructions", () => {
   const lead = /^(?:what|why|how|when|where|which|choose|find|learn|migrate|run|set up|compare|install)\b/i;
   const labels = DOC_PAGES.map((page) => page.label).filter((label) => lead.test(label));
   assert.deepEqual(labels, []);
+});
+
+test("sidebar hierarchy stays balanced with uniform overviews and no single-item subgroups", () => {
+  const directPageCount = (section: DocSection): number =>
+    (section.overview ? 1 : 0) + section.pages.length + (section.afterGroups?.length ?? 0);
+
+  const totalItemCount = (section: DocSection): number =>
+    directPageCount(section) + (section.groups?.length ?? 0);
+
+  const checkSection = (section: DocSection, depth: number, trail: string): void => {
+    const ungrouped = directPageCount(section);
+    assert.ok(
+      ungrouped <= 8,
+      `${trail} has ${ungrouped} ungrouped direct items (max 8); split into subgroups`,
+    );
+
+    if (depth === 0) {
+      assert.ok(section.overview, `top-level section "${section.label}" must declare an overview landing page`);
+    } else {
+      const items = totalItemCount(section);
+      assert.ok(
+        items >= 2,
+        `subgroup ${trail} has only ${items} item(s) (min 2); promote directly under its parent or merge with siblings`,
+      );
+    }
+
+    const parentLower = section.label.trim().toLowerCase();
+    for (const child of [...section.pages, ...(section.afterGroups ?? [])]) {
+      assert.notEqual(
+        child.label.trim().toLowerCase(),
+        parentLower,
+        `${trail} repeats its own label as child "${child.label}" (use overview instead)`,
+      );
+    }
+
+    for (const group of section.groups ?? []) {
+      checkSection(group, depth + 1, `${trail} → ${group.label}`);
+    }
+  };
+
+  const collectSectionPages = (section: DocSection): string[] => [
+    ...(section.overview ? [section.overview.label] : []),
+    ...section.pages.map((p) => p.label),
+    ...(section.groups ?? []).flatMap(collectSectionPages),
+    ...(section.afterGroups ?? []).map((p) => p.label),
+  ];
+
+  for (const section of DOC_SECTIONS) {
+    checkSection(section, 0, section.label);
+    const labels = collectSectionPages(section).map((l) => l.trim().toLowerCase());
+    assert.equal(
+      new Set(labels).size,
+      labels.length,
+      `section "${section.label}" has duplicate page labels`,
+    );
+  }
+
+  // Every top-level sidebar config group exposes its landing route for uniform "Overview" rendering.
+  for (const item of sidebarItems()) {
+    assert.ok(typeof item !== "string" && item.landing, `top-level sidebar item should define landing`);
+  }
 });
