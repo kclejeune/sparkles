@@ -315,7 +315,7 @@ impl ObjectStore for Faulty {
 
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         if let Some(h) = &self.list_hook
-            && let Some(e) = prefix.and_then(|p| h(p))
+            && let Some(e) = prefix.and_then(h)
         {
             return Box::pin(futures::stream::once(async { Err(e) }));
         }
