@@ -409,6 +409,148 @@
           "schema": 1
         }
       }
+    },
+    {
+      "run_id": "sha256-793ea8865d25693fbb1bbf69aba1e43e1ed0b2b2f03ed4c3545a81cb6ea938f4",
+      "path": "runs/2026-12-24-ask-multi-model-packs/record.json",
+      "sha256": "793ea8865d25693fbb1bbf69aba1e43e1ed0b2b2f03ed4c3545a81cb6ea938f4",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": {
+          "effort": "medium",
+          "clarifications": "answer",
+          "askTokenBudget": 100000,
+          "askDeadlineSecs": 300,
+          "queryTimeoutSecs": 5,
+          "jobs": 4,
+          "batch": true,
+          "maxOutputTokens": {
+            "anthropic": 4096,
+            "openai": 4096,
+            "gemini4k": 4096,
+            "gemini16k": 16384
+          },
+          "requestTimeoutSecs": {
+            "anthropic": 120,
+            "openai": 120,
+            "gemini4k": 120,
+            "gemini16k": 180
+          }
+        },
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+          "source": {
+            "binarySha256": "e50d361d3d1c5dd77c1eb3dbf495e76dcb3a267b175956fef55311c929f9a114",
+            "harnessCommit": "2f5906169506b52c0e8b7bd37a622c8d35887863",
+            "evaluatorSha256": "8e1b281e66c8f4a0800466bbf71f7d960a49d62947f15da1a406fb0d00c8d8ca",
+            "evaluatorSupportSha256": "259c8b340f09bfe0efd865e8c3b0ff71846d35600829c709f69e7f82b1a2e37f",
+            "packs": {
+              "multi-domain-combined": {
+                "setSha256": "5ad7491b00d7f7146434e5df0f76b0a5032ea3081996fa6f76db7e3c7f6f9038",
+                "dataSha256": "4b8ea7aea5985a37bcf0cbd8c0e6511512f3ba5ffd25323a0239c78e8ebd1753",
+                "questions": 44
+              },
+              "bio-kg": {
+                "setSha256": "38b633291e822fd85f8fc4ea705f8c115f58b761e0dedf3fa3119c85eb46724d",
+                "dataSha256": "945d43d6a75091e77f3718704bc9dacda2bcff6ae0d35a6bfa3b122fad603d18",
+                "questions": 30
+              },
+              "cyber-cti": {
+                "setSha256": "40d5938b271e86984ec59ab4ee68b7af65ee6f0dc7cef1cff38647164d70ca1b",
+                "dataSha256": "a07988940e07c9ff74ab2ea8ec4fb8b540867840a653750082f230711855e612",
+                "questions": 30
+              },
+              "software-sbom": {
+                "setSha256": "0bf4f8725580f708c50188d208ed1158b415493ecbd759badabea30a114bc866",
+                "dataSha256": "451e9aa9421b327ffcbcb38e979d469152acc33661da2ac46d890ccf24099949",
+                "questions": 30
+              },
+              "ecommerce-stress": {
+                "setSha256": "4e37fe0e1a318bac9a6ba088d2311da705bdb93958259f600b9bb806ea6da227",
+                "dataSha256": "2ddf913cde018dc28c7ab28b0ccd05ef21ba9d08d05283f68878a1066213f68b",
+                "questions": 30
+              },
+              "agent-context": {
+                "setSha256": "daa987053552864087be78cde7e9caa426ccf9e9f420764f8ff23fe8ec075c9b",
+                "dataSha256": "0e9765aac06d1de8965229fc9953ed6855ea98d9d2eddbb76c4760a29925e5e1",
+                "questions": 34
+              },
+              "agent-memory": {
+                "setSha256": "a197092a752bc95bcc81b88b6eb23ddab390ac5c7b3119f5ec1782bf5c8ac5f8",
+                "dataSha256": "e4f395d74e99de6ca0dfc90fcffbd2843f90e33ea1320e82142ee5ee2634079b",
+                "questions": 34
+              },
+              "demo": {
+                "setSha256": "3c8f51b8e73140babb3826102770d69a4f4dfc1d4adbbe298a9e1788a02a80ac",
+                "dataSha256": "cc1d0ff7c78f159039dfeba0187a083dfbe5851a80997cd4d38fcd08dda0923b",
+                "questions": 68
+              }
+            }
+          },
+          "measurement": "Multi-model Ask evaluation across Anthropic (Claude 5.5/5.6), OpenAI (GPT-6/6.1/6.2), and Gemini (4 Helium/Neon) on eight domain RDF packs",
+          "kind": "paid Ask evaluation",
+          "schema": 1
+        }
+      }
+    },
+    {
+      "run_id": "sha256-bcd5f45efe4145c17c321a936e4a37986b1dd047826998edd9efd7c7d2019358",
+      "path": "runs/2026-12-25-graphrag-multi-model/record.json",
+      "sha256": "bcd5f45efe4145c17c321a936e4a37986b1dd047826998edd9efd7c7d2019358",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": {
+          "effort": "medium",
+          "contextTokens": 128000,
+          "askDeadlineSecs": 300,
+          "localQuestions": 20,
+          "maxOutputTokens": {
+            "anthropic": 4096,
+            "openai": 4096,
+            "gemini": 16384
+          },
+          "providerCapUSD": 15.0
+        },
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+          "source": {
+            "binarySha256": "e50d361d3d1c5dd77c1eb3dbf495e76dcb3a267b175956fef55311c929f9a114",
+            "harnessCommit": "2f5906169506b52c0e8b7bd37a622c8d35887863",
+            "evalGraphragSha256": "584bd613a5d9b753cf3e21fd798fe4251fc6063be10a2e54d705e598d2d3083d",
+            "sweepLogSha256": "b81a3812dbadc3630bbdefa37b45fe1326abdaedbeb27a23786c01b36a2dafb6",
+            "dataset": "org (demo organisation graph, 30 generated global questions and 20 local classification questions)",
+            "generatedQuestions": {
+              "gen-org": {
+                "generatorModel": "claude-sonnet-5-6",
+                "questions": 30,
+                "questionsSha256": "6264fba1e8c0db373a2a1602a736bc9227881dd44c423cec2325ebb61c3e90f7",
+                "complete": true,
+                "nanodollars": 20666000,
+                "seconds": 12.04419121099636
+              },
+              "gen-mdc": {
+                "generatorModel": "claude-sonnet-5-6",
+                "questions": 30,
+                "questionsSha256": "c3a47da3f49bf3281ce09cf7723d7802fb5c0eaaa99ba3173beb685d8ef90191",
+                "complete": true,
+                "nanodollars": 35082000,
+                "seconds": 14.357130257994868
+              }
+            }
+          },
+          "measurement": "Multi-model GraphRAG global answering evaluation on the demo organisation graph across OpenAI (GPT-6.2 Sol, GPT-6.1 Terra), Anthropic (Claude Opus 5.6), and Gemini (4 Helium, 4 Neon)",
+          "kind": "paid GraphRAG evaluation",
+          "schema": 1
+        }
+      }
     }
   ]
 }

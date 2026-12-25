@@ -1,0 +1,4745 @@
+{
+  "schema": 1,
+  "kind": "paid Ask evaluation",
+  "measurement": "Multi-model Ask evaluation across Anthropic (Claude 5.5/5.6), OpenAI (GPT-6/6.1/6.2), and Gemini (4 Helium/Neon) on eight domain RDF packs",
+  "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+  "date": "2026-12-24",
+  "source": {
+    "binarySha256": "e50d361d3d1c5dd77c1eb3dbf495e76dcb3a267b175956fef55311c929f9a114",
+    "harnessCommit": "2f5906169506b52c0e8b7bd37a622c8d35887863",
+    "evaluatorSha256": "8e1b281e66c8f4a0800466bbf71f7d960a49d62947f15da1a406fb0d00c8d8ca",
+    "evaluatorSupportSha256": "259c8b340f09bfe0efd865e8c3b0ff71846d35600829c709f69e7f82b1a2e37f",
+    "packs": {
+      "multi-domain-combined": {
+        "setSha256": "5ad7491b00d7f7146434e5df0f76b0a5032ea3081996fa6f76db7e3c7f6f9038",
+        "dataSha256": "4b8ea7aea5985a37bcf0cbd8c0e6511512f3ba5ffd25323a0239c78e8ebd1753",
+        "questions": 44
+      },
+      "bio-kg": {
+        "setSha256": "38b633291e822fd85f8fc4ea705f8c115f58b761e0dedf3fa3119c85eb46724d",
+        "dataSha256": "945d43d6a75091e77f3718704bc9dacda2bcff6ae0d35a6bfa3b122fad603d18",
+        "questions": 30
+      },
+      "cyber-cti": {
+        "setSha256": "40d5938b271e86984ec59ab4ee68b7af65ee6f0dc7cef1cff38647164d70ca1b",
+        "dataSha256": "a07988940e07c9ff74ab2ea8ec4fb8b540867840a653750082f230711855e612",
+        "questions": 30
+      },
+      "software-sbom": {
+        "setSha256": "0bf4f8725580f708c50188d208ed1158b415493ecbd759badabea30a114bc866",
+        "dataSha256": "451e9aa9421b327ffcbcb38e979d469152acc33661da2ac46d890ccf24099949",
+        "questions": 30
+      },
+      "ecommerce-stress": {
+        "setSha256": "4e37fe0e1a318bac9a6ba088d2311da705bdb93958259f600b9bb806ea6da227",
+        "dataSha256": "2ddf913cde018dc28c7ab28b0ccd05ef21ba9d08d05283f68878a1066213f68b",
+        "questions": 30
+      },
+      "agent-context": {
+        "setSha256": "daa987053552864087be78cde7e9caa426ccf9e9f420764f8ff23fe8ec075c9b",
+        "dataSha256": "0e9765aac06d1de8965229fc9953ed6855ea98d9d2eddbb76c4760a29925e5e1",
+        "questions": 34
+      },
+      "agent-memory": {
+        "setSha256": "a197092a752bc95bcc81b88b6eb23ddab390ac5c7b3119f5ec1782bf5c8ac5f8",
+        "dataSha256": "e4f395d74e99de6ca0dfc90fcffbd2843f90e33ea1320e82142ee5ee2634079b",
+        "questions": 34
+      },
+      "demo": {
+        "setSha256": "3c8f51b8e73140babb3826102770d69a4f4dfc1d4adbbe298a9e1788a02a80ac",
+        "dataSha256": "cc1d0ff7c78f159039dfeba0187a083dfbe5851a80997cd4d38fcd08dda0923b",
+        "questions": 68
+      }
+    }
+  },
+  "settings": {
+    "effort": "medium",
+    "clarifications": "answer",
+    "askTokenBudget": 100000,
+    "askDeadlineSecs": 300,
+    "queryTimeoutSecs": 5,
+    "jobs": 4,
+    "batch": true,
+    "maxOutputTokens": {
+      "anthropic": 4096,
+      "openai": 4096,
+      "gemini4k": 4096,
+      "gemini16k": 16384
+    },
+    "requestTimeoutSecs": {
+      "anthropic": 120,
+      "openai": 120,
+      "gemini4k": 120,
+      "gemini16k": 180
+    }
+  },
+  "scoring": {
+    "strict": "rdf-term-set-projected-columns-v2",
+    "guarded": "rdf-term-set-projected-guarded-lenient-v3",
+    "goldErrata": "gold-errata-v1"
+  },
+  "campaigns": [
+    {
+      "name": "ask-anthropic-56-vs-55",
+      "provider": "anthropic",
+      "providerName": "Anthropic",
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "effort": "medium",
+      "maxOutputTokens": 4096,
+      "requestTimeoutSecs": 120,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "multi-domain-combined"
+      ],
+      "elapsedSeconds": 1899.880992940045,
+      "runFileSha256": "20370332e2abce0e424aff5fc5ac5eacd9ffdf3a672c13e8986d6a85be315202",
+      "summarySha256": "57257e0e6267c5c9f6e436b7e605cd7173c66cb18af05083eb9c4033e5a62f31",
+      "ledger": {
+        "capNanodollars": 15000000000,
+        "carryoverNanodollars": 0,
+        "settledNanodollars": 4388336600,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 4388336600,
+        "requests": 354,
+        "capRefusals": 0,
+        "sha256": "2fe55b75f7a5ab44835d9a4ddd339ecda16ef75b0327713843da1bc7ff69edd0"
+      },
+      "replyFinishSummary": null
+    },
+    {
+      "name": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "providerName": "Anthropic",
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "effort": "medium",
+      "maxOutputTokens": 4096,
+      "requestTimeoutSecs": 120,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "elapsedSeconds": 7392.624031065032,
+      "runFileSha256": "00ab4833125f6737a969e5a3f657733d12e471a48f78a9531f72f906bda09d22",
+      "summarySha256": "10a90c7970b2b450509ee5daf1a4c200cc7c0e0ed230695b3fa9a236a0e1f0a6",
+      "ledger": {
+        "capNanodollars": 25611663400,
+        "carryoverNanodollars": 4388336600,
+        "settledNanodollars": 16229911400,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 20618248000,
+        "requests": 2008,
+        "capRefusals": 0,
+        "sha256": "293294ad25cf303c0685b3c5ac4b68f07d5255f379fa63d0927010db5e3bd533"
+      },
+      "replyFinishSummary": null
+    },
+    {
+      "name": "ask-openai-62-vs-61",
+      "provider": "openai",
+      "providerName": "OpenAI",
+      "endpoint": "https://api.openai.com/v1/chat/completions",
+      "effort": "medium",
+      "maxOutputTokens": 4096,
+      "requestTimeoutSecs": 120,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "multi-domain-combined"
+      ],
+      "elapsedSeconds": 2634.9815491558984,
+      "runFileSha256": "e2f1ce8e288f749ec1c7cbfd6ceb21cc1f31b16e8f0f4cb82da2d1d7b24640d0",
+      "summarySha256": "6a65b72fc5a3a4ddd60ee13269a06cd961f248c3d88bacd7f0e1a68ac90394f2",
+      "ledger": {
+        "capNanodollars": 15000000000,
+        "carryoverNanodollars": 0,
+        "settledNanodollars": 1245703370,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 1245703370,
+        "requests": 393,
+        "capRefusals": 0,
+        "sha256": "1e5bca102574add643971b133d41eee8dced9fe1262a319cef97797a924fea7c"
+      },
+      "replyFinishSummary": null
+    },
+    {
+      "name": "ask-openai-all-packs",
+      "provider": "openai",
+      "providerName": "OpenAI",
+      "endpoint": "https://api.openai.com/v1/chat/completions",
+      "effort": "medium",
+      "maxOutputTokens": 4096,
+      "requestTimeoutSecs": 120,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "elapsedSeconds": 9346.192198215984,
+      "runFileSha256": "94709d135415aa613e64a3b043daed484d5a44526fec2cdd40785fbd3f692006",
+      "summarySha256": "220d2cd825992e6c990d7da1627aba9b5628a577c7b194c4d4c7be39013754c3",
+      "ledger": {
+        "capNanodollars": 30000000000,
+        "carryoverNanodollars": 1245703370,
+        "settledNanodollars": 4851583265,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 6097286635,
+        "requests": 2072,
+        "capRefusals": 0,
+        "sha256": "72e52602a1925f953eefeaf8c7663729be6f64a3e02f664faee646a95d0296e5"
+      },
+      "replyFinishSummary": null
+    },
+    {
+      "name": "ask-gemini-4",
+      "provider": "gemini",
+      "providerName": "Google AI Studio",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "effort": "medium",
+      "maxOutputTokens": 4096,
+      "requestTimeoutSecs": 120,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "multi-domain-combined"
+      ],
+      "elapsedSeconds": 2312.678540656925,
+      "runFileSha256": "3ca979cd75ce8062830f94694b10f187cf94b507fae4c4dc0798e6e8a61ea8ac",
+      "summarySha256": "ee1b0e7dee61862604c1decf0b4b37ff6cc46bc2fdce31bac774985407887e39",
+      "ledger": {
+        "capNanodollars": 15000000000,
+        "carryoverNanodollars": 0,
+        "settledNanodollars": 5529735000,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 5529735000,
+        "requests": 178,
+        "capRefusals": 0,
+        "sha256": "81b50c83874272960ac0841d15fb3db1e9b9fd218bfbe0869ca69bf239dd3bfe"
+      },
+      "replyFinishSummary": {
+        "gemini-4-neon|status=200|finish=stop|content=True": 49,
+        "gemini-helium|status=200|finish=stop|content=True": 93,
+        "gemini-helium|status=200|finish=length|content=False": 3,
+        "gemini-4-neon|status=200|finish=length|content=False": 30,
+        "gemini-4-neon|status=200|finish=length|content=True": 3
+      }
+    },
+    {
+      "name": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "providerName": "Google AI Studio",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "effort": "medium",
+      "maxOutputTokens": 16384,
+      "requestTimeoutSecs": 180,
+      "jobs": 4,
+      "batch": true,
+      "packs": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "elapsedSeconds": 7439.543028416927,
+      "runFileSha256": "05805923bd3b00fd4c8253ff90259e73647587a5d23328d34e9034b8316773cb",
+      "summarySha256": "4b47dd968df21a52f149bec060c4a1bb758c8c04e934b7305eb8ed85ac745745",
+      "ledger": {
+        "capNanodollars": 24470265000,
+        "carryoverNanodollars": 5529735000,
+        "settledNanodollars": 17062975500,
+        "unresolvedNanodollars": 0,
+        "upperLiabilityNanodollars": 22592710500,
+        "requests": 746,
+        "capRefusals": 0,
+        "sha256": "571097b881e1496424aca3169c075935b1237a8333b513d215251a4553049367"
+      },
+      "replyFinishSummary": {
+        "gemini-4-neon|status=200|finish=stop|content=True": 369,
+        "gemini-helium|status=200|finish=stop|content=True": 374,
+        "gemini-4-neon|status=200|finish=length|content=False": 3
+      }
+    }
+  ],
+  "runs": [
+    {
+      "campaign": "ask-anthropic-56-vs-55",
+      "provider": "anthropic",
+      "pack": "multi-domain-combined",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "guarded": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "equalWidth": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "endToEndSuccess": {
+        "numerator": 23,
+        "denominator": 44,
+        "value": 0.5227272727272727
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.4567901234567901,
+      "repairRate": {
+        "numerator": 5,
+        "denominator": 36,
+        "value": 0.1388888888888889
+      },
+      "ledgerCostUSD": 0.5173181,
+      "ledgerCostPerCorrectUSD": 0.03233238125,
+      "cliInputTokens": 46977,
+      "cliOutputTokens": 29459,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-56-vs-55",
+      "provider": "anthropic",
+      "pack": "multi-domain-combined",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 24,
+        "denominator": 36,
+        "value": 0.6666666666666666
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 36,
+        "value": 0.6666666666666666
+      },
+      "equalWidth": {
+        "numerator": 24,
+        "denominator": 36,
+        "value": 0.6666666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 31,
+        "denominator": 44,
+        "value": 0.7045454545454546
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.7658746257123539,
+      "repairRate": {
+        "numerator": 6,
+        "denominator": 36,
+        "value": 0.16666666666666666
+      },
+      "ledgerCostUSD": 0.8151807,
+      "ledgerCostPerCorrectUSD": 0.0339658625,
+      "cliInputTokens": 48826,
+      "cliOutputTokens": 59642,
+      "failureStatuses": {
+        "refusal": 1
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-56-vs-55",
+      "provider": "anthropic",
+      "pack": "multi-domain-combined",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "guarded": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "equalWidth": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 35,
+        "denominator": 44,
+        "value": 0.7954545454545454
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8580065359477124,
+      "repairRate": {
+        "numerator": 9,
+        "denominator": 36,
+        "value": 0.25
+      },
+      "ledgerCostUSD": 1.6596212,
+      "ledgerCostPerCorrectUSD": 0.057228317241379306,
+      "cliInputTokens": 55931,
+      "cliOutputTokens": 59319,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-56-vs-55",
+      "provider": "anthropic",
+      "pack": "multi-domain-combined",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 30,
+        "denominator": 36,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 30,
+        "denominator": 36,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 30,
+        "denominator": 36,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 37,
+        "denominator": 44,
+        "value": 0.8409090909090909
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.9068160597572362,
+      "repairRate": {
+        "numerator": 5,
+        "denominator": 36,
+        "value": 0.1388888888888889
+      },
+      "ledgerCostUSD": 1.3932346,
+      "ledgerCostPerCorrectUSD": 0.04644115333333333,
+      "cliInputTokens": 50359,
+      "cliOutputTokens": 47629,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "bio-kg",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "guarded": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 30,
+        "value": 0.7333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.875,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.185912,
+      "ledgerCostPerCorrectUSD": 0.009784842105263158,
+      "cliInputTokens": 27344,
+      "cliOutputTokens": 11127,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "bio-kg",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 25,
+        "denominator": 30,
+        "value": 0.8333333333333334
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.95,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.2988482,
+      "ledgerCostPerCorrectUSD": 0.013584009090909092,
+      "cliInputTokens": 30264,
+      "cliOutputTokens": 21784,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "bio-kg",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9083333333333333,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.4697608,
+      "ledgerCostPerCorrectUSD": 0.022369561904761904,
+      "cliInputTokens": 27767,
+      "cliOutputTokens": 15939,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "bio-kg",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9916666666666667,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.4766574,
+      "ledgerCostPerCorrectUSD": 0.020724234782608698,
+      "cliInputTokens": 29842,
+      "cliOutputTokens": 15836,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "cyber-cti",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 23,
+        "denominator": 30,
+        "value": 0.7666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 3,
+        "value": 0.3333333333333333
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "ledgerCostUSD": 0.2060256,
+      "ledgerCostPerCorrectUSD": 0.01030128,
+      "cliInputTokens": 28280,
+      "cliOutputTokens": 13101,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "cyber-cti",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 24,
+        "value": 0.125
+      },
+      "ledgerCostUSD": 0.3591751,
+      "ledgerCostPerCorrectUSD": 0.015616308695652175,
+      "cliInputTokens": 31780,
+      "cliOutputTokens": 27641,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "cyber-cti",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.8712121212121212,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.5293116,
+      "ledgerCostPerCorrectUSD": 0.02646558,
+      "cliInputTokens": 27342,
+      "cliOutputTokens": 19213,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "cyber-cti",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9375,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.555856,
+      "ledgerCostPerCorrectUSD": 0.02526618181818182,
+      "cliInputTokens": 29932,
+      "cliOutputTokens": 19973,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "software-sbom",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "guarded": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "equalWidth": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "endToEndSuccess": {
+        "numerator": 21,
+        "denominator": 30,
+        "value": 0.7
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7727272727272727,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.1664723,
+      "ledgerCostPerCorrectUSD": 0.009248461111111111,
+      "cliInputTokens": 26294,
+      "cliOutputTokens": 10133,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "software-sbom",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 25,
+        "denominator": 30,
+        "value": 0.8333333333333334
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.2743224,
+      "ledgerCostPerCorrectUSD": 0.013716120000000002,
+      "cliInputTokens": 27157,
+      "cliOutputTokens": 20726,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "software-sbom",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "guarded": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "equalWidth": {
+        "numerator": 17,
+        "denominator": 24,
+        "value": 0.7083333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 30,
+        "value": 0.7333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.7916666666666666,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.4996604,
+      "ledgerCostPerCorrectUSD": 0.026297915789473686,
+      "cliInputTokens": 27335,
+      "cliOutputTokens": 18262,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "software-sbom",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 3,
+        "value": 0.3333333333333333
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.43432,
+      "ledgerCostPerCorrectUSD": 0.021716,
+      "cliInputTokens": 27579,
+      "cliOutputTokens": 14890,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "ecommerce-stress",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1906561,
+      "ledgerCostPerCorrectUSD": 0.008289395652173914,
+      "cliInputTokens": 28986,
+      "cliOutputTokens": 11829,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "ecommerce-stress",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 28,
+        "denominator": 30,
+        "value": 0.9333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.2539161,
+      "ledgerCostPerCorrectUSD": 0.011039830434782608,
+      "cliInputTokens": 29762,
+      "cliOutputTokens": 17987,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "ecommerce-stress",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.467374,
+      "ledgerCostPerCorrectUSD": 0.020320608695652175,
+      "cliInputTokens": 29927,
+      "cliOutputTokens": 15965,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "ecommerce-stress",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "equalWidth": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "endToEndSuccess": {
+        "numerator": 29,
+        "denominator": 30,
+        "value": 0.9666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 1.0,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.4311562,
+      "ledgerCostPerCorrectUSD": 0.017964841666666665,
+      "cliInputTokens": 30168,
+      "cliOutputTokens": 14072,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-context",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "guarded": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "equalWidth": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 19,
+        "denominator": 34,
+        "value": 0.5588235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 7,
+        "value": 0.2857142857142857
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.5555555555555556,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.2983823,
+      "ledgerCostPerCorrectUSD": 0.019892153333333332,
+      "cliInputTokens": 31768,
+      "cliOutputTokens": 16885,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-context",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 34,
+        "value": 0.7058823529411765
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8243386243386244,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.5745531,
+      "ledgerCostPerCorrectUSD": 0.02735967142857143,
+      "cliInputTokens": 39385,
+      "cliOutputTokens": 43256,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-context",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 22,
+        "denominator": 27,
+        "value": 0.8148148148148148
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 27,
+        "value": 0.8148148148148148
+      },
+      "equalWidth": {
+        "numerator": 16,
+        "denominator": 27,
+        "value": 0.5925925925925926
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 34,
+        "value": 0.7941176470588235
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8148148148148148,
+      "repairRate": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "ledgerCostUSD": 0.9132622,
+      "ledgerCostPerCorrectUSD": 0.04151191818181818,
+      "cliInputTokens": 32870,
+      "cliOutputTokens": 32883,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-context",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 22,
+        "denominator": 27,
+        "value": 0.8148148148148148
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 27,
+        "value": 0.8148148148148148
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "endToEndSuccess": {
+        "numerator": 25,
+        "denominator": 34,
+        "value": 0.7352941176470589
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 6,
+        "value": 0.3333333333333333
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8465608465608465,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 27,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.0113576,
+      "ledgerCostPerCorrectUSD": 0.0459708,
+      "cliInputTokens": 36653,
+      "cliOutputTokens": 36897,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-memory",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 10,
+        "denominator": 27,
+        "value": 0.37037037037037035
+      },
+      "guarded": {
+        "numerator": 10,
+        "denominator": 27,
+        "value": 0.37037037037037035
+      },
+      "equalWidth": {
+        "numerator": 10,
+        "denominator": 27,
+        "value": 0.37037037037037035
+      },
+      "endToEndSuccess": {
+        "numerator": 12,
+        "denominator": 34,
+        "value": 0.35294117647058826
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 6,
+        "value": 0.16666666666666666
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.43148148148148147,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 27,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.4932312,
+      "ledgerCostPerCorrectUSD": 0.04932312,
+      "cliInputTokens": 39587,
+      "cliOutputTokens": 31904,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-memory",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 27,
+        "value": 0.7037037037037037
+      },
+      "endToEndSuccess": {
+        "numerator": 23,
+        "denominator": 34,
+        "value": 0.6764705882352942
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 7,
+        "value": 0.14285714285714285
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 4,
+      "macroF1": 0.8306878306878307,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 27,
+        "value": 0.07407407407407407
+      },
+      "ledgerCostUSD": 0.7788751,
+      "ledgerCostPerCorrectUSD": 0.03708929047619048,
+      "cliInputTokens": 40640,
+      "cliOutputTokens": 60600,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-memory",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "guarded": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "equalWidth": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "endToEndSuccess": {
+        "numerator": 17,
+        "denominator": 34,
+        "value": 0.5
+      },
+      "refusalAccuracy": {
+        "numerator": 0,
+        "denominator": 4,
+        "value": 0.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 9,
+        "value": 0.3333333333333333
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.5955026455026455,
+      "repairRate": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "ledgerCostUSD": 1.6395862,
+      "ledgerCostPerCorrectUSD": 0.1171133,
+      "cliInputTokens": 46027,
+      "cliOutputTokens": 63160,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "agent-memory",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 24,
+        "denominator": 27,
+        "value": 0.8888888888888888
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 27,
+        "value": 0.8888888888888888
+      },
+      "equalWidth": {
+        "numerator": 24,
+        "denominator": 27,
+        "value": 0.8888888888888888
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 34,
+        "value": 0.7941176470588235
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 7,
+        "value": 0.14285714285714285
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 5,
+      "macroF1": 0.9502645502645503,
+      "repairRate": {
+        "numerator": 7,
+        "denominator": 27,
+        "value": 0.25925925925925924
+      },
+      "ledgerCostUSD": 1.653844,
+      "ledgerCostPerCorrectUSD": 0.06891016666666668,
+      "cliInputTokens": 46893,
+      "cliOutputTokens": 63950,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "demo",
+      "model": "claude-sonnet-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 45,
+        "denominator": 59,
+        "value": 0.7627118644067796
+      },
+      "guarded": {
+        "numerator": 45,
+        "denominator": 59,
+        "value": 0.7627118644067796
+      },
+      "equalWidth": {
+        "numerator": 44,
+        "denominator": 59,
+        "value": 0.7457627118644068
+      },
+      "endToEndSuccess": {
+        "numerator": 52,
+        "denominator": 68,
+        "value": 0.7647058823529411
+      },
+      "refusalAccuracy": {
+        "numerator": 4,
+        "denominator": 5,
+        "value": 0.8
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 59,
+        "value": 0.01694915254237288
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7999923673954213,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.3994707,
+      "ledgerCostPerCorrectUSD": 0.008877126666666667,
+      "cliInputTokens": 63947,
+      "cliOutputTokens": 20737,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "demo",
+      "model": "claude-sonnet-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "guarded": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "equalWidth": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "endToEndSuccess": {
+        "numerator": 54,
+        "denominator": 68,
+        "value": 0.7941176470588235
+      },
+      "refusalAccuracy": {
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7796610169491526,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.6228158,
+      "ledgerCostPerCorrectUSD": 0.01353947391304348,
+      "cliInputTokens": 64498,
+      "cliOutputTokens": 42985,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "demo",
+      "model": "claude-opus-5-5",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "guarded": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "equalWidth": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "endToEndSuccess": {
+        "numerator": 55,
+        "denominator": 68,
+        "value": 0.8088235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 4,
+        "denominator": 5,
+        "value": 0.8
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.8287551139684395,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 59,
+        "value": 0.01694915254237288
+      },
+      "ledgerCostUSD": 0.9866858,
+      "ledgerCostPerCorrectUSD": 0.020555954166666664,
+      "cliInputTokens": 60694,
+      "cliOutputTokens": 30818,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-anthropic-all-packs",
+      "provider": "anthropic",
+      "pack": "demo",
+      "model": "claude-opus-5-6",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "guarded": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "equalWidth": {
+        "numerator": 48,
+        "denominator": 59,
+        "value": 0.8135593220338984
+      },
+      "endToEndSuccess": {
+        "numerator": 56,
+        "denominator": 68,
+        "value": 0.8235294117647058
+      },
+      "refusalAccuracy": {
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.8135593220338984,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.0554412,
+      "ledgerCostPerCorrectUSD": 0.021988358333333333,
+      "cliInputTokens": 64703,
+      "cliOutputTokens": 33483,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-62-vs-61",
+      "provider": "openai",
+      "pack": "multi-domain-combined",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "guarded": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "equalWidth": {
+        "numerator": 16,
+        "denominator": 36,
+        "value": 0.4444444444444444
+      },
+      "endToEndSuccess": {
+        "numerator": 21,
+        "denominator": 44,
+        "value": 0.4772727272727273
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 9,
+        "value": 0.4444444444444444
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 36,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.5075837742504409,
+      "repairRate": {
+        "numerator": 8,
+        "denominator": 36,
+        "value": 0.2222222222222222
+      },
+      "ledgerCostUSD": 0.07631077,
+      "ledgerCostPerCorrectUSD": 0.004769423125,
+      "cliInputTokens": 10975,
+      "cliOutputTokens": 132307,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-62-vs-61",
+      "provider": "openai",
+      "pack": "multi-domain-combined",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "guarded": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "equalWidth": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 36,
+        "denominator": 44,
+        "value": 0.8181818181818182
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8568160597572362,
+      "repairRate": {
+        "numerator": 11,
+        "denominator": 36,
+        "value": 0.3055555555555556
+      },
+      "ledgerCostUSD": 0.2645909,
+      "ledgerCostPerCorrectUSD": 0.009123824137931036,
+      "cliInputTokens": 16953,
+      "cliOutputTokens": 36712,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-62-vs-61",
+      "provider": "openai",
+      "pack": "multi-domain-combined",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 28,
+        "denominator": 36,
+        "value": 0.7777777777777778
+      },
+      "guarded": {
+        "numerator": 28,
+        "denominator": 36,
+        "value": 0.7777777777777778
+      },
+      "equalWidth": {
+        "numerator": 28,
+        "denominator": 36,
+        "value": 0.7777777777777778
+      },
+      "endToEndSuccess": {
+        "numerator": 35,
+        "denominator": 44,
+        "value": 0.7954545454545454
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 9,
+        "value": 0.4444444444444444
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 36,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 4,
+      "macroF1": 0.8052287581699347,
+      "repairRate": {
+        "numerator": 8,
+        "denominator": 36,
+        "value": 0.2222222222222222
+      },
+      "ledgerCostUSD": 0.4861229,
+      "ledgerCostPerCorrectUSD": 0.017361532142857145,
+      "cliInputTokens": 16684,
+      "cliOutputTokens": 31922,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-62-vs-61",
+      "provider": "openai",
+      "pack": "multi-domain-combined",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "guarded": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "equalWidth": {
+        "numerator": 29,
+        "denominator": 36,
+        "value": 0.8055555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 36,
+        "denominator": 44,
+        "value": 0.8181818181818182
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8626984126984127,
+      "repairRate": {
+        "numerator": 9,
+        "denominator": 36,
+        "value": 0.25
+      },
+      "ledgerCostUSD": 0.4180797,
+      "ledgerCostPerCorrectUSD": 0.014416541379310345,
+      "cliInputTokens": 16839,
+      "cliOutputTokens": 25950,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "bio-kg",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9305555555555556,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.016403505,
+      "ledgerCostPerCorrectUSD": 0.0007811192857142856,
+      "cliInputTokens": 11106,
+      "cliOutputTokens": 20617,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "bio-kg",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9916666666666667,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1174357,
+      "ledgerCostPerCorrectUSD": 0.0051059,
+      "cliInputTokens": 11958,
+      "cliOutputTokens": 11244,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "bio-kg",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 1.0,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.2059108,
+      "ledgerCostPerCorrectUSD": 0.008579616666666666,
+      "cliInputTokens": 11935,
+      "cliOutputTokens": 8601,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "bio-kg",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 1,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9916666666666667,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1910618,
+      "ledgerCostPerCorrectUSD": 0.008307034782608696,
+      "cliInputTokens": 11873,
+      "cliOutputTokens": 7128,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "cyber-cti",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 17,
+        "denominator": 24,
+        "value": 0.7083333333333334
+      },
+      "guarded": {
+        "numerator": 17,
+        "denominator": 24,
+        "value": 0.7083333333333334
+      },
+      "equalWidth": {
+        "numerator": 17,
+        "denominator": 24,
+        "value": 0.7083333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 21,
+        "denominator": 30,
+        "value": 0.7
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.7083333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.021290835,
+      "ledgerCostPerCorrectUSD": 0.0012524020588235295,
+      "cliInputTokens": 9747,
+      "cliOutputTokens": 37064,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "cyber-cti",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.0918674,
+      "ledgerCostPerCorrectUSD": 0.003994234782608696,
+      "cliInputTokens": 11673,
+      "cliOutputTokens": 13242,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "cyber-cti",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.156038,
+      "ledgerCostPerCorrectUSD": 0.006784260869565218,
+      "cliInputTokens": 11925,
+      "cliOutputTokens": 10792,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "cyber-cti",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1344803,
+      "ledgerCostPerCorrectUSD": 0.005846969565217392,
+      "cliInputTokens": 12472,
+      "cliOutputTokens": 8693,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "software-sbom",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 14,
+        "denominator": 24,
+        "value": 0.5833333333333334
+      },
+      "guarded": {
+        "numerator": 14,
+        "denominator": 24,
+        "value": 0.5833333333333334
+      },
+      "equalWidth": {
+        "numerator": 12,
+        "denominator": 24,
+        "value": 0.5
+      },
+      "endToEndSuccess": {
+        "numerator": 17,
+        "denominator": 30,
+        "value": 0.5666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.6381118881118881,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "ledgerCostUSD": 0.014484825,
+      "ledgerCostPerCorrectUSD": 0.001034630357142857,
+      "cliInputTokens": 36492,
+      "cliOutputTokens": 19584,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "software-sbom",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "guarded": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 30,
+        "value": 0.7333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 2,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.8143939393939394,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.104374,
+      "ledgerCostPerCorrectUSD": 0.005493368421052631,
+      "cliInputTokens": 39734,
+      "cliOutputTokens": 11485,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "software-sbom",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 23,
+        "denominator": 30,
+        "value": 0.7666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 2,
+        "value": 0.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1948715,
+      "ledgerCostPerCorrectUSD": 0.009743575,
+      "cliInputTokens": 40132,
+      "cliOutputTokens": 10046,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "software-sbom",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "guarded": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "equalWidth": {
+        "numerator": 18,
+        "denominator": 24,
+        "value": 0.75
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 30,
+        "value": 0.7333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 5,
+        "value": 0.2
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 24,
+        "value": 0.16666666666666666
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.7727272727272727,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.183458,
+      "ledgerCostPerCorrectUSD": 0.010192111111111112,
+      "cliInputTokens": 39529,
+      "cliOutputTokens": 8820,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "ecommerce-stress",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "guarded": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "equalWidth": {
+        "numerator": 19,
+        "denominator": 24,
+        "value": 0.7916666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 23,
+        "denominator": 30,
+        "value": 0.7666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7916666666666666,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.014700395,
+      "ledgerCostPerCorrectUSD": 0.000773705,
+      "cliInputTokens": 11074,
+      "cliOutputTokens": 18245,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "ecommerce-stress",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "equalWidth": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9166666666666666,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.11267235,
+      "ledgerCostPerCorrectUSD": 0.005121470454545455,
+      "cliInputTokens": 12103,
+      "cliOutputTokens": 11227,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "ecommerce-stress",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "equalWidth": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9166666666666666,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.1997516,
+      "ledgerCostPerCorrectUSD": 0.009079618181818181,
+      "cliInputTokens": 11165,
+      "cliOutputTokens": 8932,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "ecommerce-stress",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 28,
+        "denominator": 30,
+        "value": 0.9333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.1918846,
+      "ledgerCostPerCorrectUSD": 0.008342808695652173,
+      "cliInputTokens": 12199,
+      "cliOutputTokens": 7954,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-context",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "guarded": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "equalWidth": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 19,
+        "denominator": 34,
+        "value": 0.5588235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.5802469135802469,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.03583226,
+      "ledgerCostPerCorrectUSD": 0.0023888173333333333,
+      "cliInputTokens": 8576,
+      "cliOutputTokens": 60773,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-context",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 34,
+        "value": 0.7058823529411765
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.7777777777777778,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.1673067,
+      "ledgerCostPerCorrectUSD": 0.007966985714285715,
+      "cliInputTokens": 12345,
+      "cliOutputTokens": 24087,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-context",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 34,
+        "value": 0.7058823529411765
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.7407407407407407,
+      "repairRate": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "ledgerCostUSD": 0.2700595,
+      "ledgerCostPerCorrectUSD": 0.013502975,
+      "cliInputTokens": 12059,
+      "cliOutputTokens": 17511,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-context",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 27,
+        "value": 0.7777777777777778
+      },
+      "endToEndSuccess": {
+        "numerator": 25,
+        "denominator": 34,
+        "value": 0.7352941176470589
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.7777777777777778,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.2295446,
+      "ledgerCostPerCorrectUSD": 0.010930695238095237,
+      "cliInputTokens": 11680,
+      "cliOutputTokens": 14312,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-memory",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 11,
+        "denominator": 27,
+        "value": 0.4074074074074074
+      },
+      "guarded": {
+        "numerator": 11,
+        "denominator": 27,
+        "value": 0.4074074074074074
+      },
+      "equalWidth": {
+        "numerator": 11,
+        "denominator": 27,
+        "value": 0.4074074074074074
+      },
+      "endToEndSuccess": {
+        "numerator": 14,
+        "denominator": 34,
+        "value": 0.4117647058823529
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 6,
+        "value": 0.16666666666666666
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.43148148148148147,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.069430825,
+      "ledgerCostPerCorrectUSD": 0.006311893181818182,
+      "cliInputTokens": 6926,
+      "cliOutputTokens": 123428,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-memory",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "guarded": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "equalWidth": {
+        "numerator": 15,
+        "denominator": 27,
+        "value": 0.5555555555555556
+      },
+      "endToEndSuccess": {
+        "numerator": 18,
+        "denominator": 34,
+        "value": 0.5294117647058824
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 8,
+        "value": 0.25
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.5965608465608465,
+      "repairRate": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "ledgerCostUSD": 0.3162232,
+      "ledgerCostPerCorrectUSD": 0.021081546666666666,
+      "cliInputTokens": 8479,
+      "cliOutputTokens": 50494,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-memory",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "guarded": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "equalWidth": {
+        "numerator": 14,
+        "denominator": 27,
+        "value": 0.5185185185185185
+      },
+      "endToEndSuccess": {
+        "numerator": 18,
+        "denominator": 34,
+        "value": 0.5294117647058824
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 8,
+        "value": 0.25
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.6383009994121105,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 27,
+        "value": 0.07407407407407407
+      },
+      "ledgerCostUSD": 0.430057,
+      "ledgerCostPerCorrectUSD": 0.030718357142857144,
+      "cliInputTokens": 9844,
+      "cliOutputTokens": 31099,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "agent-memory",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 34,
+      "strict": {
+        "numerator": 16,
+        "denominator": 27,
+        "value": 0.5925925925925926
+      },
+      "guarded": {
+        "numerator": 16,
+        "denominator": 27,
+        "value": 0.5925925925925926
+      },
+      "equalWidth": {
+        "numerator": 16,
+        "denominator": 27,
+        "value": 0.5925925925925926
+      },
+      "endToEndSuccess": {
+        "numerator": 19,
+        "denominator": 34,
+        "value": 0.5588235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 1,
+        "denominator": 4,
+        "value": 0.25
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 8,
+        "value": 0.25
+      },
+      "clarificationsAnswered": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.6701940035273368,
+      "repairRate": {
+        "numerator": 5,
+        "denominator": 27,
+        "value": 0.18518518518518517
+      },
+      "ledgerCostUSD": 0.5224414,
+      "ledgerCostPerCorrectUSD": 0.0326525875,
+      "cliInputTokens": 10199,
+      "cliOutputTokens": 38706,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "demo",
+      "model": "gpt-6-luna",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 43,
+        "denominator": 59,
+        "value": 0.7288135593220338
+      },
+      "guarded": {
+        "numerator": 43,
+        "denominator": 59,
+        "value": 0.7288135593220338
+      },
+      "equalWidth": {
+        "numerator": 42,
+        "denominator": 59,
+        "value": 0.711864406779661
+      },
+      "endToEndSuccess": {
+        "numerator": 50,
+        "denominator": 68,
+        "value": 0.7352941176470589
+      },
+      "refusalAccuracy": {
+        "numerator": 4,
+        "denominator": 5,
+        "value": 0.8
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 59,
+        "value": 0.01694915254237288
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7378017462763226,
+      "repairRate": {
+        "numerator": 7,
+        "denominator": 59,
+        "value": 0.11864406779661017
+      },
+      "ledgerCostUSD": 0.02982807,
+      "ledgerCostPerCorrectUSD": 0.0006936760465116279,
+      "cliInputTokens": 23430,
+      "cliOutputTokens": 44979,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "demo",
+      "model": "gpt-6.1-terra",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "guarded": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "equalWidth": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "endToEndSuccess": {
+        "numerator": 55,
+        "denominator": 68,
+        "value": 0.8088235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.802773497688752,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 59,
+        "value": 0.03389830508474576
+      },
+      "ledgerCostUSD": 0.1983468,
+      "ledgerCostPerCorrectUSD": 0.004220144680851063,
+      "cliInputTokens": 26857,
+      "cliOutputTokens": 26940,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "demo",
+      "model": "gpt-6.1-sol",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "guarded": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "equalWidth": {
+        "numerator": 46,
+        "denominator": 59,
+        "value": 0.7796610169491526
+      },
+      "endToEndSuccess": {
+        "numerator": 54,
+        "denominator": 68,
+        "value": 0.7941176470588235
+      },
+      "refusalAccuracy": {
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 5,
+        "value": 0.6
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 59,
+        "value": 0.03389830508474576
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.8010201370809202,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 59,
+        "value": 0.01694915254237288
+      },
+      "ledgerCostUSD": 0.3487044,
+      "ledgerCostPerCorrectUSD": 0.0075805304347826095,
+      "cliInputTokens": 27259,
+      "cliOutputTokens": 22068,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-openai-all-packs",
+      "provider": "openai",
+      "pack": "demo",
+      "model": "gpt-6.2-sol",
+      "maxOutputTokens": 4096,
+      "questions": 68,
+      "strict": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "guarded": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "equalWidth": {
+        "numerator": 47,
+        "denominator": 59,
+        "value": 0.7966101694915254
+      },
+      "endToEndSuccess": {
+        "numerator": 55,
+        "denominator": 68,
+        "value": 0.8088235294117647
+      },
+      "refusalAccuracy": {
+        "numerator": 5,
+        "denominator": 5,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.7966101694915254,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 59,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.2825288,
+      "ledgerCostPerCorrectUSD": 0.006011251063829787,
+      "cliInputTokens": 25796,
+      "cliOutputTokens": 15882,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-4",
+      "provider": "gemini",
+      "pack": "multi-domain-combined",
+      "model": "gemini-helium",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "guarded": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "equalWidth": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "endToEndSuccess": {
+        "numerator": 33,
+        "denominator": 44,
+        "value": 0.75
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 3,
+      "macroF1": 0.8142234671646437,
+      "repairRate": {
+        "numerator": 7,
+        "denominator": 36,
+        "value": 0.19444444444444445
+      },
+      "ledgerCostUSD": 1.4648475,
+      "ledgerCostPerCorrectUSD": 0.05634028846153846,
+      "cliInputTokens": 274320,
+      "cliOutputTokens": 20433,
+      "failureStatuses": {
+        "provider_error": 1
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-4",
+      "provider": "gemini",
+      "pack": "multi-domain-combined",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 4096,
+      "questions": 44,
+      "strict": {
+        "numerator": 21,
+        "denominator": 36,
+        "value": 0.5833333333333334
+      },
+      "guarded": {
+        "numerator": 21,
+        "denominator": 36,
+        "value": 0.5833333333333334
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 36,
+        "value": 0.5833333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 44,
+        "value": 0.6136363636363636
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.5833333333333334,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 36,
+        "value": 0.027777777777777776
+      },
+      "ledgerCostUSD": 4.061307,
+      "ledgerCostPerCorrectUSD": 0.19339557142857144,
+      "cliInputTokens": 236315,
+      "cliOutputTokens": 8386,
+      "failureStatuses": {
+        "provider_error": 16
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "multi-domain-combined",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 44,
+      "strict": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "guarded": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "equalWidth": {
+        "numerator": 26,
+        "denominator": 36,
+        "value": 0.7222222222222222
+      },
+      "endToEndSuccess": {
+        "numerator": 33,
+        "denominator": 44,
+        "value": 0.75
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 4,
+        "denominator": 8,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 36,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.7682539682539683,
+      "repairRate": {
+        "numerator": 5,
+        "denominator": 36,
+        "value": 0.1388888888888889
+      },
+      "ledgerCostUSD": 4.45824,
+      "ledgerCostPerCorrectUSD": 0.17147076923076923,
+      "cliInputTokens": 196582,
+      "cliOutputTokens": 14399,
+      "failureStatuses": {
+        "provider_error": 5,
+        "timeout": 1
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "bio-kg",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9916666666666667,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.4589175,
+      "ledgerCostPerCorrectUSD": 0.019952934782608695,
+      "cliInputTokens": 74870,
+      "cliOutputTokens": 8328,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "bio-kg",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": null
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 1.0,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.27026,
+      "ledgerCostPerCorrectUSD": 0.052927499999999995,
+      "cliInputTokens": 74840,
+      "cliOutputTokens": 7336,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "cyber-cti",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 21,
+        "denominator": 24,
+        "value": 0.875
+      },
+      "endToEndSuccess": {
+        "numerator": 27,
+        "denominator": 30,
+        "value": 0.9
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "ledgerCostUSD": 0.5574555,
+      "ledgerCostPerCorrectUSD": 0.02423719565217391,
+      "cliInputTokens": 84607,
+      "cliOutputTokens": 10863,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "cyber-cti",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "guarded": {
+        "numerator": 22,
+        "denominator": 24,
+        "value": 0.9166666666666666
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 26,
+        "denominator": 30,
+        "value": 0.8666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 0.6666666666666666
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.9166666666666666,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.695879,
+      "ledgerCostPerCorrectUSD": 0.0770854090909091,
+      "cliInputTokens": 72634,
+      "cliOutputTokens": 8655,
+      "failureStatuses": {
+        "provider_error": 1
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "software-sbom",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 3,
+        "value": 0.3333333333333333
+      },
+      "clarificationsAnswered": {
+        "numerator": 2,
+        "denominator": 24,
+        "value": 0.08333333333333333
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 0.462522,
+      "ledgerCostPerCorrectUSD": 0.0231261,
+      "cliInputTokens": 67678,
+      "cliOutputTokens": 8474,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "software-sbom",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "equalWidth": {
+        "numerator": 20,
+        "denominator": 24,
+        "value": 0.8333333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 30,
+        "value": 0.8
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 2,
+        "value": 0.5
+      },
+      "clarificationsAnswered": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "correctAfterClarification": 1,
+      "macroF1": 0.8333333333333334,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.294311,
+      "ledgerCostPerCorrectUSD": 0.06471555,
+      "cliInputTokens": 66067,
+      "cliOutputTokens": 7222,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "ecommerce-stress",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "guarded": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "equalWidth": {
+        "numerator": 23,
+        "denominator": 24,
+        "value": 0.9583333333333334
+      },
+      "endToEndSuccess": {
+        "numerator": 28,
+        "denominator": 30,
+        "value": 0.9333333333333333
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 0.9583333333333334,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 24,
+        "value": 0.041666666666666664
+      },
+      "ledgerCostUSD": 0.4466625,
+      "ledgerCostPerCorrectUSD": 0.019420108695652173,
+      "cliInputTokens": 74915,
+      "cliOutputTokens": 9042,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "ecommerce-stress",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 30,
+      "strict": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "guarded": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "equalWidth": {
+        "numerator": 24,
+        "denominator": 24,
+        "value": 1.0
+      },
+      "endToEndSuccess": {
+        "numerator": 29,
+        "denominator": 30,
+        "value": 0.9666666666666667
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 3,
+        "value": 1.0
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 2,
+        "value": 1.0
+      },
+      "clarificationsAnswered": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "correctAfterClarification": 0,
+      "macroF1": 1.0,
+      "repairRate": {
+        "numerator": 0,
+        "denominator": 24,
+        "value": 0.0
+      },
+      "ledgerCostUSD": 1.140129,
+      "ledgerCostPerCorrectUSD": 0.047505374999999996,
+      "cliInputTokens": 73678,
+      "cliOutputTokens": 7931,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "agent-context",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 34,
+      "strict": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "guarded": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "equalWidth": {
+        "numerator": 16,
+        "denominator": 27,
+        "value": 0.5925925925925926
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 34,
+        "value": 0.6470588235294118
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.6666666666666666,
+      "repairRate": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "ledgerCostUSD": 0.8957055,
+      "ledgerCostPerCorrectUSD": 0.04976141666666667,
+      "cliInputTokens": 132787,
+      "cliOutputTokens": 13554,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "agent-context",
+      "model": "gemini-4-neon",
+      "maxOutputTokens": 16384,
+      "questions": 34,
+      "strict": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "guarded": {
+        "numerator": 20,
+        "denominator": 27,
+        "value": 0.7407407407407407
+      },
+      "equalWidth": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 24,
+        "denominator": 34,
+        "value": 0.7058823529411765
+      },
+      "refusalAccuracy": {
+        "numerator": 2,
+        "denominator": 4,
+        "value": 0.5
+      },
+      "clarificationPrecision": {
+        "numerator": 2,
+        "denominator": 5,
+        "value": 0.4
+      },
+      "clarificationsAnswered": {
+        "numerator": 3,
+        "denominator": 27,
+        "value": 0.1111111111111111
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.7724867724867724,
+      "repairRate": {
+        "numerator": 1,
+        "denominator": 27,
+        "value": 0.037037037037037035
+      },
+      "ledgerCostUSD": 3.181548,
+      "ledgerCostPerCorrectUSD": 0.15907739999999998,
+      "cliInputTokens": 111018,
+      "cliOutputTokens": 10868,
+      "failureStatuses": {
+        "provider_error": 2
+      },
+      "complete": true
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "provider": "gemini",
+      "pack": "agent-memory",
+      "model": "gemini-helium",
+      "maxOutputTokens": 16384,
+      "questions": 34,
+      "strict": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "guarded": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "equalWidth": {
+        "numerator": 18,
+        "denominator": 27,
+        "value": 0.6666666666666666
+      },
+      "endToEndSuccess": {
+        "numerator": 22,
+        "denominator": 34,
+        "value": 0.6470588235294118
+      },
+      "refusalAccuracy": {
+        "numerator": 3,
+        "denominator": 4,
+        "value": 0.75
+      },
+      "clarificationPrecision": {
+        "numerator": 1,
+        "denominator": 6,
+        "value": 0.16666666666666666
+      },
+      "clarificationsAnswered": {
+        "numerator": 4,
+        "denominator": 27,
+        "value": 0.14814814814814814
+      },
+      "correctAfterClarification": 2,
+      "macroF1": 0.7313345091122869,
+      "repairRate": {
+        "numerator": 6,
+        "denominator": 27,
+        "value": 0.2222222222222222
+      },
+      "ledgerCostUSD": 1.1979525,
+      "ledgerCostPerCorrectUSD": 0.06655291666666667,
+      "cliInputTokens": 164555,
+      "cliOutputTokens": 16220,
+      "failureStatuses": {},
+      "complete": true
+    }
+  ],
+  "deferred": [
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "pack": "agent-memory",
+      "model": "gemini-4-neon",
+      "reason": "budget"
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "pack": "demo",
+      "model": "gemini-helium",
+      "reason": "budget"
+    },
+    {
+      "campaign": "ask-gemini-16k-packs",
+      "pack": "demo",
+      "model": "gemini-4-neon",
+      "reason": "budget"
+    }
+  ],
+  "cascadeAudit": {
+    "summary": "Zero live model fallbacks or escalations occurred in any Ask case across all three providers (2,874 cases verified via per-case usage.steps and proxy ledger.jsonl). The evaluator's derived cascade rows (e.g. gemini-helium > gemini-4-neon) are post-hoc offline simulations from per-model runs.",
+    "campaigns": {
+      "ask-anthropic-56-vs-55": {
+        "totalCases": 176,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {
+          "claude-sonnet-5-6|provider-unavailable|the model refused to answer": 1
+        }
+      },
+      "ask-anthropic-all-packs": {
+        "totalCases": 1024,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {}
+      },
+      "ask-openai-62-vs-61": {
+        "totalCases": 176,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {}
+      },
+      "ask-openai-all-packs": {
+        "totalCases": 1024,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {}
+      },
+      "ask-gemini-4": {
+        "totalCases": 88,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {
+          "gemini-helium|provider-unavailable|the answer does not match the schema: the answer is not a JSON object": 1,
+          "gemini-4-neon|provider-unavailable|the answer does not match the schema: the answer is not a JSON object": 14,
+          "gemini-4-neon|provider-unavailable|provider evaluation: no complete response within 60 s": 2
+        }
+      },
+      "ask-gemini-16k-packs": {
+        "totalCases": 386,
+        "liveEscalations": 0,
+        "multiModelCasesInSteps": 0,
+        "multiModelCasesInLedger": 0,
+        "stepModelMismatches": 0,
+        "errorBreakdown": {
+          "gemini-4-neon|provider-unavailable|provider evaluation: no complete response within 60 s": 8,
+          "gemini-4-neon|timeout|the deadline passed": 1
+        }
+      }
+    }
+  }
+}

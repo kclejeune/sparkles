@@ -1,0 +1,996 @@
+{
+  "schema": 1,
+  "kind": "paid GraphRAG evaluation",
+  "measurement": "Multi-model GraphRAG global answering evaluation on the demo organisation graph across OpenAI (GPT-6.2 Sol, GPT-6.1 Terra), Anthropic (Claude Opus 5.6), and Gemini (4 Helium, 4 Neon)",
+  "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+  "date": "2026-12-25",
+  "source": {
+    "binarySha256": "e50d361d3d1c5dd77c1eb3dbf495e76dcb3a267b175956fef55311c929f9a114",
+    "harnessCommit": "2f5906169506b52c0e8b7bd37a622c8d35887863",
+    "evalGraphragSha256": "584bd613a5d9b753cf3e21fd798fe4251fc6063be10a2e54d705e598d2d3083d",
+    "sweepLogSha256": "b81a3812dbadc3630bbdefa37b45fe1326abdaedbeb27a23786c01b36a2dafb6",
+    "dataset": "org (demo organisation graph, 30 generated global questions and 20 local classification questions)",
+    "generatedQuestions": {
+      "gen-org": {
+        "generatorModel": "claude-sonnet-5-6",
+        "questions": 30,
+        "questionsSha256": "6264fba1e8c0db373a2a1602a736bc9227881dd44c423cec2325ebb61c3e90f7",
+        "complete": true,
+        "nanodollars": 20666000,
+        "seconds": 12.04419121099636
+      },
+      "gen-mdc": {
+        "generatorModel": "claude-sonnet-5-6",
+        "questions": 30,
+        "questionsSha256": "c3a47da3f49bf3281ce09cf7723d7802fb5c0eaaa99ba3173beb685d8ef90191",
+        "complete": true,
+        "nanodollars": 35082000,
+        "seconds": 14.357130257994868
+      }
+    }
+  },
+  "settings": {
+    "effort": "medium",
+    "contextTokens": 128000,
+    "askDeadlineSecs": 300,
+    "localQuestions": 20,
+    "maxOutputTokens": {
+      "anthropic": 4096,
+      "openai": 4096,
+      "gemini": 16384
+    },
+    "providerCapUSD": 15.0
+  },
+  "providerLedgers": {
+    "openai": {
+      "capNanodollars": 15000000000,
+      "settledNanodollars": 7456874200,
+      "unresolvedBoundNanodollars": 0,
+      "requestsSettled": 1471,
+      "requestsOk": 1469,
+      "requestsUnsettled": 0,
+      "sha256": "897df4496c723b0d6e7e9a676838122ee0421f43753d7ada44a40ae07265a511"
+    },
+    "anthropic": {
+      "capNanodollars": 15000000000,
+      "settledNanodollars": 14482495000,
+      "unresolvedBoundNanodollars": 0,
+      "requestsSettled": 670,
+      "requestsOk": 670,
+      "requestsUnsettled": 0,
+      "sha256": "9bf9ed8c7ad853d521b58dc3f45bfb14473107486ad2d07d0bae42756ebe112a"
+    },
+    "gemini": {
+      "capNanodollars": 15000000000,
+      "settledNanodollars": 7309864500,
+      "unresolvedBoundNanodollars": 0,
+      "requestsSettled": 295,
+      "requestsOk": 295,
+      "requestsUnsettled": 0,
+      "sha256": "34ea2a5d79a251cc626bcccf53829ed7556a2bc022dd5ea5d87c7ef22dfb836b"
+    }
+  },
+  "runs": [
+    {
+      "run": "openai-sol-org",
+      "dataset": "org",
+      "status": "complete",
+      "models": {
+        "buildModel": "gpt-6.2-sol",
+        "answerModel": "gpt-6.2-sol",
+        "judgeModel": "gpt-6.1-terra",
+        "generatorModel": "gpt-6.1-terra"
+      },
+      "costNanodollars": 4790360650,
+      "elapsedSeconds": 4124.451086492976,
+      "questions": 30,
+      "localQuestions": 20,
+      "winRates": {
+        "local vs text": {
+          "comprehensiveness": {
+            "mean": 0.31666666666666665,
+            "low": 0.15,
+            "high": 0.48333333333333334,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.26666666666666666,
+            "low": 0.11666666666666667,
+            "high": 0.4166666666666667,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.31666666666666665,
+            "low": 0.15,
+            "high": 0.48333333333333334,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.3333333333333333,
+            "low": 0.16666666666666666,
+            "high": 0.5,
+            "n": 30
+          }
+        },
+        "local vs global-coarse": {
+          "comprehensiveness": {
+            "mean": 0.2833333333333333,
+            "low": 0.13333333333333333,
+            "high": 0.43333333333333335,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.125,
+            "low": 0.03333333333333333,
+            "high": 0.24166666666666667,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.23333333333333334,
+            "low": 0.1,
+            "high": 0.38333333333333336,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.31666666666666665,
+            "low": 0.15833333333333333,
+            "high": 0.475,
+            "n": 30
+          }
+        },
+        "local vs global-fine": {
+          "comprehensiveness": {
+            "mean": 0.15,
+            "low": 0.03333333333333333,
+            "high": 0.2833333333333333,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.14166666666666666,
+            "low": 0.03333333333333333,
+            "high": 0.26666666666666666,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.16666666666666666,
+            "low": 0.03333333333333333,
+            "high": 0.3,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.31666666666666665,
+            "low": 0.16666666666666666,
+            "high": 0.475,
+            "n": 30
+          }
+        },
+        "text vs global-coarse": {
+          "comprehensiveness": {
+            "mean": 0.1,
+            "low": 0.0,
+            "high": 0.23333333333333334,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.11666666666666667,
+            "low": 0.03333333333333333,
+            "high": 0.23333333333333334,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.13333333333333333,
+            "low": 0.03333333333333333,
+            "high": 0.26666666666666666,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.21666666666666667,
+            "low": 0.08333333333333333,
+            "high": 0.36666666666666664,
+            "n": 30
+          }
+        },
+        "text vs global-fine": {
+          "comprehensiveness": {
+            "mean": 0.075,
+            "low": 0.0,
+            "high": 0.16666666666666666,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.08333333333333333,
+            "low": 0.0,
+            "high": 0.2,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.1,
+            "low": 0.016666666666666666,
+            "high": 0.2,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.175,
+            "low": 0.058333333333333334,
+            "high": 0.3,
+            "n": 30
+          }
+        },
+        "global-coarse vs global-fine": {
+          "comprehensiveness": {
+            "mean": 0.225,
+            "low": 0.10833333333333334,
+            "high": 0.35833333333333334,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.43333333333333335,
+            "low": 0.30833333333333335,
+            "high": 0.575,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.3416666666666667,
+            "low": 0.2,
+            "high": 0.49166666666666664,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.3333333333333333,
+            "low": 0.20833333333333334,
+            "high": 0.4666666666666667,
+            "n": 30
+          }
+        }
+      },
+      "orderConsistency": {
+        "consistent": 655,
+        "total": 720
+      },
+      "classification": {
+        "byScope": {
+          "local": {
+            "precision": 0.9523809523809523,
+            "recall": 1.0
+          },
+          "global": {
+            "precision": 1.0,
+            "recall": 0.9666666666666667
+          }
+        },
+        "globalAsGlobal": 29,
+        "globalQuestions": 30,
+        "localAsLocal": 20,
+        "localQuestions": 20,
+        "unclassified": 0
+      },
+      "citations": {
+        "global-coarse": {
+          "claims": 151,
+          "yes": 95,
+          "partly": 53,
+          "no": 3,
+          "valid": 95,
+          "totalClaims": 151,
+          "claimSupportRate": 0.6291390728476821,
+          "globalAnswers": 30,
+          "crossCommunityAnswers": 28,
+          "crossCommunityCoverage": 0.9333333333333333,
+          "answersWithIncompleteJudgement": 0,
+          "citedFacts": 4359,
+          "citedFactsFound": 4359
+        },
+        "global-fine": {
+          "claims": 159,
+          "yes": 108,
+          "partly": 49,
+          "no": 2,
+          "valid": 108,
+          "totalClaims": 159,
+          "claimSupportRate": 0.6792452830188679,
+          "globalAnswers": 30,
+          "crossCommunityAnswers": 29,
+          "crossCommunityCoverage": 0.9666666666666667,
+          "answersWithIncompleteJudgement": 0,
+          "citedFacts": 4995,
+          "citedFactsFound": 4995
+        }
+      },
+      "answeredGlobally": {
+        "global-coarse": 30,
+        "global-fine": 30
+      },
+      "levelsUsed": {
+        "global-coarse": [
+          0
+        ],
+        "global-fine": [
+          2
+        ]
+      },
+      "latencySeconds": {
+        "local": {
+          "median": 9.669349028437864,
+          "p95": 17.47551861195825
+        },
+        "text": {
+          "median": 2.6034852314624004,
+          "p95": 4.656819720985368
+        },
+        "global-coarse": {
+          "median": 13.471455143473577,
+          "p95": 17.576673578936607
+        },
+        "global-fine": {
+          "median": 17.534138992021326,
+          "p95": 24.11112018302083
+        }
+      },
+      "builds": {
+        "demo-fine.db": {
+          "levels": 3,
+          "detail": {
+            "commits": [
+              3,
+              4,
+              5
+            ],
+            "communities": 46,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 46,
+            "sourceCommit": 2,
+            "tokens": 135017,
+            "written": 46
+          },
+          "estimate": null,
+          "seconds": 316.9459007229889
+        },
+        "demo-coarse.db": {
+          "levels": 0,
+          "detail": {
+            "commits": [
+              3
+            ],
+            "communities": 7,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 7,
+            "sourceCommit": 2,
+            "tokens": 65899,
+            "written": 7
+          },
+          "estimate": null,
+          "seconds": 64.99047488707583
+        }
+      },
+      "resultSha256": "78212f36ca1c18cda094489640a373214e84abdc282d09eee14d16fbe7d77642",
+      "answersSha256": "5d9bdef9cd0d8b2b859efc93a10a1ce470ec973ad431b2d237f4d8afbd05862a",
+      "verdictsSha256": "a39a04ab58f004c8f6fce03d6f76a3041f76db19f58f24d9d873524318d3e3a2"
+    },
+    {
+      "run": "openai-terra-org",
+      "dataset": "org",
+      "status": "partial_verdicts_complete",
+      "stoppedReason": "Timed out (120 s) with provider-unavailable during auto scope classification on classify:g511 after all builds, 120 answers, and 360 pairwise verdicts finished; the outstanding $0.0836 request bound later settled at $0 with failure:gaierror.",
+      "models": {
+        "buildModel": "gpt-6.1-terra",
+        "answerModel": "gpt-6.1-terra",
+        "judgeModel": "gpt-6.2-sol",
+        "generatorModel": "gpt-6.2-sol"
+      },
+      "incrementalSettledNanodollars": 2665509550,
+      "unresolvedBoundNanodollars": 83575000,
+      "builds": {
+        "demo-fine.db": {
+          "returncode": 0,
+          "seconds": 320.84835128707346,
+          "detail": {
+            "commits": [
+              3,
+              4,
+              5
+            ],
+            "communities": 46,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 46,
+            "sourceCommit": 2,
+            "tokens": 133620,
+            "written": 46
+          }
+        },
+        "demo-coarse.db": {
+          "returncode": 0,
+          "seconds": 68.09920225304086,
+          "detail": {
+            "commits": [
+              3
+            ],
+            "communities": 7,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 7,
+            "sourceCommit": 2,
+            "tokens": 66020,
+            "written": 7
+          }
+        }
+      },
+      "answers": {
+        "questions": 30,
+        "answersSha256": "aeb8d18655b6f7f8b3160976ba64eb64c6c5a501baa55e28d5d14878163645d0",
+        "latencySeconds": {
+          "global-coarse": {
+            "median": 12.115767170034815,
+            "p95": 16.965418827021495,
+            "n": 30
+          },
+          "global-fine": {
+            "median": 13.728085981449112,
+            "p95": 21.366339119966142,
+            "n": 30
+          },
+          "local": {
+            "median": 15.395396034466103,
+            "p95": 26.292310905992053,
+            "n": 30
+          },
+          "text": {
+            "median": 3.7101709145354107,
+            "p95": 5.934132405091077,
+            "n": 30
+          }
+        },
+        "outcomes": {
+          "local": {
+            "answered": 12,
+            "clarify": 9,
+            "unanswerable": 9
+          },
+          "text": {
+            "answered": 30
+          },
+          "global-coarse": {
+            "answered": 30
+          },
+          "global-fine": {
+            "answered": 30
+          }
+        }
+      },
+      "verdicts": {
+        "verdictCount": 360,
+        "verdictsSha256": "69addae9c565ffab0217c0ba1dbe750018cb46e8b36760b12abd5a197742e5ae",
+        "orderConsistency": {
+          "consistent": 670,
+          "total": 720
+        },
+        "winRates": {
+          "local vs text": {
+            "comprehensiveness": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.31666666666666665,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            }
+          },
+          "local vs global-coarse": {
+            "comprehensiveness": {
+              "mean": 0.3333333333333333,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.125,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.26666666666666666,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            }
+          },
+          "local vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.21666666666666667,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.06666666666666667,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.2,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            }
+          },
+          "text vs global-coarse": {
+            "comprehensiveness": {
+              "mean": 0.13333333333333333,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.11666666666666667,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.21666666666666667,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.325,
+              "n": 30
+            }
+          },
+          "text vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.08333333333333333,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.1,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.11666666666666667,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.19166666666666668,
+              "n": 30
+            }
+          },
+          "global-coarse vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.3333333333333333,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.36666666666666664,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.35,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.375,
+              "n": 30
+            }
+          }
+        }
+      }
+    },
+    {
+      "run": "anthropic-opus-org",
+      "dataset": "org",
+      "status": "partial_verdicts_complete",
+      "stoppedReason": "Anthropic $15.00 provider cost cap refused a request during auto scope classification at auto-g322 after all builds, 120 answers, and 360 pairwise verdicts finished.",
+      "models": {
+        "buildModel": "claude-opus-5-6",
+        "answerModel": "claude-opus-5-6",
+        "judgeModel": "claude-sonnet-5-6",
+        "generatorModel": "claude-sonnet-5-6"
+      },
+      "costNanodollars": 14419803000,
+      "elapsedSeconds": 3659.86098975793,
+      "builds": {
+        "demo-fine.db": {
+          "returncode": 0,
+          "seconds": 340.373548055999,
+          "detail": {
+            "commits": [
+              3,
+              4,
+              5
+            ],
+            "communities": 46,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 46,
+            "sourceCommit": 2,
+            "tokens": 204630,
+            "written": 46
+          }
+        },
+        "demo-coarse.db": {
+          "returncode": 0,
+          "seconds": 94.5561393960379,
+          "detail": {
+            "commits": [
+              3
+            ],
+            "communities": 7,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 7,
+            "sourceCommit": 2,
+            "tokens": 120229,
+            "written": 7
+          }
+        }
+      },
+      "answers": {
+        "questions": 30,
+        "answersSha256": "9b6252b44e9e03a9f0a52cf9615c84f5a73ba122a502532745b23d8f7bf1fd41",
+        "latencySeconds": {
+          "global-coarse": {
+            "median": 18.494413006526884,
+            "p95": 23.23203207203187,
+            "n": 30
+          },
+          "global-fine": {
+            "median": 25.03991211549146,
+            "p95": 36.860938466037624,
+            "n": 30
+          },
+          "local": {
+            "median": 11.41728925704956,
+            "p95": 19.67578907799907,
+            "n": 30
+          },
+          "text": {
+            "median": 3.7468696025316603,
+            "p95": 8.72934333293233,
+            "n": 30
+          }
+        },
+        "outcomes": {
+          "local": {
+            "clarify": 13,
+            "answered": 15,
+            "unanswerable": 2
+          },
+          "text": {
+            "answered": 30
+          },
+          "global-coarse": {
+            "answered": 30
+          },
+          "global-fine": {
+            "answered": 30
+          }
+        }
+      },
+      "verdicts": {
+        "verdictCount": 360,
+        "verdictsSha256": "90139772e7b9275d8c605dc677b285752d95c7fb33c32b33fd1cf47bc9be12ea",
+        "orderConsistency": {
+          "consistent": 654,
+          "total": 720
+        },
+        "winRates": {
+          "local vs text": {
+            "comprehensiveness": {
+              "mean": 0.4,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.3,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.43333333333333335,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.525,
+              "n": 30
+            }
+          },
+          "local vs global-coarse": {
+            "comprehensiveness": {
+              "mean": 0.1,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.016666666666666666,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.175,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.425,
+              "n": 30
+            }
+          },
+          "local vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.06666666666666667,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.03333333333333333,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.08333333333333333,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.3416666666666667,
+              "n": 30
+            }
+          },
+          "text vs global-coarse": {
+            "comprehensiveness": {
+              "mean": 0.03333333333333333,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.05,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.03333333333333333,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.11666666666666667,
+              "n": 30
+            }
+          },
+          "text vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.05,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.03333333333333333,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.03333333333333333,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.08333333333333333,
+              "n": 30
+            }
+          },
+          "global-coarse vs global-fine": {
+            "comprehensiveness": {
+              "mean": 0.25833333333333336,
+              "n": 30
+            },
+            "diversity": {
+              "mean": 0.4083333333333333,
+              "n": 30
+            },
+            "empowerment": {
+              "mean": 0.25,
+              "n": 30
+            },
+            "directness": {
+              "mean": 0.3333333333333333,
+              "n": 30
+            }
+          }
+        }
+      }
+    },
+    {
+      "run": "gemini-helium-org",
+      "dataset": "org",
+      "status": "partial_answers_complete",
+      "stoppedReason": "Completed both community-summary builds and all 120 answers across four modes, then stopped on the first pairwise judge call (judge:g111) after gemini-4-neon returned HTTP 200 with completion_tokens=0 on all three attempts.",
+      "models": {
+        "buildModel": "gemini-helium",
+        "answerModel": "gemini-helium",
+        "judgeModel": "gemini-4-neon",
+        "generatorModel": "gemini-4-neon"
+      },
+      "builds": {
+        "demo-fine.db": {
+          "returncode": 0,
+          "seconds": 517.5552954541054,
+          "detail": {
+            "commits": [
+              3,
+              4,
+              5
+            ],
+            "communities": 46,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 46,
+            "sourceCommit": 2,
+            "tokens": 176785,
+            "written": 46
+          }
+        },
+        "demo-coarse.db": {
+          "returncode": 0,
+          "seconds": 112.2901316479547,
+          "detail": {
+            "commits": [
+              3
+            ],
+            "communities": 7,
+            "failed": 0,
+            "kept": 0,
+            "mode": "build",
+            "pending": 0,
+            "requests": 7,
+            "sourceCommit": 2,
+            "tokens": 71339,
+            "written": 7
+          }
+        }
+      },
+      "answers": {
+        "questions": 30,
+        "answersSha256": "7a1492d5ed19bb66963a5bf014a370f55caac56a2a56b3bf432b129018147735",
+        "latencySeconds": {
+          "global-coarse": {
+            "median": 18.94136936904397,
+            "p95": 28.842598431976512,
+            "n": 30
+          },
+          "global-fine": {
+            "median": 23.38586630404461,
+            "p95": 34.7761782950256,
+            "n": 30
+          },
+          "local": {
+            "median": 13.54015024198452,
+            "p95": 20.61935952596832,
+            "n": 30
+          },
+          "text": {
+            "median": 4.135816578986123,
+            "p95": 6.930148831917904,
+            "n": 30
+          }
+        },
+        "outcomes": {
+          "local": {
+            "answered": 22,
+            "unanswerable": 5,
+            "clarify": 3
+          },
+          "text": {
+            "answered": 30
+          },
+          "global-coarse": {
+            "answered": 30
+          },
+          "global-fine": {
+            "answered": 30
+          }
+        }
+      }
+    },
+    {
+      "run": "gemini-neon-org",
+      "dataset": "org",
+      "status": "failed_build_timeout",
+      "stoppedReason": "The demo-fine.db community-summary build did not finish within the 600 s child timeout (terminated with SIGTERM).",
+      "models": {
+        "buildModel": "gemini-4-neon",
+        "answerModel": "gemini-4-neon",
+        "judgeModel": "gemini-helium",
+        "generatorModel": "gemini-helium"
+      },
+      "builds": {
+        "demo-fine.db": {
+          "returncode": -15,
+          "seconds": 600.0357001769589,
+          "detail": null
+        }
+      }
+    }
+  ],
+  "deferred": [
+    {
+      "run": "anthropic-sonnet-org",
+      "dataset": "org",
+      "models": {
+        "buildModel": "claude-sonnet-5-6",
+        "answerModel": "claude-sonnet-5-6",
+        "judgeModel": "claude-opus-5-6",
+        "generatorModel": "claude-opus-5-6"
+      },
+      "stopped": "anthropic evaluate: projected 6954000000 passes the 520481000 left"
+    },
+    {
+      "run": "anthropic-opus-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "claude-opus-5-6",
+        "answerModel": "claude-opus-5-6",
+        "judgeModel": "claude-sonnet-5-6",
+        "generatorModel": "claude-sonnet-5-6"
+      },
+      "stopped": "anthropic evaluate: projected 8610000000 passes the 518993000 left"
+    },
+    {
+      "run": "anthropic-sonnet-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "claude-sonnet-5-6",
+        "answerModel": "claude-sonnet-5-6",
+        "judgeModel": "claude-opus-5-6",
+        "generatorModel": "claude-opus-5-6"
+      },
+      "stopped": "anthropic evaluate: projected 8610000000 passes the 517505000 left"
+    },
+    {
+      "run": "openai-sol-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "gpt-6.2-sol",
+        "answerModel": "gpt-6.2-sol",
+        "judgeModel": "gpt-6.1-terra",
+        "generatorModel": "gpt-6.1-terra"
+      },
+      "stopped": "openai evaluate: projected 8610000000 passes the 7543473800 left"
+    },
+    {
+      "run": "openai-terra-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "gpt-6.1-terra",
+        "answerModel": "gpt-6.1-terra",
+        "judgeModel": "gpt-6.2-sol",
+        "generatorModel": "gpt-6.2-sol"
+      },
+      "stopped": "openai evaluate: projected 8610000000 passes the 7543125800 left"
+    },
+    {
+      "run": "gemini-neon-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "gemini-4-neon",
+        "answerModel": "gemini-4-neon",
+        "judgeModel": "gemini-helium",
+        "generatorModel": "gemini-helium"
+      },
+      "stopped": "gemini evaluate: projected 8610000000 passes the 7695523500 left"
+    },
+    {
+      "run": "gemini-helium-mdc",
+      "dataset": "multi-domain-combined",
+      "models": {
+        "buildModel": "gemini-helium",
+        "answerModel": "gemini-helium",
+        "judgeModel": "gemini-4-neon",
+        "generatorModel": "gemini-4-neon"
+      },
+      "stopped": "gemini evaluate: projected 8610000000 passes the 7690135500 left"
+    }
+  ]
+}
