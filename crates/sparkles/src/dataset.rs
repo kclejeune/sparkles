@@ -2525,13 +2525,12 @@ impl GraphView<'_> {
         self.ds.remove(t.as_ref().in_graph(g.as_ref()))
     }
 
-    /// Remove every triple of the graph.
+    /// Remove every triple of the graph. The union graph is read-only, so it is refused.
     pub fn clear(&self) -> Result<u64> {
         let target = match &self.graph {
             GraphSel::Default => "DEFAULT".to_string(),
             GraphSel::Named(n) => format!("GRAPH <{}>", n.as_str()),
-            GraphSel::Union => "NAMED".to_string(),
-            GraphSel::Any => "ALL".to_string(),
+            GraphSel::Union | GraphSel::Any => return self.graph_name().map(|_| 0),
             GraphSel::Blank(_) => return Err(Error::unsupported("clearing a blank-node graph")),
         };
         Ok(self.ds.update(&format!("CLEAR SILENT {target}"))?.deleted)

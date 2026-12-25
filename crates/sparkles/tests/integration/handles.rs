@@ -805,6 +805,23 @@ fn graphql_drafts_installs_and_runs() {
 }
 
 #[test]
+fn clearing_the_union_graph_is_refused() {
+    let (_dir, ds) = persistent();
+    for g in ["http://ex.org/g1", "http://ex.org/g2"] {
+        ds.load_str_into(DATA, RdfFormat::Turtle, g).unwrap();
+    }
+    let e = ds.union_graph().clear().unwrap_err();
+    assert!(e.to_string().contains("read-only"), "{e}");
+    assert_eq!(ds.len(), 6);
+    assert_eq!(
+        ds.named_graph("http://ex.org/g1").unwrap().clear().unwrap(),
+        2
+    );
+    assert_eq!(ds.default_graph().clear().unwrap(), 2);
+    assert_eq!(ds.len(), 2);
+}
+
+#[test]
 fn first_load_distinct_counts_survive_reopen_and_compaction() {
     let (dir, ds) = persistent();
     drop(ds);
