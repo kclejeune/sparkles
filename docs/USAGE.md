@@ -1533,6 +1533,7 @@ sparkles git verify     --dir tree/           # stream-verify manifest, layout, 
 sparkles git export     --loc db --out repo/  # export branch history to Git (--branch, --git-branch, --mode commits|squash)
 sparkles backup  --loc db --out backups/      # zstd; --compress gzip --level 9, --threads 8
 sparkles clone   --loc db --to sandbox        # independent copy with a new dataset ID
+sparkles clone   --loc db --to fork --jobs copy  # with its job records, unfinished work paused
 sparkles clone   --loc db --to part --graph default --graph 'http://ex.org/g/*'
 ```
 
@@ -3796,7 +3797,10 @@ the next slot and skipped count.
 
 A restored backup holds runs, deliveries and schedules for dataset administrators
 to review before resuming them. A clone accepts new work under the copied registered
-definitions and starts with no scheduled occurrences or deliveries.
+definitions and starts with no scheduled occurrences or deliveries. With `--jobs copy`,
+or `jobs=copy` over HTTP, a clone also receives the runs, deliveries and recurring jobs
+under new identities, and holds the unfinished ones for review as a restore does
+([job records in a clone](API.md#job-records-in-a-clone)).
 
 ### Maintained analyses
 
@@ -8758,7 +8762,8 @@ ds.clone_to("copy-db", at="snapshot:before-cleanup")
 A past state is readable while a snapshot or the retention window holds it. Reading one
 that is gone raises `NotFoundError`. An in-memory dataset keeps the states its snapshots
 and window hold. `clone_to` writes a new database directory with its own dataset id and
-selects graphs with `graphs=["default", "http://ex.org/graph"]`.
+selects graphs with `graphs=["default", "http://ex.org/graph"]`. `jobs="copy"` copies the
+[job records](API.md#job-records-in-a-clone) with their unfinished work paused.
 
 ### Search indexes and write-time validation
 

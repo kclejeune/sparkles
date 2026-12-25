@@ -72,6 +72,7 @@ reasoning status. Both also need the operator to pick a moment when nobody write
 | Reasoning status (`reasoning.json`) | with `inferences=copy` | The profile and inferred count are copied. `at` keeps the source's time. The freshness position is rebased (§4.4). |
 | WAL, older generations, delta vocabulary, `sparkles.lock` | no | The destination starts clean. |
 | Query result cache, block cache | no | They live in memory only. |
+| Job records ([C26](C26-durable-jobs-and-delivery.md#73-backup-restore-and-clone)) | with `jobs=copy` | They get new identities and their unfinished work is paused. The default is an empty ledger. |
 | Registry entry, tasks | new entry for the destination only | |
 | Commit history and dataset id ([CI](CI-commit-identity.md)) | no | The destination gets a **new** dataset id and a root commit `seq 0` (CI kind `create`). The source's id and `seq` survive only as `forkedFrom` in `origin.json`. |
 | Future: text / vector indexes ([F03](F03-full-text-search/README.md), [F04](F04-vector-search.md)) | no | The clone should copy their *configuration* and rebuild the indexes in the destination. Those specs decide. |

@@ -2077,6 +2077,7 @@ original. Parameters come from the query string, a form body or a JSON body:
 | `inferences` | no, default `copy` | `copy` copies the inferred graph and the reasoning status. `drop` copies neither. |
 | `graph` | no, repeatable | Copies only the graphs named. A name is `default` (or `urn:x-arq:DefaultGraph`), a graph IRI, or an IRI pattern with `*`, as in a [graph grant](#graph-level-access-control). A JSON body gives them as an array, `"graphs": [...]`. |
 | `mode` | no, default `auto` | `auto` shares the source's index files when it can. `link` does the same with hard links. `rebuild` always rebuilds the index. |
+| `jobs` | no, default `drop` | `copy` copies the [job records](#job-records-in-a-clone) under new ids with their unfinished work paused. `drop` starts with an empty ledger. |
 | `at` | no, default the head | A past state to copy, with the selectors of [point-in-time reads](#point-in-time-reads-and-snapshots). Its commit becomes `forkedFrom.seq`. |
 
 The copy has every quad of every selected graph, including triple terms. It keeps the
@@ -2189,6 +2190,13 @@ type CloneDetail = {
   quads: number; graphs: number;
   bytes: number;                  // index bytes shared or written
   millis: number;
+  jobs?: {                        // with jobs=copy
+    runs: number;                 // every run copied
+    paused: number;               // those that had not ended
+    deliveries: number;
+    schedules: number;            // recurring jobs
+    skipped: number;              // analysis runs left out
+  };
 };
 ```
 
@@ -2196,8 +2204,9 @@ At most `sparkles serve --max-clones` clones run at once (default 2, `0` leaves 
 limit of `--max-tasks`). Clones also take the task slots of `--max-tasks` (see [Datasets](#datasets-admin)). A clone over the limit
 waits as `queued`, and other tasks still start in free slots. The errors are:
 
-* `400`: a missing or invalid `name`, or a bad `type`, `inferences`, `graph` or `mode`.
-* `403`: the server is read-only.
+* `400`: a missing or invalid `name`, or a bad `type`, `inferences`, `jobs`, `graph` or `mode`,
+  or `jobs=copy` with a selection that it does not admit.
+* `403`: the server is read-only, or `jobs=copy` without `admin` on the source.
 * `404`: the source is unknown.
 * `409`: `name` is registered, or another task is creating it, or
   `<data>/databases/{name}` exists without being a registered dataset. While the clone
@@ -2218,9 +2227,45 @@ type DatasetOrigin = {            // origin.json in the clone's directory
 ```
 
 `sparkles clone --loc SRC --to DST [--inferences copy|drop] [--at SEL] [--graph G]…
-[--mode auto|link|rebuild]` does the same offline. `DST` must not exist or must be empty.
-`SRC` must be a database that no server has open. A run that stops before it finishes
-leaves a `DST.clone-tmp-PID` directory, which the next run into `DST` removes.
+[--mode auto|link|rebuild] [--jobs copy|drop]` does the same offline. `DST` must not
+exist or must be empty. `SRC` must be a database that no server has open. A run that
+stops before it finishes leaves a `DST.clone-tmp-PID` directory, which the next run into
+`DST` removes.
+
+#### Job records in a clone
+
+With `jobs=copy`, the clone receives the source's runs, outbox deliveries and recurring
+jobs as they were at the copied commit. Every run, attempt, publication and delivery has a
+new id, so nothing in the clone shares an identity or a lease with the source, and no
+lease token of the source works there. Work that had not ended is paused, as it is after a
+[restore](#durable-jobs). `POST /$/jobs/{name}/recover` with an empty body reads the
+recovery of the clone, and with `{"resume": [run ids]}` it releases selected runs. Paused
+deliveries and recurring jobs are released through their own routes. The `reason` of a
+paused run names the run it was copied from. The source keeps its own work and leases.
+
+A resumed run repeats work that the source may also do, including external requests. A
+delivery that had not been resolved is marked `possibleDuplicate`, because the source may
+have sent it, and the clone would send it under a different webhook id that receivers
+cannot match to the first.
+
+The records are part of the head of the main branch. A request that combines `jobs=copy`
+with another `at` than `head`, with `graph`, with a branch as its source or with an
+archive transfer gets `400`. The caller needs `admin` on the source, since the records
+hold the payloads and principals of every submitter.
+
+Some records do not carry over. Runs of [maintained analyses](USAGE.md#maintained-analyses)
+belong to their principals and to commits that the clone does not hold, so they are left
+out and counted as `skipped`. The checkpoint of a published `classify` run is left out as
+well, because it names a commit of the source. A run that pins input commits keeps them.
+A pin of the copied commit becomes a pin of the clone's commit `0`, and resuming a run
+with any other pin gets `409`. Commit numbers of submissions and publications become `0`,
+the root commit that holds their results.
+
+Repeating a submission with its idempotency key returns the copied run. Ended runs that
+were copied stay in the ledger while the clone keeps its recovery record, as after a
+restore. The copied records count toward the memory limit of an in-memory clone and the
+disk limit of a persistent one. They take about as much memory again as the source's
+records while the clone is written.
 
 ## Ontology
 
@@ -17863,7 +17908,7 @@ the server finishes the pausing before it answers, so the operator decides on a 
 paused set with the next request. The recovery stays after its last paused run is
 resumed or cancelled, and a retry of a restored run creates its new run paused in the
 same set. A clone starts with an empty ledger and the source's registered job
-definitions.
+definitions, unless it is made with [`jobs=copy`](#job-records-in-a-clone).
 
 #### Application outbox
 

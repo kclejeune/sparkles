@@ -729,12 +729,38 @@ checkpoint, and the extra files a backup creation may add or replace never inclu
 `control.bin`. A restore that the current release refuses, such as a new-identity restore
 of a dataset with configuration history, stays refused.
 
-A clone is a new dataset whose copied `jobs.json` raises its reader to 9, and it starts
-with an empty control keyspace, an empty `control.bin` and an empty `control.log`. A
-clone of an activated store stays refused as it is now. A clone holds no run, lease or
-delivery identity of its source, so nothing in it can resume old work or reuse a
-delivery's deduplication identity. A later recovery feature may copy selected records
-into a clone under new identities with `origin` references.
+A clone is a new dataset whose copied `jobs.json` raises its reader to 9, and by default
+it starts with an empty control keyspace, an empty `control.bin` and an empty
+`control.log`. A clone holds no run, lease or delivery identity of its source, so nothing
+in it can resume old work or reuse a delivery's deduplication identity.
+
+A clone made with `jobs=copy` receives the source's records rewritten under identities of
+its own. The rewrite follows these rules.
+
+- The control state is captured under the writer lock that captures the snapshot, so the
+  records and the quads are one cut. The option is refused for a past state, a graph
+  selection, a branch and an archive transfer, which have no such cut.
+- The complete rewritten state is written as the clone's `control.bin` before `CURRENT`.
+  It keeps the source's sequence number and follows commit 0. A cancelled or failed clone
+  leaves nothing, and no reader ever sees an unpaused copy.
+- The new id of a run, attempt or publication derives from the clone's random dataset id
+  and the old id, so references are rewritten without a table of ids. A delivery's id
+  derives from its new publication as usual. Every attempt gets the verifier of a token
+  that was never issued, and an active attempt becomes interrupted.
+- A run that had not ended is `paused` under a recovery record in `awaiting-decision`,
+  which names the source dataset and commit. The rules above for a restored set apply to
+  it, including the retry of an ended run. Unresolved deliveries are paused as possible
+  duplicates, and recurring jobs are paused under a new revision.
+- Submission operations keep their idempotency keys under the clone's scope. Commit
+  numbers become 0. A pin of the captured commit becomes a pin of commit 0. The resume of
+  a copied run takes its source hold, and is refused when the clone does not hold a pinned
+  commit.
+- `analysis` runs are left out, since they are private to their principal and bound to
+  commits of the source. So is the checkpoint of a `classify` publication, which names
+  one. The source's epoch, recovery and origin entry stay behind.
+- The records keep their existing versions and shapes, so the clone needs the reader that
+  its records and settings need and no newer one. A record of an unknown family or version
+  refuses the clone.
 
 Restoring an old backup cannot recover evidence that a remote receiver accepted after
 that capture. The recovery interface calls out that uncertainty. A provider with an
@@ -763,7 +789,7 @@ the current implementation.
 | A7. Synchronization fails while publishing results and an event. | The response does not acknowledge success. Recovery sees one complete transaction outcome, and retries resolve by publication ID. |
 | A8. A receiver accepts an event and the sender stops before acknowledgement. | Recovery may resend the same event UUID. The test receiver demonstrates deduplication and the system reports possible duplicate effects. |
 | A9. A source or output grant is revoked. | The next claim, publication and delivery refuse that authority. Inspection and derived counts do not disclose hidden records. |
-| A10. A backup with a pending delivery is restored or cloned. | A restored delivery stays paused until explicit recovery, and a clone holds no ledger. Old lease tokens fail and no unsolicited send occurs. |
+| A10. A backup with a pending delivery is restored or cloned. | A restored delivery stays paused until explicit recovery. A clone holds no ledger, or with `jobs=copy` a paused copy under new identities. Old lease tokens fail and no unsolicited send occurs. |
 | A11. A queue profile is newer than the reader understands. | Mutation and dispatch refuse cleanly, leaving authoritative records unchanged. |
 | A12. A worker outputs an oversized or invalid batch. | Validation refuses business effects, checkpoint and outbox together. The run records a bounded diagnostic. |
 | A13. A scheduler misses many occurrences during downtime. | Coalescing creates one pending occurrence and records skipped slots within its bounds. |
@@ -955,7 +981,18 @@ and `POST /$/jobs/{ds}/recover` resume named paused runs for an administrator of
 dataset, and a request that finds the pausing unfinished is refused with
 `jobs-recovering` after the pausing ends. The recovery record stays after its last
 paused run leaves, so a retry of a restored run joins the paused set whenever it comes. A clone starts with an empty ledger and
-the source's settings, and item 936 covers copying records under new identities.
+the source's settings.
+
+`jobs=copy` copies the job records into a clone, as [§7.3](#73-backup-restore-and-clone)
+describes. `Store::clone_to` and `Store::clone_to_memory` capture the control state with
+the snapshot and hand it to a rewrite in `crates/sparkles/src/jobs/copy.rs` after the
+writer lock is released. The rewrite shares unchanged payloads with the source, checks the
+clone's cancellation and deadline every 256 records, and counts toward the memory limit of
+an in-memory clone. The option is on the HTTP route, `sparkles clone`, `sparkles dataset
+clone`, the OpenAPI description and its generated clients, and the Python binding. The
+library tests cover A10 for persistent and in-memory clones, deliveries, recurring jobs,
+pinned inputs, refusals and cancellation, and an HTTP test covers the route and the
+recovery of its clone.
 
 The core tests cover each crash row of §7.2 that the store owns. They stop at failpoints
 before and after the control log append, its synchronization, the publication of a
@@ -973,8 +1010,7 @@ which the control state is published after the snapshot.
 Several parts of the design wait for later items. The idle overhead of the control log
 and its checkpoints is verified under item 935. Current task records and the C21
 operator notification queue remain process-local. The `analysis` kind shipped under
-item 899 (`ec06c4577`), while the batch kind is item 900, clones that keep job records
-are item 936. The bindings shipped under item 901.
+item 899 (`ec06c4577`), while the batch kind is item 900. The bindings shipped under item 901.
 
 Items 902, 903 and 934 landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
 `crates/sparkles/src/jobs/index.rs` maintains a rebuildable in-memory dispatch index
@@ -1030,7 +1066,8 @@ readable with its original definition digests. Reader 12 gates profile 2 setting
 new records and is declared by captures that contain them. Reader 12 stores the
 configuration history requirement separately in `dataset.json`, so raising the
 reader preserves the proofs an activated or imported dataset requires. A clone with profile 2
-keeps the destination settings and starts with an empty outbox and schedule ledger.
+keeps the destination settings and starts with an empty outbox and schedule ledger
+unless it copies the job records.
 Item 339 covers Phase 2. Wave D12 (`ec06c4577`) closed item 899 by registering the
 `analysis` kind (`KIND_ANALYSIS`) over C26 with F22 unchanged-input and freshness checks
 under the writer, dataset reader 13 (`ANALYSIS_READER`), privacy-preserving redacted

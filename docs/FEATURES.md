@@ -84,7 +84,7 @@ query uses full-text search.
 | Task | What Sparkles provides |
 |---|---|
 | Isolate and review changes | [Branches](storage/versioning.md#branches-and-merges) hold proposed changes to data and schema. Compare the graphs, then merge. |
-| Copy a dataset | A [clone](API.md#clone) is an independent sandbox that keeps the source's write-time validation and stored queries. An [archive transfer](API.md#archive-transfer) copies a branch or commit to another server, and either side can cancel it. |
+| Copy a dataset | A [clone](API.md#clone) is an independent sandbox that keeps the source's write-time validation and stored queries, and its [job records](API.md#job-records-in-a-clone) on request. An [archive transfer](API.md#archive-transfer) copies a branch or commit to another server, and either side can cancel it. |
 | Follow changes | The [change feed and history queries](storage/versioning.md#diffs-change-feeds-and-history-queries) report what each commit added and removed. |
 | Work with Git | [Git sync](storage/versioning.md#git-serialization-and-export) exports a branch or imports a ref. Each dataset can use its own repository root, and signed webhooks can trigger a sync. |
 | Load and compact | The [storage guide](storage/README.md#storage-and-indexes) covers bulk loading and indexes. A load reports its [phase and predicted remaining time](API.md#load-progress). [Compaction](USAGE.md#automatic-compaction) runs in the background on a server and is opt-in for embedded stores. |
