@@ -21,6 +21,12 @@ use oxiri::IriRef;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
+/// The deepest nesting of shape expressions and bracketed triple expressions, the limit
+/// that the ShExR reader has too. The parser recurses once per level, as do the checker,
+/// the compiler, the writer and the code that frees a schema, and a stack overflow aborts
+/// the process.
+const MAX_NESTING: usize = 128;
+
 /// Parse a ShExC schema (see [`Schema::parse_shexc`]).
 pub fn parse(text: &str, base: Option<&str>) -> std::result::Result<Schema, ParseError> {
     parse_until(text, base, &|| Ok(()))
@@ -52,6 +58,7 @@ pub fn parse_until(
         base,
         prefixes: Vec::new(),
         nest: 0,
+        depth: 0,
     };
     p.schema()
 }
@@ -79,6 +86,9 @@ struct Parser<'a> {
     prefixes: PrefixMap,
     /// how many bracketed triple expressions enclose the current token
     nest: usize,
+    /// how many shape expressions and bracketed triple expressions are open, at most
+    /// [`MAX_NESTING`]
+    depth: usize,
 }
 
 type Result<T> = std::result::Result<T, ParseError>;
@@ -193,6 +203,18 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// Open one more nested expression at the current token.
+    fn enter(&mut self) -> Result<()> {
+        if self.depth >= MAX_NESTING {
+            return Err(self.error_tok(
+                self.peek(),
+                format!("schema expressions nested deeper than {MAX_NESTING} levels"),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     // ------------------------------------------------------------ schema ------
@@ -387,6 +409,13 @@ impl<'a> Parser<'a> {
     /// `shapeExpression` (outline: shapes and node constraints take annotations and
     /// semantic actions) or `inlineShapeExpression`.
     fn shape_expression(&mut self, inline: bool) -> Result<ShapeExpr> {
+        self.enter()?;
+        let expr = self.shape_or(inline)?;
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn shape_or(&mut self, inline: bool) -> Result<ShapeExpr> {
         let first = self.shape_and(inline)?;
         if !self.at_kw("OR") {
             return Ok(first);
@@ -1085,6 +1114,7 @@ impl<'a> Parser<'a> {
     /// modifiers go on the inner expression when it has room for them, otherwise the
     /// inner expression is wrapped in a one-element `EachOf`.
     fn bracketed(&mut self, id: Option<Label>) -> Result<TripleExpr> {
+        self.enter()?;
         self.bump();
         self.nest += 1;
         let inner = self.triple_expression()?;
@@ -1093,6 +1123,7 @@ impl<'a> Parser<'a> {
         }
         self.bump();
         self.nest -= 1;
+        self.depth -= 1;
         let card = self.cardinality()?;
         let annotations = self.annotations()?;
         let sem_acts = self.sem_acts()?;

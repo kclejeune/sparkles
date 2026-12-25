@@ -510,3 +510,61 @@ fn line_and_column() {
     assert_eq!(line_col("\u{feff}ab", 4), (1, 2));
     assert_eq!(line_col("", 0), (1, 1));
 }
+
+/// Schemas nesting `n` expressions in each construct the parser recurses through, with
+/// the innermost one written as a shape or a triple expression.
+fn nested(n: usize) -> [(&'static str, String); 4] {
+    let r = |s: &str, n: usize| s.repeat(n);
+    [
+        (
+            "shapes",
+            format!("<S> {}{{}}{}", r("{ <p> ", n - 1), r(" }", n - 1)),
+        ),
+        (
+            "parentheses",
+            format!("<S> {}{{}}{}", r("(", n - 1), r(")", n - 1)),
+        ),
+        (
+            "negations",
+            format!("<S> {}{{}}{}", r("NOT (", n - 1), r(")", n - 1)),
+        ),
+        (
+            "triple expressions",
+            format!("<S> {{ {}<p> .{} }}", r("(", n - 1), r(")", n - 1)),
+        ),
+    ]
+}
+
+/// A stack overflow aborts the process, so a schema from a request must be refused
+/// before it nests that deep. Request threads may have only 2 MiB.
+#[test]
+fn deep_nesting_is_an_error_and_not_a_stack_overflow() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            for (what, text) in nested(MAX_NESTING) {
+                let schema = parse(&text, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                // the passes over the parsed schema recurse as deep
+                let written = schema.to_shexc();
+                assert!(parse(&written, None).is_ok(), "{what}: {written}");
+                crate::compile(&schema, &crate::NoImports)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            for n in [MAX_NESTING + 1, 10_000, 200_000] {
+                for (what, text) in nested(n) {
+                    let e = parse(&text, None).expect_err(what);
+                    assert!(
+                        e.message.contains("nested deeper than 128 levels"),
+                        "{what}: {e}"
+                    );
+                    assert_eq!(e.line, 1, "{what}");
+                }
+            }
+            // the depth is of what encloses an expression, not of what came before it
+            let siblings = format!("<S> {{ {} }}", "<p> { <q> ( {} ) } ; ".repeat(1000));
+            parse(&siblings, None).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

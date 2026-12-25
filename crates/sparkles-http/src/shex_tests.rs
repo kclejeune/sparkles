@@ -1071,3 +1071,27 @@ async fn guard_schema_with_a_map_of_nodes() {
         r.text()
     );
 }
+
+/// Deep nesting is a 400. A stack overflow in the parser would abort the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deeply_nested_schema_is_a_400() {
+    let (_dir, app) = server();
+    let n = 100_000;
+    for schema in [
+        format!("<S> {}{{}}{}", "{ <p> ".repeat(n), " }".repeat(n)),
+        format!("<S> {}{{}}{}", "(".repeat(n), ")".repeat(n)),
+        format!("<S> {{ {}<p> .{} }}", "(".repeat(n), ")".repeat(n)),
+    ] {
+        let r = send(
+            &app,
+            post("/ds/shex?node=%3Chttp://ex.org/a%3E&shape=%3CS%3E", &schema),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+        assert!(
+            r.text().contains("nested deeper than 128 levels"),
+            "{}",
+            r.text()
+        );
+    }
+}
