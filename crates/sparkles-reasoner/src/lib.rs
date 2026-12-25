@@ -9889,7 +9889,7 @@ mod default_geometry_changes_tests {
         // below the full peak admits all row/shard/bitmap/defaults/cancel staging AND the
         // complete `rel_subj` run, then refuses specifically on `rel_obj` order indexing.
         let run_bytes = tier::run::Run::bytes_for(N);
-        let sort_bytes = tier::compact::sort_bytes(N);
+        let sort_bytes = tier::compact::sort_bytes(N, false);
         assert!(
             peak_delta > run_bytes * 2 + sort_bytes,
             "expected peak_delta ({peak_delta}) > 2 * run_bytes ({}) + sort_bytes ({sort_bytes})",

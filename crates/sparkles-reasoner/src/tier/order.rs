@@ -362,7 +362,8 @@ mod tests {
         let budget = crate::budget::Budget::unlimited();
         let mut m = Meter::new(&budget, false);
         let which = o.compaction(u32::MAX, true).unwrap();
-        let run = super::super::compact::merged(&o.runs()[which.clone()], &key, &|id| id >= 10);
+        let run =
+            super::super::compact::merged(&o.runs()[which.clone()], &key, false, &|id| id >= 10);
         o.replace(which, run);
         o.keep_ghosts(&[0, 1, 2, 3, 4], &key, &mut m).unwrap();
         assert_eq!(o.ghosts, [0, 1, 2, 3, 4]);

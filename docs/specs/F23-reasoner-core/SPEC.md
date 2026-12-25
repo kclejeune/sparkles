@@ -172,15 +172,22 @@ under [item 456](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-sc
 `crates/sparkles-reasoner/src/tier` holds the derived facts. A fact gets a dense `u32`
 id in the order of its first derivation, as the rows were numbered before, and its
 subject, object and the index of its predicate live in one row of 24 bytes by id, of
-which 4 are padding free for a later column, so the facts of one merge are an interval
+which 4 are padding free for a later column. A tier whose first batch is large and whose
+terms all fit 32 bits keeps rows of 12 bytes instead and turns to wide rows for good when a
+fact does not fit. By this numbering the facts of one merge are an interval
 of ids and the semi-naive ranges of the engine keep their meaning, and a hit in the
 triple index checks its fact with one cache line. Each
-predicate is a relation with its ids in ascending order, as its row list was before, and
+predicate is a relation with its ids in ascending order and
 two orders of its ids, by subject then id and by object then id. An order is a list of
 immutable sorted runs, and a run keeps a fence key every eight entries, so a probe with a
 bound subject or object searches the fence keys, which are few, and then the keys of at
-most eight facts. A merge sorts its ids into each order as `(key, id)` entries of 16
-bytes, by least significant digit over the digits in which the keys differ when the
+most eight facts. The ascending ids are segments. A batch of 1,024 or more consecutive ids
+of one predicate, such as the output of a closure operator, is an interval of 8 bytes, and
+a consecutive batch of the same predicate extends it. Other ids are lists of 4 bytes each.
+A merge whose facts all have one predicate reads their ids from that interval and does not
+group them. A merge sorts its ids into each order as `(key, id)` entries of 16
+bytes, or of 8 bytes when the rows are packed, since the 32 bits of a packed term order as
+the term does. It sorts by least significant digit over the digits in which the keys differ when the
 batch is large and the pool has at most three threads, and by a parallel comparison sort
 otherwise, and builds the run from the sorted entries. It appends one run per order and
 compacts the older runs first, from the newest back while the next older run is at most
@@ -189,8 +196,9 @@ of its facts dead is rebuilt without them. The engine sets a compaction floor at
 so a run the iteration reads is never merged with older ones, and a batch added between
 runs lowers the floor to its first id. Orders over the whole tier by subject and by
 object serve atoms with a variable predicate and are built on demand. A probe with a
-bound predicate alone reads the predicate's id list, and a count of a predicate's facts
-over an id range is a binary search in it. The triple index by hash stays, since the merge deduplicates its candidates through it and
+bound predicate alone reads the segments of the predicate's ids, and a count of a
+predicate's facts over an id range is a binary search over the segments and in the lists
+the range cuts. The triple index by hash stays, since the merge deduplicates its candidates through it and
 `position` finds a fact by its triple in one lookup. The explicit flags of a maintained
 closure are a bitmap of the tier beside the dead bitmap. `graph.rs` is a front over the
 tier with the same interface, and the candidates of a probe are pieces of runs or id
@@ -205,7 +213,11 @@ each key it compares. The second was chosen because the memory gate of the phase
 halving of the peak heap per derived fact and the candidate buffers, the term table and
 the operators' workspace take a share of that peak the tier does not control, so the
 smaller tier gives the gate room, and because the fence keys keep the indirect
-comparisons of a probe to about three dependent reads. Measuring the first layout
+comparisons of a probe to about three dependent reads. Packed rows and id intervals lower
+the second layout to 22 bytes per fact for a predicate whose facts come in long batches,
+and to 26 bytes for one whose ids are scattered. The first layout with terms of 32 bits
+would take 32 bytes with the same position table, or 28 with a table of one order's
+places alone, so its case is speed and not memory. Measuring the first layout
 against it is roadmap item 862, and a merge that deduplicates against the sorted orders
 without the triple index is item 863. The ids still start after the base tier's facts,
 so an input of more than `u32::MAX / 2` triples is still refused, and item 864 moves the

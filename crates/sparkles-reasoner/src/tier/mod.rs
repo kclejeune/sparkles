@@ -10,16 +10,18 @@
 //! one for most facts, since a row of 24 bytes straddles a 64-byte cache line in two of
 //! eight places. Each predicate is a
 //! relation with two orders of its ids, by subject then object and by object then
-//! subject, as sorted runs ([`order::Order`], [`run::Run`]), and a list of its ids in
-//! order. A probe with a bound predicate and subject searches the subject order, one with
-//! a bound object the object order, and one with a bound predicate alone reads the list,
-//! as it read the predicate's row list before.
+//! subject, as sorted runs ([`order::Order`], [`run::Run`]), and its ids in order, whose
+//! long intervals are kept as their ends ([`ids::IdList`]). A probe with a bound
+//! predicate and subject searches the subject order, one with a bound object the object
+//! order, and one with a bound predicate alone reads the ids.
 //! Orders over the whole tier by subject and by object serve atoms with a variable
 //! predicate and are built on demand.
 //!
-//! The row costs 24 bytes per fact, of which 4 are padding free for a later column, the
-//! predicate's list of ids 4 and the two orders 10, with their fence keys, so a fact costs
-//! 38 bytes in the tier, besides the graph's triple index that finds a fact by its triple.
+//! The row costs 24 bytes per fact, of which 4 are padding free for a later column, or 12
+//! when the subjects and objects fit 32 bits ([`rows`]). The predicate's ids cost at most 4
+//! and next to nothing for the interval a closure derives, and the two orders 10, with
+//! their fence keys. A packed fact of a closure thus costs 22 bytes in the tier and any
+//! fact at most 38, besides the graph's triple index that finds a fact by its triple.
 //! The rows, lists and tables of the previous tier cost about 135 bytes.
 //!
 //! Deletion marks a fact dead in a bitmap. A dead fact stays in the orders, which skip
@@ -27,6 +29,7 @@
 //! rebuilt. A second bitmap marks the facts that count as explicit.
 
 pub(crate) mod compact;
+pub(crate) mod ids;
 pub(crate) mod rows;
 use rows::Rows;
 pub(crate) mod join;
@@ -35,6 +38,8 @@ pub(crate) mod records;
 pub(crate) mod run;
 
 use crate::budget::{BudgetFailure, Held, Meter, table_bytes};
+use compact::Batch;
+use ids::IdList;
 use order::Order;
 use rayon::prelude::*;
 use run::Run;
@@ -124,6 +129,12 @@ impl<'a> Cands<'a> {
         }
     }
 
+    /// Add a piece of a relation's ids, all of which the range admits.
+    #[inline]
+    fn push_batch(&mut self, b: Batch<'a>) {
+        self.add(Part::of(b));
+    }
+
     /// Add a piece, pre-admitting any `SmallVec` heap spill into `held` before allocating
     /// and updating `charged` to the live spilled byte count.
     #[inline]
@@ -134,7 +145,28 @@ impl<'a> Cands<'a> {
         held: &mut Held,
         charged: &mut usize,
     ) -> Result<(), BudgetFailure> {
-        if ids.is_empty() {
+        self.try_add_charged(Part::Ids(ids, filtered), held, charged)
+    }
+
+    /// [`push_batch`](Self::push_batch), charged like
+    /// [`try_push_ids_charged`](Self::try_push_ids_charged).
+    #[inline]
+    fn try_push_batch_charged(
+        &mut self,
+        b: Batch<'a>,
+        held: &mut Held,
+        charged: &mut usize,
+    ) -> Result<(), BudgetFailure> {
+        self.try_add_charged(Part::of(b), held, charged)
+    }
+
+    fn try_add_charged(
+        &mut self,
+        p: Part<'a>,
+        held: &mut Held,
+        charged: &mut usize,
+    ) -> Result<(), BudgetFailure> {
+        if p.len() == 0 {
             return Ok(());
         }
         if self.parts.len() == self.parts.capacity() {
@@ -155,7 +187,7 @@ impl<'a> Cands<'a> {
                 *charged = actual;
             }
         }
-        self.parts.push(Part::Ids(ids, filtered));
+        self.parts.push(p);
         Ok(())
     }
 
@@ -408,6 +440,14 @@ impl<'a> CandsCursor<'a> {
 }
 
 impl<'a> Part<'a> {
+    /// A piece the range does not filter.
+    fn of(b: Batch<'a>) -> Part<'a> {
+        match b {
+            Batch::Range(lo, hi) => Part::Range(lo, hi),
+            Batch::Ids(ids) => Part::Ids(ids, false),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Part::Ids(s, _) => s.len(),
@@ -452,7 +492,7 @@ pub(crate) struct Rel {
     /// the ids, ascending, as the row list of a predicate was before the tier: a probe
     /// with the predicate alone reads them, and a count over an id range is a binary
     /// search in them
-    pub ids: Vec<u32>,
+    pub ids: IdList,
     /// by subject, then id
     pub subj: Order,
     /// by object, then id
@@ -469,32 +509,18 @@ pub(crate) struct Rel {
 
 impl Rel {
     /// Drop the dead ids from `ids`, noting the largest in
-    /// [`dropped_hi`](Self::dropped_hi) and the count in [`dropped`](Self::dropped).
-    fn retain_alive(&mut self, keep: impl Fn(u32) -> bool) {
+    /// [`dropped_hi`](Self::dropped_hi) and the count in [`dropped`](Self::dropped). The
+    /// ids left are `kept`, and the list gets room for `room` more when it is rebuilt
+    /// ([`IdList::retain`]), whose bytes the caller charges first.
+    fn retain_alive(&mut self, kept: usize, room: usize, keep: impl Fn(u32) -> bool) {
         let mut hi = self.dropped_hi;
         let mut dropped = self.dropped;
-        self.ids.retain(|&id| {
-            let alive = keep(id);
-            if !alive {
-                hi = hi.max(id + 1);
-                dropped += 1;
-            }
-            alive
+        self.ids.retain(kept, room, keep, |id| {
+            hi = hi.max(id + 1);
+            dropped += 1;
         });
         self.dropped_hi = hi;
         self.dropped = dropped;
-    }
-
-    /// The ids in `[lo, hi)`.
-    #[inline]
-    fn ids_in(&self, lo: u32, hi: u32) -> &[u32] {
-        let a = if lo == 0 {
-            0
-        } else {
-            self.ids.partition_point(|&id| id < lo)
-        };
-        let b = self.ids.partition_point(|&id| id < hi);
-        &self.ids[a..b.max(a)]
     }
 }
 
@@ -678,7 +704,7 @@ impl Tier {
                 let i = self.rels.len() as u32;
                 self.rels.push(Rel {
                     p: t[1],
-                    ids: Vec::new(),
+                    ids: IdList::default(),
                     subj: Order::default(),
                     obj: Order::default(),
                     dead: 0,
@@ -788,7 +814,7 @@ impl Tier {
     /// Calls `f` with each predicate of a fact from id `lo` on.
     pub fn predicates_since(&self, lo: u32, mut f: impl FnMut(u64)) {
         for r in &self.rels {
-            if r.ids.last().is_some_and(|&id| id >= lo) {
+            if r.ids.last().is_some_and(|id| id >= lo) {
                 f(r.p);
             }
         }
@@ -817,7 +843,7 @@ impl Tier {
             } else if r.dropped_hi > lo {
                 any_dropped = true;
             } else {
-                n += r.ids_in(lo, hi).len();
+                n += r.ids.count(lo, hi);
             }
         }
         if any_dropped {
@@ -838,7 +864,7 @@ impl Tier {
         if lo >= hi {
             return 0;
         }
-        self.rel(p).map_or(0, |r| r.ids_in(lo, hi).len())
+        self.rel(p).map_or(0, |r| r.ids.count(lo, hi))
     }
 
     /// Distinct subjects and objects of predicate `p`, upper bounds.
@@ -897,7 +923,9 @@ impl Tier {
             }
             (None, Some(p), None) => {
                 if let Some(r) = self.rel(p) {
-                    c.push_ids(r.ids_in(lo, hi), false);
+                    for b in r.ids.pieces(lo, hi) {
+                        c.push_batch(b);
+                    }
                 }
             }
             (Some(s), None, o) => match (&self.by_s, o, &self.by_o) {
@@ -948,12 +976,13 @@ impl Tier {
                     .try_probe_charged(o, lo, hi, &key_o, &mut c, held, &mut charged),
                 None => Ok(()),
             },
-            (None, Some(p), None) => {
-                if let Some(r) = self.rel(p) {
-                    c.push_ids(r.ids_in(lo, hi), false);
-                }
-                Ok(())
-            }
+            (None, Some(p), None) => match self.rel(p) {
+                Some(r) => r
+                    .ids
+                    .pieces(lo, hi)
+                    .try_for_each(|b| c.try_push_batch_charged(b, held, &mut charged)),
+                None => Ok(()),
+            },
             (Some(s), None, o) => match (&self.by_s, o, &self.by_o) {
                 (Some(m), _, _) => {
                     m.try_probe_charged(s, lo, hi, &key_s, &mut c, held, &mut charged)
@@ -991,7 +1020,7 @@ impl Tier {
         n += self
             .rels
             .iter()
-            .map(|r| r.ids.capacity() * size_of::<u32>() + r.subj.heap_bytes() + r.obj.heap_bytes())
+            .map(|r| r.ids.heap_bytes() + r.subj.heap_bytes() + r.obj.heap_bytes())
             .sum::<usize>();
         n += table_bytes(self.rel_of.capacity(), size_of::<(u64, u32)>());
         for o in [&self.by_s, &self.by_o].into_iter().flatten() {
@@ -1012,18 +1041,21 @@ impl Tier {
         let off = self.offset;
         let (rows, dead) = (&self.rows, &self.dead);
         let keep = |id: u32| alive_in(dead, (id - off) as usize);
-        // the ids, the sort's buffers and the run of the live ones, then the run's list;
-        // the dead facts are sorted too, so that their keys count as the merges would
-        // have counted them
-        m.add(n * size_of::<u32>() + compact::sort_bytes(n) + Run::bytes_for(live))?;
-        let ids: Vec<u32> = (off..off + n as u32).collect();
+        // the sort's buffers and the run of the live ids, then the run's list; the dead
+        // facts are sorted too, so that their keys count as the merges would have counted
+        // them
+        let narrow = rows.packed();
+        let scratch = compact::sort_bytes(n, narrow);
+        m.add(scratch + Run::bytes_for(live))?;
+        let ids = Batch::Range(off, off + n as u32);
         let (run, keys, ghosts) = if subjects {
-            compact::sorted_live(&ids, &|id: u32| rows.get((id - off) as usize).s, &keep, m)?
+            let key_s = |id: u32| rows.get((id - off) as usize).s;
+            compact::sorted_live(ids, &key_s, narrow, &keep, m)?
         } else {
-            compact::sorted_live(&ids, &|id: u32| rows.get((id - off) as usize).o, &keep, m)?
+            let key_o = |id: u32| rows.get((id - off) as usize).o;
+            compact::sorted_live(ids, &key_o, narrow, &keep, m)?
         };
-        drop(ids);
-        m.sub(n * size_of::<u32>() + compact::sort_bytes(n));
+        m.sub(scratch);
         let order = Order::built(run, keys, ghosts, m)?;
         if subjects {
             self.by_s = Some(order);
@@ -1044,18 +1076,24 @@ impl Tier {
         let off = self.offset;
         let floor = self.floor;
         let first = off + start as u32;
-        // the new ids grouped by relation: a counting sort
+        let whole = Batch::Range(first, first + n as u32);
         let nrels = self.rels.len();
+        // a batch of one relation, such as a closure, is an interval of ids and needs no
+        // grouping
+        let only = self.rows.get(start).ri;
+        let one = nrels == 1 || (start + 1..start + n).all(|i| self.rows.get(i).ri == only);
         // the grouped ids, the two counting arrays and the tasks' results
-        let scratch = n * size_of::<u32>()
-            + 2 * (nrels + 1) * size_of::<usize>()
-            + nrels * size_of::<Result<(usize, usize), BudgetFailure>>();
+        let mut scratch = nrels * size_of::<Result<(usize, usize), BudgetFailure>>();
+        if !one {
+            scratch += n * size_of::<u32>() + 2 * (nrels + 1) * size_of::<usize>();
+        }
         m.add(scratch)?;
-        let mut counts = vec![0usize; nrels + 1];
-        let grouped = if nrels == 1 {
-            counts[1] = n;
-            (first..first + n as u32).collect::<Vec<_>>()
+        // the new ids grouped by relation: a counting sort
+        let mut counts = Vec::new();
+        let grouped = if one {
+            Vec::new()
         } else {
+            counts = vec![0usize; nrels + 1];
             for i in start..self.rows.len() {
                 let r = self.rows.get(i);
                 counts[r.ri as usize + 1] += 1;
@@ -1086,44 +1124,60 @@ impl Tier {
         // within a run
         let key_s = move |id: u32| rows.get((id - off) as usize).s;
         let key_o = move |id: u32| rows.get((id - off) as usize).o;
+        let narrow = rows.packed();
         let (budget, strict) = (m.budget(), m.strict());
-        let grouped_ref = &grouped;
-        let counts = &counts;
+        let (grouped_ref, counts) = (&grouped, &counts);
+        let new_of = |ri: usize| {
+            if !one {
+                Batch::Ids(&grouped_ref[counts[ri]..counts[ri + 1]])
+            } else if ri == only as usize {
+                whole
+            } else {
+                Batch::Ids(&[])
+            }
+        };
         let t0 = std::time::Instant::now();
         // the bytes the task charged and the entries its compactions rewrote
         let task = |(ri, rel): (usize, &mut Rel)| -> Result<(usize, usize), BudgetFailure> {
             let mut meter = Meter::new(budget, strict);
-            let new = &grouped_ref[counts[ri]..counts[ri + 1]];
+            let new = new_of(ri);
             let mut rewrote = 0;
             if floor > 0 {
                 // a relation with a quarter of its facts dead is rebuilt without them
                 let all = rel.dead > 0 && rel.dead as usize * 4 >= rel.subj.len();
                 if all {
-                    rel.retain_alive(keep);
+                    let (mut kept, old) = (0, rel.ids.heap_bytes());
+                    if !rel.ids.is_flat() {
+                        kept = rel.ids.iter().filter(|&id| keep(id)).count();
+                    }
+                    let grow = rel.ids.retain_bytes(kept, 0);
+                    meter.add(grow)?;
+                    rel.retain_alive(kept, 0, keep);
+                    if grow > 0 {
+                        meter.sub(old);
+                    }
                 }
-                let (d, w) = compaction(&mut rel.subj, floor, all, &key_s, &keep, &mut meter)?;
+                let (d, w) =
+                    compaction(&mut rel.subj, floor, all, &key_s, narrow, &keep, &mut meter)?;
                 rewrote += w;
-                rewrote += compaction(&mut rel.obj, floor, all, &key_o, &keep, &mut meter)?.1;
+                rewrote +=
+                    compaction(&mut rel.obj, floor, all, &key_o, narrow, &keep, &mut meter)?.1;
                 rel.dead -= d as u32;
             }
             if !new.is_empty() {
-                // the ids, which ascend already, in a list that doubles
-                let (len, cap) = (rel.ids.len(), rel.ids.capacity());
-                if len + new.len() > cap {
-                    let grown = (cap * 2).max(len + new.len()).max(16);
-                    meter.add(grown * size_of::<u32>())?;
-                    rel.ids.reserve_exact(grown - len);
-                    meter.sub(cap * size_of::<u32>());
-                }
-                rel.ids.extend_from_slice(new);
-                let scratch = compact::sort_bytes(new.len());
+                // the ids, which ascend already
+                let (grow, old) = rel.ids.growth(new);
+                meter.add(grow)?;
+                rel.ids.append(new);
+                meter.sub(old);
+                let scratch = compact::sort_bytes(new.len(), narrow);
                 meter.add(scratch + 2 * Run::bytes_for(new.len()))?;
                 // the keys no fact of the relation has had are new
-                let (run, fresh) = compact::sorted(new, &key_s, rel.subj.is_new(), &|k| {
+                let (run, fresh) = compact::sorted(new, &key_s, narrow, rel.subj.is_new(), &|k| {
                     !rel.subj.holds(k, &key_s)
                 });
                 rel.subj.push_charged(run, fresh, &mut meter)?;
-                let (run, fresh) = compact::sorted(new, &key_o, rel.obj.is_new(), &|k| {
+                let (run, fresh) = compact::sorted(new, &key_o, narrow, rel.obj.is_new(), &|k| {
                     !rel.obj.holds(k, &key_o)
                 });
                 rel.obj.push_charged(run, fresh, &mut meter)?;
@@ -1153,38 +1207,35 @@ impl Tier {
             return Err(e);
         }
         let t_rels = std::time::Instant::now();
-        // the orders over the whole tier take the new facts as one run each; the new
-        // ids in order take the place of the grouped ones
+        // the orders over the whole tier take the new facts as one run each
         drop(grouped);
-        let all: Vec<u32> = if by_s.is_some() || by_o.is_some() {
-            (first..off + (start + n) as u32).collect()
-        } else {
-            Vec::new()
-        };
+        m.sub(scratch);
         for (order, subjects) in [(by_s, true), (by_o, false)] {
             let Some(order) = order else { continue };
             if floor > 0 {
-                let whole = order.dead > 0 && order.dead as usize * 4 >= order.len();
+                let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
                 let (d, w) = if subjects {
-                    compaction(order, floor, whole, &key_s, &keep, m)?
+                    compaction(order, floor, all, &key_s, narrow, &keep, m)?
                 } else {
-                    compaction(order, floor, whole, &key_o, &keep, m)?
+                    compaction(order, floor, all, &key_o, narrow, &keep, m)?
                 };
                 rewrote += w;
                 order.dead -= d as u32;
             }
-            let scratch = compact::sort_bytes(n);
+            let scratch = compact::sort_bytes(n, narrow);
             m.add(scratch + Run::bytes_for(n))?;
             let (run, fresh) = if subjects {
-                compact::sorted(&all, &key_s, order.is_new(), &|k| !order.holds(k, &key_s))
+                compact::sorted(whole, &key_s, narrow, order.is_new(), &|k| {
+                    !order.holds(k, &key_s)
+                })
             } else {
-                compact::sorted(&all, &key_o, order.is_new(), &|k| !order.holds(k, &key_o))
+                compact::sorted(whole, &key_o, narrow, order.is_new(), &|k| {
+                    !order.holds(k, &key_o)
+                })
             };
             order.push_charged(run, fresh, m)?;
             m.sub(scratch);
         }
-        drop(all);
-        m.sub(scratch);
         tracing::trace!(
             new = n,
             rewrote,
@@ -1229,8 +1280,7 @@ impl Tier {
                 max_flag,
                 pred: 0,
                 row_plan: None,
-                ids_retain_alive: false,
-                ids_next_cap: 0,
+                ids_kept: None,
                 rel_subj: None,
                 rel_obj: None,
                 by_s: None,
@@ -1276,45 +1326,39 @@ impl Tier {
         let existing_rel = self.rel(pred);
         let ids_retain_alive = existing_rel
             .is_some_and(|r| floor > 0 && r.dead > 0 && r.dead as usize * 4 >= r.subj.len());
-        let (ids_len_after, ids_cap) = match existing_rel {
-            None => (0, 0),
-            Some(r) => {
-                let len = if ids_retain_alive {
-                    let mut alive = 0usize;
-                    for (i, &id) in r.ids.iter().enumerate() {
-                        if i & 0x3FF == 0 {
-                            #[cfg(test)]
-                            bump_order_prep(|p| p.recount_visited = i);
-                            check()?;
-                        }
-                        if keep(id) {
-                            alive += 1;
-                        }
+        let ids_kept = match existing_rel {
+            Some(r) if ids_retain_alive => {
+                let mut alive = 0usize;
+                for (i, id) in r.ids.iter().enumerate() {
+                    if i & 0x3FF == 0 {
+                        #[cfg(test)]
+                        bump_order_prep(|p| p.recount_visited = i);
+                        check()?;
                     }
-                    #[cfg(test)]
-                    bump_order_prep(|p| p.recount_visited = r.ids.len());
-                    alive
-                } else {
-                    r.ids.len()
-                };
-                (len, r.ids.capacity())
+                    if keep(id) {
+                        alive += 1;
+                    }
+                }
+                #[cfg(test)]
+                bump_order_prep(|p| p.recount_visited = r.ids.len());
+                Some(alive)
             }
+            _ => None,
         };
-        let ids_next_cap = if ids_len_after + n > ids_cap {
-            let grown = (ids_cap * 2).max(ids_len_after + n).max(16);
-            commit_held
-                .try_grow(grown * size_of::<u32>())
-                .map_err(|e| e.with_context(ctx.into()))?;
-            grown
-        } else {
-            0
+        let new_ids = Batch::Range(first, first + n as u32);
+        let ids_bytes = match existing_rel {
+            Some(r) => r.ids.admit(ids_kept, new_ids),
+            None => IdList::default().admit(None, new_ids),
         };
-
-        let new_ids_bytes = n * size_of::<u32>();
-        scratch_held
-            .try_grow(new_ids_bytes)
+        commit_held
+            .try_grow(ids_bytes)
             .map_err(|e| e.with_context(ctx.into()))?;
-        let new_ids: Vec<u32> = (first..first + n as u32).collect();
+        // the keys of the facts the tier holds come from its rows as they are now, and the
+        // batch's from the rows it is about to enter
+        let narrow = Widths {
+            existing: self.rows.packed(),
+            new: fits,
+        };
 
         let existing_key_s = |id: u32| self.rows.get((id - off) as usize).s;
         let existing_key_o = |id: u32| self.rows.get((id - off) as usize).o;
@@ -1323,8 +1367,9 @@ impl Tier {
 
         let rel_subj = Some(prepare_order_update(
             existing_rel.map(|r| &r.subj),
-            &new_ids,
+            new_ids,
             floor,
+            narrow,
             ids_retain_alive,
             &existing_key_s,
             &new_key_s,
@@ -1337,8 +1382,9 @@ impl Tier {
         )?);
         let rel_obj = Some(prepare_order_update(
             existing_rel.map(|r| &r.obj),
-            &new_ids,
+            new_ids,
             floor,
+            narrow,
             ids_retain_alive,
             &existing_key_o,
             &new_key_o,
@@ -1354,8 +1400,9 @@ impl Tier {
                 let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
                 Some(prepare_order_update(
                     Some(order),
-                    &new_ids,
+                    new_ids,
                     floor,
+                    narrow,
                     all,
                     &existing_key_s,
                     &new_key_s,
@@ -1374,8 +1421,9 @@ impl Tier {
                 let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
                 Some(prepare_order_update(
                     Some(order),
-                    &new_ids,
+                    new_ids,
                     floor,
+                    narrow,
                     all,
                     &existing_key_o,
                     &new_key_o,
@@ -1390,16 +1438,12 @@ impl Tier {
             None => None,
         };
 
-        drop(new_ids);
-        scratch_held.shrink(new_ids_bytes);
-
         Ok(PreparedTierBatch {
             max_kill,
             max_flag,
             pred,
             row_plan,
-            ids_retain_alive,
-            ids_next_cap,
+            ids_kept,
             rel_subj,
             rel_obj,
             by_s,
@@ -1434,13 +1478,13 @@ impl Tier {
         let off = self.offset;
         let dead = &self.dead;
         let rel = &mut self.rels[ri];
-        if batch.ids_retain_alive {
-            rel.retain_alive(|id| alive_in(dead, (id - off) as usize));
+        if let Some(kept) = batch.ids_kept {
+            rel.retain_alive(kept, IdList::room(triples.len()), |id| {
+                alive_in(dead, (id - off) as usize)
+            });
         }
-        if batch.ids_next_cap > 0 {
-            rel.ids.reserve_exact(batch.ids_next_cap - rel.ids.len());
-        }
-        rel.ids.extend(first..first + triples.len() as u32);
+        rel.ids
+            .append(Batch::Range(first, first + triples.len() as u32));
         let dropped = apply_order_update(
             &mut rel.subj,
             batch.rel_subj.expect("prepared rel_subj order update"),
@@ -1481,19 +1525,28 @@ pub(crate) struct PreparedTierBatch {
     max_flag: Option<u32>,
     pred: u64,
     row_plan: Option<rows::Plan>,
-    ids_retain_alive: bool,
-    ids_next_cap: usize,
+    /// the ids a retain of the live ones keeps, when one is due
+    ids_kept: Option<usize>,
     rel_subj: Option<PreparedOrderUpdate>,
     rel_obj: Option<PreparedOrderUpdate>,
     by_s: Option<PreparedOrderUpdate>,
     by_o: Option<PreparedOrderUpdate>,
 }
 
+/// Whether the keys of a prepared batch fit entries of 8 bytes ([`compact`]): those of the
+/// facts the tier holds and those of the batch, which can turn packed rows wide.
+#[derive(Clone, Copy)]
+struct Widths {
+    existing: bool,
+    new: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_order_update(
     existing: Option<&Order>,
-    new_ids: &[u32],
+    new_ids: Batch<'_>,
     floor: u32,
+    narrow: Widths,
     all: bool,
     existing_key: &(impl Fn(u32) -> u64 + Sync),
     new_key: &(impl Fn(u32) -> u64 + Sync),
@@ -1512,7 +1565,7 @@ fn prepare_order_update(
     {
         let runs = &order.runs()[which.clone()];
         let total: usize = runs.iter().map(Run::len).sum();
-        let scratch = compact::merge_bytes(total);
+        let scratch = compact::merge_bytes(total, narrow.existing);
         scratch_held
             .try_grow(scratch)
             .map_err(|e| e.with_context(stage_ctx()))?;
@@ -1520,7 +1573,7 @@ fn prepare_order_update(
         commit_held
             .try_grow(run_max_bytes)
             .map_err(|e| e.with_context(stage_ctx()))?;
-        let run = compact::merged_controlled(runs, existing_key, keep, check)?;
+        let run = compact::merged_controlled(runs, existing_key, narrow.existing, keep, check)?;
         let run_actual_bytes = run.heap_bytes();
         if run_max_bytes > run_actual_bytes {
             commit_held.shrink(run_max_bytes - run_actual_bytes);
@@ -1620,7 +1673,7 @@ fn prepare_order_update(
 
     check()?;
     let n = new_ids.len();
-    let sort_scratch = compact::sort_bytes(n);
+    let sort_scratch = compact::sort_bytes(n, narrow.new);
     scratch_held
         .try_grow(sort_scratch)
         .map_err(|e| e.with_context(stage_ctx()))?;
@@ -1628,10 +1681,13 @@ fn prepare_order_update(
         .try_grow(Run::bytes_for(n))
         .map_err(|e| e.with_context(stage_ctx()))?;
     let (run, fresh) = match (existing, &compact) {
-        (None, _) => compact::sorted_controlled(new_ids, new_key, true, &|_| true, check)?,
+        (None, _) => {
+            compact::sorted_controlled(new_ids, new_key, narrow.new, true, &|_| true, check)?
+        }
         (Some(order), None) => compact::sorted_controlled(
             new_ids,
             new_key,
+            narrow.new,
             order.is_new(),
             &|k| !order.holds(k, existing_key),
             check,
@@ -1643,6 +1699,7 @@ fn prepare_order_update(
             compact::sorted_controlled(
                 new_ids,
                 new_key,
+                narrow.new,
                 is_new,
                 &|k| {
                     !(pc.run.holds(k, existing_key)
@@ -1751,13 +1808,15 @@ pub(crate) fn read_order_prep_progress() -> OrderPrepProgress {
 }
 
 /// Merge the runs the order's policy names below `floor`, or with `all` every run
-/// below it, without dead facts, keeping the keys left without a fact as ghosts. Returns
+/// below it, without dead facts, keeping the keys left without a fact as ghosts. With
+/// `narrow`, the rows are packed. Returns
 /// the dead facts dropped and the entries read.
 fn compaction(
     order: &mut Order,
     floor: u32,
     all: bool,
     key: &(impl Fn(u32) -> u64 + Sync),
+    narrow: bool,
     keep: &(impl Fn(u32) -> bool + Sync),
     m: &mut Meter<'_>,
 ) -> Result<(usize, usize), BudgetFailure> {
@@ -1767,9 +1826,9 @@ fn compaction(
     let runs = &order.runs()[which.clone()];
     let total: usize = runs.iter().map(Run::len).sum();
     let old: usize = runs.iter().map(Run::heap_bytes).sum();
-    let scratch = compact::merge_bytes(total);
+    let scratch = compact::merge_bytes(total, narrow);
     m.add(scratch + Run::bytes_for(total))?;
-    let run = compact::merged(runs, key, keep);
+    let run = compact::merged(runs, key, narrow, keep);
     let dropped = total - run.len();
     let gone = if dropped > 0 {
         m.add(dropped * size_of::<u64>())?;
@@ -1867,6 +1926,155 @@ mod tests {
 
     fn ids(c: Cands<'_>) -> Vec<u32> {
         c.iter().collect()
+    }
+
+    /// The facts pushed and indexed in batches of these lengths, in packed rows or wide
+    /// ones, with the largest budget peak of indexing a batch beyond what the tier held,
+    /// on one thread so that the probe of the heap sees every allocation.
+    fn indexed(ts: &[Triple], batches: &[usize], packed: bool) -> (Tier, usize) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut t = Tier::new(1);
+            if packed {
+                let plan = t.plan_rows(ts.len().max(PAR_MIN), || ts.iter().all(rows::fits));
+                t.apply_rows(plan.unwrap());
+                assert_eq!(t.row_width(), rows::COMPACT_ROW);
+            }
+            t.set_compaction_floor(u32::MAX);
+            let (mut start, mut most) = (0, 0);
+            for &n in batches {
+                for &x in &ts[start..start + n] {
+                    t.push(x);
+                }
+                let b = Budget::unlimited();
+                let mut m = Meter::new(&b, true);
+                let (r, heap) = crate::alloc_probe::peak_of(|| t.index_new(start, &mut m));
+                r.unwrap();
+                // the pool may allocate a little for its jobs
+                assert!(heap <= b.peak() + 4096, "heap {heap}, charged {}", b.peak());
+                most = most.max(b.peak());
+                start += n;
+            }
+            assert_eq!(start, ts.len());
+            (t, most)
+        })
+    }
+
+    /// Every kind of probe over a few ranges of ids, and the planner's counts.
+    fn assert_same_probes(a: &Tier, b: &Tier, ts: &[Triple]) {
+        assert!(a.facts().eq(b.facts()));
+        let end = a.len();
+        for &[s, p, o] in ts.iter().step_by(ts.len() / 40 + 1) {
+            assert_eq!(a.pstats(p), b.pstats(p));
+            for (lo, hi) in [(0, end), (end / 3, end), (end / 3, end / 2), (7, 8)] {
+                assert_eq!(a.count_p(p, lo, hi), b.count_p(p, lo, hi));
+                for (s, p, o) in [
+                    (Some(s), Some(p), None),
+                    (None, Some(p), Some(o)),
+                    (None, Some(p), None),
+                    (Some(s), None, None),
+                    (None, None, Some(o)),
+                ] {
+                    let (x, y) = (a.cands(s, p, o, lo, hi), b.cands(s, p, o, lo, hi));
+                    assert_eq!(x.count(), y.count());
+                    assert_eq!(x.spread(9), y.spread(9));
+                    let want = ids(y);
+                    assert_eq!(ids(x), want);
+                    let budget = Budget::unlimited();
+                    let mut held = Held::new(&budget);
+                    let (c, spilled) = a.try_cands_charged(s, p, o, lo, hi, &mut held).unwrap();
+                    assert_eq!(held.bytes(), spilled);
+                    assert_eq!(ids(c), want);
+                }
+            }
+        }
+    }
+
+    /// The pairs of one closure in packed rows: sorting them charges and allocates half
+    /// the entries of wide rows, their ids cost a segment, and every probe reads the same
+    /// ids as over wide rows.
+    #[test]
+    fn a_packed_closure_sorts_in_half_the_scratch() {
+        for n in [40_000usize, 70_000] {
+            // the objects of a subject descend, so that neither order comes sorted
+            let ts: Vec<Triple> = (0..n as u64)
+                .map(|i| [(i * 7919) % 211, 10, (3 << 60) | (1_000_000 - i)])
+                .collect();
+            let (packed, narrow_peak) = indexed(&ts, &[n], true);
+            let (wide, wide_peak) = indexed(&ts, &[n], false);
+            assert_same_probes(&packed, &wide, &ts);
+            // one thread sorts 70,000 entries by digits, through a second buffer
+            let entries = n * if n >= 1 << 16 { 2 } else { 1 };
+            // each of the two meters may take a step beyond what it needs
+            let slack = 64 << 10;
+            assert!(
+                narrow_peak + 8 * entries <= wide_peak + slack,
+                "{narrow_peak} against {wide_peak}"
+            );
+            // the runs, the entries and small change: no list of the ids
+            let bound = 8 * entries + 2 * Run::bytes_for(n) + slack;
+            assert!(narrow_peak <= bound, "{narrow_peak} over {bound}");
+            assert!(packed.rels()[0].ids.heap_bytes() <= 64);
+            // besides the rows, two runs and no more than small change are kept
+            let kept = packed.heap_bytes() - packed.capacity() * packed.row_width();
+            assert!(
+                kept <= 2 * Run::bytes_for(n) + 4096,
+                "{kept} bytes are kept"
+            );
+        }
+    }
+
+    /// Batches of one relation and of several, long and short, with facts that die between
+    /// them and the compactions that drop those, read alike in packed and wide rows and as
+    /// a scan of the facts does.
+    #[test]
+    fn mixed_batches_read_alike_in_both_widths() {
+        let mut ts: Vec<Triple> = Vec::new();
+        let mut batches = Vec::new();
+        let mut batch = |n: u64, p: &dyn Fn(u64) -> u64| {
+            let from = ts.len() as u64;
+            ts.extend((from..from + n).map(|i| [i * 31 % 97, p(i), (5 << 60) | (i * 17 % 4001)]));
+            batches.push(n as usize);
+        };
+        batch(9000, &|_| 10);
+        batch(3000, &|i| 10 + i % 3);
+        batch(2000, &|_| 11);
+        batch(5, &|_| 10);
+        batch(6000, &|_| 10);
+        let (packed, _) = indexed(&ts, &batches, true);
+        let (wide, _) = indexed(&ts, &batches, false);
+        assert_same_probes(&packed, &wide, &ts);
+        for mut t in [packed, wide] {
+            // a third of predicate 10 dies, and the next batch rebuilds its relation
+            let dies = |t: &Tier, id: u32| t.triple(id)[1] == 10 && id.is_multiple_of(3);
+            let end = t.len();
+            for id in t.offset()..end {
+                if dies(&t, id) {
+                    t.kill(id);
+                }
+            }
+            t.push([1, 10, 2]);
+            let b = Budget::unlimited();
+            let mut m = Meter::new(&b, true);
+            t.index_new(ts.len(), &mut m).unwrap();
+            assert_eq!(t.rels()[0].dead, 0);
+            for p in 10..13 {
+                for (lo, hi) in [(0, end + 1), (4000, 13_000)] {
+                    let want: Vec<u32> = (lo.max(t.offset())..hi)
+                        .filter(|&id| t.triple(id)[1] == p && t.alive(id))
+                        .collect();
+                    assert_eq!(t.count_p(p, lo, hi), want.len());
+                    assert_eq!(ids(t.cands(None, Some(p), None, lo, hi)), want);
+                }
+            }
+            // the rows of the dropped facts still count
+            let all = t.count_rows_where(0, end + 1, |p| p == 10);
+            let rows = t.facts().filter(|x| x[1] == 10).count();
+            assert_eq!(all, rows);
+        }
     }
 
     #[test]

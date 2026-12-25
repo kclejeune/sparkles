@@ -17,6 +17,12 @@
   workers now follow the caller's remote tier policy, and the grouping of the outer rows
   counts against the query's memory limit.
 
+### Reasoner memory
+
+- Materialization sorts the derived facts of large runs through entries of 8 bytes instead
+  of 16 when their terms fit 32 bits, and keeps the ids of a closure as intervals instead
+  of lists. Both lower the memory that a run needs while it indexes a large closure.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

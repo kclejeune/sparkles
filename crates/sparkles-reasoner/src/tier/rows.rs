@@ -40,6 +40,19 @@ pub(crate) fn fits(t: &Triple) -> bool {
     (t[0] | t[2]) & !Row32::MASK == 0
 }
 
+/// The 32 bits of a term of a packed row. They order as the terms do: the tag is the
+/// highest four bits of both, and the payload is the rest of the 32 bits.
+#[inline]
+pub(super) fn narrow(x: u64) -> u32 {
+    Row32::encode(x)
+}
+
+/// The term [`narrow`] made `x` from.
+#[inline]
+pub(super) fn widen(x: u32) -> u64 {
+    Row32::decode(x)
+}
+
 pub(super) enum Rows {
     Packed(Vec<Row32>),
     Wide(Vec<Row>),
@@ -76,6 +89,12 @@ impl Rows {
             Self::Packed(v) => v.capacity(),
             Self::Wide(v) => v.capacity(),
         }
+    }
+
+    /// Whether every subject and object of the rows fits [`narrow`].
+    #[inline]
+    pub(super) fn packed(&self) -> bool {
+        matches!(self, Self::Packed(_))
     }
 
     pub(super) fn width(&self) -> usize {
