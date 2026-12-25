@@ -951,6 +951,9 @@ type Task = {
   startedAt: string; finishedAt?: string; progress?: number /*0..1*/;
   message?: string;         // absolute paths cut to "…/" and their last component,
                             // except for callers with server-admin
+  phase?: "parsing" | "vocabulary" | "sorting" | "indexing" | "writing";
+                            // the step of a running load
+  estimatedRemainingMs?: number; // the predicted time to the end of a running load
   cancellable: boolean;     // DELETE /$/tasks/{id} would be accepted now
   detail?: object;          // a typed result, for task kinds that have one
   // Fuseki's names
@@ -985,6 +988,33 @@ their own `--backup-max-tasks` slots instead. Starting a task while 1000 already
 returns `503`. The task list keeps every queued and running task and the 200 most recent
 finished ones. An automatic compaction starts only when a slot is free, and never waits as
 `queued`.
+
+### Load progress
+
+A Graph Store `PUT` or `POST` or an upload that has loaded for more than one second is
+listed as a `load` task until the request ends. A shorter load and a dry run are not
+listed. The task does not use a task slot and is not cancellable through the task list,
+since closing the request cancels the load. Its `detail.requestId` is the request's
+`X-Request-Id`, so a client that sends a unique ID can find its own load while it waits
+for the response. Anyone who can read the whole branch sees the task.
+
+`progress` never decreases during a load. A bulk load goes through the phases `parsing`,
+`vocabulary`, `sorting`, `indexing` and `writing`, and a load that commits as a
+transaction goes from `parsing` to `writing`. `message` adds the number of quads read, as
+in `indexing · 1.2M quads`. A stored mapping run reports the phase of its load as well.
+
+`estimatedRemainingMs` follows the average speed of the load so far and is smoothed over
+a few seconds. It is absent in the first second, below 2% progress and when the size of
+the input is not known. The phases take different shares of the time on different data, so
+the estimate can move when a new phase starts. All three fields are updated at most five
+times a second within a phase, and `phase` and `estimatedRemainingMs` are absent once the
+task has ended.
+
+In Rust, `guard::WriteOptions::load_progress` takes a `task::LoadObserver` for the same
+reports, with the phase, the fraction, the input bytes, the quads and
+`estimated_remaining_ms()`. `Store::load_with_control` and
+`Dataset::load_sources_with_control` load under a `task::Control`, whose cancellation flag
+and deadline stop the load and whose progress callback receives the fraction and message.
 
 ### Automatic compaction
 

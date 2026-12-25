@@ -15427,6 +15427,8 @@ export interface components {
             dataset: string;
             /** @description A typed result, for task kinds that have one. */
             detail?: Record<string, never>;
+            /** @description The predicted time until a running load ends. Absent while there is no estimate. */
+            estimatedRemainingMs?: number;
             finished?: string;
             /** Format: date-time */
             finishedAt?: string;
@@ -15449,6 +15451,8 @@ export interface components {
              */
             kind: string;
             message?: string;
+            /** @description The phase of a running load: `parsing`, `vocabulary`, `sorting`, `indexing` or `writing`. */
+            phase?: string;
             progress?: number;
             started?: string;
             /** Format: date-time */

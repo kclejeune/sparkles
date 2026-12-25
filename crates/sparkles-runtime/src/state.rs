@@ -18,8 +18,10 @@ pub use sparkles::reasoning::{
     AutoSetting, ReasoningRecord as ReasoningInfo, read_record as read_reasoning_file,
 };
 
+mod load_task;
 mod residency;
 pub mod running;
+pub use load_task::{LOAD_TASK, LoadTask};
 pub use residency::{Lease as ResidencyLease, Residency};
 
 /// What [`AppState::lookup`] finds.
@@ -236,6 +238,10 @@ pub struct Task {
     pub finished_at: Option<String>,
     pub message: Option<String>,
     pub progress: Option<f32>,
+    /// the phase of a running load, such as `indexing`
+    pub phase: Option<String>,
+    /// the predicted time until a running load ends, once there is an estimate
+    pub estimated_remaining_ms: Option<u64>,
     /// `DELETE /$/tasks/{id}` may cancel it (now)
     pub cancellable: bool,
     /// the task's typed result (a backup summary, a verify or GC report, a policy run)
@@ -273,6 +279,10 @@ impl Serialize for Task {
             message: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             progress: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            phase: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            estimated_remaining_ms: Option<u64>,
             cancellable: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             detail: Option<&'a serde_json::Value>,
@@ -295,6 +305,8 @@ impl Serialize for Task {
             finished_at: self.finished_at.as_deref(),
             message: self.message.as_deref(),
             progress: self.progress,
+            phase: self.phase.as_deref(),
+            estimated_remaining_ms: self.estimated_remaining_ms,
             cancellable: self.cancellable,
             detail: self.detail.as_ref(),
             task_id: &self.id,
@@ -2569,6 +2581,8 @@ impl AppState {
             finished_at: None,
             message: None,
             progress: Some(0.0),
+            phase: None,
+            estimated_remaining_ms: None,
             cancellable,
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -2601,6 +2615,8 @@ impl AppState {
             finished_at: None,
             message: None,
             progress: Some(0.0),
+            phase: None,
+            estimated_remaining_ms: None,
             cancellable: true,
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -2870,6 +2886,8 @@ fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
     if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
         t.finished_at = Some(now());
         t.progress = Some(1.0);
+        t.phase = None;
+        t.estimated_remaining_ms = None;
         t.cancellable = false;
         match r {
             Ok(msg) => {
@@ -3167,6 +3185,19 @@ impl TaskHandle {
         self.update(|t| {
             t.progress = Some(p.clamp(0.0, 1.0));
             t.message = Some(msg.to_string());
+            // these belong to a load, which reports through `load_progress`
+            t.phase = None;
+            t.estimated_remaining_ms = None;
+        });
+    }
+
+    /// Report a load that is the part of the task between the fractions `from` and `to`.
+    pub fn load_progress(&self, p: &sparkles::task::LoadProgress, from: f32, to: f32) {
+        self.update(|t| {
+            t.progress = Some(from + p.fraction.clamp(0.0, 1.0) * (to - from));
+            t.message = Some(p.message());
+            t.phase = (p.phase != sparkles::task::LoadPhase::Done).then(|| p.phase.to_string());
+            t.estimated_remaining_ms = p.estimated_remaining_ms();
         });
     }
 

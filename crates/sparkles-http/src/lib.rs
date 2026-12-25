@@ -20,7 +20,7 @@ use sparkles_runtime::auth::{Level, Principal, ServerPerm};
 #[cfg(any(feature = "ontology", feature = "shacl"))]
 use sparkles_runtime::obs::CancelOnDrop;
 use sparkles_runtime::obs::{Op, RequestReport};
-use sparkles_runtime::state::{AppState, Dataset, DbType, now, uptime_secs};
+use sparkles_runtime::state::{AppState, Dataset, DbType, LoadTask, now, uptime_secs};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;

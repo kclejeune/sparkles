@@ -489,6 +489,10 @@ pub(super) async fn run(
     let work = move |task: Option<&TaskHandle>| -> ApiResult {
         if let Some(h) = task {
             wopts.cancel = Some(h.cancel_flag());
+            let loading = h.clone();
+            wopts.load_progress = Some(sparkles::task::LoadObserver::new(move |p| {
+                loading.load_progress(p, 0.6, 0.95);
+            }));
             h.progress(0.05, "converting mapping sources");
         }
         wopts.check()?;

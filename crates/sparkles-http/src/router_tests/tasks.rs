@@ -181,3 +181,69 @@ async fn restoring_datasets_answer_503() {
     drop(restoring);
     assert_eq!(ask(s.app.clone()).await.status, StatusCode::OK);
 }
+
+/// An upload is listed only once it has run for a second. Here it waits for the writer.
+#[tokio::test]
+async fn a_long_upload_is_listed_as_a_load() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let upload = |id: &str| {
+        let request = Request::post("/ds/upload")
+            .header(header::CONTENT_TYPE, "application/n-triples")
+            .header("x-request-id", id)
+            .body(Body::from("<urn:upload> <urn:p> <urn:o> .\n"))
+            .unwrap();
+        let app = s.app.clone();
+        tokio::spawn(async move { send(&app, request).await })
+    };
+    let r = upload("short").await.unwrap();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(get(&s.app, "/$/tasks").await.json(), serde_json::json!([]));
+
+    let writer = ds.store.write();
+    let waiting = upload("long");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(writer);
+    let r = waiting.await.unwrap();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let tasks = get(&s.app, "/$/tasks").await.json();
+    let [task] = tasks.as_array().unwrap().as_slice() else {
+        panic!("{tasks}");
+    };
+    assert_eq!(task["kind"], "load");
+    assert_eq!(task["dataset"], "ds");
+    assert_eq!(task["state"], "done");
+    assert_eq!(task["message"], "loaded 1 quads");
+    assert_eq!(task["detail"]["requestId"], "long");
+    assert_eq!(task["cancellable"], false);
+}
+
+/// The estimate of a running load reaches a client that polls the task.
+#[tokio::test]
+async fn a_running_load_shows_its_estimate() {
+    use sparkles::task::{LoadPhase, LoadProgress};
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let task = sparkles_runtime::state::LoadTask::new(&s.state, &ds, Some("r1"));
+    let mut p = LoadProgress::default();
+    p.phase = LoadPhase::Indexing;
+    p.fraction = 0.75;
+    p.quads = 1_200_000;
+    p.elapsed = Duration::from_secs(30);
+    task.report(&p);
+    let list = get(&s.app, "/$/tasks").await.json();
+    assert_eq!(list[0]["phase"], "indexing");
+    assert_eq!(list[0]["progress"], 0.75);
+    assert!(list[0].get("estimatedRemainingMs").is_none(), "{list}");
+
+    p.estimated_remaining = Some(Duration::from_secs(10));
+    task.report(&p);
+    let id = list[0]["id"].as_str().unwrap();
+    let shown = get(&s.app, &format!("/$/tasks/{id}")).await.json();
+    assert_eq!(shown["estimatedRemainingMs"], 10_000);
+    assert_eq!(shown["message"], "indexing · 1.2M quads");
+    task.finish(Ok(1_200_000));
+    let shown = get(&s.app, &format!("/$/tasks/{id}")).await.json();
+    assert_eq!(shown["state"], "done");
+    assert!(shown.get("estimatedRemainingMs").is_none(), "{shown}");
+}

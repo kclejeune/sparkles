@@ -273,6 +273,8 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"startedAt": date_time(),
         "finishedAt": date_time(),
         "progress": num().min(0).max(1),
+        "phase": string() => "The phase of a running load: `parsing`, `vocabulary`, `sorting`, `indexing` or `writing`.",
+        "estimatedRemainingMs": int().min(0) => "The predicted time until a running load ends. Absent while there is no estimate.",
         "message": string(),
         *"cancellable": boolean(),
         "detail": any_obj() => "A typed result, for task kinds that have one.",

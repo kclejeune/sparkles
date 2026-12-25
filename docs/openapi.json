@@ -35109,6 +35109,11 @@
             "description": "A typed result, for task kinds that have one.",
             "type": "object"
           },
+          "estimatedRemainingMs": {
+            "description": "The predicted time until a running load ends. Absent while there is no estimate.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "finished": {
             "type": "string"
           },
@@ -35139,6 +35144,10 @@
             "type": "string"
           },
           "message": {
+            "type": "string"
+          },
+          "phase": {
+            "description": "The phase of a running load: `parsing`, `vocabulary`, `sorting`, `indexing` or `writing`.",
             "type": "string"
           },
           "progress": {

@@ -13,6 +13,31 @@ pub(super) fn write_report(op: Op, quads: u64) -> RequestReport {
 
 pub(super) use sparkles_runtime::http::conditional::Target;
 
+/// List a write that loads RDF as a `load` task while it runs, unless it is a dry run.
+fn load_task(
+    st: &Arc<AppState>,
+    ds: &Dataset,
+    headers: &HeaderMap,
+    opts: &mut sparkles::guard::WriteOptions,
+) -> Option<LoadTask> {
+    if opts.dry_run.is_some() {
+        return None;
+    }
+    let id = headers
+        .get(&sparkles_runtime::obs::X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok());
+    let task = LoadTask::new(st, ds, id);
+    opts.load_progress = Some(task.observer());
+    Some(task)
+}
+
+/// End the task of a load with the load's `result`.
+fn end_load<R>(task: Option<LoadTask>, result: &sparkles::Result<(u64, R)>) {
+    if let Some(task) = task {
+        task.finish(result.as_ref().map(|(n, _)| *n));
+    }
+}
+
 /// Whether the target is a guarded graph, which a view decides only against a snapshot.
 fn target_is_guarded(t: &Target) -> bool {
     matches!(t, Target::Named(iri) if sparkles_runtime::graphrag::settings::is_guarded(iri))
@@ -638,6 +663,7 @@ pub(super) async fn gsp_on(
                 })
                 .transpose()?;
             let body = spool(body, &mut BodyBudget::new(&st.limits)).await?;
+            let listed = load_task(&st, &ds, &headers, &mut wopts.opts);
             let (wopts, timeout) = wopts.start();
             let dry = dry.map(|request| request.started(&wopts));
             blocking(move || {
@@ -660,19 +686,18 @@ pub(super) async fn gsp_on(
                         None if matches!(target, Target::Dataset) => ReplaceTarget::All,
                         None => ReplaceTarget::Default,
                     };
-                    match (
-                        ds.store.replace_with(t, &[src], CommitKind::GspPut, &wopts),
-                        dry,
-                    ) {
+                    let result = ds.store.replace_with(t, &[src], CommitKind::GspPut, &wopts);
+                    end_load(listed, &result);
+                    match (result, dry) {
                         (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
                         (r, _) => r.map_err(|e| write_error(e, restricted))?,
                     }
                 } else {
-                    match (
-                        ds.store
-                            .load_counted_with(&[src], CommitKind::GspPost, &wopts),
-                        dry,
-                    ) {
+                    let result = ds
+                        .store
+                        .load_counted_with(&[src], CommitKind::GspPost, &wopts);
+                    end_load(listed, &result);
+                    match (result, dry) {
                         (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
                         (r, _) => r.map_err(|e| write_error(e, restricted))?,
                     }
@@ -1077,6 +1102,7 @@ pub(super) async fn upload(
     }
     mappings.resolve(&params, &ds)?;
     let lookup_view = lookup_param(&params)?.then_some(lookup_grants.clone());
+    let listed = load_task(&st, &ds, &headers, &mut wopts.opts);
     let (wopts, timeout) = wopts.start();
     let dry = dry.map(|request| request.started(&wopts));
     // the admitted grant, read on the request's task before the blocking thread
@@ -1123,11 +1149,11 @@ pub(super) async fn upload(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (input, receipt) = match (
+        let result =
             ds.store
-                .load_counted_with(&sources, sparkles::commit::CommitKind::Upload, &wopts),
-            dry,
-        ) {
+                .load_counted_with(&sources, sparkles::commit::CommitKind::Upload, &wopts);
+        end_load(listed, &result);
+        let (input, receipt) = match (result, dry) {
             (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
             (r, _) => r.map_err(|e| write_error(e, restricted))?,
         };
