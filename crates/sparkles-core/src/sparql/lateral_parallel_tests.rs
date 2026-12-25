@@ -271,6 +271,31 @@ fn a_refused_budget_returns_every_workers_credit() {
     }
 }
 
+/// Groups without a solution hold nothing for the merge, however wide the right side is.
+#[test]
+fn wide_groups_without_solutions_merge_to_nothing() {
+    let store = store();
+    let columns: String = (0..300).map(|i| format!("?a{i} ")).collect();
+    let cells = "1 ".repeat(300);
+    let q = format!(
+        "SELECT * {{ {} LATERAL {{
+           SELECT ?k ?v {columns} {{ ?k <urn:absent> ?v VALUES ({columns}) {{ ({cells}) }} }}
+           LIMIT 1 }} }}",
+        values()
+    );
+    let pool = QueryPool::new(256 << 20);
+    let opts = QueryOptions {
+        pool: Some(pool.clone()),
+        max_memory_bytes: Some(64 << 20),
+        ..options()
+    };
+    let count = || query(store.snapshot(), &q, &opts).map(|r| r.len());
+    let (result, batches) = on_pool(4, |rows| assert_eq!(rows, 0), count);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(batches, KEYS.div_ceil(256));
+    assert_eq!(pool.granted(), 0);
+}
+
 /// An error of one group fails the query, whatever its siblings return.
 #[test]
 fn an_error_in_one_group_fails_the_query() {

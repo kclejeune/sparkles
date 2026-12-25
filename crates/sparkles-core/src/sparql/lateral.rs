@@ -364,14 +364,17 @@ pub(super) fn run(
         use rayon::prelude::*;
         drop(out);
         let mut merged = Materialized::empty_fast(ctx, vars, &[])?;
+        let slots = order.len().min(PARALLEL_GROUPS) * size_of::<GroupResult>();
+        scratch.add(slots as u64)?;
         // A worker has neither the stack nor the tier policy of the query's thread.
         let depth = super::depth::pattern_depth(&spec.pattern);
         let local = LocalOnly::active();
-        let run = |key: &Vec<Id>| -> Result<(Table, usize, Option<QueryMemoryLease>)> {
+        let run = |key: &Vec<Id>| -> Result<GroupResult> {
             let _local = local.then(LocalOnly::enter);
             super::depth::with_stack(depth, || {
                 ctx.with_group_plans(|| {
-                    let mut rows = Table::new(vars.to_vec());
+                    // Without columns until the group has admitted its table.
+                    let mut rows = Table::empty(Vec::new());
                     let (n, hold) =
                         run_group_into(ctx, spec, l, key, &groups[key], vars, &mut rows, true)?;
                     Ok((rows, n, hold))
@@ -417,12 +420,16 @@ fn group_bytes(width: usize) -> u64 {
     (3 * entry + 2 * key + 4 * size_of::<usize>()).saturating_add(keys) as u64
 }
 
+/// The joined rows of one group, the number of its inner solutions and the memory of the
+/// rows. A group without rows has a table without columns and holds no memory.
+type GroupResult = (Table, usize, Option<QueryMemoryLease>);
+
 // Admit growing the destination while all worker tables are still paid for.
 // Its capacity stays charged while later batches run and passes to the parent.
 fn append_parallel_batch(
     ctx: &Ctx,
     merged: &mut Materialized<'_>,
-    results: Vec<(Table, usize, Option<QueryMemoryLease>)>,
+    results: Vec<GroupResult>,
 ) -> Result<usize> {
     let total = results.iter().fold(merged.table.len(), |n, (rows, ..)| {
         n.saturating_add(rows.len())
@@ -433,8 +440,10 @@ fn append_parallel_batch(
     // The indexed parallel iterator retains the sequential key order.
     for (rows, n, _hold) in results {
         ctx.check()?;
-        merged.table.append(rows);
         solutions += n;
+        if !rows.is_empty() {
+            merged.table.append(rows);
+        }
     }
     Ok(solutions)
 }
@@ -456,8 +465,31 @@ pub(super) fn run_group(
 // Sibling workers retain their results until the ordered merge. Admit the
 // product before joining, while the right plan's own leases are still held.
 fn reserve_group(ctx: &Ctx, left: usize, right: usize, width: usize) -> Result<QueryMemoryLease> {
-    let bytes = super::ctx::table_bytes(left.saturating_mul(right), width);
-    ctx.memory_lease(bytes.saturating_add(64))
+    let rows = super::ctx::table_bytes(left.saturating_mul(right), width);
+    ctx.memory_lease(rows.saturating_add(columns_bytes(width)).saturating_add(64))
+}
+
+/// The variable and column vectors of a table with `width` columns, and the column map
+/// that a join builds beside them.
+fn columns_bytes(width: usize) -> u64 {
+    super::exec::materialize_bytes(0, width)
+}
+
+/// What the join of a group needs beside its result: the copy of the left rows, the pair
+/// of row numbers of each joined row, and the joined table before its projection to
+/// `width` columns, which moves the columns it keeps.
+fn join_copies(left: usize, l: &Table, r: &Table, right: usize, width: usize) -> u64 {
+    let joined = l.width().saturating_add(r.width());
+    let rows = left.saturating_mul(right);
+    [
+        super::ctx::table_bytes(left, l.width()),
+        columns_bytes(l.width()),
+        super::ctx::table_bytes(rows, 1),
+        columns_bytes(joined),
+        super::exec::materialize_bytes(rows, joined.saturating_sub(width)),
+    ]
+    .into_iter()
+    .fold(64, u64::saturating_add)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +539,9 @@ fn run_group_into(
     let (input, _) = collect_plan(ctx, &node)?;
     let r = input.as_table();
     let solutions = r.len();
+    if r.is_empty() && spec.optional.is_none() {
+        return Ok((0, None));
+    }
     let right_rows = if spec.optional.is_some() {
         solutions.max(1)
     } else {
@@ -515,6 +550,9 @@ fn run_group_into(
     let hold = parallel
         .then(|| reserve_group(ctx, group_rows.len(), right_rows, vars.len()))
         .transpose()?;
+    let _copies = parallel
+        .then(|| ctx.memory_lease(join_copies(group_rows.len(), l, r, right_rows, vars.len())))
+        .transpose()?;
     let rows = l.take_rows(group_rows);
     let joined = match &spec.optional {
         Some(expr) => {
@@ -522,7 +560,6 @@ fn run_group_into(
             let mut note = None;
             super::exec::left_join(ctx, &rows, r, expr.as_ref(), &mut note)?
         }
-        None if r.is_empty() => return Ok((solutions, hold)),
         None => join_tables(ctx, &rows, r, &[], false)?,
     };
     ctx.check_output(out.len() + joined.len(), vars.len())?;
@@ -557,6 +594,37 @@ fn parallel_group_credit_precedes_the_join_and_lasts_until_merge() {
 
 #[cfg(test)]
 #[test]
+fn a_wide_group_is_admitted_with_its_columns_and_an_empty_one_has_none() {
+    const WIDTH: usize = 2000;
+    let store = crate::store::Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    let vars: Vec<VarId> = (0..WIDTH as VarId).collect();
+    let columns = (WIDTH * (size_of::<VarId>() + size_of::<Vec<Id>>())) as u64;
+    // One row of a wide table costs its column vectors as well as its cells, and so do
+    // the copies beside it.
+    let cells = (WIDTH * size_of::<Id>()) as u64;
+    ctx.mem_limit = 1 << 30;
+    let before = ctx.live_bytes();
+    let one = reserve_group(&ctx, 1, 1, WIDTH).unwrap();
+    assert!(ctx.live_bytes() - before >= columns + cells);
+    drop(one);
+    let wide = Table::new(vars.clone());
+    let narrow = Table::new(vec![0]);
+    assert!(join_copies(1, &wide, &narrow, 1, WIDTH) >= 2 * columns + cells);
+    // A batch of empty groups merges into a wide result within the budget of that result
+    // alone, where one more wide table would not fit.
+    ctx.mem_limit = ctx.live_bytes() + columns + columns / 2;
+    let mut merged = Materialized::empty_fast(&ctx, &vars, &[]).unwrap();
+    assert!(ctx.memory_lease(columns).is_err());
+    let batch = (0..PARALLEL_GROUPS)
+        .map(|_| (Table::empty(Vec::new()), 0, None))
+        .collect();
+    assert_eq!(append_parallel_batch(&ctx, &mut merged, batch).unwrap(), 0);
+    assert_eq!((merged.table.len(), merged.table.width()), (0, WIDTH));
+}
+
+#[cfg(test)]
+#[test]
 fn parallel_lateral_retains_previous_batches_during_worker_admission() {
     let store = crate::store::Store::in_memory(Default::default());
     let mut ctx = Ctx::new(store.snapshot());
@@ -566,7 +634,7 @@ fn parallel_lateral_retains_previous_batches_during_worker_admission() {
     for _ in 0..2 {
         let batch = (0..256)
             .map(|_| {
-                let lease = reserve_group(&ctx, 1, 1, 2).unwrap();
+                let lease = ctx.memory_lease(80).unwrap();
                 let mut table = Table::new(vars.to_vec());
                 table.push_row(&[Id::UNDEF; 2]);
                 (table, 1, Some(lease))
