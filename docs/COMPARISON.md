@@ -6,23 +6,22 @@ description: Decide which clients, data and operational guarantees carry over fr
 
 ## Positioning overview
 
-Start with the part of the application that would be hardest to replace.
-Sparkles combines SPARQL, versioned RDF and ontology tools in one Rust engine.
-It has a single writer per dataset and is available as an experimental source build.
+Sparkles combines SPARQL, versioned RDF and ontology tools in one Rust engine. It has a
+single writer per dataset and is available as an experimental source build. The best fit
+depends on the part of the current application that would be hardest to replace.
 
 | If the application depends on… | What changes with Sparkles? |
 |---|---|
 | [Jena or Fuseki](#vs-apache-jena--fuseki) for Java extensions and SPARQL clients | Standard HTTP requests carry over. Java extensions need the JVM binding or a replacement. TDB2 files require conversion. |
-| [QLever](#vs-qlever) for large analytical endpoints | Compare the actual queries, peak memory and update requirements. Test result identity before comparing times. |
+| [QLever](#vs-qlever) for large analytical endpoints | Compare the application’s own queries, peak memory and update requirements. Check that both engines return the same answers before comparing times. |
 | [Fluree](#vs-fluree) for signed ledger history | Sparkles supports branches and retained revisions. It does not sign commits or provide a quorum of writers. |
 | [Oxigraph](#vs-oxigraph) for embedded applications | Sparkles offers native bindings and a server. Applications that run the store inside a browser still need a WebAssembly engine. |
 
-The comparisons below use documented interfaces. The [reference setup](benchmarks/reference/README.md)
-identifies the versions used for measurements. Individual reports describe exceptions.
-Check the [capability matrix](CAPABILITIES.md#capability-status) for current scope
-and the [measured tradeoffs](BENCHMARKS.md#known-tradeoffs) for cases where
-other engines have an advantage. The [design decisions](#divergences-from-jena--qlever-decisions)
-explain differences in results and server defaults.
+The comparisons use documented interfaces, and the [reference setup](benchmarks/reference/README.md)
+lists the versions measured. The [capability matrix](CAPABILITIES.md#capability-status) gives
+current scope, and the [measured tradeoffs](BENCHMARKS.md#known-tradeoffs) list cases where
+other engines are faster or smaller. [Divergences](#divergences-from-jena--qlever-decisions)
+explains differences in results and server defaults.
 
 ## Feature comparison by engine
 
@@ -41,23 +40,23 @@ lists the Jena clients covered by integration tests.
 | Supported assembler and Shiro settings | Run `sparkles config import fuseki` and review the [conversion report](specs/G08-fuseki-configuration.md). | Translate manual settings and replace unsupported assemblers. `--fuseki-config` converts supported entries at startup. |
 | Java applications using `DatasetGraph` | Build the [JVM binding](integrations/README.md#libraries-and-bindings) and inspect `dsg.stats()` for ARQ fallback. | The native HTTP server has no ARQ fallback. Port Java-only functions or keep them on the JVM. |
 
-For example, a query that calls a `java:` function can run in ARQ over the
-embedded dataset’s `find()` under the default `AUTO` policy. With `NEVER`,
-a query that needs Java fails. `AUTO` can also route small queries to ARQ.
-Check [Jena queries and updates](USAGE.md#jena-queries-and-updates) before
-relying on native execution or transaction boundaries.
+Under the default `AUTO` policy, the JVM binding runs a query that calls a `java:` function
+in ARQ over the embedded dataset. Under `NEVER`, that query fails. `AUTO` can also send
+small queries to ARQ. Check [Jena queries and updates](USAGE.md#jena-queries-and-updates)
+before relying on native execution or transaction boundaries.
 
 #### Jena and Fuseki feature coverage
 
-The reference server comparisons use Fuseki 5.1.0 and TDB2 6.2.0.
-The [embedded comparison](benchmarks/bindings/RESULTS.md#jvm) uses Jena 5.6.0.
-For [durable writes](benchmarks/writes/RESULTS.md#writes-and-updates), TDB2
-and Sparkles both synchronize before acknowledging a commit.
-In embedded JVM benchmarks, Jena TIM runs faster on small point lookups such
-as `knows-reach`, `star-lookup`, `values-star` and `employee-docs` and on
-single-thread JNI calls, where native-boundary overhead dominates. On
-single-thread `Graph.contains`, TIM takes 0.53 µs against 1.68 µs for Sparkles,
-and both TIM and TDB2 lead single-thread `ASK` and `SELECT ?o` point queries.
+Server measurements use Fuseki 5.1.0 with TDB2 6.2.0, and the
+[embedded comparison](benchmarks/bindings/RESULTS.md#jvm) uses Jena 5.6.0. For
+[durable writes](benchmarks/writes/RESULTS.md#writes-and-updates), TDB2 and Sparkles both
+synchronize before they acknowledge a commit.
+
+Jena's in-memory TIM store is faster than Sparkles for small lookups inside one JVM,
+because each Sparkles call crosses the native boundary. A single-thread `Graph.contains`
+takes 0.53 µs in TIM and 1.68 µs in Sparkles. TIM also leads on `knows-reach`,
+`star-lookup`, `values-star` and `employee-docs`, and both TIM and TDB2 lead on
+single-thread `ASK` and `SELECT ?o` point queries.
 
 | Jena feature | Migration check |
 |---|---|
@@ -79,10 +78,10 @@ and both TIM and TDB2 lead single-thread `ASK` and `SELECT ?o` point queries.
 
 ### vs. QLever
 
-The [full DBpedia run](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)
-used 1,237,418,025 N-Triples lines. Sparkles stored 1,014,683,275 distinct
-triples and QLever counted 1,014,683,273. Numeric term handling accounts for
-the difference. Compare the terms an application needs as well as the row counts.
+In the [full DBpedia run](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples),
+Sparkles stored 1,014,683,275 distinct triples from 1,237,418,025 N-Triples lines and QLever
+counted 1,014,683,273. The two engines treat some numeric terms differently, so a migration
+should compare the terms an application needs as well as row counts.
 
 | Decision | What to test against QLever 0.5.48 |
 |---|---|
@@ -97,14 +96,17 @@ the difference. Compare the terms an application needs as well as the row counts
 
 ### vs. Fluree
 
-[Fluree DB](https://github.com/fluree/db) 4.x exposes a versioned, permissioned
-ledger. This comparison uses public documentation. The benchmark runs use the
-4.2.2 release binary. Sparkles has no runtime dependency on Fluree.
+[Fluree DB](https://github.com/fluree/db) 4.x is a versioned, permissioned ledger. This
+comparison uses its public documentation, and the benchmarks use the 4.2.2 release binary.
+Sparkles has no runtime dependency on Fluree.
 
-The [cold start study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m)
-illustrates why the timing boundary matters. At 1.05M triples, median
-`count-all` latency immediately after readiness was 2.1 ms for Sparkles and
-19.2 ms for Fluree. With a one-second pause it was 10.1 ms and 2.8 ms respectively.
+In the [cold start study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m) at
+1.05M triples, the faster engine depends on when timing starts.
+
+| Median `count-all` latency | Sparkles | Fluree |
+|---|---:|---:|
+| Immediately after readiness | 2.1 ms | 19.2 ms |
+| After a one-second pause | 10.1 ms | 2.8 ms |
 
 | Ledger requirement | Sparkles boundary |
 |---|---|
@@ -122,9 +124,9 @@ illustrates why the timing boundary matters. At 1.05M triples, median
 
 ### vs. Oxigraph
 
-[Oxigraph](https://github.com/oxigraph/oxigraph) supplies RDF terms, parsers
-and serializers that Sparkles also uses. Sparkles has its own storage engine,
-planner and executor. The shared crates do not imply matching write guarantees.
+Sparkles uses RDF terms, parsers and serializers from
+[Oxigraph](https://github.com/oxigraph/oxigraph), but has its own storage engine, planner
+and executor. The shared crates do not imply matching write guarantees.
 
 | Decision | What to test against Oxigraph 0.5.11 |
 |---|---|
@@ -133,27 +135,36 @@ planner and executor. The shared crates do not imply matching write guarantees.
 | Compare spatial queries | Check [GeoSPARQL](search/README.md#geosparql) functions and coordinate order. Sparkles can build a spatial index per dataset. |
 | Compare writes | The reference Oxigraph configuration wrote the RocksDB log without synchronizing it. Sparkles waits for a [durability fence](storage/README.md#transactions-and-durability), shared by default across concurrent commits. |
 
-The [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
-uses different synchronization settings and excludes write-through fences.
-With its unsynced RocksDB log, Oxigraph achieves lower serial commit latency
-at 0.549 to 0.929 ms against 1.075 to 1.284 ms for Sparkles, and higher write
-throughput under 16 unpaced readers at 1.05M triples while dropping to 12 to
-16 reads/s against Sparkles’ 2,101 to 2,198 reads/s. On 5,000-commit churn at
-10.5M triples, Oxigraph’s 715 commits/s and Sparkles’ 684 commits/s tie within
-the [10% reference band](benchmarks/reference/README.md#setup). See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates)
-for concurrent group commits.
+The reference Oxigraph configuration does not synchronize its RocksDB log, so these
+[write results](benchmarks/writes/RESULTS.md#writes-and-updates) compare different durability
+guarantees.
 
-In [embedded bindings](benchmarks/bindings/RESULTS.md#python), `pyoxigraph`
-uses less read-process peak memory at 97 vs 135 MiB and runs faster on
-`knows-reach` at 0.042 vs 0.063 ms, while `values-star` ties within the [10%
-reference band](benchmarks/reference/README.md#setup) at 0.120 vs 0.131 ms. In [Node.js](benchmarks/bindings/RESULTS.md#nodejs),
-`oxigraph` leads small lookups, and `N3.js` with Comunica leads `export-500k`
-at 406.8 vs 586.8 ms.
+| Write workload | Sparkles | Oxigraph |
+|---|---:|---:|
+| [Serial commit](benchmarks/writes/RESULTS.md#durable-commit-latency), range of medians | 1.075 to 1.284 ms | 0.549 to 0.929 ms |
+| Churn of 5,000 commits at 10.5M triples | 684 commits/s | 715 commits/s |
+| Reads beside a writer with 16 unpaced readers, 1.05M triples | 2,101 to 2,198 reads/s | 12 to 16 reads/s |
+
+The serial run predates write-through fences in Sparkles. The churn results tie within the
+[10% reference band](benchmarks/reference/README.md#setup). With 16 readers, Oxigraph commits
+faster while its read rate falls.
+
+The [embedded comparison](benchmarks/bindings/RESULTS.md#python) shows where other
+libraries lead.
+
+| Embedded measurement | Sparkles | Leading library |
+|---|---:|---:|
+| Python peak memory, read process | 135 MiB | 97 MiB, `pyoxigraph` |
+| Python `knows-reach` | 0.063 ms | 0.042 ms, `pyoxigraph` |
+| Node.js `export-500k` | 586.8 ms | 406.8 ms, N3.js with Comunica |
+
+Python `values-star` ties within the reference band at 0.131 ms against 0.120 ms. In
+[Node.js](benchmarks/bindings/RESULTS.md#nodejs), `oxigraph` also leads the small lookups.
 
 ## What the measurements cover
 
-The [workload index](benchmarks/README.md#workloads) links the methods and data.
-Use each report’s answer checks, host, build and workload when interpreting a result.
+The [workload index](benchmarks/README.md#workloads) links the methods and data. Each report
+states its answer checks, host, build and workload.
 
 | Evidence | What it establishes |
 |---|---|
@@ -165,9 +176,9 @@ Use each report’s answer checks, host, build and workload when interpreting a 
 | Missing comparisons | The [coverage summary](BENCHMARKS.md#measurement-coverage) identifies unmeasured work, including peer comparisons for evidence and durable jobs. |
 
 For small Python calls, the [per-call study](benchmarks/bindings/RESULTS.md#per-call-costs)
-measured `contains` at 3.1 µs in rdflib Memory and 4.0 µs through the Sparkles
-plugin. `Graph.value` took 5.1 µs and 6.7 µs respectively. These calls measure
-a different cost from consuming a complete SPARQL answer.
+measured `contains` at 3.1 µs in rdflib Memory and 4.0 µs through the Sparkles plugin.
+`Graph.value` took 5.1 µs and 6.7 µs. These figures do not predict the time to read a
+complete SPARQL answer.
 
 ## Divergences from Jena / QLever (decisions)
 
