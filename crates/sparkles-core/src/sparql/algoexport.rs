@@ -624,8 +624,9 @@ impl Message {
     fn numbers_unpadded(&mut self, values: impl ExactSizeIterator<Item = [u8; 4]>) {
         let start = self.data.len();
         self.data.resize(start + 4 * values.len(), 0);
-        for (slot, value) in self.data[start..].chunks_exact_mut(4).zip(values) {
-            slot.copy_from_slice(&value);
+        let (slots, _) = self.data[start..].as_chunks_mut::<4>();
+        for (slot, value) in slots.iter_mut().zip(values) {
+            *slot = value;
         }
     }
 

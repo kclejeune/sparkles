@@ -148,7 +148,7 @@ fn read(mut b: &[u8]) -> Read {
                         }));
                     } else {
                         assert_eq!(first.len(), 4 * rows);
-                        cells.extend(first.chunks_exact(4).map(<[u8]>::to_vec));
+                        cells.extend(first.as_chunks::<4>().0.iter().map(|c| c.to_vec()));
                     }
                 }
                 assert!(buffers.next().is_none());
