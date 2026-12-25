@@ -781,7 +781,7 @@ describe('fields with complex paths', () => {
     ]);
   });
 
-  it('keeps the person’s values in their places over a concurrent change', () => {
+  it('keeps the person’s values over a concurrent change only when none needs a place', () => {
     const terms = (text: string) => [...text].map((v) => (v === '-' ? undefined : lit(v)));
     /** The change after `Keep mine`, for one-letter values (`-`: no origin). */
     const kept = (loaded: string, now: string, mine: string, from: string) => {
@@ -798,25 +798,27 @@ describe('fields with complex paths', () => {
       const [c] = changes(f, current, origins);
       return c ? `${text(c.remove)}>${text(c.add)}` : '';
     };
-    // B was replaced by D, so B goes back there, whatever the order of the stored values
-    expect(kept('AB', 'AD', 'CB', 'AB')).toBe('AD>CB');
-    expect(kept('AB', 'DA', 'CB', 'AB')).toBe('AD>CB');
-    // the place of an edited value was changed, and the other value was removed
-    expect(kept('AB', 'DB', 'C', 'A')).toBe('DB>C');
-    // B was dropped by the person, so the new value D goes too
-    expect(kept('AB', 'AD', 'C', 'A')).toBe('AD>C');
-    // a typed value keeps the place it had been given
-    expect(kept('AB', 'DA', 'NB', '-B')).toBe('AD>NB');
-    // both people wrote the same value
-    expect(kept('AB', 'CB', 'CB', 'AB')).toBe('');
-    // an unrelated value came or went
-    expect(kept('AB', 'ABD', 'CB', 'AB')).toBe('AD>C');
-    expect(kept('ABE', 'AB', 'CB', 'AB')).toBe('A>C');
-    // no single place is left for B: its statement is gone, or two of them changed
-    expect(kept('AB', 'A', 'CB', 'AB')).toBeNull();
-    expect(kept('AB', 'DE', 'CB', 'AB')).toBeNull();
-    expect(kept('AB', 'ADE', 'CB', 'AB')).toBeNull();
-    expect(kept('ABE', 'AD', 'CB', 'AB')).toBeNull();
+    // A at X and B at Y: B went from Y and D came to X, which reads like B becoming D
+    expect(kept('AB', 'AD', 'CB', 'AB')).toBeNull();
+    expect(kept('AB', 'DA', 'CB', 'AB')).toBeNull();
+    // A is still stored, but it may have moved to another place
+    expect(kept('AB', 'ABD', 'CB', 'AB')).toBeNull();
+    expect(kept('ABE', 'AB', 'CB', 'AB')).toBeNull();
+    // one value for another may still be a new place
+    expect(kept('A', 'D', 'C', 'A')).toBeNull();
+    // the same values can stand in other places than the person gave them
+    expect(kept('AB', 'CB', 'CB', 'AB')).toBeNull();
+    expect(kept('ABE', 'AB', 'BA', 'AB')).toBeNull();
+    // a typed value takes a place too
+    expect(kept('AB', 'DA', 'NB', '-B')).toBeNull();
+    // a value the person left alone is gone
+    expect(kept('AB', 'AD', 'B', 'B')).toBeNull();
+    expect(kept('ABE', 'A', 'AB', 'AB')).toBeNull();
+    // removals name their values and need no place
+    expect(kept('AB', 'ABD', 'B', 'B')).toBe('AD>');
+    expect(kept('AB', 'BD', 'B', 'B')).toBe('D>');
+    expect(kept('AB', 'BD', '-B', 'AB')).toBe('D>');
+    expect(kept('ABE', 'AB', 'AB', 'AB')).toBe('');
   });
 
   it('never drops a value whose origin is no longer stored', () => {

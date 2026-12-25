@@ -385,7 +385,7 @@ test('a value typed over another one of a sequence path keeps both places apart'
   );
 });
 
-test('Keep mine puts each value of a sequence path back in its place', async ({
+test('Keep mine writes no value of a sequence path to a place it cannot prove', async ({
   page,
   request,
 }) => {
@@ -417,32 +417,36 @@ test('Keep mine puts each value of a sequence path back in its place', async ({
   await expect(inputs).toHaveCount(2);
   const a = (await inputs.first().inputValue()) === 'a@keep.example' ? 0 : 1;
   await inputs.nth(a).fill('c@keep.example');
-  // another writer replaces the value the person left alone
+  // another writer deletes the other value and adds one at the resource being edited
   await update(
     request,
-    'DELETE DATA { ex:keepB ex:email "b@keep.example" } ; INSERT DATA { ex:keepB ex:email "d@keep.example" }',
+    'DELETE DATA { ex:keepB ex:email "b@keep.example" } ; INSERT DATA { ex:keepA ex:email "d@keep.example" }',
   );
   const save = form.getByRole('button', { name: 'Save' });
   await save.click();
   const conflicts = form.getByRole('region', { name: 'Conflicting changes' });
   await expect(conflicts).toContainText('d@keep.example');
   await conflicts.getByRole('button', { name: 'Keep mine' }).click();
+  await expect(page.getByText('These values cannot be kept')).toBeVisible();
+  await expect(conflicts).toBeVisible();
+  await expect(inputs.nth(a)).toHaveValue('c@keep.example');
+  expect(await stored()).toEqual(['keepA a@keep.example', 'keepA d@keep.example']);
+
+  // the stored values show what there is to edit, and the edit then goes where it belongs
+  await conflicts.getByRole('button', { name: 'Take the stored values' }).click();
+  await expect(conflicts).toHaveCount(0);
+  await expect(inputs).toHaveCount(2);
+  const d = (await inputs.first().inputValue()) === 'd@keep.example' ? 0 : 1;
+  await inputs.nth(d).fill('');
+  // removing a value needs no place, so it can be kept over another commit
+  await update(request, 'INSERT DATA { ex:keepB ex:email "e@keep.example" }');
+  await save.click();
+  await expect(conflicts).toContainText('e@keep.example');
+  await conflicts.getByRole('button', { name: 'Keep mine' }).click();
   await expect(conflicts).toHaveCount(0);
   await save.click();
   await expect(page.getByText(/^Saved commit/)).toBeVisible();
-  expect(await stored()).toEqual(['keepA c@keep.example', 'keepB b@keep.example']);
-
-  // when that value's statement is gone, the form cannot place it and says so
-  await expect(inputs).toHaveCount(2);
-  const c = (await inputs.first().inputValue()) === 'c@keep.example' ? 0 : 1;
-  await inputs.nth(c).fill('e@keep.example');
-  await update(request, 'DELETE DATA { ex:keepB ex:email "b@keep.example" }');
-  await save.click();
-  await expect(conflicts).toBeVisible();
-  await conflicts.getByRole('button', { name: 'Keep mine' }).click();
-  await expect(page.getByText('These values cannot be kept')).toBeVisible();
-  await expect(conflicts).toBeVisible();
-  expect(await stored()).toEqual(['keepA c@keep.example']);
+  expect(await stored()).toEqual(['keepA a@keep.example']);
 });
 
 test('the fields wait while a save is in flight', async ({ page }) => {

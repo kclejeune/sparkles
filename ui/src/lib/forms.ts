@@ -717,10 +717,11 @@ export function pairReplacements(
 
 /**
  * The origins of the `current` values once `now` are the stored ones instead of `loaded`,
- * in a field whose values each have a place. A value keeps its place while the stored
- * value there is still the same. When the change of the stored values is one value put in
- * place of another, the value that had that place takes it from the new one. `null`: the
- * stored values do not tell where each value goes.
+ * in a field whose values each have a place. Values do not name their statements: another
+ * commit may have moved an unchanged value, or put a new one in a different place than the
+ * one that lost its value. So no value can be written over the stored ones, and only
+ * removals remain. `null`: the person entered or moved a value, or one they left alone is
+ * no longer stored.
  */
 export function rebaseOrigins(
   loaded: Term[],
@@ -728,26 +729,10 @@ export function rebaseOrigins(
   current: (Term | null)[],
   origins: (Term | undefined)[],
 ): (Term | undefined)[] | null {
-  const has = (terms: Term[], t: Term) => terms.some((x) => sameTerm(x, t));
-  const { remove, add } = pairReplacements(loaded, current, origins);
-  const gone = distinct(loaded).filter((t) => !has(now, t));
-  const arrived = distinct(now).filter((t) => !has(loaded, t));
-  const out: (Term | undefined)[] = [];
-  for (const [i, t] of current.entries()) {
-    const from = origins[i];
-    if (!t || (from && has(now, from))) {
-      out.push(from && has(now, from) ? from : undefined);
-      continue;
-    }
-    // the place the value has in the change of the loaded values
-    const k = add.findIndex((x) => sameTerm(x, t));
-    const place = k >= 0 ? remove[k] : has(loaded, t) ? t : undefined;
-    if (place && has(now, place)) out.push(place);
-    else if (has(now, t)) out.push(t);
-    else if (place && gone.length === 1 && arrived.length === 1) out.push(arrived[0]);
-    else return null;
-  }
-  return out;
+  const stored = (t: Term | null | undefined): t is Term => !!t && now.some((x) => sameTerm(x, t));
+  if (pairReplacements(loaded, current, origins).add.length) return null;
+  if (current.some((t) => t && !stored(t))) return null;
+  return current.map((t, i) => t ?? (stored(origins[i]) ? origins[i] : undefined));
 }
 
 /**

@@ -53,11 +53,13 @@ nested model, which refused such fields before.
 
 The browser keeps the stored value each input started from. A change to a field that cannot
 grow lists each new value at the position of the value it replaces, also when the new value
-equals another stored one, and **Add** appears only while a place is free. **Keep mine** on
-a conflict puts each value back in its place when the stored values show which place that
-is. Otherwise the form keeps the conflict open and asks the person to take the stored
-values or reload. A nested child that another commit removed is not written again when it
-has values behind a complex path, because the steps in between went with it.
+equals another stored one, and **Add** appears only while a place is free. A conflict names
+values and not the statements that hold them, so it does not show where another commit put
+a value. **Keep mine** on such a field therefore keeps only removals. When the person
+entered or moved a value, or a value they left alone is no longer stored, the form keeps
+the conflict open and asks the person to take the stored values and make the change again.
+A nested child that another commit removed is not written again when it has values behind a
+complex path, because the steps in between went with it.
 
 Library tests cover each kind of path, replacement by position, shared values, conflicts,
 nested children, the row allowance and the changes that are refused. Vitest covers the

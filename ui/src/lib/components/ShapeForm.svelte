@@ -589,7 +589,7 @@
         toasts.push(
           'error',
           'These values cannot be kept',
-          'Another commit changed this field, and the form cannot tell which statement each of your values replaces. Take the stored values or reload the form.',
+          'Another commit changed this field, and the form cannot tell which statement each of your values belongs to. Take the stored values and make your change again.',
         );
         return;
       }

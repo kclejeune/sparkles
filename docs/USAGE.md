@@ -5435,7 +5435,9 @@ branch.
 A save sends the values the form loaded for each field it changes. When another commit
 changed one of those fields meanwhile, the form lists the value it loaded, the value now
 stored and the person's own, and **Keep mine** or **Take the stored values** settles each
-field before saving again. Changes to other fields never conflict. The changes to nested
+field before saving again. On a field whose values each stand at a fixed place of a longer
+path, **Keep mine** keeps only removals, because the form cannot tell where another commit
+put a value. Changes to other fields never conflict. The changes to nested
 children and lists go into the same commit as the rest of the form, and a child that
 another commit removed meanwhile shows a conflict on its parent's field.
 
