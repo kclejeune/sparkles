@@ -61,8 +61,10 @@ fn call<T>(f: impl FnOnce(*mut *mut T, *mut *mut CError) -> i32) -> Result<*mut 
 }
 
 /// [`call`] for the functions that return JSON.
-fn call_json(f: impl FnOnce(*mut *mut c_char, *mut *mut CError) -> i32) -> Result<Value, Failure> {
-    let s = call(f)?;
+fn call_json(
+    f: impl FnOnce(*mut *const c_char, *mut *mut CError) -> i32,
+) -> Result<Value, Failure> {
+    let s = call(|out: *mut *mut c_char, e| f(out.cast(), e))?;
     // SAFETY: `s` is the live string the call returned, read and then freed once.
     unsafe {
         let v = serde_json::from_str(CStr::from_ptr(s).to_str().unwrap()).unwrap();
@@ -341,7 +343,7 @@ fn invalid_arguments_are_refused() {
             |json, error| sparkles_gate_set(db.0, main, list.as_ptr(), 1, null(), json, error);
         assert_eq!(set(null_mut(), null_mut()), INVALID);
         assert_eq!(db.get("main").unwrap(), json!([]));
-        let mut json = null_mut();
+        let mut json = null();
         assert_eq!(set(&mut json, null_mut()), OK);
         sparkles_string_free(json);
         assert_eq!(
@@ -413,6 +415,33 @@ fn a_panic_becomes_an_error() {
     let e = call::<CDataset>(|out, e| unsafe { guard(out, e, || std::panic::panic_any(Bomb)) });
     assert_eq!(e.err().unwrap().status, PANIC);
     contain(|| std::panic::panic_any(Bomb));
+    assert!(create::<COperation>(|| std::panic::panic_any(Bomb)).is_null());
+}
+
+/// An I/O error's source whose text cannot be made.
+#[derive(Debug)]
+struct Unprintable;
+
+impl std::fmt::Display for Unprintable {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("no text")
+    }
+}
+
+impl std::error::Error for Unprintable {}
+
+/// The conversion of an error runs inside the panic boundary, as the call itself does.
+#[test]
+fn an_error_that_panics_in_display_becomes_a_panic_error() {
+    // SAFETY: live output parameters.
+    let e = call::<CDataset>(|out, e| unsafe {
+        guard(out, e, || {
+            Err(Error::Io(std::io::Error::other(Unprintable)))
+        })
+    });
+    let e = e.err().unwrap();
+    assert_eq!((e.status, e.code.as_str()), (PANIC, "panic"));
+    assert_eq!(e.message, "no text");
 }
 
 /// The names of the functions the header declares: `name(` after a type.
@@ -515,19 +544,89 @@ fn the_header_matches_the_library() {
     }
 }
 
-/// The header and the example are strict C11, checked where a C compiler is installed.
+/// The C type that a Rust type of the interface stands for.
+trait CType {
+    fn c() -> String;
+}
+
+macro_rules! c_types {
+    ($($rust:ty => $c:literal),* $(,)?) => {$(
+        impl CType for $rust {
+            fn c() -> String {
+                $c.into()
+            }
+        }
+    )*};
+}
+
+c_types! {
+    () => "void",
+    c_char => "char",
+    i32 => "int32_t",
+    u32 => "uint32_t",
+    u64 => "uint64_t",
+    usize => "size_t",
+    CDataset => "sparkles_dataset",
+    COperation => "sparkles_operation",
+    CError => "sparkles_error",
+}
+
+impl<T: CType> CType for *const T {
+    fn c() -> String {
+        format!("{} const *", T::c())
+    }
+}
+
+impl<T: CType> CType for *mut T {
+    fn c() -> String {
+        format!("{} *", T::c())
+    }
+}
+
+macro_rules! c_functions {
+    ($(($($a:ident),*))*) => {$(
+        impl<R: CType, $($a: CType),*> CType for unsafe extern "C" fn($($a),*) -> R {
+            fn c() -> String {
+                let parameters: Vec<String> = vec![$($a::c()),*];
+                let parameters = if parameters.is_empty() {
+                    "void".to_string()
+                } else {
+                    parameters.join(", ")
+                };
+                format!("{} (*)({parameters})", R::c())
+            }
+        }
+    )*};
+}
+
+c_functions! { () (A) (A, B, C, D) (A, B, C, D, E) (A, B, C, D, E, F, G) }
+
+fn c_type_of<F: CType>(_: F) -> String {
+    F::c()
+}
+
+/// The name of each function with the C type of its Rust definition.
+macro_rules! definitions {
+    ($($name:ident($($a:tt)*)),* $(,)?) => {
+        vec![$((
+            stringify!($name),
+            c_type_of($name as unsafe extern "C" fn($($a)*) -> _),
+        )),*]
+    };
+}
+
+/// Compile C against the header as strict C11, where a C compiler is installed.
 #[cfg(unix)]
-#[test]
-fn the_example_compiles_as_strict_c() {
+fn compiles_as_strict_c(source: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = tempfile::tempdir().unwrap();
     let o = match std::process::Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-c"])
         .arg("-I")
         .arg(root.join("include"))
-        .arg(root.join("examples/gate.c"))
+        .arg(source)
         .arg("-o")
-        .arg(out.path().join("gate.o"))
+        .arg(out.path().join("out.o"))
         .output()
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -537,4 +636,48 @@ fn the_example_compiles_as_strict_c() {
         o => o.unwrap(),
     };
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_example_compiles_as_strict_c() {
+    compiles_as_strict_c(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/gate.c"));
+}
+
+/// The C compiler checks each declaration of the header against the parameter and return
+/// types of the Rust definition.
+#[cfg(unix)]
+#[test]
+fn the_header_declares_the_types_of_the_library() {
+    let mut definitions = definitions![
+        sparkles_abi_version(),
+        sparkles_error_status(_),
+        sparkles_error_code(_),
+        sparkles_error_message(_),
+        sparkles_error_details(_),
+        sparkles_error_free(_),
+        sparkles_string_free(_),
+        sparkles_operation_new(_),
+        sparkles_operation_cancel(_),
+        sparkles_operation_free(_),
+        sparkles_dataset_open(_, _, _, _),
+        sparkles_dataset_close(_),
+        sparkles_gate_get(_, _, _, _, _),
+        sparkles_gate_set(_, _, _, _, _, _, _),
+        sparkles_gate_runs(_, _, _, _, _, _, _),
+        sparkles_gate_merge(_, _, _, _, _),
+    ];
+    definitions.sort();
+    let names: Vec<&str> = definitions.iter().map(|(name, _)| *name).collect();
+    assert_eq!(declared(), names);
+    let mut source = String::from("#include \"sparkles.h\"\n");
+    for (name, c) in &definitions {
+        source.push_str(&format!(
+            "_Static_assert(_Generic(&{name}, {c}: 1, default: 0), \"{name}\");\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("types.c");
+    std::fs::write(&path, source).unwrap();
+    compiles_as_strict_c(&path);
 }

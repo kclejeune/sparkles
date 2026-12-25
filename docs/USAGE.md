@@ -3600,7 +3600,11 @@ nothing merged
 ```
 
 The override needs a reason, every blocking check, both heads and both branch ids, so it
-cannot apply to other data than the verdict judged. A suite that is missing, invalid or
+applies only to the branch states the verdict was about. The options that shape the
+merge, such as `--on-conflict`, `--resolve`, `--exempt` and `--include-inferences`, are
+not part of that binding, and other values can produce another candidate. Repeat them
+as they were in the refused merge. The gate judges the new candidate as well, and a
+blocking check that the override does not name still refuses it. A suite that is missing, invalid or
 changed since it was required was not judged, and no override covers it.
 
 Each command also takes `--server URL --dataset NAME`. The server requires `read` on the

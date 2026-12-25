@@ -37,6 +37,9 @@
 - Refusals of `sparkles merge` now include their stable code, such as `head-moved`.
 - Fixed `sparkles merge --server` with only one of `--expect-source` and
   `--expect-target`, which the server refused.
+- Fixed remote dry runs of `merge`, `revert` and `cherry-pick`, which ignored options such
+  as `--ff-only`, `--resolve`, `--exempt`, `--include-inferences` and the expected heads.
+- A remote merge of a missing branch now says so instead of reporting a missing dataset.
 
 ### Batched membership tests
 

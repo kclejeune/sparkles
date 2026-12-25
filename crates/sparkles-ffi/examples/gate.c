@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
     sparkles_dataset *dataset = NULL;
     sparkles_operation *operation = NULL;
     sparkles_error *error = NULL;
-    char *json = NULL;
+    const char *json = NULL;
     int code = 0;
 
     if (argc < 2) {
@@ -44,6 +44,11 @@ int main(int argc, char **argv) {
     }
 
     operation = sparkles_operation_new(30000);
+    if (operation == NULL) {
+        fprintf(stderr, "cannot create an operation\n");
+        sparkles_dataset_close(dataset);
+        return 1;
+    }
     if (sparkles_gate_get(dataset, branch, operation, &json, &error) != SPARKLES_OK) {
         code = fail("gate", error);
     } else {

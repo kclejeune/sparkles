@@ -72,6 +72,21 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
     exits(&o, 1);
     assert!(err(&o).contains("no-such-branch"), "{}", err(&o));
 
+    // a merge names a missing branch and a stale head, and so does its preview
+    for args in [&["merge", "nope"][..], &["merge", "dev", "--into", "nope"]] {
+        for dry in [None, Some("--dry-run")] {
+            let args: Vec<&str> = args.iter().copied().chain(dry).collect();
+            let o = call(&args);
+            exits(&o, 1);
+            assert!(err(&o).contains("no-such-branch"), "{args:?}: {}", err(&o));
+        }
+    }
+    for head in ["--expect-source", "--expect-target"] {
+        let o = call(&["merge", "dev", "--dry-run", head, "1000"]);
+        exits(&o, 1);
+        assert!(err(&o).contains("head-moved"), "{head}: {}", err(&o));
+    }
+
     let suite = format!("<{SUITE}>");
     let o = call(&["branch", "gate", "set", "main", &suite, "--format", "json"]);
     exits(&o, 0);
@@ -333,6 +348,109 @@ mod server {
         let entry =
             format!("[[tokens]]\nname = \"{name}\"\n{hash}\ndatasets = {{ ds = \"{level}\" }}\n");
         (token, entry)
+    }
+
+    /// A remote dry run previews the merge that its options describe: it gives what a
+    /// local one gives, whichever request carries them, and writes nothing.
+    #[test]
+    fn a_remote_dry_run_keeps_every_option() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let dev = {
+            let ds = sparkles::Dataset::open(dir.join("db")).unwrap();
+            ds.update("INSERT DATA { <urn:a> <urn:age> 30 }").unwrap();
+            ds.create_branch("dev", &Default::default()).unwrap();
+            ds.update(
+                "DELETE DATA { <urn:a> <urn:age> 30 } ; INSERT DATA { <urn:a> <urn:age> 31 }",
+            )
+            .unwrap();
+            ds.branch("dev")
+                .unwrap()
+                .update(
+                    "DELETE DATA { <urn:a> <urn:age> 30 } ;
+                     INSERT DATA { <urn:a> <urn:age> 32 .
+                       GRAPH <urn:x-sparkles:inferred> { <urn:a> a <urn:Aged> } }",
+                )
+                .unwrap();
+            let head = ds.branch("dev").unwrap().head_commit().seq;
+            head.to_string()
+        };
+        std::fs::write(
+            dir.join("r.json"),
+            r#"[{"graph": null, "subject": "<urn:a>", "predicate": "<urn:age>", "take": "theirs"}]"#,
+        )
+        .unwrap();
+        // the options, the exit status and the code of a refusal
+        let cases: &[(&[&str], i32, &str)] = &[
+            (&[], 2, ""),
+            (&["--on-conflict", "theirs"], 0, ""),
+            (&["--on-conflict", "ours", "--squash"], 0, ""),
+            (&["--on-conflict", "theirs", "--include-inferences"], 0, ""),
+            (&["--exempt", "urn:age"], 0, ""),
+            (&["--resolve", "r.json"], 0, ""),
+            (&["--resolve", "r.json", "--include-inferences"], 0, ""),
+            (&["--on-conflict", "theirs", "--expect-source", &dev], 0, ""),
+            (&["--ff-only"], 1, "not-fast-forward"),
+            (&["--ff-only", "--resolve", "r.json"], 1, "not-fast-forward"),
+            (&["--expect-source", "1000"], 1, "head-moved"),
+            (&["--expect-target", "1000"], 1, "head-moved"),
+        ];
+        let dry = |target: &[&str], options: &[&str]| {
+            let mut c = sparkles(dir);
+            c.args(["merge", "dev", "--dry-run", "--format", "json"])
+                .args(options)
+                .args(target);
+            c.output().unwrap()
+        };
+        let local: Vec<Output> = cases.iter().map(|c| dry(&["--loc", "db"], c.0)).collect();
+        let inserted = |o: &Output| json(o)["changes"]["inserted"].clone();
+        assert_ne!(
+            inserted(&local[1]),
+            inserted(&local[3]),
+            "the inferred graph makes no difference"
+        );
+        let list = || {
+            let args = ["branch", "list", "--loc", "db", "--format", "json"];
+            json(&common::expect_ok(sparkles(dir).args(args), &args))
+        };
+        let (_server, port) = common::ServerProcess::start(
+            common::serve()
+                .arg("--loc")
+                .arg(format!("ds={}", dir.join("db").display()))
+                .arg("--data")
+                .arg(dir.join("data")),
+            &dir.join("server.log"),
+        );
+        common::wait_ready(port);
+        let before = list();
+        let base = format!("http://127.0.0.1:{port}");
+        for ((options, code, refusal), local) in cases.iter().zip(&local) {
+            let remote = dry(&["--server", &base, "--dataset", "ds"], options);
+            for o in [local, &remote] {
+                assert_eq!(
+                    o.status.code(),
+                    Some(*code),
+                    "{options:?}: {}{}",
+                    out(o),
+                    err(o)
+                );
+                assert!(err(o).contains(refusal), "{options:?}: {}", err(o));
+            }
+            match code {
+                0 => {
+                    for key in ["changes", "conflicts", "squashed", "fastForward"] {
+                        assert_eq!(json(local)[key], json(&remote)[key], "{options:?} {key}");
+                    }
+                }
+                2 => assert_eq!(json(local)["cells"], json(&remote)["cells"], "{options:?}"),
+                _ => {}
+            }
+        }
+        let heads = |j: J| -> Vec<J> {
+            let list = j.as_array().unwrap().iter();
+            list.map(|b| b["head"].clone()).collect()
+        };
+        assert_eq!(heads(before), heads(list()), "a dry run wrote");
     }
 
     #[test]

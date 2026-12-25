@@ -135,8 +135,12 @@ pub(super) fn run(cmd: GateCmd, opts: StoreOptions, actor: &crate::audit::Actor)
     }
 }
 
-/// A local refusal with its stable code, as a server's answer gives it.
+/// A local refusal with its stable code, as a server's answer gives it. A rejected write
+/// stays as it is, since its findings are printed from the error.
 pub(super) fn coded(e: sparkles::Error) -> anyhow::Error {
+    if matches!(e, sparkles::Error::Rejected(_)) {
+        return e.into();
+    }
     anyhow::anyhow!("{}: {e}", e.code())
 }
 

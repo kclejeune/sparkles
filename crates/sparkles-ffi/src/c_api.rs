@@ -103,7 +103,8 @@ impl From<Error> for CError {
 
 /// Run `f` and hand its value to `out` or its error to `error`, and return the status. Both
 /// parameters are cleared first, and a null `out` is refused before `f` runs, so that no
-/// write happens whose result is lost.
+/// write happens whose result is lost. An error is turned into C's form inside the panic
+/// boundary, since its text can come from code that panics.
 ///
 /// # Safety
 /// `out` and `error` are each null or valid for a write of a pointer.
@@ -121,21 +122,24 @@ unsafe fn guard<T>(
             error.write(null_mut());
         }
     }
-    let failure = if out.is_null() {
-        CError::from(Error::invalid("the output parameter is null"))
-    } else {
-        match catch_unwind(AssertUnwindSafe(f)) {
-            Ok(Ok(value)) => {
-                // SAFETY: `out` is not null, and the caller guarantees it is then valid.
-                unsafe { out.write(value) };
-                return OK;
-            }
-            Ok(Err(e)) => e.into(),
-            Err(panic) => {
-                let message = panic_message(panic.as_ref());
-                discard_panic(panic);
-                CError::new(PANIC, "panic", &message)
-            }
+    let checked = || {
+        if out.is_null() {
+            return Err(Error::invalid("the output parameter is null"));
+        }
+        f()
+    };
+    let failure = match catch_unwind(AssertUnwindSafe(|| checked().map_err(CError::from))) {
+        Ok(Ok(value)) => {
+            // SAFETY: `checked` refused a null `out`, and the caller guarantees that any
+            // other is valid.
+            unsafe { out.write(value) };
+            return OK;
+        }
+        Ok(Err(failure)) => failure,
+        Err(panic) => {
+            let message = panic_message(panic.as_ref());
+            discard_panic(panic);
+            CError::new(PANIC, "panic", &message)
         }
     };
     let status = failure.status;
@@ -144,6 +148,18 @@ unsafe fn guard<T>(
         unsafe { error.write(Box::into_raw(Box::new(failure))) };
     }
     status
+}
+
+/// Make a handle outside [`guard`], for a function without an error parameter. A panic
+/// gives null.
+fn create<T>(f: impl FnOnce() -> T) -> *mut T {
+    match catch_unwind(AssertUnwindSafe(|| Box::into_raw(Box::new(f())))) {
+        Ok(handle) => handle,
+        Err(panic) => {
+            discard_panic(panic);
+            null_mut()
+        }
+    }
 }
 
 /// Run a call that reports nothing, such as a free, without letting a panic reach C.
@@ -260,28 +276,31 @@ pub unsafe extern "C" fn sparkles_error_free(error: *mut CError) {
 /// Free a string that an output parameter received.
 ///
 /// # Safety
-/// `string` is null or a string of this library that was neither freed nor changed in
-/// length.
+/// `string` is null or a string of this library that was neither freed nor written to. Its
+/// length is read again here, so a NUL written into it would free the wrong size.
 // SAFETY: a unique symbol name with the library's prefix.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sparkles_string_free(string: *mut c_char) {
+pub unsafe extern "C" fn sparkles_string_free(string: *const c_char) {
     if !string.is_null() {
         // SAFETY: the string came from `CString::into_raw` and the caller gives it up once.
-        contain(|| drop(unsafe { CString::from_raw(string) }));
+        contain(|| drop(unsafe { CString::from_raw(string.cast_mut()) }));
     }
 }
 
-/// A handle that cancels calls and bounds their time from now on.
+/// A handle that cancels calls and bounds their time from now on, or null if the library
+/// fails to make one.
 // SAFETY: a unique symbol name with the library's prefix.
 #[unsafe(no_mangle)]
 pub extern "C" fn sparkles_operation_new(timeout_ms: u64) -> *mut COperation {
-    let deadline = (timeout_ms != 0)
-        .then(|| Instant::now().checked_add(Duration::from_millis(timeout_ms)))
-        .flatten();
-    Box::into_raw(Box::new(COperation(Control {
-        deadline,
-        ..Control::none()
-    })))
+    create(|| {
+        let deadline = (timeout_ms != 0)
+            .then(|| Instant::now().checked_add(Duration::from_millis(timeout_ms)))
+            .flatten();
+        COperation(Control {
+            deadline,
+            ..Control::none()
+        })
+    })
 }
 
 /// Stop the calls that use the operation.
@@ -365,12 +384,12 @@ pub unsafe extern "C" fn sparkles_gate_get(
     dataset: *const CDataset,
     branch: *const c_char,
     operation: *const COperation,
-    json: *mut *mut c_char,
+    json: *mut *const c_char,
     error: *mut *mut CError,
 ) -> i32 {
     // SAFETY: the caller guarantees the parameters as `guard`, `text` and `run` need them.
     unsafe {
-        guard(json, error, || {
+        guard(json.cast::<*mut c_char>(), error, || {
             let arguments = json!({ "branch": text(branch, "branch")? });
             run(dataset, operation, "gate.get", &arguments)
         })
@@ -391,14 +410,14 @@ pub unsafe extern "C" fn sparkles_gate_set(
     suites: *const *const c_char,
     count: usize,
     operation: *const COperation,
-    json: *mut *mut c_char,
+    json: *mut *const c_char,
     error: *mut *mut CError,
 ) -> i32 {
     // SAFETY: the caller guarantees the parameters as `guard`, `text` and `run` need them.
     // The array is read only below the bound of required suites, so a count that no array
     // can have never forms a pointer.
     unsafe {
-        guard(json, error, || {
+        guard(json.cast::<*mut c_char>(), error, || {
             let branch = text(branch, "branch")?;
             let max = sparkles::store::MAX_REQUIRED_SUITES;
             if count > max {
@@ -432,12 +451,12 @@ pub unsafe extern "C" fn sparkles_gate_runs(
     after: *const u64,
     limit: u32,
     operation: *const COperation,
-    json: *mut *mut c_char,
+    json: *mut *const c_char,
     error: *mut *mut CError,
 ) -> i32 {
     // SAFETY: the caller guarantees the parameters as `guard`, `text` and `run` need them.
     unsafe {
-        guard(json, error, || {
+        guard(json.cast::<*mut c_char>(), error, || {
             let arguments = json!({
                 "branch": text(branch, "branch")?,
                 "after": after.as_ref(),
@@ -459,12 +478,12 @@ pub unsafe extern "C" fn sparkles_gate_merge(
     dataset: *const CDataset,
     request: *const c_char,
     operation: *const COperation,
-    json: *mut *mut c_char,
+    json: *mut *const c_char,
     error: *mut *mut CError,
 ) -> i32 {
     // SAFETY: the caller guarantees the parameters as `guard`, `text` and `run` need them.
     unsafe {
-        guard(json, error, || {
+        guard(json.cast::<*mut c_char>(), error, || {
             let request: Value = serde_json::from_str(text(request, "request")?)
                 .map_err(|e| Error::invalid(format!("request: {e}")))?;
             if !request.is_object() {

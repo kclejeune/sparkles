@@ -1107,7 +1107,7 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
     if a.into == MAIN {
         crate::write_validation::install(&s)?;
     } else {
-        let b = s.branch(&a.into)?;
+        let b = s.branch(&a.into).map_err(gate::coded)?;
         crate::write_validation::install(&b)?;
     }
     let mut o = MergeOptions {
@@ -1154,7 +1154,9 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
         }
     }
     if a.dry_run {
-        let r = s.preview_merge(&a.source, &a.into, &o)?;
+        let r = s
+            .preview_merge(&a.source, &a.into, &o)
+            .map_err(gate::coded)?;
         return Ok(match &r.conflicts {
             Some(c) => Out::Conflicts(conflicts_json(c)),
             None => Out::Done(report_json(&r)),
@@ -1173,8 +1175,6 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
                 "code": e.code(),
                 "gate": v.to_json(),
             })),
-            // its findings are printed from the error itself
-            sparkles::Error::Rejected(_) => return Err(e.into()),
             _ => return Err(gate::coded(e)),
         },
     })
@@ -1260,41 +1260,89 @@ fn parse_resolution(v: &J) -> Result<sparkles::branch::Resolution> {
     })
 }
 
+/// Run a merge, revert or cherry-pick on a server, or preview it. `path` is the route
+/// with the query its POST takes, and `body` holds every option.
+///
+/// A preview is a GET, which a read-only server answers too. Its query holds each option
+/// of `body` but resolutions and expected heads. With one of those the preview is the
+/// POST's dry run, so it always judges the merge that was asked for.
 #[cfg(feature = "auth")]
 fn remote_conflict_outcome(
     r: &crate::remote::Remote,
     ds: &str,
     dry_run: bool,
-    get_path: String,
-    post_path: String,
-    body: &J,
+    path: &str,
+    mut body: J,
 ) -> Result<Out> {
     use crate::remote::JsonBody;
-    let resp = if dry_run {
-        r.req(reqwest::Method::GET, &get_path).send()
+    let resp = if dry_run && body.get("resolutions").is_none() && body.get("expect").is_none() {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let query = preview_query(&body)?;
+        r.req(reqwest::Method::GET, &format!("{path}{sep}{query}"))
+            .send()
     } else {
-        r.req(reqwest::Method::POST, &post_path)
+        if dry_run {
+            body["dryRun"] = true.into();
+        }
+        r.req(reqwest::Method::POST, path)
             .header("content-type", "application/json")
             .body(body.to_string())
             .send()
     }
     .with_context(|| format!("cannot reach {}", r.base))?;
     let status = resp.status();
-    // `check` words a missing login and a missing dataset
-    if !status.is_success() && !matches!(status.as_u16(), 401 | 404) {
+    if !status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED {
         let text = resp.text()?;
         let j: J = serde_json::from_str(&text).unwrap_or_default();
-        return match j["code"].as_str() {
+        let code = j["code"].as_str().map(str::to_string);
+        return match code.as_deref() {
             Some("merge-conflict") => Ok(Out::Conflicts(j)),
             Some("gate-failed") => Ok(Out::Refused(j)),
+            // a missing dataset, or one the caller may not know of
+            None | Some("no-such-dataset") if status == reqwest::StatusCode::NOT_FOUND => {
+                bail!("no such dataset: /{ds} (or no access)")
+            }
             _ => Err(gate::refusal(status, &text)),
         };
     }
-    let j = r.check(Ok(resp), Some(ds))?.json_value()?;
+    let mut j = r.check(Ok(resp), Some(ds))?.json_value()?;
+    // a POST's dry run nests the merge's report in the preview of its commit
+    if dry_run && j["merge"].is_object() {
+        j = j["merge"].take();
+    }
     if dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
         return Ok(Out::Conflicts(j));
     }
     Ok(Out::Done(j))
+}
+
+/// The options of a request body as the query of its GET preview. An option without a
+/// query parameter is an error, since a preview without it would show another merge.
+#[cfg(feature = "auth")]
+fn preview_query(body: &J) -> Result<String> {
+    let mut q = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in body.as_object().into_iter().flatten() {
+        match (k.as_str(), v) {
+            // it names the commit and changes nothing that a preview shows
+            ("message", _) => {}
+            ("exempt", J::Array(iris)) => {
+                for iri in iris.iter().filter_map(J::as_str) {
+                    q.append_pair(k, iri);
+                }
+            }
+            ("squash", J::Bool(b)) => {
+                q.append_pair(k, if *b { "true" } else { "false" });
+            }
+            (
+                "source" | "target" | "ff" | "conflicts" | "onConflict" | "inferences",
+                J::String(s),
+            ) => {
+                q.append_pair(k, s);
+            }
+            _ => bail!("the server's preview does not take {k}"),
+        }
+    }
+    Ok(q.finish())
 }
 
 #[cfg(feature = "auth")]
@@ -1344,22 +1392,7 @@ fn remote_merge(a: &MergeArgs, res: Option<J>) -> Result<Out> {
     if let Some(m) = &a.message {
         body["message"] = m.clone().into();
     }
-    let q: String = form_urlencoded::Serializer::new(String::new())
-        .append_pair("source", &a.source)
-        .append_pair("target", &a.into)
-        .append_pair("conflicts", &a.conflicts)
-        .append_pair("onConflict", &a.on_conflict)
-        .append_pair("squash", if a.squash { "true" } else { "false" })
-        .append_pair("ff", if a.replay { "replay" } else { "auto" })
-        .finish();
-    remote_conflict_outcome(
-        &r,
-        ds,
-        a.dry_run,
-        format!("/$/merge/{ds}?{q}"),
-        format!("/$/merge/{ds}"),
-        &body,
-    )
+    remote_conflict_outcome(&r, ds, a.dry_run, &format!("/$/merge/{ds}"), body)
 }
 
 #[cfg(not(feature = "auth"))]
@@ -1479,11 +1512,17 @@ fn print_gate(gate: &J) {
         options.extend(
             checks
                 .iter()
-                .map(|c| format!("--gate-override-check '{c}'")),
+                .map(|c| format!("--gate-override-check {}", shell_quoted(c))),
         );
         println!("An administrator of the target can override it with:");
         println!("  {}", options.join(" \\\n  "));
     }
+}
+
+/// `s` as one word of a POSIX shell. An IRI may hold an apostrophe, which ends a quoted
+/// string and is written between two of them.
+fn shell_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The cells of a conflict report, and how to resolve them.
@@ -1750,18 +1789,7 @@ fn remote_pick(pick: &Pick, branch: &str, a: &PickArgs, res: Option<J>) -> Resul
         body["message"] = m.clone().into();
     }
     let path = format!("/$/{route}/{ds}?{}", q.finish());
-    let mut dry_q = form_urlencoded::Serializer::new(String::new());
-    dry_q
-        .append_pair("conflicts", &a.conflicts)
-        .append_pair("onConflict", &a.on_conflict);
-    remote_conflict_outcome(
-        &r,
-        ds,
-        a.dry_run,
-        format!("{path}&{}", dry_q.finish()),
-        path,
-        &body,
-    )
+    remote_conflict_outcome(&r, ds, a.dry_run, &path, body)
 }
 
 #[cfg(not(feature = "auth"))]
@@ -1777,6 +1805,50 @@ fn exempt_predicates(ps: &[String]) -> Result<Vec<oxrdf::NamedNode>> {
             oxrdf::NamedNode::new(p).with_context(|| format!("--exempt: not an IRI: {p}"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn suggested_checks_are_one_shell_word() {
+        assert_eq!(shell_quoted("urn:a#b"), "'urn:a#b'");
+        assert_eq!(shell_quoted("urn:it's"), r"'urn:it'\''s'");
+        #[cfg(unix)]
+        for iri in ["urn:it's", "urn:'';$(id)'", "''"] {
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", shell_quoted(iri)))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(o.stdout).unwrap(), iri);
+        }
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn a_preview_carries_every_option_or_is_refused() {
+        let body = json!({
+            "source": "a b", "ff": "only", "squash": true, "message": "m",
+            "exempt": ["urn:p", "urn:q"], "inferences": "include",
+        });
+        let q = preview_query(&body).unwrap();
+        for part in [
+            "source=a+b",
+            "ff=only",
+            "squash=true",
+            "exempt=urn%3Ap",
+            "exempt=urn%3Aq",
+            "inferences=include",
+        ] {
+            assert!(q.split('&').any(|p| p == part), "{part}: {q}");
+        }
+        for key in ["resolutions", "expect", "gateOverride", "base"] {
+            let e = preview_query(&json!({ key: {} })).unwrap_err();
+            assert!(e.to_string().contains(key), "{e}");
+        }
+    }
 }
 
 #[cfg(test)]

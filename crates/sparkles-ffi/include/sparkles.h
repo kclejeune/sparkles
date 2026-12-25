@@ -11,7 +11,8 @@
  *
  * Memory. A handle or string the library returns belongs to the caller, who frees it once
  * with the matching function and never with free(). Each of those functions accepts NULL.
- * The library copies every argument it keeps, so the caller keeps its own strings.
+ * The library copies every argument it keeps, so the caller keeps its own strings. A
+ * returned string is read-only until it is freed.
  *
  * Text. Strings are NUL-terminated UTF-8. Text that is not UTF-8 is refused with
  * SPARKLES_INVALID.
@@ -90,14 +91,20 @@ const char *sparkles_error_details(const sparkles_error *error);
 
 void sparkles_error_free(sparkles_error *error);
 
-/* Free a string that an output parameter received. */
-void sparkles_string_free(char *string);
+/*
+ * Free a string that an output parameter received. The string must be as the library
+ * returned it: the library finds its length again to free it, so a caller that casts
+ * `const` away and writes to it, as an in-place parser does, corrupts the heap. Such a
+ * caller parses a copy.
+ */
+void sparkles_string_free(const char *string);
 
 /* ---- operations ---- */
 
 /*
  * A handle that cancels the calls it is given to and bounds their time. The deadline runs
- * from this call, timeout_ms later, and 0 sets none. Never NULL.
+ * from this call, timeout_ms later, and 0 sets none. NULL means that a defect in the
+ * library prevented it. A call given NULL runs without a deadline, so check for it.
  */
 sparkles_operation *sparkles_operation_new(uint64_t timeout_ms);
 
@@ -134,10 +141,12 @@ void sparkles_dataset_close(sparkles_dataset *dataset);
 
 /*
  * The suites that merges into `branch` must pass, as an array of
- * {"iri", "revision", "inputs"}. The array is empty for a branch without a gate.
+ * {"iri", "revision", "inputs"}. "inputs" maps each graph that the suite reads, such as a
+ * shapes graph, to its pinned digest, and is absent when there is none. The array is empty
+ * for a branch without a gate.
  */
 sparkles_status sparkles_gate_get(const sparkles_dataset *dataset, const char *branch,
-                                  const sparkles_operation *operation, char **json,
+                                  const sparkles_operation *operation, const char **json,
                                   sparkles_error **error);
 
 /*
@@ -148,7 +157,7 @@ sparkles_status sparkles_gate_get(const sparkles_dataset *dataset, const char *b
  */
 sparkles_status sparkles_gate_set(const sparkles_dataset *dataset, const char *branch,
                                   const char *const *suites, size_t count,
-                                  const sparkles_operation *operation, char **json,
+                                  const sparkles_operation *operation, const char **json,
                                   sparkles_error **error);
 
 /*
@@ -159,7 +168,7 @@ sparkles_status sparkles_gate_set(const sparkles_dataset *dataset, const char *b
  */
 sparkles_status sparkles_gate_runs(const sparkles_dataset *dataset, const char *branch,
                                    const uint64_t *after, uint32_t limit,
-                                   const sparkles_operation *operation, char **json,
+                                   const sparkles_operation *operation, const char **json,
                                    sparkles_error **error);
 
 /*
@@ -175,7 +184,7 @@ sparkles_status sparkles_gate_runs(const sparkles_dataset *dataset, const char *
  * nothing and succeeds with {"conflicts": REPORT}, so the caller looks for that key.
  */
 sparkles_status sparkles_gate_merge(const sparkles_dataset *dataset, const char *request,
-                                    const sparkles_operation *operation, char **json,
+                                    const sparkles_operation *operation, const char **json,
                                     sparkles_error **error);
 
 #ifdef __cplusplus
