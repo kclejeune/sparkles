@@ -99,10 +99,20 @@ pub fn graph_readable(
     charge: impl Fn(u64) -> Result<()>,
 ) -> Result<bool> {
     charge(1)?;
+    // A compressed name asks for its whole length so far at each step of its measurement,
+    // and again before the allocation, so only what exceeds the earlier requests is new.
+    let mut admitted = 0;
     access.readable_id_controlled(
         snap,
         g,
-        |old, new| charge(new.saturating_sub(old).div_ceil(128) as u64),
+        |_, new| {
+            let chunks = new.div_ceil(128);
+            if chunks > admitted {
+                charge((chunks - admitted) as u64)?;
+                admitted = chunks;
+            }
+            Ok(())
+        },
         |_| Ok(()),
         &check,
     )
@@ -676,6 +686,63 @@ ex:g2 { ex:a ex:p 4 . }
         );
         assert!(refused.is_err());
         assert_eq!(g.sel, GraphSel::All);
+    }
+
+    #[test]
+    fn a_rebuilt_graph_name_is_charged_once_for_its_length() {
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        use crate::builder::{BuildOptions, VocabCodec};
+        // the codes take several steps to measure
+        let name = format!("http://ex.org/{}", "b".repeat(120 * 1024));
+        let key = crate::id::term_key(&oxrdf::NamedNode::new(name.as_str()).unwrap().into());
+        let expected = 1 + key.len().div_ceil(128) as u64;
+        for codec in [VocabCodec::Front, VocabCodec::Fsst] {
+            let store = Store::in_memory(StoreOptions {
+                build: BuildOptions {
+                    vocab_codec: Some(codec),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            crate::sparql::update::update(
+                &store,
+                &format!(
+                    "INSERT DATA {{ GRAPH <{name}> {{ <http://ex.org/a> <http://ex.org/a> 1 }} }}"
+                ),
+                &Default::default(),
+            )
+            .unwrap();
+            store.compact().unwrap();
+            let snap = store.snapshot();
+            let g = snap.lookup_iri(&name).unwrap();
+            assert_eq!(g.tag(), Tag::Vocab);
+            let vocab = &snap.generation.vocab;
+            let rank = vocab.rank(g).unwrap().0;
+            assert_eq!(vocab.is_entry_coded(rank), codec == VocabCodec::Fsst);
+            let read = |names: &[&str], limit: u64| {
+                let rule = Graphs::Only(GraphRule::new(names, &[]));
+                let access = GraphAccess::graphs(rule, Graphs::none());
+                let used = std::cell::Cell::new(0);
+                let readable = graph_readable(
+                    &snap,
+                    &access,
+                    g,
+                    || Ok(()),
+                    |units| {
+                        if used.get() + units > limit {
+                            return Err(Error::invalid("spent"));
+                        }
+                        used.set(used.get() + units);
+                        Ok(())
+                    },
+                );
+                (readable.ok(), used.get())
+            };
+            let granted = [name.as_str()];
+            assert_eq!(read(&granted, u64::MAX), (Some(true), expected), "{codec}");
+            assert_eq!(read(&["default"], expected), (Some(false), expected));
+            assert_eq!(read(&granted, expected - 1).0, None, "{codec}");
+        }
     }
 
     #[test]
