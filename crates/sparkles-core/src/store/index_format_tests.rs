@@ -401,11 +401,13 @@ fn a_partitioned_partial_compaction_runs_within_a_memory_limit() {
             s.bind_bulk_pool(pool);
         }
         for round in 0..3 {
-            // new terms, a reifier, deletions and changes to the statistics
+            // New terms, a reifier, deletions and changes to the statistics. Each new term
+            // follows those of the earlier rounds in a gap that ends at a label of the
+            // first build, so the labels of a gap cannot run out.
             update(
                 &s,
                 &format!(
-                    "INSERT DATA {{ <urn:s00001x{round}> <urn:p> \"new {round}\" ; <urn:r{round}> 1 . \
+                    "INSERT DATA {{ <urn:s00001x{round}> <urn:p> \"value 2999{round}\" ; <urn:r{round}> 1 . \
                      <urn:e{round}> <{reifies}> <<( <urn:s00001> <urn:p> \"value 1\" )>> }} ; \
                      DELETE DATA {{ <urn:s0000{round}> <urn:p> \"value {round}\" }}"
                 ),
