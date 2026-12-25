@@ -4078,6 +4078,8 @@ pub struct Store {
     merge_gate: parking_lot::RwLock<Option<Arc<dyn crate::guard::MergeGate>>>,
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
+    /// calls into application code that this store's write transaction waits for
+    writer_callbacks: Arc<AtomicUsize>,
     reasoning_writer_ns: AtomicU64,
     /// Latest successful proof publication, including runs with no retained proofs.
     pub(crate) proof_publication: AtomicU64,
@@ -4904,6 +4906,7 @@ impl Store {
             proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
+            writer_callbacks: Default::default(),
             wal_end: AtomicU64::new(0),
             terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -5720,6 +5723,7 @@ impl Store {
             proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
+            writer_callbacks: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -7208,7 +7212,7 @@ impl Store {
         // Drain pending commits and exclude generation switches while establishing the pin.
         let w = match text {
             Some(controls) => self.text_pin_writer(controls)?,
-            None => self.guarded_writer(),
+            None => self.admitted_writer()?,
         };
         let head = w.head;
         let r = self.resolve_with(at, head)?;
@@ -7368,7 +7372,7 @@ impl Store {
         let (Some(root), Some(hist)) = (&self.root, &self.history) else {
             return Ok(self.mem_delete_snapshot(name));
         };
-        let w = self.guarded_writer();
+        let w = self.admitted_writer()?;
         let current = commit::generation_number(&self.snapshot().generation.name);
         let mut h = hist.lock();
         let Some(pin) = h.pins.remove(name) else {
@@ -7406,7 +7410,7 @@ impl Store {
         r: crate::history::Retention,
     ) -> Result<crate::history::HistoryStatus> {
         if self.mem_history.is_some() {
-            self.mem_set_retention(r);
+            self.mem_set_retention(r)?;
             return Ok(self.history());
         }
         let (Some(root), Some(hist)) = (&self.root, &self.history) else {
@@ -7415,7 +7419,7 @@ impl Store {
             ));
         };
         {
-            let w = self.guarded_writer();
+            let w = self.admitted_writer()?;
             let current = commit::generation_number(&self.snapshot().generation.name);
             let mut h = hist.lock();
             let old = h.retention;
@@ -7449,7 +7453,7 @@ impl Store {
             ));
         };
         {
-            let _w = self.guarded_writer();
+            let _w = self.admitted_writer()?;
             let mut h = hist.lock();
             let old = h.catalog;
             h.catalog = c;
@@ -7482,7 +7486,7 @@ impl Store {
         let Some(hist) = &self.history else {
             return Ok(0);
         };
-        let w = self.guarded_writer();
+        let w = self.admitted_writer()?;
         let head = w.head.seq;
         let now = self.now_ms();
         let cutoff = {
@@ -7615,9 +7619,22 @@ impl Store {
         dump_snapshot(&snap.without_cache_fill(), w)
     }
 
-    /// The latest commit.
+    /// The latest commit. While the write transaction waits for application code, it is
+    /// the latest published one.
     pub fn head_commit(&self) -> CommitInfo {
-        self.guarded_writer().head
+        loop {
+            if let Ok(w) = self.admitted_writer() {
+                return w.head;
+            }
+            if let Some(head) = self.published_head() {
+                return head;
+            }
+        }
+    }
+
+    fn published_head(&self) -> Option<CommitInfo> {
+        let published = self.current.load().commit;
+        self.catalog.lock().get(published)
     }
 
     /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
@@ -7632,6 +7649,11 @@ impl Store {
             o.check()?;
             if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(20)) {
                 break w;
+            }
+            if self.check_writer_callbacks().is_err()
+                && let Some(head) = self.published_head()
+            {
+                return Ok(head);
             }
         };
         // A pending group commit is waited for under the same controls, and a head the
@@ -8193,10 +8215,11 @@ impl Store {
     pub fn enable_text(&self, cfg: crate::text::TextConfig) -> Result<crate::text::TextStatus> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let cfg = cfg.with_dictionaries()?;
+        self.check_writer_callbacks()?;
         let job = {
             let _lifecycle = self.text_lifecycle.lock();
             self.stop_text_recovery();
-            let w = self.guarded_writer();
+            let w = self.admitted_writer()?;
             if w.poisoned {
                 return Err(Error::Poisoned);
             }
@@ -8252,11 +8275,12 @@ impl Store {
     #[cfg(feature = "text")]
     pub fn disable_text(&self) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        self.check_writer_callbacks()?;
         let _lifecycle = self.text_lifecycle.lock();
         self.stop_text_recovery();
         let current = self.text.load_full();
         let _rebuild = current.as_ref().map(|t| t.lock_rebuild());
-        let _w = self.guarded_writer();
+        let _w = self.admitted_writer()?;
         if let Some(current) = &current {
             current.retire()?;
         }
@@ -8339,12 +8363,12 @@ impl Store {
         // before the writer lock, which a rebuild holding this waits for
         let guard = ti.lock_rebuild();
         let start = {
-            let _w = self.guarded_writer();
+            let _w = self.admitted_writer()?;
             ti.start_journal(&guard);
             self.snapshot()
         };
         let built = ti.build(&guard, &start)?;
-        let _w = self.guarded_writer();
+        let _w = self.admitted_writer()?;
         if !self
             .text
             .load()
@@ -8545,6 +8569,29 @@ impl Store {
         self.wrap_writer_guard(self.writer.lock())
     }
 
+    /// Take the writer mutex, or fail with [`Error::WriterBusy`] when its holder waits for
+    /// application code, also when that code starts during the wait. The code may be
+    /// waiting for this thread, and then neither would go on.
+    fn wait_writer_mutex(&self) -> Result<WriterLockGuard<'_>> {
+        loop {
+            if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(50)) {
+                return Ok(w);
+            }
+            self.check_writer_callbacks()?;
+        }
+    }
+
+    fn check_writer_callbacks(&self) -> Result<()> {
+        match self.writer_callbacks.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            _ => Err(Error::WriterBusy),
+        }
+    }
+
+    pub(crate) fn writer_callbacks(&self) -> &Arc<AtomicUsize> {
+        &self.writer_callbacks
+    }
+
     fn try_lock_writer_mutex(&self) -> Option<WriterLockGuard<'_>> {
         self.writer.try_lock().map(|guard| WriterLockGuard {
             _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
@@ -8635,6 +8682,16 @@ impl Store {
         let mut w = self.lock_writer_mutex();
         self.drain_group(&mut w, None).ok();
         w
+    }
+
+    /// [`guarded_writer`](Self::guarded_writer) for an operation that can fail, which
+    /// does not wait for application code (see
+    /// [`wait_writer_mutex`](Self::wait_writer_mutex)).
+    fn admitted_writer(&self) -> Result<WriterLockGuard<'_>> {
+        crate::sparql::extensions::assert_family(self.owner_dataset_id());
+        let mut w = self.wait_writer_mutex()?;
+        self.drain_group(&mut w, None).ok();
+        Ok(w)
     }
 
     /// Run `opts.before_publish` under the scoped lock hierarchy:
@@ -9379,33 +9436,54 @@ impl Store {
 
     /// [`write_as`](Self::write_as) with options for the write guard.
     pub fn write_with(&self, kind: CommitKind, opts: crate::guard::WriteOptions) -> WriteTxn<'_> {
+        self.write_acquiring(kind, opts, || Ok(self.lock_writer_mutex()))
+            .expect("the writer lock is waited for")
+    }
+
+    /// [`write_with`](Self::write_with), which fails with [`Error::WriterBusy`] instead of
+    /// waiting for a transaction that itself waits for application code.
+    #[doc(hidden)]
+    pub fn write_admitted(
+        &self,
+        kind: CommitKind,
+        opts: crate::guard::WriteOptions,
+    ) -> Result<WriteTxn<'_>> {
+        self.write_acquiring(kind, opts, || self.wait_writer_mutex())
+    }
+
+    fn write_acquiring<'a>(
+        &'a self,
+        kind: CommitKind,
+        opts: crate::guard::WriteOptions,
+        lock: impl Fn() -> Result<WriterLockGuard<'a>>,
+    ) -> Result<WriteTxn<'a>> {
         let waiting = Waiting::new(&self.writers_waiting);
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let acquire = || {
+        let acquire = || -> Result<WriterGuard<'a>> {
             let family = Arc::new(
                 self.family
                     .gate
                     .enter(&Default::default())
                     .expect("uncancellable family entry"),
             );
-            WriterGuard {
-                guard: self.lock_writer_mutex(),
+            Ok(WriterGuard {
+                guard: lock()?,
                 family,
                 timing: None,
                 range_pins: Vec::new(),
-            }
+            })
         };
         // Infallible admission still permits local operations if the
         // backend is down. Any missing validation read fails locally.
         let mut guard = self
-            .admit_writer(&opts, false, || Ok(acquire()))
-            .unwrap_or_else(|_| acquire());
+            .admit_writer(&opts, false, acquire)
+            .or_else(|_| acquire())?;
         let idle_group = self.clear_idle_group(&mut guard);
         if !idle_group && !self.speculative_base(kind, &opts, &guard) {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(guard, kind, opts, idle_group)
+        Ok(self.begin(guard, kind, opts, idle_group))
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -9516,7 +9594,7 @@ impl Store {
                 && o.cancellation.is_none()
                 && o.deadline.is_none()
             {
-                self.lock_writer_mutex()
+                self.wait_writer_mutex()?
             } else {
                 let poll = if is_branch {
                     std::time::Duration::from_millis(5)
@@ -9531,6 +9609,7 @@ impl Store {
                     if let Some(w) = self.try_lock_writer_mutex_for(poll) {
                         break w;
                     }
+                    self.check_writer_callbacks()?;
                 }
             }
         };
@@ -12695,7 +12774,7 @@ impl Store {
     /// generation without numeric terms returns `Some(0)` without writing a sidecar, and
     /// a later call scans its vocabulary again.
     pub fn add_numeric_column(&self) -> Result<Option<u64>> {
-        let _w = self.guarded_writer();
+        let _w = self.admitted_writer()?;
         let snap = self.snapshot();
         let Some(dir) = snap.generation.dir.as_ref() else {
             return Ok(None);

@@ -176,7 +176,7 @@ impl Store {
         selected: Option<&crate::history::PinnedConfiguration>,
     ) -> Result<(NamedSnapshot, bool)> {
         let mem = self.mem_history.as_ref().expect("an in-memory store");
-        let w = self.guarded_writer();
+        let w = self.admitted_writer()?;
         let r = self.resolve_with(at, w.head)?;
         let seq = r.commit.seq;
         let live = self.snapshot();
@@ -243,9 +243,11 @@ impl Store {
             .is_some_and(|m| m.lock().remove_pin(name).is_some())
     }
 
-    pub(super) fn mem_set_retention(&self, r: Retention) {
-        let Some(mem) = &self.mem_history else { return };
-        let w = self.guarded_writer();
+    pub(super) fn mem_set_retention(&self, r: Retention) -> Result<()> {
+        let Some(mem) = &self.mem_history else {
+            return Ok(());
+        };
+        let w = self.admitted_writer()?;
         let head = w.head.seq;
         let now = self.now_ms();
         let mut m = mem.lock();
@@ -253,6 +255,7 @@ impl Store {
         let cat = self.catalog.lock();
         let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);
         m.trim(head, now, &ts);
+        Ok(())
     }
 
     /// Drop pins past their expiry; returns their names.

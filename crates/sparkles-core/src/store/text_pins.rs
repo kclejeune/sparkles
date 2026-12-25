@@ -90,7 +90,13 @@ impl Store {
             memory: None,
             held: 0,
         };
-        let mut writer = self.wrap_writer_guard(limit.lock(&self.writer)?);
+        let mut writer = loop {
+            limit.check(0)?;
+            if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(10)) {
+                break w;
+            }
+            self.check_writer_callbacks()?;
+        };
         self.drain_group(&mut writer, Some(&options))?;
         if writer.closed {
             return Err(Error::Cancelled);
@@ -190,7 +196,7 @@ impl Store {
         let (Some(root), Some(history)) = (&self.root, &self.history) else {
             return Ok(self.named_snapshot(name).is_some());
         };
-        let _writer = self.guarded_writer();
+        let _writer = self.admitted_writer()?;
         let mut history = history.lock();
         let Some(pin) = history.pins.get(name) else {
             return Ok(false);

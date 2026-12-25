@@ -3236,10 +3236,10 @@ fn materialize_admitted(
                 tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
                 fallback_reason = Some(reason);
                 attempted_telemetry.peak_bytes = peak as u64;
-                let txn = store.write_with(
+                let txn = store.write_admitted(
                     sparkles_core::commit::CommitKind::Reason,
                     reason_write_options(opts),
-                );
+                )?;
                 let resolved = inputs::resolve(txn.base(), &opts.inputs);
                 laps.lap("lock");
                 (txn, None, resolved, None)
@@ -4268,10 +4268,10 @@ fn lock_with_changes<'s>(
         (txn, r)
     };
     let Some(since) = inc.since else {
-        let (txn, r) = locked(store.write_with(
+        let (txn, r) = locked(store.write_admitted(
             sparkles_core::commit::CommitKind::Reason,
             reason_write_options(opts),
-        ));
+        )?);
         laps.lap("lock");
         return Ok((txn, None, r, None));
     };
@@ -4290,10 +4290,10 @@ fn lock_with_changes<'s>(
         let touches = prior_state
             .and_then(|prev| contract::evaluate_footprint_intersection(store, prev, &live));
         laps.lap("changes");
-        let (txn, r) = locked(store.write_with(
+        let (txn, r) = locked(store.write_admitted(
             sparkles_core::commit::CommitKind::Reason,
             reason_write_options(opts),
-        ));
+        )?);
         laps.lap("lock");
         let (raw, touches) = if r.graph_set() != graphs {
             (
@@ -4319,10 +4319,10 @@ fn lock_with_changes<'s>(
         };
         return Ok((txn, Some(raw), r, touches));
     }
-    let (txn, r) = locked(store.write_with(
+    let (txn, r) = locked(store.write_admitted(
         sparkles_core::commit::CommitKind::Reason,
         reason_write_options(opts),
-    ));
+    )?);
     laps.lap("lock");
     Ok((
         txn,
@@ -6751,7 +6751,10 @@ pub fn clear(store: &Store) -> anyhow::Result<u64> {
 /// preparation, even if the inferred graph has never existed.
 #[doc(hidden)]
 pub fn clear_prepared<T>(store: &Store, prepare: impl FnOnce() -> T) -> anyhow::Result<(u64, T)> {
-    let mut txn = store.write_as(sparkles_core::commit::CommitKind::ReasonClear);
+    let mut txn = store.write_admitted(
+        sparkles_core::commit::CommitKind::ReasonClear,
+        Default::default(),
+    )?;
     maintain::remove_saved(store);
     let prepared = prepare();
     if txn.base().derived_layer().is_some() {

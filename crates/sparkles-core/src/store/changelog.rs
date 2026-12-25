@@ -4402,7 +4402,7 @@ impl Store {
             ));
         }
         // the writer lock keeps commits out while the log starts or stops
-        let w = self.guarded_writer();
+        let w = self.admitted_writer()?;
         let turning_off = log.is_enabled() && !s.enabled.unwrap_or(log.limits.default_on);
         if turning_off {
             // Synchronize with replay fence admission so disabling the log cannot

@@ -1590,6 +1590,98 @@ mod tests {
         }
     }
 
+    /// The options of a query whose DESCRIBE calls `callback`.
+    fn described_by(
+        callback: impl Fn(
+            &crate::sparql::extensions::ScalarContext<'_>,
+            &oxrdf::Term,
+        )
+            -> std::result::Result<String, crate::sparql::extensions::ScalarError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> crate::sparql::QueryOptions {
+        let handler =
+            crate::sparql::describe::CallbackHandler::new("test", Vec::new(), callback).unwrap();
+        let mut opts = crate::sparql::QueryOptions::default();
+        opts.describe.mode = handler.mode();
+        opts.describe_handler = Some(Arc::new(handler));
+        opts
+    }
+
+    /// A callback of a transaction's query that waits for a writer on another thread
+    /// gets an answer, whether the writer began to wait before the callback or in it.
+    #[test]
+    fn a_writer_does_not_wait_for_a_transaction_that_waits_for_a_callback() {
+        use crate::sparql::extensions::ScalarContext;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ds = data();
+        let worker = TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let writers: [fn(&Dataset) -> crate::Result<()>; 5] = [
+            |ds| TxnWorker::begin(ds, None).map(|w| w.unwrap().abort()),
+            |ds| {
+                ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+                    .map(drop)
+            },
+            |ds| {
+                ds.load_str("<urn:s> <urn:p> <urn:o> .", RdfFormat::NTriples)
+                    .map(drop)
+            },
+            |ds| ds.compact(),
+            |ds| {
+                ds.store()
+                    .write_admitted(crate::commit::CommitKind::Reason, Default::default())
+                    .map(drop)
+            },
+        ];
+        for write in writers {
+            for before in [false, true] {
+                let start = {
+                    let ds = ds.clone();
+                    move || {
+                        let ds = ds.clone();
+                        std::thread::spawn(move || write(&ds))
+                    }
+                };
+                let waiting = parking_lot::Mutex::new(before.then(|| {
+                    let writer = start();
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(!writer.is_finished());
+                    writer
+                }));
+                let refused = refusals.clone();
+                let opts = described_by(move |_: &ScalarContext<'_>, _: &oxrdf::Term| {
+                    let writer = waiting.lock().take().unwrap_or_else(&start);
+                    let error = writer.join().unwrap().unwrap_err();
+                    assert!(matches!(error, Error::WriterBusy), "{error}");
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    Ok("CONSTRUCT WHERE { ?resource ?p ?o }".to_owned())
+                });
+                let described = worker
+                    .run(move |tx| {
+                        let r = tx.query_with("DESCRIBE <http://ex.org/a>", &opts)?;
+                        Ok(r.triples().len())
+                    })
+                    .unwrap();
+                assert_eq!(described, 2);
+            }
+        }
+        assert_eq!(refusals.load(Ordering::Relaxed), 10);
+        // the latest commit is still told, and a writer waits again for the transaction
+        assert_eq!(ds.head_commit().seq, worker.base_commit());
+        let next = {
+            let ds = ds.clone();
+            std::thread::spawn(move || writers[1](&ds))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!next.is_finished());
+        worker.abort();
+        next.join().unwrap().unwrap();
+        assert_eq!(ds.len(), 6);
+    }
+
     #[test]
     fn controlled_worker_cancellation_prevents_commit() {
         use crate::guard::WriteOptions;

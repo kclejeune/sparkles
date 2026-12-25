@@ -1488,7 +1488,7 @@ pub struct Ctx {
     pub(crate) calls_extensions: bool,
     pub(crate) extension_families: Vec<uuid::Uuid>,
     pub(crate) extension_ancestors: Vec<super::extensions::Failure>,
-    pub(crate) extension_writers: Vec<(uuid::Uuid, super::extensions::Failure)>,
+    pub(crate) extension_writers: Vec<super::extensions::CapturedWriter>,
     callback_bnodes: parking_lot::Mutex<FxHashMap<String, Id>>,
     callback_terms: parking_lot::Mutex<FxHashMap<Id, u64>>,
     /// A budget refusal in infallible code, which fails the next check (see
@@ -2174,12 +2174,12 @@ impl Ctx {
             for ancestor in &self.extension_ancestors {
                 ancestor.lock().get_or_insert(error.clone());
             }
-            for (_, writer) in self
+            for writer in self
                 .extension_writers
                 .iter()
-                .filter(|(id, _)| *id == self.snap.dataset_id)
+                .filter(|w| w.family == self.snap.dataset_id)
             {
-                writer.lock().get_or_insert(error.clone());
+                writer.failure.lock().get_or_insert(error.clone());
             }
         }
     }

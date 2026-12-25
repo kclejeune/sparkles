@@ -403,7 +403,10 @@ impl TermTripleDelta {
             GraphRef::Default => GraphName::DefaultGraph,
             GraphRef::Named(iri) => GraphName::NamedNode(NamedNode::new_unchecked(iri.as_str())),
         };
-        let mut txn = store.write();
+        let mut txn = store.write_admitted(
+            sparkles_core::commit::CommitKind::Transaction,
+            Default::default(),
+        )?;
         let snap = txn.base().clone();
         let mut labels: HashMap<String, Id> = HashMap::new();
 

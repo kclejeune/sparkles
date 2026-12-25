@@ -16,15 +16,46 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) type Failure = Arc<parking_lot::Mutex<Option<ScalarError>>>;
+
+/// A write transaction that a call into application code runs under.
+#[derive(Clone)]
+pub(crate) struct CapturedWriter {
+    pub(crate) family: uuid::Uuid,
+    pub(crate) failure: Failure,
+    /// [`Store::writer_callbacks`](crate::store::Store::writer_callbacks) of its store
+    callbacks: Arc<AtomicUsize>,
+}
+
+/// Marks the stores whose write transaction waits for application code, while it lives.
+/// The code may wait in turn for a thread of its own that asks for the same writer lock,
+/// where no thread-local guard shows, so a wait for the lock ends with a refusal.
+pub(super) struct WaitingWriters<'a>(&'a [CapturedWriter]);
+
+impl<'a> WaitingWriters<'a> {
+    pub(super) fn enter(ctx: &'a Ctx) -> Self {
+        for writer in &ctx.extension_writers {
+            writer.callbacks.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(&ctx.extension_writers)
+    }
+}
+
+impl Drop for WaitingWriters<'_> {
+    fn drop(&mut self) {
+        for writer in self.0 {
+            writer.callbacks.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CallbackFrame {
     families: Vec<uuid::Uuid>,
     failure: Failure,
-    writers: Vec<(uuid::Uuid, Failure)>,
+    writers: Vec<CapturedWriter>,
     ancestors: Vec<Failure>,
 }
 
@@ -34,6 +65,7 @@ struct WriterFrame {
     family: uuid::Uuid,
     store: usize,
     failure: Failure,
+    callbacks: Arc<AtomicUsize>,
 }
 
 type WriterStack = RefCell<Vec<WriterFrame>>;
@@ -127,6 +159,7 @@ impl WriterOwner {
                 family: store.owner_dataset_id(),
                 store: store as *const _ as usize,
                 failure: failure.clone(),
+                callbacks: store.writer_callbacks().clone(),
             })
         });
         Self {
@@ -158,18 +191,25 @@ pub(crate) fn owns_writer(store: &crate::store::Store) -> bool {
     })
 }
 
-pub(crate) fn captured_writers() -> Vec<(uuid::Uuid, Failure)> {
+pub(crate) fn captured_writers() -> Vec<CapturedWriter> {
     let mut writers: Vec<_> = with_writers(|w| {
         w.borrow()
             .iter()
-            .map(|frame| (frame.family, frame.failure.clone()))
+            .map(|frame| CapturedWriter {
+                family: frame.family,
+                failure: frame.failure.clone(),
+                callbacks: frame.callbacks.clone(),
+            })
             .collect()
     });
     with_callbacks(|c| {
         for frame in c.borrow().iter() {
-            for (id, failure) in &frame.writers {
-                if !writers.iter().any(|(_, known)| Arc::ptr_eq(known, failure)) {
-                    writers.push((*id, failure.clone()));
+            for writer in &frame.writers {
+                if !writers
+                    .iter()
+                    .any(|known| Arc::ptr_eq(&known.failure, &writer.failure))
+                {
+                    writers.push(writer.clone());
                 }
             }
         }
@@ -298,8 +338,8 @@ pub(crate) fn check_family(dataset: uuid::Uuid) -> Result<()> {
             for ancestor in &frame.ancestors {
                 ancestor.lock().get_or_insert(error.clone());
             }
-            for (_, writer) in frame.writers.iter().filter(|(id, _)| *id == dataset) {
-                writer.lock().get_or_insert(error.clone());
+            for writer in frame.writers.iter().filter(|w| w.family == dataset) {
+                writer.failure.lock().get_or_insert(error.clone());
             }
         }
         if forbidden {

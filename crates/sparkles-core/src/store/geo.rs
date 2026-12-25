@@ -73,14 +73,25 @@ impl Store {
         return Err(crate::geo::not_built());
         #[cfg(feature = "geo")]
         {
-            if let Some(root) = &self.root {
-                super::write_atomic(
-                    &root.join(crate::geo::CONFIG_FILE),
-                    &serde_json::to_vec_pretty(&c).expect("serializable"),
-                )?;
+            let file = self.root.as_ref().map(|r| r.join(crate::geo::CONFIG_FILE));
+            let before = file.as_ref().and_then(|f| std::fs::read(f).ok());
+            if let Some(file) = &file {
+                super::write_atomic(file, &serde_json::to_vec_pretty(&c).expect("serializable"))?;
             }
             let epoch = self.geo.load_full().map_or(1, |g| g.epoch() + 1);
-            let (idx, snap) = self.install_geo(c, epoch);
+            let (idx, snap) = match self.install_geo(c, epoch) {
+                Ok(installed) => installed,
+                Err(e) => {
+                    // The next opening must not enable what this call refused.
+                    if let Some(file) = &file {
+                        match before {
+                            Some(before) => super::write_atomic(file, &before)?,
+                            None => std::fs::remove_file(file)?,
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             self.spawn_geo_build(idx.clone(), epoch, snap, true);
             self.wait_geo_epoch(&idx, epoch)
         }
@@ -89,7 +100,7 @@ impl Store {
     /// Turn the spatial index off: queries run without it, and `geo.json` is removed.
     pub fn disable_geo(&self) -> Result<()> {
         {
-            let _w = self.guarded_writer();
+            let _w = self.admitted_writer()?;
             // Keep the published view and its failure until the persistent
             // configuration is gone. A failed removal changes neither.
             if let Some(root) = &self.root {
@@ -138,7 +149,7 @@ impl Store {
         return Err(crate::geo::not_built());
         #[cfg(feature = "geo")]
         {
-            let w = self.guarded_writer();
+            let w = self.admitted_writer()?;
             let Some(idx) = self.geo.load_full() else {
                 return Err(crate::error::Error::invalid("spatial index is not enabled"));
             };
@@ -252,7 +263,13 @@ impl Store {
                     return;
                 }
             };
-            let (idx, snap) = self.install_geo(cfg, 1);
+            let (idx, snap) = match self.install_geo(cfg, 1) {
+                Ok(installed) => installed,
+                Err(e) => {
+                    self.index_open_failed(AuxiliaryIndex::Geo, e);
+                    return;
+                }
+            };
             self.spawn_geo_build(idx, 1, snap, true);
         }
     }
@@ -522,10 +539,14 @@ pub(super) fn historical_geo_view(config: Arc<GeoConfig>, epoch: u64) -> Arc<Geo
 impl Store {
     /// Make a new index current (retiring the previous one) and publish the current
     /// snapshot with a `building` view; returns the index and that snapshot.
-    fn install_geo(&self, mut cfg: GeoConfig, epoch: u64) -> (Arc<GeoIndex>, Arc<Snapshot>) {
+    fn install_geo(
+        &self,
+        mut cfg: GeoConfig,
+        epoch: u64,
+    ) -> Result<(Arc<GeoIndex>, Arc<Snapshot>)> {
         // the server can switch query rewrite off whatever `geo.json` says
         cfg.query_rewrite &= self.opts.geo_query_rewrite;
-        let _w = self.guarded_writer();
+        let _w = self.admitted_writer()?;
         let idx = Arc::new(GeoIndex::new(cfg, epoch, self.opts.geo_budget_bytes));
         #[cfg(any(test, feature = "failpoints"))]
         idx.paused
@@ -536,7 +557,7 @@ impl Store {
         }
         let snap = self.snapshot();
         let snap = self.publish_geo(&snap, self.building_view(&idx, epoch, &snap));
-        (idx, snap)
+        Ok((idx, snap))
     }
 
     fn building_view(&self, idx: &GeoIndex, epoch: u64, snap: &Snapshot) -> GeoView {

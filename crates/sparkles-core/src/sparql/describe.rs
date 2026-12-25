@@ -20,7 +20,9 @@
 //! IRIs the description links to, and bound its depth and its size.
 
 use super::ctx::{Charge, Ctx, OutputCredit, OwnedCharge, PlanWarning, RetainedCharge, TermKind};
-use super::extensions::{CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError};
+use super::extensions::{
+    CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError, WaitingWriters,
+};
 use super::plan::GraphFilter;
 use super::table::Table;
 use crate::error::{BudgetKind, Error, Result};
@@ -291,6 +293,9 @@ fn call_handler(
 ) -> Result<Arc<spargebra::Query>> {
     ctx.check()?;
     let result = {
+        // The handler may wait for a thread that asks for the writer lock of the
+        // transaction around this query.
+        let _waiting = WaitingWriters::enter(ctx);
         let _owner = CallbackGuard::enter(ctx)?;
         let context = ScalarContext { ctx };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

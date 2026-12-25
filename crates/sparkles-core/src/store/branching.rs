@@ -4752,7 +4752,7 @@ impl Store {
                 "branches need a persistent dataset",
             ));
         };
-        let w = self.guarded_writer();
+        let w = self.admitted_writer()?;
         let head = w.head;
         let r = match self.resolve_with(at, head) {
             Err(e) => match branch::inherited_commit(&e) {

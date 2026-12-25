@@ -13,7 +13,8 @@ import subprocess
 import sys
 import textwrap
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -418,6 +419,53 @@ def test_a_describe_callable_cannot_end_or_keep_its_transaction() -> None:
     with ds.transaction() as tx:
         tx.add(quad)
     assert len(ds) == size + 1
+
+
+def test_a_describe_callable_cannot_wait_for_another_writer() -> None:
+    ds = describe_data()
+    other = sparkles.Quad(
+        sparkles.NamedNode("urn:s"), sparkles.NamedNode("urn:p"), sparkles.NamedNode("urn:o")
+    )
+    writes: list[Callable[[], object]] = [
+        ds.transaction,
+        lambda: ds.add(other),
+        lambda: ds.remove(other),
+        lambda: ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> }"),
+        lambda: ds.load("<urn:s> <urn:p> <urn:o> .", format=RdfFormat.TURTLE),
+    ]
+    with ThreadPoolExecutor(1) as pool:
+        for write in writes:
+            refused: list[BaseException | None] = []
+
+            def waits(
+                _: object,
+                write: Callable[[], object] = write,
+                refused: list[BaseException | None] = refused,
+            ) -> str:
+                refused.append(pool.submit(write).exception(timeout=30))
+                return COPY
+
+            tx = ds.transaction()
+            # the helper's write is refused, and the query goes on without it
+            assert count(tx.query(Q, describe=waits)) == 1
+            assert isinstance(refused[0], sparkles.ConflictError), refused
+            # a write that already waits when the callback starts is refused too
+            waiting = pool.submit(write)
+            time.sleep(0.2)
+            assert not waiting.done()
+
+            def joins(_: object, waiting: Future[object] = waiting) -> str:
+                assert isinstance(waiting.exception(timeout=30), sparkles.ConflictError)
+                return COPY
+
+            assert count(tx.query(Q, describe=joins)) == 1
+            tx.rollback()
+        # nothing of the refusals stays, and a waiting write goes on after a transaction
+        with ds.transaction() as tx:
+            waiting = pool.submit(ds.add, other)
+            assert count(tx.query("SELECT * { ?s ?p ?o }")) > 0
+        assert waiting.result(timeout=30)
+    assert other in ds
 
 
 def test_a_refused_describe_answer_aborts_its_transaction() -> None:
