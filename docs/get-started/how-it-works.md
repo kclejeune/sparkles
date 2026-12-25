@@ -1,42 +1,45 @@
 ---
-description: One page on how a Sparkles query and a write pass through access control, the engine, and versioned storage.
+description: How a Sparkles query and write pass through access control, the engine, and versioned storage.
 ---
 
 # Architecture overview
 
-A query, a validation check, and a reasoning run stay consistent only when they read the
-same graph state. Sparkles runs them in one process over one versioned store, so each
-operation evaluates a known commit of the graph.
+A query, a validation check, and a reasoning run agree only when they evaluate the same
+graph state. Sparkles executes them in one process over one versioned store, so each
+operation sees a fixed commit. Storage, durability, and SPARQL execution are implemented;
+server tiering and some derived features remain partial (see the
+[capability matrix](../CAPABILITIES.md)).
 
 ![Applications and the server use the same query engine over versioned RDF](../images/architecture-overview.svg)
 
-## Datasets and commits
+## Commits, writes, and reads
 
-A dataset holds a default graph and any number of named graphs. Each write that changes a
-dataset creates a new commit. Readers keep the commit they started with even while a writer
-prepares the next one, and branches fork from any commit to isolate edits before merge.
+A dataset holds a default graph and named graphs. Each accepted write creates a new commit,
+while readers hold the commit they started with and branches fork from any commit to
+isolate edits before merge.
 
-## Write path
+```mermaid
+flowchart TD
+    w["Write request"] --> guard["Single writer + validation guards"]
+    guard -->|"dry run"| prev["Return preview (no commit)"]
+    guard -->|"reject"| abort["Keep prior head"]
+    guard -->|"accept"| wal["Sync WAL + append delta overlay"]
+    wal --> head["Advance branch head"]
+    head -.->|"background"| compact["Compact into new base generation"]
+    r["Query / read"] --> view["Apply caller access view"]
+    view --> snap["Pin commit snapshot"]
+    snap --> exec["Plan, stream, enforce memory + spill"]
+```
 
-One writer at a time prepares a commit. Validation guards can reject non-conforming writes
-before anything is recorded. A persistent store synchronizes its write-ahead log before
-acknowledging the commit, and a dry-run preview executes the same pipeline without
-advancing the branch head.
-
-New quads land in a small delta overlay on top of compressed, sorted base indexes. Online
-compaction folds the overlay into replacement base indexes in the background.
-
-## Query path
-
-The server translates caller credentials into an access view, and the engine enforces that
-view across scans, search, and statistics. The planner selects a join order and streams
-results where operators allow it. Memory budgets bound execution, and eligible operators
-spill to disk when they reach their limit.
+A persistent store synchronizes its write-ahead log before acknowledging a commit.
+Background compaction folds the small delta overlay into compressed, sorted base indexes
+without blocking concurrent readers. On the read side, the planner chooses a join order,
+streams eligible operators, and spills to disk when an operator hits its memory budget.
 
 ## Derived data
 
-Inferred facts, full-text and vector indexes, and maintained views are derived from the
-graph and can be rebuilt from it. Some update synchronously on commit while others catch up
+Inferred facts, full-text and vector indexes, and maintained views derive from the graph and
+can be rebuilt from it. Some update synchronously on commit while others catch up
 asynchronously; each feature guide states which commit its results reflect.
 
 ## Next steps
