@@ -746,10 +746,8 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
         assert_eq!(stopped, 0, "{}", std::io::Error::last_os_error());
     }
     // SAFETY: this signals only the child that this test owns, which has not been reaped.
-    assert_eq!(
-        unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
-        0
-    );
+    let sent = unsafe { libc::kill(child.0.id() as libc::pid_t, signal) };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
