@@ -5,6 +5,8 @@
 // `recordWatchMatches` runs after each commit of a write: a change in the watched graph
 // that names the entity matches an entity watch, and one that names the entity or a class
 // below it through rdfs:subClassOf in the store after the commit matches a subtree watch.
+// An inferred watch also crosses owl:equivalentClass between names, in place of a kept
+// classification.
 // That is coarser than the server, which also walks the hierarchy before the commit.
 // `DELETE /$/watches` clears every watch, which the tests use to start again. The mail
 // status says that bob@example.org receives mail, as a server with an email channel that
@@ -13,6 +15,7 @@
 import { randomUUID } from 'node:crypto';
 
 const SUBCLASS = 'http://www.w3.org/2000/01/rdf-schema#subClassOf';
+const EQUIVALENT = 'http://www.w3.org/2002/07/owl#equivalentClass';
 const MAX_MATCHES = 200;
 
 /** @type {Map<string, any>} */
@@ -26,6 +29,7 @@ const view = (w) => {
     branch: w.branch,
     entity: w.entity,
     scope: w.scope,
+    mailOwn: w.mailOwn ?? false,
     created: w.created,
     since: w.since,
     seen: w.seen,
@@ -53,21 +57,40 @@ export function parse(line) {
   };
 }
 
-/** The superclasses of `iri` in `graph` of `store`, up to `depth` levels (every level without). */
-function ancestors(store, ox, iri, graph, depth) {
+/**
+ * The superclasses of `iri` in `graph` of `store`, up to `depth` levels (every level
+ * without). With `inferred`, the classes stated equivalent to one are at its level.
+ */
+function ancestors(store, ox, iri, graph, depth, inferred) {
   const out = new Map([[iri, 0]]);
-  let frontier = [iri];
+  const g = graph ? ox.namedNode(graph) : ox.defaultGraph();
+  const equals = (names, level) => {
+    const all = [...names];
+    for (const c of inferred ? all : []) {
+      const n = ox.namedNode(c);
+      const eq = ox.namedNode(EQUIVALENT);
+      for (const t of [
+        ...store.match(n, eq, null, g).map((q) => q.object),
+        ...store.match(null, eq, n, g).map((q) => q.subject),
+      ]) {
+        if (t.termType !== 'NamedNode' || out.has(t.value)) continue;
+        out.set(t.value, level);
+        all.push(t.value);
+      }
+    }
+    return all;
+  };
+  let frontier = equals([iri], 0);
   for (let level = 1; frontier.length && (!depth || level <= depth); level++) {
     const next = [];
     for (const c of frontier) {
-      const g = graph ? ox.namedNode(graph) : ox.defaultGraph();
       for (const q of store.match(ox.namedNode(c), ox.namedNode(SUBCLASS), null, g)) {
         if (q.object.termType !== 'NamedNode' || out.has(q.object.value)) continue;
         out.set(q.object.value, level);
         next.push(q.object.value);
       }
     }
-    frontier = next;
+    frontier = equals(next, level);
   }
   return out;
 }
@@ -83,15 +106,16 @@ export function recordWatchMatches(ds, commit, added, removed, ox) {
     if (w.dataset !== ds.name || w.branch !== (ds.branchName ?? 'main')) continue;
     if (commit.seq <= w.since || w.matches.some((m) => m.commit === commit.seq)) continue;
     const members = new Set();
+    let inferred = false;
     for (const c of changes) {
       if ((c.graph ?? null) !== (w.graph ?? null)) continue;
       for (const iri of c.named) {
-        if (iri === w.entity) members.add(iri);
-        else if (
-          w.scope === 'subtree' &&
-          ancestors(ds.store, ox, iri, w.graph, w.depth).has(w.entity)
-        )
+        const below = (inf) => ancestors(ds.store, ox, iri, w.graph, w.depth, inf).has(w.entity);
+        if (iri === w.entity || (w.scope !== 'entity' && below(false))) members.add(iri);
+        else if (w.scope === 'inferred' && below(true)) {
           members.add(iri);
+          inferred = true;
+        }
       }
     }
     if (!members.size) continue;
@@ -103,6 +127,7 @@ export function recordWatchMatches(ds, commit, added, removed, ox) {
       members: listed.slice(0, 20),
       count: listed.length,
       exact: true,
+      ...(inferred ? { inferred } : {}),
     });
     while (w.matches.length > MAX_MATCHES) {
       w.matches.shift();
@@ -162,9 +187,9 @@ export async function handleWatches(req, res, url, seg, ctx) {
     const branch = b.branch ?? 'main';
     const scope = b.scope ?? 'entity';
     const graph = b.graph && b.graph !== 'default' ? b.graph : undefined;
-    if (b.depth != null && (scope !== 'subtree' || !(b.depth >= 1 && b.depth <= 1000)))
+    if (b.depth != null && (scope === 'entity' || !(b.depth >= 1 && b.depth <= 1000)))
       return (
-        fail(res, 400, 'depth: from 1 to 1000, and only for the subtree scope', {
+        fail(res, 400, 'depth: from 1 to 1000, and only for the subtree and inferred scopes', {
           code: 'bad-request',
         }),
         true
@@ -178,7 +203,10 @@ export async function handleWatches(req, res, url, seg, ctx) {
         w.scope === scope &&
         w.depth === b.depth,
     );
-    if (same) return (send(res, 200, view(same)), true);
+    if (same) {
+      same.mailOwn = b.mailOwn ?? same.mailOwn;
+      return (send(res, 200, view(same)), true);
+    }
     const bobj = branch === 'main' ? ds : ds.branchSet?.get(branch);
     if (!bobj) return (fail(res, 404, `no such branch: ${branch}`, { code: 'not-found' }), true);
     const head = headSeq(bobj);
@@ -191,6 +219,7 @@ export async function handleWatches(req, res, url, seg, ctx) {
       entity: b.entity,
       scope,
       depth: b.depth,
+      mailOwn: b.mailOwn ?? false,
       created: new Date().toISOString(),
       since: head,
       seen: head,

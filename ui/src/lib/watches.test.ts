@@ -7,6 +7,7 @@ const watch = (o: Partial<w.Watch> = {}): w.Watch => ({
   branch: 'main',
   entity: 'http://example.org/uni#Professor',
   scope: 'entity',
+  mailOwn: false,
   created: '2026-11-01T00:00:00Z',
   since: 3,
   seen: 3,
@@ -22,6 +23,8 @@ describe('watch helpers', () => {
     expect(w.scopeLabel({ scope: 'subtree' })).toBe('Subtree');
     expect(w.scopeLabel({ scope: 'subtree', depth: 1 })).toBe('Subtree, 1 level');
     expect(w.scopeLabel({ scope: 'subtree', depth: 3 })).toBe('Subtree, 3 levels');
+    expect(w.scopeLabel({ scope: 'inferred' })).toBe('Inferred subtree');
+    expect(w.scopeLabel({ scope: 'inferred', depth: 2 })).toBe('Inferred subtree, 2 levels');
   });
 
   it('parses a depth from 1 to 1000 or none', () => {
@@ -75,6 +78,21 @@ describe('watch requests', () => {
     expect(calls[0].url).toBe('/$/watches?dataset=uni&entity=urn%3Aa%23b&graph=default');
     await w.listWatches();
     expect(calls[1].url).toBe('/$/watches');
+  });
+
+  it('changes the mail of own commits by naming the same watch again', async () => {
+    const calls = capture(watch());
+    await w.setMailOwn(watch({ scope: 'inferred', depth: 2, unread: 4 }), true);
+    expect(calls[0].url).toBe('/$/watches');
+    expect(calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({
+      dataset: 'uni',
+      branch: 'main',
+      entity: watch().entity,
+      scope: 'inferred',
+      depth: 2,
+      mailOwn: true,
+    });
   });
 
   it('creates, marks read and deletes', async () => {

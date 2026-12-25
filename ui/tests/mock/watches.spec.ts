@@ -79,6 +79,55 @@ test('watches a subtree from the entity frame and lists the commits that change 
   await expect(page.getByText('You watch no entities.')).toBeVisible();
 });
 
+test('watches the inferred subtree and chooses the mail of own commits', async ({
+  page,
+  request,
+}) => {
+  const branch = 'watch-inferred';
+  await newBranch(request, branch);
+  const update = async (u: string) => {
+    const r = await request.post(`/uni@${branch}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `INSERT DATA { ${u} }`,
+    });
+    expect(r.ok(), await r.text()).toBe(true);
+  };
+  await update(`<${UNI}Prof> <http://www.w3.org/2002/07/owl#equivalentClass> <${UNI}Professor>`);
+  await page.goto(ontologyUrl({ ds: 'uni', branch, iri: `${UNI}Professor` }));
+  const dialog = await openWatchDialog(page);
+  await dialog.getByLabel('Entity and inferred subtree').check();
+  await expect(dialog).toContainText('kept classification');
+  await dialog.getByLabel('Levels below it').fill('3');
+  await dialog.getByLabel('Also mail my own commits').check();
+  await dialog.getByRole('button', { name: 'Watch', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  // the choice is kept with the watch and can be changed there
+  await page.getByRole('button', { name: 'Watching', exact: true }).click();
+  const current = dialog.getByRole('list', { name: 'Your watches on this entity' });
+  await expect(current).toContainText('Inferred subtree, 3 levels');
+  const own = current.getByLabel('Mail my commits');
+  await expect(own).toBeChecked();
+  await own.uncheck();
+  await expect(own).not.toBeChecked();
+  await expect
+    .poll(async () => (await (await request.get('/$/watches')).json()).watches[0].mailOwn)
+    .toBe(false);
+  await own.check();
+  await expect(own).toBeEnabled();
+
+  await update(`<${UNI}Prof> <http://www.w3.org/2000/01/rdf-schema#label> "Prof"`);
+  await page.goto('/ui/watches');
+  const row = page.getByRole('row').filter({ hasText: `${UNI}Professor` });
+  await expect(row).toContainText('Inferred subtree, 3 levels');
+  await expect(row).toContainText('mails your commits');
+  await row.getByRole('button', { name: `${UNI}Professor` }).click();
+  const commit = matchedCommitsList(page).getByRole('listitem');
+  await expect(commit).toHaveCount(1);
+  await expect(commit).toContainText(`${UNI}Prof`);
+  await expect(commit.getByText('inferred', { exact: true })).toBeVisible();
+});
+
 test('stops watching from the entity frame', async ({ page, request }) => {
   const branch = 'watch-stop';
   await newBranch(request, branch);

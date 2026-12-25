@@ -157,7 +157,7 @@
                 {#if w.graph}<div class="faint small mono">{w.graph}</div>{/if}
                 {#if w.truncated}<span
                     class="badge"
-                    title="The graph's hierarchy is too large to follow, so only the entity itself is matched"
+                    title="The graph's hierarchy is too large to follow, so its edges are left out"
                     >entity only</span
                   >{/if}
                 {#if w.overflow}<span class="badge" title="Only the newest 200 matches are kept"
@@ -165,7 +165,11 @@
                   >{/if}
               </td>
               <td>{w.dataset}{w.branch !== MAIN ? `@${w.branch}` : ''}</td>
-              <td>{scopeLabel(w)}</td>
+              <td
+                >{scopeLabel(w)}{#if w.mailOwn}<div class="faint small">
+                    mails your commits
+                  </div>{/if}</td
+              >
               <td
                 >{#if w.unread}<span class="badge unread">{w.unread}</span>{:else}<span
                     class="faint">0</span
@@ -199,6 +203,11 @@
                             {#if m.own}<span class="badge">yours</span>{/if}
                             {#if m.unread}<span class="badge unread">new</span>{/if}
                             {#if !m.exact}<span class="badge">unverified</span>{/if}
+                            {#if m.inferred}<span
+                                class="badge"
+                                title="Some of these are below the entity in the kept classification alone"
+                                >inferred</span
+                              >{/if}
                             {#if m.partial}<span
                                 class="badge"
                                 title="The ancestor walk stopped at its bound, so members may be missing"

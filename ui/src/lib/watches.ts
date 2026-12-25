@@ -1,12 +1,12 @@
 // Watches on entities (ROADMAP item 619, docs/specs/U12-ontology-workbench/SPEC.md#watches):
-// a user watches an entity, or an entity and its asserted subtree, in one graph of one
-// branch, and the server records the commits that change it. The routes are `/$/watches`
+// a user watches an entity, alone or with its asserted or inferred subtree, in one graph of
+// one branch, and the server records the commits that change it. The routes are `/$/watches`
 // (docs/API.md#watches). Every answer is the caller's own watches, filtered by what the
 // caller can read now, so the UI never filters for access itself.
 import { json } from './api';
 import type { PollRetry } from './poll';
 
-export type WatchScope = 'entity' | 'subtree';
+export type WatchScope = 'entity' | 'subtree' | 'inferred';
 
 export type Watch = {
   id: string;
@@ -18,6 +18,8 @@ export type Watch = {
   scope: WatchScope;
   /** for a subtree, the most levels below the entity that count */
   depth?: number;
+  /** the caller's own commits are mailed too */
+  mailOwn: boolean;
   created: string;
   since: number;
   seen: number;
@@ -49,6 +51,8 @@ export type WatchMatch = {
   partial?: boolean;
   exact: boolean;
   own?: boolean;
+  /** some members are below the entity in the kept classification alone */
+  inferred?: boolean;
   unread: boolean;
 };
 
@@ -61,6 +65,8 @@ export type NewWatch = {
   entity: string;
   scope?: WatchScope;
   depth?: number;
+  /** absent leaves a watch that exists as it is */
+  mailOwn?: boolean;
 };
 
 const enc = encodeURIComponent;
@@ -87,7 +93,7 @@ export const listWatches = (
     { signal, retry },
   );
 
-/** Watch an entity; the same watch again answers the existing one. */
+/** Watch an entity; the same watch again answers the existing one, with `mailOwn` changed. */
 export const createWatch = (w: NewWatch) =>
   json<Watch>('/$/watches', {
     method: 'POST',
@@ -113,11 +119,24 @@ export const markSeen = (id: string, commit: number) =>
     body: JSON.stringify({ commit }),
   });
 
-/** How a watch reads in a list: "Entity", "Subtree" or "Subtree, 2 levels". */
+/** Change whether the matches of the caller's own commits are mailed for `w`. */
+export const setMailOwn = (w: Watch, mailOwn: boolean) =>
+  createWatch({
+    dataset: w.dataset,
+    branch: w.branch,
+    graph: w.graph,
+    entity: w.entity,
+    scope: w.scope,
+    depth: w.depth,
+    mailOwn,
+  });
+
+/** How a watch reads in a list: "Entity", "Subtree" or "Inferred subtree, 2 levels". */
 export function scopeLabel(w: Pick<Watch, 'scope' | 'depth'>): string {
   if (w.scope === 'entity') return 'Entity';
-  if (!w.depth) return 'Subtree';
-  return `Subtree, ${w.depth} ${w.depth === 1 ? 'level' : 'levels'}`;
+  const name = w.scope === 'inferred' ? 'Inferred subtree' : 'Subtree';
+  if (!w.depth) return name;
+  return `${name}, ${w.depth} ${w.depth === 1 ? 'level' : 'levels'}`;
 }
 
 /** The watch among `ws` that covers exactly this entity, graph and branch with this scope. */

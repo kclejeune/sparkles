@@ -1,7 +1,8 @@
 <script lang="ts">
   // The watch button of the entity frame (ROADMAP item 619, U12 "Watches"). It shows whether
   // the caller watches this entity on this branch and graph, and opens a dialog to watch the
-  // entity alone or with its asserted subtree, to an optional depth, or to stop watching.
+  // entity alone or with its asserted or inferred subtree, to an optional depth, to choose
+  // whether the caller's own commits are mailed too, or to stop watching.
   // The server decides who may watch: an anonymous caller or a static token gets 403
   // `watch-needs-owner`, and the button then hides.
   import { ApiError, errorMessage } from '$lib/api';
@@ -14,6 +15,7 @@
     listWatches,
     parseDepth,
     scopeLabel,
+    setMailOwn,
     type Watch,
     type WatchMail,
     type WatchScope,
@@ -37,6 +39,7 @@
   let open = $state(false);
   let scope = $state<WatchScope>('entity');
   let depth = $state('');
+  let mailOwn = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -94,7 +97,7 @@
     return () => runs.abortAll();
   });
 
-  const parsed = $derived(scope === 'subtree' ? parseDepth(depth) : undefined);
+  const parsed = $derived(scope === 'entity' ? undefined : parseDepth(depth));
 
   async function watch() {
     if (parsed === 'invalid' || !known) return;
@@ -103,7 +106,16 @@
     busy = true;
     error = null;
     try {
-      await createWatch({ dataset, branch, graph, entity, scope, depth: parsed });
+      await createWatch({
+        dataset,
+        branch,
+        graph,
+        entity,
+        scope,
+        depth: parsed,
+        // left out, a watch that exists keeps what it has
+        mailOwn: mailOwn || undefined,
+      });
       if (at === shown) await load();
       void watchCount.refresh();
       toasts.push(
@@ -118,6 +130,22 @@
     } finally {
       if (owns()) busy = false;
     }
+  }
+
+  async function mailOwnOf(w: Watch, on: boolean) {
+    const at = shown;
+    const owns = claimWrite();
+    busy = true;
+    error = null;
+    try {
+      await setMailOwn(w, on);
+    } catch (e) {
+      if (owns()) error = errorMessage(e);
+      else toasts.error('Could not change the watch', e);
+    }
+    // read again after a failure too, so the box shows what the server holds
+    if (at === shown) await load();
+    if (owns()) busy = false;
   }
 
   async function unwatch(w: Watch) {
@@ -179,6 +207,16 @@
             <span>{scopeLabel(w)}</span>
             {#if w.unread}<span class="badge">{w.unread} unread</span>{/if}
             <span class="spacer"></span>
+            {#if mail?.address}
+              <label class="faint"
+                ><input
+                  type="checkbox"
+                  checked={w.mailOwn}
+                  disabled={busy}
+                  onchange={(e) => mailOwnOf(w, e.currentTarget.checked)}
+                /> Mail my commits</label
+              >
+            {/if}
             <button class="btn sm ghost" disabled={busy} onclick={() => unwatch(w)}
               >Stop watching</button
             >
@@ -194,7 +232,11 @@
       <label
         ><input type="radio" name="watch-scope" value="subtree" bind:group={scope} /> Entity and subtree</label
       >
-      {#if scope === 'subtree'}
+      <label
+        ><input type="radio" name="watch-scope" value="inferred" bind:group={scope} /> Entity and inferred
+        subtree</label
+      >
+      {#if scope !== 'entity'}
         <label class="depth"
           >Levels below it
           <input
@@ -211,7 +253,12 @@
         <p class="faint">
           The subtree follows rdfs:subClassOf, rdfs:subPropertyOf, skos:broader and skos:narrower as
           stated in this graph.
+          {#if scope === 'inferred'}
+            It also holds what the graph's kept classification places below the entity.{/if}
         </p>
+      {/if}
+      {#if mail?.address}
+        <label><input type="checkbox" bind:checked={mailOwn} /> Also mail my own commits</label>
       {/if}
     </fieldset>
     <p class="faint">
