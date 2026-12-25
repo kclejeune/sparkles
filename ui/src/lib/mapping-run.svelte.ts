@@ -50,12 +50,13 @@ export class MappingRunState {
   task = $state.raw<Task | null>(null);
   error = $state<string | null>(null);
 
-  #revision: Revision | null = null;
+  /** The head the preview read, which the run requires with `If-Match`. */
+  #revision = $state.raw<Revision | null>(null);
   #seq = 0;
   #ctl: AbortController | null = null;
   #deps: MappingRunDeps;
 
-  /** Called after a run finished, on the target it ran on. */
+  /** Called after a run finished, while its mapping and target are still on the screen. */
   onfinished: ((target: string, name: string) => void) | null = null;
 
   constructor(deps: Partial<MappingRunDeps> = {}) {
@@ -83,9 +84,24 @@ export class MappingRunState {
     return null;
   }
 
+  /** Whether the preview on the screen found that the run would succeed. */
+  get #accepted(): boolean {
+    return !!this.preview && ['commit', 'no-change'].includes(this.preview.outcome);
+  }
+
+  /** The head to run on, or null when the server did not confirm the one the preview read. */
+  get #reviewed(): Revision | null {
+    return this.#revision && this.#revision.commit === this.preview?.head ? this.#revision : null;
+  }
+
   /** Whether the preview on the screen allows the run. */
   get ready(): boolean {
-    return !this.busy && !!this.preview && ['commit', 'no-change'].includes(this.preview.outcome);
+    return !this.busy && this.#accepted && !!this.#reviewed;
+  }
+
+  /** Whether only the unconfirmed head of the preview holds the run back. */
+  get unverified(): boolean {
+    return this.#accepted && !this.#reviewed;
   }
 
   /** Point the form at a mapping and a branch. A run in flight keeps its own target. */
@@ -171,24 +187,27 @@ export class MappingRunState {
   /** Commit the previewed run. A write is never aborted here once it was sent. */
   async run() {
     const m = this.mapping;
-    if (!m || !this.ready) return;
+    const revision = this.#reviewed;
+    if (!m || !this.ready || !revision) return;
+    // another mapping, target or input takes the form over, and this run's answer then
+    // changes nothing on the screen
     const seq = this.#seq;
     const target = this.target;
     this.busy = 'run';
     this.error = null;
     try {
       const { parts } = runParts(this.required, this.files, this.extra);
-      const r = await this.#deps.run(target, m, this.options, parts, this.#revision);
+      const r = await this.#deps.run(target, m, this.options, parts, revision);
       let run: MappingRun | null;
       if ('task' in r) {
-        run = await this.#follow(r.task, seq);
         if (seq !== this.#seq) return;
+        run = await this.#follow(r.task, seq);
       } else run = r.run;
-      this.onfinished?.(target, m.name);
       if (seq !== this.#seq) return;
       this.result = run;
       this.preview = null;
       this.#revision = null;
+      this.onfinished?.(target, m.name);
     } catch (e) {
       if (seq !== this.#seq) return;
       this.preview = null;

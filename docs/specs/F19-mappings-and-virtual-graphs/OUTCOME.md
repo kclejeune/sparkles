@@ -46,7 +46,8 @@ away and back also ends the starter's access to the task.
   `/ui/workbench/mappings`, and not a tab of the dataset's settings, because it needs the
   editor's room and a branch selector. It lists the mappings, edits them in Turtle and YAML
   modes, and always previews a run before it commits. The run names the previewed version and
-  sends the previewed head in `If-Match`. The catalogue keeps one `lastRun`, so the page reads
+  sends the previewed head in `If-Match`, in both write modes, and a preview whose headers do
+  not confirm its own head cannot be run. The catalogue keeps one `lastRun`, so the page reads
   earlier runs from the commit messages `mapping NAME (version V)` of the selected branch, and
   appends a note to that message instead of replacing it. Runs with another message and runs
   without a commit are missing from that list. The code is `ui/src/lib/mappings.ts`,

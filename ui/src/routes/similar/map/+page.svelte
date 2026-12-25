@@ -26,9 +26,11 @@
     keepSelected,
     keyOf,
     lassoed,
+    legendKey,
     boxed,
     NONE,
     numericBuckets,
+    OUTSIDE_KEY,
     positions,
     VALUES_CAP,
     valuesQuery,
@@ -44,7 +46,7 @@
   import { lensSwatch, OTHER } from '$lib/lens';
   import { displayIri } from '$lib/rdf';
   import { selection, SELECTION_CAP } from '$lib/selection.svelte';
-  import { LatestRun } from '$lib/supersede';
+  import { isAbort, LatestRun } from '$lib/supersede';
   import { fmtScore, resolvePredicate, vectorSearch } from '$lib/vectors';
   import CommunityControls from '$components/CommunityControls.svelte';
   import EmbeddingMap from '$components/EmbeddingMap.svelte';
@@ -249,7 +251,9 @@
     loading = true;
     error = null;
     try {
-      const r = await api.computeProjection(name, ix, method);
+      const r = await api.computeProjection(name, ix, method, {
+        signal: runs.signal('load'),
+      });
       if (!owns()) return;
       if ('task' in r) {
         task = r.task;
@@ -258,7 +262,7 @@
       }
       await load({ compute: false });
     } catch (e) {
-      if (!owns()) return;
+      if (!owns() || isAbort(e)) return;
       error = failure(e);
       loading = false;
     }
@@ -372,7 +376,12 @@
       const { list, colourIndex, outside } = communityColours(points, leiden.communities, OTHER);
       // the points of a new region have no community until the run is read again
       if (outside && !leiden.running)
-        list.push({ key: '', label: 'in no community', count: outside, colour: OTHER });
+        list.push({
+          key: OUTSIDE_KEY,
+          label: 'in no community',
+          count: outside,
+          colour: OTHER,
+        });
       return { list, colourIndex, title: 'Leiden community' };
     }
     if (head.colour && points.colours) {
@@ -987,7 +996,7 @@
         <aside class="legend" aria-label="Legend">
           <h2>Colour by {legend.title}</h2>
           <ul>
-            {#each legend.list as c (c.key + c.colour)}
+            {#each legend.list as c (legendKey(c))}
               <li>
                 <span class="sw" style:background={lensSwatch(c.colour)}></span>
                 <span class="lab">{c.label}</span>

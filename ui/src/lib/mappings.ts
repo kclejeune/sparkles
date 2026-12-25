@@ -315,7 +315,8 @@ export const PREVIEW_CHANGES = 50;
 
 /**
  * Run a mapping without committing. A preview that would be refused is an answer too. The
- * revision is the head the preview read, or null when the server did not name it.
+ * revision is the head the preview read. It is null when the server's headers do not name the
+ * selected branch at that head, and nothing can then be run on the preview.
  */
 export async function previewMapping(
   target: string,
@@ -350,7 +351,8 @@ export async function previewMapping(
     throw new Error('The server did not answer with a preview, and may have run the mapping.');
   let revision: Revision | null = null;
   try {
-    if (headers) revision = servingRevision(target, headers);
+    const serving = headers && servingRevision(target, headers);
+    if (serving && serving.commit === preview.head) revision = serving;
   } catch {
     revision = null;
   }
@@ -358,7 +360,7 @@ export async function previewMapping(
 }
 
 /**
- * Run a mapping and commit once. With the preview's revision, a branch that moved since
+ * Run a mapping and commit once, on the revision its preview read. A branch that moved since
  * refuses the run. A run of more than ten seconds answers with its task.
  */
 export async function runMapping(
@@ -366,14 +368,14 @@ export async function runMapping(
   m: Pick<StoredMapping, 'name' | 'version'>,
   o: RunOptions,
   parts: readonly { name: string; file: File }[],
-  revision: Revision | null,
+  revision: Revision,
 ): Promise<{ run: MappingRun } | { task: Task }> {
   const { path, body } = runRequest(target, m, o, parts, {});
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'If-Match': revisionTag(revision),
     'Sparkles-Commit-Message': commitMessageHeader(runMessage(m.name, m.version.version, o.note)),
   };
-  if (revision) headers['If-Match'] = revisionTag(revision);
   const res = await request(path, { method: 'POST', headers, body });
   const answer = await res.json();
   return res.status === 202 ? { task: answer as Task } : { run: answer as MappingRun };

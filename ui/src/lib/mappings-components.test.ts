@@ -53,7 +53,7 @@ describe('MappingRunPanel', () => {
             ],
           },
         },
-        revision: null,
+        revision: { datasetId: 'd', branchId: 'd', commit: 1 },
       })) as never,
     });
     run.open('org', mapping);
@@ -63,6 +63,22 @@ describe('MappingRunPanel', () => {
     expect(body).toContain('The run would add 2 quads and remove 0 quads.');
     expect(body.replace(/\s+/g, ' ')).toContain('first 1 of 2 changes');
     expect(body).not.toContain('Preview the run first');
+    expect(body).not.toContain('run-unverified');
+  });
+
+  it('says why a preview without a confirmed head cannot run', async () => {
+    const run = new MappingRunState({
+      preview: (async () => ({
+        preview: { dryRun: true, wouldCommit: true, outcome: 'commit', head: 1 },
+        revision: null,
+      })) as never,
+    });
+    run.open('org@dev', mapping);
+    run.setFile('people.csv', new File([''], 'people.csv'));
+    await run.dryRun();
+    const body = panel(run).replace(/\s+/g, ' ');
+    expect(body).toContain('did not confirm which commit of dev it previewed');
+    expect(body).toMatch(/disabled(="")? title="The previewed commit is not confirmed"/);
   });
 
   it('offers no run to a caller who may not write', () => {

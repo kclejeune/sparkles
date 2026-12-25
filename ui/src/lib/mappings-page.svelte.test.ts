@@ -107,6 +107,53 @@ describe('the Mappings page', () => {
     expect(s.dirty).toBe(true);
   });
 
+  /** The page with mapping `a` open, whose older versions answer when `answer` is called. */
+  async function restoring() {
+    const pending = new Map<
+      number,
+      { done: (m: StoredMapping) => void; fail: (e: Error) => void }
+    >();
+    const { s } = setup({
+      get: (async (_: string, name: string, o: { version?: number } = {}) =>
+        o.version
+          ? new Promise((done, fail) => pending.set(o.version!, { done, fail }))
+          : mapping(name, 3)) as never,
+    });
+    await s.setDataset('org');
+    await s.show('a');
+    const answer = (v: number) => pending.get(v)!.done(mapping('a', v, `old ${v}`));
+    return { s, answer, fail: (v: number) => pending.get(v)!.fail(new Error('gone')) };
+  }
+
+  it('keeps the last of two restores, whichever answers first', async () => {
+    const { s, answer, fail } = await restoring();
+    const first = s.restore(1);
+    const second = s.restore(2);
+    answer(2);
+    await second;
+    answer(1);
+    await first;
+    expect(s.draft).toMatchObject({ text: 'old 2', message: 'Restore version 2' });
+    const failing = s.restore(1);
+    const last = s.restore(2);
+    answer(2);
+    fail(1);
+    await Promise.all([failing, last]);
+    expect(s.editError).toBeNull();
+  });
+
+  it.each([
+    ['an edit', (s: MappingsPageState) => s.edit({ text: 'mine' }), 'mine'],
+    ['a revert', (s: MappingsPageState) => s.revert(), 'text of a'],
+  ] as const)('keeps %s made before a restore answered', async (_, act, text) => {
+    const { s, answer } = await restoring();
+    const late = s.restore(1);
+    act(s);
+    answer(1);
+    await late;
+    expect(s.draft?.text).toBe(text);
+  });
+
   it('deletes the version on the screen', async () => {
     const { s, deps } = setup();
     await s.setDataset('org');

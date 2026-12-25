@@ -84,6 +84,8 @@ export class MappingsPageState {
 
   #deps: MappingsDeps;
   #seq = 0;
+  /** Moves on with every change of the draft, so that a late restore overwrites none. */
+  #draftSeq = 0;
   #listSeq = 0;
   #historySeq = 0;
 
@@ -124,6 +126,7 @@ export class MappingsPageState {
 
   close() {
     this.#seq++;
+    this.#draftSeq++;
     this.#historySeq++;
     this.open = null;
     this.opening = false;
@@ -168,11 +171,14 @@ export class MappingsPageState {
     const d = this.draft;
     if (!d) return;
     const text = d.text === KINDS[d.kind].starter ? KINDS[kind].starter : d.text;
+    this.#draftSeq++;
     this.draft = { ...d, kind, text };
   }
 
   edit(change: Partial<MappingDraft>) {
-    if (this.draft) this.draft = { ...this.draft, ...change };
+    if (!this.draft) return;
+    this.#draftSeq++;
+    this.draft = { ...this.draft, ...change };
   }
 
   async show(name: string) {
@@ -205,22 +211,26 @@ export class MappingsPageState {
     }
   }
 
-  /** Put an older version's text in the editor. A save then stores it as a new version. */
+  /**
+   * Put an older version's text in the editor. A save then stores it as a new version. Another
+   * restore, an edit or a save that comes before the answer takes the draft over.
+   */
   async restore(version: number) {
     const { ds, open } = this;
     if (!ds || !open) return;
-    const seq = this.#seq;
+    const seq = ++this.#draftSeq;
     try {
       const m = await this.#deps.get(ds, open.name, { version });
-      if (seq !== this.#seq) return;
+      if (seq !== this.#draftSeq) return;
       this.draft = { ...draftOf(m), message: `Restore version ${version}` };
       this.editError = null;
     } catch (e) {
-      if (seq === this.#seq) this.editError = errorMessage(e);
+      if (seq === this.#draftSeq) this.editError = errorMessage(e);
     }
   }
 
   revert() {
+    this.#draftSeq++;
     if (this.open) this.draft = draftOf(this.open);
     this.editError = null;
   }
@@ -230,6 +240,7 @@ export class MappingsPageState {
     const { ds, draft, open } = this;
     if (!ds || !draft || this.saving || this.invalid) return null;
     const seq = this.#seq;
+    this.#draftSeq++;
     this.saving = true;
     this.editError = null;
     this.conflict = false;

@@ -161,6 +161,13 @@ describe('runs', () => {
     expect(r.revision).toBeNull();
   });
 
+  it('gives no revision when the headers name another head than the preview', async () => {
+    serve(preview({ head: 8 }), { headers });
+    const r = await previewMapping('org@dev', mapping(), RUN_DEFAULTS, []);
+    expect(r.preview.head).toBe(8);
+    expect(r.revision).toBeNull();
+  });
+
   it('does not take the answer of a real run as a preview', async () => {
     serve({ mapping: 'people', rows: 1, quads: 1 });
     await expect(previewMapping('org', mapping(), RUN_DEFAULTS, [])).rejects.toThrow(
@@ -168,9 +175,10 @@ describe('runs', () => {
     );
   });
 
+  const at = { datasetId: ID, branchId: ID, commit: 7 };
+
   it('runs on the previewed head and records the version and the note', async () => {
     const calls = serve({ mapping: 'people', rows: 1, quads: 2, warnings: [] });
-    const at = { datasetId: ID, branchId: ID, commit: 7 };
     const r = await runMapping('org', mapping(), { ...RUN_DEFAULTS, note: 'May' }, [], at);
     const h = new Headers(calls[0].init.headers);
     expect(h.get('If-Match')).toBe(`W/"${ID}:7:ttl"`);
@@ -181,10 +189,12 @@ describe('runs', () => {
   });
 
   it('answers with the task of a long run', async () => {
-    serve({ id: '4', state: 'running' }, { status: 202 });
-    expect(await runMapping('org', mapping(), RUN_DEFAULTS, [], null)).toEqual({
+    const calls = serve({ id: '4', state: 'running' }, { status: 202 });
+    const o = { ...RUN_DEFAULTS, mode: 'replace' as const };
+    expect(await runMapping('org', mapping(), o, [], at)).toEqual({
       task: { id: '4', state: 'running' },
     });
+    expect(new Headers(calls[0].init.headers).get('If-Match')).toBe(`W/"${ID}:7:ttl"`);
   });
 });
 

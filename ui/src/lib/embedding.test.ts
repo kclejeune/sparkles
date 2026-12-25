@@ -9,9 +9,12 @@ import {
   keepSelected,
   keyOf,
   lassoed,
+  legendKey,
   MAX_CATEGORIES,
   NONE,
   numericBuckets,
+  OTHER_KEY,
+  OUTSIDE_KEY,
   parsePoints,
   pointsOf,
   positions,
@@ -266,5 +269,32 @@ describe('the colours of a community run', () => {
     const { list, colourIndex } = communityColours(many, { of, sizes: new Map() }, 12);
     expect(list.at(-1)).toMatchObject({ label: 'other', count: 2, colour: 12 });
     expect([...colourIndex].filter((c) => c === 12)).toHaveLength(2);
+  });
+
+  it('keep the rows of other and of the points outside the run apart', () => {
+    const many = pointsOf(
+      Array.from({ length: 12 }, (_, i) => ({ entity: `n${i}`, x: 0, y: 0 })),
+      false,
+    );
+    // two of the twelve are outside the run, and two communities are past the legend
+    const of = new Map(many.entities.slice(0, 10).map((e, i) => [e, String(i)]));
+    const { list, outside } = communityColours(many, { of, sizes: new Map() }, 12);
+    expect(outside).toBe(2);
+    const rows = [
+      ...list,
+      { key: OUTSIDE_KEY, label: 'in no community', count: outside, colour: 12 },
+    ];
+    expect(rows.filter((c) => c.colour === 12)).toHaveLength(2);
+    expect(new Set(rows.map(legendKey)).size).toBe(rows.length);
+  });
+
+  it('keep a category that reads like a reserved key apart', () => {
+    const counts = Array.from({ length: MAX_CATEGORIES + 1 }, (_, i) => ({
+      key: i ? `c${i}` : OTHER_KEY,
+      label: `c${i}`,
+      count: MAX_CATEGORIES + 1 - i,
+    }));
+    const { list } = categories(counts, 12);
+    expect(new Set(list.map(legendKey)).size).toBe(MAX_CATEGORIES + 1);
   });
 });

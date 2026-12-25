@@ -125,7 +125,11 @@
             class="btn"
             class:primary={run.ready}
             disabled={!run.ready}
-            title={run.ready ? undefined : 'Preview the run first'}
+            title={run.ready
+              ? undefined
+              : run.unverified
+                ? 'The previewed commit is not confirmed'
+                : 'Preview the run first'}
             onclick={() => run.run()}>{run.busy === 'run' ? 'Running…' : 'Run and commit'}</button
           >
         </div>
@@ -145,6 +149,12 @@
         {#if run.preview}
           <div class="answer" data-testid="run-preview" role="status">
             <p>{previewText(run.preview)}</p>
+            {#if run.unverified}
+              <div class="error-box" role="alert" data-testid="run-unverified">
+                The server did not confirm which commit of {branch} it previewed, so the run is held back.
+                Preview the run again.
+              </div>
+            {/if}
             {#if run.preview.error}<div class="error-box">{run.preview.error}</div>{/if}
             {#if run.preview.validation?.total}
               <p class="muted">

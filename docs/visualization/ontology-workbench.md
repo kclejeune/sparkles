@@ -124,7 +124,8 @@ A run takes one file for each file name in the mapping, and further files such a
 descriptions. **Preview the run** makes a dry run on the selected branch and shows how many
 quads it would add and remove, with the first 50 changes. **Run and commit** becomes available
 after a preview, uses the previewed version and inputs, and is refused when the branch has moved
-since. Any changed input needs a new preview. A run that takes longer than ten seconds shows
+since. It stays unavailable when the server's answer does not confirm the branch and the
+commit that the preview read. Any changed input needs a new preview. A run that takes longer than ten seconds shows
 its task and can be cancelled before it commits.
 
 **Run history** shows the counts and warnings of the last run on any branch. It also lists the

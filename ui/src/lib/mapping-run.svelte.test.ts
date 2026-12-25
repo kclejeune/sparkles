@@ -105,6 +105,54 @@ describe('a mapping run', () => {
     expect(s.busy).toBeNull();
   });
 
+  it.each([
+    ['add', null],
+    ['replace', null],
+    ['replace', { ...revision, commit: 6 }],
+  ] as const)('holds a run in mode %s back on the revision %o', async (mode, at) => {
+    const { s, d } = setup({
+      preview: (async () => ({ preview: preview(), revision: at })) as never,
+    });
+    s.setFile('people.csv', file);
+    s.set({ mode });
+    await s.dryRun();
+    expect(s.preview).not.toBeNull();
+    expect(s.ready).toBe(false);
+    expect(s.unverified).toBe(true);
+    await s.run();
+    expect(d.run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an answer', false],
+    ['a task', true],
+    ['a failure', false],
+  ])('leaves the form alone when %s arrives after another mapping opened', async (kind, task) => {
+    let settle!: () => void;
+    const getTask = vi.fn();
+    const { s } = setup({
+      run: (() =>
+        new Promise((done, fail) => {
+          settle = () =>
+            kind === 'a failure'
+              ? fail(new ApiError(412, 'moved'))
+              : done(task ? { task: { id: '4', state: 'running' } } : { run: answer });
+        })) as never,
+      getTask: getTask as never,
+    });
+    const finished = vi.fn();
+    s.onfinished = finished;
+    s.setFile('people.csv', file);
+    await s.dryRun();
+    const running = s.run();
+    s.open('other', mapping());
+    settle();
+    await running;
+    expect(finished).not.toHaveBeenCalled();
+    expect(getTask).not.toHaveBeenCalled();
+    expect([s.result, s.task, s.error, s.busy]).toEqual([null, null, null, null]);
+  });
+
   it('does not run a refused preview, or replace graphs it cannot name', async () => {
     const { s, d } = setup({
       preview: (async () => ({ preview: preview('rejected'), revision })) as never,

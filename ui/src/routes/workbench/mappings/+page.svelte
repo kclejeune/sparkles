@@ -91,8 +91,9 @@
     if (openName && t) untrack(() => void ctrl.loadHistory(t));
   });
   run.onfinished = (on) => {
+    if (on !== target) return;
     void ctrl.refresh();
-    if (on === target) void ctrl.loadHistory(on);
+    void ctrl.loadHistory(on);
   };
   onDestroy(() => {
     run.destroy();

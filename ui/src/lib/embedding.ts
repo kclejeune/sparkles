@@ -228,6 +228,20 @@ export function byDistance(
 export type Category = { key: string; label: string; count: number; colour: number };
 
 /**
+ * The keys of the legend's rows that stand for no category of the data: the categories past
+ * the palette, and the points a community run does not hold. Both have the colour of "other"
+ * and can be in one legend. A space first keeps them apart from IRIs and community numbers.
+ */
+export const OTHER_KEY = ' other';
+export const OUTSIDE_KEY = ' outside';
+
+/**
+ * The identity of a legend row. The colour tells a literal that reads like a reserved key from
+ * the row of that key, since only reserved rows have the colour of "other".
+ */
+export const legendKey = (c: Category) => `${c.colour}:${c.key}`;
+
+/**
  * The legend of a colouring: the `MAX_CATEGORIES` largest categories, each with a palette
  * index, and "other" for the rest. `index` maps each source index (a class or a colour
  * value) to its palette index.
@@ -248,7 +262,7 @@ export function categories(
       list.push({ key: c.key, label: c.label, count: c.count, colour: k });
     } else rest += c.count;
   });
-  if (rest) list.push({ key: '', label: 'other', count: rest, colour: other });
+  if (rest) list.push({ key: OTHER_KEY, label: 'other', count: rest, colour: other });
   return { list, index };
 }
 
