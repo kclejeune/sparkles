@@ -4,8 +4,12 @@ description: Check which Sparkles operations the source build supports and which
 
 # Capability matrix
 
-This page is an index of status. The [guides](guides/README.md) explain how to use each
-capability, and the [reference](reference/README.md) gives its options and limits.
+This transitional status index is being retired as capability ratings and limits move into
+each feature's guide. Start with the [feature index](FEATURES.md) to locate the guide for a
+workflow, the [engine comparison](COMPARISON.md) for peer tradeoffs and the
+[feature](guides-limitations.md) and [storage](architecture-limitations.md) limitation pages
+for operational bounds. Existing routes and headings remain here while that transition
+completes.
 
 ## Capability status
 

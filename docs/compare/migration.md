@@ -1,71 +1,63 @@
 ---
-description: Plan a move to Sparkles from Fuseki, another RDF store or a property graph, and see what carries over.
+description: Plan a move to Sparkles from Fuseki, QLever, Oxigraph, Blazegraph, GraphDB, Stardog, Fluree or a property graph.
 ---
 
 # Migration to Sparkles
 
-A migration moves data, queries and server policy, and each carries over to a different
-degree. Load a copy into a fresh Sparkles store and compare the application's own queries
-before changing a production URL. Keep the source system until the answers match.
+A migration moves data, queries, reasoning or validation rules and server policy, and each
+layer transfers at a different cost. Load a copy into a fresh Sparkles store and verify answers
+before switching production traffic.
 
-## Data transfer
+## Cutover workflow
 
-Export each dataset as N-Quads to keep its named graphs, then load the file.
+Which stages stay identical across source engines, and where do vendor features diverge?
+
+```mermaid
+flowchart LR
+  S["Source store or tables"] --> E["Export N-Quads or CSV/Parquet"]
+  E --> L["Bulk load into fresh Sparkles store"]
+  L --> C["Configure rules, shapes and grants"]
+  C --> V["Verify counts, answers and restore"]
+  V --> X["Switch clients, keep source for rollback"]
+```
+
+Export each RDF dataset as N-Quads to preserve default and named graphs, then load in one pass:
 
 ```sh
 sparkles load --create --loc ./db export.nq.gz
 ```
 
-Inference rules, access policy and vendor query extensions stay behind. Check the
-[supported SPARQL](../querying/README.md#standards-conformance), choose a
-[reasoning mode](../reasoning/README.md#choosing-a-reasoning-mode) and set
-[access control](../server/README.md#access-control-and-security).
+Compressed N-Quads, N-Triples, Turtle, TriG, RDF/XML, JSON-LD, RDF Thrift and RDF Protobuf all
+load natively ([loading data](../storage/README.md#loading-data)). Inference rules, access
+control and vendor extensions stay outside the dump, so configure
+[reasoning](../reasoning/README.md#choosing-a-reasoning-mode),
+[validation](../reasoning/validation.md) and
+[access control](../server/README.md#access-control-and-security) before testing queries.
 
-## Source systems
+## Guides by source system
 
-### Fuseki and Jena
+- **Apache Jena and Fuseki:** convert assembler and Shiro files, dump TDB2 stores and adopt
+  HTTP clients or the JVM binding ([Fuseki and Jena guide](fuseki-and-jena.md)).
+- **QLever and Oxigraph:** reload source RDF, check numeric lexical identity, translate `ql:`
+  predicates and compare durability and embedded runtimes
+  ([QLever and Oxigraph guide](qlever-and-oxigraph.md)).
+- **Blazegraph and Ontotext GraphDB:** strip query hints, replace `bds:search`, GAS programs
+  and Elasticsearch connectors and plan around single-writer replication
+  ([Blazegraph and GraphDB guide](blazegraph-and-graphdb.md)).
+- **Stardog:** replace live virtual SQL graphs with mapped loads, translate ICV constraints to
+  SHACL and port stored queries ([Stardog guide](stardog.md)).
+- **Property graphs and Neo4j:** map nodes, labels and edge properties to RDF 1.2 triple terms
+  and translate Cypher to SPARQL ([property graphs and Neo4j guide](property-graphs.md)).
+- **Fluree:** export RDF data, review unsigned commits and single-writer boundaries in
+  [Sparkles versus Fluree](../COMPARISON.md#vs-fluree) and rewrite JSON-LD queries in SPARQL.
 
-Standard SPARQL and Graph Store requests carry over. TDB2 files must be dumped and
-reloaded, and custom Java handlers need a replacement.
+## Cutover verification
 
-- [Migration checklist](../COMPARISON.md#fuseki-migration-checklist)
-- [Convert a Fuseki configuration](../USAGE.md#migrating-from-fuseki)
-- [Jena clients](../USAGE.md#fuseki-and-jena-clients) and the
-  [JVM binding](../reference/bindings.md#jvm-sparkles-jena)
-
-### QLever
-
-Load the RDF files that the QLever index was built from. Check that both engines return
-the same answers before comparing times. [Sparkles and QLever](../COMPARISON.md#vs-qlever)
-lists the differences.
-
-### Oxigraph
-
-Move the data as N-Quads, then replace the embedded calls with a
-[Sparkles binding](../reference/bindings.md). An application that runs its store inside a
-browser cannot move. [Sparkles and Oxigraph](../COMPARISON.md#vs-oxigraph) has the details.
-
-### GraphDB, Stardog and Blazegraph
-
-Export RDF and translate the parts that are specific to the product, such as custom rule
-sets, query hints and search predicates. Sparkles does not offer virtual graphs over a
-relational database, so [map that data to RDF](../USAGE.md#mappings-r2rml-rml-and-yarrrml)
-instead.
-
-### Property graphs
-
-Export nodes and edges as tables, then map them to RDF.
-
-- [Load CSV and TSV](../USAGE.md#loading-csv-and-tsv) for a direct conversion.
-- [Write a mapping](../USAGE.md#mappings-r2rml-rml-and-yarrrml) to choose the IRIs, classes
-  and predicates.
-- [Learn RDF graphs](../learn/rdf-graphs.md) to see how a statement can describe another
-  statement, which can hold edge properties.
-
-Sparkles does not run openCypher, so queries must be rewritten in SPARQL.
-
-## Next steps
-
-[Validate the new graph](../reasoning/validation.md) against its expected shapes,
-[test a restore](../operations/README.md#test-a-restore), and use the
-[benchmarks](../BENCHMARKS.md) to choose which queries to measure.
+1. Compare default and named graph counts between the source store and Sparkles.
+2. Diff SPARQL JSON result bags on representative queries for both term identity and numeric
+   equality.
+3. Enforce [SHACL or ShEx shapes](../reasoning/validation.md) and test caller permissions under
+   real roles.
+4. Run a backup and [test a restore](../operations/README.md#test-a-restore) on the target host.
+5. Use [Benchmarks](../BENCHMARKS.md) and [known tradeoffs](../BENCHMARKS.md#known-tradeoffs)
+   to set latency, cache and memory targets for load testing.
