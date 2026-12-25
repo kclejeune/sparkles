@@ -962,7 +962,7 @@ type Task = {
   message?: string;         // absolute paths cut to "…/" and their last component,
                             // except for callers with server-admin
   phase?: string;           // the step of a running task; see Task progress
-  estimatedRemainingMs?: number; // the predicted time to the end of a running task
+  estimatedRemainingMs?: number; // the predicted time to the end of the counted step
   cancellable: boolean;     // DELETE /$/tasks/{id} would be accepted now
   detail?: object;          // a typed result, for task kinds that have one
   // Fuseki's names

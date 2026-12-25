@@ -275,7 +275,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "finishedAt": date_time(),
         "progress": num().min(0).max(1),
         "phase": string() => "The step that a running task is in, such as `uploading`. A load uses `parsing`, `vocabulary`, `sorting`, `indexing` and `writing`. Absent when the message names no step.",
-        "estimatedRemainingMs": int().min(0) => "The predicted time until a running task ends. Absent while there is no estimate, and for work without a known total.",
+        "estimatedRemainingMs": int().min(0) => "The predicted time until the counted step that a running task is in ends, without the steps after it. Absent while there is no estimate, and for steps without a known total.",
         "message": string(),
         *"cancellable": boolean(),
         "detail": obj(&[], json!({

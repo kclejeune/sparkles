@@ -16166,7 +16166,7 @@ export interface components {
             } & {
                 [key: string]: unknown;
             };
-            /** @description The predicted time until a running task ends. Absent while there is no estimate, and for work without a known total. */
+            /** @description The predicted time until the counted step that a running task is in ends, without the steps after it. Absent while there is no estimate, and for steps without a known total. */
             estimatedRemainingMs?: number;
             finished?: string;
             /** Format: date-time */
