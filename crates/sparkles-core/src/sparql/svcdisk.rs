@@ -217,13 +217,23 @@ impl DiskTier {
             let meta = e.metadata()?;
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             match read_prefix(&e.path()) {
-                Ok(Some((scope, stored))) => {
+                Ok(Prefix::Entry(scope, stored)) => {
                     found.push((mtime, d, meta.len(), Some(scope), stored));
                 }
                 // another version: kept, and counted
-                Ok(None) => found.push((mtime, d, meta.len(), None, 0)),
-                Err(_) => {
+                Ok(Prefix::OtherVersion) => found.push((mtime, d, meta.len(), None, 0)),
+                Ok(Prefix::Damaged) => {
                     let _ = std::fs::remove_file(e.path());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                // the file may be whole: kept, and counted, but it answers nothing
+                Err(err) => {
+                    tracing::warn!(
+                        target: "sparkles::sparql::svcdisk",
+                        "{}: a SERVICE cache file cannot be read and is left in place: {err}",
+                        e.path().display()
+                    );
+                    found.push((mtime, d, meta.len(), None, 0));
                 }
             }
         }
@@ -329,6 +339,15 @@ impl DiskTier {
         }
     }
 
+    /// Report a file that could not be read, which stays where it is.
+    fn read_failed(&self, d: &Digest32, e: &std::io::Error) {
+        tracing::warn!(
+            target: "sparkles::sparql::svcdisk",
+            "{}: a SERVICE cache file cannot be read: {e}",
+            self.path(d).display()
+        );
+    }
+
     /// Make the removals so far durable.
     fn sync(&self) -> std::io::Result<()> {
         crate::fsutil::sync_dir(&self.dir)
@@ -363,9 +382,14 @@ impl DiskTier {
         };
         admit(size)?;
         let bytes = match read_bounded(&self.path(&d), self.max_entry_bytes(), size, admit)? {
-            Some(b) => b,
-            None => {
+            Content::Read(b) => b,
+            Content::Unusable => {
                 self.drop_if(&d, ver);
+                return Ok(None);
+            }
+            // a miss, and the file stays for a lookup that can read it
+            Content::Failed(e) => {
+                self.read_failed(&d, &e);
                 return Ok(None);
             }
         };
@@ -524,8 +548,12 @@ impl DiskTier {
         for (d, id, ver, size) in mine {
             admit(size)?;
             let bytes = match read_bounded(&self.path(&d), self.max_entry_bytes(), size, admit)? {
-                Some(b) => b,
-                None => continue,
+                Content::Read(b) => b,
+                Content::Unusable => continue,
+                Content::Failed(e) => {
+                    self.read_failed(&d, &e);
+                    continue;
+                }
             };
             let check = Check::Digests { key: d, scope };
             let e = match decode(&bytes, check, self.max_entry_bytes(), admit)? {
@@ -627,41 +655,61 @@ fn expired(stored: SystemTime, ttl: Duration) -> bool {
     !ttl.is_zero() && SystemTime::now().duration_since(stored).unwrap_or_default() >= ttl
 }
 
-/// The bytes of the file at `path`, or `None` when it cannot be read or is longer than
-/// `limit`. `admitted` bytes were admitted for it. A file that grew since is admitted
+/// What reading a whole file gave.
+enum Content {
+    Read(Vec<u8>),
+    /// the file is missing or longer than any the tier writes, so its entry is dropped
+    Unusable,
+    /// the read failed, which says nothing about the file
+    Failed(std::io::Error),
+}
+
+/// The bytes of the file at `path`, unless it is longer than `limit`. `admitted` bytes were admitted for it. A file that grew since is admitted
 /// for the difference with `admit` before it is read, and a refusal is the error.
 fn read_bounded(
     path: &Path,
     limit: u64,
     admitted: u64,
     admit: Admit<'_>,
-) -> crate::error::Result<Option<Vec<u8>>> {
-    let Ok(f) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let Ok(len) = f.metadata().map(|m| m.len()) else {
-        return Ok(None);
+) -> crate::error::Result<Content> {
+    let opened = std::fs::File::open(path).and_then(|f| {
+        let len = f.metadata()?.len();
+        Ok((f, len))
+    });
+    let (f, len) = match opened {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Content::Unusable),
+        Err(e) => return Ok(Content::Failed(e)),
     };
     if len > limit.saturating_add(HEAD as u64) {
-        return Ok(None);
+        return Ok(Content::Unusable);
     }
     let Ok(cap) = usize::try_from(len) else {
-        return Ok(None);
+        return Ok(Content::Unusable);
     };
     if len > admitted {
         admit(len - admitted)?;
     }
     let mut out = Vec::with_capacity(cap);
     // at most the bytes admitted, should the file grow while it is read
-    if f.take(len).read_to_end(&mut out).is_err() {
-        return Ok(None);
+    if let Err(e) = f.take(len).read_to_end(&mut out) {
+        return Ok(Content::Failed(e));
     }
-    Ok(Some(out))
+    Ok(Content::Read(out))
 }
 
-/// The scope digest and the stored time of the file at `path`, `None` for a file of
-/// another version, and an error for a file without the magic.
-fn read_prefix(path: &Path) -> std::io::Result<Option<(Digest32, u64)>> {
+/// What the head of a file says about it.
+enum Prefix {
+    /// the scope digest and the stored time of a file of this version
+    Entry(Digest32, u64),
+    /// a file of another version
+    OtherVersion,
+    /// a file without the magic or cut short
+    Damaged,
+}
+
+/// The head of the file at `path`. An error is a failed read.
+fn read_prefix(path: &Path) -> std::io::Result<Prefix> {
     let mut f = std::fs::File::open(path)?;
     let mut b = [0u8; HEAD + PREFIX];
     let mut n = 0;
@@ -672,18 +720,18 @@ fn read_prefix(path: &Path) -> std::io::Result<Option<(Digest32, u64)>> {
         }
     }
     if n < 12 || b[..8] != MAGIC {
-        return Err(std::io::Error::other("not a SERVICE cache file"));
+        return Ok(Prefix::Damaged);
     }
     if u32::from_le_bytes(b[8..12].try_into().expect("4 bytes")) != VERSION {
-        return Ok(None);
+        return Ok(Prefix::OtherVersion);
     }
     if n < b.len() {
-        return Err(std::io::Error::other("a SERVICE cache file cut short"));
+        return Ok(Prefix::Damaged);
     }
     let body = &b[HEAD..];
     let stored = u64::from_le_bytes(body[..8].try_into().expect("8 bytes"));
     let scope: Digest32 = body[40..72].try_into().expect("32 bytes");
-    Ok(Some((scope, stored)))
+    Ok(Prefix::Entry(scope, stored))
 }
 
 /// Why a file is not read.
@@ -1097,6 +1145,73 @@ mod tests {
             rows(),
             at,
         )
+    }
+
+    /// A directory where the file was, whose reads fail as those of a bad disk do.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(DIR);
+        let t = DiskTier::open(root.clone(), 1 << 20).unwrap();
+        let (e, gone) = (
+            entry("alice", "?s ?p ?o", SystemTime::now()),
+            entry("alice", "?a ?b ?c", SystemTime::now()),
+        );
+        t.put(&e);
+        t.put(&gone);
+        let path = t.path(&digest(e.key().as_bytes()));
+        let aside = dir.path().join("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let get = |t: &DiskTier, e: &Entry| t.get(e.key(), Duration::ZERO, &|_| Ok(())).unwrap();
+        // a miss that keeps the entry, which answers once its file can be read
+        assert!(get(&t, &e).is_none());
+        assert_eq!(t.entries(), 2);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(get(&t, &e).is_some());
+        // a file that is not there any more is forgotten
+        std::fs::remove_file(t.path(&digest(gone.key().as_bytes()))).unwrap();
+        assert!(get(&t, &gone).is_none());
+        assert_eq!(t.entries(), 1);
+        // opening the tier keeps and counts the unreadable file, and removes a damaged one
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        t.put(&gone);
+        let damaged = t.path(&digest(gone.key().as_bytes()));
+        std::fs::write(&damaged, b"not a cache file").unwrap();
+        drop(t);
+        let t = DiskTier::open(root, 1 << 20).unwrap();
+        assert_eq!(t.entries(), 1);
+        assert!(path.exists() && !damaged.exists());
+        assert!(get(&t, &e).is_none());
+    }
+
+    /// The same for a file whose permissions refuse the read, which `open` once removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_read_permission_survives_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(DIR);
+        let t = DiskTier::open(root.clone(), 1 << 20).unwrap();
+        let e = entry("alice", "?s ?p ?o", SystemTime::now());
+        t.put(&e);
+        let path = t.path(&digest(e.key().as_bytes()));
+        drop(t);
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0);
+        if std::fs::File::open(&path).is_ok() {
+            return; // the superuser reads it anyway
+        }
+        let t = DiskTier::open(root.clone(), 1 << 20).unwrap();
+        assert_eq!(t.entries(), 1);
+        drop(t);
+        mode(0o600);
+        let t = DiskTier::open(root, 1 << 20).unwrap();
+        let found = t.get(e.key(), Duration::ZERO, &|_| Ok(())).unwrap();
+        assert!(found.is_some(), "the entry was lost to a failed read");
     }
 
     #[test]

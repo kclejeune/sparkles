@@ -4052,7 +4052,8 @@ dataset's directory, named by the SHA-256 of its key, and the least recently use
 are removed first. The files hold neither the caller's scope nor the user information,
 query string and fragment of the endpoint's URL. Backups and clones leave the directory
 out, `POST /$/cache/clear/{ds}` empties it, and turning `disk` off removes it. A file
-from a newer release is neither read nor overwritten. A read-only server leaves the
+from a newer release is neither read nor overwritten. A file whose read fails answers
+nothing and stays in place, with a warning in the server log. A read-only server leaves the
 directory as it is and does not read it.
 
 Jena's management functions list and remove the caller's own entries:
