@@ -61,7 +61,8 @@ class WorkflowTest(unittest.TestCase):
 
     def test_saving_workflows_prune_their_families_on_main(self):
         expected = {
-            "ci.yml": ["mbx-store-clippy-", "v0-rust-clippy-", "mbx-store-tests-", "v0-rust-tests-"],
+            "ci.yml": ["mbx-store-clippy-", "v0-rust-clippy-", "mbx-store-tests-", "v0-rust-tests-",
+                       "v0-rust-windows-storage-"],
             "jvm-bindings.yml": ["mbx-store-jvm-", "v0-rust-jvm-"],
             "node-packages.yml": ["mbx-store-node-", "v0-rust-node-"],
             "python-wheels.yml": ["mbx-store-python-"],
