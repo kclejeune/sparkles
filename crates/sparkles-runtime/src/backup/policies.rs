@@ -264,10 +264,11 @@ pub struct Enabled {
 }
 
 impl Persisted {
-    /// Bring `enabled` in line with the settings `p` at `now`: it starts when the policy
-    /// is first seen enabled, starts again on another schedule, and ends when the policy
-    /// is disabled. Returns whether it changed.
-    fn track_enabled(&mut self, p: &PolicyConfig, now: DateTime<Utc>) -> bool {
+    /// Bring `enabled` in line with the settings `p`: it starts when the policy is first
+    /// seen enabled, starts again on another schedule, and ends when the policy is
+    /// disabled. Returns whether it changed. `now` is read only for a start, and must not
+    /// be earlier than the publication of `p`, since the first time recorded stays.
+    fn track_enabled(&mut self, p: &PolicyConfig, now: impl FnOnce() -> DateTime<Utc>) -> bool {
         let same = self
             .enabled
             .as_ref()
@@ -276,7 +277,7 @@ impl Persisted {
             return false;
         }
         self.enabled = p.enabled.then(|| Enabled {
-            since: fmt_time(now),
+            since: fmt_time(now()),
             schedule: p.schedule.clone(),
             timezone: p.timezone.clone(),
         });
@@ -566,7 +567,7 @@ impl Policies {
             self.lock_with(registry, |all| all.get(name).map(|e| e.config.clone()));
         let Some(p) = p else { return };
         let state = inner.state.policies.entry(p.name.clone()).or_default();
-        if state.track_enabled(&p, now) {
+        if state.track_enabled(&p, || now) {
             self.save_state(&inner);
         }
     }
@@ -589,7 +590,7 @@ impl Policies {
         let mut changed = untrack_absent(&mut inner, &names);
         for p in &configured {
             let state = inner.state.policies.entry(p.name.clone()).or_default();
-            changed |= state.track_enabled(p, now);
+            changed |= state.track_enabled(p, || now);
         }
         if changed {
             self.save_state(&inner);
@@ -665,7 +666,9 @@ impl Policies {
             .and_then(parse_time);
         let due = policy::latest_due(&s, tz, now, since);
         let state = inner.state.policies.entry(p.name.clone()).or_default();
-        let mut changed = state.track_enabled(p, now);
+        // the step may have begun before a reload or an edit published `p`, which has not
+        // recorded its time when the step comes first
+        let mut changed = state.track_enabled(p, || self.now());
         if let Some(due) = due {
             // persisted before anything runs, and only ever forward
             state.last_scheduled_for = Some(fmt_time(due));

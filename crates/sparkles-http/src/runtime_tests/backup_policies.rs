@@ -1871,69 +1871,130 @@ impl Clock for HookClock {
     }
 }
 
+/// A server whose backup config file holds hourly policies, at 12:00.
+struct Configured {
+    dir: tempfile::TempDir,
+    st: Arc<AppState>,
+    b: Arc<BackupState>,
+    clock: Arc<FakeClock>,
+    hooked: Arc<HookClock>,
+}
+
+impl Configured {
+    fn new(policies: &[(&str, bool)]) -> Configured {
+        let dir = tempfile::tempdir().unwrap();
+        write_policies(dir.path(), policies);
+        let data = dir.path().join("data");
+        let mut state =
+            AppState::new(&data, StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        let file = dir.path().join("backup.toml");
+        let b = Arc::new(BackupState::new(&data, Some(file), 2).unwrap());
+        let clock = FakeClock::at("2026-09-30T12:00:00Z");
+        let hooked = Arc::new(HookClock {
+            clock: clock.clone(),
+            hook: Mutex::new(None),
+        });
+        b.policies.set_clock(hooked.clone());
+        b.policies.set_engine(Fake::new(clock.clone()));
+        state.backup = Some(b.clone());
+        Configured {
+            dir,
+            st: Arc::new(state),
+            b,
+            clock,
+            hooked,
+        }
+    }
+
+    /// Since when policy `name` has been enabled, which a restart reads as well.
+    fn since(&self, name: &str) -> Option<String> {
+        let read = |p: &Policies| {
+            let inner = p.test_inner().lock();
+            let enabled = &inner.state.policies[name].enabled;
+            enabled.as_ref().map(|e| e.since.clone())
+        };
+        let since = read(&self.b.policies);
+        let saved = self.dir.path().join("data/backup");
+        let again = Policies::load(&saved, &Registry::default()).unwrap();
+        assert_eq!(read(&again), since, "{name} on disk");
+        since
+    }
+}
+
+/// Write `backup.toml` under `dir` with the hourly policies `(name, enabled)`.
+fn write_policies(dir: &FsPath, policies: &[(&str, bool)]) {
+    let repo = dir.join("repo");
+    let mut f = format!("version = 1\n[repositories.local]\ntype = \"fs\"\npath = {repo:?}\n");
+    for (name, enabled) in policies {
+        f += &format!(
+            "[policies.{name}]\nrepository = \"local\"\nschedule = \"0 * * * *\"\nenabled = {enabled}\n"
+        );
+    }
+    std::fs::write(dir.join("backup.toml"), f).unwrap();
+}
+
 /// A reload in the middle of a scheduler step keeps the enabled times it records: the step
 /// takes each later policy as it is then, not as it was when the step began (spec C21).
 #[tokio::test]
 async fn a_reload_during_a_scheduler_step_keeps_the_enabled_times() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("etc/backup.toml");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let repo = dir.path().join("repo");
-    let file = move |c: bool, d: bool| {
-        let mut f = format!("version = 1\n[repositories.local]\ntype = \"fs\"\npath = {repo:?}\n");
-        for (name, enabled) in [("a", true), ("c", c), ("d", d)] {
-            f += &format!(
-                "[policies.{name}]\nrepository = \"local\"\nschedule = \"0 * * * *\"\nenabled = {enabled}\n"
-            );
-        }
-        f
-    };
-    std::fs::write(&path, file(false, true)).unwrap();
-    let data = dir.path().join("data");
-    let mut state = AppState::new(&data, StoreOptions::default(), Duration::from_secs(30)).unwrap();
-    let b = Arc::new(BackupState::new(&data, Some(path.clone()), 2).unwrap());
-    let clock = FakeClock::at("2026-09-30T12:00:00Z");
-    let hooked = Arc::new(HookClock {
-        clock: clock.clone(),
-        hook: Mutex::new(None),
-    });
-    b.policies.set_clock(hooked.clone());
-    b.policies.set_engine(Fake::new(clock.clone()));
-    state.backup = Some(b.clone());
-    let st = Arc::new(state);
-    let since = |name: &str| {
-        let inner = b.policies.test_inner().lock();
-        let enabled = &inner.state.policies[name].enabled;
-        enabled.as_ref().map(|e| e.since.clone())
-    };
+    let s = Configured::new(&[("a", true), ("c", false), ("d", true)]);
     let first = Some("2026-09-30T12:00:00.000Z".to_string());
-    b.policies.evaluate_all(&st, t("2026-09-30T12:00:00Z"));
+    s.b.policies.evaluate_all(&s.st, t("2026-09-30T12:00:00Z"));
     assert_eq!(
-        (since("a"), since("c"), since("d")),
+        (s.since("a"), s.since("c"), s.since("d")),
         (first.clone(), None, first.clone())
     );
 
     // `a` is due, and starting its run reads the clock before the step comes to `c` and `d`
-    clock.set("2026-09-30T13:00:00Z");
+    s.clock.set("2026-09-30T13:00:00Z");
     let reloaded = Arc::new(Mutex::new(false));
-    let (b2, done) = (b.clone(), reloaded.clone());
-    *hooked.hook.lock() = Some(Box::new(move || {
-        std::fs::write(&path, file(true, false)).unwrap();
-        b2.reload().unwrap();
+    let (b, done, dir) = (s.b.clone(), reloaded.clone(), s.dir.path().to_path_buf());
+    *s.hooked.hook.lock() = Some(Box::new(move || {
+        write_policies(&dir, &[("a", true), ("c", true), ("d", false)]);
+        b.reload().unwrap();
         *done.lock() = true;
     }));
-    b.policies.evaluate_all(&st, t("2026-09-30T13:00:01Z"));
+    s.b.policies.evaluate_all(&s.st, t("2026-09-30T13:00:00Z"));
     assert!(*reloaded.lock(), "the run of `a` read the clock");
-    assert_eq!(since("a"), first);
+    assert_eq!(s.since("a"), first);
     let second = Some("2026-09-30T13:00:00.000Z".to_string());
-    assert_eq!(since("c"), second, "enabled by the reload");
-    assert_eq!(since("d"), None, "disabled by the reload");
-    // so does the file that a restart reads
-    let again = Policies::load(&data.join("backup"), &Registry::default()).unwrap();
-    let inner = again.test_inner().lock();
-    let saved = inner.state.policies["c"].enabled.as_ref();
-    assert_eq!(saved.map(|e| e.since.clone()), second);
-    assert!(inner.state.policies["d"].enabled.is_none());
+    assert_eq!(s.since("c"), second, "enabled by the reload");
+    assert_eq!(s.since("d"), None, "disabled by the reload");
+}
+
+/// A scheduler step that began before a reload, and comes to a policy after the reload has
+/// published it and before it has recorded its time, does not date it back to the start of
+/// the step. The policy would be overdue an hour early (spec C21).
+#[tokio::test]
+async fn a_scheduler_step_inside_a_reload_does_not_date_a_policy_back() {
+    let s = Configured::new(&[("c", false), ("d", true)]);
+    s.b.policies.evaluate_all(&s.st, t("2026-09-30T12:00:00Z"));
+    assert_eq!(s.since("c"), None);
+
+    write_policies(s.dir.path(), &[("c", true), ("d", false)]);
+    s.clock.set("2026-09-30T13:00:01Z");
+    // the reload reads the clock once it has published the policies, before it records them
+    let seen = Arc::new(Mutex::new(None));
+    let (b, st, published) = (s.b.clone(), s.st.clone(), seen.clone());
+    *s.hooked.hook.lock() = Some(Box::new(move || {
+        let enabled = b.registry.policies.read()["c"].config.enabled;
+        let recorded = |b: &BackupState| {
+            let inner = b.policies.test_inner().lock();
+            inner.state.policies["c"].enabled.is_some()
+        };
+        let before = recorded(&b);
+        b.policies.evaluate_all(&st, t("2026-09-30T12:59:59Z"));
+        *published.lock() = Some((enabled, before, recorded(&b)));
+    }));
+    s.b.reload().unwrap();
+    assert_eq!(
+        *seen.lock(),
+        Some((true, false, true)),
+        "published, not recorded by the reload, then recorded by the step"
+    );
+    let since = Some("2026-09-30T13:00:01.000Z".to_string());
+    assert_eq!(s.since("c"), since);
+    assert_eq!(s.since("d"), None);
 }
 
 /// Overdue counts scheduled instants, so a weekday schedule is not overdue over the
