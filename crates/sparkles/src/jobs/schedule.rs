@@ -201,7 +201,18 @@ fn records(state: &sparkles_core::control::ControlState) -> impl Iterator<Item =
 }
 
 pub(super) fn validate_records(base: &sparkles_core::control::ControlState) -> Result<()> {
-    for record in records(base) {
+    validate_records_with(base, &mut |_| Ok(()))
+}
+
+/// [`validate_records`], stopped by the first error of `step`, which runs for each record
+/// with its bytes.
+pub(super) fn validate_records_with(
+    base: &sparkles_core::control::ControlState,
+    step: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    for (k, v) in base.prefix(PREFIX) {
+        step(v.len())?;
+        let record = read(k, v);
         Plan::parse(&record?.job.definition.schedule)
             .map_err(|e| Error::Corrupt(format!("invalid stored recurring schedule: {e}")))?;
     }
@@ -220,7 +231,7 @@ pub(super) fn copy_records(c: &mut super::copy::Rewrite<'_>) -> Result<()> {
         for run in &mut r.active {
             *run = c.run_id(*run);
         }
-        c.put(k.to_vec(), ledger::encode(&r));
+        c.put(k.to_vec(), ledger::encode(&r))?;
         c.copied.schedules += 1;
     }
     Ok(())

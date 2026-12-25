@@ -272,6 +272,23 @@ fn result(id: Uuid) -> Vec<u8> {
     format!("jobs/analysis/result/{id}").into_bytes()
 }
 
+/// Refuse an analysis record of a kind, version or shape this build does not read.
+pub(super) fn validate_record(key: &[u8], value: &[u8]) -> Result<()> {
+    let is = |kind: &str| key.starts_with(format!("jobs/analysis/{kind}/").as_bytes());
+    if is("target") || is("current") {
+        ledger::decode::<Uuid>(key, value).map(drop)
+    } else if is("manifest") {
+        ledger::decode::<Manifest>(key, value).map(drop)
+    } else if is("result") {
+        ledger::decode::<Assessment>(key, value).map(drop)
+    } else {
+        Err(ledger::corrupt(
+            key,
+            "the analysis record is of an unknown kind",
+        ))
+    }
+}
+
 fn read<T: serde::de::DeserializeOwned>(state: &ControlState, key: &[u8]) -> Result<Option<T>> {
     state.get(key).map(|v| ledger::decode(key, v)).transpose()
 }

@@ -76,6 +76,12 @@ pub const CHUNK: usize = 32;
 /// (spec C26 §7.3). Its value is the JSON of an [`Origin`].
 pub const ORIGIN_KEY: &[u8] = b"core/origin";
 
+/// The entries between two checks of a caller's cancellation.
+const CHECK_ENTRIES: usize = 256;
+
+/// The checkpoint bytes written or hashed between two such checks.
+const CHECK_BYTES: usize = 4 << 20;
+
 /// The bytes past which `control.log` is replaced by a checkpoint, when it has also
 /// outgrown the last checkpoint.
 pub const LOG_CHECKPOINT_BYTES: u64 = 64 << 20;
@@ -328,28 +334,25 @@ impl PartialEq for ControlState {
 
 impl ControlState {
     /// A state at sequence `seq` that follows commit 0 and holds `entries`, as a clone
-    /// starts with. The entries may come in any order. One that no frame could have
-    /// written, or a key that appears twice, is refused.
+    /// starts with. An entry that no frame could have written is refused. `check` runs
+    /// every few hundred entries, and its first error stops the build.
     pub fn from_entries(
         seq: u64,
-        mut entries: Vec<(Box<[u8]>, Arc<[u8]>)>,
+        entries: std::collections::BTreeMap<Box<[u8]>, Arc<[u8]>>,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<ControlState> {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut bytes = 0;
         for (i, (key, value)) in entries.iter().enumerate() {
-            check_entry(key, Some(value))?;
-            if i > 0 && entries[i - 1].0 == *key {
-                return Err(corrupt(format!(
-                    "the key {} appears twice",
-                    String::from_utf8_lossy(key)
-                )));
+            if i.is_multiple_of(CHECK_ENTRIES) {
+                check()?;
             }
+            check_entry(key, Some(value))?;
             bytes += (key.len() + value.len()) as u64;
         }
         Ok(ControlState {
             seq,
             follows: 0,
-            entries: crate::store::pmap::PMap::from_sorted_iter(entries),
+            entries: crate::store::pmap::PMap::try_from_sorted_iter(entries, check)?,
             bytes,
             changed: None,
         })
@@ -450,22 +453,45 @@ impl ControlState {
 
 /// The bytes of `control.bin` for `state`.
 pub fn encode_checkpoint(state: &ControlState) -> Vec<u8> {
-    let mut out = Vec::with_capacity(40 + state.bytes as usize + state.len() * 6 + 32);
+    encode_checkpoint_with(state, &|| Ok(())).expect("nothing stops the encoding")
+}
+
+/// The bytes [`encode_checkpoint`] returns for `state`.
+pub fn checkpoint_bytes(state: &ControlState) -> u64 {
+    40 + state.bytes + state.len() as u64 * 6 + 32
+}
+
+/// [`encode_checkpoint`], stopped by the first error of `check`, which runs every few
+/// hundred entries and every few mebibytes.
+pub fn encode_checkpoint_with(
+    state: &ControlState,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(checkpoint_bytes(state) as usize);
     out.extend_from_slice(&CHECKPOINT_MAGIC);
     out.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&state.seq.to_le_bytes());
     out.extend_from_slice(&state.follows.to_le_bytes());
     out.extend_from_slice(&(state.len() as u64).to_le_bytes());
-    for (k, v) in state.entries.iter() {
+    let mut checked = 0;
+    for (i, (k, v)) in state.entries.iter().enumerate() {
+        if i.is_multiple_of(CHECK_ENTRIES) || out.len() - checked >= CHECK_BYTES {
+            check()?;
+            checked = out.len();
+        }
         out.extend_from_slice(&(k.len() as u16).to_le_bytes());
         out.extend_from_slice(k);
         out.extend_from_slice(&(v.len() as u32).to_le_bytes());
         out.extend_from_slice(v);
     }
-    let digest = sha2::Sha256::digest(&out);
-    out.extend_from_slice(&digest);
-    out
+    let mut digest = sha2::Sha256::new();
+    for part in out.chunks(CHECK_BYTES) {
+        check()?;
+        digest.update(part);
+    }
+    out.extend_from_slice(&digest.finalize());
+    Ok(out)
 }
 
 /// The state `control.bin` holds. A version this build does not read is refused with
@@ -811,12 +837,16 @@ mod tests {
     }
 
     #[test]
-    fn a_state_from_entries_equals_one_built_by_frames_and_refuses_repeats() {
-        let entry = |k: &str, v: &str| -> (Box<[u8]>, Arc<[u8]>) {
-            (k.as_bytes().into(), v.as_bytes().into())
+    fn a_state_from_entries_equals_one_built_by_frames() {
+        let entries = |all: &[(&str, &str)]| -> std::collections::BTreeMap<Box<[u8]>, Arc<[u8]>> {
+            all.iter()
+                .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+                .collect()
         };
-        let state = ControlState::from_entries(1, vec![entry("jobs/b", "2"), entry("jobs/a", "1")])
-            .unwrap();
+        let go = || Ok(());
+        let state =
+            ControlState::from_entries(1, entries(&[("jobs/b", "2"), ("jobs/a", "1")]), &go)
+                .unwrap();
         let framed = ControlState::default()
             .apply(&frame(1, 0, vec![put("jobs/a", "1"), put("jobs/b", "2")]))
             .unwrap();
@@ -826,11 +856,62 @@ mod tests {
             decode_checkpoint(&encode_checkpoint(&state)).unwrap(),
             state
         );
-        assert!(
-            ControlState::from_entries(1, vec![entry("jobs/a", "1"), entry("jobs/a", "2")])
-                .is_err()
+        assert_eq!(
+            encode_checkpoint(&state).len() as u64,
+            checkpoint_bytes(&state)
         );
-        assert!(ControlState::from_entries(1, vec![entry("", "1")]).is_err());
+        assert!(ControlState::from_entries(1, entries(&[("", "1")]), &go).is_err());
+    }
+
+    /// Whichever check fails, the build and the encoding stop there.
+    #[test]
+    fn a_stop_ends_the_build_and_the_encoding_of_a_state() {
+        let value: Arc<[u8]> = vec![0; 1 << 20].into();
+        let entries: std::collections::BTreeMap<Box<[u8]>, Arc<[u8]>> = (0..1000)
+            .map(|i| {
+                (
+                    format!("jobs/{i:04}").into_bytes().into(),
+                    value_of(i, &value),
+                )
+            })
+            .collect();
+        let state = ControlState::from_entries(1, entries.clone(), &|| Ok(())).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let stop_at = |n: usize| {
+            calls.set(0);
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                if calls.get() > n {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            }
+        };
+        let build = |n| ControlState::from_entries(1, entries.clone(), &stop_at(n));
+        let encode = |n| encode_checkpoint_with(&state, &stop_at(n));
+        build(usize::MAX).unwrap();
+        let checks = calls.get();
+        assert!(checks >= 4, "{checks}");
+        for n in 0..checks {
+            assert!(matches!(build(n), Err(Error::Cancelled)), "{n}");
+        }
+        assert_eq!(encode(usize::MAX).unwrap(), encode_checkpoint(&state));
+        let checks = calls.get();
+        // four for the entries and three for the digest
+        assert!(checks >= 7, "{checks}");
+        for n in 0..checks {
+            assert!(matches!(encode(n), Err(Error::Cancelled)), "{n}");
+        }
+    }
+
+    /// A few large values among small ones.
+    fn value_of(i: usize, large: &Arc<[u8]>) -> Arc<[u8]> {
+        if i.is_multiple_of(100) {
+            large.clone()
+        } else {
+            Arc::from(&b"1"[..])
+        }
     }
 
     #[test]

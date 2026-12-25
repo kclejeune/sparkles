@@ -313,7 +313,13 @@ fn a_clone_refuses_job_records_that_do_not_match_its_data() {
         graphs: Some(vec!["default".into()]),
         ..with_jobs()
     };
-    for spec in [past, partial] {
+    let uninferred = sparkles::cloning::Spec {
+        inferences: sparkles::cloning::Inferences::Drop,
+        ..with_jobs()
+    };
+    for spec in [past, partial, uninferred] {
+        let refused = src.clone_to_memory_with("refused", &spec, &Default::default());
+        assert!(matches!(refused, Err(sparkles::Error::Invalid(_))));
         let refused = src.clone_to_with(&to, &spec, &Default::default());
         assert!(matches!(refused, Err(sparkles::Error::Invalid(_))));
     }
@@ -369,6 +375,91 @@ fn a_clone_resumes_a_pinned_run_only_when_it_holds_the_commit() {
     clone.jobs().resume(&[held[0].id], &admin()).unwrap();
     let claim = clone.jobs().claim(&[], &worker()).unwrap().unwrap();
     assert_eq!((claim.run, claim.inputs), (held[0].id, vec![root]));
+}
+
+/// A backup of a clone keeps its paused runs, and a restore of it still resumes only the
+/// runs whose pins it can hold, whether it keeps the clone's identity or gets a new one.
+#[test]
+fn a_restored_clone_refuses_the_pins_it_does_not_hold() {
+    let (dir, cat, src, _copy, _runs, _) = restored();
+    let submit_pinned = |key: &str| {
+        let pin = sparkles::branch::CommitRef {
+            branch_id: src.dataset_id(),
+            seq: src.head_commit().seq,
+        };
+        let submission = Submission {
+            inputs: vec![pin],
+            ..Submission::new("collect", serde_json::json!({ "k": key }), key)
+        };
+        src.jobs().submit(&submission, &admin()).unwrap();
+    };
+    submit_pinned("old");
+    src.update("INSERT DATA { <urn:s> <urn:p> 2 }").unwrap();
+    submit_pinned("head");
+    let request = sparkles::catalog::CloneRequest {
+        spec: with_jobs(),
+        ..Default::default()
+    };
+    let clone = cat
+        .clone_dataset("src", "fork", &request, &Default::default())
+        .unwrap();
+    let root = sparkles::branch::CommitRef {
+        branch_id: clone.dataset_id(),
+        seq: 0,
+    };
+    let rows = clone.jobs().list(&Default::default(), &admin()).unwrap();
+    let pinned = |of_root: bool| {
+        rows.iter()
+            .find(|r| !r.inputs.is_empty() && (r.inputs == [root]) == of_root)
+            .unwrap()
+            .id
+    };
+    let (known, lost) = (pinned(true), pinned(false));
+    let repo = cat.repositories().unwrap().open("local").unwrap();
+    clone
+        .backups(&repo)
+        .create_with(
+            &CreateOptions {
+                name: "fork".into(),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let elsewhere = Catalog::open(dir.path().join("elsewhere"), Default::default()).unwrap();
+    let restore = |cat: &Catalog, identity| {
+        cat.restore(
+            &repo,
+            "fork",
+            &RestoreRequest {
+                target: Some("restored".into()),
+                identity,
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let same = restore(&elsewhere, sparkles::backup::Identity::Keep);
+    assert_eq!(same.dataset_id(), clone.dataset_id());
+    let renewed = restore(&cat, sparkles::backup::Identity::New);
+    assert_ne!(renewed.dataset_id(), clone.dataset_id());
+
+    for (ds, unheld) in [(&same, vec![lost]), (&renewed, vec![lost, known])] {
+        let jobs = ds.jobs();
+        jobs.recover().unwrap();
+        for run in unheld {
+            let refused = jobs.resume(&[run], &admin());
+            assert!(matches!(refused, Err(sparkles::Error::Conflict(_))));
+            assert_eq!(state(ds, run), State::Paused);
+        }
+        assert!(jobs.claim(&[], &worker()).unwrap().is_none());
+        assert!(ds.store().source_holds().unwrap().is_empty());
+        jobs.cancel(lost, &admin()).unwrap();
+    }
+    same.jobs().resume(&[known], &admin()).unwrap();
+    let claim = same.jobs().claim(&[], &worker()).unwrap().unwrap();
+    assert_eq!((claim.run, claim.inputs), (known, vec![root]));
 }
 
 /// A21: the recovery route refuses a request that finds the restored work still to be

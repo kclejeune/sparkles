@@ -96,9 +96,10 @@ impl Spec {
     /// Refuse a clone of `store` whose job records would not match its data.
     pub fn check_jobs(&self, store: &Store) -> crate::Result<()> {
         let head = matches!(self.at, None | Some(crate::history::At::Head));
-        if self.jobs == JobRecords::Copy && (!head || self.graphs.is_some() || store.is_branch()) {
+        let whole = self.graphs.is_none() && self.inferences == Inferences::Copy;
+        if self.jobs == JobRecords::Copy && (!head || !whole || store.is_branch()) {
             return Err(crate::Error::invalid(
-                "a clone copies the job records only with every graph of the head of the main branch",
+                "a clone copies the job records only with every graph of the head of the main branch, the inferred one included",
             ));
         }
         Ok(())

@@ -1562,6 +1562,59 @@ mod crashes {
         holds.iter().map(|h| h.id).collect()
     }
 
+    /// A clone whose only run is paused and pins the clone's root commit.
+    fn paused_clone(dir: &std::path::Path) -> (Dataset, Uuid) {
+        let ds = Dataset::open(dir.join("src")).unwrap();
+        ds.update("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
+            .unwrap();
+        configured(&ds);
+        ds.jobs()
+            .submit(&held_submission(&ds, "k1"), &admin())
+            .unwrap();
+        let spec = crate::cloning::Spec {
+            jobs: crate::cloning::JobRecords::Copy,
+            ..Default::default()
+        };
+        ds.clone_to_with(dir.join("clone"), &spec, &Default::default())
+            .unwrap();
+        let clone = Dataset::open(dir.join("clone")).unwrap();
+        clone.jobs().recover().unwrap();
+        let run = clone.jobs().list(&ListFilter::default(), &admin()).unwrap()[0].id;
+        (clone, run)
+    }
+
+    #[test]
+    fn a_resume_that_meets_a_cancellation_leaves_no_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ds, run) = paused_clone(dir.path());
+        assert!(held(&ds).is_empty());
+        // the cancellation commits and releases before the resume takes the hold
+        let other = ds.clone();
+        once_at(&ds, "jobs-resume-holding", move || {
+            other.jobs().cancel(run, &admin()).unwrap();
+        });
+        let refused = ds.jobs().resume(&[run], &admin());
+        ds.store().set_failpoint("jobs-resume-holding", None);
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        let view = ds.jobs().get(run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::Cancelled);
+        assert!(held(&ds).is_empty());
+    }
+
+    #[test]
+    fn a_refused_resume_leaves_a_paused_run_that_can_be_resumed_or_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ds, run) = paused_clone(dir.path());
+        let refused = ds.jobs().resume(&[run, Uuid::new_v4()], &admin());
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+        ds.jobs().resume(&[run], &admin()).unwrap();
+        assert!(held(&ds).contains(&run));
+        let c = claim(&ds, &worker("w"));
+        assert_eq!((c.run, c.inputs.len()), (run, 1));
+        ds.jobs().cancel(run, &admin()).unwrap();
+        assert!(held(&ds).is_empty());
+    }
+
     #[test]
     fn a_recovery_stopped_between_frames_leaves_no_hold_of_an_ended_run() {
         for reopen in [false, true] {

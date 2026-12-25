@@ -1277,7 +1277,23 @@ impl Jobs {
             ));
         }
         self.ensure_epoch()?;
-        self.pin_copied(runs)?;
+        let mut held = false;
+        let resumed = self
+            .hold_inputs(runs, &mut held)
+            .and_then(|()| self.admit_resume(runs, caller));
+        if resumed.is_err() && held {
+            // A cancellation may have ended a run before its hold was taken here, so the
+            // release that follows a cancellation did not see it. A run that is still
+            // paused keeps the hold until it ends, since another request may be
+            // resuming it.
+            self.runtime().ended_holds.store(true, Ordering::Release);
+            self.release_ended_holds(&WriteOptions::default());
+        }
+        resumed
+    }
+
+    /// The transaction of [`resume`](Self::resume), once the inputs of the runs are held.
+    fn admit_resume(&self, runs: &[Uuid], caller: &Caller) -> Result<RecoveryStatus> {
         let Begun { mut t, base, .. } =
             self.begin(Uuid::new_v4(), None, Some("jobs: resume".into()))?;
         let mut l = Ledger::new(&base);
@@ -1330,35 +1346,27 @@ impl Jobs {
         Ok(status)
     }
 
-    /// Hold the pinned inputs of the runs in `runs` that a clone copied (spec C26 §7.3),
-    /// before they are resumed. The clone took no hold for them, and only a pin of the
-    /// commit it was cloned at names one of its own commits, so a run with another pin
-    /// is refused instead of reading a different state. A hold that a refused request
-    /// leaves belongs to a paused run and ends with it.
-    fn pin_copied(&self, runs: &[Uuid]) -> Result<()> {
+    /// Hold the pinned inputs of the paused runs in `runs` before they are resumed (spec
+    /// C26 §7.3), and set `held` once a hold may have been taken. Neither a clone nor a
+    /// restore under a new identity brings a source hold along, and either may lack the
+    /// commit, so a pin is never taken for granted: a run whose pins this dataset cannot
+    /// hold is refused instead of reading a different state. The pins themselves decide,
+    /// so the refusal survives any number of further backups, restores and clones.
+    fn hold_inputs(&self, runs: &[Uuid], held: &mut bool) -> Result<()> {
         let state = self.published()?;
         let mut l = Ledger::new(&state);
-        let Some(rec) = l.recovery()? else {
-            return Ok(());
-        };
-        let dataset = self.ds.dataset_id();
-        if rec.source_dataset == dataset {
-            return Ok(());
-        }
         for &id in runs {
-            // a restore under a new identity keeps the dataset id of its runs
-            let copied = l.run_header(id)?.is_some_and(|r| {
-                r.state == State::Paused
-                    && r.dataset_id == dataset
-                    && r.submitted_seq <= rec.checkpoint_seq
-            });
-            if !copied {
+            // the transaction decides about any other run
+            if l.run_header(id)?.is_none_or(|r| r.state != State::Paused) {
                 continue;
             }
             let inputs = l.run(id)?.map(|r| r.inputs).unwrap_or_default();
             if inputs.is_empty() {
                 continue;
             }
+            self.ds.store().failpoint("jobs-resume-holding");
+            // an error may leave the hold recorded too
+            *held = true;
             self.ds
                 .store()
                 .acquire_hold(OwnerKind::Jobs, id, &inputs)
@@ -1367,7 +1375,7 @@ impl Jobs {
                         return e;
                     }
                     Error::Conflict(format!(
-                        "run {id} pins an input commit that this clone does not hold; cancel it and submit its work again"
+                        "run {id} pins an input commit that this dataset does not hold; cancel it and submit its work again"
                     ))
                 })?;
         }

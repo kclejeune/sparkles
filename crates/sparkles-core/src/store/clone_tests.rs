@@ -260,6 +260,106 @@ fn a_generation_switch_during_the_copy(options: fn() -> StoreOptions) {
 
 crate::store::for_each_layout!(a_generation_switch_during_the_copy);
 
+/// Copies the control keyspace as `values` records of 1 MiB, whatever the source holds.
+fn control_copy(values: usize) -> ControlCopy {
+    Arc::new(move |capture: &ControlCapture<'_>| {
+        let value: Arc<[u8]> = vec![b'x'; 1 << 20].into();
+        let entries = (0..values)
+            .map(|i| {
+                (
+                    format!("jobs/test/{i:04}").into_bytes().into(),
+                    value.clone(),
+                )
+            })
+            .collect();
+        let state = ControlState::from_entries(capture.state.seq, entries, capture.check)?;
+        Ok((state, ClonedJobs::default()))
+    })
+}
+
+/// The records name graphs of the head, so no graph may be left out, and an archive has
+/// no place for them.
+#[test]
+fn control_copies_need_every_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(&dir.path().join("src"), crate::store::flat_options);
+    src.enable_control().unwrap();
+    let out = dir.path().join("dst");
+    let o = CloneOptions {
+        control: Some(control_copy(1)),
+        exclude_graphs: vec![NamedNode::new_unchecked("urn:x-sparkles:inferred")],
+        ..Default::default()
+    };
+    assert!(matches!(src.clone_to(&out, &o), Err(Error::Invalid(_))));
+    let memory = src.clone_to_memory(&o, StoreOptions::default());
+    assert!(matches!(memory.err(), Some(Error::Invalid(_))));
+
+    let mut wire = Vec::new();
+    src.export_archive(&mut wire, &Default::default()).unwrap();
+    let o = CloneOptions {
+        control: Some(control_copy(1)),
+        ..Default::default()
+    };
+    let imported = Store::import_archive(&wire[..], &out, &Default::default(), &o);
+    assert!(matches!(imported, Err(Error::Invalid(_))));
+    assert!(!out.exists());
+    src.clone_to(&out, &o).unwrap();
+}
+
+/// A cancellation or a deadline that comes once the records are rewritten leaves nothing.
+#[test]
+fn a_clone_stopped_after_its_control_copy_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(&dir.path().join("src"), crate::store::flat_options);
+    src.enable_control().unwrap();
+    let out = dir.path().join("dst");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let o = CloneOptions {
+        control: Some(control_copy(1)),
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let stop = cancel.clone();
+    src.set_failpoint(
+        "clone-control-copied",
+        Some(Arc::new(move |_| stop.store(true, Ordering::SeqCst))),
+    );
+    assert!(matches!(src.clone_to(&out, &o), Err(Error::Cancelled)));
+    assert!(!out.exists());
+    cancel.store(false, Ordering::SeqCst);
+    let memory = src.clone_to_memory(&o, StoreOptions::default());
+    assert!(matches!(memory.err(), Some(Error::Cancelled)));
+    src.set_failpoint("clone-control-copied", None);
+    cancel.store(false, Ordering::SeqCst);
+    src.clone_to(&out, &o).unwrap();
+}
+
+/// The checkpoint of the copied records leaves the free space that must stay free.
+#[test]
+fn a_control_copy_keeps_the_free_space_reserve() {
+    const RESERVE: u64 = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(&dir.path().join("src"), || StoreOptions {
+        min_free_disk_bytes: Some(RESERVE),
+        ..crate::store::flat_options()
+    });
+    src.enable_control().unwrap();
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let _disk = crate::disk::fake::install(&disk, RESERVE + (32 << 20));
+    let clone = |name: &str, values| {
+        let o = CloneOptions {
+            control: Some(control_copy(values)),
+            ..Default::default()
+        };
+        src.clone_to(&disk.join(name), &o)
+    };
+    clone("small", 1).unwrap();
+    let e = clone("large", 40).unwrap_err();
+    assert!(matches!(e, Error::StorageFull(_)), "{e}");
+    assert!(!disk.join("large").exists());
+}
+
 /// Blank nodes made and deleted again since the base was built are never handed out
 /// again by the clone.
 fn the_blank_node_counter_survives_shared_files(options: fn() -> StoreOptions) {

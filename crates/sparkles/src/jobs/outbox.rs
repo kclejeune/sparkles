@@ -298,7 +298,17 @@ fn active(base: &ControlState) -> impl Iterator<Item = Result<Record>> {
 }
 
 pub(super) fn validate_records(base: &ControlState) -> Result<()> {
+    validate_records_with(base, &mut |_| Ok(()))
+}
+
+/// [`validate_records`], stopped by the first error of `step`, which runs for each record
+/// with its bytes.
+pub(super) fn validate_records_with(
+    base: &ControlState,
+    step: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
     for (k, v) in base.prefix(DELIVERY_PREFIX) {
+        step(v.len())?;
         let record = read(k, v)?;
         let payload = key(PAYLOAD_PREFIX, record.view.id);
         let payload_valid = match base.get(&payload) {
@@ -315,6 +325,7 @@ pub(super) fn validate_records(base: &ControlState) -> Result<()> {
     }
     for record in active(base) {
         record?;
+        step(0)?;
     }
     Ok(())
 }
@@ -923,15 +934,15 @@ pub(super) fn copy_records(c: &mut super::copy::Rewrite<'_>) -> Result<()> {
             let payload = base
                 .get(&key(PAYLOAD_PREFIX, old))
                 .ok_or_else(|| ledger::corrupt(old_key, "its payload is missing"))?;
-            c.put(key(PAYLOAD_PREFIX, r.view.id), payload.clone());
+            c.put(key(PAYLOAD_PREFIX, r.view.id), payload.clone())?;
         }
         if r.active() {
             c.put(
                 key(ACTIVE_PREFIX, r.view.id),
                 std::sync::Arc::from([ledger::RECORD_VERSION]),
-            );
+            )?;
         }
-        c.put(key(DELIVERY_PREFIX, r.view.id), ledger::encode(&r));
+        c.put(key(DELIVERY_PREFIX, r.view.id), ledger::encode(&r))?;
         c.copied.deliveries += 1;
     }
     Ok(())

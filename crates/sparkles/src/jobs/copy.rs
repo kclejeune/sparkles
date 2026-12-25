@@ -19,7 +19,11 @@ use super::ops::Submission;
 use crate::store::{ClonedJobs, ControlCapture, ControlCopy};
 use crate::{Error, Result};
 use sparkles_core::control::{ControlState, ORIGIN_KEY};
-use sparkles_core::jobs::{OPERATION_RETRY, OPERATION_SUBMIT, new_token, operation_id};
+use sparkles_core::jobs::{
+    ANALYSIS_RECORD_PREFIX as ANALYSIS_PREFIX, OPERATION_RETRY, OPERATION_SUBMIT, new_token,
+    operation_id,
+};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -39,11 +43,76 @@ const FAMILIES: [&[u8]; 12] = [
     b"jobs/delivery-payload/",
     b"jobs/delivery-active/",
     b"jobs/schedule/",
-    b"jobs/analysis/",
+    ANALYSIS_PREFIX,
 ];
 
 /// The records between two checks of the clone's cancellation and deadline.
 const CHECK_EVERY: usize = 256;
+
+/// The bytes of records between two such checks, since one record holds up to 4 MiB.
+const CHECK_BYTES: usize = 4 << 20;
+
+/// Counts the records and bytes a copy reads and writes, and runs the clone's check
+/// after each [`CHECK_EVERY`] records or [`CHECK_BYTES`] bytes.
+struct Steps<'a> {
+    check: &'a dyn Fn() -> Result<()>,
+    records: usize,
+    bytes: usize,
+}
+
+impl Steps<'_> {
+    fn record(&mut self, bytes: usize) -> Result<()> {
+        self.records += 1;
+        self.bytes += bytes;
+        if self.records >= CHECK_EVERY || self.bytes >= CHECK_BYTES {
+            (self.records, self.bytes) = (0, 0);
+            (self.check)()?;
+        }
+        Ok(())
+    }
+}
+
+/// Refuse a record of a known family in a version or shape this build does not read,
+/// whether or not the clone keeps it. Without this, an index entry or an orphan that the
+/// rewrite never looks at would be left out in silence.
+fn validate(state: &ControlState, key: &[u8], value: &[u8]) -> Result<()> {
+    let is = |prefix: &str| key.starts_with(prefix.as_bytes());
+    let index = |prefix: &[u8]| ledger::indexed(key, value, prefix).map(drop);
+    if is("jobs/run/") {
+        let id = ledger::uuid_at_end(key, RUN_PREFIX)?;
+        Ledger::new(state).run_header(id).map(drop)
+    } else if is("jobs/input/") {
+        ledger::decode::<RunInput>(key, value).map(drop)
+    } else if is("jobs/attempt/") {
+        ledger::decode::<Attempt>(key, value).map(drop)
+    } else if is("jobs/publication/") {
+        ledger::decode::<PublicationRecord>(key, value).map(drop)
+    } else if is("jobs/operation/") {
+        ledger::decode::<Operation>(key, value).map(drop)
+    } else if is("jobs/state/") {
+        let prefix = State::ALL
+            .into_iter()
+            .map(ledger::state_prefix)
+            .find(|p| key.starts_with(p))
+            .ok_or_else(|| ledger::corrupt(key, "the run state is unknown"))?;
+        index(&prefix)
+    } else if is("jobs/run-attempt/") {
+        // the run's id and a slash come between the family and the attempt's id
+        let end = key.iter().rposition(|b| *b == b'/').unwrap_or(0) + 1;
+        index(&key[..end])
+    } else if is("jobs/delivery-active/") {
+        index(b"jobs/delivery-active/")
+    } else if key.starts_with(ANALYSIS_PREFIX) {
+        super::analysis::validate_record(key, value)
+    } else {
+        // deliveries and recurring jobs are read whole by their own validation, which
+        // does not reach a payload without its delivery
+        match value.first() {
+            Some(&ledger::RECORD_VERSION) => Ok(()),
+            _ => Err(ledger::corrupt(key, "the record version is unknown")),
+        }
+    }
+}
 
 /// The rewrite a clone runs over its source's captured control state.
 pub(crate) fn copier() -> ControlCopy {
@@ -61,8 +130,9 @@ pub(super) fn skipped(run: &Run) -> bool {
 pub(super) struct Rewrite<'a> {
     capture: &'a ControlCapture<'a>,
     recovery: Uuid,
-    entries: Vec<(Box<[u8]>, Arc<[u8]>)>,
-    steps: usize,
+    /// in key order from the start, so that no long sort runs between two checks
+    entries: BTreeMap<Box<[u8]>, Arc<[u8]>>,
+    steps: Steps<'a>,
     pub(super) copied: ClonedJobs,
 }
 
@@ -80,17 +150,19 @@ impl<'a> Rewrite<'a> {
         self.recovery
     }
 
-    pub(super) fn put(&mut self, key: Vec<u8>, value: Arc<[u8]>) {
-        self.entries.push((key.into(), value));
+    /// Add a record of the clone, and stop a cancelled clone.
+    pub(super) fn put(&mut self, key: Vec<u8>, value: Arc<[u8]>) -> Result<()> {
+        self.steps.record(value.len())?;
+        if self.entries.contains_key(&key[..]) {
+            return Err(ledger::corrupt(&key, "two records of the source map to it"));
+        }
+        self.entries.insert(key.into(), value);
+        Ok(())
     }
 
-    /// Count one record, and stop a cancelled clone.
+    /// Count one record read, and stop a cancelled clone.
     pub(super) fn check(&mut self) -> Result<()> {
-        self.steps += 1;
-        if self.steps.is_multiple_of(CHECK_EVERY) {
-            (self.capture.check)()?;
-        }
-        Ok(())
+        self.steps.record(0)
     }
 
     /// The clone's id for the source's `old` of the given kind.
@@ -151,7 +223,7 @@ impl<'a> Rewrite<'a> {
         } else {
             recorded.clone()
         };
-        self.put(ledger::input_key(id), recorded);
+        self.put(ledger::input_key(id), recorded)?;
 
         let retry_of = old.retry_of.map(|r| self.run_id(r));
         let operation = self.operation(old, id, input, repinned, retry_of)?;
@@ -187,8 +259,8 @@ impl<'a> Rewrite<'a> {
         self.put(
             ledger::state_key(run.state, id),
             ledger::INDEX_VALUE.as_slice().into(),
-        );
-        self.put(ledger::run_key(id), ledger::encode_version(&run, 2));
+        )?;
+        self.put(ledger::run_key(id), ledger::encode_version(&run, 2))?;
         self.copied.runs += 1;
         Ok(())
     }
@@ -245,7 +317,7 @@ impl<'a> Rewrite<'a> {
         } else {
             self.fresh("operation", old.operation)
         };
-        self.put(ledger::operation_key(new), ledger::encode(&op));
+        self.put(ledger::operation_key(new), ledger::encode(&op))?;
         Ok(new)
     }
 
@@ -275,8 +347,8 @@ impl<'a> Rewrite<'a> {
             self.put(
                 ledger::run_attempt_key(id, a.id),
                 ledger::INDEX_VALUE.as_slice().into(),
-            );
-            self.put(ledger::attempt_key(a.id), ledger::encode(&a));
+            )?;
+            self.put(ledger::attempt_key(a.id), ledger::encode(&a))?;
         }
         if !current {
             return Err(ledger::corrupt(
@@ -306,7 +378,7 @@ impl<'a> Rewrite<'a> {
             // it names the source's commit, which would pass for one of the clone's
             p.checkpoint = None;
         }
-        self.put(ledger::publication_key(p.id), ledger::encode(&p));
+        self.put(ledger::publication_key(p.id), ledger::encode(&p))?;
         Ok(())
     }
 }
@@ -316,13 +388,24 @@ fn copy(capture: &ControlCapture<'_>) -> Result<(ControlState, ClonedJobs)> {
     let mut c = Rewrite {
         capture,
         recovery: Uuid::new_v4(),
-        entries: Vec::new(),
-        steps: 0,
+        entries: BTreeMap::new(),
+        steps: Steps {
+            check: capture.check,
+            records: 0,
+            bytes: 0,
+        },
         copied: ClonedJobs::default(),
     };
+    (capture.check)()?;
+    // a restored source whose recovery has not run yet
+    state.origin()?;
     for (key, value) in state.prefix(b"") {
-        c.check()?;
-        if FAMILIES.iter().any(|f| key.starts_with(f)) || **key == *ORIGIN_KEY {
+        c.steps.record(value.len())?;
+        if **key == *ORIGIN_KEY {
+            continue;
+        }
+        if FAMILIES.iter().any(|f| key.starts_with(f)) {
+            validate(state, key, value)?;
             continue;
         }
         // The source's epoch and its own recovery stay behind. They are read all the
@@ -342,13 +425,13 @@ fn copy(capture: &ControlCapture<'_>) -> Result<(ControlState, ClonedJobs)> {
             }
         }
     }
-    super::outbox::validate_records(state)?;
-    super::schedule::validate_records(state)?;
+    let steps = &mut c.steps;
+    super::outbox::validate_records_with(state, &mut |bytes| steps.record(bytes))?;
+    super::schedule::validate_records_with(state, &mut |bytes| steps.record(bytes))?;
 
     for (key, _) in state.prefix(RUN_PREFIX) {
         c.check()?;
-        let id = Uuid::try_parse_ascii(&key[RUN_PREFIX.len()..])
-            .map_err(|_| ledger::corrupt(key, "the key does not end in a UUID"))?;
+        let id = ledger::uuid_at_end(key, RUN_PREFIX)?;
         let run = c.source_run(key, id)?;
         if skipped(&run) {
             c.copied.skipped += 1;
@@ -378,10 +461,11 @@ fn copy(capture: &ControlCapture<'_>) -> Result<(ControlState, ClonedJobs)> {
             adopted_through: None,
             adopted: true,
         };
-        c.put(ledger::RECOVERY_KEY.to_vec(), ledger::encode(&recovery));
+        c.put(ledger::RECOVERY_KEY.to_vec(), ledger::encode(&recovery))?;
     }
     (capture.check)()?;
-    Ok((ControlState::from_entries(state.seq, c.entries)?, c.copied))
+    let copy = ControlState::from_entries(state.seq, c.entries, capture.check)?;
+    Ok((copy, c.copied))
 }
 
 #[cfg(test)]
@@ -397,7 +481,7 @@ mod tests {
             .map(|(k, v)| (k.as_bytes().into(), v.into()))
             .collect();
         copy(&ControlCapture {
-            state: &ControlState::from_entries(7, entries)?,
+            state: &ControlState::from_entries(7, entries, &|| Ok(()))?,
             source: Uuid::new_v4(),
             commit: 3,
             clone: Uuid::new_v4(),
@@ -420,13 +504,104 @@ mod tests {
         assert_eq!(unknown.unwrap_err().code(), "unsupported");
         // a known family in a version this build does not read
         let key = format!("jobs/run/{}", Uuid::new_v4());
-        assert!(run_copy(vec![(&key, &[9, b'{', b'}'][..])], &|| Ok(())).is_err());
+        assert!(run_copy(vec![(key.as_str(), &[9, b'{', b'}'][..])], &|| Ok(())).is_err());
         assert!(run_copy(vec![("jobs/epoch", &[9][..])], &|| Ok(())).is_err());
+    }
+
+    /// Every family is checked, those that the clone leaves out or writes anew included.
+    #[test]
+    fn a_newer_version_in_any_family_refuses_the_copy() {
+        let id = Uuid::new_v4();
+        let keys = [
+            format!("jobs/run/{id}"),
+            format!("jobs/input/{id}"),
+            format!("jobs/attempt/{id}"),
+            format!("jobs/run-attempt/{id}/{id}"),
+            format!("jobs/publication/{id}"),
+            format!("jobs/operation/{id}"),
+            format!("jobs/state/queued/{id}"),
+            format!("jobs/delivery/{id}"),
+            format!("jobs/delivery-payload/{id}"),
+            format!("jobs/delivery-active/{id}"),
+            "jobs/schedule/daily".to_string(),
+            "jobs/analysis/target/a".to_string(),
+            "jobs/analysis/current/a".to_string(),
+            format!("jobs/analysis/manifest/{id}"),
+            format!("jobs/analysis/result/{id}"),
+            "jobs/epoch".to_string(),
+            "jobs/recovery".to_string(),
+        ];
+        for family in FAMILIES {
+            assert!(keys.iter().any(|k| k.as_bytes().starts_with(family)));
+        }
+        for key in &keys {
+            for value in [&[9u8][..], &[9, b'{', b'}'][..], &[][..]] {
+                let refused = run_copy(vec![(key.as_str(), value)], &|| Ok(()));
+                assert!(refused.is_err(), "{key} {value:?}");
+            }
+        }
+        // a known version under a key of a newer release
+        for key in [
+            format!("jobs/state/blocked/{id}"),
+            "jobs/state/queued/x".to_string(),
+            "jobs/analysis/plan/a".to_string(),
+        ] {
+            let refused = run_copy(vec![(key.as_str(), &[1][..])], &|| Ok(()));
+            assert!(refused.is_err(), "{key}");
+        }
+        // and an index entry of this one, which the clone writes anew
+        let key = format!("jobs/state/queued/{id}");
+        run_copy(vec![(key.as_str(), &[1][..])], &|| Ok(())).unwrap();
     }
 
     #[test]
     fn a_cancelled_copy_stops() {
         let stopped = run_copy(Vec::new(), &|| Err(Error::Cancelled));
         assert!(matches!(stopped, Err(Error::Cancelled)));
+    }
+
+    /// A stop at any check ends the copy, and the scans check between their records.
+    #[test]
+    fn a_copy_stops_at_every_check() {
+        let keys: Vec<String> = (0..2000)
+            .map(|_| format!("jobs/state/queued/{}", Uuid::new_v4()))
+            .collect();
+        const INDEX: &[u8] = &ledger::INDEX_VALUE;
+        let calls = std::cell::Cell::new(0);
+        let run = |stop: usize| {
+            calls.set(0);
+            let entries = keys.iter().map(|k| (k.as_str(), INDEX)).collect();
+            run_copy(entries, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() > stop {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            })
+        };
+        run(usize::MAX).unwrap();
+        let checks = calls.get();
+        assert!(checks >= 2000 / CHECK_EVERY, "{checks}");
+        for stop in 0..checks {
+            assert!(matches!(run(stop), Err(Error::Cancelled)), "{stop}");
+        }
+    }
+
+    #[test]
+    fn large_records_are_checked_by_their_bytes() {
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let mut steps = Steps {
+            check: &check,
+            records: 0,
+            bytes: 0,
+        };
+        for _ in 0..8 {
+            steps.record(CHECK_BYTES / 2).unwrap();
+        }
+        assert_eq!(calls.get(), 4);
     }
 }

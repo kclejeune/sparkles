@@ -208,6 +208,9 @@ impl Store {
     ) -> Result<CloneReport> {
         let started = std::time::Instant::now();
         check_control(opts)?;
+        if opts.control.is_some() {
+            return Err(Error::invalid("an archive carries no job records"));
+        }
         options.build.check_index_format()?;
         let parent = dst
             .parent()

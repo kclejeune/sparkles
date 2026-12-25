@@ -4,14 +4,19 @@
 //! tamper/version refusals.
 
 use oxrdf::NamedNode;
+use sparkles_core::Error;
 use sparkles_core::access::{GraphRule, Graphs, Preparation};
 use sparkles_core::check::{CheckOptions, check};
+use sparkles_core::control::ControlState;
 use sparkles_core::evidence::Settings;
 use sparkles_core::history::At;
 use sparkles_core::managed::{OwnerEntry, OwnerKind};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
-use sparkles_core::store::{CloneMethod, CloneMode, CloneOptions, Store, StoreOptions};
+use sparkles_core::store::{
+    CloneMethod, CloneMode, CloneOptions, ClonedJobs, ControlCapture, ControlCopy, Store,
+    StoreOptions,
+};
 use sparkles_core::task::Control;
 use std::path::Path;
 use std::sync::Arc;
@@ -402,6 +407,54 @@ fn in_memory_clones_of_activated_stores_are_independent() {
             .dataset_id(),
         disk.dataset_id()
     );
+}
+
+/// The data, the configuration's history and the copied control records of an in-memory
+/// clone share one limit.
+#[test]
+fn an_activated_in_memory_clone_counts_its_control_records_and_history_together() {
+    const CONTROL: u64 = 1024;
+    let src = Store::in_memory(StoreOptions::default());
+    src.activate_memory_configuration_history(&prep()).unwrap();
+    configure_evidence(&src, "urn:mem:src1", "urn:mem:prop1");
+    upd(&src, "INSERT DATA { <urn:m> <urn:p> 1 }");
+    src.enable_control().unwrap();
+    let copy: ControlCopy = Arc::new(|capture: &ControlCapture<'_>| {
+        let key: Box<[u8]> = Box::from(&b"jobs/test"[..]);
+        let value: Arc<[u8]> = vec![b'x'; CONTROL as usize - key.len()].into();
+        let entries = std::iter::once((key, value)).collect();
+        let state = ControlState::from_entries(capture.state.seq, entries, capture.check)?;
+        assert_eq!(state.bytes(), CONTROL);
+        Ok((state, ClonedJobs::default()))
+    });
+    let fits = |max: u64, control: Option<&ControlCopy>| {
+        let opts = CloneOptions {
+            control: control.cloned(),
+            ..Default::default()
+        };
+        let store_opts = StoreOptions {
+            max_memory_bytes: Some(max),
+            ..Default::default()
+        };
+        match src.clone_to_memory(&opts, store_opts) {
+            Ok(_) => true,
+            Err(Error::StorageFull(_)) => false,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    // the least limit that admits the clone without the records, within 64 bytes
+    let (mut low, mut high) = (0, 256 << 20);
+    assert!(fits(high, None));
+    while high - low > 64 {
+        let middle = low + (high - low) / 2;
+        if fits(middle, None) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    assert!(!fits(high + CONTROL / 2, Some(&copy)));
+    assert!(fits(high + CONTROL + CONTROL / 2, Some(&copy)));
 }
 
 #[test]

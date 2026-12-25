@@ -154,7 +154,7 @@ pub struct CloneOptions {
     /// while its generation is leased (`clone` when empty)
     pub label: String,
     /// copy the control keyspace too, rewritten by this function; the clone starts with
-    /// an empty one otherwise. It needs the head of a main store
+    /// an empty one otherwise. It needs every graph of the head of a main store
     pub control: Option<ControlCopy>,
 }
 
@@ -437,11 +437,16 @@ impl Store {
         let copied = self.clone_control(&cap, id, opts)?;
         if copied.is_some() || self.control_enabled() {
             let (state, _) = copied.clone().unwrap_or_default();
-            commit::require_reader(dir, crate::jobs::capture_reader(None, &state))?;
-            write_atomic(
-                &dir.join(crate::control::CHECKPOINT_FILE),
-                &crate::control::encode_checkpoint(&state),
+            // both files leave the free space the generation left
+            let _disk = crate::disk::Reservation::new(
+                dir,
+                self.opts.min_free_disk_bytes.unwrap_or(0),
+                crate::control::checkpoint_bytes(&state) + crate::control::LOG_HEADER_BYTES,
             )?;
+            let checkpoint =
+                crate::control::encode_checkpoint_with(&state, &|| check_control(opts))?;
+            commit::require_reader(dir, crate::jobs::capture_reader(None, &state))?;
+            write_atomic(&dir.join(crate::control::CHECKPOINT_FILE), &checkpoint)?;
             write_atomic(
                 &dir.join(crate::control::LOG_FILE),
                 &crate::control::log_header(),
@@ -480,7 +485,9 @@ impl Store {
                 &current.encode()?,
             )?;
         }
-        // CURRENT last: the commit point of the new database
+        // CURRENT last: the commit point of the new database, and the last place where
+        // a cancelled clone or one past its deadline leaves nothing
+        check_control(opts)?;
         write_atomic(&dir.join("CURRENT"), name.as_bytes())?;
         sync_dir(dir)?;
         guard.armed = false;
@@ -524,10 +531,10 @@ impl Store {
             self.clone_generation(tmp.path(), &cap, opts, store_opts.min_free_disk_bytes, None)?;
         let id = uuid::Uuid::new_v4();
         let copied = self.clone_control(&cap, id, opts)?;
+        // the copied job records take memory beside the data
+        let control_bytes = copied.as_ref().map_or(0, |(state, _)| state.bytes());
         if let Some(max) = store_opts.max_memory_bytes {
-            // the copied job records take memory beside the data
-            let size = dir_size(tmp.path())
-                .saturating_add(copied.as_ref().map_or(0, |(state, _)| state.bytes()));
+            let size = dir_size(tmp.path()).saturating_add(control_bytes);
             if size > max {
                 let h = crate::error::human_bytes;
                 return Err(Error::StorageFull(format!(
@@ -649,7 +656,8 @@ impl Store {
                     .disk_bytes()
                     .saturating_add(super::delta_bytes(&s.delta))
                     .saturating_add(s.generation.dvocab.with(|v| v.bytes()) as u64)
-                    .saturating_add(memory.retained()),
+                    .saturating_add(memory.retained())
+                    .saturating_add(control_bytes),
             )?;
             dest_installed.configuration_history = Some(hist_root.clone());
             dest_installed.history_memory = Some(memory);
@@ -679,6 +687,7 @@ impl Store {
             store.set_guard_missing_reason(cap.settings.reason);
         }
         self.configure_indexes(&store)?;
+        check_control(opts)?;
         report(opts, 1.0, "done");
         let report = CloneReport {
             dataset_id: id,
@@ -726,6 +735,7 @@ impl Store {
             ));
         }
         self.failpoint("clone-control-copied");
+        check_control(opts)?;
         Ok(Some((state, jobs)))
     }
 
@@ -813,7 +823,7 @@ impl Store {
                 return Err(Error::invalid("an archive carries no job records"));
             }
             let head = matches!(opts.at, None | Some(crate::history::At::Head));
-            if !head || opts.graphs.is_some() {
+            if !head || opts.graphs.is_some() || !opts.exclude_graphs.is_empty() {
                 return Err(Error::invalid(
                     "a clone copies job records only with every graph of the head",
                 ));

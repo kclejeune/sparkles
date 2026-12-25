@@ -62,7 +62,7 @@ pub(super) fn operation_key(id: Uuid) -> Vec<u8> {
     format!("jobs/operation/{id}").into_bytes()
 }
 
-fn state_prefix(state: State) -> Vec<u8> {
+pub(super) fn state_prefix(state: State) -> Vec<u8> {
     format!("jobs/state/{}/", state.as_str()).into_bytes()
 }
 
@@ -516,10 +516,15 @@ pub(super) fn indexed(key: &[u8], value: &[u8], prefix: &[u8]) -> Result<Uuid> {
     if value != INDEX_VALUE {
         return Err(corrupt(key, "the index entry's version is unknown"));
     }
+    uuid_at_end(key, prefix)
+}
+
+/// The UUID that follows `prefix` in `key`.
+pub(super) fn uuid_at_end(key: &[u8], prefix: &[u8]) -> Result<Uuid> {
     std::str::from_utf8(&key[prefix.len()..])
         .ok()
         .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| corrupt(key, "the index key does not end in a UUID"))
+        .ok_or_else(|| corrupt(key, "the key does not end in a UUID"))
 }
 
 /// The runs one scan of a state found.
