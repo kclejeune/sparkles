@@ -7,7 +7,8 @@ description: Packaging, layered configuration, notifications, memory pools and q
 Sparkles runs as one server process that owns its data directory. Check [readiness](#startup-and-shutdown)
 before routing traffic to it, and [test a restore](#test-a-restore) before relying on a backup or
 upgrading. The on-disk format can change without a migration path, so keep the source data, the steps
-that regenerate it and a build that can read the current files.
+that regenerate it and a build that can read the current files. For step-by-step setup and
+operations workflows, start from the [Deploy guides](../deploy/README.md).
 
 | Task | Section |
 |---|---|
@@ -48,11 +49,9 @@ curl -sS 'http://127.0.0.1:3030/$/ping'
 curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 ```
 
-| Response from `/$/ready/books` | Meaning |
-|---|---|
-| `200` | The server is ready, and `books` is open or idle. An idle dataset opens on its first request. |
-| `503` | The server or `books` is not ready. The body gives the server's `status` and the dataset's `state`. |
-| `404` | The dataset is unknown, or the caller has no grant on it. |
+- **HTTP `200`:** the server is ready, and `books` is open or idle. An idle dataset opens on its first request.
+- **HTTP `503`:** the server or `books` is not ready. The body reports the server `status` and the dataset `state`.
+- **HTTP `404`:** the dataset is unknown, or the caller has no grant on it.
 
 A `503` can have a cause outside `books`. The server is not ready while startup is incomplete, during
 shutdown, or when any dataset failed to open. `books` itself is not ready while it is opening, after it
@@ -81,9 +80,14 @@ requests that depend on those indexes.
 Read a dataset's [settings](../API.md#settings) at `/$/settings/{ds}/{kind}` and change them with
 `If-Match`. A data load cannot overwrite [declared prefixes](../USAGE.md#declared-prefixes).
 
-`sparkles settings --global` manages [model providers and budgets](../API.md#server-settings). Secrets
-entered at runtime are sealed with a key from `--secrets-key`, a systemd credential or the data
-directory. Keep an independent copy of that key, for these reasons:
+Global model providers and budgets are managed through the CLI or Server Models UI.
+
+```sh
+sparkles settings --global show
+```
+
+Secrets entered at runtime are sealed with a key from `--secrets-key`, a systemd credential or the
+data directory. Keep an independent copy of that key, for these reasons:
 
 - The server does not start when sealed secrets exist and the key is missing.
 - A dataset backup contains neither the sealed secrets nor the key.
@@ -98,11 +102,12 @@ to an entity or subtree to verified addresses.
 
 ### Memory and resource limits
 
-Run `serve --dry-run` to see the [limits](../USAGE.md#deployment-limits) a configuration produces. On a
-running server, `GET /$/server/memory` reports `sizingMemoryBytes`, the startup estimate, and
-`headroomBytes`, the current allowance. The `sparkles_query_pool_*` metrics track the query pool.
+Run a dry run with `serve` to print the [limits](../USAGE.md#deployment-limits) a configuration
+produces. On a running server, the memory endpoint reports the startup estimate and current
+headroom, while Prometheus tracks query pool usage.
 [Memory profiles](../USAGE.md#memory-and-caches) set the defaults for each cache and budget. They do not
-cap the total resident memory of the process.
+cap the total resident memory of the process. See [sizing and scale](../deploy/sizing.md) for
+published benchmark profiles.
 
 | Symptom | Check |
 |---|---|
@@ -111,10 +116,10 @@ cap the total resident memory of the process.
 | `507` on a query | The body names the exhausted [budget](../API.md#budgets), such as rows, response bytes, memory or spill. |
 | `507` on a write | Check free disk space and the [storage quota](../API.md#storage-quotas) with `sparkles quota`. |
 
-A query that outgrows its memory budget can write temporary files. `--spill encrypted` encrypts them
-under keys held only in memory, and `--spill off` keeps query data off the disk. `--spill-dir`,
-`--query-spill-mb` and `--spill-max-mb` set the location and the limits
-([memory and caches](../USAGE.md#memory-and-caches)).
+A query that outgrows its memory budget can write temporary files. Spill mode supports
+in-memory encryption or disabling disk spill completely to keep query data off disk.
+Location and size limits are set through the [memory and caches](../USAGE.md#memory-and-caches)
+server flags.
 
 Spill files, staged uploads, local backups, restores and storage writes in one process share
 disk reservations per filesystem. A new reservation must leave room for the writes already
@@ -126,11 +131,10 @@ single write. A bulk load reserves space for its compressed batches and blank-no
 writing them, including on temporary storage for in-memory datasets. When space is tight, the
 check subtracts output already on disk from the estimated peak.
 
-Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
-through `DatasetOptions::pool`. The retained allowance covers cache entries and
-index generations separately from query work. An explicit `MemoryOptions::pool_bytes`
-selects a separate work pool for the catalog. In Rust, `ServiceCache::get`
-returns an `Arc<CachedRows>` that dereferences to `Rows`. A full cache hit keeps
+Embedded datasets and catalogs can share a retained capacity pool through dataset options.
+The retained allowance covers cache entries and index generations separately from query work,
+while an explicit `pool_bytes` selects a separate work pool for the catalog. In Rust,
+`ServiceCache::get` returns a shared handle that dereferences to rows; a full cache hit keeps
 its reservation through eviction until the last reader releases it.
 
 ### Observability
@@ -217,8 +221,14 @@ A backup holds the current generation and omits older generations, named snapsho
 and the retention policy. `--include-history` (`includeHistory` in the API) adds them for a persistent
 `main` branch. The restore verifies each generation, and retention resumes at the first normal open.
 
-`sparkles backup restore-server` works offline and needs an absent or empty data
-directory. Backup policies, repository registrations, notifications, watches, connections,
+Server-wide offline restores require an absent or empty data directory. Run the restore
+subcommand before starting the new server.
+
+```sh
+sparkles backup restore-server --repo "$repo" server-backup --to /var/lib/sparkles
+```
+
+Backup policies, repository registrations, notifications, watches, connections,
 `models.json` and embedding settings are placed under `restore-paused/`, so the restored server
 contacts nothing until an operator moves them back.
 
@@ -278,8 +288,18 @@ original `Sparkles-Dataset-Id` with `minCommit` can detect commits that the fork
 ### Upgrades and on-disk formats
 
 1. Inspect `formats` in `GET /$/server` and [test a restore](#test-a-restore) with the current build, keeping the build and its data together.
-2. Stop all database processes and run `sparkles migrate --loc db --check` on the new build. Unsupported formats require dumping with the compatible build and reloading into a fresh database.
-3. Run `sparkles migrate --loc db --keep-old` and keep writes paused until integrity, readiness, and application checks pass.
+2. Stop all database processes and check migration compatibility on the new build. Unsupported formats require dumping with the compatible build and reloading into a fresh database.
+
+   ```sh
+   sparkles migrate --loc db --check
+   ```
+
+3. Run the migration while preserving the previous directory copy, and keep writes paused until integrity, readiness, and application checks pass.
+
+   ```sh
+   sparkles migrate --loc db --keep-old
+   ```
+
 4. If verification fails, preserve both copies and roll back using the compatible build with a verified pre-upgrade copy. If a migration was interrupted, resolve it using [migration recovery](../USAGE.md#upgrading-databases) before attempting a restore or changing directories.
 
 ### Interrupted dataset deletes

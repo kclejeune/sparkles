@@ -40,11 +40,20 @@ The quickstart returns `"boolean": true`. A `false` response can also indicate h
 | Service Description | `GET /books/sparql` (no query) | Filtered by caller grants ([API.md](../API.md#service-description)) |
 | Dataset admin | `/$/datasets` | Supports [accepted assemblers](../API.md#datasets-admin) |
 
-Fetch the [OpenAPI spec](../API.md#openapi-description) at `/$/openapi.json`, `/$/openapi.yaml`, or `sparkles openapi`. Inspect Fuseki config translation with `sparkles config check fuseki PATH` before running `serve --fuseki-config`.
+Fetch the [OpenAPI spec](../API.md#openapi-description) from the server at `/$/openapi.json`
+or `/$/openapi.yaml`, or print it from the CLI with `sparkles openapi`. Inspect Fuseki
+configuration translation before starting the server.
+
+```sh
+sparkles config check fuseki fuseki-config.ttl
+```
 
 ### GraphQL
 
-Install an SDL schema with `@rdf`, `@prefix`, `@lang`, and `@single` at `/$/graphql/{ds}` or via [`sparkles graphql`](../USAGE.md#graphql). The read-only endpoint `/{ds}/graphql` runs at one commit under caller grants, enforcing depth/node budgets with introspection, boolean filters, and cursor pagination ([API.md](../API.md#graphql)).
+Install an SDL schema with RDF mapping directives at `/$/graphql/{ds}` or via
+[`sparkles graphql`](../USAGE.md#graphql). The read-only endpoint `/{ds}/graphql` runs at
+one commit under caller grants, enforcing depth and node budgets with introspection,
+boolean filters and cursor pagination ([API.md](../API.md#graphql)).
 
 ### Stored queries
 
@@ -81,7 +90,7 @@ Supports Basic, scoped tokens, OIDC, Cloudflare Access, and trusted proxies ([AP
 | Writer with graph + update grant | Insert permitted triple | Commits if guard/policy pass (changing guards needs dataset admin) |
 | Dataset admin only | Create dataset | `403` (requires `server-admin`) |
 
-User and role grants combine by union, so adding a narrower grant cannot restrict existing access, while token scopes narrow an owner's rights. `metrics` and `federate` (`SERVICE` and HTTP `LOAD`, still bound by the [outbound policy](../USAGE.md#outbound-requests-service-and-load)) grant separately, and read-only servers reject all writes even for administrators. HTTP MCP (`--mcp`) filters tools by profile and requires `--mcp-allow-update` plus write grants for updates ([USAGE.md](../USAGE.md#over-http), [OAuth](../API.md#oauth-for-the-mcp-endpoint), [memory grants](../USAGE.md#agent-memory-grants)).
+User and role grants combine by union, so adding a narrower grant cannot restrict existing access, while token scopes narrow an owner's rights. Metrics scraping and outbound federation (`SERVICE` and HTTP `LOAD`, bound by the [outbound policy](../USAGE.md#outbound-requests-service-and-load)) grant separately, and read-only servers reject all writes even for administrators. HTTP MCP filters tools by profile and requires `--mcp-allow-update` plus write grants for updates ([USAGE.md](../USAGE.md#over-http), [OAuth](../API.md#oauth-for-the-mcp-endpoint), [memory grants](../USAGE.md#agent-memory-grants)). See the [access control guide](../deploy/access-control.md) for deployment checklists.
 
 ### Graph and triple protections
 
