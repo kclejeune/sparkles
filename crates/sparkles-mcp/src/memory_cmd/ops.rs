@@ -2591,6 +2591,15 @@ fn assert_cmd(
 
 // ----------------------------------------------------------------- forget ------
 
+/// Whether an import graph under `base` holds a transcript, `…/sessions/<id>`. A memory or
+/// instruction key is one percent-encoded segment, so one that starts with "session" does
+/// not match, and neither does a base with a `sessions` segment of its own.
+fn is_session_graph(graph: &str, base: &str) -> bool {
+    graph
+        .strip_prefix(base)
+        .is_some_and(|tail| tail.contains("/sessions/"))
+}
+
 fn forget(
     env: &Env,
     sources: Vec<String>,
@@ -2618,7 +2627,7 @@ fn forget(
             let g = s["source"].as_str().unwrap_or("").to_string();
             let ok = h.is_none_or(|h| s["harness"] == h.segment())
                 && pk.as_ref().is_none_or(|k| k.matches(s["project"].as_str()))
-                && (!sessions || g.contains("/session"));
+                && (!sessions || is_session_graph(&g, &base));
             if ok && !graphs.contains(&g) {
                 graphs.push(g);
             }

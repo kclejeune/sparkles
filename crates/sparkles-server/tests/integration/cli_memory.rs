@@ -2241,6 +2241,67 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     assert_eq!(graphs.len(), 2, "{sy:#}");
 }
 
+/// `forget --sessions` deletes transcripts, and keeps memories and instruction files whose
+/// key starts with "session".
+#[test]
+fn memory_forget_sessions_keeps_memories_named_session() {
+    let s = start_server(&["--mem", DS]);
+    let f = Fixture::new();
+    let p = f.project();
+    let p = p.to_str().unwrap();
+    mem_json(&f, &s, "admin", &["init", "--import-base", BASE]);
+    let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
+    assert_eq!(st, 200);
+    settings["imports"]["transcripts"] = true.into();
+    let (st, _) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
+    assert_eq!(st, 200);
+    for name in ["session-handoff", "sessions"] {
+        f.write_mem(
+            &format!("{name}.md"),
+            &format!("---\nname: {name}\ndescription: {name} notes\ntype: reference\n---\nKeep.\n"),
+        );
+    }
+    let t0 = chrono::Utc::now() - chrono::Duration::hours(2);
+    std::fs::write(
+        f.memdir().parent().unwrap().join("s1.jsonl"),
+        [
+            cc_line("user", t0, json!("Hello")),
+            cc_line(
+                "assistant",
+                t0 + chrono::Duration::seconds(1),
+                json!([{ "type": "text", "text": "Hi." }]),
+            ),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let sy = mem_json(
+        &f,
+        &s,
+        "ana",
+        &["sync", "claude-code", "--project", p, "--transcripts"],
+    );
+    let session = format!("{G}/sessions/s1");
+    let kept = ["session-handoff", "sessions"].map(|k| format!("{G}/memory/{k}"));
+    let exists = |g: &str| s.ask(&format!("ASK {{ GRAPH <{g}> {{ ?s ?p ?o }} }}"));
+    for g in kept.iter().chain([&session]) {
+        assert!(exists(g), "{g}: {sy:#}");
+    }
+
+    let fg = mem_json(&f, &s, "ana", &["forget", "--sessions", "--yes"]);
+    assert_eq!(fg["deleted"], json!([session]), "{fg:#}");
+    assert!(!exists(&session));
+    for g in &kept {
+        assert!(exists(g), "{g}: {fg:#}");
+    }
+}
+
 /// A66, A67, A75 and A76: transcripts with their opt-ins and redaction, the server's
 /// secret check, export with its copies, and promotion and rejection from the terminal.
 #[test]
