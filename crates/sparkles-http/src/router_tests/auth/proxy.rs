@@ -143,6 +143,71 @@ async fn trusted_proxies_name_the_scheme() {
     assert!(!trusted_proxy(&plain.state, PeerAddr::Unix));
 }
 
+/// A server behind [`PROXY`] whose configuration has this `server.public_url`.
+fn server_at(public_url: Option<&str>) -> AuthServer {
+    let s = proxy_server();
+    let line = format!("public_url = \"{}\"", s.fixture.public_url);
+    let text = config_text(&s.fixture);
+    assert!(text.contains(&line));
+    let new = public_url.map_or(String::new(), |u| format!("public_url = \"{u}\""));
+    std::fs::write(&s.config, text.replace(&line, &new)).unwrap();
+    s.auth().reload().unwrap();
+    s
+}
+
+/// Log alice in over a connection from `peer`: the `Set-Cookie` and its `name=value`.
+async fn alice_logs_in(
+    s: &AuthServer,
+    peer: Peer,
+    origin: &str,
+    proto: Option<&str>,
+) -> (String, String) {
+    let mut h = vec![
+        ("content-type", "application/json"),
+        ("host", "localhost"),
+        ("origin", origin),
+    ];
+    h.extend(proto.map(|p| ("x-forwarded-proto", p)));
+    let body = r#"{"user":"alice","password":"alice-pw"}"#;
+    let r = call_from(&s.app, peer, "POST", "/$/auth/login", &h, body).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    (
+        r.set_cookie("sparkles_session").unwrap(),
+        r.cookie("sparkles_session").unwrap(),
+    )
+}
+
+/// `server.public_url` decides whether a session cookie is `Secure`, and without it the
+/// scheme of the connection does.
+#[tokio::test]
+async fn the_public_url_or_the_connection_secures_cookies() {
+    let native = || Peer::Tls("127.0.0.2:1".parse().unwrap(), None);
+    let (https, http) = ("https://localhost", "http://localhost");
+    for (public_url, peer, proto, secure) in [
+        (None, native(), None, true),
+        (None, native(), Some("http"), true),
+        (None, trusted(), Some("https"), true),
+        (None, trusted(), Some("http"), false),
+        (None, default_peer(), Some("https"), false),
+        (Some(https), default_peer(), None, true),
+        (Some(https), trusted(), Some("http"), true),
+        (Some(http), native(), None, false),
+        (Some(http), trusted(), Some("https"), false),
+    ] {
+        let case = format!("{public_url:?} {peer:?} {proto:?}");
+        let s = server_at(public_url);
+        let origin = public_url.unwrap_or(if secure { https } else { http });
+        let (set, cookie) = alice_logs_in(&s, peer.clone(), origin, proto).await;
+        assert_eq!(set.starts_with("__Host-"), secure, "{case}: {set}");
+        assert_eq!(set.contains("; Secure"), secure, "{case}: {set}");
+        // the same connection finds the cookie again
+        let mut h = vec![("host", "localhost"), ("cookie", cookie.as_str())];
+        h.extend(proto.map(|p| ("x-forwarded-proto", p)));
+        let who = call_from(&s.app, peer, "GET", "/$/whoami", &h, "").await;
+        assert_eq!(who.json()["principal"]["name"], "alice", "{case}");
+    }
+}
+
 #[test]
 fn proxy_configuration_errors_and_warnings() {
     use sparkles_runtime::auth::config::FileConfig;

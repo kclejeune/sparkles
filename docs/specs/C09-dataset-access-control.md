@@ -1565,10 +1565,11 @@ TLS and sessions. Grants and their evaluation are unchanged.
   therefore delays nobody.
 - Code that derives the scheme reads `X-Forwarded-Proto`, which the router settles before
   anything reads it. Over the server's own TLS the header is always `https`, so cookies get
-  `Secure` and `__Host-`, and the server's own origin is `https`. A trusted proxy names the
-  scheme otherwise, and the router removes the header when any other peer sent it. HTTP/2 requests carry their host as `:authority`, so the
-  router copies it into `Host` when `Host` is absent, and the origin and host checks see
-  it for both versions.
+  `Secure` and `__Host-`, and the server's own origin is `https`, unless `public_url` is
+  set, which decides both. A trusted proxy names the scheme otherwise, and the router
+  removes the header when any other peer sent it. HTTP/2 requests carry their host as
+  `:authority`, so the router copies it into `Host` when `Host` is absent, and the origin
+  and host checks see it for both versions.
 - `--unix-socket` and `--metrics-addr` stay plain HTTP, and `--tls-cert` with
   `--unix-socket` is an error. Client certificates and OCSP stapling are not offered.
 - The documentation says that most deployments terminate TLS at a proxy. The NixOS

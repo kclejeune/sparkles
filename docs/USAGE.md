@@ -178,7 +178,11 @@ and each for at most 10 seconds, so slow clients cannot hold up others.
 
 Requests to this listener always count as `https`, whatever `X-Forwarded-Proto` they carry.
 Session cookies therefore get `Secure` and the `__Host-` prefix, and origin checks see
-`https`. `--hsts-max-age 31536000` adds `Strict-Transport-Security` to every response of the
+`https`, unless the auth configuration sets `server.public_url`. That URL then decides both
+on every listener, so an `http` URL leaves the cookies without `Secure` even here. It should
+be the `https` URL that browsers use.
+
+`--hsts-max-age 31536000` adds `Strict-Transport-Security` to every response of the
 listener, errors included, so that browsers use only HTTPS for the host for a year. It is
 off by default because browsers remember it, and `--hsts-max-age 0` makes them forget it.
 The header covers one host name and not its subdomains.

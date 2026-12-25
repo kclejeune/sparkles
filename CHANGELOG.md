@@ -23,7 +23,8 @@
   set `server.public_url`, must do one of the two. Otherwise its session cookies lose
   `Secure` and its service descriptions and graph names use `http`.
 - A connection to the server's own HTTPS listener always counts as `https`. A client could
-  claim `http` before.
+  claim `http` before. `server.public_url` still takes precedence for session cookies and
+  origin checks.
 - Added `--hsts-max-age SECS`, which sends `Strict-Transport-Security` on every response of
   the HTTPS listener. It is off by default.
 
