@@ -105,6 +105,14 @@ pub(super) fn tool_def(cfg: &McpConfig) -> ToolDef {
                 .strs("id question query")
                 .a("choices", obj().req_strs("label value")),
         )
+        .p(
+            "coverage",
+            arr(obj_req("text verdict candidates")
+                .strs("text")
+                .e("verdict", "exact ambiguous candidates")
+                .p("candidates", arr(super::schemas::coverage().strs("iri label"))))
+            .desc("For each mention the question links to entities, how much your view records about them and whether a person has reviewed it. A thin or unreviewed coverage is a reason to hedge or to look further, not an error."),
+        )
         .objs("claims resolution global usage")
         .obj_arrs("points reports attempts")
         .str_arrs("notes")

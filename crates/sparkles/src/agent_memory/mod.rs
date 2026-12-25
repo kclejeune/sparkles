@@ -1,5 +1,5 @@
 //! Transport-free agent memory operations (`recall`, `link_entities`, `assert_facts`,
-//! and `shape_template`) running directly against a [`Dataset`] handle.
+//! `shape_template` and `entity_timeline`) running directly against a [`Dataset`] handle.
 //!
 //! No HTTP server, MCP protocol adapter, pin table, or `AppState` is constructed.
 //! Both native Rust callers (via [`Dataset::agent_memory`] / [`AgentMemory`]) and
@@ -10,6 +10,8 @@
 pub mod assert;
 #[doc(hidden)]
 pub mod check_helpers;
+#[doc(hidden)]
+pub mod coverage;
 #[doc(hidden)]
 pub mod error;
 #[doc(hidden)]
@@ -31,6 +33,8 @@ pub mod span;
 pub mod template;
 #[doc(hidden)]
 pub mod text;
+#[doc(hidden)]
+pub mod timeline;
 #[doc(hidden)]
 pub mod write_helpers;
 
@@ -82,6 +86,11 @@ impl AgentMemory {
         Operation::Template.run_value(&self.ds, args, ctl)
     }
 
+    /// Run `entity_timeline` directly against this dataset.
+    pub fn entity_timeline(&self, args: &Value, ctl: &Control) -> Result<Value> {
+        Operation::Timeline.run_value(&self.ds, args, ctl)
+    }
+
     /// Execute an [`Operation`] from a JSON object string (used by language bindings).
     pub fn run(&self, op: Operation, input: &str, ctl: &Control) -> Result<Value> {
         op.run(&self.ds, input, ctl)
@@ -95,6 +104,7 @@ pub enum Operation {
     Link,
     Assert,
     Template,
+    Timeline,
 }
 
 impl Operation {
@@ -105,6 +115,7 @@ impl Operation {
             Self::Link => "link_entities",
             Self::Assert => "assert_facts",
             Self::Template => "shape_template",
+            Self::Timeline => "entity_timeline",
         }
     }
 
@@ -201,6 +212,7 @@ impl Operation {
             Self::Recall => recall::recall(&host, args),
             Self::Link => link::link_entities(&host, args),
             Self::Assert => assert::assert_facts(&host, args),
+            Self::Timeline => timeline::entity_timeline(&host, args),
             #[cfg(feature = "shacl")]
             Self::Template => template::shape_template(&host, args),
             #[cfg(not(feature = "shacl"))]

@@ -827,7 +827,7 @@ impl<'a> Linker<'a> {
                 .collect();
             let out = r.tool(
                 "link_entities",
-                json!({ "mentions": mentions, "k": 3 }),
+                json!({ "mentions": mentions, "k": 3, "coverage": false }),
                 branch,
             )?;
             merge_prefixes(&mut self.prefixes, &out["prefixes"]);

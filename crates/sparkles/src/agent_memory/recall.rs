@@ -60,7 +60,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Status::Reviewed => "reviewed",
             Status::Unreviewed => "unreviewed",
@@ -72,7 +72,7 @@ impl Status {
 /// The factor of seeds whose facts are all unreviewed.
 const UNREVIEWED_WEIGHT: f64 = 0.7;
 /// Triples whose other graphs one status query looks up.
-const STATUS_TRIPLES: usize = 500;
+pub(super) const STATUS_TRIPLES: usize = 500;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -268,15 +268,15 @@ impl CitationSourceMetadata {
 
 /// One quad of the view.
 #[derive(Clone)]
-struct Fact {
-    s: Term,
-    p: NamedNode,
-    o: Term,
-    g: NamedNode,
+pub(super) struct Fact {
+    pub(super) s: Term,
+    pub(super) p: NamedNode,
+    pub(super) o: Term,
+    pub(super) g: NamedNode,
 }
 
 impl Fact {
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         format!("{} {} {} {}", self.s, self.p, self.o, self.g)
     }
 }
@@ -1353,7 +1353,7 @@ fn conflicts<H: MemoryHost + ?Sized>(
 
 /// The status of each fact: `reviewed` when its triple is asserted in a graph of the
 /// view that is not agent memory, else `unreviewed`.
-fn fact_statuses(
+pub(super) fn fact_statuses(
     r: &Reader,
     facts: &[Fact],
     agent: &dyn Fn(&NamedNode) -> bool,
@@ -1405,7 +1405,7 @@ fn fact_statuses(
 
 /// On a branch other than `main`, the facts whose triple `main` does not assert in
 /// any graph the caller reads there are `proposed` (C18 §8.8).
-fn mark_proposed<H: MemoryHost + ?Sized>(
+pub(super) fn mark_proposed<H: MemoryHost + ?Sized>(
     host: &H,
     ds: &H::Dataset,
     facts: &[Fact],
@@ -1674,7 +1674,7 @@ struct Doc<'a> {
     searched: Option<Searched>,
 }
 
-fn plain(t: &Term, terms: &mut Terms, allowed: fn(char) -> bool) -> String {
+pub(super) fn plain(t: &Term, terms: &mut Terms, allowed: fn(char) -> bool) -> String {
     match t {
         Term::Literal(l) if !l.value().is_empty() && l.value().chars().all(allowed) => {
             l.value().to_string()
@@ -1683,7 +1683,7 @@ fn plain(t: &Term, terms: &mut Terms, allowed: fn(char) -> bool) -> String {
     }
 }
 
-fn time_char(c: char) -> bool {
+pub(super) fn time_char(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, '-' | ':' | 'T' | 'Z' | '.' | '+')
 }
 

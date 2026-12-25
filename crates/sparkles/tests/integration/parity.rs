@@ -1326,6 +1326,8 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("checkQuery", Mcp),
         server_only!("linkEntities", Mcp),
         server_only!("shapeTemplate", Mcp),
+        server_only!("entityTimeline", Mcp),
+        server_only!("ingestEpisode", Mcp),
         server_only!("recallFacts", Mcp),
         server_only!("diagnoseQuery", Mcp),
         server_only!("assertFacts", Mcp),

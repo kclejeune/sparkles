@@ -386,7 +386,7 @@ fn duplicates(r: &Run, scan: &Value) -> Result<Vec<Value>, Failed> {
             .collect();
         let v = r.tool(
             "link_entities",
-            json!({ "mentions": mentions, "k": 5 }),
+            json!({ "mentions": mentions, "k": 5, "coverage": false }),
             None,
         )?;
         let prefixes = v["prefixes"].clone();

@@ -44,10 +44,18 @@ password = "{}"
 dataset = "ev"
 level = "write"
 graphs = ["urn:ev:claims"]
+[[users]]
+name = "evs"
+password = "{}"
+[[users.grants]]
+dataset = "ev"
+level = "read"
+graphs = ["urn:ev:sources"]
 "#,
             hash("evw"),
             hash("evr"),
-            hash("evp")
+            hash("evp"),
+            hash("evs")
         ),
         ..Default::default()
     });
@@ -776,4 +784,259 @@ async fn declared_drift_refuses_mcp_proposals_and_reads() {
     })).await;
     assert_eq!(tool_error(&result), "evidence-settings-drift", "{result}");
     assert_eq!(head(&s), before);
+}
+
+fn episode() -> J {
+    json!({
+        "source": "urn:chat:7", "key": "turn-1", "occurredAt": "2026-05-02T09:00:00Z",
+        "text": "Ana joined the payments team in May. She used to like coffee.",
+        "facts": [
+            {"s": "urn:ana", "p": "urn:team", "o": "<urn:payments>",
+                "quote": "Ana joined the payments team in May.", "confidence": 0.9,
+                "validFrom": "2026-05-01T00:00:00Z"},
+            {"s": "urn:ana", "p": "urn:likes", "o": "\"coffee\"", "kind": "reported",
+                "validUntil": "some time ago"},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn an_episode_is_retained_as_claims_and_never_asserted() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let before = head(&s);
+    let mut dry = episode();
+    dry["dryRun"] = json!(true);
+    let preview = success(&s, "ingest_episode", dry).await;
+    assert_eq!(preview["committed"], false);
+    assert_eq!(preview["dryRun"]["wouldCommit"], true, "{preview}");
+    assert_eq!(head(&s), before);
+
+    let done = success(&s, "ingest_episode", episode()).await;
+    assert_eq!(done["committed"], true, "{done}");
+    assert_eq!(done["replayed"], false);
+    assert_eq!(done["claims"][0]["quoted"], true);
+    assert_eq!(done["claims"][0]["validity"], "resolved");
+    assert_eq!(done["claims"][1]["quoted"], false);
+    assert_eq!(done["claims"][1]["validity"], "unresolved");
+    let after = head(&s);
+    assert_eq!(after, before + 1);
+    let ds = s.state.get("ev").unwrap();
+    assert!(
+        !ds.dataset
+            .ask("ASK { { <urn:ana> ?p ?o } UNION { GRAPH ?g { <urn:ana> ?p ?o } } }")
+            .unwrap()
+    );
+    // the claim cites the passage it was read from
+    assert!(
+        ds.dataset
+            .ask("ASK { GRAPH <urn:ev:sources> { ?p a <urn:x-sparkles:evidence:Passage> } }")
+            .unwrap()
+    );
+    // an equal episode is the same operation, over HTTP too
+    let again = success(&s, "ingest_episode", episode()).await;
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["operation"], done["operation"]);
+    let http = plain(&s, "/memory/episode", "evw", episode()).await;
+    assert_eq!(http.status, StatusCode::OK);
+    assert_eq!(http.json(), again);
+    assert_eq!(head(&s), after);
+    // the receipt is what a review needs
+    let target =
+        json!({"iri": done["claims"][1]["iri"], "recordDigest": done["claims"][1]["recordDigest"]});
+    let accepted = success(&s, "review_claims", review(&s, "main", &target, "accepted")).await;
+    assert_eq!(accepted["changed"]["inserted"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refused_episodes_write_nothing() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let h = head(&s);
+    for user in ["evr", "evp", "evs"] {
+        let denied = invoke(&s, user, "ingest_episode", episode()).await;
+        assert_eq!(tool_error(&denied), "forbidden", "{user}");
+        let http = plain(&s, "/memory/episode", user, episode()).await;
+        assert_eq!(http.status, StatusCode::FORBIDDEN, "{user}");
+    }
+    let mut quote = episode();
+    quote["facts"][0]["quote"] = json!("Ana left.");
+    assert_eq!(
+        tool_error(&invoke(&s, "evw", "ingest_episode", quote.clone()).await),
+        "quote-mismatch"
+    );
+    let http = plain(&s, "/memory/episode", "evw", quote).await;
+    assert_eq!(http.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut stale = episode();
+    stale["ifHead"] = json!(h + 5);
+    assert_eq!(
+        tool_error(&invoke(&s, "evw", "ingest_episode", stale).await),
+        "head-changed"
+    );
+    assert_eq!(head(&s), h);
+    // a server that writes nothing does not offer the tool
+    let s = configured(vec!["--mcp-allow-update"], true);
+    let names = tool_names(&s.app, &[("authorization", &b("evw"))]).await;
+    assert!(!names.contains(&"ingest_episode".into()));
+    assert!(names.contains(&"entity_timeline".into()));
+    let http = plain(&s, "/memory/episode", "evw", episode()).await;
+    assert!(!http.status.is_success(), "{}", http.status);
+}
+
+#[tokio::test]
+async fn a_timeline_keeps_recorded_and_valid_time_apart() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let empty = head(&s);
+    let done = success(&s, "ingest_episode", episode()).await;
+    let at = json!({"entity": "urn:ana"});
+    let all = success(&s, "entity_timeline", at.clone()).await;
+    assert_eq!(all["claims"], true);
+    let entries = all["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{all}");
+    let team = entries.iter().find(|e| e["p"] == "<urn:team>").unwrap();
+    assert_eq!(team["kind"], "claim");
+    assert_eq!(team["state"], "claimed");
+    assert_eq!(team["claimKind"], "observation");
+    assert_eq!(team["polarity"], "positive");
+    assert_eq!(team["source"], "<urn:chat:7>");
+    assert_eq!(team["publishedAt"], "2026-05-02T09:00:00Z");
+    assert_eq!(team["valid"]["from"]["kind"], "known");
+    assert_eq!(team["valid"]["until"]["kind"], "unknown");
+    assert_ne!(team["recordedAt"], team["publishedAt"]);
+    let http = plain(&s, "/memory/timeline", "evw", at.clone()).await;
+    assert_eq!(http.status, StatusCode::OK);
+    assert_eq!(http.json(), all);
+
+    // before May the team is outside, while an unresolved time stays unknown
+    let mut april = at.clone();
+    april["validAt"] = json!("2026-04-01T00:00:00Z");
+    let april = success(&s, "entity_timeline", april).await;
+    let kept = april["entries"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{april}");
+    assert_eq!(kept[0]["p"], "<urn:likes>");
+    assert_eq!(kept[0]["verdict"], "unknown");
+    // recorded time: nothing was known before the episode's commit
+    let mut early = at.clone();
+    early["atCommit"] = json!(empty);
+    assert_eq!(
+        success(&s, "entity_timeline", early).await["entries"],
+        json!([])
+    );
+
+    let claim = &done["claims"][0];
+    success(
+        &s,
+        "withdraw_claims",
+        json!({"ifHead": head(&s), "withdrawals": [{"key": "w", "target": claim["iri"], "targetDigest": claim["recordDigest"]}]}),
+    )
+    .await;
+    let after = success(&s, "entity_timeline", at.clone()).await;
+    let team = after["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["p"] == "<urn:team>")
+        .unwrap();
+    assert_eq!(team["state"], "withdrawn");
+    assert!(team["endedAt"].is_string(), "{team}");
+    let mut live = at;
+    live["includeSuperseded"] = json!(false);
+    let live = success(&s, "entity_timeline", live).await;
+    assert_eq!(live["entries"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_timeline_withholds_what_the_caller_cannot_read() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    success(&s, "ingest_episode", episode()).await;
+    let read = |user: &'static str, args: J| {
+        let s = &s;
+        async move {
+            let r = invoke(s, user, "entity_timeline", args).await;
+            assert_eq!(r["isError"], false, "{r}");
+            r["structuredContent"].clone()
+        }
+    };
+    // the claims without their hidden source: no source, author, publication time or validity
+    let claims = read(
+        "evp",
+        json!({"entity": "urn:ana", "validAt": "2026-04-01T00:00:00Z"}),
+    )
+    .await;
+    let entries = claims["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{claims}");
+    for e in entries {
+        assert_eq!(e["verdict"], "unknown", "{e}");
+        for hidden in ["source", "publishedAt", "valid", "by"] {
+            assert!(e.get(hidden).is_none(), "{hidden}: {e}");
+        }
+    }
+    assert!(!claims.to_string().contains("urn:chat:7"));
+    assert!(!claims.to_string().contains("some time ago"));
+    // the sources without the claims: nothing, as for an entity nobody described
+    let sources = read("evs", json!({"entity": "urn:ana"})).await;
+    let mut absent = read("evs", json!({"entity": "urn:nobody"})).await;
+    absent["entity"] = sources["entity"].clone();
+    assert_eq!(sources["claims"], false);
+    assert_eq!(sources["entries"], json!([]));
+    assert_eq!(sources, absent);
+    let unknown = invoke(&s, "bob", "entity_timeline", json!({"entity": "urn:ana"})).await;
+    assert_eq!(tool_error(&unknown), "unknown-dataset");
+}
+
+#[tokio::test]
+async fn an_episode_on_a_branch_stays_there() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    s.state
+        .get("ev")
+        .unwrap()
+        .store
+        .create_branch("work", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let h = head(&s);
+    let mut args = episode();
+    args["branch"] = json!("work");
+    let done = success(&s, "ingest_episode", args).await;
+    assert_eq!(done["branch"], "work");
+    assert_eq!(head(&s), h);
+    let main = success(&s, "entity_timeline", json!({"entity": "urn:ana"})).await;
+    assert_eq!(main["entries"], json!([]));
+    let work = success(
+        &s,
+        "entity_timeline",
+        json!({"entity": "urn:ana", "branch": "work"}),
+    )
+    .await;
+    assert_eq!(work["entries"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn coverage_counts_only_the_callers_view() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    s.state
+        .get("ev")
+        .unwrap()
+        .dataset
+        .update(
+            r#"PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            INSERT DATA {
+                GRAPH <urn:open> { <urn:ana> rdfs:label "Ana" ; <urn:p> 1, 2 . }
+                GRAPH <urn:shared> { <urn:ana> rdfs:label "Ana" . }
+            }"#,
+        )
+        .unwrap();
+    let ask = json!({"mentions": [{"text": "Ana"}]});
+    let all = success(&s, "link_entities", ask.clone()).await;
+    assert_eq!(
+        all["mentions"][0]["candidates"][0]["coverage"],
+        json!({"facts": 3, "graphs": 2}),
+        "{all}"
+    );
+    let http = plain(&s, "/memory/link", "evw", ask.clone()).await;
+    assert_eq!(http.json(), all);
+    // a caller who reads neither graph finds no entity, and so no counts
+    let hidden = invoke(&s, "evp", "link_entities", ask).await;
+    assert_eq!(hidden["isError"], false, "{hidden}");
+    assert_eq!(
+        hidden["structuredContent"]["mentions"][0]["candidates"],
+        json!([])
+    );
 }

@@ -46,6 +46,14 @@ pub(super) fn assist(p: &mut Paths) {
         "ShapeTemplateRequest",
         "ShapeTemplateResult",
     ));
+    p.add(tool(
+        "/{ds}/memory/timeline",
+        "entityTimeline",
+        "List what was recorded about an entity",
+        "The MCP tool `entity_timeline` as the caller, over the caller's view: the reified facts of agent memory and the claims of the protected proposal graphs about one entity, with the time each was recorded kept apart from the time its source says it held. A claim's source, publication time and validity are left out when the caller cannot read its source revision.",
+        "EntityTimelineRequest",
+        "EntityTimelineResult",
+    ).errors(&[403, 410, 503]));
     p.add(
         tool(
             "/{ds}/recall",
@@ -76,6 +84,13 @@ pub(super) fn assist(p: &mut Paths) {
             .json_req("AssertFactsRequest")
             .ok("The result.", "AssertFactsResult")
             .errors(&[400, 403, 404, 408, 409, 422]);
+
+        POST "/{ds}/memory/episode" => "ingestEpisode", "Record an episode as evidence"
+            .doc("The MCP tool `ingest_episode` as the caller. Retains the episode's text as a source revision and records each fact as a claim that cites it, in one commit through the operation of `POST /{ds}/claims`, with its grants and refusals. Nothing is asserted. Needs `write` on the source-record and proposal graphs and counts as an update. An equal episode answers the first receipt with `replayed`. Returns `422 quote-mismatch` when a quote does not occur in the text exactly once, and `422 secret-detected` when the dataset's redaction covers every write and the episode holds a secret.")
+            .see("importing-agent-memory")
+            .json_req("IngestEpisodeRequest")
+            .ok("The receipt.", "IngestEpisodeResult")
+            .errors(&[400, 403, 404, 408, 409, 413, 422, 503]);
 
         POST "/{ds}/temporal/select" => "selectTemporal", "Project claim validity at a recorded snapshot"
             .doc("Runs an allowed stored SELECT as the caller and joins visible validity metadata at the same commit. Each NDJSON line is one frame. A terminal error marks a partial result.")

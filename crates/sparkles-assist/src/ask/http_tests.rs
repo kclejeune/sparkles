@@ -688,6 +688,19 @@ async fn a28_reviewed_only() {
     )
     .await;
     assert_eq!(rows(&reviewed), 1, "{reviewed:#}");
+    // the answer says how much is recorded about the entity, and by whom, in the view
+    // that the ask itself reads
+    let named = |reviewed_only: bool| json!({ "question": "Which teams is Bo Chen on?", "summary": false, "reviewedOnly": reviewed_only });
+    let (_, all) = ask_json(&app, named(false)).await;
+    let c = &all["coverage"][0]["candidates"][0];
+    assert_eq!(c["facts"], 4, "{all:#}");
+    assert_eq!(c["graphs"], 2);
+    assert_eq!(c["review"], "mixed");
+    assert_eq!(c["unreviewed"], 1);
+    let (_, reviewed) = ask_json(&app, named(true)).await;
+    let c = &reviewed["coverage"][0]["candidates"][0];
+    assert_eq!(c["facts"], 3, "{reviewed:#}");
+    assert_eq!(c["review"], "reviewed");
 }
 
 /// The dataset's `repairs` and a request's own repair fields reach the pipeline, the

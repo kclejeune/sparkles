@@ -10,6 +10,7 @@ pub use assert::{date_time, now_ms, principal_iri};
 mod brief;
 pub mod check;
 mod diagnose;
+pub(super) mod episode;
 pub(super) mod evidence_budget;
 mod host;
 pub mod inbox;
@@ -25,6 +26,7 @@ pub mod review;
 mod satisfiable;
 mod similar;
 pub mod text;
+mod timeline;
 
 use super::errors::{ErrorContext, ToolError};
 use super::tools::Tools;
@@ -148,6 +150,11 @@ impl Tools<'_> {
 /// The definition of `assert_facts`.
 pub fn assert_tool(cfg: &super::McpConfig) -> [super::schemas::ToolDef; 1] {
     assert::tool_def(cfg)
+}
+
+/// The definition of `ingest_episode`.
+pub fn episode_tool(cfg: &super::McpConfig) -> [super::schemas::ToolDef; 1] {
+    episode::tool_def(cfg)
 }
 
 /// The definitions of the ingestion tools.

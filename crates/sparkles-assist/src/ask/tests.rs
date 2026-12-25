@@ -773,6 +773,17 @@ fn ambiguous_mentions_ask_first() {
     let choices = out["clarify"]["choices"].as_array().unwrap();
     assert_eq!(choices.len(), 2, "{out:#}");
     assert!(mock.requests().is_empty());
+    // the coverage of both readings helps the caller choose
+    let coverage = &out["coverage"][0];
+    assert_eq!(coverage["text"], "Ana", "{out:#}");
+    assert_eq!(coverage["verdict"], "ambiguous");
+    let facts: BTreeSet<(&str, u64)> = coverage["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["iri"].as_str().unwrap(), c["facts"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(facts, BTreeSet::from([("res:ana", 4), ("res:ana2", 3)]));
     let o = AskOptions {
         clarification: Some("res:ana2".into()),
         ..opts("Which team is Ana on?")

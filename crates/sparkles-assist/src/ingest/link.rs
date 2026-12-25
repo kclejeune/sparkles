@@ -125,7 +125,7 @@ pub fn link(r: &Run, specs: &[Spec], tallies: &[Tally]) -> Result<Linked, Failed
                 .collect();
             let res = match r.tool(
                 "link_entities",
-                json!({ "mentions": mentions, "k": 3, "vectors": false }),
+                json!({ "mentions": mentions, "k": 3, "vectors": false, "coverage": false }),
                 None,
             ) {
                 Ok(v) => v,

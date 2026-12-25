@@ -5073,6 +5073,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/{ds}/memory/episode": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Record an episode as evidence
+         * @description The MCP tool `ingest_episode` as the caller. Retains the episode's text as a source revision and records each fact as a claim that cites it, in one commit through the operation of `POST /{ds}/claims`, with its grants and refusals. Nothing is asserted. Needs `write` on the source-record and proposal graphs and counts as an update. An equal episode answers the first receipt with `replayed`. Returns `422 quote-mismatch` when a quote does not occur in the text exactly once, and `422 secret-detected` when the dataset's redaction covers every write and the episode holds a secret.
+         */
+        post: operations["ingestEpisode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}/memory/link": {
         parameters: EmptyParameters;
         get?: never;
@@ -5097,6 +5112,21 @@ export interface paths {
          * @description Lists target classes or returns a schema and an example or filled draft for assert_facts. This operation writes nothing.
          */
         post: operations["shapeTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/{ds}/memory/timeline": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * List what was recorded about an entity
+         * @description The MCP tool `entity_timeline` as the caller, over the caller's view: the reified facts of agent memory and the claims of the protected proposal graphs about one entity, with the time each was recorded kept apart from the time its source says it held. A claim's source, publication time and validity are left out when the caller cannot read its source revision.
+         */
+        post: operations["entityTimeline"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5671,6 +5701,31 @@ export interface components {
             clarify?: {
                 [key: string]: unknown;
             };
+            /** @description When the question names entities, what the caller's view records about each candidate the linker found. */
+            coverage?: {
+                candidates: {
+                    /** @description Whether the counts are lower bounds. */
+                    capped?: boolean;
+                    /** @description The facts of the caller's view with the entity as subject, at most 100. */
+                    facts: number;
+                    /** @description The graphs that assert them. */
+                    graphs: number;
+                    iri: string;
+                    label?: string;
+                    proposed?: number;
+                    /**
+                     * @description When the dataset names agent memory graphs, the review status of those facts.
+                     * @enum {string}
+                     */
+                    review?: "none" | "reviewed" | "unreviewed" | "proposed" | "mixed";
+                    reviewed?: number;
+                    unreviewed?: number;
+                }[];
+                /** @description The mention. */
+                text: string;
+                /** @enum {string} */
+                verdict: "exact" | "ambiguous" | "candidates";
+            }[];
             dataset: string;
             error?: {
                 code: string;
@@ -7932,6 +7987,93 @@ export interface components {
             };
             warnings: string[];
         };
+        /** @description The arguments of `entity_timeline` without `dataset`. */
+        EntityTimelineRequest: {
+            /** @description A commit number, `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`. */
+            at?: number | string;
+            /** @description Read the timeline as it stood at this commit. */
+            atCommit?: number;
+            branch?: string;
+            /** @description The entity's IRI. */
+            entity: string;
+            /** @description Graph IRIs to read, or `default`. */
+            graphs?: string[];
+            /** @description `false` leaves out replaced, retracted and withdrawn records. */
+            includeSuperseded?: boolean;
+            /** @description The entries at most, 100 by default. The newest are kept. */
+            limit?: number;
+            /** @enum {string} */
+            order?: "recorded" | "valid";
+            predicates?: string[];
+            timeoutSeconds?: number;
+            /**
+             * Format: date-time
+             * @description Compare each record's validity with this instant.
+             */
+            validAt?: string;
+            /** @description Compare each record's validity with this interval, whose end is exclusive. */
+            validBetween?: string[];
+            /** @description The verdicts to keep with `validAt` or `validBetween`. All but `outside` by default. */
+            verdicts?: ("definite" | "possible" | "unknown" | "outside")[];
+        };
+        /** @description What was recorded about an entity. */
+        EntityTimelineResult: {
+            branch?: string;
+            /** @description Whether proposal graphs were read. */
+            claims: boolean;
+            commit: number;
+            dataset: string;
+            entity: string;
+            entries: {
+                by?: string;
+                /** @enum {string} */
+                claimKind?: "reported" | "observation" | "hypothesis" | "preference";
+                endedAt?: string;
+                graph: string;
+                /** @enum {string} */
+                kind: "fact" | "claim";
+                o: string;
+                p: string;
+                /** @enum {string} */
+                polarity?: "positive" | "negative" | "uncertain";
+                publishedAt?: string;
+                /** @description The reifier of the fact, or the claim. */
+                record: string;
+                recordedAt?: string;
+                replacedBy?: string[];
+                /** @enum {string} */
+                review?: "reviewed" | "unreviewed" | "proposed";
+                s: string;
+                source?: string;
+                /** @enum {string} */
+                state: "asserted" | "superseded" | "retracted" | "unasserted" | "claimed" | "withdrawn";
+                /** @description The validity the claim's source states. */
+                valid?: {
+                    from: {
+                        earliest?: string;
+                        /** @enum {string} */
+                        kind: "known" | "unknown" | "unbounded";
+                        latest?: string;
+                        sourceValue?: string;
+                    };
+                    status: string;
+                    until: {
+                        earliest?: string;
+                        /** @enum {string} */
+                        kind: "known" | "unknown" | "unbounded";
+                        latest?: string;
+                        sourceValue?: string;
+                    };
+                };
+                /** @enum {string} */
+                verdict?: "definite" | "possible" | "unknown" | "outside";
+            }[];
+            /** @description Prefixes of compact terms. */
+            prefixes: {
+                [key: string]: unknown;
+            };
+            truncated: boolean;
+        };
         /** @description The body of every non-2xx response. Some errors add members of their own. */
         Error: {
             /** @description The canonical original selector when a history-gone error cannot resolve its commit. */
@@ -9993,6 +10135,76 @@ export interface components {
                 s: components["schemas"]["RdfTerm"];
             };
         };
+        /** @description The arguments of `ingest_episode` without `dataset`. */
+        IngestEpisodeRequest: {
+            /** @description The IRI of who states the facts. The source by default. */
+            author?: string;
+            branch?: string;
+            dryRun?: boolean;
+            facts?: {
+                confidence?: number;
+                /** @enum {string} */
+                kind?: "reported" | "observation" | "hypothesis" | "preference";
+                /** @description An IRI or a literal in SPARQL syntax. */
+                o: string;
+                p: string;
+                /** @enum {string} */
+                polarity?: "positive" | "negative" | "uncertain";
+                /** @description The passage of `text` that states the fact, occurring once. */
+                quote?: string;
+                s: string;
+                /** @description An RFC 3339 instant with an offset, or `unbounded`. Any other expression is kept as written and stays unresolved. */
+                validFrom?: string;
+                /** @description The exclusive end, in the same forms. */
+                validUntil?: string;
+            }[];
+            /** @description Derived from the episode by default. */
+            idempotencyKey?: string;
+            ifHead?: number;
+            /** @description The episode's stable key within its importer. The source IRI by default. */
+            key?: string;
+            language?: string;
+            message?: string;
+            /**
+             * Format: date-time
+             * @description When the episode was published or said.
+             */
+            occurredAt?: string;
+            proposalGraph?: string;
+            /** @description The IRI of the conversation, document or feed. */
+            source: string;
+            sourceGraph?: string;
+            /** @description The episode's text, at most 2 MiB, retained verbatim. */
+            text: string;
+            timeoutSeconds?: number;
+        };
+        /** @description The receipt of an episode. */
+        IngestEpisodeResult: {
+            branch?: string;
+            /** @description In the order of `facts`. */
+            claims: {
+                iri: string;
+                proposition: string;
+                quoted: boolean;
+                recordDigest: string;
+                /** @enum {string} */
+                validity: "resolved" | "unresolved" | "unknown";
+            }[];
+            commit: number;
+            committed: boolean;
+            dataset: string;
+            /** @description `wouldCommit`, `inserted`, `deleted` and `error` of a dry run. */
+            dryRun?: {
+                [key: string]: unknown;
+            };
+            firstAvailableAt?: string;
+            operation: string;
+            replayed: boolean;
+            revision: {
+                iri: string;
+                recordDigest: string;
+            };
+        };
         /** @description An ingestion of an uploaded file, with the options of `IngestRequest` as fields. */
         IngestForm: {
             /** @description Register what can be read of a PDF that needs OCR, and record the other pages. */
@@ -10793,6 +11005,8 @@ export interface components {
             /** @description Read the snapshot of this commit. */
             atCommit?: number;
             branch?: string;
+            /** @description Say how many facts and graphs of the caller's view describe each candidate, and their review status. `true` by default. */
+            coverage?: boolean;
             evidence?: boolean;
             graphs?: string[];
             k?: number;
@@ -35901,6 +36115,43 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    ingestEpisode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngestEpisodeRequest"];
+            };
+        };
+        responses: {
+            /** @description The receipt. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestEpisodeResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     linkEntities: {
         parameters: {
             query?: never;
@@ -35964,6 +36215,41 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    entityTimeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EntityTimelineRequest"];
+            };
+        };
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityTimelineResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

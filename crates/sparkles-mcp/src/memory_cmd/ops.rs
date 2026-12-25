@@ -338,8 +338,10 @@ pub fn dispatch(
         } => sources(&env, harness, project, needs_extraction, deleted),
         MemoryCmd::Status { project, harness } => status(&env, project, harness),
         MemoryCmd::Brief { .. } => unreachable!("handled before reading settings"),
-        MemoryCmd::Link { file } => memory_read(&env, "memory/link", Some(file)),
-        MemoryCmd::Template { file } => memory_read(&env, "memory/template", file),
+        MemoryCmd::Link { file } => memory_request(&env, "memory/link", Some(file)),
+        MemoryCmd::Timeline { file } => memory_request(&env, "memory/timeline", Some(file)),
+        MemoryCmd::Episode { file } => memory_request(&env, "memory/episode", Some(file)),
+        MemoryCmd::Template { file } => memory_request(&env, "memory/template", file),
         MemoryCmd::Recall {
             text,
             seeds,
@@ -2372,7 +2374,8 @@ fn render_recall(j: &Value) -> String {
     }
 }
 
-fn memory_read(env: &Env, route: &str, file: Option<PathBuf>) -> Result<i32, CmdError> {
+/// Post a request file to one of the memory tools' routes.
+fn memory_request(env: &Env, route: &str, file: Option<PathBuf>) -> Result<i32, CmdError> {
     let mut args = match file {
         Some(path) => serde_json::from_str::<Value>(&read_input(&path)?)
             .map_err(|e| CmdError::error("parse", e.to_string()))?,

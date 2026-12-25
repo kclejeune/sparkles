@@ -1,6 +1,7 @@
 //! `link_entities` (C17 §5.4): the entities of the caller's view that a mention may
 //! name, by exact label, normalized label, BM25 and vector similarity.
 
+use super::coverage::{self, Coverage};
 use super::error::{ErrorContext, ToolError};
 use super::evidence_budget::EvidenceBudget;
 use super::host::{MemoryHost, Outcome};
@@ -51,6 +52,8 @@ struct LinkArgs {
     evidence: Option<bool>,
     /// Order label matches by how often the data uses each as an object.
     popularity: Option<bool>,
+    /// Say how much the view records about each candidate and its review state.
+    coverage: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +301,12 @@ pub fn link_entities<H: MemoryHost + ?Sized>(
         )?;
         text_used |= t;
         vector_used |= v;
+        let covered = if a.coverage.unwrap_or(true) {
+            let iris: Vec<NamedNode> = linked.candidates.iter().map(|c| c.iri.clone()).collect();
+            coverage::of_entities(host, &ds, &r, &iris, &setup.graphs, &ctx)?
+        } else {
+            HashMap::new()
+        };
         let candidates = linked
             .candidates
             .iter()
@@ -306,6 +315,7 @@ pub fn link_entities<H: MemoryHost + ?Sized>(
                     candidate,
                     &mut terms,
                     &setup.labels,
+                    covered.get(candidate.iri.as_str()),
                     evidence_budget.as_mut(),
                 )
                 .map_err(|error| ctx.engine(error))
@@ -1049,6 +1059,7 @@ fn candidate_json(
     c: &Candidate,
     terms: &mut Terms,
     label_predicates: &[NamedNode],
+    coverage: Option<&Coverage>,
     mut budget: Option<&mut EvidenceBudget>,
 ) -> Result<Value, Error> {
     if c.evidence.is_some()
@@ -1102,6 +1113,9 @@ fn candidate_json(
     });
     if let Some(l) = label {
         j["label"] = l.into();
+    }
+    if let Some(coverage) = coverage {
+        j["coverage"] = coverage.json();
     }
     if let Some(uses) = c.uses {
         j["uses"] = uses.into();

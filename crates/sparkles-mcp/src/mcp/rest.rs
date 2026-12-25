@@ -15,6 +15,9 @@
 //! `Tools` method that MCP does not offer as a tool). Phase 3m-b adds `POST /{ds}/sources`
 //! (`register_source`) and `GET /{ds}/sources` (`list_sources`, with its arguments in
 //! the query string).
+//!
+//! `POST /{ds}/memory/timeline` (`entity_timeline`) and `POST /{ds}/memory/episode`
+//! (`ingest_episode`) take the tools' arguments, which may name a `branch` in the body.
 
 use super::{Call, McpConfig, McpServer, Outcome};
 use crate::auth::Principal;
@@ -36,6 +39,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/{ds}/recall", post(recall))
         .route("/{ds}/memory/link", post(link))
         .route("/{ds}/memory/template", post(template))
+        .route("/{ds}/memory/timeline", post(timeline))
+        .route("/{ds}/memory/episode", post(episode))
         .route("/{ds}/sparql/diagnose", post(diagnose))
         .route("/{ds}/facts", post(facts))
         .route("/{ds}/memory/brief", post(brief))
@@ -261,6 +266,54 @@ async fn link(
             tool: "link_entities",
             fixed: None,
             mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn timeline(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "entity_timeline",
+            fixed: None,
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn episode(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "ingest_episode",
+            fixed: None,
+            mode: Mode::Write,
         },
         RestRequest {
             state,

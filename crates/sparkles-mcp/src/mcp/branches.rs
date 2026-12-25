@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 /// The tools that write: offered only with `--mcp-allow-update` (`--allow-update` over
 /// stdio), never on a read-only server, and listed only for a caller who may write to
 /// some dataset.
-pub const WRITE_TOOLS: [&str; 24] = [
+pub const WRITE_TOOLS: [&str; 25] = [
     "put_view",
     "rebuild_view",
     "delete_view",
@@ -60,6 +60,7 @@ pub const WRITE_TOOLS: [&str; 24] = [
     "sparql_update",
     "assert_facts",
     "register_source",
+    "ingest_episode",
     "create_branch",
     "handoff_branch",
     "merge_branch",
@@ -85,9 +86,10 @@ pub fn call_writes(name: &str, args: Option<&serde_json::Value>) -> bool {
 }
 
 /// The tools listed after `sparql_update`, in `tools/list` order.
-pub(super) const TOOLS_AFTER_UPDATE: [&str; 7] = [
+pub(super) const TOOLS_AFTER_UPDATE: [&str; 8] = [
     "assert_facts",
     "register_source",
+    "ingest_episode",
     "list_branches",
     "create_branch",
     "handoff_branch",

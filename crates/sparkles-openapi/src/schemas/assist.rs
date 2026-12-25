@@ -263,6 +263,18 @@ fn asking(put: &mut dyn FnMut(&str, J)) {
         "notes": strings(),
         *"usage": any_object("`askId`, `threadId`, the tokens (with the prompt cache's `cacheWriteInputTokens`, `cacheWrite1hInputTokens`, `cacheReadInputTokens` and `budgetTokens` when the provider used it) and estimated cost, `complexity`, the `steps` with their pairs and signals, `escalations`, `draftPair`, `answeredBy` and `tryHarder`."),
         "threadId": string() => "The ask's thread: the request's `thread`, or the ask's own id.",
+        "coverage": array(obj_schema! {
+            *"text": string() => "The mention.",
+            *"verdict": string_enum(&["exact", "ambiguous", "candidates"]),
+            *"candidates": array(obj_schema! {
+                *"iri": string(), "label": string(),
+                *"facts": int() => "The facts of the caller's view with the entity as subject, at most 100.",
+                *"graphs": int() => "The graphs that assert them.",
+                "capped": boolean() => "Whether the counts are lower bounds.",
+                "review": string_enum(&["none", "reviewed", "unreviewed", "proposed", "mixed"]) => "When the dataset names agent memory graphs, the review status of those facts.",
+                "reviewed": int(), "unreviewed": int(), "proposed": int(),
+            }),
+        }) => "When the question names entities, what the caller's view records about each candidate the linker found.",
     }};
     put_obj! { put, "AssistantSettings", "The assistant settings of a dataset.", "assistant-settings" => {
         "enabled": boolean() => "Whether the dataset has an assistant. `false` by default.",
@@ -454,13 +466,14 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         "vectors": boolean(),
         "evidence": boolean(),
         "popularity": boolean(),
+        "coverage": boolean() => "Say how many facts and graphs of the caller's view describe each candidate, and their review status. `true` by default.",
         "k": int().min(1).max(20),
     }};
     put_obj! { put, "LinkEntitiesResult", "Ranked visible candidates for each mention.", a => {
         *"dataset": string(), *"commit": int(), "branch": string(),
         *"mentions": array(obj_schema! {
             *"text": string(), *"verdict": string_enum(&["exact","ambiguous","candidates","none"]),
-            *"candidates": array(any_object("A ranked entity, its IRI, types, score and matching methods.")),
+            *"candidates": array(any_object("A ranked entity, its IRI, types, score, matching methods and, unless `coverage` is false, its `coverage`: `facts`, `graphs`, `capped` and, when the dataset names agent memory graphs, `review` with its counts.")),
             "evidence": any_object("Versioned search completeness evidence."),
         }),
         *"search": obj_schema! { *"text": boolean(), *"vector": boolean() },
@@ -476,6 +489,83 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         "class": string(), "constraints": any_object("SHACL class constraints."),
         "schema": any_object("JSON Schema for assert_facts."),
         "example": sref("AssertFactsRequest"), "assertion": sref("AssertFactsRequest"),
+    }};
+    let boundary = || {
+        obj_schema! {
+            *"kind": string_enum(&["known", "unknown", "unbounded"]),
+            "earliest": string(), "latest": string(), "sourceValue": string(),
+        }
+    };
+    put_closed! { put, "EntityTimelineRequest", "The arguments of `entity_timeline` without `dataset`.", a => {
+        "branch": string(),
+        *"entity": string() => "The entity's IRI.",
+        "predicates": strings().max_items(20),
+        "graphs": strings().min_items(1).max_items(20) => "Graph IRIs to read, or `default`.",
+        "atCommit": int() => "Read the timeline as it stood at this commit.",
+        "at": types_of(&["integer", "string"]) => "A commit number, `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`.",
+        "validAt": date_time() => "Compare each record's validity with this instant.",
+        "validBetween": array(date_time()).min_items(2).max_items(2) => "Compare each record's validity with this interval, whose end is exclusive.",
+        "verdicts": array(string_enum(&["definite", "possible", "unknown", "outside"])).min_items(1).max_items(4) => "The verdicts to keep with `validAt` or `validBetween`. All but `outside` by default.",
+        "includeSuperseded": boolean() => "`false` leaves out replaced, retracted and withdrawn records.",
+        "order": string_enum(&["recorded", "valid"]),
+        "limit": int().min(1).max(500) => "The entries at most, 100 by default. The newest are kept.",
+        "timeoutSeconds": num(),
+    }};
+    put_obj! { put, "EntityTimelineResult", "What was recorded about an entity.", a => {
+        *"dataset": string(), *"commit": int(), "branch": string(), *"entity": string(),
+        *"claims": boolean() => "Whether proposal graphs were read.",
+        *"truncated": boolean(),
+        *"entries": array(obj_schema! {
+            *"kind": string_enum(&["fact", "claim"]),
+            *"s": string(), *"p": string(), *"o": string(), *"graph": string(),
+            *"record": string() => "The reifier of the fact, or the claim.",
+            *"state": string_enum(&["asserted", "superseded", "retracted", "unasserted", "claimed", "withdrawn"]),
+            "recordedAt": string(), "endedAt": string(), "publishedAt": string(),
+            "source": string(), "by": string(),
+            "claimKind": string_enum(&["reported", "observation", "hypothesis", "preference"]),
+            "polarity": string_enum(&["positive", "negative", "uncertain"]),
+            "review": string_enum(&["reviewed", "unreviewed", "proposed"]),
+            "replacedBy": strings(),
+            "valid": obj_schema! { *"from": boundary(), *"until": boundary(), *"status": string() } => "The validity the claim's source states.",
+            "verdict": string_enum(&["definite", "possible", "unknown", "outside"]),
+        }),
+        *"prefixes": any_object("Prefixes of compact terms."),
+    }};
+    put_closed! { put, "IngestEpisodeRequest", "The arguments of `ingest_episode` without `dataset`.", a => {
+        "branch": string(),
+        *"source": string() => "The IRI of the conversation, document or feed.",
+        "key": str_len(1, 256) => "The episode's stable key within its importer. The source IRI by default.",
+        *"text": string().min_len(1) => "The episode's text, at most 2 MiB, retained verbatim.",
+        "occurredAt": date_time() => "When the episode was published or said.",
+        "language": string(),
+        "author": string() => "The IRI of who states the facts. The source by default.",
+        "facts": array(closed_schema! {
+            *"s": string(), *"p": string(), *"o": string() => "An IRI or a literal in SPARQL syntax.",
+            "quote": str_len(1, 1000) => "The passage of `text` that states the fact, occurring once.",
+            "kind": string_enum(&["reported", "observation", "hypothesis", "preference"]),
+            "polarity": string_enum(&["positive", "negative", "uncertain"]),
+            "confidence": num(),
+            "validFrom": str_len(1, 200) => "An RFC 3339 instant with an offset, or `unbounded`. Any other expression is kept as written and stays unresolved.",
+            "validUntil": str_len(1, 200) => "The exclusive end, in the same forms.",
+        }).max_items(500),
+        "sourceGraph": string(),
+        "proposalGraph": string(),
+        "message": string(),
+        "idempotencyKey": str_len(1, 128) => "Derived from the episode by default.",
+        "ifHead": int(),
+        "dryRun": boolean(),
+        "timeoutSeconds": num(),
+    }};
+    put_obj! { put, "IngestEpisodeResult", "The receipt of an episode.", a => {
+        *"dataset": string(), "branch": string(), *"operation": string(),
+        *"committed": boolean(), *"replayed": boolean(), *"commit": int(),
+        "firstAvailableAt": string(),
+        *"revision": obj_schema! { *"iri": string(), *"recordDigest": string() },
+        *"claims": array(obj_schema! {
+            *"iri": string(), *"recordDigest": string(), *"proposition": string(), *"quoted": boolean(),
+            *"validity": string_enum(&["resolved", "unresolved", "unknown"]),
+        }) => "In the order of `facts`.",
+        "dryRun": any_object("`wouldCommit`, `inserted`, `deleted` and `error` of a dry run."),
     }};
     put_closed! { put, "RecallRequest", "The arguments of `recall` without `dataset`.", a => {
         ..read_args(),

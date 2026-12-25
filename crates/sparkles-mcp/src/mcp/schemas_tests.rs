@@ -94,7 +94,11 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "link_entities",
-        "2551c62b4e4d96d1219b1b5aea00f3951ece58dc2712029027497c8774a39752",
+        "436c1bfee2a690e124f1cb9ff11b67ab9d1188b91bafe10d9c3ca974ac0a5eb1",
+    ),
+    (
+        "entity_timeline",
+        "f7607d1fe7b79cd04bd7a3fec2dae57e0f7b331fa903b2369a2a4972b9e8f58f",
     ),
     (
         "recall",
@@ -110,7 +114,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "ask",
-        "d0c07242401bed68bc78aafb3bf4fc5b9bda363cb77422f36886c8b9016eb14b",
+        "3652ec3142848d2eca067851b519b605ae8db6fdbbc87c3c39bb87c92d3494fb",
     ),
     (
         "explain_inference",
@@ -231,6 +235,10 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     (
         "ingest_profile",
         "cab1927b1a3575faa20915bf3151dc7f44f5fc6da11775ad8d85833873269281",
+    ),
+    (
+        "ingest_episode",
+        "3c5c8f699330772b8f333c91a570897f6a518edd4721418784a4e886156dbe52",
     ),
     (
         "list_branches",
@@ -378,6 +386,7 @@ const EXPECTED_WRITE_TOOLS: &[&str] = &[
     "withdraw_claims",
     "assert_facts",
     "register_source",
+    "ingest_episode",
     "create_branch",
     "handoff_branch",
     "merge_branch",

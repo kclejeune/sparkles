@@ -1940,7 +1940,7 @@ impl Tools<'_> {
 /// policy (built-in and configured patterns, entropy, personal detectors, server secrets
 /// and allow-list) over each text. The error names the detector and the offset in
 /// characters, never the value.
-fn secret_check(
+pub(super) fn secret_check(
     st: &crate::state::AppState,
     principal: &crate::auth::Principal,
     memory: &crate::assist::MemorySettings,
@@ -1972,7 +1972,7 @@ fn secret_check(
 
 /// The code-point span of the only occurrence of `quote` in `text`, or of the first one
 /// with `first`.
-fn find_quote(text: &str, quote: &str, first: bool) -> Option<(usize, usize)> {
+pub(super) fn find_quote(text: &str, quote: &str, first: bool) -> Option<(usize, usize)> {
     if quote.is_empty() {
         return None;
     }

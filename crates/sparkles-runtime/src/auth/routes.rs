@@ -419,6 +419,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/{ds}/recall", &["POST"]),
     ("/{ds}/memory/link", &["POST"]),
     ("/{ds}/memory/template", &["POST"]),
+    ("/{ds}/memory/timeline", &["POST"]),
+    ("/{ds}/memory/episode", &["POST"]),
     ("/{ds}/sparql/diff", &["POST"]),
     ("/{ds}/sparql/diagnose", &["POST"]),
     // the explanation of a query (feature `mcp`, spec C18 §6.6)
@@ -778,6 +780,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/recall"
         | "/{ds}/memory/link"
         | "/{ds}/memory/template"
+        | "/{ds}/memory/timeline"
         | "/{ds}/claims/resolve"
         | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
@@ -920,6 +923,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/{ds}/update"
         | "/{ds}/upload"
         | "/{ds}/facts"
+        | "/{ds}/memory/episode"
         | "/{ds}/claims"
         | "/{ds}/claims/review"
         | "/{ds}/claims/withdraw"
@@ -982,6 +986,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/recall"
         | "/{ds}/memory/link"
         | "/{ds}/memory/template"
+        | "/{ds}/memory/timeline"
         | "/{ds}/claims/resolve"
         | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
@@ -1033,6 +1038,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/{ds}/graphql" | "/{ds}/graphql/schema" => Endpoint::Graphql,
         "/{ds}/update"
         | "/{ds}/facts"
+        | "/{ds}/memory/episode"
         | "/{ds}/claims"
         | "/{ds}/claims/review"
         | "/{ds}/claims/withdraw" => Endpoint::Update,

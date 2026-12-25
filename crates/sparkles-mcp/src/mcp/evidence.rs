@@ -18,16 +18,50 @@ pub(super) const NAMES: [&str; 6] = [
 ];
 
 impl Tools<'_> {
+    /// The dataset an evidence operation named in `args`, once the caller may run it.
+    pub(super) fn evidence_dataset(
+        &self,
+        args: &Map<String, Value>,
+        writes: bool,
+    ) -> Result<std::sync::Arc<crate::state::Dataset>, ToolError> {
+        let name = match args.get("dataset") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => return Err(ToolError::bad_argument("dataset must be a string")),
+        };
+        let ds = self.dataset(name)?;
+        let branch = self
+            .call
+            .principal
+            .branch
+            .as_deref()
+            .unwrap_or(sparkles::branch::MAIN);
+        let endpoint = if writes {
+            Endpoint::Update
+        } else {
+            Endpoint::Query
+        };
+        let level = if writes { Level::Write } else { Level::Read };
+        if writes && (!self.cfg().allow_update || self.server.state.read_only)
+            || !self
+                .call
+                .principal
+                .can_at(&on_branch(&ds.name, branch), endpoint, level)
+        {
+            return Err(ToolError::new(
+                "forbidden",
+                403,
+                "the evidence operation is not allowed",
+            ));
+        }
+        Ok(ds)
+    }
+
     pub(super) fn evidence(
         &self,
         name: &str,
         mut args: Map<String, Value>,
     ) -> Result<Outcome, ToolError> {
-        let dataset = match args.remove("dataset") {
-            None => None,
-            Some(Value::String(s)) => Some(s),
-            _ => return Err(ToolError::bad_argument("dataset must be a string")),
-        };
         let seconds = match args.remove("timeoutSeconds") {
             None => None,
             Some(v) => Some(
@@ -41,30 +75,14 @@ impl Tools<'_> {
         if std::time::Instant::now() >= deadline {
             return Err(ctx.engine(sparkles::Error::Timeout));
         }
-        let ds = self.dataset(dataset.as_deref())?;
+        let ds = self.evidence_dataset(&args, super::branches::WRITE_TOOLS.contains(&name))?;
+        args.remove("dataset");
         let branch = self
             .call
             .principal
             .branch
             .as_deref()
             .unwrap_or(sparkles::branch::MAIN);
-        let here = on_branch(&ds.name, branch);
-        let writes = super::branches::WRITE_TOOLS.contains(&name);
-        let endpoint = if writes {
-            Endpoint::Update
-        } else {
-            Endpoint::Query
-        };
-        let level = if writes { Level::Write } else { Level::Read };
-        if writes && (!self.cfg().allow_update || self.server.state.read_only)
-            || !self.call.principal.can_at(&here, endpoint, level)
-        {
-            return Err(ToolError::new(
-                "forbidden",
-                403,
-                "the evidence operation is not allowed",
-            ));
-        }
         let operation = match name {
             "propose_claims" => "propose",
             "review_claims" => "review",

@@ -275,6 +275,18 @@ pub enum MemoryCmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// List what was recorded about an entity from entity_timeline JSON arguments
+    Timeline {
+        /// JSON request file, or - for stdin
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Record an episode and its facts as evidence from ingest_episode JSON arguments
+    Episode {
+        /// JSON request file, or - for stdin
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Run recall and print its text
     Recall {
         text: Option<String>,

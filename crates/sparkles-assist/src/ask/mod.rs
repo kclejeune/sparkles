@@ -336,6 +336,7 @@ pub fn ask(
         claims: None,
         withheld: false,
         fenced: false,
+        coverage: None,
     };
     let mut out = a.run();
     // without a summary, a local answer still carries the claims, read for the caller now
@@ -411,6 +412,12 @@ pub fn ask(
     out["question"] = o.question.clone().into();
     out["attempts"] = Value::Array(std::mem::take(&mut a.attempts));
     out["notes"] = json!(a.notes);
+    // an error reports nothing about the data, whose view the caller may have lost
+    if out["outcome"] != "error"
+        && let Some(coverage) = a.coverage.take()
+    {
+        out["coverage"] = coverage;
+    }
     let mut usage = a.usage(started);
     usage["outcome"] = out["outcome"].clone();
     if !a.notes.is_empty() {
@@ -464,6 +471,33 @@ struct Asking<'a, 'e> {
     withheld: bool,
     /// whether model calls are admitted only under the caller's current authority
     fenced: bool,
+    /// what the caller's view records about the entities the question names
+    coverage: Option<Value>,
+}
+
+/// The `coverage` of an answer: each linked mention with what the caller's view records
+/// about its candidates. `None` when the linker found no candidate.
+fn coverage_of(entities: &[Value]) -> Option<Value> {
+    let linked: Vec<Value> = entities
+        .iter()
+        .filter_map(|e| {
+            let found: Vec<Value> = e["candidates"]
+                .as_array()?
+                .iter()
+                .filter_map(|c| {
+                    let mut j = c["coverage"].as_object()?.clone();
+                    j.insert("iri".into(), c["iri"].clone());
+                    if !c["label"].is_null() {
+                        j.insert("label".into(), c["label"].clone());
+                    }
+                    Some(Value::Object(j))
+                })
+                .collect();
+            (!found.is_empty())
+                .then(|| json!({"text": e["text"], "verdict": e["verdict"], "candidates": found}))
+        })
+        .collect();
+    (!linked.is_empty()).then_some(Value::Array(linked))
 }
 
 /// What `run_query` returns: the compact result and, with `full_results`, the full one.
@@ -1537,6 +1571,7 @@ impl Asking<'_, '_> {
                 }
             }
         }
+        self.coverage = coverage_of(&entities);
         ground_event["entities"] = Value::Array(entities);
         self.trimmed = json!({
             "contextTokens": context_tokens,
@@ -1697,7 +1732,16 @@ impl Asking<'_, '_> {
             out.entities.push(json!({
                 "text": text,
                 "verdict": verdict,
-                "candidates": cands.iter().map(|c| json!({"iri": c["iri"], "label": c["label"]})).collect::<Vec<_>>(),
+                "candidates": cands
+                    .iter()
+                    .map(|c| {
+                        let mut j = json!({"iri": c["iri"], "label": c["label"]});
+                        if !c["coverage"].is_null() {
+                            j["coverage"] = c["coverage"].clone();
+                        }
+                        j
+                    })
+                    .collect::<Vec<_>>(),
             }));
             if verdict == "none" {
                 continue;
@@ -1738,6 +1782,7 @@ impl Asking<'_, '_> {
             "predicates": 0,
             "examples": 0,
         });
+        self.coverage = coverage_of(&linked.entities);
         self.emit(
             "ground",
             &json!({ "entities": linked.entities, "trimmed": small }),
@@ -1804,7 +1849,7 @@ impl Asking<'_, '_> {
             let k = (ground.link_k * 2).min(20);
             if let Ok(v) = self.tool(
                 "link_entities",
-                json!({"mentions": list, "k": k, "popularity": true}),
+                json!({"mentions": list, "k": k, "popularity": true, "coverage": false}),
                 true,
             ) {
                 let mut extra = Vec::new();

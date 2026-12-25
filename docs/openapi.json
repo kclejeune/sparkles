@@ -2260,6 +2260,83 @@
             "description": "`{id, question, choices: [{label, value}]}`.",
             "type": "object"
           },
+          "coverage": {
+            "description": "When the question names entities, what the caller's view records about each candidate the linker found.",
+            "items": {
+              "properties": {
+                "candidates": {
+                  "items": {
+                    "properties": {
+                      "capped": {
+                        "description": "Whether the counts are lower bounds.",
+                        "type": "boolean"
+                      },
+                      "facts": {
+                        "description": "The facts of the caller's view with the entity as subject, at most 100.",
+                        "type": "integer"
+                      },
+                      "graphs": {
+                        "description": "The graphs that assert them.",
+                        "type": "integer"
+                      },
+                      "iri": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "proposed": {
+                        "type": "integer"
+                      },
+                      "review": {
+                        "description": "When the dataset names agent memory graphs, the review status of those facts.",
+                        "enum": [
+                          "none",
+                          "reviewed",
+                          "unreviewed",
+                          "proposed",
+                          "mixed"
+                        ],
+                        "type": "string"
+                      },
+                      "reviewed": {
+                        "type": "integer"
+                      },
+                      "unreviewed": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "iri",
+                      "facts",
+                      "graphs"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "text": {
+                  "description": "The mention.",
+                  "type": "string"
+                },
+                "verdict": {
+                  "enum": [
+                    "exact",
+                    "ambiguous",
+                    "candidates"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "verdict",
+                "candidates"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "dataset": {
             "type": "string"
           },
@@ -10233,6 +10310,315 @@
         ],
         "type": "object"
       },
+      "EntityTimelineRequest": {
+        "additionalProperties": false,
+        "description": "The arguments of `entity_timeline` without `dataset`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "at": {
+            "description": "A commit number, `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`.",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "atCommit": {
+            "description": "Read the timeline as it stood at this commit.",
+            "type": "integer"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "entity": {
+            "description": "The entity's IRI.",
+            "type": "string"
+          },
+          "graphs": {
+            "description": "Graph IRIs to read, or `default`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "includeSuperseded": {
+            "description": "`false` leaves out replaced, retracted and withdrawn records.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "The entries at most, 100 by default. The newest are kept.",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "order": {
+            "enum": [
+              "recorded",
+              "valid"
+            ],
+            "type": "string"
+          },
+          "predicates": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "timeoutSeconds": {
+            "type": "number"
+          },
+          "validAt": {
+            "description": "Compare each record's validity with this instant.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "validBetween": {
+            "description": "Compare each record's validity with this interval, whose end is exclusive.",
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "verdicts": {
+            "description": "The verdicts to keep with `validAt` or `validBetween`. All but `outside` by default.",
+            "items": {
+              "enum": [
+                "definite",
+                "possible",
+                "unknown",
+                "outside"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "entity"
+        ],
+        "type": "object"
+      },
+      "EntityTimelineResult": {
+        "description": "What was recorded about an entity.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "claims": {
+            "description": "Whether proposal graphs were read.",
+            "type": "boolean"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "entity": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "properties": {
+                "by": {
+                  "type": "string"
+                },
+                "claimKind": {
+                  "enum": [
+                    "reported",
+                    "observation",
+                    "hypothesis",
+                    "preference"
+                  ],
+                  "type": "string"
+                },
+                "endedAt": {
+                  "type": "string"
+                },
+                "graph": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "fact",
+                    "claim"
+                  ],
+                  "type": "string"
+                },
+                "o": {
+                  "type": "string"
+                },
+                "p": {
+                  "type": "string"
+                },
+                "polarity": {
+                  "enum": [
+                    "positive",
+                    "negative",
+                    "uncertain"
+                  ],
+                  "type": "string"
+                },
+                "publishedAt": {
+                  "type": "string"
+                },
+                "record": {
+                  "description": "The reifier of the fact, or the claim.",
+                  "type": "string"
+                },
+                "recordedAt": {
+                  "type": "string"
+                },
+                "replacedBy": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "review": {
+                  "enum": [
+                    "reviewed",
+                    "unreviewed",
+                    "proposed"
+                  ],
+                  "type": "string"
+                },
+                "s": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "asserted",
+                    "superseded",
+                    "retracted",
+                    "unasserted",
+                    "claimed",
+                    "withdrawn"
+                  ],
+                  "type": "string"
+                },
+                "valid": {
+                  "description": "The validity the claim's source states.",
+                  "properties": {
+                    "from": {
+                      "properties": {
+                        "earliest": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "known",
+                            "unknown",
+                            "unbounded"
+                          ],
+                          "type": "string"
+                        },
+                        "latest": {
+                          "type": "string"
+                        },
+                        "sourceValue": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "until": {
+                      "properties": {
+                        "earliest": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "known",
+                            "unknown",
+                            "unbounded"
+                          ],
+                          "type": "string"
+                        },
+                        "latest": {
+                          "type": "string"
+                        },
+                        "sourceValue": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "until",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                "verdict": {
+                  "enum": [
+                    "definite",
+                    "possible",
+                    "unknown",
+                    "outside"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "s",
+                "p",
+                "o",
+                "graph",
+                "record",
+                "state"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "prefixes": {
+            "additionalProperties": true,
+            "description": "Prefixes of compact terms.",
+            "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset",
+          "commit",
+          "entity",
+          "claims",
+          "truncated",
+          "entries",
+          "prefixes"
+        ],
+        "type": "object"
+      },
       "Error": {
         "additionalProperties": true,
         "description": "The body of every non-2xx response. Some errors add members of their own.",
@@ -17221,6 +17607,232 @@
         ],
         "type": "object"
       },
+      "IngestEpisodeRequest": {
+        "additionalProperties": false,
+        "description": "The arguments of `ingest_episode` without `dataset`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "author": {
+            "description": "The IRI of who states the facts. The source by default.",
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "facts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "confidence": {
+                  "type": "number"
+                },
+                "kind": {
+                  "enum": [
+                    "reported",
+                    "observation",
+                    "hypothesis",
+                    "preference"
+                  ],
+                  "type": "string"
+                },
+                "o": {
+                  "description": "An IRI or a literal in SPARQL syntax.",
+                  "type": "string"
+                },
+                "p": {
+                  "type": "string"
+                },
+                "polarity": {
+                  "enum": [
+                    "positive",
+                    "negative",
+                    "uncertain"
+                  ],
+                  "type": "string"
+                },
+                "quote": {
+                  "description": "The passage of `text` that states the fact, occurring once.",
+                  "maxLength": 1000,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "s": {
+                  "type": "string"
+                },
+                "validFrom": {
+                  "description": "An RFC 3339 instant with an offset, or `unbounded`. Any other expression is kept as written and stays unresolved.",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "validUntil": {
+                  "description": "The exclusive end, in the same forms.",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "s",
+                "p",
+                "o"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "idempotencyKey": {
+            "description": "Derived from the episode by default.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ifHead": {
+            "type": "integer"
+          },
+          "key": {
+            "description": "The episode's stable key within its importer. The source IRI by default.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "occurredAt": {
+            "description": "When the episode was published or said.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "proposalGraph": {
+            "type": "string"
+          },
+          "source": {
+            "description": "The IRI of the conversation, document or feed.",
+            "type": "string"
+          },
+          "sourceGraph": {
+            "type": "string"
+          },
+          "text": {
+            "description": "The episode's text, at most 2 MiB, retained verbatim.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "source",
+          "text"
+        ],
+        "type": "object"
+      },
+      "IngestEpisodeResult": {
+        "description": "The receipt of an episode.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "claims": {
+            "description": "In the order of `facts`.",
+            "items": {
+              "properties": {
+                "iri": {
+                  "type": "string"
+                },
+                "proposition": {
+                  "type": "string"
+                },
+                "quoted": {
+                  "type": "boolean"
+                },
+                "recordDigest": {
+                  "type": "string"
+                },
+                "validity": {
+                  "enum": [
+                    "resolved",
+                    "unresolved",
+                    "unknown"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "iri",
+                "recordDigest",
+                "proposition",
+                "quoted",
+                "validity"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "committed": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "dryRun": {
+            "additionalProperties": true,
+            "description": "`wouldCommit`, `inserted`, `deleted` and `error` of a dry run.",
+            "type": "object"
+          },
+          "firstAvailableAt": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "revision": {
+            "properties": {
+              "iri": {
+                "type": "string"
+              },
+              "recordDigest": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "iri",
+              "recordDigest"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "dataset",
+          "operation",
+          "committed",
+          "replayed",
+          "commit",
+          "revision",
+          "claims"
+        ],
+        "type": "object"
+      },
       "IngestForm": {
         "additionalProperties": false,
         "description": "An ingestion of an uploaded file, with the options of `IngestRequest` as fields.",
@@ -19667,6 +20279,10 @@
           "branch": {
             "type": "string"
           },
+          "coverage": {
+            "description": "Say how many facts and graphs of the caller's view describe each candidate, and their review status. `true` by default.",
+            "type": "boolean"
+          },
           "evidence": {
             "type": "boolean"
           },
@@ -19762,7 +20378,7 @@
                 "candidates": {
                   "items": {
                     "additionalProperties": true,
-                    "description": "A ranked entity, its IRI, types, score and matching methods.",
+                    "description": "A ranked entity, its IRI, types, score, matching methods and, unless `coverage` is false, its `coverage`: `facts`, `graphs`, `capped` and, when the dataset names agent memory graphs, `review` with its counts.",
                     "type": "object"
                   },
                   "type": "array"
@@ -83693,6 +84309,96 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/{ds}/memory/episode": {
+      "post": {
+        "description": "The MCP tool `ingest_episode` as the caller. Retains the episode's text as a source revision and records each fact as a claim that cites it, in one commit through the operation of `POST /{ds}/claims`, with its grants and refusals. Nothing is asserted. Needs `write` on the source-record and proposal graphs and counts as an update. An equal episode answers the first receipt with `replayed`. Returns `422 quote-mismatch` when a quote does not occur in the text exactly once, and `422 secret-detected` when the dataset's redaction covers every write and the episode holds a secret.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#importing-agent-memory"
+        },
+        "operationId": "ingestEpisode",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestEpisodeRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestEpisodeResult"
+                }
+              }
+            },
+            "description": "The receipt."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Record an episode as evidence",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "write"
+      }
+    },
     "/{ds}/memory/link": {
       "post": {
         "description": "Runs link_entities with the caller's graph and triple permissions before ranking.",
@@ -83843,6 +84549,90 @@
           }
         ],
         "summary": "Prepare an assertion from SHACL shapes",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/{ds}/memory/timeline": {
+      "post": {
+        "description": "The MCP tool `entity_timeline` as the caller, over the caller's view: the reified facts of agent memory and the claims of the protected proposal graphs about one entity, with the time each was recorded kept apart from the time its source says it held. A claim's source, publication time and validity are left out when the caller cannot read its source revision.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "operationId": "entityTimeline",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntityTimelineRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntityTimelineResult"
+                }
+              }
+            },
+            "description": "The result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "List what was recorded about an entity",
         "tags": [
           "SPARQL"
         ],
