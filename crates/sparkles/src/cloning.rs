@@ -45,6 +45,34 @@ impl Inferences {
     }
 }
 
+/// What happens to the source's job records (spec C26 §7.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobRecords {
+    /// start with an empty ledger
+    #[default]
+    Drop,
+    /// copy the runs, the outbox and the recurring jobs under new ids, with the work
+    /// that had not ended paused for an administrator
+    Copy,
+}
+
+impl JobRecords {
+    pub fn parse(s: &str) -> Option<JobRecords> {
+        match s {
+            "copy" => Some(JobRecords::Copy),
+            "drop" => Some(JobRecords::Drop),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            JobRecords::Copy => "copy",
+            JobRecords::Drop => "drop",
+        }
+    }
+}
+
 /// What a clone copies, and how.
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
@@ -58,9 +86,24 @@ pub struct Spec {
     pub mode: CloneMode,
     /// clone this past state instead of the head
     pub at: Option<crate::history::At>,
+    /// whether the job records come along; they need every graph of the head of the main
+    /// branch. The records hold the payloads and principals of every submitter, so the
+    /// caller must administer the source
+    pub jobs: JobRecords,
 }
 
 impl Spec {
+    /// Refuse a clone of `store` whose job records would not match its data.
+    pub fn check_jobs(&self, store: &Store) -> crate::Result<()> {
+        let head = matches!(self.at, None | Some(crate::history::At::Head));
+        if self.jobs == JobRecords::Copy && (!head || self.graphs.is_some() || store.is_branch()) {
+            return Err(crate::Error::invalid(
+                "a clone copies the job records only with every graph of the head of the main branch",
+            ));
+        }
+        Ok(())
+    }
+
     /// The library options of this clone, labelled `label` in the source's history.
     fn options(
         &self,
@@ -86,6 +129,7 @@ impl Spec {
             at: self.at.clone(),
             mode: self.mode,
             label: label.to_string(),
+            control: (self.jobs == JobRecords::Copy).then(crate::jobs::copier),
         }
     }
 
@@ -234,6 +278,7 @@ pub(crate) fn clone_into_controlled(req: CloneIntoRequest<'_>) -> Result<CloneRe
         cancel,
         control,
     } = req;
+    spec.check_jobs(store)?;
     if tmp.exists() {
         bail!("{} already exists", tmp.display());
     }
@@ -385,6 +430,7 @@ fn clone_into_memory_controlled(req: CloneIntoMemoryRequest<'_>) -> Result<Memor
         cancel,
         control,
     } = req;
+    spec.check_jobs(store)?;
     let mut opts = spec.options(target, progress, cancel);
     opts.deadline = control.and_then(|c| c.deadline);
     let (clone, report) = store.clone_to_memory(&opts, store_opts)?;

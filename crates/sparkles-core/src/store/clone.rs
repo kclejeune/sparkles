@@ -23,6 +23,7 @@ use super::{
 };
 use crate::access::{GraphAccess, Graphs};
 use crate::commit::{self, Catalog, ForkedFrom};
+use crate::control::ControlState;
 use oxrdf::NamedNode;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
@@ -88,6 +89,44 @@ impl CloneMethod {
     }
 }
 
+/// The control keyspace a clone captured, for the owner of its records to rewrite.
+pub struct ControlCapture<'a> {
+    /// the source's records at the clone's snapshot
+    pub state: &'a ControlState,
+    /// the source's dataset id
+    pub source: uuid::Uuid,
+    /// the commit of the source the clone copies
+    pub commit: u64,
+    /// the clone's own dataset id
+    pub clone: uuid::Uuid,
+    /// the clone's name
+    pub label: &'a str,
+    /// fails once the clone is cancelled or its deadline passed
+    pub check: &'a dyn Fn() -> Result<()>,
+}
+
+/// Rewrites a captured control keyspace into the one a clone starts with. The records
+/// must carry no identity or lease of the source, and the state must follow commit 0,
+/// the clone's root. It runs after the writer lock is released.
+pub type ControlCopy =
+    Arc<dyn Fn(&ControlCapture<'_>) -> Result<(ControlState, ClonedJobs)> + Send + Sync>;
+
+/// What a clone took of its source's job records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClonedJobs {
+    /// the runs copied, ended ones included
+    pub runs: u64,
+    /// the copied runs that had not ended, which wait paused in the clone
+    pub paused: u64,
+    /// the outbox deliveries copied
+    pub deliveries: u64,
+    /// the recurring jobs copied, all paused
+    pub schedules: u64,
+    /// the runs of maintained analyses, which are not copied
+    pub skipped: u64,
+}
+
 /// What [`Store::clone_to`] copies, how, and how it reports progress.
 #[derive(Clone, Default)]
 pub struct CloneOptions {
@@ -114,6 +153,9 @@ pub struct CloneOptions {
     /// the name of the clone, shown as `clone:<label>` in the source's history status
     /// while its generation is leased (`clone` when empty)
     pub label: String,
+    /// copy the control keyspace too, rewritten by this function; the clone starts with
+    /// an empty one otherwise. It needs the head of a main store
+    pub control: Option<ControlCopy>,
 }
 
 /// Outcome of [`Store::clone_to`].
@@ -139,6 +181,8 @@ pub struct CloneReport {
     pub bytes: u64,
     /// why the source's files could not be shared, for a rebuilt clone
     pub rebuild_reason: Option<&'static str>,
+    /// the job records copied, when the clone was asked to copy them
+    pub jobs: Option<ClonedJobs>,
 }
 
 /// What a clone captured while it held the writer lock.
@@ -157,6 +201,8 @@ struct Capture {
     managed: Vec<(&'static str, Vec<u8>)>,
     /// captured configuration-history state and source provenance, when activated
     activated: Option<ActivatedCapture>,
+    /// the control keyspace at the snapshot, when the clone copies it
+    control: Option<Arc<ControlState>>,
 }
 
 /// Which settings a capture takes for its destination.
@@ -384,14 +430,17 @@ impl Store {
         // the managed definitions come along paused: the clone is a new dataset, whose
         // views run only once an operator has checked their principals and inputs
         super::definitions::write_all(dir, &cap.definitions, Some("cloned"))?;
-        // A clone starts with an empty control keyspace: its copied `jobs.json` needs
-        // one, and it holds no run, lease or delivery identity of its source (spec C26
-        // §7.3). The reader rises first, and the checkpoint precedes the log.
-        if self.control_enabled() {
-            commit::require_reader(dir, crate::jobs::READER)?;
+        // A clone starts with an empty control keyspace unless it was asked for the job
+        // records: its copied `jobs.json` needs one, and it holds no run, lease or
+        // delivery identity of its source (spec C26 §7.3). The reader rises first, and
+        // the checkpoint precedes the log.
+        let copied = self.clone_control(&cap, id, opts)?;
+        if copied.is_some() || self.control_enabled() {
+            let (state, _) = copied.clone().unwrap_or_default();
+            commit::require_reader(dir, crate::jobs::capture_reader(None, &state))?;
             write_atomic(
                 &dir.join(crate::control::CHECKPOINT_FILE),
-                &crate::control::encode_checkpoint(&Default::default()),
+                &crate::control::encode_checkpoint(&state),
             )?;
             write_atomic(
                 &dir.join(crate::control::LOG_FILE),
@@ -448,6 +497,10 @@ impl Store {
             method: built.method,
             bytes: built.bytes,
             rebuild_reason: built.reason,
+            jobs: opts
+                .control
+                .is_some()
+                .then(|| copied.map(|(_, jobs)| jobs).unwrap_or_default()),
         })
     }
 
@@ -469,8 +522,12 @@ impl Store {
         let tmp = tempfile::Builder::new().prefix("sparkles-mem-").tempdir()?;
         let built =
             self.clone_generation(tmp.path(), &cap, opts, store_opts.min_free_disk_bytes, None)?;
+        let id = uuid::Uuid::new_v4();
+        let copied = self.clone_control(&cap, id, opts)?;
         if let Some(max) = store_opts.max_memory_bytes {
-            let size = dir_size(tmp.path());
+            // the copied job records take memory beside the data
+            let size = dir_size(tmp.path())
+                .saturating_add(copied.as_ref().map_or(0, |(state, _)| state.bytes()));
             if size > max {
                 let h = crate::error::human_bytes;
                 return Err(Error::StorageFull(format!(
@@ -482,7 +539,6 @@ impl Store {
         }
         let mut gen_ = Generation::open(tmp.path(), "mem", false)?;
         gen_._tmp = Some(tmp);
-        let id = uuid::Uuid::new_v4();
         let snap = &cap.snap;
         let forked_from = ForkedFrom {
             id: self.dataset_id(),
@@ -506,8 +562,11 @@ impl Store {
                 a.memory_sources.insert(0, bytes);
             }
         }
-        if self.control_enabled() {
+        if copied.is_some() || self.control_enabled() {
             store.enable_control()?;
+        }
+        if let Some((state, _)) = &copied {
+            store.control.store(Some(Arc::new(state.clone())));
         }
         if let Some(activated) = cap.activated.take() {
             let prep = activated.prep;
@@ -633,8 +692,41 @@ impl Store {
             method: built.method,
             bytes: built.bytes,
             rebuild_reason: built.reason,
+            jobs: opts
+                .control
+                .is_some()
+                .then(|| copied.map(|(_, jobs)| jobs).unwrap_or_default()),
         };
         Ok((store, report))
+    }
+
+    /// The control keyspace of clone `id`, rewritten from the captured one, when the clone
+    /// copies the job records and the source has some.
+    fn clone_control(
+        &self,
+        cap: &Capture,
+        id: uuid::Uuid,
+        opts: &CloneOptions,
+    ) -> Result<Option<(ControlState, ClonedJobs)>> {
+        let (Some(copy), Some(state)) = (&opts.control, &cap.control) else {
+            return Ok(None);
+        };
+        check_control(opts)?;
+        let (state, jobs) = copy(&ControlCapture {
+            state,
+            source: self.dataset_id(),
+            commit: cap.snap.commit,
+            clone: id,
+            label: &opts.label,
+            check: &|| check_control(opts),
+        })?;
+        if state.follows != 0 {
+            return Err(Error::Corrupt(
+                "a cloned control keyspace follows a commit the clone does not have".into(),
+            ));
+        }
+        self.failpoint("clone-control-copied");
+        Ok(Some((state, jobs)))
     }
 
     /// The settings of `scope`. Callers hold the writer lock. Every file must be a
@@ -709,6 +801,24 @@ impl Store {
         scope: SettingsScope,
         preparation: Option<&crate::access::Preparation>,
     ) -> Result<Option<Capture>> {
+        // The records name commits and graphs of the head, so another cut of the data
+        // would not match them. A branch has no control keyspace.
+        if opts.control.is_some() {
+            if self.branching.ident.is_some() {
+                return Err(Error::invalid(
+                    "a clone of a branch cannot copy job records, which belong to the main branch",
+                ));
+            }
+            if matches!(scope, SettingsScope::Archive) {
+                return Err(Error::invalid("an archive carries no job records"));
+            }
+            let head = matches!(opts.at, None | Some(crate::history::At::Head));
+            if !head || opts.graphs.is_some() {
+                return Err(Error::invalid(
+                    "a clone copies job records only with every graph of the head",
+                ));
+            }
+        }
         self.failpoint("clone-admitting");
         let share = opts.mode != CloneMode::Rebuild && opts.at.is_none();
         let write_opts = crate::guard::WriteOptions {
@@ -741,6 +851,7 @@ impl Store {
             settings,
             managed,
             locked_activated,
+            control,
         ) = {
             let w = self.lock_writer(&write_opts)?;
             let snap = self.snapshot();
@@ -766,6 +877,8 @@ impl Store {
                             .is_ok_and(|r| allowed.get(&r.id) == Some(&r.revision))
                 });
             }
+            // the records of the same cut: no frame is written under this lock
+            let control = opts.control.as_ref().and_then(|_| self.control_state());
             // the lock also keeps a configuration together with the shapes or schema it
             // names
             let settings = self.clone_settings(scope)?;
@@ -871,6 +984,7 @@ impl Store {
                 settings,
                 managed,
                 locked_activated,
+                control,
             )
         };
         // from here on, dropping the guard releases the lease
@@ -1113,6 +1227,7 @@ impl Store {
             settings,
             managed,
             activated,
+            control,
         }))
     }
 

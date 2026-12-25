@@ -713,6 +713,7 @@ async fn clone_dataset_inner(
         graphs: (!graphs.is_empty()).then_some(graphs),
         mode,
         at,
+        jobs: Default::default(),
     };
     task_start_check(&st, None, &source)?;
     let id = st.next_task_id();

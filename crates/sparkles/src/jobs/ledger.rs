@@ -32,7 +32,7 @@ pub(super) const MAX_DIAGNOSTIC_CHARS: usize = 512;
 pub(super) const RECORD_VERSION: u8 = 1;
 
 /// The value of an index entry: the version byte alone.
-const INDEX_VALUE: [u8; 1] = [RECORD_VERSION];
+pub(super) const INDEX_VALUE: [u8; 1] = [RECORD_VERSION];
 
 pub(super) fn run_key(id: Uuid) -> Vec<u8> {
     format!("jobs/run/{id}").into_bytes()
@@ -46,11 +46,11 @@ pub(super) fn attempt_key(id: Uuid) -> Vec<u8> {
     format!("jobs/attempt/{id}").into_bytes()
 }
 
-fn run_attempts_prefix(run: Uuid) -> Vec<u8> {
+pub(super) fn run_attempts_prefix(run: Uuid) -> Vec<u8> {
     format!("jobs/run-attempt/{run}/").into_bytes()
 }
 
-fn run_attempt_key(run: Uuid, attempt: Uuid) -> Vec<u8> {
+pub(super) fn run_attempt_key(run: Uuid, attempt: Uuid) -> Vec<u8> {
     format!("jobs/run-attempt/{run}/{attempt}").into_bytes()
 }
 
@@ -66,7 +66,7 @@ fn state_prefix(state: State) -> Vec<u8> {
     format!("jobs/state/{}/", state.as_str()).into_bytes()
 }
 
-fn state_key(state: State, run: Uuid) -> Vec<u8> {
+pub(super) fn state_key(state: State, run: Uuid) -> Vec<u8> {
     format!("jobs/state/{}/{run}", state.as_str()).into_bytes()
 }
 
@@ -483,7 +483,7 @@ impl Run {
     }
 }
 
-fn corrupt(key: &[u8], what: &str) -> Error {
+pub(super) fn corrupt(key: &[u8], what: &str) -> Error {
     Error::Corrupt(format!(
         "the job ledger record {} is damaged: {what}; dispatch is refused until it is repaired",
         String::from_utf8_lossy(key)
@@ -495,7 +495,7 @@ pub(super) fn encode<T: Serialize>(record: &T) -> Arc<[u8]> {
     encode_version(record, RECORD_VERSION)
 }
 
-fn encode_version<T: Serialize>(record: &T, version: u8) -> Arc<[u8]> {
+pub(super) fn encode_version<T: Serialize>(record: &T, version: u8) -> Arc<[u8]> {
     let mut out = vec![version];
     serde_json::to_writer(&mut out, record).expect("a ledger record serializes");
     out.into()
@@ -512,7 +512,7 @@ pub(super) fn decode<T: DeserializeOwned>(key: &[u8], value: &[u8]) -> Result<T>
 }
 
 /// The run id at the end of an index key.
-fn indexed(key: &[u8], value: &[u8], prefix: &[u8]) -> Result<Uuid> {
+pub(super) fn indexed(key: &[u8], value: &[u8], prefix: &[u8]) -> Result<Uuid> {
     if value != INDEX_VALUE {
         return Err(corrupt(key, "the index entry's version is unknown"));
     }

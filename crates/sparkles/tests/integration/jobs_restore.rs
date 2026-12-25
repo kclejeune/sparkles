@@ -45,6 +45,14 @@ fn code<T: std::fmt::Debug>(r: sparkles::Result<T>) -> String {
     }
 }
 
+/// A clone that copies the job records.
+fn with_jobs() -> sparkles::cloning::Spec {
+    sparkles::cloning::Spec {
+        jobs: sparkles::cloning::JobRecords::Copy,
+        ..Default::default()
+    }
+}
+
 /// A source with a queued run, a leased one and a terminal one, backed up, and its
 /// restore as `copy`.
 fn restored() -> (
@@ -208,6 +216,159 @@ fn a_clone_starts_with_an_empty_ledger() {
             .is_empty()
     );
     assert!(clone.jobs().recover().unwrap().interrupted.is_empty());
+}
+
+/// A10: a clone that copies the job records holds the source's work under new ids, paused
+/// until an administrator resumes it, and shares no lease with the source.
+#[test]
+fn a_clone_copies_the_job_records_paused_under_new_ids() {
+    let (dir, _cat, src, _copy, runs, token) = restored();
+    let to = dir.path().join("clone");
+    let report = src
+        .clone_to_with(&to, &with_jobs(), &Default::default())
+        .unwrap();
+    let copied = report.jobs.unwrap();
+    assert_eq!((copied.runs, copied.paused, copied.skipped), (3, 2, 0));
+    let memory = src
+        .clone_to_memory_with("memory", &with_jobs(), &Default::default())
+        .unwrap();
+    assert_eq!(memory.report.jobs, Some(copied));
+
+    for clone in [
+        Dataset::open(&to).unwrap(),
+        Dataset::from_store(memory.store),
+    ] {
+        let jobs = clone.jobs();
+        let status = jobs.resume(&[], &admin()).unwrap().recovery.unwrap();
+        assert_eq!(status.phase, RecoveryPhase::AwaitingDecision);
+        assert_eq!(status.source_dataset, src.dataset_id());
+        assert_eq!(status.capture_commit, src.head_commit().seq);
+        assert_eq!(status.paused, 2);
+
+        let rows = jobs.list(&Default::default(), &admin()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| !runs.contains(&r.id)));
+        assert!(jobs.claim(&[], &worker()).unwrap().is_none());
+
+        // the source's lease is no lease of the clone
+        let leased = rows
+            .iter()
+            .find(|r| r.state == State::Paused && r.attempts == 1)
+            .unwrap();
+        assert!(
+            leased
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains(&runs[0].to_string())
+        );
+        assert!(code(jobs.renew(leased.id, &token, None, None, &worker())).contains("lease-lost"));
+        // a repeated idempotency key finds the copied run
+        let queued = submit(&clone, "f");
+        assert_eq!(state(&clone, queued), State::Paused);
+        assert!(rows.iter().any(|r| r.id == queued));
+        // a retry of a copied run joins the paused set
+        let cancelled = rows.iter().find(|r| r.state == State::Cancelled).unwrap();
+        let retried = jobs.retry(cancelled.id, "again", &admin()).unwrap();
+        assert_eq!(retried.state, State::Paused);
+
+        // only an administrator resumes, and only what was chosen
+        assert!(jobs.resume(&[queued], &worker()).is_err());
+        jobs.resume(&[queued], &admin()).unwrap();
+        let claim = jobs.claim(&[], &worker()).unwrap().unwrap();
+        assert_eq!(claim.run, queued);
+        assert_eq!(claim.payload, serde_json::json!({ "k": "f" }));
+        assert!(jobs.claim(&[], &worker()).unwrap().is_none());
+        // new work is dispatched as usual
+        let fresh = submit(&clone, "new");
+        assert_eq!(jobs.claim(&[], &worker()).unwrap().unwrap().run, fresh);
+    }
+
+    // the records are durable
+    let reopened = Dataset::open(&to).unwrap();
+    let rows = reopened.jobs().list(&Default::default(), &admin()).unwrap();
+    assert_eq!(rows.len(), 5);
+    drop(reopened);
+
+    // the source kept its work and its lease
+    assert_eq!(state(&src, runs[0]), State::Leased);
+    assert_eq!(state(&src, runs[2]), State::Queued);
+    src.jobs()
+        .renew(runs[0], &token, None, None, &worker())
+        .unwrap();
+}
+
+/// The ledger belongs to the head of the main branch, and a cancelled clone leaves
+/// nothing.
+#[test]
+fn a_clone_refuses_job_records_that_do_not_match_its_data() {
+    let (dir, _cat, src, _copy, _runs, _) = restored();
+    src.create_branch("topic", &Default::default()).unwrap();
+    let to = dir.path().join("refused");
+    let past = sparkles::cloning::Spec {
+        at: Some("1".parse().unwrap()),
+        ..with_jobs()
+    };
+    let partial = sparkles::cloning::Spec {
+        graphs: Some(vec!["default".into()]),
+        ..with_jobs()
+    };
+    for spec in [past, partial] {
+        let refused = src.clone_to_with(&to, &spec, &Default::default());
+        assert!(matches!(refused, Err(sparkles::Error::Invalid(_))));
+    }
+    let refused =
+        src.branch("topic")
+            .unwrap()
+            .clone_to_with(&to, &with_jobs(), &Default::default());
+    assert!(matches!(refused, Err(sparkles::Error::Invalid(_))));
+    let ctl = sparkles::task::Control::with_cancel(std::sync::Arc::new(true.into()));
+    let cancelled = src.clone_to_with(&to, &with_jobs(), &ctl);
+    assert!(matches!(cancelled, Err(sparkles::Error::Cancelled)));
+    assert!(!to.exists());
+}
+
+/// A pin of the cloned commit becomes a pin of the clone's root. Any other pin names a
+/// commit the clone does not hold, so its run is not resumed.
+#[test]
+fn a_clone_resumes_a_pinned_run_only_when_it_holds_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Dataset::open(dir.path().join("src")).unwrap();
+    src.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    enable(&src);
+    let pinned = |key: &str| {
+        let pin = sparkles::branch::CommitRef {
+            branch_id: src.dataset_id(),
+            seq: src.head_commit().seq,
+        };
+        let submission = Submission {
+            inputs: vec![pin],
+            ..Submission::new("collect", serde_json::json!({ "k": key }), key)
+        };
+        src.jobs().submit(&submission, &admin()).unwrap();
+    };
+    pinned("old");
+    src.update("INSERT DATA { <urn:s> <urn:p> 2 }").unwrap();
+    pinned("head");
+
+    let to = dir.path().join("clone");
+    src.clone_to_with(&to, &with_jobs(), &Default::default())
+        .unwrap();
+    let clone = Dataset::open(&to).unwrap();
+    let root = sparkles::branch::CommitRef {
+        branch_id: clone.dataset_id(),
+        seq: 0,
+    };
+    let rows = clone.jobs().list(&Default::default(), &admin()).unwrap();
+    let (held, lost): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.inputs == [root]);
+    assert_eq!((held.len(), lost.len()), (1, 1));
+    let refused = clone.jobs().resume(&[lost[0].id], &admin());
+    assert!(matches!(refused, Err(sparkles::Error::Conflict(_))));
+    assert_eq!(state(&clone, lost[0].id), State::Paused);
+    clone.jobs().cancel(lost[0].id, &admin()).unwrap();
+    clone.jobs().resume(&[held[0].id], &admin()).unwrap();
+    let claim = clone.jobs().claim(&[], &worker()).unwrap().unwrap();
+    assert_eq!((claim.run, claim.inputs), (held[0].id, vec![root]));
 }
 
 /// A21: the recovery route refuses a request that finds the restored work still to be
@@ -652,6 +813,46 @@ fn phase_two_restore_holds_outbox_and_schedules_and_clones_start_empty() {
     assert_eq!(clone.settings().unwrap().settings.profile, DELIVERY_PROFILE);
     assert!(clone.deliveries(None, 100, &admin()).unwrap().is_empty());
     assert!(clone.recurring(&admin()).unwrap().is_empty());
+
+    // a clone that copies the records holds both until an administrator releases them
+    let path = dir.path().join("phase2-copy");
+    let report = src
+        .clone_to_with(&path, &with_jobs(), &Default::default())
+        .unwrap();
+    let copied = report.jobs.unwrap();
+    assert_eq!(
+        (copied.runs, copied.deliveries, copied.schedules),
+        (1, 1, 1)
+    );
+    let clone = Dataset::open(&path).unwrap().jobs();
+    assert!(clone.claim_delivery(&admin()).unwrap().is_none());
+    let rows = clone.deliveries(None, 100, &admin()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, DeliveryState::Paused);
+    assert!(rows[0].possible_duplicate);
+    assert_ne!(rows[0].id, leased.id);
+    assert_ne!(rows[0].run, id);
+    let stale = sparkles::jobs::DeliveryClaim {
+        id: rows[0].id,
+        token: leased.token.clone(),
+    };
+    assert_eq!(code(clone.delivery_event(&stale, &admin())), "lease-lost");
+    let schedule = clone.recurring(&admin()).unwrap().remove(0);
+    assert!(schedule.paused);
+    assert_ne!(
+        schedule.revision,
+        jobs.recurring(&admin()).unwrap()[0].revision
+    );
+    clone.resolve_delivery(rows[0].id, false, &admin()).unwrap();
+    let released = clone.claim_delivery(&admin()).unwrap().unwrap();
+    assert_eq!(released.id, rows[0].id);
+    assert!(clone.delivery_event(&released, &admin()).unwrap().is_some());
+    assert!(
+        !clone
+            .pause_recurring("daily", false, &admin())
+            .unwrap()
+            .paused
+    );
 }
 
 fn restore_analysis(cat: &Catalog, source: &Dataset) -> Dataset {

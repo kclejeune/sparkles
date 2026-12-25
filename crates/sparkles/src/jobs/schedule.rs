@@ -208,6 +208,24 @@ pub(super) fn validate_records(base: &sparkles_core::control::ControlState) -> R
     Ok(())
 }
 
+/// The recurring jobs of a clone that copies the job records (spec C26 §7.3): each waits
+/// paused under a revision of its own, so its occurrences never share an operation with
+/// the source's.
+pub(super) fn copy_records(c: &mut super::copy::Rewrite<'_>) -> Result<()> {
+    for (k, v) in c.state().prefix(PREFIX) {
+        c.check()?;
+        let mut r = read(k, v)?;
+        r.job.paused = true;
+        r.job.revision = Uuid::new_v4();
+        for run in &mut r.active {
+            *run = c.run_id(*run);
+        }
+        c.put(k.to_vec(), ledger::encode(&r));
+        c.copied.schedules += 1;
+    }
+    Ok(())
+}
+
 fn admin(caller: &Caller) -> Result<()> {
     if !caller.admin {
         return Err(Error::NotPermitted(

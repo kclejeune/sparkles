@@ -887,10 +887,64 @@ pub(super) fn resolved_keys(
     Ok(Some(keys))
 }
 
+/// The outbox of a clone that copies the job records (spec C26 §7.3). An unresolved
+/// delivery waits paused for an administrator, without its lease, and counts as a
+/// possible duplicate: the source may have sent it, and the clone sends it under
+/// another id. Resolved ones stay as evidence.
+pub(super) fn copy_records(c: &mut super::copy::Rewrite<'_>) -> Result<()> {
+    let base = c.state();
+    for (old_key, value) in base.prefix(DELIVERY_PREFIX) {
+        c.check()?;
+        let mut r = read(old_key, value)?;
+        let run = c.source_run(old_key, r.view.run)?;
+        if super::copy::skipped(&run) {
+            continue;
+        }
+        let publication = run
+            .publication
+            .ok_or_else(|| ledger::corrupt(old_key, "its run has no publication"))?;
+        let old = r.view.id;
+        r.view.run = c.run_id(run.id);
+        r.view.id = delivery_id_in(
+            c.clone_id(),
+            c.clone_id(),
+            c.publication_id(publication),
+            r.ordinal,
+        );
+        r.view.commit = 0;
+        r.recovery = None;
+        r.released_by = None;
+        if r.needs_payload() {
+            r.view.possible_duplicate = true;
+            if r.view.state != DeliveryState::DeadLetter {
+                r.finish(now_ms(), DeliveryOutcome::Pause);
+                r.recovery = Some(c.recovery());
+            }
+            let payload = base
+                .get(&key(PAYLOAD_PREFIX, old))
+                .ok_or_else(|| ledger::corrupt(old_key, "its payload is missing"))?;
+            c.put(key(PAYLOAD_PREFIX, r.view.id), payload.clone());
+        }
+        if r.active() {
+            c.put(
+                key(ACTIVE_PREFIX, r.view.id),
+                std::sync::Arc::from([ledger::RECORD_VERSION]),
+            );
+        }
+        c.put(key(DELIVERY_PREFIX, r.view.id), ledger::encode(&r));
+        c.copied.deliveries += 1;
+    }
+    Ok(())
+}
+
 fn delivery_id(run: &Run, operation: Uuid, ordinal: usize) -> Uuid {
+    delivery_id_in(run.dataset_id, run.branch_id, operation, ordinal)
+}
+
+fn delivery_id_in(dataset: Uuid, branch: Uuid, operation: Uuid, ordinal: usize) -> Uuid {
     operation_id(
-        run.dataset_id,
-        run.branch_id,
+        dataset,
+        branch,
         "delivery",
         "",
         "",

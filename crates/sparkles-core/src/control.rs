@@ -327,6 +327,34 @@ impl PartialEq for ControlState {
 }
 
 impl ControlState {
+    /// A state at sequence `seq` that follows commit 0 and holds `entries`, as a clone
+    /// starts with. The entries may come in any order. One that no frame could have
+    /// written, or a key that appears twice, is refused.
+    pub fn from_entries(
+        seq: u64,
+        mut entries: Vec<(Box<[u8]>, Arc<[u8]>)>,
+    ) -> Result<ControlState> {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut bytes = 0;
+        for (i, (key, value)) in entries.iter().enumerate() {
+            check_entry(key, Some(value))?;
+            if i > 0 && entries[i - 1].0 == *key {
+                return Err(corrupt(format!(
+                    "the key {} appears twice",
+                    String::from_utf8_lossy(key)
+                )));
+            }
+            bytes += (key.len() + value.len()) as u64;
+        }
+        Ok(ControlState {
+            seq,
+            follows: 0,
+            entries: crate::store::pmap::PMap::from_sorted_iter(entries),
+            bytes,
+            changed: None,
+        })
+    }
+
     pub fn get(&self, key: &[u8]) -> Option<&Arc<[u8]>> {
         self.entries.get(key)
     }
@@ -780,6 +808,29 @@ mod tests {
         let long = vec![b'k'; MAX_KEY + 1];
         let f = frame(1, 0, vec![Op::Put(long.into(), Arc::from(&b""[..]))]);
         assert!(f.encode().is_err());
+    }
+
+    #[test]
+    fn a_state_from_entries_equals_one_built_by_frames_and_refuses_repeats() {
+        let entry = |k: &str, v: &str| -> (Box<[u8]>, Arc<[u8]>) {
+            (k.as_bytes().into(), v.as_bytes().into())
+        };
+        let state = ControlState::from_entries(1, vec![entry("jobs/b", "2"), entry("jobs/a", "1")])
+            .unwrap();
+        let framed = ControlState::default()
+            .apply(&frame(1, 0, vec![put("jobs/a", "1"), put("jobs/b", "2")]))
+            .unwrap();
+        assert_eq!(state, framed);
+        assert_eq!(state.bytes(), framed.bytes());
+        assert_eq!(
+            decode_checkpoint(&encode_checkpoint(&state)).unwrap(),
+            state
+        );
+        assert!(
+            ControlState::from_entries(1, vec![entry("jobs/a", "1"), entry("jobs/a", "2")])
+                .is_err()
+        );
+        assert!(ControlState::from_entries(1, vec![entry("", "1")]).is_err());
     }
 
     #[test]

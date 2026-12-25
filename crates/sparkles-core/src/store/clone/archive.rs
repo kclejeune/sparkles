@@ -392,6 +392,7 @@ impl Store {
             method: CloneMethod::Rebuild,
             bytes,
             rebuild_reason: Some("archive transfer"),
+            jobs: None,
         })
     }
 }

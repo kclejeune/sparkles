@@ -1277,6 +1277,7 @@ impl Jobs {
             ));
         }
         self.ensure_epoch()?;
+        self.pin_copied(runs)?;
         let Begun { mut t, base, .. } =
             self.begin(Uuid::new_v4(), None, Some("jobs: resume".into()))?;
         let mut l = Ledger::new(&base);
@@ -1327,6 +1328,50 @@ impl Jobs {
             t.commit()?;
         }
         Ok(status)
+    }
+
+    /// Hold the pinned inputs of the runs in `runs` that a clone copied (spec C26 §7.3),
+    /// before they are resumed. The clone took no hold for them, and only a pin of the
+    /// commit it was cloned at names one of its own commits, so a run with another pin
+    /// is refused instead of reading a different state. A hold that a refused request
+    /// leaves belongs to a paused run and ends with it.
+    fn pin_copied(&self, runs: &[Uuid]) -> Result<()> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(rec) = l.recovery()? else {
+            return Ok(());
+        };
+        let dataset = self.ds.dataset_id();
+        if rec.source_dataset == dataset {
+            return Ok(());
+        }
+        for &id in runs {
+            // a restore under a new identity keeps the dataset id of its runs
+            let copied = l.run_header(id)?.is_some_and(|r| {
+                r.state == State::Paused
+                    && r.dataset_id == dataset
+                    && r.submitted_seq <= rec.checkpoint_seq
+            });
+            if !copied {
+                continue;
+            }
+            let inputs = l.run(id)?.map(|r| r.inputs).unwrap_or_default();
+            if inputs.is_empty() {
+                continue;
+            }
+            self.ds
+                .store()
+                .acquire_hold(OwnerKind::Jobs, id, &inputs)
+                .map_err(|e| {
+                    if !matches!(e, Error::HistoryGone(_)) && e.code() != "no-such-branch" {
+                        return e;
+                    }
+                    Error::Conflict(format!(
+                        "run {id} pins an input commit that this clone does not hold; cancel it and submit its work again"
+                    ))
+                })?;
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_epoch(&self) -> Result<()> {

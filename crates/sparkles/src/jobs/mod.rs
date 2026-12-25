@@ -34,6 +34,7 @@
 pub mod analysis;
 #[cfg(feature = "ontology")]
 mod classify;
+mod copy;
 mod index;
 mod ledger;
 mod ops;
@@ -43,6 +44,7 @@ mod schedule;
 
 #[cfg(feature = "ontology")]
 pub use classify::{Checkpoint as ClassifyCheckpoint, ClassifyPayload, ClassifyRun};
+pub(crate) use copy::copier;
 pub use ledger::{AttemptView, PublicationView, RecoveryPhase, RunView, State};
 pub use ops::{
     Claimed, Failure, ListFilter, Publication, Published, Recovered, RecoveryStatus, RecoveryView,
@@ -60,6 +62,7 @@ pub use sparkles_core::jobs::{
     KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind,
     canonical_json, digest_hex, operation_id, valid_name,
 };
+pub use sparkles_core::store::ClonedJobs;
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
 use crate::store::ManagedRequirements;
