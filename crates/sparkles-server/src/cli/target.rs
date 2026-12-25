@@ -267,6 +267,7 @@ impl RemoteQueryFlags {
             [
                 "timeout",
                 "execution",
+                "receipt",
                 "reasoning",
                 "profile",
                 "rules",

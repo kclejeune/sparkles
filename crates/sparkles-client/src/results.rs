@@ -42,6 +42,10 @@ pub struct ResponseMeta {
     pub request_id: Option<String>,
     /// The server's applied query-time reasoning summary.
     pub reasoning: Option<String>,
+    /// `Sparkles-Read-Receipt`: what the read answered from, as the server's
+    /// `ReadReceiptV1`. The server sends it when the request asks for it, and leaves it
+    /// out of a streamed answer whose end could still change it.
+    pub read_receipt: Option<serde_json::Value>,
     /// The `RateLimit` field.
     pub rate_limit: Option<RateLimit>,
 }
@@ -68,6 +72,7 @@ impl ResponseMeta {
             query_version: n("sparkles-query-version"),
             request_id: s("x-request-id"),
             reasoning: s("sparkles-reasoning"),
+            read_receipt: s("sparkles-read-receipt").and_then(|r| serde_json::from_str(&r).ok()),
             rate_limit: retry::rate_limit(h),
         }
     }

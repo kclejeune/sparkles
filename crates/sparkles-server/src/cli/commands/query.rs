@@ -74,6 +74,11 @@ pub struct QueryArgs {
     /// Allow plain http to a --server other than localhost
     #[arg(long)]
     pub insecure_http: bool,
+    /// Print the read receipt of a --server query as JSON on standard error: the commit,
+    /// the evidence, the reasoning in effect and whether the answer is whole. With
+    /// --results sparkles the answer's metadata holds it instead.
+    #[arg(long, conflicts_with = "explain")]
+    pub receipt: bool,
     /// RDFS on read: match the RDFS closure of each graph with respect to the schema
     /// in this file, as Fuseki's --rdfs does
     #[arg(long, value_name = "FILE", conflicts_with = "rdfs_graph")]
@@ -144,6 +149,7 @@ pub fn run(
         server,
         dataset,
         insecure_http,
+        receipt,
         rdfs,
         rdfs_graph,
         reasoning,
@@ -223,6 +229,9 @@ pub fn run(
             if let Some(n) = max_derived.filter(|&n| n > 0) {
                 params.push(("maxDerived", n.to_string()));
             }
+            if receipt {
+                params.push(("receipt", "true".into()));
+            }
             if rules.is_some() {
                 bail!("--rules needs a local database (--loc or --data), not --server");
             }
@@ -234,6 +243,9 @@ pub fn run(
     };
     if at.is_some() && matches!(local, QueryLocal::Memory(_)) {
         bail!("--at requires --loc");
+    }
+    if receipt {
+        bail!("--receipt requires --server");
     }
     let outbound = outbound.local_policy()?;
     let q = read_query()?;

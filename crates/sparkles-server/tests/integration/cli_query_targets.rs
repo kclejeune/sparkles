@@ -519,12 +519,46 @@ fn remote_query_refuses_explicit_local_options_even_at_their_defaults() {
 
 #[cfg(feature = "auth")]
 #[test]
+fn a_remote_read_receipt_goes_to_standard_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "{ \"boolean\": true }\n";
+    let query = |content_type: &'static str| {
+        let server = HttpProbe::with_content_type(Some(("200 OK", body)), content_type);
+        let args = ["query", "--dataset", "ds", "--results", "json", "--receipt"];
+        let output = run(dir.path(), Some(&server.url), &[&args[..], &[ASK]].concat());
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].line,
+            "POST /ds/sparql?receipt=true HTTP/1.1\r\n"
+        );
+        assert_eq!(output.stdout, body.as_bytes());
+        expect(&output, 0)
+    };
+    // the probe writes the media type as it is, so it can carry another header
+    assert_eq!(
+        query("application/json\r\nSparkles-Read-Receipt: {\"version\":1}"),
+        "{\"version\":1}\n"
+    );
+    assert!(query("application/json").starts_with("no read receipt"));
+}
+
+#[test]
+fn a_read_receipt_needs_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), None, &["query", "--receipt", ASK]);
+    assert_eq!(expect(&output, 1), "Error: --receipt requires --server\n");
+}
+
+#[cfg(feature = "auth")]
+#[test]
 fn live_query_refuses_options_only_used_by_normal_queries() {
     let dir = tempfile::tempdir().unwrap();
     let server = HttpProbe::new(None);
     for options in [
         &["--timeout", "1"][..],
         &["--execution", "auto"],
+        &["--receipt"],
         &["--reasoning", "materialized"],
         &["--profile", "rdfs"],
         &["--rules", "missing.rules"],

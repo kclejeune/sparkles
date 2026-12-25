@@ -451,6 +451,9 @@ impl Dataset {
         {
             r.param(key, value);
         }
+        if opts.read_receipt {
+            r.param("receipt", "true");
+        }
         if let Some(t) = opts.server_timeout {
             r.param("timeout", crate::endpoint::secs(t)?);
         }

@@ -326,7 +326,8 @@ pub fn accept_for(results: &str) -> Result<&'static str> {
     })
 }
 
-/// `sparkles query --server URL --dataset DS`: the response body goes to stdout.
+/// `sparkles query --server URL --dataset DS`: the response body goes to stdout, and the
+/// read receipt that `receipt=true` in `params` asks for to stderr.
 pub fn query(
     target: super::RemoteTarget,
     query: &str,
@@ -397,8 +398,23 @@ pub fn query(
         if !permitted {
             bail!("unexpected result media type {media:?}");
         }
+        let receipt = (params.iter().any(|(k, _)| *k == "receipt")
+            && media != "application/x-sparkles+json")
+            .then(|| {
+                let header = resp.headers().get("sparkles-read-receipt");
+                header.and_then(|v| v.to_str().ok()).map(str::to_string)
+            });
         resp.copy_to(&mut out)
             .context("query interrupted, stdout may contain partial output")?;
+        out.flush()?;
+        // the receipt speaks for the whole answer, so it follows the answer's end
+        match receipt {
+            Some(Some(receipt)) => eprintln!("{receipt}"),
+            Some(None) => eprintln!(
+                "no read receipt: the server does not support it, or streamed an answer that could still be cut short"
+            ),
+            None => {}
+        }
     }
     out.flush()?;
     Ok(())

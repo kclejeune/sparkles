@@ -2,6 +2,7 @@ mod commit_visibility;
 mod cursors;
 mod progress;
 mod rate_limits;
+mod read_receipts;
 mod retries;
 mod truncated;
 mod typed_admin;

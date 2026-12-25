@@ -49,6 +49,7 @@ const QUERY_PARAMS: &[&str] = &[
     "describe-max-depth",
     "max-result-mb",
     "nocache",
+    "receipt",
     "default-graph-uri",
     "named-graph-uri",
     "timeout",
@@ -125,7 +126,8 @@ op!(
         "max-rows-produced",
         "at",
         "execution",
-        "aggregate-errors"
+        "aggregate-errors",
+        "receipt"
     ]
 );
 op!(
@@ -167,7 +169,7 @@ op!(
     "gspGet",
     GET,
     "/{ds}/data",
-    &["graph", "default", "at", "reasoning"],
+    &["graph", "default", "at", "reasoning", "receipt"],
     &["If-None-Match"],
     &[]
 );
@@ -256,7 +258,8 @@ op!(
         "max-rows",
         "max-rows-produced",
         "at",
-        "version"
+        "version",
+        "receipt"
     ],
     &[],
     &["application/json"]

@@ -111,6 +111,7 @@ pub struct QueryOptions {
     limits: QueryLimits,
     describe: Option<DescribeOptions>,
     no_cache: bool,
+    pub(crate) read_receipt: bool,
     max_result_mb: Option<std::num::NonZeroU64>,
     pub(crate) aggregate_errors: Option<AggregateErrors>,
     pub(crate) default_graphs: Vec<String>,
@@ -157,6 +158,12 @@ impl QueryOptions {
         self.no_cache = enabled;
         self
     }
+    /// Ask what the answer was read from (Sparkles only). The receipt is
+    /// [`ResponseMeta::read_receipt`].
+    pub fn read_receipt(mut self, enabled: bool) -> Self {
+        self.read_receipt = enabled;
+        self
+    }
     pub fn max_rows(mut self, limit: std::num::NonZeroU64) -> Self {
         self.limits.max_rows = Some(limit);
         self
@@ -177,6 +184,9 @@ impl QueryOptions {
         let mut params = self.limit_params()?;
         if self.no_cache {
             params.push(("nocache", "true".into()));
+        }
+        if self.read_receipt {
+            params.push(("receipt", "true".into()));
         }
         if let Some(limit) = self.max_result_mb {
             limit
@@ -460,6 +470,7 @@ pub struct ReadOptions {
     pub(crate) at: Option<At>,
     pub(crate) if_none_match: Option<String>,
     pub(crate) reasoning: Option<bool>,
+    pub(crate) read_receipt: bool,
     pub(crate) call: CallOptions,
 }
 
@@ -480,6 +491,12 @@ impl ReadOptions {
     /// Include or exclude materialized inferences (Sparkles only).
     pub fn reasoning(mut self, on: bool) -> Self {
         self.reasoning = Some(on);
+        self
+    }
+    /// Ask what the graph was read from (Sparkles only). The receipt is
+    /// [`ResponseMeta::read_receipt`].
+    pub fn read_receipt(mut self, enabled: bool) -> Self {
+        self.read_receipt = enabled;
         self
     }
 }
@@ -798,6 +815,10 @@ impl Endpoint {
         if let Some(on) = opts.reasoning {
             self.sparkles_only("reasoning")?;
             r.param("reasoning", on.to_string());
+        }
+        if opts.read_receipt {
+            self.sparkles_only("receipt")?;
+            r.param("receipt", "true");
         }
         if let Some(t) = &opts.if_none_match {
             r.header("If-None-Match", t.clone());
@@ -1486,6 +1507,7 @@ fn describe_and_budget_params_are_independent() {
         .memory_mb(n)
         .max_result_mb(n)
         .no_cache(true)
+        .read_receipt(true)
         .describe(DescribeOptions {
             labels: Some(false),
             reifiers: Some(true),
@@ -1501,6 +1523,7 @@ fn describe_and_budget_params_are_independent() {
         ("describe-max-triples", "42"),
         ("describe-max-depth", "1"),
         ("nocache", "true"),
+        ("receipt", "true"),
         ("memory-mb", "42"),
         ("max-result-mb", "42"),
         ("max-rows", "42"),
