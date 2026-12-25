@@ -555,7 +555,9 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
         minted.push((e.key.clone(), minter.mint("entity", &e.key[2..])));
     }
     // a retry of a call that committed writes nothing
-    if a.idempotency_key.is_some() && applied(r.snap(), &activity, &graph) {
+    if a.idempotency_key.is_some()
+        && applied(r.snap(), &activity, &graph).map_err(|e| ctx.engine(e))?
+    {
         return Ok(Outcome::Structured(already_applied(
             &mds.name,
             &graph,
@@ -991,7 +993,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
         message: message.clone(),
         author: host.author(),
         precondition: Some(Precondition::new(move |head: &Snapshot| {
-            if key && applied(head, &act, &g) {
+            if key && applied(head, &act, &g)? {
                 return Err(Error::PreconditionFailed(ALREADY_APPLIED.into()));
             }
             if let Some(e) = ifh {
@@ -1862,7 +1864,8 @@ fn live_reifiers(r: &Reader, q: &Quad) -> Result<Vec<NamedNode>, Error> {
         .collect())
 }
 
-fn applied(snap: &Snapshot, a: &NamedNode, g: &NamedNode) -> bool {
+/// Whether the activity `a` of an idempotent call is recorded in graph `g`.
+fn applied(snap: &Snapshot, a: &NamedNode, g: &NamedNode) -> Result<bool, Error> {
     let ids = [
         snap.lookup_term(&Term::NamedNode(a.clone())),
         snap.lookup_term(&Term::NamedNode(iri(RDF_TYPE))),
@@ -1870,8 +1873,8 @@ fn applied(snap: &Snapshot, a: &NamedNode, g: &NamedNode) -> bool {
         snap.lookup_term(&Term::NamedNode(g.clone())),
     ];
     match ids {
-        [Some(s), Some(p), Some(o), Some(g)] => snap.contains(&[s, p, o, g]).unwrap_or(false),
-        _ => false,
+        [Some(s), Some(p), Some(o), Some(g)] => snap.contains(&[s, p, o, g]),
+        _ => Ok(false),
     }
 }
 
@@ -2167,6 +2170,21 @@ mod tests {
         assert!(!valid_key("pay"));
         assert!(!valid_key("_:"));
         assert!(!valid_key("_:a b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_call_that_cannot_be_read_is_not_a_new_call() {
+        use crate::damaged_tests::{EVERY, damaged};
+        let trig = format!("<urn:g> {{ <urn:act> a <{PROV}Activity> }}");
+        let recorded = |indexes: &[&str], activity: &str| {
+            let (_dir, root) = damaged(&trig, indexes);
+            let ds = crate::Dataset::open(root).unwrap();
+            applied(&ds.store().snapshot(), &iri(activity), &iri("urn:g"))
+        };
+        assert!(recorded(&[], "urn:act").unwrap());
+        assert!(!recorded(&[], "urn:other").unwrap());
+        assert!(recorded(&EVERY, "urn:act").is_err());
     }
 
     #[test]

@@ -3796,7 +3796,7 @@ impl Ontologies {
                     if theirs.ontology.contains(&plain) || kinds.contains(&plain.kind) {
                         continue;
                     }
-                    if holds_main(snap, theirs, &plain) {
+                    if holds_main(snap, theirs, &plain)? {
                         set.insert(AxiomChange {
                             axiom: plain,
                             graph: c.graph.clone(),
@@ -3844,17 +3844,19 @@ fn assertion_of(
 }
 
 /// Whether the state holds the one triple of a plain assertion in a graph `o` reads.
-fn holds_main(snap: &Snapshot, o: &Opened, plain: &Axiom) -> bool {
+fn holds_main(snap: &Snapshot, o: &Opened, plain: &Axiom) -> Result<bool> {
     let mut fresh = write::counter(FRESH);
     let ts = write::axiom_triples(plain, &mut fresh);
-    let [t] = ts.as_slice() else { return false };
+    let [t] = ts.as_slice() else {
+        return Ok(false);
+    };
     let ids = (
         snap.lookup_term(&t.subject.clone().into()),
         snap.lookup_term(&Term::NamedNode(t.predicate.clone())),
         snap.lookup_term(&t.object),
     );
     let (Some(s), Some(p), Some(x)) = ids else {
-        return false;
+        return Ok(false);
     };
     // an equality or inequality of two individuals is either triple's axiom
     let symmetric = matches!(
@@ -3862,10 +3864,12 @@ fn holds_main(snap: &Snapshot, o: &Opened, plain: &Axiom) -> bool {
         sparkles_owl::AxiomKind::SameIndividual(_)
             | sparkles_owl::AxiomKind::DifferentIndividuals(_)
     );
-    o.inner.graph_ids.iter().flatten().any(|g| {
-        snap.contains(&[s, p, x, *g]).unwrap_or(false)
-            || symmetric && snap.contains(&[x, p, s, *g]).unwrap_or(false)
-    })
+    for g in o.inner.graph_ids.iter().flatten() {
+        if snap.contains(&[s, p, x, *g])? || symmetric && snap.contains(&[x, p, s, *g])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The profiles of a list such as `el,ql`.

@@ -3,6 +3,7 @@
 use super::index::{ANY_GRAPH, Field, Index, LOCAL_NAME, PROPS, Posting, TYPES, Texts, Words};
 use super::text::{chars, name_words, normalize, normalize_mapped, source_ranges, words};
 use super::{MatchKind, SearchRequest};
+use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::store::Snapshot;
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
@@ -188,6 +189,8 @@ pub(super) struct Scope<'a> {
     pub view: Option<&'a Snapshot>,
     entity_memo: RefCell<FxHashMap<u32, bool>>,
     fact_memo: RefCell<FxHashMap<(u32, u32), bool>>,
+    /// the first failed read of the view, whose fact was taken as hidden
+    failed: RefCell<Option<Error>>,
 }
 
 impl<'a> Scope<'a> {
@@ -199,7 +202,15 @@ impl<'a> Scope<'a> {
             view,
             entity_memo: Default::default(),
             fact_memo: Default::default(),
+            failed: Default::default(),
         }
+    }
+
+    /// The error of the first visibility check that could not read the view, if any. The
+    /// search calls it once its hits are made, since a fact taken as hidden for that
+    /// reason would leave matches out of the answer without a word.
+    pub fn finish(&self) -> Result<()> {
+        self.failed.borrow_mut().take().map_or(Ok(()), Err)
     }
 
     fn graph(&self, g: u32) -> bool {
@@ -224,7 +235,12 @@ impl<'a> Scope<'a> {
                 self.graph_id(view, g)?,
             ])
         })();
-        q.is_some_and(|q| view.contains(&q).unwrap_or(false))
+        q.is_some_and(|q| {
+            view.contains(&q).unwrap_or_else(|e| {
+                self.failed.borrow_mut().get_or_insert(e);
+                false
+            })
+        })
     }
 
     /// Whether type fact `t` of entity `e` is visible.
@@ -1082,6 +1098,41 @@ pub(super) fn highlight(text: &str, kind: MatchKind, whole: bool, q: &Query) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_search_reports_a_view_it_cannot_read() {
+        use crate::damaged_tests::{EVERY, damaged};
+        let data = "<urn:a> a <http://www.w3.org/2002/07/owl#Class> ; \
+                    <http://www.w3.org/2000/01/rdf-schema#label> \"acid\" .";
+        let hits = |indexes: &[&str]| {
+            let (_dir, root) = damaged(data, &[]);
+            let ix = Index::build(
+                &crate::Dataset::open(root).unwrap().store().snapshot(),
+                &|| Ok(()),
+            )
+            .unwrap();
+            let (_dir, root) = damaged(data, indexes);
+            let ds = crate::Dataset::open(root).unwrap();
+            let view = ds.store().snapshot();
+            let scope = Scope::new(&ix, vec![true; ix.graphs.len()], 0, Some(&view));
+            let langs = language_ranks(&ix, &[]);
+            let found = run(
+                &scope,
+                &SearchRequest::new("acid"),
+                &langs,
+                &Default::default(),
+            )
+            .0
+            .len();
+            scope.finish().map(|()| found)
+        };
+        assert_eq!(hits(&[]).unwrap(), 1);
+        assert!(
+            hits(&EVERY).is_err(),
+            "a match is not hidden by a failed read"
+        );
+    }
 
     #[test]
     fn the_ranker_keeps_a_bounded_set_of_candidates() {

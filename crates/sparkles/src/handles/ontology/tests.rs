@@ -4910,3 +4910,29 @@ fn admission_bounds_nested_triple_decode_before_allocating() {
     );
     assert!(ample.bytes() >= peak);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_plain_assertion_that_cannot_be_read_is_an_error() {
+    use crate::damaged_tests::{EVERY, damaged};
+    let data = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+        <http://ex.org/A> a owl:Class .
+        <http://ex.org/a> a owl:NamedIndividual, <http://ex.org/A> .";
+    let plain = Axiom::from(AxiomKind::ClassAssertion(
+        class("A"),
+        Individual::named(ex("a")),
+    ));
+    let held = |indexes: &[&str]| {
+        let (_dir, root) = damaged(data, &[]);
+        let o = Dataset::open(root)
+            .unwrap()
+            .ontology()
+            .open(&OntologyRequest::default(), &opts())
+            .unwrap();
+        let (_dir, root) = damaged(data, indexes);
+        let ds = Dataset::open(root).unwrap();
+        holds_main(&ds.store().snapshot(), &o, &plain)
+    };
+    assert!(held(&[]).unwrap());
+    assert!(held(&EVERY).is_err());
+}

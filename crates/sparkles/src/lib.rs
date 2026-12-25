@@ -24,6 +24,8 @@ mod branches;
 pub mod catalog;
 pub mod cloning;
 pub mod cursor;
+#[cfg(all(test, unix))]
+mod damaged_tests;
 pub mod dataset;
 pub mod embed;
 pub mod error_class;

@@ -466,6 +466,7 @@ impl Ontologies {
             .iter()
             .map(|c| hit(&scope, &langs, &prefixes, c, &q))
             .collect();
+        scope.finish()?;
         let mut warnings = resolved.warnings;
         if q.iri_truncated {
             warnings.push(format!(

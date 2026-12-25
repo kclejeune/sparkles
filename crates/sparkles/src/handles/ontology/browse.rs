@@ -563,15 +563,9 @@ impl Ontologies {
         )?;
         let scheme = match &h.scheme {
             None => None,
-            Some(iri) => Some(
-                s.lookup(iri)
-                    .filter(|id| s.mentioned(*id).unwrap_or(false))
-                    .ok_or_else(|| {
-                        Error::NotFound(format!(
-                            "the graphs read do not mention the scheme <{iri}>"
-                        ))
-                    })?,
-            ),
+            Some(iri) => Some(s.lookup_mentioned(iri)?.ok_or_else(|| {
+                Error::NotFound(format!("the graphs read do not mention the scheme <{iri}>"))
+            })?),
         };
         let tree = Tree {
             kind: h.kind,
@@ -581,8 +575,7 @@ impl Ontologies {
         let mut deprecated_roots = 0;
         let (node, mut members) = match &h.iri {
             Some(iri) => {
-                let id = s.lookup(iri).filter(|id| s.mentioned(*id).unwrap_or(false));
-                let Some(id) = id else {
+                let Some(id) = s.lookup_mentioned(iri)? else {
                     return Err(Error::NotFound(format!(
                         "the graphs read do not mention <{iri}>"
                     )));
@@ -599,7 +592,13 @@ impl Ontologies {
         if !h.deprecated || roots_from == Some(RootsFrom::Computed) {
             let before = members.len();
             if !h.deprecated {
-                members.retain(|id| !s.deprecated(*id).unwrap_or(false));
+                let mut current = Vec::with_capacity(members.len());
+                for id in members {
+                    if !s.deprecated(id)? {
+                        current.push(id);
+                    }
+                }
+                members = current;
             }
             if roots_from == Some(RootsFrom::Computed) && !h.deprecated {
                 deprecated_roots = before - members.len();
@@ -689,7 +688,7 @@ impl Ontologies {
         }
         let iri = t.iri.trim_start_matches('<').trim_end_matches('>');
         let mut s = self.browse_scope(req, &t.languages, opts, t.source_id.as_deref(), false)?;
-        let Some(x) = s.lookup(iri).filter(|id| s.mentioned(*id).unwrap_or(false)) else {
+        let Some(x) = s.lookup_mentioned(iri)? else {
             return Err(Error::NotFound(format!(
                 "the graphs read do not mention <{iri}>"
             )));
@@ -1279,6 +1278,15 @@ impl Scope {
         Ok(!self.quads(Perm::Spo, &[id.0], 1)?.is_empty()
             || !self.quads(Perm::Osp, &[id.0], 1)?.is_empty()
             || !self.quads(Perm::Pso, &[id.0], 1)?.is_empty())
+    }
+
+    /// The id of `iri` when the graphs read mention it. A scan that fails or is stopped is
+    /// an error, not an absent entity.
+    fn lookup_mentioned(&self, iri: &str) -> Result<Option<Id>> {
+        match self.lookup(iri) {
+            Some(id) if self.mentioned(id)? => Ok(Some(id)),
+            _ => Ok(None),
+        }
     }
 
     /// The objects of `s p` in the graphs read.

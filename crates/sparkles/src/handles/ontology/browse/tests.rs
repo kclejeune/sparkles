@@ -1546,3 +1546,28 @@ fn discovery_postings_share_the_limit_with_live_object_scratch() {
     assert_eq!(next.groups[0].total, Some(1));
     assert!(individuals::take_scan_rows().contains_key("Spo/0"));
 }
+
+#[cfg(unix)]
+#[test]
+fn an_entity_that_cannot_be_looked_up_is_not_reported_as_absent() {
+    use crate::damaged_tests::damaged;
+    let data = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <urn:A> a owl:Class . <urn:B> a owl:Class ; rdfs:subClassOf <urn:A> .";
+    let below = |indexes: &[&str], iri: &str| {
+        let (_dir, root) = damaged(data, indexes);
+        let h = HierarchyRequest {
+            iri: Some(iri.into()),
+            ..Default::default()
+        };
+        Dataset::open(root)
+            .unwrap()
+            .ontology()
+            .hierarchy(&req(), &h, &Default::default())
+    };
+    assert_eq!(below(&[], "urn:A").unwrap().total, 1);
+    let absent = below(&[], "urn:none").unwrap_err();
+    assert!(matches!(absent, Error::NotFound(_)), "{absent}");
+    let failed = below(&["spo", "osp", "pso"], "urn:A").unwrap_err();
+    assert!(!matches!(failed, Error::NotFound(_)), "{failed}");
+}
