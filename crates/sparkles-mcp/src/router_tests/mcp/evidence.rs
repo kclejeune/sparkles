@@ -915,7 +915,11 @@ async fn redaction_covers_every_stored_value_of_an_episode() {
         &crate::settings::MEMORY,
         &json!({"redaction": {
             "everywhere": true, "personal": ["email"],
-            "patterns": [{"name": "internal", "regex": "itk[A-Za-z0-9]{12}"}],
+            "patterns": [
+                {"name": "internal", "regex": "itk[A-Za-z0-9]{12}"},
+                {"name": "whole", "regex": "^badge-[0-9]{4}$"},
+                {"name": "instant", "regex": "^2026-05-01T22:15:00Z$"},
+            ],
         }}),
     )
     .unwrap();
@@ -953,10 +957,18 @@ async fn redaction_covers_every_stored_value_of_an_episode() {
         with("/facts/1/o", r#""ana\u0040example.org""#),
         with("/facts/1/o", r#""x"@itk-itkSecret123456"#),
         with("/facts/1/o", r#""x"^^leak:123456"#),
+        // a detector anchored to the whole value, which is stored trimmed or in UTC
+        with("/facts/1/validUntil", "badge-1234"),
+        with("/facts/1/validUntil", " badge-1234\t"),
+        with("/facts/0/validFrom", "\nbadge-1234 "),
+        with("/facts/0/validFrom", "2026-05-02T00:15:00+02:00"),
+        with("/occurredAt", "2026-05-02T00:15:00+02:00"),
+        extra("message", "  badge-1234 "),
     ] {
         let refused = invoke(&s, "evw", "ingest_episode", e.clone()).await;
         assert_eq!(tool_error(&refused), "secret-detected", "{e}");
         assert!(!refused.to_string().contains("Secret123456"), "{refused}");
+        assert!(!refused.to_string().contains("badge-1234"), "{refused}");
         let http = plain(&s, "/memory/episode", "evw", e.clone()).await;
         assert_eq!(http.status, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
         assert_eq!(head(&s), h, "{e}");
@@ -971,16 +983,20 @@ async fn an_episode_that_expands_past_the_proposal_limit_is_refused() {
     let s = configured(vec!["--mcp-allow-update"], false);
     let h = head(&s);
     let mut e = episode();
-    e["author"] = json!(format!("urn:{}", "a".repeat(1 << 20)));
     let facts: Vec<J> = (0..500)
         .map(|i| json!({"s": "urn:ana", "p": "urn:n", "o": i.to_string()}))
         .collect();
     e["facts"] = json!(facts);
-    let refused = invoke(&s, "evw", "ingest_episode", e.clone()).await;
-    assert_eq!(tool_error(&refused), "too-large");
-    let http = plain(&s, "/memory/episode", "evw", e).await;
-    assert_eq!(http.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(head(&s), h);
+    // the second author's bytes fit, and the JSON around them does not
+    for author in [1 << 20, ((24 << 20) / 500) - 200] {
+        e["author"] = json!(format!("urn:{}", "a".repeat(author)));
+        let refused = invoke(&s, "evw", "ingest_episode", e.clone()).await;
+        assert_eq!(tool_error(&refused), "too-large");
+        let http = plain(&s, "/memory/episode", "evw", e.clone()).await;
+        assert_eq!(http.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(http.json()["code"], "too-large");
+        assert_eq!(head(&s), h);
+    }
 }
 
 #[tokio::test]
@@ -1219,6 +1235,27 @@ async fn a_timeline_keeps_the_newest_of_many_claims() {
         assert_eq!(newest["entries"][0]["p"], "<urn:last>", "{newest}");
         assert_eq!(newest["entries"][0]["o"], last.to_string(), "{newest}");
     }
+}
+
+/// Claims that share one long predicate are refused before they fill the memory. The
+/// budget of the reads ends this call before the buffer of the kept claims fills, which
+/// the timeline's own tests cover.
+#[tokio::test]
+async fn a_timeline_of_long_predicates_is_refused() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let predicate = format!("urn:{}", "p".repeat(256 << 10));
+    // a call holds at most 4 MiB
+    for turn in 0..6 {
+        let facts: Vec<J> = (0..14)
+            .map(|i| json!({"s": "urn:ana", "p": predicate, "o": (turn * 14 + i).to_string()}))
+            .collect();
+        let e = json!({"source": "urn:chat:7", "key": format!("t{turn}"), "text": "Numbers.", "facts": facts});
+        success(&s, "ingest_episode", e).await;
+    }
+    let all = json!({"entity": "urn:ana", "limit": 500});
+    let http = plain(&s, "/memory/timeline", "evw", all).await;
+    assert_eq!(http.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(http.json()["budget"], "memory");
 }
 
 #[tokio::test]

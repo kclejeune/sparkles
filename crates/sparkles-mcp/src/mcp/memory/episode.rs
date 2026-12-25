@@ -131,28 +131,33 @@ fn digest(bytes: &[u8]) -> String {
     digest_name(Sha256::new_with_prefix(bytes))
 }
 
-/// Bytes hashed between two looks at the call.
-const HASH_STEP: usize = 1 << 20;
+/// Bytes of JSON written between two looks at the call.
+const WRITE_STEP: usize = 1 << 20;
 
-/// Hashes what is written to it, so that a batch is hashed without a copy of its JSON.
-struct Hashing<'a> {
-    hash: Sha256,
+/// Counts, and hashes when asked, the JSON that is written to it, so that a batch is
+/// measured without a copy of it.
+struct Measure<'a> {
+    hash: Option<Sha256>,
+    len: usize,
     since: usize,
     check: Check<'a>,
     stopped: Option<ToolError>,
 }
 
-impl std::io::Write for Hashing<'_> {
+impl std::io::Write for Measure<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.since += bytes.len();
-        if self.since >= HASH_STEP {
+        if self.since >= WRITE_STEP {
             self.since = 0;
             if let Err(e) = (self.check)() {
                 self.stopped = Some(e);
                 return Err(std::io::Error::other("the call stopped"));
             }
         }
-        self.hash.update(bytes);
+        self.len += bytes.len();
+        if let Some(hash) = &mut self.hash {
+            hash.update(bytes);
+        }
         Ok(bytes.len())
     }
 
@@ -161,20 +166,43 @@ impl std::io::Write for Hashing<'_> {
     }
 }
 
-/// The digest of the JSON of `batch`.
-fn batch_digest(batch: &Value, check: Check<'_>) -> Result<String, ToolError> {
-    let mut to = Hashing {
-        hash: Sha256::new(),
+/// Write the JSON of `batch` to a [`Measure`].
+fn measure<'a>(
+    batch: &Value,
+    hash: Option<Sha256>,
+    check: Check<'a>,
+) -> Result<Measure<'a>, ToolError> {
+    let mut to = Measure {
+        hash,
+        len: 0,
         since: 0,
         check,
         stopped: None,
     };
     match serde_json::to_writer(&mut to, batch) {
-        Ok(()) => Ok(digest_name(to.hash)),
+        Ok(()) => Ok(to),
         Err(e) => Err(to
             .stopped
             .unwrap_or_else(|| ToolError::bad_argument(e.to_string()))),
     }
+}
+
+/// The digest of the JSON of `batch`.
+fn batch_digest(batch: &Value, check: Check<'_>) -> Result<String, ToolError> {
+    let to = measure(batch, Some(Sha256::new()), check)?;
+    Ok(digest_name(to.hash.unwrap_or_default()))
+}
+
+/// The refusal of a batch over the limit of a proposal.
+fn too_large() -> ToolError {
+    ToolError::new(
+        "too-large",
+        413,
+        format!(
+            "the episode's evidence records hold more than {MAX_CLAIMS_BYTES} bytes, since every fact repeats its author"
+        ),
+    )
+    .hint("send fewer facts per call, or shorten the IRIs")
 }
 
 /// The bytes of `s` as a JSON string.
@@ -192,7 +220,7 @@ fn json_len(s: &str) -> usize {
 /// The bytes of the batch's strings so far. A short request can name one long IRI that
 /// every fact repeats, so each string is counted before it is copied into the batch. The
 /// count leaves out keys and punctuation, so it never refuses a batch that the evidence
-/// operation would take.
+/// operation would take. The finished batch is measured whole.
 #[derive(Default)]
 struct Expanded(usize);
 
@@ -200,14 +228,7 @@ impl Expanded {
     fn add(&mut self, s: &str, times: usize) -> Result<(), ToolError> {
         self.0 = self.0.saturating_add(json_len(s).saturating_mul(times));
         if self.0 > MAX_CLAIMS_BYTES {
-            return Err(ToolError::new(
-                "too-large",
-                413,
-                format!(
-                    "the episode's evidence records hold more than {MAX_CLAIMS_BYTES} bytes, since every fact repeats its author"
-                ),
-            )
-            .hint("send fewer facts per call, or shorten the IRIs"));
+            return Err(too_large());
         }
         Ok(())
     }
@@ -318,8 +339,8 @@ struct Proposal {
     batch: Value,
     claims: Vec<Claimed>,
     /// The values the evidence writer stores as they were resolved: the IRIs behind
-    /// prefixed names and the lexical forms behind escapes, which the arguments may
-    /// spell in another way.
+    /// prefixed names, the lexical forms behind escapes, trimmed text and times in UTC,
+    /// which the arguments may spell in another way.
     stored: Vec<String>,
 }
 
@@ -336,6 +357,29 @@ fn stored_parts(t: &Term, to: &mut Vec<String>) {
             }
         }
         other => to.push(other.to_string()),
+    }
+}
+
+/// The UTC form in which the evidence writer stores an accepted time.
+fn utc(ms: i64) -> String {
+    let t = sparkles::commit::rfc3339_ms(ms);
+    match t.trim_end_matches('Z').split_once('.') {
+        Some((seconds, fraction)) => match fraction.trim_end_matches('0') {
+            "" => format!("{seconds}Z"),
+            fraction => format!("{seconds}.{fraction}Z"),
+        },
+        None => t,
+    }
+}
+
+/// The parts of a validity record that are stored and that the caller chose: each source
+/// value, trimmed, and the instant in UTC.
+fn stored_times(validity: &Value, to: &mut Vec<String>) {
+    for boundary in [&validity["start"], &validity["end"]] {
+        if let Some(v) = boundary["sourceValue"].as_str() {
+            to.push(v.into());
+            to.extend(parse_rfc3339_ms(v).map(utc));
+        }
     }
 }
 
@@ -382,13 +426,16 @@ fn proposal(
     {
         size.add(v, 1)?;
     }
-    if let Some(t) = &a.occurred_at
-        && parse_rfc3339_ms(t).is_none()
-    {
-        return Err(ToolError::bad_argument(
-            "occurredAt must be an RFC 3339 time with an offset, such as 2026-05-01T09:30:00+02:00",
-        ));
+    if let Some(t) = &a.occurred_at {
+        let at = parse_rfc3339_ms(t).ok_or_else(|| {
+            ToolError::bad_argument(
+                "occurredAt must be an RFC 3339 time with an offset, such as 2026-05-01T09:30:00+02:00",
+            )
+        })?;
+        stored.push(utc(at));
     }
+    // a commit message is trimmed before it is recorded
+    stored.extend(a.message.as_deref().map(|m| m.trim().to_string()));
     let terms: Vec<(String, String)> = prefixes
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -467,6 +514,7 @@ fn proposal(
             }});
         }
         if let Some(v) = valid {
+            stored_times(&v, &mut stored);
             claim["validity"] = v;
         }
         claims.push(claim);
@@ -553,6 +601,10 @@ fn proposal(
     }
     if a.dry_run {
         out["dryRun"] = true.into();
+    }
+    // the evidence operation reads this JSON, and refuses more bytes without a code
+    if measure(&out, None, check)?.len > MAX_CLAIMS_BYTES {
+        return Err(too_large());
     }
     Ok(Proposal {
         batch: out,
@@ -785,6 +837,35 @@ mod tests {
         assert!(looked.get() <= 24, "{}", looked.get());
     }
 
+    /// The strings alone fit, and the keys and punctuation around them do not.
+    #[test]
+    fn a_batch_is_measured_as_it_is_sent() {
+        let facts: Vec<Value> = (0..MAX_FACTS)
+            .map(|i| json!({"s": "ex:a", "p": "ex:b", "o": i.to_string()}))
+            .collect();
+        let with = |author: usize, key: usize| {
+            let mut e = episode(Value::Null);
+            e["author"] = json!(format!("urn:{}", "a".repeat(author)));
+            e["key"] = json!("k".repeat(key));
+            e["facts"] = json!(facts);
+            built(e).map(|(batch, _)| serde_json::to_vec(&batch).unwrap().len())
+        };
+        // each byte of the author adds one byte per fact
+        let small = with(1000, 1).unwrap_or_else(|e| panic!("{}", e.message));
+        let room = MAX_CLAIMS_BYTES - small;
+        let (author, key) = (1000 + room / MAX_FACTS, room % MAX_FACTS);
+        // fill the rest with the key, whose bytes count once
+        let (author, key) = if key < 256 {
+            (author, 1 + key)
+        } else {
+            (author, 256)
+        };
+        let most = with(author, key).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(most <= MAX_CLAIMS_BYTES && MAX_CLAIMS_BYTES - most < MAX_FACTS);
+        let refused = with(author + 1, key).err().unwrap();
+        assert_eq!((refused.code.as_ref(), refused.status), ("too-large", 413));
+    }
+
     #[test]
     fn strings_are_counted_as_json_writes_them() {
         for s in [
@@ -827,6 +908,20 @@ mod tests {
             assert!(p.stored.iter().any(|s| s == v), "{v}: {:?}", p.stored);
         }
         assert!(p.stored.iter().any(|s| s.eq_ignore_ascii_case("en")));
+        let mut e = episode(json!({"s": "ex:a", "p": "ex:b", "o": "1",
+            "validFrom": " 2026-05-01T02:00:00.250+02:00\t", "validUntil": "\n last spring "}));
+        e["occurredAt"] = json!("2026-05-02T00:30:00+01:00");
+        e["message"] = json!("  a note ");
+        let p = built_while(e, &|| Ok(())).unwrap_or_else(|e| panic!("{}", e.message));
+        for v in [
+            "2026-05-01T02:00:00.250+02:00",
+            "2026-05-01T00:00:00.25Z",
+            "last spring",
+            "2026-05-01T23:30:00Z",
+            "a note",
+        ] {
+            assert!(p.stored.iter().any(|s| s == v), "{v}: {:?}", p.stored);
+        }
     }
 
     #[test]
