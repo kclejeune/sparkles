@@ -654,7 +654,8 @@ fn load_reports_progress_on_stderr_unless_quiet() {
 #[cfg(unix)]
 #[test]
 fn an_interrupted_load_ends_its_progress_line() {
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    use rustix::process::Signal;
+    for signal in [Signal::INT, Signal::TERM] {
         let shown = interrupted_load(signal, false);
         // The terminal turns the newline into a carriage return and a newline.
         assert!(shown.ends_with("\r\n"), "{shown:?}");
@@ -666,7 +667,8 @@ fn an_interrupted_load_ends_its_progress_line() {
 #[cfg(unix)]
 #[test]
 fn an_interrupted_load_stops_while_its_terminal_is_suspended() {
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    use rustix::process::Signal;
+    for signal in [Signal::INT, Signal::TERM] {
         let shown = interrupted_load(signal, true);
         assert!(!shown.contains('\n'), "{shown:?}");
     }
@@ -675,36 +677,16 @@ fn an_interrupted_load_stops_while_its_terminal_is_suspended() {
 /// Send `signal` to a load that has drawn its bar on a terminal and waits for more input,
 /// check that the signal stops it, and return what the terminal showed.
 #[cfg(unix)]
-fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
+fn interrupted_load(signal: rustix::process::Signal, suspended: bool) -> String {
+    use rustix::process::{Pid, kill_process};
+    use rustix::termios::{Action, tcflow};
     use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
-    use std::sync::Mutex;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    /// Held from `ptsname`, whose answer is in storage that all its callers share, until
-    /// the name has been used.
-    static PTSNAME: Mutex<()> = Mutex::new(());
-
     // A terminal for stderr.
-    let names = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the calls take a descriptor that this test owns. Only this function calls
-    // `ptsname` in this test process, and the lock keeps another thread from replacing
-    // `name` before it is opened.
-    let (terminal, slave) = unsafe {
-        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-        let terminal = OwnedFd::from_raw_fd(fd);
-        assert_eq!(libc::grantpt(terminal.as_raw_fd()), 0);
-        assert_eq!(libc::unlockpt(terminal.as_raw_fd()), 0);
-        let name = libc::ptsname(terminal.as_raw_fd());
-        assert!(!name.is_null());
-        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-        assert!(slave >= 0, "{}", std::io::Error::last_os_error());
-        (terminal, OwnedFd::from_raw_fd(slave))
-    };
-    drop(names);
+    let (mut terminal, slave) = crate::pseudoterminal::open();
 
     struct Running(std::process::Child);
     impl Drop for Running {
@@ -733,7 +715,6 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
 
     let (send, shown) = channel();
     let reader = std::thread::spawn(move || {
-        let mut terminal = std::fs::File::from(terminal);
         let mut all = Vec::new();
         let mut buf = [0; 1024];
         // Linux answers EIO once the other end is closed.
@@ -754,13 +735,9 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
     // The bar is written in one piece or a few. Let the rest arrive.
     std::thread::sleep(Duration::from_millis(200));
     if suspended {
-        // SAFETY: the descriptor is open.
-        let stopped = unsafe { libc::tcflow(control.as_raw_fd(), libc::TCOOFF) };
-        assert_eq!(stopped, 0, "{}", std::io::Error::last_os_error());
+        tcflow(&control, Action::OOff).unwrap();
     }
-    // SAFETY: this signals only the child that this test owns, which has not been reaped.
-    let sent = unsafe { libc::kill(child.0.id() as libc::pid_t, signal) };
-    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
+    kill_process(Pid::from_child(&child.0), signal).unwrap();
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -772,7 +749,7 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
     // The reader ends once nothing holds the other end of the terminal.
     drop(control);
     let shown = reader.join().unwrap();
-    assert_eq!(status.signal(), Some(signal), "{shown:?}");
+    assert_eq!(status.signal(), Some(signal.as_raw()), "{shown:?}");
     assert!(shown.contains("] parsing"), "{shown:?}");
     drop(input);
     shown

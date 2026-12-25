@@ -419,7 +419,7 @@ async fn provider_cancellation_and_forbidden_server_key_locations_do_not_open_re
     let b = s.b();
     let pending = tokio::spawn(async move { b.open_repo("enc").await });
     wait_file(&ready).await;
-    let pid: libc::pid_t = tokio::time::timeout(Duration::from_secs(5), async {
+    let pid: i32 = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(&ready)
                 && let Ok(pid) = text.trim().parse()
@@ -431,12 +431,12 @@ async fn provider_cancellation_and_forbidden_server_key_locations_do_not_open_re
     })
     .await
     .unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(5), async {
         // Inspect only the child PID this fixture owns; cancellation must reap it.
-        // SAFETY: signal 0 probes whether `pid` exists without delivering a signal.
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        while rustix::process::test_kill_process(pid).is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

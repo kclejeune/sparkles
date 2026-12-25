@@ -162,12 +162,10 @@ fn median(vals: &[f64]) -> f64 {
 
 fn max_rss_kib() -> u64 {
     #[cfg(unix)]
-    // SAFETY: `libc::rusage` is a plain C struct valid when zero-initialized, and `&mut usage`
-    // is a valid writable pointer for `getrusage(RUSAGE_SELF, ...)`.
-    unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
-            return usage.ru_maxrss as u64;
+    {
+        use nix::sys::resource::{UsageWho, getrusage};
+        if let Ok(usage) = getrusage(UsageWho::RUSAGE_SELF) {
+            return usage.max_rss() as u64;
         }
     }
     0

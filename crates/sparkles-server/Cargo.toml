@@ -94,8 +94,9 @@ sparkles-fmt = { workspace = true, features = ["fault-injection"] }
 sparkles-office = { workspace = true, features = ["fixtures"] }
 sparkles-client = { workspace = true, features = ["blocking"] }
 
+# `pty` for the tests that read what a command draws on a terminal
 [target.'cfg(unix)'.dev-dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["pty"] }
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "pkcs11", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]

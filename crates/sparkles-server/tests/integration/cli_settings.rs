@@ -76,9 +76,8 @@ impl Server {
 
     #[cfg(unix)]
     fn hup(&self) {
-        // SAFETY: `self.child.id()` is the PID of this test's spawned server child; SIGHUP triggers reload.
-        let rc = unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) };
-        assert_eq!(rc, 0);
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_child(&self.child), Signal::HUP).unwrap();
     }
 }
 

@@ -485,7 +485,10 @@ fn stdio_rapid_sequential_id_reuse() {
 #[cfg(unix)]
 #[test]
 fn stdio_cli_exits_after_eof_with_stalled_stdout() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd;
     use std::time::Instant;
 
     struct ChildGuard(Option<std::process::Child>);
@@ -498,128 +501,65 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         }
     }
 
-    fn read_line_before(fd: libc::c_int, deadline: Instant, label: &str) -> String {
-        let mut buf = Vec::new();
+    /// Wait until `fd` reports one of `events`, or panic at `deadline`.
+    fn wait_for(fd: impl AsFd, events: PollFlags, deadline: Instant, label: &str) {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for {label} from sparkles mcp"
-            );
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
-            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                panic!("poll failed waiting for {label}: {err}");
+            let timeout = Timespec::try_from(remaining).unwrap();
+            match poll(&mut [PollFd::new(&fd, events)], Some(&timeout)) {
+                Ok(0) => panic!("timed out waiting on sparkles mcp for {label}"),
+                Ok(_) => return,
+                Err(Errno::INTR) => {}
+                Err(e) => panic!("poll failed waiting for {label}: {e}"),
             }
-            assert!(rc > 0, "timed out waiting for {label} from sparkles mcp");
-            let mut byte = 0u8;
-            // SAFETY: `&mut byte` provides 1 writable byte for `read(2)` on live fd `fd`.
-            let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                panic!("read failed waiting for {label}: {err}");
+        }
+    }
+
+    fn read_line_before(fd: impl AsFd, deadline: Instant, label: &str) -> String {
+        let mut buf = Vec::new();
+        loop {
+            wait_for(&fd, PollFlags::IN, deadline, label);
+            let mut byte = [0u8];
+            match rustix::io::read(&fd, &mut byte) {
+                Ok(0) => panic!("unexpected EOF while waiting for {label}"),
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(e) => panic!("read failed waiting for {label}: {e}"),
             }
-            assert!(n > 0, "unexpected EOF while waiting for {label}");
-            buf.push(byte);
-            if byte == b'\n' {
+            buf.push(byte[0]);
+            if byte == *b"\n" {
                 return String::from_utf8(buf).expect("valid UTF-8 JSON-RPC line");
             }
         }
     }
 
-    fn write_all_before(fd: libc::c_int, mut data: &[u8], deadline: Instant, label: &str) {
+    fn write_all_before(fd: impl AsFd, mut data: &[u8], deadline: Instant, label: &str) {
         while !data.is_empty() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out writing {label} to sparkles mcp"
-            );
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
-            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                panic!("poll(POLLOUT) failed writing {label}: {err}");
+            wait_for(&fd, PollFlags::OUT, deadline, label);
+            match rustix::io::write(&fd, data) {
+                Ok(0) => panic!("short zero write for {label}"),
+                Ok(n) => data = &data[n..],
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                Err(e) => panic!("write failed for {label}: {e}"),
             }
-            assert!(rc > 0, "timed out waiting to write {label} to sparkles mcp");
-            // SAFETY: `data` points to `data.len()` readable bytes for `write(2)` on live fd `fd`.
-            let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted
-                    || err.kind() == std::io::ErrorKind::WouldBlock
-                {
-                    continue;
-                }
-                panic!("write failed for {label}: {err}");
-            }
-            assert!(n > 0, "short zero write for {label}");
-            data = &data[n as usize..];
         }
     }
 
-    fn pipe_is_writable(fd: libc::c_int) -> bool {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        loop {
-            // SAFETY: `pfd` is a valid initialized `pollfd` array of length 1.
-            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            assert!(
-                rc >= 0,
-                "poll(POLLOUT) failed: {}",
-                std::io::Error::last_os_error()
-            );
-            return rc > 0 && (pfd.revents & libc::POLLOUT) != 0;
-        }
+    fn pipe_is_writable(fd: impl AsFd) -> bool {
+        let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+        rustix::io::retry_on_intr(|| poll(&mut fds, Some(&Timespec::default()))).unwrap();
+        fds[0].revents().contains(PollFlags::OUT)
     }
 
-    // Create the stdout pipe directly so we retain a `FD_CLOEXEC` write-end probe (`probe_w`)
+    /// The number of bytes in the pipe that `fd` reads.
+    fn readable_bytes(fd: impl AsFd) -> usize {
+        usize::try_from(rustix::io::ioctl_fionread(fd).unwrap()).unwrap()
+    }
+
+    // Create the stdout pipe directly so we retain a close-on-exec write-end probe (`probe_w`)
     // to observe kernel `!POLLOUT` backpressure directly instead of guessing from a pause.
-    let mut fds = [0; 2];
-    // SAFETY: `fds` provides two writable `c_int` slots for `pipe(2)`.
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    assert_eq!(rc, 0);
-    // SAFETY: `pipe(2)` succeeded and returned two newly opened owned descriptors.
-    let (stdout_pipe, child_stdout_w) =
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // SAFETY: `stdout_pipe` is an open owned descriptor and `F_SETFD` takes a `c_int` flag mask.
-    let rc = unsafe { libc::fcntl(stdout_pipe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    assert!(rc >= 0);
-    // SAFETY: `child_stdout_w` is an open owned descriptor and `F_SETFD` takes a `c_int` flag mask.
-    let rc = unsafe { libc::fcntl(child_stdout_w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    assert!(rc >= 0);
-    // SAFETY: `child_stdout_w` is an open owned descriptor and `F_DUPFD_CLOEXEC` takes a minimum fd `c_int`.
-    let probe_fd = unsafe { libc::fcntl(child_stdout_w.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    assert!(probe_fd >= 0);
-    // SAFETY: `F_DUPFD_CLOEXEC` succeeded and returned a newly opened owned descriptor.
-    let probe_w = unsafe { OwnedFd::from_raw_fd(probe_fd) };
+    let (stdout_pipe, child_stdout_w) = std::io::pipe().unwrap();
+    let probe_w = child_stdout_w.try_clone().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("fixture.ttl");
@@ -638,18 +578,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     let stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
     // Set `O_NONBLOCK` on our write end of the stdin pipe so every send is bounded by the
     // single outer `test_deadline` via `poll(POLLOUT)`.
-    // SAFETY: `stdin` is an open owned descriptor for `fcntl(2)`.
-    let stdin_fl = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETFL) };
-    assert!(stdin_fl >= 0);
-    // SAFETY: `stdin` is an open owned descriptor and `F_SETFL` takes a status flag mask.
-    let rc = unsafe {
-        libc::fcntl(
-            stdin.as_raw_fd(),
-            libc::F_SETFL,
-            stdin_fl | libc::O_NONBLOCK,
-        )
-    };
-    assert!(rc >= 0);
+    fcntl_setfl(&stdin, fcntl_getfl(&stdin).unwrap() | OFlags::NONBLOCK).unwrap();
 
     // One outer deadline bounds the entire subprocess interaction (setup, paced fill, and exit).
     let test_deadline = Instant::now() + Duration::from_secs(20);
@@ -668,17 +597,8 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
             }
         })
     );
-    write_all_before(
-        stdin.as_raw_fd(),
-        init.as_bytes(),
-        test_deadline,
-        "initialize request",
-    );
-    let first = read_line_before(
-        stdout_pipe.as_raw_fd(),
-        test_deadline,
-        "initialize response",
-    );
+    write_all_before(&stdin, init.as_bytes(), test_deadline, "initialize request");
+    let first = read_line_before(&stdout_pipe, test_deadline, "initialize response");
     let v: Value = serde_json::from_str(&first).unwrap();
     assert_eq!(v["id"], 1);
     assert!(v.get("result").is_some(), "{v}");
@@ -688,7 +608,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
     );
     write_all_before(
-        stdin.as_raw_fd(),
+        &stdin,
         initialized.as_bytes(),
         test_deadline,
         "notifications/initialized",
@@ -699,13 +619,13 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     // without ever delivering a request to `rmcp`.
     let invalid_line = b"{\"jsonrpc\":\"2.0\"}\n";
     write_all_before(
-        stdin.as_raw_fd(),
+        &stdin,
         invalid_line,
         test_deadline,
         "sample invalid request",
     );
     let sample_err = read_line_before(
-        stdout_pipe.as_raw_fd(),
+        &stdout_pipe,
         test_deadline,
         "sample protocol-error response",
     );
@@ -719,8 +639,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     {
         // Use 8 KiB (2 pages) so multiple frames fill > 4 KiB before Linux's `PIPE_BUF`
         // (4096 B) writability threshold transitions the pipe to `!POLLOUT`.
-        // SAFETY: `stdout_pipe` is an open pipe fd and `F_SETPIPE_SZ` takes a `c_int` byte size.
-        let _ = unsafe { libc::fcntl(stdout_pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 8192) };
+        let _ = rustix::pipe::fcntl_setpipe_size(&stdout_pipe, 8192);
     }
 
     // Pace small bursts of invalid requests so pending queued raw errors stay strictly below
@@ -730,21 +649,16 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     let max_sent_frames = (512 * 1024) / error_frame_len;
     let mut sent_frames = 0usize;
     loop {
-        let mut readable: libc::c_int = 0;
-        // SAFETY: `stdout_pipe` is an open pipe fd and `&mut readable` is writable `c_int` storage for `FIONREAD`.
-        let rc = unsafe { libc::ioctl(stdout_pipe.as_raw_fd(), libc::FIONREAD, &mut readable) };
-        assert_eq!(rc, 0, "FIONREAD failed during fill");
-        let readable_usize = readable.max(0) as usize;
+        let readable = readable_bytes(&stdout_pipe);
         let expected_bytes = sent_frames * error_frame_len;
-        if readable > 0 && !pipe_is_writable(probe_w.as_raw_fd()) && expected_bytes > readable_usize
-        {
+        if readable > 0 && !pipe_is_writable(&probe_w) && expected_bytes > readable {
             break;
         }
         assert!(
             Instant::now() < test_deadline,
             "stdout pipe did not reach kernel !POLLOUT backpressure before EOF test (readable={readable}, sent_frames={sent_frames})"
         );
-        let written_frames = readable_usize / error_frame_len;
+        let written_frames = readable / error_frame_len;
         let in_flight_frames = sent_frames.saturating_sub(written_frames);
         if in_flight_frames < 8 {
             assert!(
@@ -752,7 +666,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
                 "stdout pipe never reached !POLLOUT after {sent_frames} protocol errors ({expected_bytes} B)"
             );
             write_all_before(
-                stdin.as_raw_fd(),
+                &stdin,
                 &burst_payload,
                 test_deadline,
                 "invalid-request burst",
@@ -771,7 +685,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         "dataset":"t","update":"INSERT DATA { <urn:s> <urn:p> 1 }"
     }}});
     write_all_before(
-        stdin.as_raw_fd(),
+        &stdin,
         format!("{update}\n").as_bytes(),
         test_deadline,
         "write",
@@ -801,12 +715,9 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         eof_elapsed >= Duration::from_secs(4),
         "sparkles mcp exited in {eof_elapsed:?} after EOF instead of exercising Sparkles' 5 s bounded writer drain under stdout backpressure"
     );
-    let mut final_readable: libc::c_int = 0;
-    // SAFETY: `stdout_pipe` is an open pipe fd and `&mut final_readable` is writable `c_int` storage for `FIONREAD`.
-    let rc = unsafe { libc::ioctl(stdout_pipe.as_raw_fd(), libc::FIONREAD, &mut final_readable) };
-    assert_eq!(rc, 0);
+    let final_readable = readable_bytes(&stdout_pipe);
     assert!(
-        (final_readable as usize) < total_expected_bytes && !pipe_is_writable(probe_w.as_raw_fd()),
+        final_readable < total_expected_bytes && !pipe_is_writable(&probe_w),
         "stdout pipe was not still stalled at process exit (readable={final_readable}, expected={total_expected_bytes})"
     );
 

@@ -2023,8 +2023,8 @@ mod relink_tests {
             // Give the worker time to reach the writer wait; the retained lock also
             // prevents an early successful publication if scheduling is delayed.
             std::thread::sleep(Duration::from_millis(50));
-            // SAFETY: signal only this owned, still-running child process.
-            assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGINT) }, 0);
+            use rustix::process::{Pid, Signal, kill_process};
+            kill_process(Pid::from_child(&child.0), Signal::INT).unwrap();
             let start = Instant::now();
             let status = loop {
                 if let Some(status) = child.0.try_wait().unwrap() {

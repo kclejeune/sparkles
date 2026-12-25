@@ -338,8 +338,7 @@ impl Drop for ScanFault {
 #[test]
 fn rekey_refuses_an_unsearchable_secrets_directory() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions or side effects.
-    if unsafe { libc::geteuid() } == 0 {
+    if rustix::process::geteuid().is_root() {
         return; // Deterministic scan-fault tests also cover privileged CI.
     }
     struct Restore(PathBuf);

@@ -416,18 +416,15 @@ fn a_success_that_does_not_describe_the_request_is_an_error() {
 #[cfg(unix)]
 mod terminal {
     use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, Signal, kill_process};
     use std::fs::File;
     use std::io::{ErrorKind, Read};
-    use std::os::fd::{AsRawFd, FromRawFd};
     use std::process::{Child, Stdio};
-    use std::sync::PoisonError;
     use std::time::Instant;
 
     /// Erases the progress line.
     const ERASE: &str = "\r\x1b[2K";
-
-    /// `ptsname` answers in a buffer that the whole process shares, and tests run at once.
-    static PTSNAME: Mutex<()> = Mutex::new(());
 
     /// The side of a pseudoterminal that sees what a program writes to it.
     struct Terminal {
@@ -438,31 +435,7 @@ mod terminal {
     impl Terminal {
         /// A terminal and the end that a program writes to.
         fn open() -> (Self, File) {
-            // SAFETY: the call takes no pointer and returns a new descriptor or -1.
-            let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-            // SAFETY: `fd` is open, and nothing else owns it.
-            let master = unsafe { File::from_raw_fd(fd) };
-            // SAFETY: `master` keeps `fd` open, and none of the calls takes a pointer.
-            let ready = unsafe {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
-                    && libc::grantpt(fd) == 0
-                    && libc::unlockpt(fd) == 0
-            };
-            assert!(ready, "{}", std::io::Error::last_os_error());
-            let slave = {
-                let _name = PTSNAME.lock().unwrap_or_else(PoisonError::into_inner);
-                // SAFETY: `fd` is open, and the lock keeps other calls in this process
-                // away from the shared buffer until the name has been used.
-                let name = unsafe { libc::ptsname(fd) };
-                assert!(!name.is_null(), "{}", std::io::Error::last_os_error());
-                // SAFETY: `name` is the NUL-terminated string that `ptsname` returned,
-                // which the lock still protects.
-                unsafe { libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) }
-            };
-            assert!(slave >= 0, "{}", std::io::Error::last_os_error());
-            // SAFETY: `slave` is open, and nothing else owns it.
-            let slave = unsafe { File::from_raw_fd(slave) };
+            let (master, slave) = crate::pseudoterminal::open();
             let seen = Vec::new();
             (Self { master, seen }, slave)
         }
@@ -478,14 +451,9 @@ mod terminal {
             while !done(&self.text()) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 assert!(!left.is_zero(), "timed out after {:?}", self.text());
-                let mut ready = libc::pollfd {
-                    fd: self.master.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let wait = left.as_millis().max(1) as libc::c_int;
-                // SAFETY: `ready` is one initialized `pollfd`, and its descriptor is open.
-                if unsafe { libc::poll(&mut ready, 1, wait) } <= 0 {
+                let wait = Timespec::try_from(left).unwrap();
+                let mut ready = [PollFd::new(&self.master, PollFlags::IN)];
+                if !matches!(poll(&mut ready, Some(&wait)), Ok(1..)) {
                     continue;
                 }
                 let mut bytes = [0; 1024];
@@ -589,9 +557,7 @@ mod terminal {
         let s = Scripted::start(|_, _, _| (200, task("running")));
         let (child, mut terminal) = Running::start(s.port, &WATCH, false);
         terminal.read_until(|text| text.contains("writing N-Quads"));
-        let pid = libc::pid_t::try_from(child.child.id()).unwrap();
-        // SAFETY: the child is this test's own and has not been waited for.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        kill_process(Pid::from_child(&child.child), Signal::INT).unwrap();
         let drawn = terminal.read_all();
         let (code, out) = child.end();
         assert_eq!(code, Some(130), "{drawn:?}");

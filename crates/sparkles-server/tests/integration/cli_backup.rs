@@ -2463,30 +2463,19 @@ fn encrypted_offline_zero_dataset_policy_provider_cancellation_is_reaped_and_red
             stderr(&output)
         );
     }
-    let pid: i32 = std::fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `child.id()` is the PID of this test's live child process; SIGINT cancels it.
-    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    assert_eq!(rc, 0);
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    let pid = std::fs::read_to_string(&pidfile).unwrap();
+    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let output = finish_policy_child(child);
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("cancelled"), "{}", stderr(&output));
     assert!(!stderr(&output).contains(s(&script)));
     assert!(!repo.exists());
-    let provider_exists = || {
-        // SAFETY: signal zero inspects existence without sending a signal.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return true;
-        }
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH),
-            "provider absence must be confirmed"
-        );
-        false
+    let provider_exists = || match test_kill_process(pid) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::SRCH) => false,
+        Err(e) => panic!("provider absence must be confirmed: {e}"),
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while provider_exists() && Instant::now() < deadline {
