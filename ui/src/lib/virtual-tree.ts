@@ -24,7 +24,10 @@ export type NodeRow = {
   size: number;
 };
 
-/** The "Showing N of M · Show more" row that ends a level clipped to one page. */
+/**
+ * The "Showing N of M · Show more" row that ends a level clipped to one page, or the row that
+ * says why an open level could not be read. `error` is the reason the last read failed.
+ */
 export type MoreRow = {
   kind: 'more';
   key: string;
@@ -34,6 +37,7 @@ export type MoreRow = {
   parent: number;
   shown: number;
   total: number;
+  error?: string | null;
 };
 
 export type TreeRow = NodeRow | MoreRow;
@@ -49,6 +53,8 @@ export type FlattenInput = {
   more?: (id: string) => boolean;
   /** A level that holds fewer children than its node has. */
   clipped?: (parent: string | null) => { shown: number; total: number } | null;
+  /** Why the last read of a level, or of its next page, failed. */
+  failed?: (parent: string | null) => string | null;
 };
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base' });
@@ -63,11 +69,12 @@ export function sortByName(ids: readonly string[], name: (id: string) => string)
 
 /**
  * The rows a tree shows, depth first: each root, then the children of every open node,
- * with a more-row after a level that holds fewer children than its node has. A node does
+ * with a more-row after a level that holds fewer children than its node has, or in place of a
+ * level that could not be read. A node does
  * not appear below itself, and with a filter only the nodes it keeps are listed.
  */
 export function flattenTree(input: FlattenInput): TreeRow[] {
-  const { children, name, open, keep, more, clipped } = input;
+  const { children, name, open, keep, more, clipped, failed } = input;
   const rows: TreeRow[] = [];
   const expanded = keep ? new Set<string>() : null;
   const onPath = new Set<string>();
@@ -97,6 +104,7 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
           parent,
           shown: clip.shown,
           total: clip.total,
+          error: failed?.(of) ?? null,
         });
       }
       if (of !== null) onPath.delete(of);
@@ -128,6 +136,19 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
       expanded?.add(id);
       onPath.add(id);
       stack.push(level(live, at, id));
+    } else if (isOpen && !keep && more?.(id)) {
+      const error = failed?.(id);
+      if (error)
+        rows.push({
+          kind: 'more',
+          key: `${prefix}${id}\u0001\u0002more`,
+          of: id,
+          depth: depth + 1,
+          parent: at,
+          shown: 0,
+          total: 0,
+          error,
+        });
     }
   }
   return rows;

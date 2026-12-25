@@ -75,6 +75,7 @@
     more,
     ondrop,
     clipped,
+    failed,
     onmore,
     onview,
   }: {
@@ -105,7 +106,12 @@
     ondrop?: (node: string, from: string | null, onto: string, copy: boolean) => void;
     /** A level that holds fewer children than its node has: how many it shows of how many. */
     clipped?: (parent: string | null) => { shown: number; total: number } | null;
-    /** Reads the next page of a clipped level. */
+    /** Why the last read of a level, or of its next page, failed. */
+    failed?: (parent: string | null) => string | null;
+    /**
+     * Reads the next page of a clipped level, or again a level that `failed`. A rejection is
+     * the caller's to report, through `failed` or in its own place.
+     */
     onmore?: (parent: string | null) => void | Promise<void>;
     /** The ids of the rows now drawn, for a page that reads what it shows, such as labels. */
     onview?: (ids: string[]) => void;
@@ -125,6 +131,7 @@
       keep,
       more,
       clipped,
+      failed,
     }),
   );
 
@@ -303,6 +310,8 @@
     reading = { ...reading, [key]: true };
     try {
       await onmore?.(of);
+    } catch {
+      // the caller reports it, and the row can be pressed again
     } finally {
       reading = { ...reading, [key]: false };
     }
@@ -403,17 +412,28 @@
           role="treeitem"
           aria-selected="false"
           aria-level={row.depth + 1}
-          aria-label="Show more, {row.shown.toLocaleString('en-US')} of {row.total.toLocaleString(
-            'en-US',
-          )} shown"
+          aria-label={[
+            row.error && `Could not read ${row.total ? 'more' : 'the children'}. ${row.error}`,
+            row.total
+              ? `Show more, ${row.shown.toLocaleString('en-US')} of ${row.total.toLocaleString('en-US')} shown`
+              : 'Retry',
+          ]
+            .filter(Boolean)
+            .join(' ')}
           id={rowDomId(i)}
           style:padding-left="calc({treeIndent(row.depth) + 4}px + var(--target-size))"
         >
-          <span class="faint"
-            >Showing {row.shown.toLocaleString('en-US')} of {row.total.toLocaleString(
-              'en-US',
-            )}</span
-          >
+          {#if row.error}
+            <span class="failed" role="alert" title={row.error}
+              >Could not read {row.total ? 'more' : 'the children'}. {row.error}</span
+            >
+          {:else}
+            <span class="faint"
+              >Showing {row.shown.toLocaleString('en-US')} of {row.total.toLocaleString(
+                'en-US',
+              )}</span
+            >
+          {/if}
           <button
             class="btn ghost sm"
             class:cur={focused && cursor === i}
@@ -423,7 +443,8 @@
               pickRow(i);
               doMore(row.of, row.key);
             }}
-            >{#if reading[row.key]}<span class="spinner"></span>{/if} Show more</button
+            >{#if reading[row.key]}<span class="spinner"></span>{/if}
+            {row.error ? 'Retry' : 'Show more'}</button
           >
         </li>
       {:else}
@@ -560,6 +581,14 @@
     gap: var(--sp-2);
     min-height: max(var(--row-h), var(--target-size));
     font-size: var(--fs-sm);
+  }
+  /* one line, since every row but the selected one has the same height */
+  .failed {
+    color: var(--danger);
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .node {
     display: flex;

@@ -201,3 +201,56 @@ describe('LevelTree.drop', () => {
     expect(names).toEqual([]);
   });
 });
+
+describe('a level that cannot be read', () => {
+  /** A tree whose reads fail while `down.on` is set, with one clipped child level. */
+  function flaky() {
+    const down = { on: false };
+    const t = new LevelTree(async (q) => {
+      if (down.on) throw new Error('offline');
+      if (!q.iri) return answer({ children: [node('a', 3)] });
+      return q.offset
+        ? answer({ children: [node('c')], total: 2, offset: 1 })
+        : answer({ children: [node('b')], total: 2 });
+    });
+    return { t, down };
+  }
+
+  it('keeps the reason under its parent and reads it again', async () => {
+    const { t, down } = flaky();
+    await t.load(null);
+    down.on = true;
+    await t.load('a');
+    expect(t.failed('a')).toBe('offline');
+    expect(t.error).toBeNull();
+    expect(t.more('a')).toBe(true);
+    down.on = false;
+    await t.next('a');
+    expect(t.failed('a')).toBeNull();
+    expect(t.children('a')).toEqual(['b']);
+  });
+
+  it('keeps the reason of a failed next page, rejects, and reads the page again', async () => {
+    const { t, down } = flaky();
+    await t.load(null);
+    await t.load('a');
+    down.on = true;
+    await expect(t.next('a')).rejects.toThrow('offline');
+    expect(t.failed('a')).toBe('offline');
+    expect(t.children('a')).toEqual(['b']);
+    down.on = false;
+    await t.next('a');
+    expect(t.failed('a')).toBeNull();
+    expect(t.children('a')).toEqual(['b', 'c']);
+  });
+
+  it('forgets the reasons with the levels, and a late failure of a dropped read', async () => {
+    let fail: (e: Error) => void = () => {};
+    const t = new LevelTree(() => new Promise<Hierarchy>((_, r) => (fail = r)));
+    const old = t.load('a');
+    t.drop();
+    fail(new Error('late'));
+    await old;
+    expect(t.failed('a')).toBeNull();
+  });
+});

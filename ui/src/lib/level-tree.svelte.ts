@@ -29,6 +29,8 @@ export class LevelTree {
   /** Whether the roots are being read. */
   loading = $state(false);
   error = $state<string | null>(null);
+  /** Why the last read of a level failed, by parent, until a read of it succeeds. */
+  errors = $state<Record<string, string>>({});
   #pending = new Map<string, { promise: Promise<void>; signal?: AbortSignal }>();
   #generation = 0;
 
@@ -51,6 +53,20 @@ export class LevelTree {
     return (this.counts[id] ?? 0) > 0 && !(id in this.levels);
   }
 
+  /** Why the children of `id` (null: the roots), or their next page, could not be read. */
+  failed(id: string | null): string | null {
+    return this.errors[id ?? ''] ?? null;
+  }
+
+  #settle(key: string, failure: unknown = null) {
+    if (failure != null)
+      this.errors = { ...this.errors, [key]: (failure as Error).message ?? String(failure) };
+    else if (key in this.errors) {
+      const { [key]: _gone, ...rest } = this.errors;
+      this.errors = rest;
+    }
+  }
+
   /**
    * Forget every level and drop the reads in flight, without reading again, for a tree the
    * person is not looking at when its dataset or graph changes. The next `reset` reads.
@@ -61,6 +77,7 @@ export class LevelTree {
     this.levels = {};
     this.counts = {};
     this.clipped = {};
+    this.errors = {};
     this.loading = false;
     this.error = null;
   }
@@ -72,6 +89,7 @@ export class LevelTree {
     this.levels = {};
     this.counts = {};
     this.clipped = {};
+    this.errors = {};
     void this.load(null);
     for (const id of open) void this.load(id);
   }
@@ -91,7 +109,15 @@ export class LevelTree {
     return total ? { shown: this.levels[key]?.length ?? 0, total } : null;
   }
 
-  /** Read the next page of a clipped level and add it to the level's children. */
+  /** Read what is missing of a level: the level itself after a failed read, or its next page. */
+  next(id: string | null): Promise<void> {
+    return (id ?? '') in this.levels ? this.loadMore(id) : this.load(id);
+  }
+
+  /**
+   * Read the next page of a clipped level and add it to the level's children. It rejects when
+   * the read fails, and `failed` keeps the reason for the tree.
+   */
   loadMore(id: string | null, control: ReadControl = {}): Promise<void> {
     if (control.signal?.aborted) return Promise.resolve();
     const key = id ?? '';
@@ -112,6 +138,11 @@ export class LevelTree {
         if (next.length >= h.total || !h.children.length) delete clipped[key];
         else clipped[key] = h.total;
         this.clipped = clipped;
+        this.#settle(key);
+      })
+      .catch((e: unknown) => {
+        if (gen === this.#generation && !control.signal?.aborted) this.#settle(key, e);
+        throw e;
       })
       .finally(() => {
         if (this.#pending.get(pk)?.promise === p) this.#pending.delete(pk);
@@ -136,10 +167,12 @@ export class LevelTree {
         this.levels = { ...this.levels, [key]: h.children.map((c) => c.iri) };
         if (h.total > h.children.length) this.clipped = { ...this.clipped, [key]: h.total };
         if (!id) this.error = null;
+        this.#settle(key);
       })
       .catch((e: unknown) => {
-        if (gen === this.#generation && !control.signal?.aborted && !id)
-          this.error = (e as Error).message ?? String(e);
+        if (gen !== this.#generation || control.signal?.aborted) return;
+        this.#settle(key, e);
+        if (!id) this.error = this.failed(null);
       })
       .finally(() => {
         if (this.#pending.get(key)?.promise === p) {

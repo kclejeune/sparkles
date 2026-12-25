@@ -125,6 +125,37 @@ describe('flattenTree', () => {
     expect(rows.map((r) => (r.kind === 'node' ? r.id : ''))).toEqual(['a', 'a1', 'a11']);
   });
 
+  test('a level that failed to read has a row with the reason, only while its node is open', () => {
+    const t = treeOf({});
+    const input = {
+      roots: ['a', 'b'],
+      ...t,
+      more: () => true,
+      failed: (p: string | null) => (p === 'a' ? 'offline' : null),
+    };
+    const rows = flattenTree({ ...input, open: () => true });
+    expect(rows.map((r) => r.kind)).toEqual(['node', 'more', 'node']);
+    expect(rows[1]).toMatchObject({ of: 'a', depth: 1, parent: 0, total: 0, error: 'offline' });
+    expect(new Set(rows.map((r) => r.key)).size).toBe(3);
+    // Enter on the row asks for the level again
+    expect(keyMove(rows, 1, 'Enter', 10)).toEqual({ more: 'a' });
+    expect(flattenTree({ ...input, open: () => false }).map((r) => r.kind)).toEqual([
+      'node',
+      'node',
+    ]);
+  });
+
+  test('a next page that failed to read says why on the more-row', () => {
+    const rows = flattenTree({
+      roots: ['a'],
+      ...treeOf({}),
+      ...base,
+      clipped: (p) => (p === null ? { shown: 1, total: 5 } : null),
+      failed: () => 'offline',
+    });
+    expect(rows[1]).toMatchObject({ kind: 'more', of: null, total: 5, error: 'offline' });
+  });
+
   test('a clipped level ends in a more-row, for the roots and for a node', () => {
     const t = treeOf({ a: ['a1'] });
     const clipped = (p: string | null) =>

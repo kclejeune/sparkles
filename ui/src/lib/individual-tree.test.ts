@@ -92,6 +92,26 @@ describe('paged Individuals tab', () => {
     expect(reads[4].after).toBe('http://example.org/a');
   });
 
+  it('leaves a group unread when its page fails during a reveal, so it is read again', async () => {
+    let down = true;
+    const one = 'http://example.org/one';
+    const t = new IndividualTree(async (q) => {
+      if (q.iri)
+        return answer({ groups: [{ type: name(A), total: null }], individuals: [member(one)] });
+      if (!q.type) return answer({ groups: [{ type: name(A), total: 2 }], total: 1 });
+      if (down) throw new Error('offline');
+      return answer({ individuals: [member(one), member('http://example.org/two')], total: 2 });
+    });
+    await t.reveal(one);
+    expect(t.error).toBe('offline');
+    expect(t.children(key)).toEqual([]);
+    expect(t.more(key)).toBe(true);
+    down = false;
+    await t.load(key);
+    expect(t.children(key)).toEqual([one, 'http://example.org/two']);
+    expect(t.error).toBeNull();
+  });
+
   it('aborts resets and drops stale rows, labels, errors and pending cleanup', async () => {
     let resolve!: (p: IndividualPage) => void;
     let oldSignal!: AbortSignal;

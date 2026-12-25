@@ -189,7 +189,9 @@ export class IndividualTree {
         ...this.levels,
         '': [...new Set([...this.roots(), ...groups])],
       };
-      for (const g of groups) levels[g] = [...new Set([...(levels[g] ?? []), iri])];
+      // a group whose page could not be read stays unread, so that opening it reads it again
+      for (const g of groups)
+        if (g in this.levels) levels[g] = [...new Set([...(levels[g] ?? []), iri])];
       this.levels = levels;
       return groups;
     } catch (e) {
