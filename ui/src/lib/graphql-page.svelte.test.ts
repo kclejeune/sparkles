@@ -1,0 +1,437 @@
+// The GraphQL page's state and requests: what a run sends, answers that carry errors with a
+// status, a mutation's preview and its condition on the head, lost replies, and saving a
+// configuration over the version it was opened on.
+import { render } from 'svelte/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiSdl, WORLD_SDL } from '../../mock/graphql.mjs';
+import GraphqlConfigPanel from './components/GraphqlConfigPanel.svelte';
+import GraphqlResult from './components/GraphqlResult.svelte';
+import GraphqlSchemaBrowser from './components/GraphqlSchemaBrowser.svelte';
+import { parseSchema } from './graphql';
+import { previewMutation, runGraphql } from './graphql-api';
+import { GraphqlConfigState } from './graphql-config.svelte';
+import { GraphqlPageState, type Shown } from './graphql-page.svelte';
+import { reasoningPref } from './reasoning-pref.svelte';
+
+const ID = '11111111-1111-4111-8111-111111111111';
+const DEV = '22222222-2222-4222-8222-222222222222';
+const revision = { datasetId: ID, branchId: ID, commit: 7 };
+
+type Sent = { url: URL; init: RequestInit; headers: Headers; body: Record<string, unknown> };
+let sent: Sent[];
+let answer: (s: Sent) => Response | Promise<Response>;
+const reply = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+
+/** A server with the mock's schema, and version 1 of its configuration. */
+const installed = ({ url }: Sent) =>
+  url.pathname.endsWith('/graphql/schema')
+    ? new Response(apiSdl(WORLD_SDL, true))
+    : url.pathname.endsWith('/versions')
+      ? reply({ versions: [{ version: 1, created: '2026-01-01T00:00:00Z' }] })
+      : reply({ version: 1, created: '2026-01-01T00:00:00Z', config: { sdl: WORLD_SDL } });
+
+beforeEach(() => {
+  sent = [];
+  answer = installed;
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+    removeItem: (k: string) => void store.delete(k),
+  });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((path: string, init: RequestInit = {}) => {
+      const s: Sent = {
+        url: new URL(path, 'http://localhost'),
+        init,
+        headers: new Headers(init.headers),
+        body: typeof init.body === 'string' ? JSON.parse(init.body) : {},
+      };
+      sent.push(s);
+      return Promise.resolve(answer(s));
+    }),
+  );
+});
+afterEach(() => {
+  reasoningPref.mode = '';
+  vi.unstubAllGlobals();
+});
+
+const runs = () => sent.filter((s) => s.init.method === 'POST');
+async function opened(target = 'world') {
+  const ctrl = new GraphqlPageState();
+  ctrl.setTarget(target);
+  await vi.waitFor(() => expect(ctrl.schema.status).toBe('ready'));
+  await vi.waitFor(() => expect(ctrl.config).not.toBeNull());
+  return ctrl;
+}
+
+describe('running a document', () => {
+  it('sends the chosen operation, its variables and the options on the branch', async () => {
+    const ctrl = await opened('world@dev');
+    ctrl.query = 'query A { a } query B($n: Int) { b }';
+    ctrl.variables = '{"n": 2}';
+    expect(ctrl.problem).toMatch(/Choose the operation/);
+    await ctrl.run();
+    expect(runs()).toHaveLength(0);
+    expect(ctrl.failure).toMatch(/Choose the operation/);
+    ctrl.operationName = 'B';
+    reasoningPref.mode = 'false';
+    ctrl.explain = true;
+    answer = () => reply({ data: { b: 1 }, extensions: { sparkles: { commit: 4 } } });
+    const a = await ctrl.run();
+    const [s] = runs();
+    expect(s.url.pathname).toBe('/world@dev/graphql');
+    expect(Object.fromEntries(s.url.searchParams)).toEqual({ reasoning: 'false', explain: 'true' });
+    expect(s.body).toEqual({ query: ctrl.query, operationName: 'B', variables: { n: 2 } });
+    expect(s.headers.get('If-Match')).toBeNull();
+    expect(a).toMatchObject({ commit: 4, errors: [], operation: { name: 'B' } });
+    expect(ctrl.failure).toBeNull();
+  });
+
+  it('leaves the reasoning to a configuration that fixes it', async () => {
+    const ctrl = await opened();
+    reasoningPref.mode = 'materialized';
+    answer = () => reply({ data: {} });
+    await ctrl.run();
+    expect(runs()[0].url.searchParams.get('reasoning')).toBe('true');
+    ctrl.config = { ...ctrl.config!, config: { sdl: '', reasoning: false } };
+    await ctrl.run();
+    expect(runs()[1].url.searchParams.has('reasoning')).toBe(false);
+  });
+
+  it('reads with the shared mode, and leaves out one that derives while it reads', async () => {
+    const ctrl = await opened();
+    answer = () => reply({ data: {} });
+    const sentWith = async () => {
+      await ctrl.run();
+      return runs().at(-1)!.url.searchParams.get('reasoning');
+    };
+    expect(await sentWith()).toBeNull();
+    reasoningPref.mode = 'false';
+    expect(await sentWith()).toBe('false');
+    for (const mode of ['demand', 'auto'] as const) {
+      reasoningPref.mode = mode;
+      expect(ctrl.reasoning).toBe('');
+      expect(await sentWith()).toBeNull();
+    }
+    expect(reasoningPref.mode).toBe('auto');
+  });
+
+  it('shows refused requests as answers, and other failures as failures', async () => {
+    const ctrl = await opened();
+    answer = () =>
+      reply(
+        {
+          errors: [
+            {
+              message: 'no field x',
+              locations: [{ line: 1, column: 3 }],
+              extensions: { code: 'GRAPHQL_VALIDATION_FAILED' },
+            },
+          ],
+        },
+        422,
+      );
+    expect(await ctrl.run()).toMatchObject({
+      status: 422,
+      errors: [{ message: 'no field x', line: 1, column: 3, code: 'GRAPHQL_VALIDATION_FAILED' }],
+    });
+    answer = () => reply({ error: 'no access' }, 403);
+    expect(await ctrl.run()).toBeNull();
+    expect(ctrl.answer).toBeNull();
+    expect(ctrl.failure).toBe('no access');
+  });
+
+  it('says that a mutation without a reply may have committed', async () => {
+    const ctrl = await opened();
+    ctrl.query = 'mutation { deletePerson(id: "x") }';
+    answer = () => Promise.reject(new TypeError('network'));
+    await ctrl.run();
+    expect(ctrl.failure).toMatch(/may have been committed/);
+    ctrl.query = '{ a }';
+    await ctrl.run();
+    expect(ctrl.failure).not.toMatch(/committed/);
+  });
+
+  it('drops the reply of a stopped run and of another target', async () => {
+    const ctrl = await opened();
+    let release: (r: Response) => void = () => {};
+    answer = () => new Promise<Response>((r) => (release = r));
+    const first = ctrl.run();
+    await vi.waitFor(() => expect(runs()).toHaveLength(1));
+    ctrl.stop();
+    expect(ctrl.running).toBe(false);
+    release(reply({ data: { late: 1 } }));
+    expect(await first).toBeNull();
+    expect(ctrl.answer).toBeNull();
+    expect(ctrl.failure).toBe('Stopped.');
+    const second = ctrl.run();
+    await vi.waitFor(() => expect(runs()).toHaveLength(2));
+    const releaseSecond = release;
+    answer = installed;
+    ctrl.setTarget('foaf');
+    releaseSecond(reply({ data: { late: 2 } }));
+    expect(await second).toBeNull();
+    expect(ctrl.answer).toBeNull();
+    expect(ctrl.running).toBe(false);
+  });
+
+  it('keeps a draft per target and starts an empty one from the schema', async () => {
+    const ctrl = await opened('a');
+    expect(ctrl.query).toContain('allPerson(first: 10)');
+    ctrl.query = '{ mine }';
+    ctrl.persist();
+    ctrl.setTarget('b');
+    await vi.waitFor(() => expect(ctrl.query).toContain('allPerson'));
+    ctrl.setTarget('a');
+    expect(ctrl.query).toBe('{ mine }');
+  });
+
+  it('tells a dataset without a schema from one that cannot be read', async () => {
+    const ctrl = new GraphqlPageState();
+    answer = () => reply({ error: 'none' }, 404);
+    ctrl.setTarget('a');
+    await vi.waitFor(() => expect(ctrl.schema.status).toBe('missing'));
+    answer = () => reply({ error: 'broken' }, 500);
+    await ctrl.loadSchema();
+    expect(ctrl.schema).toEqual({ status: 'error', error: 'broken' });
+  });
+});
+
+describe('a mutation', () => {
+  const req = { query: 'mutation { deletePerson(id: "x") }' };
+  const report = {
+    dryRun: true,
+    dataset: 'world',
+    datasetId: ID,
+    branch: 'dev',
+    branchId: DEV,
+    committed: false,
+    wouldCommit: true,
+    outcome: 'commit',
+    head: 7,
+    commit: { seq: 8, parent: 7, inserted: 0, deleted: 1 },
+    changes: {
+      total: 1,
+      limit: 200,
+      truncated: false,
+      quads: [{ op: '-', subject: '<x>', predicate: '<p>', object: '"o"', graph: null }],
+    },
+  };
+  const headers = {
+    'Sparkles-Commit': '7',
+    'Sparkles-Dataset-Id': ID,
+    'Sparkles-Branch': 'dev',
+    'Sparkles-Branch-Id': DEV,
+    'Sparkles-Dry-Run': 'true',
+    'Sparkles-Dry-Run-Outcome': 'commit',
+  };
+  const dev = { datasetId: ID, branchId: DEV, commit: 7 };
+
+  it('previews on the reviewed head and commits only there', async () => {
+    answer = () => reply(report, 200, headers);
+    await expect(previewMutation('world@dev', req, dev)).resolves.toMatchObject({
+      canApply: true,
+      report: { outcome: 'commit' },
+    });
+    expect(sent[0].url.pathname).toBe('/world@dev/graphql');
+    expect(sent[0].url.searchParams.get('dryRun')).toBe('true');
+    expect(sent[0].headers.get('Sparkles-Dry-Run')).toBe('true');
+    expect(sent[0].headers.get('If-Match')).toBe(`W/"${DEV}:7:ttl"`);
+    expect(sent[0].init.redirect).toBe('error');
+    answer = () =>
+      reply({ errors: [{ message: 'moved', extensions: { code: 'PRECONDITION_FAILED' } }] }, 412);
+    await expect(runGraphql('world@dev', req, { revision: dev })).resolves.toMatchObject({
+      status: 412,
+      errors: [{ code: 'PRECONDITION_FAILED' }],
+      receipt: null,
+    });
+    expect(sent[1].headers.get('If-Match')).toBe(`W/"${DEV}:7:ttl"`);
+  });
+
+  it('refuses a preview of another head, and one the server did not mark', async () => {
+    answer = () => reply({ ...report, head: 9 }, 200, { ...headers, 'Sparkles-Commit': '9' });
+    await expect(previewMutation('world@dev', req, dev)).rejects.toThrow(/changed/);
+    // a server that ran the mutation instead answers without the preview's marks
+    answer = () =>
+      reply({ data: { deletePerson: 'x' } }, 200, { ...headers, 'Sparkles-Dry-Run': '' });
+    await expect(previewMutation('world@dev', req, dev)).rejects.toThrow();
+  });
+
+  it('gives the reason of a mutation refused before its commit', async () => {
+    for (const status of [200, 422]) {
+      answer = () =>
+        reply(
+          { data: null, errors: [{ message: 'not a member', extensions: { code: 'NOT_FOUND' } }] },
+          status,
+        );
+      await expect(previewMutation('world', req, revision)).rejects.toMatchObject({
+        message: 'not a member',
+        code: 'NOT_FOUND',
+      });
+    }
+  });
+});
+
+describe('the configuration', () => {
+  async function config(target: string) {
+    const c = new GraphqlConfigState();
+    c.setTarget(target);
+    await vi.waitFor(() => expect(c.loading).toBe(false));
+    return c;
+  }
+
+  it('saves over the version it was opened on, and keeps edits after a conflict', async () => {
+    const c = await config('c1@dev');
+    expect(c.dirty).toBe(false);
+    expect(sent[0].url.pathname + sent[0].url.search).toBe('/$/graphql/c1?branch=dev');
+    c.form.mutations = true;
+    c.message = ' with mutations ';
+    answer = () => reply({ error: 'version 2 is installed' }, 412);
+    expect(await c.save()).toBe(false);
+    const put = sent.at(-1)!;
+    expect(put.init.method).toBe('PUT');
+    expect(put.headers.get('If-Match')).toBe('"v1"');
+    expect(put.body).toMatchObject({ message: 'with mutations', config: { mutations: {} } });
+    expect(c.conflict).toBe(true);
+    expect(c.form.mutations).toBe(true);
+    answer = installed;
+    await c.load(true);
+    expect(c.conflict).toBe(false);
+    expect(c.dirty).toBe(false);
+  });
+
+  it('installs the first version only where there is none', async () => {
+    answer = ({ url }) =>
+      url.pathname.endsWith('/versions') ? reply({ versions: [] }) : reply({ error: 'none' }, 404);
+    const c = await config('c2');
+    expect(c.base).toBeNull();
+    c.form.sdl = 'type A { b: String }';
+    answer = () =>
+      reply(
+        {
+          version: 1,
+          created: '2026-01-01T00:00:00Z',
+          config: { sdl: 'type A { b: String }', reasoning: null },
+          changed: true,
+          warnings: ['A.b is not unique'],
+        },
+        201,
+      );
+    expect(await c.save()).toBe(true);
+    expect(sent.at(-1)!.headers.get('If-None-Match')).toBe('*');
+    expect(c.dirty).toBe(false);
+    expect(c.note).toEqual({ text: 'Version 1 is installed.', details: ['A.b is not unique'] });
+    expect(c.versions.map((v) => v.version)).toEqual([1]);
+  });
+
+  it('shows the lines of a schema that does not compile', async () => {
+    const c = await config('c3');
+    c.form.sdl = 'type A';
+    answer = () =>
+      reply({ error: 'invalid schema', errors: [{ message: 'expected {', line: 1 }] }, 400);
+    await c.save();
+    const html = render(GraphqlConfigPanel, {
+      props: { ctrl: c, canAdmin: true, onchanged: () => {} },
+    }).body;
+    expect(html).toContain('expected {');
+    expect(html).toContain('Line 1');
+  });
+
+  it('keeps unsaved edits of a target, and notices a version installed meanwhile', async () => {
+    const c = await config('c4');
+    c.form.introspection = false;
+    c.setTarget('c5');
+    await vi.waitFor(() => expect(c.loading).toBe(false));
+    expect(c.form.introspection).toBe(true);
+    answer = (s) =>
+      s.url.pathname.endsWith('/versions')
+        ? installed(s)
+        : reply({ version: 2, created: '2026-01-01T00:00:00Z', config: { sdl: 'type B' } });
+    c.setTarget('c4');
+    await vi.waitFor(() => expect(c.loading).toBe(false));
+    expect(c.form.introspection).toBe(false);
+    expect(c.form.sdl).toBe(WORLD_SDL);
+    expect(c.conflict).toBe(true);
+  });
+
+  it('puts a draft in the form and gives the earlier text back', async () => {
+    const c = await config('c6');
+    answer = () => reply({ source: 'observed', sdl: 'type Drafted', skipped: ['p'] });
+    await c.draft('observed', 0.5);
+    expect(Object.fromEntries(sent.at(-1)!.url.searchParams)).toEqual({
+      source: 'observed',
+      format: 'json',
+      support: '0.5',
+    });
+    expect(c.form.sdl).toBe('type Drafted');
+    expect(c.note?.details).toEqual(['p']);
+    c.undoDraft();
+    expect(c.form.sdl).toBe(WORLD_SDL);
+  });
+
+  it('offers a reader no action', async () => {
+    const c = await config('c7');
+    const html = render(GraphqlConfigPanel, {
+      props: { ctrl: c, canAdmin: false, onchanged: () => {} },
+    }).body;
+    expect(html).toContain('needs admin access');
+    expect(html).not.toContain('Save new version');
+    expect(html).not.toContain('Draft from data');
+    expect(html).toContain('Open version 1');
+  });
+});
+
+describe('the components', () => {
+  const shown = (over: Partial<Shown>): Shown => ({
+    status: 200,
+    body: {},
+    data: null,
+    errors: [],
+    commit: null,
+    receipt: null,
+    plan: null,
+    timing: null,
+    ms: 3,
+    operation: { kind: 'mutation', name: null, from: 0 },
+    target: 'world@dev',
+    ...over,
+  });
+  const result = (over: Partial<Shown>) =>
+    render(GraphqlResult, { props: { answer: shown(over), onlocate: () => {} } }).body;
+
+  it('says that a mutation committed although its reads failed', () => {
+    const html = result({
+      errors: [{ message: 'too many rows', code: 'BUDGET_EXCEEDED' }],
+      receipt: { branch: 'dev', commit: { seq: 8, inserted: 2, deleted: 1 } },
+    });
+    expect(html).toContain('Commit 8 on dev: 2 added, 1 removed.');
+    expect(html).toMatch(/do not run\s+the mutation again/);
+    expect(html).toContain('?commit=8&amp;branch=dev');
+  });
+
+  it('leaves out counts the caller may not see, and says when nothing changed', () => {
+    expect(result({ receipt: { commit: { seq: 8 } } })).toContain('Commit 8 on dev.');
+    expect(result({})).toContain('The request changed nothing.');
+    expect(result({ errors: [{ message: 'no' }] })).toContain('Nothing was committed.');
+  });
+
+  it('escapes the response', () => {
+    expect(result({ body: { data: '<img src=x>' } })).not.toContain('<img src=x>');
+  });
+
+  it('offers to try the roots of a schema', () => {
+    const sdl = apiSdl(WORLD_SDL, true);
+    const html = render(GraphqlSchemaBrowser, {
+      props: { sdl, schema: parseSchema(sdl), name: 'world', ontry: () => {} },
+    }).body;
+    expect(html).toContain('Try allPerson in the playground');
+    expect(html).toContain('PersonCreateInput');
+  });
+});

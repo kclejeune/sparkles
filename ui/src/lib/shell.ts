@@ -28,6 +28,7 @@ const CARRIES_DATASET = new Set([
   '/ask',
   '/explore',
   '/browse',
+  '/graphql',
   '/workbench/ontology',
   '/workbench/thesaurus',
   '/workbench/shapes',
@@ -78,6 +79,7 @@ export function navItems({ backupsVisible = false, workbench = false }: NavAcces
     { href: '/ask', label: 'Ask', icon: 'sparkle', group: 'work' },
     { href: '/explore', label: 'Explore', icon: 'explore', group: 'work' },
     { href: '/browse', label: 'Browse', icon: 'book', group: 'work' },
+    { href: '/graphql', label: 'GraphQL', icon: 'code', group: 'work' },
     ...(workbench
       ? [
           {
@@ -131,6 +133,7 @@ export function navLink(
         '/query',
         '/explore',
         '/browse',
+        '/graphql',
         '/similar',
         '/similar/map',
         '/workbench/ontology',

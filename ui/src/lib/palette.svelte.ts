@@ -78,6 +78,7 @@ const KEYWORDS: Record<string, string[]> = {
   '/admin/backups': ['backup', 'snapshots', 'restore'],
   '/admin/replication': ['replica', 'follower', 'primary', 'failover', 'promote'],
   '/admin/storage': ['compaction', 'generations', 'disk', 'bytes per branch'],
+  '/graphql': ['graphiql', 'playground', 'sdl', 'schema', 'mutation'],
   '/workbench/ontology': ['editor', 'owl', 'classes', 'dl query', 'edit ontology'],
   '/workbench/thesaurus': ['editor', 'skos', 'concepts', 'edit thesaurus'],
 };
@@ -109,6 +110,7 @@ export function pageProvider(
               title: n.label,
               icon: n.icon,
               href: navLink(base, n.href, ds, currentScope()),
+              keywords: KEYWORDS[n.href],
             },
           ],
     );

@@ -65,6 +65,7 @@ const BRANCH_ROUTES = new Set([
   'backups',
   'forms',
   'ontology',
+  'graphql',
 ]);
 
 /**

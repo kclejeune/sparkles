@@ -247,7 +247,7 @@ test.describe('at 1440 pixels', () => {
   test('the rail names every page and marks the open one', async ({ page }) => {
     await visit(page, '/ui/admin/server');
     const rail = page.getByRole('navigation', { name: 'Pages' });
-    for (const name of ['Query', 'Explore', 'Browse', 'Workbench', 'Similar', 'Memory'])
+    for (const name of ['Query', 'Explore', 'Browse', 'GraphQL', 'Workbench', 'Similar', 'Memory'])
       await expect(rail.getByRole('link', { name, exact: true })).toBeVisible();
     // a group shows its pages while one of them is open, and marks that page
     await expect(rail.getByRole('button', { name: 'Close Admin' })).toHaveAttribute(
@@ -389,7 +389,16 @@ test.describe('at 390 pixels', () => {
     await expect(drawer.getByRole('listbox', { name: 'Datasets' })).toBeHidden();
     await expect(drawer).toBeVisible();
     await expect(drawer.locator('.ds-button')).toBeFocused();
-    for (const name of ['Query', 'Explore', 'Browse', 'Workbench', 'Similar', 'Memory', 'Datasets'])
+    for (const name of [
+      'Query',
+      'Explore',
+      'Browse',
+      'GraphQL',
+      'Workbench',
+      'Similar',
+      'Memory',
+      'Datasets',
+    ])
       await expect(drawer.getByRole('link', { name, exact: true })).toBeVisible();
     await expect(drawer.getByRole('img', { name: /Connected|Connecting/ })).toBeVisible();
     await drawer.getByRole('link', { name: 'Datasets', exact: true }).click();
@@ -407,6 +416,7 @@ const PAGES = [
   '/ui/explore?ds=foaf',
   '/ui/browse?ds=uni',
   '/ui/browse?ds=uni&iri=http%3A%2F%2Fexample.org%2Funi%23Professor',
+  '/ui/graphql?ds=world',
   '/ui/workbench/ontology?ds=uni',
   '/ui/workbench/thesaurus?ds=uni',
   '/ui/similar?ds=foaf',

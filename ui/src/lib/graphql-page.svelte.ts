@@ -20,6 +20,7 @@ import {
   type GraphqlRequest,
   type StoredConfig,
 } from './graphql-api';
+import { reasoningPref } from './reasoning-pref.svelte';
 import type { Revision } from './reviewed-revision';
 import { load, save } from './storage';
 import { isAbort, LatestRun } from './supersede';
@@ -47,7 +48,6 @@ export class GraphqlPageState {
   /** The operation chosen in a document with several. */
   operationName = $state<string | null>(null);
   explain = $state(false);
-  reasoning = $state<GraphqlReasoning>('');
   running = $state(false);
   answer = $state.raw<Shown | null>(null);
   /** Why a request did not run or got no GraphQL answer. */
@@ -57,6 +57,13 @@ export class GraphqlPageState {
   readonly operation = $derived(chosenOperation(this.operations, this.operationName));
   readonly parsedVariables = $derived(parseVariables(this.variables));
   readonly api = $derived(this.schema.status === 'ready' ? this.schema.api : null);
+  /**
+   * The mode that queries, Ask and facets share. The modes that derive while they read stay
+   * chosen for those, and a request here leaves them out, which reads the dataset's default.
+   */
+  readonly reasoning = $derived<GraphqlReasoning>(
+    reasoningPref.queryTime ? '' : (reasoningPref.mode as GraphqlReasoning),
+  );
   /** What the configuration fixes for every request, or null when a request may choose. */
   readonly fixedReasoning = $derived(this.config?.config.reasoning ?? null);
 

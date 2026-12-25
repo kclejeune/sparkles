@@ -70,6 +70,8 @@ export const routes = {
   /** Similar's Map page: the embedding map of a vector index. */
   similarMap: (ds: string | null, params: Params = {}) =>
     `${base}/similar/map${q({ ds, ...params })}`,
+  /** The GraphQL page: the playground, or `tab` of `schema` and `config`. */
+  graphql: (ds: string, params: Params = {}) => `${base}/graphql${q({ ds, ...params })}`,
   /** The Browse reader. */
   browse: (ds: string, params: Params = {}) => browsePath(base, ds, params),
   /** The Workbench's Ontology editor. */

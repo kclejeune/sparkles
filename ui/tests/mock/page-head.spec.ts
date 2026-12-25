@@ -25,6 +25,7 @@ const PAGES: [string, string][] = [
   ['admin/tokens', '/ui/admin/tokens'],
   ['browse term', `/ui/browse?ds=uni&iri=${encodeURIComponent(UNI + 'Professor')}`],
   ['browse landing', '/ui/browse?ds=uni'],
+  ['graphql', '/ui/graphql?ds=world'],
 ];
 
 /** The head's geometry: its title's first line, its actions and its width. */
