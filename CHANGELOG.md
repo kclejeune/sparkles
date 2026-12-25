@@ -161,7 +161,7 @@
   multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25
   evidence, paused C26 jobs, search indexes and changed grants alongside Demo 2.1 and
   Demo 2.4 functional replays, and refreshed all 77 pinned Web UI gallery screenshots.
-- Server candidates include seven native archives, separate debug symbols,
+- Server candidates include six native archives, separate debug symbols,
   checksums and two multi-architecture images. The release workflow signs build
   provenance, publishes the images and Helm chart and prepares a draft release.
 - Server and CLI HTTP clients, including OTLP HTTP and S3, use bundled Mozilla

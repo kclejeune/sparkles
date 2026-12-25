@@ -724,7 +724,7 @@ class ReleasePreflight(unittest.TestCase):
 
     def test_matrix_and_workflow_contracts(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
-        self.assertEqual(len(artifact.BUILDERS), 7)
+        self.assertEqual(len(artifact.BUILDERS), 6)
         for target in artifact.BUILDERS:
             self.assertIn(target, workflow)
         for trigger in ("workflow_dispatch:", "workflow_call:", "schedule:", "pull_request:", "Dockerfile"):
