@@ -336,7 +336,7 @@ probe() {
 
 # The variables that point the tests at conformance suites and corpora outside the checkout.
 suite_vars=(SPARKLES_W3C_DIR SPARKLES_RDF_TESTS_DIR SPARKLES_SHACL_TESTS SPARKLES_SHEX_TESTS
-  SPARKLES_OXIGRAPH_DIR SPARKLES_JSONLD_TESTS)
+  SPARKLES_OXIGRAPH_DIR SPARKLES_JSONLD_TESTS SPARKLES_JSONLD_SUITES)
 
 # The suite directories the tests read, as absolute paths that exist here: those named by
 # the suite variables, then the default checkouts next to this one.

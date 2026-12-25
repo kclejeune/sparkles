@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch the external conformance suites that the Rust tests read, at pinned commits, as
-# shallow sparse checkouts of only the directories the tests use (about 35 MB), and the
+# shallow sparse checkouts of only the directories the tests use (about 50 MB), and the
 # W3C OWL 2 test cases as one file pinned by its digest (about 2 MB).
 #
 # The tests look for checkouts of apache/jena and oxigraph/oxigraph next to this
@@ -20,8 +20,11 @@
 #   SPARKLES_OWL2_TESTS     the approved OWL 2 test cases of the W3C OWL Working Group,
 #                           one RDF/XML file downloaded from w3.org and checked against
 #                           its pinned SHA-256
+#   SPARKLES_JSONLD_SUITES  the W3C JSON-LD 1.1 API and framing suites, as the directories
+#                           json-ld-api and json-ld-framing
 #
-# The JSON-LD API suite (SPARKLES_JSONLD_TESTS) is opt-in and not fetched.
+# SPARKLES_JSONLD_TESTS, which adds the API suite to the formatter's corpus, stays opt-in
+# and is not printed.
 #
 # Usage: scripts/fetch-test-suites.sh [DIR]   (default: .artifacts/test-suites)
 # A checkout already at its pinned commit is kept, so a second run fetches nothing new.
@@ -30,6 +33,8 @@ set -euo pipefail
 # The pins. Raise them together with any known-failure lists the new commits change.
 jena_commit=b1dcba53b57c51c5a735af1b5cf1884bfb61d31a
 oxigraph_commit=e0f286b0ad0ab10f58c292377abf800b7f40301b
+json_ld_api_commit=fd4f7eb41f679fb73a54923143c473c3a1d06093
+json_ld_framing_commit=3bf782ba9a40dd1b143435abe386d38df64f2b47
 owl2_tests_url=https://www.w3.org/2009/11/owl-test/approved/all.rdf
 owl2_tests_sha256=6236dab71c2264903131042808e79e4aa41afab528f7cf6e633d2e3926b89b04
 
@@ -70,6 +75,11 @@ sparse_checkout https://github.com/apache/jena.git "$jena_commit" "$jena" \
   jena-shex/src/test/files/spec >&2
 sparse_checkout https://github.com/oxigraph/oxigraph.git "$oxigraph_commit" "$oxigraph" \
   testsuite/oxigraph-tests/jsonld >&2
+jsonld="$dir/w3c"
+sparse_checkout https://github.com/w3c/json-ld-api.git "$json_ld_api_commit" \
+  "$jsonld/json-ld-api" tests >&2
+sparse_checkout https://github.com/w3c/json-ld-framing.git "$json_ld_framing_commit" \
+  "$jsonld/json-ld-framing" tests >&2
 
 # sha256 <file>: the hex digest, with sha256sum or, on macOS, shasum
 sha256() {
@@ -108,4 +118,5 @@ SPARKLES_SHACL_TESTS=$jena/jena-shacl/src/test/files/std
 SPARKLES_SHEX_TESTS=$jena/jena-shex/src/test/files/spec
 SPARKLES_OXIGRAPH_DIR=$oxigraph
 SPARKLES_OWL2_TESTS=$owl2_tests
+SPARKLES_JSONLD_SUITES=$jsonld
 EOF

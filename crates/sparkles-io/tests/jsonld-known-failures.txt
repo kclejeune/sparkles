@@ -1,0 +1,3 @@
+# Tests of the W3C JSON-LD 1.1 suites that fail, one id such as `compact/t0001` per line
+# and then the reason. The run fails on a failure that is not listed here, and names a
+# listed test that passes.

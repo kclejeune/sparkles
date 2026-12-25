@@ -683,6 +683,10 @@ run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_OWL2_TESTS=') && 
 description = "W3C CSV on the Web conformance: the RDF tests of the CSVW test suite under testsuite/csvw, in minimal and standard mode"
 run = "mbx test -p sparkles-mapping --test csvw_conformance -- --nocapture"
 
+[tasks."test:jsonld"]
+description = "W3C JSON-LD 1.1 conformance: the expansion, compaction, flattening, toRdf, fromRdf and framing manifests of json-ld-api and json-ld-framing, with the known failures in crates/sparkles-io/tests/jsonld-known-failures.txt"
+run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_JSONLD_SUITES=') && mbx test -p sparkles-io --test jsonld_w3c -- --nocapture"
+
 [tasks."test:bench-scripts"]
 description = "Unit tests of the benchmark record builder and the record comparison (scripts/bench-record.py, bench-regressions.py compare), and the crash harness's own tests (scripts/crash-harness.rs)"
 run = [
@@ -1407,6 +1411,18 @@ mkdir -p .artifacts/bench-data
 f=".artifacts/bench-data/shacl-$usage_people.nt"
 [ -f "$f" ] || python3 scripts/gen-data.py "$usage_people" > "$f"
 mbx run --release -p sparkles-shacl --example shacl-bench -- "$f" - 5
+SPARKLES_TASK
+'''
+
+[tasks."bench:jsonld"]
+description = "Throughput of the JSON-LD 1.1 algorithms on generated data, with a check that the time per node does not grow with the input"
+usage = '''
+arg "[nodes]" default="20000"
+arg "[rounds]" default="5"
+'''
+run = '''
+mbx sparkles-task -- bash -e <<'SPARKLES_TASK'
+mbx run --release -p sparkles-io --example jsonld_bench -- "$usage_nodes" "$usage_rounds"
 SPARKLES_TASK
 '''
 
