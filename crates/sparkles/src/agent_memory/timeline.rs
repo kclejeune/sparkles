@@ -26,16 +26,18 @@ use super::reader::{
 };
 use super::recall::{Fact, STATUS_TRIPLES, fact_statuses, mark_proposed, plain, time_char};
 use super::render::{Prefixes, Terms};
-use crate::access::contract::{
-    TemporalVerdict, ValidTimeSelection, evaluate_validity, parse_rfc3339_ms,
-};
+use crate::access::contract::{TemporalVerdict, ValidTimeSelection, evaluate_validity};
 use crate::error::{Budget, BudgetKind, Error};
 use crate::evidence::review::history::{RecordedClaim, RecordedClaims};
+use crate::sparql::value::Value as Sparql;
 use crate::task::Control;
-use oxrdf::{Literal, NamedNode, Term, Triple};
+use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sparkles_core::evidence::{BoundaryInput, ClaimKind, Polarity, ValidityInput};
+use sparkles_core::evidence::{
+    BoundaryInput, ClaimKind, NormalizationInput, Polarity, ValidityInput,
+};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// Rows that one lookup of the reifiers revising the listed facts reads at most. A lookup
@@ -43,7 +45,7 @@ use std::collections::HashMap;
 const ROWS: usize = 5000;
 /// Terms in one `VALUES` block.
 const CHUNK: usize = 200;
-/// Bytes of the objects that the claims kept so far may hold.
+/// Bytes that the claims kept so far may hold.
 const KEPT_BYTES: usize = 64 << 20;
 const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// Literals are cut to this many characters.
@@ -98,23 +100,46 @@ struct Entry {
     verdict: Option<TemporalVerdict>,
 }
 
-/// The time of an `xsd:dateTime` term, in Unix milliseconds.
-fn millis(t: Option<&Term>) -> Option<i64> {
-    match t {
-        Some(Term::Literal(l)) => parse_rfc3339_ms(l.value()),
-        _ => None,
+/// A place on the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Time {
+    /// no time, or one that names no instant
+    Unknown,
+    /// before every instant
+    Open,
+    /// The instant of an `xsd:dateTime` with a timezone, at the engine's full precision.
+    /// The query of [`facts`] ranks by the same value.
+    At(i128),
+}
+
+impl Time {
+    fn of(l: &Literal) -> Self {
+        if l.datatype().as_str() != XSD_DATE_TIME {
+            return Self::Unknown;
+        }
+        match Sparql::from_literal(l) {
+            Sparql::DateTime(d) if d.timezone_offset().is_some() => {
+                // the first 16 bytes are the instant, in units of 10⁻¹⁸ seconds
+                let bytes = d.to_be_bytes();
+                Self::At(i128::from_be_bytes(std::array::from_fn(|i| bytes[i])))
+            }
+            _ => Self::Unknown,
+        }
     }
 }
 
 impl Entry {
-    /// The entry's place in `order`, `None` when that time is not known.
-    fn key(&self, order: Order) -> Option<i64> {
+    /// The entry's place in `order`.
+    fn time(&self, order: Order) -> Time {
         match order {
-            Order::Recorded => millis(self.recorded.as_ref()),
-            Order::Valid => match &self.validity.as_ref()?.start {
-                BoundaryInput::Known { earliest, .. } => parse_rfc3339_ms(earliest.value()),
-                BoundaryInput::Unbounded { .. } => Some(i64::MIN),
-                BoundaryInput::Unknown { .. } => None,
+            Order::Recorded => match &self.recorded {
+                Some(Term::Literal(l)) => Time::of(l),
+                _ => Time::Unknown,
+            },
+            Order::Valid => match self.validity.as_ref().map(|v| &v.start) {
+                Some(BoundaryInput::Known { earliest, .. }) => Time::of(earliest),
+                Some(BoundaryInput::Unbounded { .. }) => Time::Open,
+                Some(BoundaryInput::Unknown { .. }) | None => Time::Unknown,
             },
         }
     }
@@ -200,24 +225,29 @@ fn boundary_json(b: &BoundaryInput, terms: &mut Terms) -> Value {
     }
 }
 
-/// The order the entries are listed in and cut by, the oldest first. Entries without a
-/// time in the chosen order come first, so that a cut keeps the newest ones.
-type Rank = (Option<i64>, Option<i64>, bool, [String; 4]);
+/// The order of two entries of one time: facts before claims, and claims by their names.
+/// Facts compare equal, since they keep the order that their query ranked them in.
+fn tie(a: &Entry, b: &Entry) -> Ordering {
+    a.claim.cmp(&b.claim).then_with(|| {
+        if !a.claim {
+            return Ordering::Equal;
+        }
+        a.record
+            .to_string()
+            .cmp(&b.record.to_string())
+            .then_with(|| a.graph.cmp(&b.graph))
+    })
+}
 
-impl Entry {
-    fn rank(&self, order: Order) -> Rank {
-        (
-            self.key(order),
-            self.key(Order::Recorded),
-            self.claim,
-            [
-                self.record.to_string(),
-                self.graph.as_str().to_string(),
-                self.p.as_str().to_string(),
-                self.o.to_string(),
-            ],
-        )
-    }
+/// Sort the entries as they are listed and cut, the oldest first. Entries without a time
+/// in `order` come first, so that a cut keeps the newest ones. The sort is stable.
+fn sort(entries: &mut Vec<Entry>, order: Order) {
+    let mut timed: Vec<((Time, Time), Entry)> = std::mem::take(entries)
+        .into_iter()
+        .map(|e| ((e.time(order), e.time(Order::Recorded)), e))
+        .collect();
+    timed.sort_by(|(s, a), (t, b)| s.cmp(t).then_with(|| tie(a, b)));
+    entries.extend(timed.into_iter().map(|(_, e)| e));
 }
 
 /// The newest `limit` of the entries given to it, holding twice as many at most.
@@ -230,21 +260,106 @@ struct Newest {
     cut: bool,
 }
 
-/// The bytes of an entry's terms that a writer can make long.
-fn weight(e: &Entry) -> usize {
-    let term = |t: &Term| match t {
+fn literal_bytes(l: &Literal) -> usize {
+    l.value().len()
+        + l.language()
+            .map_or_else(|| l.datatype().as_str().len(), str::len)
+}
+
+fn term_bytes(t: &Term) -> usize {
+    match t {
         Term::NamedNode(n) => n.as_str().len(),
         Term::BlankNode(b) => b.as_str().len(),
-        Term::Literal(l) => l.value().len(),
-        Term::Triple(_) => t.to_string().len(),
-    };
-    term(&e.s)
-        + term(&e.o)
-        + [&e.source, &e.by]
+        Term::Literal(l) => literal_bytes(l),
+        Term::Triple(t) => {
+            let subject = match &t.subject {
+                NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+            };
+            size_of::<Triple>() + subject + t.predicate.as_str().len() + term_bytes(&t.object)
+        }
+    }
+}
+
+fn boundary_bytes(b: &BoundaryInput) -> usize {
+    match b {
+        BoundaryInput::Known {
+            earliest,
+            latest,
+            precision,
+            source_value,
+        } => {
+            literal_bytes(earliest)
+                + literal_bytes(latest)
+                + precision.as_str().len()
+                + source_value.len()
+        }
+        BoundaryInput::Unknown { source_value } | BoundaryInput::Unbounded { source_value } => {
+            source_value.as_ref().map_or(0, String::len)
+        }
+    }
+}
+
+fn validity_bytes(v: &ValidityInput) -> usize {
+    let ValidityInput {
+        start,
+        end,
+        normalization:
+            NormalizationInput {
+                status: _,
+                method,
+                method_version,
+                calendar,
+                timezone_policy,
+                tzdb_version,
+                fold_choice: _,
+            },
+    } = v;
+    boundary_bytes(start)
+        + boundary_bytes(end)
+        + method.as_str().len()
+        + method_version.len()
+        + calendar.as_str().len()
+        + timezone_policy.as_ref().map_or(0, String::len)
+        + tzdb_version.as_ref().map_or(0, String::len)
+}
+
+/// The bytes that an entry holds. Every field is named, so that a new one is counted too.
+fn weight(e: &Entry) -> usize {
+    let Entry {
+        claim: _,
+        record,
+        s,
+        p,
+        o,
+        graph,
+        recorded,
+        ended,
+        state: _,
+        review: _,
+        replaced_by,
+        source,
+        by,
+        published,
+        kind: _,
+        polarity: _,
+        validity,
+        verdict: _,
+    } = e;
+    size_of::<Entry>()
+        + p.as_str().len()
+        + graph.as_str().len()
+        + [record, s, o].into_iter().map(term_bytes).sum::<usize>()
+        + [recorded, ended, source, by, published]
             .into_iter()
             .flatten()
-            .map(term)
+            .map(term_bytes)
             .sum::<usize>()
+        + replaced_by
+            .iter()
+            .map(|t| size_of::<Term>() + term_bytes(t))
+            .sum::<usize>()
+        + validity.as_ref().map_or(0, validity_bytes)
 }
 
 impl Newest {
@@ -275,8 +390,7 @@ impl Newest {
     }
 
     fn shrink(&mut self) {
-        let order = self.order;
-        self.kept.sort_by_cached_key(|e| e.rank(order));
+        sort(&mut self.kept, self.order);
         let over = self.kept.len().saturating_sub(self.limit);
         self.cut |= over > 0;
         self.kept.drain(..over);
@@ -442,7 +556,7 @@ pub fn entity_timeline<H: MemoryHost + ?Sized>(
         truncated |= cut;
         entries.extend(claims);
     }
-    entries.sort_by_cached_key(|e| e.rank(order));
+    sort(&mut entries, order);
     if entries.len() > limit {
         entries.drain(..entries.len() - limit);
         truncated = true;
@@ -480,7 +594,8 @@ struct Facts<'a> {
     limit: usize,
 }
 
-/// The newest recorded facts of agent memory: the reifiers with a recorded time.
+/// The newest recorded facts of agent memory, oldest first: the reifiers with a recorded
+/// time.
 ///
 /// One query groups the records and ranks them, so its bound applies to the ranked
 /// records. A time without a timezone names no instant and ranks as no time.
@@ -504,7 +619,7 @@ fn facts(r: &Reader, f: &Facts, truncated: &mut bool) -> Result<Vec<Entry>, Erro
         "SELECT ?r ?s ?p ?o ?g ?live ?ended (MAX(?instant) AS ?newest) (MAX(?at) AS ?recorded) \
          (MAX(?inv) AS ?gone) (MIN(?src) AS ?source) (MIN(?agent) AS ?by) \
          WHERE {{ {}{not_claims} }} GROUP BY ?r ?s ?p ?o ?g ?live ?ended \
-         ORDER BY DESC(?newest) DESC(?r) DESC(?g) DESC(?p) DESC(?o) LIMIT {}",
+         ORDER BY DESC(?newest) DESC(?r) DESC(?g) DESC(?s) DESC(?p) DESC(?o) LIMIT {}",
         r.quads(
             &format!(
                 "{} \
@@ -530,6 +645,7 @@ fn facts(r: &Reader, f: &Facts, truncated: &mut bool) -> Result<Vec<Entry>, Erro
         rows.truncate(f.limit);
         *truncated = true;
     }
+    rows.reverse();
     let yes = |t: &Option<Term>| matches!(t, Some(Term::Literal(l)) if l.value() == "true");
     let mut out: Vec<Entry> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -936,9 +1052,74 @@ mod tests {
         assert_eq!(entries[1]["source"], "<urn:doc:1>");
     }
 
+    /// A limit keeps the last entries of the whole timeline, for times closer together than
+    /// a millisecond and for equal times too.
     #[test]
-    fn a_buffer_keeps_the_newest_whatever_order_they_come_in() {
-        let entry = |i: i64| Entry {
+    fn a_limit_keeps_the_end_of_the_whole_timeline() {
+        let ds = Dataset::memory();
+        let mut data = String::new();
+        for (record, time, o) in [
+            ("urn:r:9", "2026-01-01T00:00:00Z", "1"),
+            ("urn:r:5", "2026-01-01T00:00:00.0009Z", "1"),
+            ("urn:r:8", "2026-01-01T00:00:00.0001Z", "1"),
+            (
+                "urn:r:1",
+                "2026-01-01T02:00:00.000900000000000001+02:00",
+                "1",
+            ),
+            ("urn:r:7", "2026-01-01T00:00:00.001Z", "1"),
+            ("urn:r:6", "2025-12-31T23:59:59.9999Z", "1"),
+            // equal instants, spelled in two ways, and names that extend each other
+            ("urn:r", "2026-02-01T00:00:00Z", "1"),
+            ("urn:r/x", "2026-02-01T00:00:00Z", "1"),
+            ("urn:r!x", "2026-02-01T01:00:00+01:00", "1"),
+            // one record of two facts, whose objects order by value and by text apart
+            ("urn:two", "2026-03-01T00:00:00Z", "10"),
+            ("urn:two", "2026-03-01T00:00:00Z", "9"),
+            ("urn:two", "2026-03-01T00:00:00Z", "09"),
+            // no instants
+            ("urn:none", "2027-01-01T00:00:00", "1"),
+            ("urn:none/x", "2027-01-01T00:00:00", "1"),
+        ] {
+            data.push_str(&format!(
+                "<{record}> <{RDF_REIFIES}> <<( <urn:ana> <urn:p> \"{o}\"^^<http://www.w3.org/2001/XMLSchema#integer> )>> ; \
+                 <{PROV}generatedAtTime> \"{time}\"^^<{XSD_DATE_TIME}> .\n"
+            ));
+        }
+        ds.update(&format!("INSERT DATA {{ GRAPH <urn:s> {{ {data} }} }}"))
+            .unwrap();
+        for order in ["recorded", "valid"] {
+            let all = run(&ds, json!({"entity": "urn:ana", "order": order})).unwrap();
+            let all = all["entries"].as_array().unwrap();
+            assert_eq!(all.len(), 14);
+            let at = |r: &str| all.iter().position(|e| e["record"] == r).unwrap();
+            let expected = [
+                "<urn:r:6>",
+                "<urn:r:9>",
+                "<urn:r:8>",
+                "<urn:r:5>",
+                "<urn:r:1>",
+            ];
+            assert!(expected.windows(2).all(|w| at(w[0]) < at(w[1])), "{all:#?}");
+            assert!(at("<urn:r:1>") < at("<urn:r:7>"), "{all:#?}");
+            for limit in 1..=all.len() {
+                let cut = run(
+                    &ds,
+                    json!({"entity": "urn:ana", "limit": limit, "order": order}),
+                )
+                .unwrap();
+                assert_eq!(
+                    cut["entries"].as_array().unwrap(),
+                    &all[all.len() - limit..],
+                    "{order} {limit}"
+                );
+                assert_eq!(cut["truncated"], limit < all.len());
+            }
+        }
+    }
+
+    fn claim(i: i64) -> Entry {
+        Entry {
             claim: true,
             record: iri(&format!("urn:c:{i}")).into(),
             s: iri("urn:s").into(),
@@ -963,11 +1144,130 @@ mod tests {
             polarity: None,
             validity: None,
             verdict: None,
+        }
+    }
+
+    /// Every part of a claim that a writer can make long counts toward the buffer.
+    #[test]
+    fn a_buffer_counts_every_long_part_of_a_claim() {
+        use sparkles_core::evidence::NormalizationStatus;
+        // many claims, none of them large alone, that share a long predicate
+        let long = iri(&format!("urn:{}", "p".repeat(256 << 10)));
+        let mut newest = Newest::new(500, Order::Recorded);
+        let refused = (0..300).find_map(|i| {
+            let mut e = claim(i);
+            e.p = long.clone();
+            newest.push(e).err()
+        });
+        assert!(
+            matches!(
+                refused,
+                Some(Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::Memory,
+                    ..
+                }))
+            ),
+            "{refused:?}"
+        );
+
+        const LONG: usize = 1 << 20;
+        let text = || "a".repeat(LONG);
+        let name = || iri(&format!("urn:{}", "a".repeat(LONG)));
+        let typed = || Literal::new_typed_literal("x", name());
+        let instant = || Literal::new_typed_literal("2026-01-01T00:00:00Z", iri(XSD_DATE_TIME));
+        let valid = |change: &dyn Fn(&mut ValidityInput)| {
+            let mut v = ValidityInput {
+                start: BoundaryInput::Unknown { source_value: None },
+                end: BoundaryInput::Unbounded { source_value: None },
+                normalization: NormalizationInput {
+                    status: NormalizationStatus::Normalized,
+                    method: iri("urn:m"),
+                    method_version: "1".into(),
+                    calendar: iri("urn:c"),
+                    timezone_policy: None,
+                    tzdb_version: None,
+                    fold_choice: None,
+                },
+            };
+            change(&mut v);
+            Some(v)
         };
+        let known = |earliest, latest, precision, source_value| BoundaryInput::Known {
+            earliest,
+            latest,
+            precision,
+            source_value,
+        };
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut Entry));
+        let changes: [Change<'_>; 24] = [
+            ("record", &|e| e.record = name().into()),
+            ("s", &|e| e.s = name().into()),
+            ("p", &|e| e.p = name()),
+            ("o", &|e| e.o = name().into()),
+            ("graph", &|e| e.graph = name()),
+            ("value", &|e| {
+                e.o = Literal::new_simple_literal(text()).into()
+            }),
+            ("datatype", &|e| e.o = typed().into()),
+            ("language", &|e| {
+                e.o = Literal::new_language_tagged_literal_unchecked("x", text()).into()
+            }),
+            ("triple", &|e| {
+                e.o = Triple::new(iri("urn:s"), iri("urn:p"), typed()).into()
+            }),
+            ("recorded", &|e| e.recorded = Some(typed().into())),
+            ("ended", &|e| e.ended = Some(typed().into())),
+            ("published", &|e| e.published = Some(typed().into())),
+            ("source", &|e| e.source = Some(name().into())),
+            ("by", &|e| e.by = Some(name().into())),
+            ("replaced by", &|e| e.replaced_by = vec![name().into()]),
+            ("earliest", &|e| {
+                e.validity =
+                    valid(&|v| v.start = known(typed(), instant(), iri("urn:i"), String::new()))
+            }),
+            ("latest", &|e| {
+                e.validity =
+                    valid(&|v| v.start = known(instant(), typed(), iri("urn:i"), String::new()))
+            }),
+            ("precision", &|e| {
+                e.validity = valid(&|v| v.end = known(instant(), instant(), name(), String::new()))
+            }),
+            ("source value", &|e| {
+                e.validity = valid(&|v| {
+                    v.end = BoundaryInput::Unknown {
+                        source_value: Some(text()),
+                    }
+                })
+            }),
+            ("method", &|e| {
+                e.validity = valid(&|v| v.normalization.method = name())
+            }),
+            ("method version", &|e| {
+                e.validity = valid(&|v| v.normalization.method_version = text())
+            }),
+            ("calendar", &|e| {
+                e.validity = valid(&|v| v.normalization.calendar = name())
+            }),
+            ("timezone policy", &|e| {
+                e.validity = valid(&|v| v.normalization.timezone_policy = Some(text()))
+            }),
+            ("tzdb version", &|e| {
+                e.validity = valid(&|v| v.normalization.tzdb_version = Some(text()))
+            }),
+        ];
+        for (part, change) in changes {
+            let mut e = claim(1);
+            change(&mut e);
+            assert!(weight(&e) >= LONG, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_keeps_the_newest_whatever_order_they_come_in() {
         for step in [1, 7, 59] {
             let mut newest = Newest::new(2, Order::Recorded);
             for i in 0..60 {
-                newest.push(entry(i * step % 60)).unwrap();
+                newest.push(claim(i * step % 60)).unwrap();
                 assert!(newest.kept.len() < 4);
             }
             let (kept, cut) = newest.finish();
@@ -976,7 +1276,7 @@ mod tests {
             assert!(cut);
         }
         let mut large = Newest::new(2, Order::Recorded);
-        let mut e = entry(1);
+        let mut e = claim(1);
         e.o = Literal::new_simple_literal("a".repeat(KEPT_BYTES + 1)).into();
         assert!(matches!(large.push(e), Err(Error::BudgetExceeded(_))));
     }
