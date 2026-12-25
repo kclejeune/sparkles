@@ -2224,17 +2224,27 @@ fn brief_request(env: &Env, conn: &Conn, b: &BriefArgs) -> Result<Value, CmdErro
 
 fn brief(env: &Env, b: BriefArgs) -> Result<i32, CmdError> {
     // refuse before any request to overwrite a file without the marker
-    if let Some(w) = &b.write
-        && let Ok(t) = std::fs::read_to_string(w)
-        && !sparkles_memory_import::is_generated(&t)
-    {
-        return Err(CmdError::error(
-            "not-generated",
-            format!(
-                "{}: the file does not start with the generated marker; it is not overwritten",
-                w.display()
-            ),
-        ));
+    if let Some(w) = &b.write {
+        match std::fs::read(w) {
+            Ok(t) if !sparkles_memory_import::is_generated(&String::from_utf8_lossy(&t)) => {
+                return Err(CmdError::error(
+                    "not-generated",
+                    format!(
+                        "{}: the file does not start with the generated marker; it is not overwritten",
+                        w.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // it may hold anything
+            Err(e) => {
+                return Err(CmdError::error(
+                    "io",
+                    format!("reading {}: {e}", w.display()),
+                ));
+            }
+        }
     }
     let conn = env.connect()?;
     let a = brief_request(env, &conn, &b)?;

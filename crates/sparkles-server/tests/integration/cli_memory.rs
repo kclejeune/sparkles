@@ -1636,6 +1636,20 @@ fn memory_import_sync_and_brief() {
     let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(e["code"], "not-generated");
 
+    // a file that is not UTF-8 has no marker either
+    let latin1 = b"caf\xe9 notes\n";
+    std::fs::write(&out, latin1).unwrap();
+    let refused = mem(
+        &f,
+        &s,
+        "ana",
+        &["brief", "--project", p, "--write", o, "--json"],
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), latin1);
+    assert_eq!(refused.status.code(), Some(1));
+    let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(e["code"], "not-generated");
+
     // A74: a hook for a file that is neither memory nor instructions sends no request
     let post = |file: &Path, server: &str| {
         let mut c = f
