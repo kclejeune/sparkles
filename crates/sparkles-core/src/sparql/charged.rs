@@ -62,11 +62,10 @@
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Charge, OwnedCharge, RetainedCharge};
-use rustc_hash::FxBuildHasher;
-use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::ops::Deref;
 
-/// Hash tables keyed by a single term ID keep the full word for equality.
+/// Hash tables keyed by term IDs keep the full words for equality.
 /// Format 6 grid labels have many trailing zeros. FxHash multiplies the word
 /// and rotates it left by 26 on 64-bit hosts, so a shift of 38 or more leaves
 /// all seven hashbrown tag bits zero. Fold high bits down before multiplying.
@@ -634,13 +633,42 @@ impl Rows {
         Storage::heap_bytes(&self.ids)
     }
 
-    /// The hash of a row of `width` IDs.
+    /// The hash of a row of IDs. Every row of a set has the set's width, so the hash
+    /// leaves the length out. [`IdHasher`] folds each ID, which keeps the table's tags
+    /// apart when every column holds Format 6 grid labels.
     #[inline]
     pub(super) fn hash(key: &[Id]) -> u64 {
-        match key {
-            [id] => IdBuildHasher::default().hash_one(id),
-            _ => FxBuildHasher.hash_one(key),
+        let mut hasher = IdHasher::default();
+        for id in key {
+            hasher.write_u64(id.0);
         }
+        hasher.finish()
+    }
+
+    /// Give the table room for `more` rows in a new allocation, with the old one live
+    /// until every row has moved. The rows are read in the arena's order. Hashbrown's own
+    /// growth reads them in the table's order, which misses the cache on each row of a
+    /// large set. A failed allocation leaves the table as it was.
+    fn regrow(&mut self, more: usize) -> std::result::Result<(), ()> {
+        // The room hashbrown asks for when it grows a table without removed entries, and
+        // the one [`table_growth`] bounds.
+        let len = self.table.len();
+        let room = len
+            .checked_add(more)
+            .ok_or(())?
+            .max(self.table.capacity().saturating_add(1));
+        let mut table = hashbrown::HashTable::new();
+        table
+            .try_reserve(room, |_| unreachable!("an empty table moves no entry"))
+            .map_err(|_| ())?;
+        for (number, row) in (0u32..).zip(self.ids.chunks_exact(self.width)) {
+            table.insert_unique(Self::hash(row), number, |_| {
+                unreachable!("the new table has room for every row")
+            });
+        }
+        debug_assert_eq!(table.len(), len, "the arena holds one row for each entry");
+        self.table = table;
+        Ok(())
     }
 
     /// Whether the set holds `key`, whose hash is `hash`.
@@ -796,17 +824,11 @@ impl<A: Account> Charged<Rows, A> {
             let (admit, bound) = this.value.admit(&growth, ids);
             let table = growth.table.is_some();
             this.grow(admit, bound, |v: &mut Rows| {
-                let Rows {
-                    table: t,
-                    ids: arena,
-                    width,
-                } = v;
                 if table {
-                    t.try_reserve(more, |&r| row_hash(arena, *width, r))
-                        .map_err(|_| ())?;
+                    v.regrow(more)?;
                 }
                 if let Some(to) = ids {
-                    arena.try_reserve_exact(to - arena.len()).map_err(|_| ())?;
+                    v.ids.try_reserve_exact(to - v.ids.len()).map_err(|_| ())?;
                 }
                 Ok::<(), ()>(())
             })
@@ -840,6 +862,38 @@ impl<A: Account> Charged<Rows, A> {
         ids.extend_from_slice(key);
         table.insert_unique(hash, number, |&r| row_hash(ids, width, r));
         true
+    }
+
+    /// [`Self::insert_reserved`] for a set of rows of two IDs, whose key is an array. The
+    /// width is known where this is compiled, and one probe both looks the row up and
+    /// finds its place.
+    #[inline]
+    pub(super) fn insert_pair_reserved(&mut self, key: [Id; 2]) -> bool {
+        let Rows { table, ids, width } = &mut self.value;
+        // Checks in release builds too, as for `insert_reserved`. The probe below would
+        // grow a full table, so the room is checked before it.
+        assert_eq!(*width, 2, "a row of another width");
+        assert!(
+            table.len() < table.capacity() && ids.capacity() - ids.len() >= 2,
+            "an insert without room"
+        );
+        let number = u32::try_from(table.len()).expect("a set of fewer than 2^32 rows");
+        let slot = table.entry(
+            Rows::hash(&key),
+            |&r| {
+                let at = r as usize * 2;
+                ids[at..at + 2] == key
+            },
+            |_| unreachable!("the table has room"),
+        );
+        match slot {
+            hashbrown::hash_table::Entry::Occupied(_) => false,
+            hashbrown::hash_table::Entry::Vacant(slot) => {
+                slot.insert(number);
+                ids.extend_from_slice(&key);
+                true
+            }
+        }
     }
 
     /// Drop the rows and keep the allocations.
@@ -1176,6 +1230,56 @@ mod tests {
         }
     }
 
+    /// Rows of several grid labels spread over the tags and over the buckets' low bits.
+    /// A hash of the unfolded words gives every row one tag from a shift of 38.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn format6_rows_distribute_table_tags() {
+        for shift in [0, 38, 42, 47] {
+            for width in [2, 3] {
+                let (mut tags, mut low) = ([false; 128], [false; 128]);
+                for n in 1..=4096u64 {
+                    let row: Vec<Id> = (0..width)
+                        .map(|c| Id::new(crate::id::Tag::Vocab, ((n * (c + 7)) % 4099) << shift))
+                        .collect();
+                    let hash = Rows::hash(&row);
+                    tags[(hash >> 57) as usize] = true;
+                    low[(hash & 127) as usize] = true;
+                }
+                for (bits, name) in [(tags, "tags"), (low, "buckets")] {
+                    let used = bits.into_iter().filter(|b| *b).count();
+                    assert!(used > 100, "shift {shift} width {width}: {used} {name}");
+                }
+            }
+        }
+    }
+
+    /// The two-column insert keeps what the general one keeps, across growths that
+    /// rebuild the table from the arena, and each finds the rows the other added.
+    #[test]
+    fn pairs_insert_as_rows_do_across_growths() {
+        let ctx = context(1 << 24);
+        let mut pairs = Charged::rows(2, ctx.retained_charge(0).unwrap()).unwrap();
+        let mut rows = Charged::rows(2, ctx.retained_charge(0).unwrap()).unwrap();
+        let key = |i: i64| [ids(&[i % 701])[0], ids(&[i % 13])[0]];
+        for batch in 0..40 {
+            pairs.reserve(500).unwrap();
+            rows.reserve(500).unwrap();
+            assert_eq!(pairs.bytes(), rows.bytes());
+            for i in batch * 500..(batch + 1) * 500 {
+                let key = key(i * 7);
+                let new = rows.insert_reserved(&key, Rows::hash(&key));
+                assert_eq!(pairs.insert_pair_reserved(key), new);
+            }
+        }
+        assert_eq!(pairs.len(), 701 * 13);
+        assert_eq!(pairs.ids, rows.ids);
+        for (number, row) in rows.ids.chunks(2).enumerate() {
+            assert_eq!(pairs.slot(row, Rows::hash(row)), Some(number as u32));
+            assert_eq!(rows.slot(row, Rows::hash(row)), Some(number as u32));
+        }
+    }
+
     #[test]
     fn one_column_slots_keep_insertion_order_across_rehashes() {
         let ctx = context(1 << 20);
@@ -1261,6 +1365,10 @@ mod tests {
                 || r.insert_reserved(&row, Rows::hash(&row))
             ))
             .is_err()
+        );
+        assert_eq!((r.len(), r.arena_len(), r.bytes()), (0, 0, 0));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| r.insert_pair_reserved([row[0], row[1]]))).is_err()
         );
         assert_eq!((r.len(), r.arena_len(), r.bytes()), (0, 0, 0));
         r.reserve(1).unwrap();

@@ -96,6 +96,10 @@ pub(super) struct Distinct {
 const PARTITIONS: usize = 16;
 /// The least set a pass keeps before it stops growing.
 const MIN_PASS_BYTES: u64 = 256 << 10;
+/// The longest run of a segmented DISTINCT that is compared row by row, without the set.
+const SHORT_RUN: usize = 16;
+/// The room above which a set that a run left mostly empty is freed at the next run.
+const FREE_ABOVE: usize = 1024;
 
 /// Whether duplicates are adjacent and whether spill may reorder the rows.
 pub(super) fn order_mode(
@@ -396,8 +400,26 @@ impl Distinct {
                 _ => false,
             };
             if !same_run {
-                self.restart()?;
                 self.run = Some(id);
+                // A short run that starts and ends in this batch needs no set, since every
+                // copy of its rows is here. The set keeps the rows of an earlier run until
+                // a run that uses it restarts it. Different IDs can tie in a value order,
+                // so there the next ID does not end the run. A set large enough for
+                // `restart` to free takes the ordinary path, which returns its charge.
+                if end < len
+                    && end - start <= SHORT_RUN
+                    && !self.value_segment
+                    && self.capacity() <= FREE_ABOVE
+                {
+                    // the rows at which `insert` checks
+                    if start.next_multiple_of(1024) < end {
+                        ctx.check()?;
+                    }
+                    output = short_run(&mut buffer.table.cols, width, start..end, output);
+                    start = end;
+                    continue;
+                }
+                self.restart()?;
             }
             // A query without spill never freezes the set.
             let fits = self.reserve(ctx, width, end - start)?;
@@ -408,14 +430,23 @@ impl Distinct {
         Ok(output)
     }
 
+    /// The rows the set has room for.
+    fn capacity(&self) -> usize {
+        match &self.seen {
+            None => 0,
+            Some(Seen::One(ids)) => ids.capacity(),
+            Some(Seen::Many(set)) => set.capacity(),
+        }
+    }
+
     /// Empty the set for the next run of a segmented DISTINCT. A table whose capacity a
     /// long run left far larger than what it holds is freed, so that many short runs
     /// after a long one do not each clear its whole capacity.
     fn restart(&mut self) -> Result<()> {
         let oversized = match &self.seen {
             None => return Ok(()),
-            Some(Seen::One(ids)) => ids.capacity() > 1024 && ids.len() * 8 < ids.capacity(),
-            Some(Seen::Many(set)) => set.capacity() > 1024 && set.len() * 8 < set.capacity(),
+            Some(Seen::One(ids)) => ids.capacity() > FREE_ABOVE && ids.len() * 8 < ids.capacity(),
+            Some(Seen::Many(set)) => set.capacity() > FREE_ABOVE && set.len() * 8 < set.capacity(),
         };
         if oversized {
             self.seen = None;
@@ -511,6 +542,26 @@ impl Distinct {
                         column[output] = id;
                         output += 1;
                     }
+                }
+            }
+            Seen::Many(set) if width == 2 => {
+                let (keys, rest) = buffer.table.cols.split_at_mut(2);
+                let [first, second] = keys else {
+                    unreachable!("two key columns")
+                };
+                for row in range {
+                    if row.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let key = [first[row], second[row]];
+                    if !set.insert_pair_reserved(key) {
+                        continue;
+                    }
+                    [first[output], second[output]] = key;
+                    for column in &mut *rest {
+                        column[output] = column[row];
+                    }
+                    output += 1;
                 }
             }
             Seen::Many(set) => {
@@ -646,6 +697,28 @@ impl Distinct {
         self.last = Some(last);
         buffer.reconcile()
     }
+}
+
+/// Deduplicate the rows `range`, which hold every copy of each other, on their first
+/// `width` columns by comparing each with the rows kept so far. The kept rows move to the
+/// front from row `output` on. Returns the number of rows at the front after them.
+fn short_run(
+    cols: &mut [Vec<Id>],
+    width: usize,
+    range: std::ops::Range<usize>,
+    mut output: usize,
+) -> usize {
+    let first = output;
+    for row in range {
+        if (first..output).any(|kept| rows_eq(&cols[..width], kept, row)) {
+            continue;
+        }
+        for column in &mut *cols {
+            column[output] = column[row];
+        }
+        output += 1;
+    }
+    output
 }
 
 /// Only an order-insensitive consumer may interleave the branches. Check
@@ -1200,5 +1273,105 @@ mod tests {
         assert!(!froze, "the pair fits at the second batch");
         let (froze, _, _) = batches(1, 7168, 180_000, 3);
         assert!(!froze, "the table fits at the second batch");
+    }
+
+    /// Runs of every length around [`SHORT_RUN`], split at every kind of batch boundary,
+    /// keep the first occurrence of each row in the input's order, for every key width
+    /// and segment column, and charge only the set.
+    #[test]
+    fn segmented_runs_keep_first_occurrences_across_batches() {
+        let store = Store::in_memory(StoreOptions::default());
+        for width in 1..=3usize {
+            for segment in 0..width {
+                for batch in [1, 7, 16, 17, 64, 1000] {
+                    let mut ctx = Ctx::new(store.snapshot());
+                    for name in ["a", "b", "c"] {
+                        ctx.var(name);
+                    }
+                    ctx.enable_cursor_accounting().unwrap();
+                    let ctx = Arc::new(ctx);
+                    ctx.attach_owner();
+                    let baseline = ctx.live_bytes();
+                    let vars: Vec<VarId> = (0..width as VarId).collect();
+                    // `segment` is ordered. The other columns repeat within a run, and
+                    // their values repeat in other runs.
+                    let mut rows: Vec<Vec<Id>> = Vec::new();
+                    let lengths = [1, 2, 15, 16, 17, 40, 3, 1, 1, 90, 5, 16, 1];
+                    for (run, &len) in lengths.iter().cycle().take(40).enumerate() {
+                        for i in 0..len {
+                            let row = (0..width).map(|c| {
+                                let value = if c == segment { run } else { i * (c + 3) % 11 };
+                                Id::from_i64(value as i64).unwrap()
+                            });
+                            rows.push(row.collect());
+                        }
+                    }
+                    let mut distinct =
+                        Distinct::new(&ctx, &vars, &[vars[segment]], false, false).unwrap();
+                    // One column that is ordered has its equal rows adjacent.
+                    assert_eq!(distinct.adjacent, width == 1);
+                    let base = ctx.live_bytes();
+                    let mut output = Vec::new();
+                    for chunk in rows.chunks(batch) {
+                        let mut buffer = Buffer::new(&ctx, &vars, chunk.len()).unwrap();
+                        for row in chunk {
+                            buffer.table.push_row(row);
+                        }
+                        distinct.apply(&ctx, &mut buffer).unwrap();
+                        for row in 0..buffer.table.len {
+                            output
+                                .push(buffer.table.cols.iter().map(|c| c[row]).collect::<Vec<_>>());
+                        }
+                        drop(buffer);
+                        let held = match &distinct.seen {
+                            None => 0,
+                            Some(Seen::One(ids)) => ids.bytes(),
+                            Some(Seen::Many(set)) => set.bytes(),
+                        };
+                        assert_eq!(ctx.live_bytes(), base + held);
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    rows.retain(|row| seen.insert(row.clone()));
+                    assert_eq!(
+                        output, rows,
+                        "width {width} segment {segment} batch {batch}"
+                    );
+                    drop(distinct);
+                    assert_eq!(ctx.live_bytes(), baseline);
+                }
+            }
+        }
+    }
+
+    /// A set that a long run grew is freed at the second run after it, although short
+    /// runs do not use the set.
+    #[test]
+    fn short_runs_free_the_set_of_a_long_run() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.var("a");
+        ctx.var("b");
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let mut distinct = Distinct::new(&ctx, &[0, 1], &[0], false, false).unwrap();
+        let mut apply = |rows: &[(i64, i64)]| {
+            let mut buffer = Buffer::new(&ctx, &[0, 1], rows.len()).unwrap();
+            for &(a, b) in rows {
+                buffer
+                    .table
+                    .push_row(&[Id::from_i64(a).unwrap(), Id::from_i64(b).unwrap()]);
+            }
+            distinct.apply(&ctx, &mut buffer).unwrap();
+            (buffer.table.len, distinct.capacity())
+        };
+        let long: Vec<_> = (0..4000).map(|b| (0, b)).collect();
+        let (len, capacity) = apply(&long);
+        assert_eq!(len, 4000);
+        assert!(capacity > FREE_ABOVE);
+        // The first short run empties the full set and the second frees it.
+        let (len, capacity) = apply(&[(1, 1), (2, 1), (2, 1), (3, 1), (4, 1)]);
+        assert_eq!(len, 4);
+        assert!(capacity <= FREE_ABOVE, "{capacity} rows of room");
     }
 }
