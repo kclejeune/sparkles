@@ -4689,13 +4689,16 @@ results are those of that commit.
 Hovering a commit shows who made it and what it changed. The arrow keys move between
 commits when the chart has the focus, and **Table** lists the same values as rows. A `▲`
 marks a commit that introduced more than 10 results, or more than a tenth of the results
-after it. The five latest of these are listed under the chart.
+after it. A new validation configuration adds its own row, which has no `▲` because no
+commit introduced the difference. The five latest of these are listed under the chart.
 
 The table below the chart groups the current results by shape, constraint and path and
 names the commits that introduced them. **diff** opens the History panel with that commit's
-changes. A shape opens into its results, whose focus nodes link to Explore. Results that
+changes. Results found after commits that were not validated name the range they came from,
+such as *after commit 4, by commit 7*, and have no **diff**. A shape opens into its results, whose focus nodes link to Explore. Results that
 were there before the record are counted as older, and **Find** searches the readable
-commits for the ones that introduced them. **Backfill** validates past commits, all of them
+commits for the ones that introduced them. A state with more results than the record follows shows its totals only, or its
+groups without introducing commits. **Backfill** validates past commits, all of them
 or one in 10 or 100, and adds them to the chart. It needs admin rights on the dataset. The
 form that sets up a guard offers the same with **Validate past commits after saving**.
 
@@ -4714,7 +4717,8 @@ to 500 nodes with one in flight, so its cost follows the picture and not the dat
 validates the first 1,500 drawn nodes. With the guard as its source and the graph at the
 head, the overlay reads the nodes' results from the guard's
 [data quality history](API.md#data-quality-history) and validates nothing. It validates the
-nodes when the history does not have the head.
+nodes when the history does not have the head, or has only one of several results that it
+does not tell apart.
 
 While the lens is on, the **Shapes** picker under the menu's channels chooses where the
 shapes come from. The write-time guard is the default, and a ShEx guard validates with

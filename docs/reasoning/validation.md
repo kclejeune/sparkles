@@ -122,7 +122,8 @@ Each guard also records the results that every validated commit introduced and r
 [Quality card](../USAGE.md#the-quality-card) of the dataset page draws the counts over the
 commits and names the commits that introduced the current results. A backfill validates
 past commits, and a search finds the introducing commit of a result older than the record.
-Setting `record` to `false` in the configuration keeps no history.
+A result found after commits that were not validated names the last commit observed without
+it. Setting `record` to `false` in the configuration removes the history and keeps none.
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 

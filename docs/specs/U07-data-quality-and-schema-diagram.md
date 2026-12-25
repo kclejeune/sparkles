@@ -570,26 +570,34 @@ measurement. `record: false` avoids the cost.
    neither read nor overwritten, and the guard then records nothing.
 4. **Commits outside the guard's graphs** have no entry. The next entry or a compaction
    notes the last commit the state holds for.
+   A result found after commits that were not observed keeps the last observed commit
+   beside its introducing one, and the routes then give `after` and `exact: false`.
 5. **Changed details.** A ShEx association can stay nonconformant with another failure. Its
    key and introducing commit stay the same, and an update line replaces its details, so
    the overlay shows the current failure.
 6. **Anonymous shapes.** A blank node label differs between parses, so the key
    leaves the label of an anonymous source shape or constraint out. The shape with the
-   target, the component and the path stand for it. Two anonymous shapes that these do not
-   tell apart share keys, and a key carries the number of its results.
+   target, the component, the path and the severity stand for it. Two anonymous shapes that
+   these do not tell apart share keys, and a key carries the number of its results. The
+   overlay validates the nodes when a key stands for more than one result, because their
+   messages can differ.
 7. **Trimming.** The record keeps the last 10,000 commits and is rewritten when it passes
-   20,000 lines or 32 MiB. It does not follow the retention window, because entries are
+   20,000 lines or 32 MiB. A rewrite for size can keep fewer, since it drops the older
+   half of the entries when the 10,000 commits do not fit. It does not follow the retention window, because entries are
    useful after their commits can no longer be read.
 8. **Clones start a new record.** §3.1 copied the file into clones, but a clone's commit
    numbers start again and the copied ones would name other commits. Backups and
    persistent branches copy it. A build without this feature refuses to restore a backup
-   that holds the new files, and refuses a configuration with `record: false`.
+   that holds the new files, and refuses a configuration with `record: false`. A branch
+   takes the record and the backfill only up to the commit it starts from.
 9. **Restricted callers** are refused on every route, also when they can read the guard's
    data graphs, as `/{ds}/shacl` refuses them.
 10. **`keys=true`** limits a page to 1,000 entries, since each can hold 2,000 keys.
 11. **A backfill never crosses into the record.** It ends before the first recorded commit.
     When it reaches the commit directly before it, results of the record's first state get
-    their introducing commits from the backfill.
+    their introducing commits from the backfill. It validates with the shapes of the time it
+    runs and is dropped when the configuration or the shapes were replaced meanwhile. A
+    record that began under earlier shapes compares with a backfill of the current ones.
 12. **Followers.** A replication follower does not validate the commits it applies, so it
     records nothing. Its card is empty, and a backfill is forwarded to the primary.
 13. **The slider's cursor.** The dataset page has no time slider. It reads past states with
@@ -605,7 +613,8 @@ because the record needs the results of the head and not only their counts.
 **Data-quality history follow-ups (item 1767).** Measure the write-path cost of recording
 under strict and grandfather baselines on an Intel host with small and large result sets.
 Record on replication followers, carry the record into clones with their renumbered
-commits, and read the history through the Python, Node.js and JVM bindings, which now reach
+commits, refuse or mark a backfill whose shapes differ from those the record began with,
+and read the history through the Python, Node.js and JVM bindings, which now reach
 it through the HTTP routes only.
 
 ### Phase 4 (2026-10-23)

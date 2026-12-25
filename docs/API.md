@@ -856,7 +856,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run or an archive export, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -11845,17 +11845,22 @@ guard, and SHACL is the default. A dataset without a record answers `404` with t
 graph the guard reads has none, because its results are those of the commit before. A
 commit written with `validate=false` is a gap, and the next validated commit is compared
 with the last recorded state across it. A result is identified by its focus node, path,
-value, source shape, component and constraint under SHACL, and by its node and shape under
-ShEx. An anonymous property shape is identified by the shape with the target that it belongs to,
+value, source shape, component, constraint and severity under SHACL, and by its node and
+shape under ShEx. An anonymous property shape is identified by the shape with the target that it belongs to,
 its component and its path, so its results keep their identity across restarts. The
-`shape` of a group is empty when that shape is anonymous too. The first validated state is the start of the record, and its
+`shape` of a group is empty when that shape is anonymous too. Results of anonymous shapes
+that these parts do not tell apart share a key, and the `count` of a listed result says how
+many there are. Their messages can differ, and `result` is one of them. The first validated state is the start of the record, and its
 results are *older than the record*.
 
 A changed data graph, shapes text or shape map starts a new comparison. Its entry has
-`reconfigured: true` and counts the results that the change introduced or resolved. A
-change of the mode, threshold or baseline keeps the record as it is.
+`reconfigured: true` and counts the results that differ from those of the configuration
+before. When the commit already has an entry, both are listed, in the order they were
+recorded. A change of the mode, threshold or baseline keeps the record as it is.
 
-`"record": false` in the configuration keeps no record and removes the one there is.
+`"record": false` in the configuration keeps no record and removes the files of the one
+there is, also for one guard of combined validation. Turning the record on again starts a
+new one.
 
 **Timeline.** `from` and `to` take commit numbers or `at` selectors. `limit` is 500 by
 default and 10,000 at most, the latest entries of the range are returned, and
@@ -11876,16 +11881,22 @@ resolved results themselves, for at most 1,000 entries of up to 1,000 results ea
                 "introducedByGroup": [{ "group": 0, "count": 3 }], "truncated": false }] }
 ```
 
-`firstCommit` is the first recorded or backfilled commit, and `recordedFrom` is where the
-record of the validated writes begins.
+`firstCommit` is the first recorded or backfilled commit, whatever the range, and
+`recordedFrom` is where the record of the validated writes begins. A `to` beyond the head
+of the branch ends at the head.
 
 A `group` is a position in `groups`. `base` names the commit an entry is compared with
-when that is not the one before. `gap` is `bypassed` or `unrecorded`. `introducedCount`
+when that is not the one before. `after` names the last commit observed before an entry
+when commits between them were not, so the introduced results come from one of the commits
+after it, up to the entry's own. `gap` is `bypassed` or `unrecorded`. `introducedCount`
 and `resolvedCount` are `null` when they are not known.
 
 **Results.** Without parameters the route gives the groups of the head, each with up to
 100 introducing commits in `introducedIn` and the results older than the record in
-`older`. `at` reads another recorded commit. A `shape`, `component` or `path` lists the
+`older`. A member of `introducedIn` has `after` when the commits between `after` and
+`commit` were not observed, and a listed result has `introducedAfter` in the same case. A
+commit is known to have introduced a result only without them. A state with
+`truncated: true` has its counts by severity, and its groups when they are known. `at` reads another recorded commit. A `shape`, `component` or `path` lists the
 results of the matching groups, 100 by default. `focus`, repeated up to 1,000 times, lists
 the results of those nodes and takes the same terms as `target` of
 [SHACL validation](#shacl-validation). `limit` is 10,000 at most. A listed result has its
@@ -11898,13 +11909,18 @@ takes every readable commit before the first recorded one. Each commit is valida
 with the current configuration, oldest first, in a task that reports its progress and can
 be cancelled. `every: N` validates the last commit and every N-th readable one before it. The new
 entries have `backfilled: true` and replace those of an earlier backfill when the task
-finishes. A `409` with the code `nothing-to-backfill` means that no earlier commit can be
-read.
+finishes. The commits that `every` passes over stay unobserved, so results first found
+after them have an `after`. The task reads the configuration and its shapes once, and it
+fails without a change to the record when either was replaced before it finishes. Its
+detail names the first and last validated commits in `from` and `to` and their number in
+`validated`. A `409` with the code `nothing-to-backfill` means that no earlier commit can
+be read.
 
 **Introducing commits.** The body names up to 100 `keys`, or one `group` whose older results
 are searched for, the first 100 of them. The search validates only the focus nodes of
 those results at readable commits, halving the range each time, and falls back to a scan
-when a result came and went. It answers within the request for up to 10 validations and
+when a result came and went. A result whose commit the record names is not searched for,
+and it has `exact: false` when the record has an `after` for it. The search answers within the request for up to 10 validations and
 continues as a task beyond that. Each result has a `commit`, and `exact: true` when that
 commit introduced it. With `exact: false` the result was introduced after the commit
 `after` and no later than `commit`, or before the first readable commit when `after` is
@@ -11915,15 +11931,25 @@ directory, `validation-log-shacl.jsonl` or `validation-log-shex.jsonl`, with the
 a backfill in `validation-backfill-shacl.jsonl` or `validation-backfill-shex.jsonl`. Each
 line is written after its commit is durable and is not synced. A crash can therefore lose
 the last lines, and the next validated write is then validated in full and compared with
-the last recorded state. A record in a format the server does not know is left alone, and
-nothing is recorded.
+the last recorded state. When either file of a language is in a format the server does not
+know, both are left alone and nothing is recorded. A restore refuses a backup with such a
+file before it publishes the dataset.
 
-The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB.
-Beyond either limit an entry has its counts and groups with `truncated: true`, and the
-results are not followed one by one. An entry lists the 200 largest groups. The record
-keeps the last 10,000 commits and is rewritten when it passes 20,000 lines or 32 MiB.
-Backups and persistent branches include the record. A clone starts a new one, because its
-commit numbers start again. A replication follower records nothing.
+The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB,
+which counts equal results and the text of the focus nodes. A write is measured against
+both limits before it is recorded. Beyond either limit an entry has its counts and groups
+with `truncated: true`, and the results are not followed one by one. An entry lists the 200
+largest groups. The record keeps the last 10,000 commits and is rewritten when it passes
+20,000 lines. It is also rewritten past 32 MiB, and then keeps the newer half of its
+entries when the 10,000 commits do not fit.
+
+A request replays the record within `timeout`, and what it holds counts against
+`--query-memory-mb`. The groups, entries and results of an answer count against
+`--max-result-bytes`.
+
+Backups include the record. A persistent branch takes the part up to the commit it starts
+from and never reports a later commit of its upstream. A clone starts a new record, because
+its commit numbers start again. A replication follower records nothing.
 
 ## SHACL validation
 
