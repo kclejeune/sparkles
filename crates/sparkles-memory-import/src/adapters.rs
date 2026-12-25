@@ -68,6 +68,9 @@ impl Roots {
         }
     }
 
+    /// The transcripts read in each directory for the one a project's `cwd` names.
+    const MAX_TRANSCRIPTS: usize = 50;
+
     /// Claude Code's directory for a project: the path with every character other than a
     /// letter or a digit turned into `-`. The name is computed from the path and never
     /// decoded. When no such directory exists, a transcript whose `cwd` is the project
@@ -77,7 +80,8 @@ impl Roots {
     }
 
     /// [`Self::claude_project_dir`], and whether the search read every directory it
-    /// looked in. A directory it could not read may hold the project's, so a search that
+    /// looked in. A directory it could not read, or that holds more transcripts than the
+    /// search reads, may be the project's, so a search that
     /// found none without reading everything does not show that the project has none.
     pub fn find_claude_project_dir(&self, p: &Project) -> (Option<PathBuf>, bool) {
         let projects = self.claude.join("projects");
@@ -116,7 +120,8 @@ impl Roots {
                     continue;
                 }
             };
-            for f in files.take(50) {
+            let mut transcripts = 0;
+            for f in files {
                 let Ok(f) = f else {
                     complete = false;
                     continue;
@@ -125,6 +130,11 @@ impl Roots {
                 if fp.extension().is_none_or(|x| x != "jsonl") {
                     continue;
                 }
+                if transcripts == Self::MAX_TRANSCRIPTS {
+                    complete = false;
+                    break;
+                }
+                transcripts += 1;
                 match transcript_cwd(&fp) {
                     Ok(Some(c)) if want.contains(&c) => return (Some(dir), true),
                     Ok(_) => {}
@@ -1991,6 +2001,50 @@ mod tests {
     fn write(p: &Path, text: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    /// The limit of the search counts transcripts, and a directory it cuts short leaves
+    /// the search incomplete.
+    #[test]
+    fn a_project_search_that_stops_early_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("src/shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let roots = Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            gemini: home.join(".gemini"),
+            cursor: home.join(".cursor"),
+            copilot: home.join(".copilot"),
+            managed: dir.path().join("etc/claude-code"),
+            home: home.clone(),
+        };
+        let p = Project::of(&repo);
+        let renamed = home.join(".claude/projects/renamed");
+        // files that are not transcripts do not count
+        for i in 0..200 {
+            write(&renamed.join(format!("{i}.txt")), "x");
+        }
+        let cwd = serde_json::to_string(&p.dir.to_string_lossy()).unwrap();
+        let t = renamed.join("t.jsonl");
+        write(&t, &format!("{{\"cwd\":{cwd}}}\n"));
+        assert_eq!(
+            roots.find_claude_project_dir(&p),
+            (Some(renamed.clone()), true)
+        );
+        std::fs::remove_file(&t).unwrap();
+        assert_eq!(roots.find_claude_project_dir(&p), (None, true));
+        // more transcripts than are read may name the project
+        for i in 0..50 {
+            write(
+                &renamed.join(format!("{i}.jsonl")),
+                "{\"cwd\":\"/other\"}\n",
+            );
+        }
+        assert_eq!(roots.find_claude_project_dir(&p), (None, true));
+        write(&renamed.join("50.jsonl"), "{\"cwd\":\"/other\"}\n");
+        assert_eq!(roots.find_claude_project_dir(&p), (None, false));
     }
 
     /// A project directory that only a transcript's `cwd` names: a transcript that
