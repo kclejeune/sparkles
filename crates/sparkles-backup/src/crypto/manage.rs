@@ -671,7 +671,21 @@ impl Repository {
                 created: crate::now_rfc3339(),
             });
             descriptor.sign(&keys)?;
-            let slots = repository::wrap_slots(Arc::new(keys), options).await?;
+            let keys = Arc::new(keys);
+            let slots = repository::wrap_slots(keys.clone(), options).await?;
+            // Unlock the state this rotation would publish, as `recover` does below.
+            // After the intent is stored, a slot that the policy or an authentication
+            // check refuses would leave the intent behind and block key management.
+            let mut proposed = existing;
+            proposed.extend(slots.iter().cloned());
+            repository::unlock_async(
+                self.marker.id,
+                descriptor.clone(),
+                proposed,
+                options,
+                &std::collections::BTreeMap::from([(epoch, keys)]),
+            )
+            .await?;
             let (previous, _) = marker(&self.store).await?;
             let mut next = previous.clone();
             next.encryption = Some(serde_json::to_value(descriptor).expect("serializes"));

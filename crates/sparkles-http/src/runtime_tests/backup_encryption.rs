@@ -972,3 +972,44 @@ async fn plaintext_post_open_backend_errors_keep_existing_operator_diagnostics()
             .contains("PRIVATE_BACKEND_DETAIL")
     );
 }
+
+/// A repository that only a recovery identity opens is read-only, although its table does
+/// not say so. It is listed that way and no policy can use it as a destination.
+#[tokio::test]
+async fn identity_only_repository_is_listed_read_only_and_refused_as_a_policy_destination() {
+    let s = Fixture::new();
+    let policy = |name: &str| json!({"name": name, "repository": "enc", "schedule": "30 2 * * *"});
+    let readonly = |listing: &Value| listing["repositories"][0]["readonly"].clone();
+    let (status, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(readonly(&listing), false);
+    let uri = "/$/backup-policies";
+    let (status, created) = call(&s.app, "POST", uri, policy("before")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let mut settings = s.settings();
+    settings.keys[0].key = KeySource::IdentityFile {
+        path: s.root.path().join("identity").to_str().unwrap().into(),
+    };
+    s.reload(Some(settings));
+    let (_, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    assert_eq!(listing["repositories"][0]["name"], "enc");
+    assert_eq!(readonly(&listing), true);
+    let run = "/$/backup-policies/nightly/run";
+    for (method, uri, body) in [
+        ("POST", uri, policy("after")),
+        ("PUT", "/$/backup-policies/before", policy("before")),
+        ("POST", run, Value::Null),
+    ] {
+        let (status, refused) = call(&s.app, method, uri, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {refused}");
+        assert!(refused.to_string().contains("repository-read-only"));
+    }
+
+    // A key makes the same repository writable again.
+    s.reload(Some(s.settings()));
+    let (_, listing) = call(&s.app, "GET", "/$/repositories", Value::Null).await;
+    assert_eq!(readonly(&listing), false);
+    let (status, created) = call(&s.app, "POST", uri, policy("after")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+}

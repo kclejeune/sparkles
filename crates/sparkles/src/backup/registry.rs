@@ -445,10 +445,7 @@ impl Registry {
         let new_repos = config
             .repository_configs()?
             .into_iter()
-            .map(|config| ConfiguredRepository {
-                config,
-                encryption: None,
-            })
+            .map(|config| ConfiguredRepository::new(config, None))
             .collect();
         self.stage_entries(config, new_repos)?();
         Ok(())

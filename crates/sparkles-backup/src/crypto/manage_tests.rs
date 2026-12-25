@@ -872,3 +872,79 @@ async fn interrupted_retirement_before_and_after_marker_keeps_repository_readabl
         assert!(store.head(&Key::from(RETIREMENT)).await.is_err());
     }
 }
+
+/// A handle that is already open must notice a slot that its policy refuses, although
+/// adding a slot does not change the marker.
+#[tokio::test]
+async fn an_open_handle_applies_its_policy_to_slots_added_by_another_handle() {
+    use super::super::tests::{open, options, recovery_pair};
+    use super::super::{KeyPolicy, RecipientSuite};
+    let ctl = Ctl::default();
+    for policy in [KeyPolicy::PostQuantum, KeyPolicy::Cnsa2] {
+        let store = Arc::new(InMemory::new());
+        let mut strict_options = options(66);
+        strict_options.policy = policy;
+        let strict = open(store.clone(), None, &strict_options).await;
+        assert_eq!(strict.key_rotate(&ctl).await.unwrap(), 2);
+        let standard = open(store.clone(), None, &options(66)).await;
+        let before = marker(&strict.store).await.unwrap().0;
+
+        let (allowed, _) = recovery_pair(RecipientSuite::MlKem1024, "allowed");
+        standard.key_add_recipient(&allowed, &ctl).await.unwrap();
+        strict.security().await.unwrap();
+
+        let (classical, _) = recovery_pair(RecipientSuite::P384, "classical");
+        let added = standard.key_add_recipient(&classical, &ctl).await.unwrap();
+        assert_eq!(marker(&strict.store).await.unwrap().0, before);
+        let key = LocalKey::new("new", slots::LocalKeySource::File, [67; 32]).unwrap();
+        for error in [
+            strict.security().await.err().unwrap(),
+            strict.key_list().await.unwrap_err(),
+            strict.key_add(&key, &ctl).await.unwrap_err(),
+            strict.key_retire(1, &ctl).await.unwrap_err(),
+            strict.key_rotate(&ctl).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(policy.as_str()), "{error}");
+        }
+        for intent in [ROTATION, RETIREMENT] {
+            assert!(strict.store.head(&Key::from(intent)).await.is_err());
+        }
+        assert_eq!(marker(&strict.store).await.unwrap().0, before);
+        assert_eq!(
+            repository::read_slots(&strict.store).await.unwrap().len(),
+            2 + 2 + added.len()
+        );
+
+        // Neither handle is blocked once the slots are gone.
+        for slot in &added {
+            assert!(standard.key_remove(slot.id, &ctl).await.unwrap());
+        }
+        assert_eq!(strict.key_rotate(&ctl).await.unwrap(), 3);
+        assert_eq!(standard.security().await.unwrap().epoch(), Some(3));
+    }
+}
+
+/// The standard policy does not read slots again for a cached handle, so rotation itself
+/// must refuse a slot that fails authentication before it stores an intent.
+#[tokio::test]
+async fn a_rotation_refused_for_a_planted_slot_leaves_no_intent() {
+    use super::super::tests::{open, options, recovery_pair};
+    let ctl = Ctl::default();
+    let repo = open(Arc::new(InMemory::new()), None, &options(68)).await;
+    let (recipient, _) = recovery_pair(super::super::RecipientSuite::MlKem1024, "offline");
+    let forger = EpochKeys::new(repo.id(), 1, primitive::random_key().unwrap()).unwrap();
+    let planted = Slot::recipient(&forger, &recipient).unwrap();
+    repository::put_slot(&repo.store, &planted).await.unwrap();
+    let before = marker(&repo.store).await.unwrap().0;
+
+    let error = repo.key_rotate(&ctl).await.unwrap_err();
+    assert!(error.to_string().contains("authentication"), "{error}");
+    assert!(repo.store.head(&Key::from(ROTATION)).await.is_err());
+    assert_eq!(marker(&repo.store).await.unwrap().0, before);
+    let slots = repository::read_slots(&repo.store).await.unwrap();
+    assert_eq!(slots.len(), 2, "no slot of the refused epoch was stored");
+
+    let planted = repository::slot_key(planted.id);
+    repo.store.delete(&planted).await.unwrap();
+    assert_eq!(repo.key_rotate(&ctl).await.unwrap(), 2);
+}

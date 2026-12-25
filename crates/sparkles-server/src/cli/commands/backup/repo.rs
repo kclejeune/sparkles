@@ -933,21 +933,24 @@ fn resolve(repo: &str, c: &ConfigArg) -> Result<Registered> {
     if repo.contains("://") {
         return Ok(Registered {
             options: Default::default(),
-            configured: ConfiguredRepository {
-                config: RepoConfig::from_url(URL_REPO_NAME, repo)?,
-                encryption: c.encryption(None)?,
-            },
+            configured: ConfiguredRepository::new(
+                RepoConfig::from_url(URL_REPO_NAME, repo)?,
+                c.encryption(None)?,
+            ),
         });
     }
     let path = config_path(c)?;
     let f = load_existing(&path)?;
     match f.repositories.get(repo) {
         Some(r) => {
-            let mut retained = r.configured(repo)?;
-            retained.config = f.resolve_credentials(retained.config)?;
-            retained.encryption = c.encryption(retained.encryption.take())?;
+            let retained = r.configured(repo)?;
+            let mut resolved = f.resolve_credentials(retained.config)?;
+            // An override can replace a configured identity with a key that writes, so
+            // the effective value follows the keys in use.
+            resolved.readonly = r.readonly;
+            let encryption = c.encryption(retained.encryption)?;
             Ok(Registered {
-                configured: retained,
+                configured: ConfiguredRepository::new(resolved, encryption),
                 options: sparkles_backup::RepositoryOptions::registered(&path, repo)?,
             })
         }
@@ -1340,10 +1343,8 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 );
             }
             let cli = Cli::new()?;
-            let retained = ConfiguredRepository {
-                config: f.resolve_credentials(cfg.clone())?,
-                encryption: encryption.clone(),
-            };
+            let retained =
+                ConfiguredRepository::new(f.resolve_credentials(cfg.clone())?, encryption.clone());
             let storage_class = storage_class
                 .map(|s| serde_json::from_value(json!(s.to_ascii_uppercase().replace('-', "_"))))
                 .transpose()?;

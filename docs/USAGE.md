@@ -2927,9 +2927,9 @@ backups slower on a processor with SHA-256 instructions, and the difference has 
 measured.
 
 Sparkles can open an older repository whose marker lacks an authentication tag, and the
-next `backup repo key rotate-master` or `backup repo key retire` adds the tag. These
-commands and `backup repo key add` write a key slot format that older releases cannot
-read.
+next `backup repo key rotate-master` or `backup repo key retire` adds the tag. Adding a
+key with `backup repo key add` and rotating the master key write key slots in a format that
+older releases cannot read. Retiring an epoch only removes slots.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2994,8 +2994,9 @@ existing repository. A rotation wraps the new epoch only to the keys and recipie
 configuration, so a recipient added this way must be added again after each rotation.
 
 An identity opens a repository read-only. It can list, verify, restore and copy backups to
-another repository, and it cannot write backups or manage keys. It cannot be combined with
-other keys. Anyone with write access to the bucket and the public key could replace the
+another repository, and it cannot write backups or manage keys. Repository listings show
+such a repository as read-only, and backup policies refuse it as a destination. An identity
+cannot be combined with other keys. Anyone with write access to the bucket and the public key could replace the
 repository with one of their own, and the identity cannot detect that. Restore with a
 symmetric key or passphrase when the bucket itself is not trusted. A command's
 `--repository-identity-file` applies to every repository it opens, so to copy from a
@@ -3009,6 +3010,11 @@ configured keys and in every key slot it finds:
 | `standard` (default) | Every supported key, recipient suite and repository scheme. |
 | `post-quantum` | The same without the classical suite `p384`. |
 | `cnsa-2.0` | 32-byte symmetric keys, `ml-kem-1024` recipients and repositories of the current scheme. It refuses passphrases. |
+
+A server or command that already has the repository open also applies the policy to slots
+that are added later. While the repository holds a slot that the policy refuses, every
+operation fails, including `repo key remove`. Set the policy to one that accepts the slot
+before removing it.
 
 A policy selects algorithms and is not a compliance claim, because the standard builds do
 not use a FIPS-validated cryptographic module. It also does not cover the

@@ -128,6 +128,10 @@ impl KeyPolicy {
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|policy| policy.as_str() == name)
     }
+    /// Whether some slot of a readable format can fail [`Self::check_slot`].
+    pub(crate) fn restricts_slots(self) -> bool {
+        self != Self::Standard
+    }
     fn refuse(self, what: &str) -> BackupError {
         config(&format!("the {} key policy refuses {what}", self.as_str()))
     }

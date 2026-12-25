@@ -389,10 +389,10 @@ impl RepoToml {
         if let Some(settings) = &self.encryption {
             settings.validate()?;
         }
-        Ok(ConfiguredRepository {
-            config: self.base_config(name),
-            encryption: self.encryption.clone(),
-        })
+        Ok(ConfiguredRepository::new(
+            self.base_config(name),
+            self.encryption.clone(),
+        ))
     }
 
     fn base_config(&self, name: &str) -> RepoConfig {
@@ -442,6 +442,8 @@ impl RepoToml {
 }
 
 /// A retaining projection; only source references, never resolved secret values.
+/// `config.readonly` is the effective value, so it is also set when `encryption` opens
+/// the repository with a recovery identity. Build it with [`Self::new`] to keep that.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ConfiguredRepository {
     #[serde(flatten)]
@@ -456,7 +458,15 @@ impl std::ops::Deref for ConfiguredRepository {
     }
 }
 impl ConfiguredRepository {
-    /// Round-trip references without discarding encryption metadata.
+    pub fn new(mut config: RepoConfig, encryption: Option<RepositoryEncryption>) -> Self {
+        config.readonly |= encryption
+            .as_ref()
+            .is_some_and(RepositoryEncryption::recovery_only);
+        ConfiguredRepository { config, encryption }
+    }
+
+    /// Round-trip references without discarding encryption metadata. The table states an
+    /// effective `readonly` even if the original left it to a recovery identity.
     pub fn to_toml(&self) -> Result<RepoToml> {
         if let Some(settings) = &self.encryption {
             settings.validate()?;
@@ -699,10 +709,16 @@ mod tests {
         assert_eq!(settings.policy, EncryptionPolicy::Cnsa2);
         assert_eq!(settings.recipients[0].path, "/r");
         assert!(!settings.recovery_only());
+        assert!(!file.configured_repositories().unwrap()[0].readonly);
         assert_eq!(ConfigFile::parse(&file.to_text().unwrap()).unwrap(), file);
         let file = ConfigFile::parse(&text(&format!("keys = [{identity}]"))).unwrap();
         let settings = file.repositories["enc"].encryption.as_ref().unwrap();
         assert!(settings.recovery_only());
+        // The file does not say `readonly`, but the identity makes the repository so.
+        assert!(!file.repositories["enc"].readonly);
+        let entries = file.configured_repositories().unwrap();
+        assert!(entries[0].readonly);
+        assert_eq!(serde_json::to_value(&entries[0]).unwrap()["readonly"], true);
         for bad in [
             format!("keys = []\n{recipient}"),
             format!("keys = [{identity}, {key}]"),

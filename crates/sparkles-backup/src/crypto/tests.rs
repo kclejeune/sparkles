@@ -1101,7 +1101,7 @@ async fn encrypted_paged_manifest_roundtrip_and_tampering() {
     );
 }
 
-fn recovery_pair(suite: RecipientSuite, label: &str) -> (Recipient, EncryptionOptions) {
+pub(super) fn recovery_pair(suite: RecipientSuite, label: &str) -> (Recipient, EncryptionOptions) {
     let made = generate_identity(suite).unwrap();
     let recipient = Recipient::parse(label, made.recipient.as_bytes()).unwrap();
     let identity = RecoveryIdentity::parse(label, &made.identity).unwrap();

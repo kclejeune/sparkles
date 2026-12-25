@@ -514,6 +514,34 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     let config = std::fs::read_to_string(h.join("config/sparkles/backup.toml")).unwrap();
     assert!(config.contains("cnsa-2.0"));
     assert!(!config.contains(secret));
+
+    // A config that names only the identity is read-only without saying so, and a key
+    // given for one command makes the repository writable again.
+    let mut file = sparkles::backup::config::ConfigFile::parse(&config).unwrap();
+    let table = file.repositories.get_mut("enc").unwrap();
+    let encryption = table.encryption.as_mut().unwrap();
+    encryption.recipients.clear();
+    encryption.keys = vec![sparkles::backup::config::KeyInput {
+        label: "restore".into(),
+        key: sparkles::backup::config::KeySource::IdentityFile {
+            path: s(&identity).into(),
+        },
+    }];
+    assert!(!table.readonly);
+    std::fs::write(
+        h.join("config/sparkles/backup.toml"),
+        file.to_text().unwrap(),
+    )
+    .unwrap();
+    let listed = json_of(&expect(h, &["repo", "list", "--json"], 0));
+    assert_eq!(listed["repositories"][0]["readonly"], true);
+    let create = [
+        "backup", "create", "--loc", &db, "--repo", "enc", "--name", "b2",
+    ];
+    expect(h, &create, 1);
+    private_key(&key, &[63; 32]);
+    let with_key = ["--repository-key-file", s(&key)];
+    expect(h, &[&create[..], &with_key].concat(), 0);
 }
 
 /// The binary with its home, config and cache directories inside `home`.

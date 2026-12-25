@@ -327,7 +327,9 @@ impl KeyState {
         }
     }
     /// The snapshot for the current marker. A cached snapshot is reused while the
-    /// descriptor is unchanged. A changed descriptor is verified again in full.
+    /// descriptor is unchanged. A changed descriptor is verified again in full. Adding a
+    /// key slot does not change the descriptor, so a policy that restricts slots reads
+    /// them again on every call.
     pub async fn snapshot(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -346,8 +348,11 @@ impl KeyState {
         if let Some(cached) = cache.as_ref()
             && cached.descriptor == descriptor
         {
-            super::floor::check(id, dir, &cached.descriptor)?;
-            return Ok(cached.clone());
+            let cached = cached.clone();
+            drop(cache);
+            self.check_current_slots(store, &descriptor).await?;
+            super::floor::check(id, dir, &descriptor)?;
+            return Ok(cached);
         }
         let known = cache
             .as_ref()
@@ -356,6 +361,25 @@ impl KeyState {
         let fresh = Arc::new(open_snapshot(store, id, &self.options, dir, &known).await?);
         *cache = Some(fresh.clone());
         Ok(fresh)
+    }
+    /// Check the stored slots of the descriptor's epochs against the policy. Slots of
+    /// other epochs belong to a rotation or retirement in progress, and the descriptor
+    /// that lists or drops them is verified in full once it is published.
+    async fn check_current_slots(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        descriptor: &Descriptor,
+    ) -> Result<()> {
+        let policy = self.options.policy;
+        if !policy.restricts_slots() {
+            return Ok(());
+        }
+        for slot in read_slots(store).await? {
+            if descriptor.epochs.iter().any(|e| e.epoch == slot.epoch) {
+                policy.check_slot(&slot)?;
+            }
+        }
+        Ok(())
     }
 }
 

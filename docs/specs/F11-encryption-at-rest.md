@@ -426,7 +426,11 @@ and suites it does not know.
 its key inputs and to every slot of the repository. `standard` accepts everything above.
 `post-quantum` refuses the suite `p384`. `cnsa-2.0` accepts only scheme 2, 32-byte
 symmetric keys and `ml-kem-1024`, so it refuses passphrases, hybrid and classical
-recipients.
+recipients. Adding a slot does not change the marker, so a handle under `post-quantum` or
+`cnsa-2.0` lists and reads the slots again for every operation, which costs one listing and
+one read per slot. A `standard` handle skips this. Rotation checks its complete outcome,
+with the existing and the new slots, before it stores its intent, so a refused rotation
+leaves nothing to recover. It derives each passphrase of an older epoch once more for that.
 
 A passphrase label wraps at most one slot per epoch. Opening refuses a repository with
 two passphrase slots of the same label in one epoch before it runs any Argon2
