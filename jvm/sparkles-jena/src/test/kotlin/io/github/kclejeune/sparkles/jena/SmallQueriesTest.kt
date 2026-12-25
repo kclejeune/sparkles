@@ -125,6 +125,11 @@ class SmallQueriesTest {
         assertEquals(3.0, estimate("SELECT ?f { :p1 :knows ?f . ?f :age ?a FILTER(?a > 30 && ?a * 2 <= 100 || !BOUND(?f)) }"))
         assertEquals(1.0, estimate("SELECT (COUNT(*) AS ?c) { :p1 :knows ?o }"))
         assertEquals(1.0, estimate("SELECT ?o (COUNT(DISTINCT ?p) AS ?c) { :p1 ?p ?o } GROUP BY ?o"))
+        assertEquals(1.0, estimate("SELECT (COUNT(?o + 1) AS ?c) { :p1 :age ?o }"))
+        // the counted expression is held to the same rule as a filter
+        assertNull(estimate("SELECT (COUNT(<urn:f>(?o)) AS ?c) { :p1 :knows ?o }"))
+        assertNull(estimate("SELECT (COUNT(DISTINCT <urn:f>(?o)) AS ?c) { :p1 :knows ?o }"))
+        assertNull(estimate("SELECT (COUNT(1 + <urn:f>(?o)) AS ?c) { :p1 :knows ?o }"))
     }
 
     @Test

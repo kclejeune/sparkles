@@ -92,6 +92,19 @@ class FunctionsTest {
         }
     }
 
+    @Test fun a_small_query_that_counts_a_function_calls_it() {
+        val f = Doubling()
+        open(functions(f)).use { ds ->
+            fill(ds, 3)
+            for (count in listOf("COUNT(<$double>(?o))", "COUNT(DISTINCT <$double>(?o))")) {
+                val n = rows(ds, "SELECT ($count AS ?n) WHERE { <urn:s1> <urn:v> ?o }", "n").single().single()
+                assertEquals(1, intOf(n), count)
+            }
+            assertEquals(2, f.rows.get())
+            assertEquals(0, ds.stats().smallQueries)
+        }
+    }
+
     @Test fun a_prepared_plan_calls_the_functions_of_its_dataset() {
         val f = Doubling()
         open(functions(f)).use { ds ->

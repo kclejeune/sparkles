@@ -72,8 +72,8 @@ import org.apache.jena.sparql.util.Context
  * and is a SELECT, ASK or CONSTRUCT. Its FILTERs use only comparisons, logical operators,
  * addition, subtraction, multiplication, BOUND, sameTerm and the isIRI, isBlank and
  * isLiteral tests, which the SPARQL specification defines exactly. Its only expressions
- * are COUNT aggregates, grouped by plain variables when grouped at all. The request must
- * not ask for what only Sparkles' engine applies: RDFS on read, the reasoner's inferred
+ * are COUNT aggregates over such expressions, grouped by plain variables when grouped at
+ * all. The request must not ask for what only Sparkles' engine applies: RDFS on read, the reasoner's inferred
  * graph, or a row or memory budget. Inside a write transaction, or when the JNI `find` is
  * off, a `find` costs more than the fixed cost it saves, so nothing qualifies there.
  */
@@ -222,8 +222,15 @@ internal object SmallQueries {
         return finds
     }
 
-    private fun counts(a: Aggregator): Boolean =
-        a is AggCount || a is AggCountVar || a is AggCountDistinct || a is AggCountVarDistinct
+    /**
+     * A COUNT that ARQ and Sparkles answer alike. ARQ skips the solutions on which the counted
+     * expression fails, so a function that ARQ does not know would silently count nothing.
+     */
+    private fun counts(a: Aggregator): Boolean = when (a) {
+        is AggCount, is AggCountDistinct -> true
+        is AggCountVar, is AggCountVarDistinct -> a.exprList.all(::exact)
+        else -> false
+    }
 
     /** An expression whose value the SPARQL specification fixes, so that ARQ and Sparkles agree. */
     private fun exact(e: Expr): Boolean = when (e) {

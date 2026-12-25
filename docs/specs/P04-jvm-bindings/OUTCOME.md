@@ -331,9 +331,9 @@ Five changes came out of it.
 * Small queries run in ARQ over the JNI `find` when an estimate says that is cheaper
   (`SmallQueries`). A query qualifies when its pattern is a basic graph pattern of up to
   eight triples, with an optional leading VALUES block, filters made of comparisons,
-  logic and arithmetic other than division, and COUNT as its only aggregate. ARQ is
-  estimated to make at most 32 `find` calls for it. A pattern on a bound subject is
-  assumed to match two triples, and a pattern with an unbound subject and a constant
+  logic and arithmetic other than division, and COUNT over such an expression as its only
+  aggregate. ARQ is estimated to make at most 32 `find` calls for it. A pattern on a
+  bound subject is assumed to match two triples, and a pattern with an unbound subject and a constant
   predicate and object is counted in the index with one native call. Only forms whose
   answers the SPARQL specification fixes qualify, and the tests compare ARQ's answers with
   Sparkles' engine query by query. RDFS on read, the inferred graph, row and memory

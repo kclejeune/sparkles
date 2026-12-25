@@ -349,8 +349,16 @@ public object SparklesJni {
         return ApplyStats(out[0].toULong(), out[1].toULong())
     }
 
+    /**
+     * Whether a query's options cross in JNI's byte array. Options with functions hold a
+     * reference of their own to a native object, which only the side that reads the array
+     * would release. A call that fails before that would leak it, so these options take the
+     * UniFFI call, which borrows the receiver first and hands the reference over with the call.
+     */
+    private fun direct(opts: QueryOpts): Boolean = QUERY && opts.extensions == null
+
     public fun prepareQuery(ds: FfiDataset, text: String, opts: QueryOpts): FfiQuery {
-        if (!QUERY) return ds.prepareQuery(text, opts)
+        if (!direct(opts)) return ds.prepareQuery(text, opts)
         val t = text.encodeToByteArray()
         val o = encode(opts)
         // counted native call
@@ -359,7 +367,7 @@ public object SparklesJni {
     }
 
     public fun prepareQuery(txn: FfiReadTxn, text: String, opts: QueryOpts): FfiQuery {
-        if (!QUERY) return txn.prepareQuery(text, opts)
+        if (!direct(opts)) return txn.prepareQuery(text, opts)
         val t = text.encodeToByteArray()
         val o = encode(opts)
         // counted native call
@@ -425,6 +433,7 @@ public object SparklesJni {
 
     /** The options in UniFFI's serialization of the record, which the Rust side reads back. */
     private fun encode(opts: QueryOpts): ByteArray {
+        check(opts.extensions == null) { "options with functions own a native reference" }
         val buf = ByteBuffer.allocate(FfiConverterTypeQueryOpts.allocationSize(opts).toInt())
         FfiConverterTypeQueryOpts.write(opts, buf)
         return buf.array().copyOf(buf.position())
