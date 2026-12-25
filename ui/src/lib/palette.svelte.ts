@@ -71,7 +71,6 @@ export function commandProvider(group: 'page' | 'global'): LauncherProvider {
   };
 }
 
-/** The shell's pages, with the open dataset's own page. */
 /** Words a page answers to beside its name. */
 const KEYWORDS: Record<string, string[]> = {
   '/similar/map': ['embedding map', 'vectors', 'projection', 'umap'],
@@ -81,6 +80,7 @@ const KEYWORDS: Record<string, string[]> = {
   '/workbench/thesaurus': ['editor', 'skos', 'concepts', 'edit thesaurus'],
 };
 
+/** The shell's pages, with the open dataset's own page. */
 export function pageProvider(
   base: string,
   backupsVisible: () => boolean,

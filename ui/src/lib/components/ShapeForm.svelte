@@ -284,7 +284,6 @@
   const current = $derived(
     Object.fromEntries(Object.entries(entries).map(([id, es]) => [id, es.map((e) => e.term)])),
   );
-  /** The browser's problems, by field (editable fields only: the others do not change). */
   /** The fields the form shows by key: the root's, and those of reachable children. */
   const liveFields = $derived.by(() => {
     const out: [string, Field][] = selected.map((f) => [f.id, f]);
@@ -294,6 +293,7 @@
           out.push([fieldKey(r.node.key, f.id), f]);
     return out;
   });
+  /** The browser's problems, by field (editable fields only: the others do not change). */
   const problems = $derived.by(() => {
     const out: Record<string, Problem[]> = {};
     for (const [key, f] of liveFields) {

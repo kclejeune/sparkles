@@ -67,8 +67,9 @@
     /** Target to explain, or null when closed. */
     target: WhyDrawerTarget | null;
     prefixes?: PrefixMap;
-    /** Optional callback to highlight premise triples on an active graph canvas. */
+    /** Whether a caller who may write the dataset is offered repairs. */
     allowRepair?: boolean;
+    /** Optional callback to highlight premise triples on an active graph canvas. */
     onshow?: (triples: Triple[]) => void;
     /** Navigate to a clicked IRI inside the proof or justification. */
     onopen?: (iri: string) => void;

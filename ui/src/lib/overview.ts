@@ -270,7 +270,6 @@ export function seed(
   return { x: c.x + Math.cos(a) * r, y: c.y + Math.sin(a) * r };
 }
 
-/** The drawn radius of a node of `size` instances when the largest has `max`. */
 /**
  * A node of the Cytoscape fallback, which carries the overview's colouring so that the
  * legend still describes the picture without WebGL. `color` must be a real colour, since
@@ -286,6 +285,7 @@ export function fallbackNode(n: OvNode, label: string, color: string, marked: bo
   };
 }
 
+/** The drawn radius of a node of `size` instances when the largest has `max`. */
 export function nodeRadius(size: number, max: number, kind: OvKind): number {
   if (kind === 'member') return 4;
   const t = Math.log1p(Math.max(0, size)) / Math.log1p(Math.max(1, max));
