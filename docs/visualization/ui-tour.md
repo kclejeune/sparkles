@@ -260,7 +260,7 @@ have changed is marked out of date and keeps describing the commits it names. Se
 audiences and answers on a merged candidate are
 [item 1767](../ROADMAP-DETAILS.md#tier-3-big-bets).
 
-Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
+Dataset overview pages summarize top classes and storage controls, the **Load a demo dataset** dialog seeds sample presets with prefilled starter queries, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 

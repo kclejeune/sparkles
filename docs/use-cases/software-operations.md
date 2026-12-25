@@ -96,9 +96,10 @@ sparkles serve
 
 Open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
 to launch the **Service operations and agent memory** preset in **Load a demo dataset**.
-One click creates the `ops-demo` dataset with the service catalog, monitoring graphs, OWL
-deployment policy, and superseded billing-region claims, then offers four prefilled
-starter queries and a **See what is known about Billing** link to Explore:
+**Load demo data** creates the `ops-demo` dataset with the service catalog, monitoring
+graphs, OWL deployment policy, and a superseded billing-region claim and its replacement,
+then offers four prefilled starter queries and a **See what is known about Billing** link
+to Explore:
 
 - **Services exposed to the advisory:** follows dependencies and library aliases from each
   service to the affected library.

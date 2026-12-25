@@ -95,10 +95,10 @@ sparkles serve
 ```
 
 Open [http://localhost:3030/ui/datasets?demo=geo-demo](http://localhost:3030/ui/datasets?demo=geo-demo)
-to launch the **Geospatial network** preset in **Load a demo dataset**. One click creates
-the `geo-demo` dataset with the four substations, WKT coordinates, and weighted feeders,
-then offers three prefilled starter queries and a **See the feeders on the map** link into
-Explore:
+to launch the **Geospatial network** preset in **Load a demo dataset**. **Load demo data**
+creates the `geo-demo` dataset with the four substations, WKT coordinates, and weighted
+feeders, then offers three prefilled starter queries and a **See the feeders on the map**
+link into Explore:
 
 - **The three substations nearest an outage:** ranks the substations by distance in meters
   from a reported point.

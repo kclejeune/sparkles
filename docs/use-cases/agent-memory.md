@@ -92,9 +92,10 @@ sparkles serve
 
 Open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
 to launch the **Service operations and agent memory** preset in **Load a demo dataset**.
-One click creates the `ops-demo` dataset with the runbook and migration-ticket claim
-graphs for `ops:billing` alongside the service catalog, then offers four prefilled starter
-queries and a **See what is known about Billing** link straight to Explore's Memory tab:
+**Load demo data** creates the `ops-demo` dataset with the runbook and migration-ticket
+claim graphs for `ops:billing` alongside the service catalog, then offers four prefilled
+starter queries and a **See what is known about Billing** link straight to Explore's Memory
+tab:
 
 - **What the agent claimed, and when it changed:** lists each claim about the billing
   region with its source, quote, and end time.

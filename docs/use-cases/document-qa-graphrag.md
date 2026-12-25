@@ -96,12 +96,12 @@ sparkles serve
 ```
 
 Open [http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo)
-to launch the **Document question answering** preset in **Load a demo dataset**. One click
-creates the `docqa-demo` dataset with the public and internal named graphs, span-cited
-claims, and a full-text index on `urn:x-sparkles:quote`, then offers three prefilled
-starter queries and a **See what is known about Search** link to Explore's Memory tab.
-Ask answers and Leiden community reports still require the assistant and GraphRAG settings
-listed under Limits.
+to launch the **Document question answering** preset in **Load a demo dataset**. **Load
+demo data** creates the `docqa-demo` dataset with the public and internal named graphs,
+span-cited claims, and a full-text index on `urn:x-sparkles:quote`, then offers three
+prefilled starter queries and a **See what is known about Search** link to Explore's
+Memory tab. Ask answers and Leiden community reports still require the assistant and
+GraphRAG settings listed under Limits.
 
 - **Every claim with its passage:** shows each fact with its audience, source document,
   and quoted passage.

@@ -116,7 +116,7 @@ drilldowns, and merge release boards:
 | ![SHACL-generated resource editing form reporting inline and server validation errors](docs/images/forms.png) | ![Ontology editor comparing asserted and OWL 2 EL inferred class hierarchies side by side](docs/images/ontology-inferred.png) |
 | Edit resources with SHACL-generated forms checked inline and on the server. | Compare asserted and EL-inferred OWL class hierarchies side by side. |
 
-Browse all 81 screenshots in the
+Browse all 83 screenshots in the
 [interactive Web UI gallery](https://sparkles.kclj.io/visualization/ui-tour/) or read
 the [workbench guide](docs/guides/workbench.md).
 

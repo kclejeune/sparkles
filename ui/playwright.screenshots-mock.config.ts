@@ -4,7 +4,8 @@ import { defineConfig, devices } from '@playwright/test';
 // not a test suite. The pages run against the mock backend, whose `org` dataset has agent
 // memory and whose assistant (mock/assistant.mjs) scripts the ask pipeline without a model.
 // It starts mock/server.mjs and `vite dev` on free ports, as playwright.mock.config.ts does,
-// and the spec in tests/screenshots-mock writes docs/images/*.png in the dark theme, like the other screenshots.
+// and the specs in tests/screenshots-mock write docs/images/*.png (dark theme by default,
+// with light-mode overrides in demo-presets.spec.ts).
 const mockPort = (process.env.MOCK_SCREENSHOTS_PORT ??= String(
   20000 + Math.floor(Math.random() * 20000),
 ));

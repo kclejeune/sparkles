@@ -102,10 +102,10 @@ sparkles serve
 ```
 
 Open [http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo)
-to launch the **Biomedical ontology** preset in **Load a demo dataset**. One click creates
-the `bio-demo` dataset with the heart disorder ontology and SHACL shape graph, then offers
-three prefilled starter queries and a direct **Open the ontology editor** link on
-`Myocarditis`:
+to launch the **Biomedical ontology** preset in **Load a demo dataset**. **Load demo
+data** creates the `bio-demo` dataset with the heart disorder ontology and SHACL shape
+graph, then offers three prefilled starter queries and a direct **Open the ontology
+editor** link on `Myocarditis`:
 
 - **The stated class hierarchy:** lists each class with the parents the ontology states,
   before any reasoning.

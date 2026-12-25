@@ -7,7 +7,7 @@ description: Five engineering domains where typed RDF graphs, formal reasoning, 
 Typed RDF graphs, formal logic, RDF 1.2 reifiers, and commit-pinned snapshots solve
 problems where schema drift, transitive structure, or provenance breaks relational tables
 and plain vector stores. Each page outlines the domain problem, the graph model, the
-workbench views, and its limits.
+queries and workbench views, and its limits.
 
 **Load a demo dataset** on the web console's Datasets page loads small datasets for these
 examples with prefilled starter queries and guided tours. The software operations demo
@@ -32,7 +32,7 @@ guide](../guides/workbench.md#administration).
 - **[Software operations and advisory triage](software-operations.md):** models services,
   owners, transitive dependencies, scanner aliases, and advisories in one versioned graph.
   Traces dependency chains with shortest-path search, stages patches on zero-copy
-  branches, and audits pre-patch snapshots.
+  branches, and audits pre-patch exposure from pinned snapshots.
 - **[Biomedical ontology curation and release validation](biomedical-ontology.md):**
   models disease and anatomy hierarchies, transitive part-whole relations, property chains,
   and disjointness as OWL 2 axioms. Recomputes inferred parents, catches unsatisfiable
