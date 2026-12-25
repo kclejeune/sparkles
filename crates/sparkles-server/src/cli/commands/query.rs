@@ -261,7 +261,7 @@ pub fn run(
         )))),
         (None, None) => defaults.rdfs.clone(),
     };
-    let qopts = QueryOptions {
+    let mut qopts = QueryOptions {
         timeout: timeout.map(Duration::from_secs_f64),
         max_memory_bytes: (memory_mb > 0).then_some(memory_mb << 20),
         allow_service: true,
@@ -283,6 +283,7 @@ pub fn run(
         },
         ..defaults
     };
+    ds.select_describe_handler(&mut qopts);
     let qopts = query_reasoning_options(
         &ds,
         qopts,

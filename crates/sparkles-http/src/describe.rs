@@ -183,6 +183,12 @@ ex:z ex:link ex:a .
         // the dataset's setting
         let (s, _, body) = call(&app, put(r#"{"mode": "scbd", "labels": true}"#)).await;
         assert_eq!(s, StatusCode::OK, "{body}");
+        // a request names the handler that the setting no longer does
+        let (s, _, lines) = describe(&app, "&describe=query:links").await;
+        assert_eq!(s, StatusCode::OK, "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (s, _, _) = describe(&app, "&describe=query:absent").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
         let j = json(&body);
         assert_eq!(
             (j["mode"].as_str(), j["source"].as_str()),

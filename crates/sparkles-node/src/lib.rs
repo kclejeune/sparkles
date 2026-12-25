@@ -398,6 +398,7 @@ fn resolved_read_options(
                 .describe
                 .lowered(request.max_triples, request.max_depth);
         }
+        ds.select_describe_handler(&mut opts);
     }
     Ok((opts, effective))
 }

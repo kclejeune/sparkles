@@ -392,6 +392,7 @@ async fn run_query_text(
     let asked = budgets::Overrides::parse(&params)?;
     asked.apply(&mut opts);
     opts.describe = describe::request_options(&ds, &params)?;
+    ds.dataset.select_describe_handler(&mut opts);
     // a SERVICE call to this server runs in process, as this caller
     self_service::install(&st, &mut opts, &p);
     // a client that disconnects drops this future: the flag stops the query at its

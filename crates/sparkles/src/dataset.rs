@@ -1959,16 +1959,7 @@ impl Dataset {
         QueryOptions {
             rdfs,
             default_graph_extra,
-            describe_handler: match &describe.mode {
-                crate::sparql::describe::DescribeMode::Query(mode) => {
-                    Some(Arc::new(LazyDescribe {
-                        mode: mode.clone(),
-                        dataset: self.clone(),
-                        resolved: Default::default(),
-                    }))
-                }
-                _ => None,
-            },
+            describe_handler: self.stored_describe_handler(&describe.mode),
             describe,
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
@@ -1977,6 +1968,34 @@ impl Dataset {
             defaults_applied: true,
             ..Default::default()
         }
+    }
+
+    /// Give `opts` the handler that their DESCRIBE mode names, after a request changed
+    /// the mode of [`query_options`](Self::query_options). A `query:NAME` mode gets the
+    /// dataset's stored query of that name, which is looked up when a DESCRIBE first
+    /// describes a resource. An application's own handler is kept.
+    pub fn select_describe_handler(&self, opts: &mut QueryOptions) {
+        let application = opts
+            .describe_handler
+            .as_ref()
+            .is_some_and(|handler| !handler.reads_dataset());
+        if !application {
+            opts.describe_handler = self.stored_describe_handler(&opts.describe.mode);
+        }
+    }
+
+    fn stored_describe_handler(
+        &self,
+        mode: &crate::sparql::describe::DescribeMode,
+    ) -> Option<Arc<dyn crate::sparql::describe::DescribeHandler>> {
+        let crate::sparql::describe::DescribeMode::Query(mode) = mode else {
+            return None;
+        };
+        Some(Arc::new(LazyDescribe {
+            mode: mode.clone(),
+            dataset: self.clone(),
+            resolved: Default::default(),
+        }))
     }
 
     /// `opts` under the dataset's memory pool, unless they name a pool or a grant.
@@ -2024,9 +2043,7 @@ impl Dataset {
         if o.views.is_none() {
             o.views = defaults.views;
         }
-        if o.describe_handler.is_none() && o.describe.mode == defaults.describe.mode {
-            o.describe_handler = defaults.describe_handler;
-        }
+        self.select_describe_handler(&mut o);
         o.defaults_applied = true;
         Cow::Owned(o)
     }

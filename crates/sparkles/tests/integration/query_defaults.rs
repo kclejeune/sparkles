@@ -135,6 +135,56 @@ fn describe_follows_the_setting_unless_the_caller_sets_it() {
     assert_eq!(ds.query_with(q, &given).unwrap().triples().len(), 1);
 }
 
+/// A request may name a stored handler, and an application's own handler stays in place.
+#[test]
+fn a_request_selects_a_describe_handler() {
+    use sparkles::sparql::describe::{CallbackHandler, DescribeMode, DescribeOptions};
+    let ds = Dataset::memory();
+    ds.load_str("<urn:a> <urn:p> 1 ; <urn:q> 2 .", RdfFormat::Turtle)
+        .unwrap();
+    for name in ["p", "q"] {
+        let def = serde_json::from_value(serde_json::json!({
+            "query": format!("CONSTRUCT {{ ?resource <urn:{name}-copy> ?o }} WHERE {{ ?resource <urn:{name}> ?o }}"),
+            "parameters": { "resource": { "type": "term" } },
+        }))
+        .unwrap();
+        ds.queries().put(name, def, Default::default()).unwrap();
+    }
+    let mode = |name: &str| DescribeOptions {
+        mode: DescribeMode::parse(name).unwrap(),
+        ..Default::default()
+    };
+    let answer = |opts: &QueryOptions| {
+        let r = ds.query_with("DESCRIBE <urn:a>", opts).unwrap();
+        let triples: Vec<String> = r.triples().iter().map(ToString::to_string).collect();
+        triples.join("\n")
+    };
+    ds.settings().describe().set(mode("query:p")).unwrap();
+    assert!(answer(&ds.query_options()).contains("urn:p-copy"));
+    // options that a request changed, and options without the dataset's defaults
+    let mut opts = ds.query_options();
+    opts.describe = mode("query:q");
+    ds.select_describe_handler(&mut opts);
+    assert!(answer(&opts).contains("urn:q-copy"));
+    let bare = QueryOptions {
+        describe: mode("query:q"),
+        ..Default::default()
+    };
+    assert!(answer(&bare).contains("urn:q-copy"));
+    opts.describe = mode("cbd");
+    ds.select_describe_handler(&mut opts);
+    assert!(opts.describe_handler.is_none());
+    assert_eq!(answer(&opts).lines().count(), 2);
+    let handler = CallbackHandler::new("own", Vec::new(), |_, _| {
+        Ok("CONSTRUCT { ?resource a <urn:Own> } WHERE {}".into())
+    })
+    .unwrap();
+    opts.describe.mode = handler.mode();
+    opts.describe_handler = Some(std::sync::Arc::new(handler));
+    ds.select_describe_handler(&mut opts);
+    assert!(answer(&opts).contains("urn:Own"));
+}
+
 /// One inference view per reasoning mode chooses what a query reads: the materialized
 /// inferences and RDFS on read for materialized reasoning, the asserted data alone when
 /// reasoning is off, and the same inferred data for incremental views. Automatic
