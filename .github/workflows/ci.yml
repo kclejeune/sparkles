@@ -379,16 +379,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: UI placeholder
         run: *ui-placeholder
-      # Boxington 2 stores each workspace crate's incremental state with its output, so a
-      # crate that changed compiles from the state the last main run saved. The runner's
-      # unpacked copy of that state stays out of the cache. rustc 1.99 keeps no such state
+      # Boxington 2 stores a workspace crate's incremental state with its output, so a crate
+      # that changed compiles from the state the last main run saved. Test harnesses are not
+      # stored, so they carry none. The runner's unpacked copy of the state stays out of the
+      # cache. The first path ends in `*` because the action archives a directory it matches
+      # whole, whatever the later lines exclude. rustc 1.99 keeps no such state
       # for an optimized crate unless its link-time optimization is off, which is what
       # CARGO_PROFILE_DEV_LTO sets. It turns off only the default thin LTO inside a crate.
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
           path: &test-store |
-            ~/.cache/mbx
+            ~/.cache/mbx/*
             !~/.cache/mbx/targets
             !~/.cache/mbx/incremental
           key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}

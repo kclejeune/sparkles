@@ -1563,9 +1563,10 @@ of its inputs, so a workspace crate whose sources and dependencies did not chang
 restored instead of compiled. Clippy and Build tests each save their store under the
 commit on `main`, and every run restores the latest store saved for its job kind, its
 platform, the Boxington version and the toolchain. The doctests and the feature jobs
-restore the test build's store. In the test builds each stored workspace crate also carries
+restore the test build's store. In the test builds a stored workspace crate also carries
 rustc's incremental state, so a changed crate compiles from the state that the last run on
-`main` saved instead of from nothing. Rust 1.99 keeps that state for the crates at `opt-level = 1`
+`main` saved instead of from nothing. Boxington does not store test harnesses, so a change to a
+crate's unit tests compiles that harness from nothing. Rust 1.99 keeps that state for the crates at `opt-level = 1`
 only when their link-time optimization is off, so these jobs set `CARGO_PROFILE_DEV_LTO` to
 `off`. This turns off the thin LTO between the parts of one crate and makes the stores larger.
 Before a save, `mbx gc` trims the store's compiled
