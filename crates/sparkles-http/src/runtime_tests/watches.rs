@@ -646,11 +646,7 @@ async fn a_protected_owner_matches_only_the_changes_it_sees() {
 
 /// Dog is below Pet only through the definition of Pet, which a reasoner reads.
 #[cfg(feature = "ontology")]
-#[tokio::test]
-async fn an_inferred_watch_follows_the_kept_classification() {
-    let mut s = server();
-    let body =
-        |scope: &str| json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": scope});
+async fn pets(s: &Srv) {
     s.update(
         "alice",
         "main",
@@ -668,6 +664,28 @@ async fn an_inferred_watch_follows_the_kept_classification() {
         ),
     )
     .await;
+}
+
+#[cfg(feature = "ontology")]
+async fn classify_pets(s: &Srv) {
+    let (st, v) = s
+        .call(
+            "POST",
+            &format!("/$/ontology/ds/classify?graph={G}"),
+            "alice",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn an_inferred_watch_follows_the_kept_classification() {
+    let mut s = server();
+    let body =
+        |scope: &str| json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": scope});
+    pets(&s).await;
     let inferred = s.watch("bob", body("inferred")).await["id"]
         .as_str()
         .unwrap()
@@ -685,15 +703,7 @@ async fn an_inferred_watch_follows_the_kept_classification() {
     // nothing is classified yet, so the asserted hierarchy alone is followed
     s.update("alice", "main", &label("urn:Dog", "Dog")).await;
     assert!(s.matched("bob", &inferred).await.is_empty());
-    let (st, v) = s
-        .call(
-            "POST",
-            &format!("/$/ontology/ds/classify?graph={G}"),
-            "alice",
-            json!({}),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
+    classify_pets(&s).await;
     s.update("alice", "main", &label("urn:Dog", "Hound")).await;
     let dog = s.head();
     // the asserted edge under Dog continues the inferred one above it
@@ -723,6 +733,80 @@ async fn an_inferred_watch_follows_the_kept_classification() {
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(v["code"], "watch-unsupported-scope", "{v}");
+}
+
+/// Put a kept classification of a newer release where this one reads the first slot.
+#[cfg(feature = "ontology")]
+fn unreadable_classification(s: &Srv) -> std::path::PathBuf {
+    let ds = s.st.datasets()["ds"].clone();
+    let dir = ds.store.root().unwrap().join("kept-classification");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("terminology-default.bin");
+    let mut bytes = b"SPKCLSF\0".to_vec();
+    bytes.extend_from_slice(&99u32.to_le_bytes());
+    std::fs::write(&file, bytes).unwrap();
+    file
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn a_classification_that_cannot_be_read_holds_the_commits_back() {
+    let mut s = server();
+    pets(&s).await;
+    let mut ids = Vec::new();
+    for (entity, scope) in [("urn:Pet", "inferred"), ("urn:Dog", "entity")] {
+        let body = json!({"dataset": "ds", "graph": G, "entity": entity, "scope": scope});
+        let w = s.watch("bob", body).await;
+        ids.push(w["id"].as_str().unwrap().to_string());
+    }
+    let file = unreadable_classification(&s);
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let dog = s.head();
+    for _ in 0..2 {
+        for id in &ids {
+            assert!(s.matched("bob", id).await.is_empty());
+        }
+    }
+    // the commit is read again once a classification answers, and nothing is lost
+    std::fs::remove_file(file).unwrap();
+    classify_pets(&s).await;
+    let m = s.matched("bob", &ids[0]).await;
+    assert_eq!(commits(&m), vec![dog]);
+    assert_eq!(
+        (&m[0]["exact"], &m[0]["inferred"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(commits(&s.matched("bob", &ids[1]).await), vec![dog]);
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn a_classification_that_stays_unreadable_leaves_an_unverified_match() {
+    let mut s = server();
+    s.f.set_hold(Duration::ZERO);
+    pets(&s).await;
+    let mut ids = Vec::new();
+    for (entity, scope) in [("urn:Pet", "inferred"), ("urn:Dog", "entity")] {
+        let body = json!({"dataset": "ds", "graph": G, "entity": entity, "scope": scope});
+        let w = s.watch("bob", body).await;
+        ids.push(w["id"].as_str().unwrap().to_string());
+    }
+    let file = unreadable_classification(&s);
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let dog = s.head();
+    s.update("alice", "main", &label("urn:Rock", "Rock")).await;
+    let last = s.head();
+    // one entry stands for the stretch, and the other watches go on
+    let m = s.matched("bob", &ids[0]).await;
+    assert_eq!(commits(&m), vec![last]);
+    assert_eq!(m[0]["exact"], false);
+    assert_eq!(commits(&s.matched("bob", &ids[1]).await), vec![dog]);
+    std::fs::remove_file(file).unwrap();
+    classify_pets(&s).await;
+    s.update("alice", "main", &label("urn:Dog", "Dog")).await;
+    let m = s.matched("bob", &ids[0]).await;
+    assert_eq!(commits(&m), vec![last, s.head()]);
+    assert_eq!(m[1]["inferred"], true);
 }
 
 #[tokio::test]

@@ -1218,8 +1218,31 @@ impl Ontologies {
     ///
     /// Propagates [`Error::Unsupported`] (unknown newer format version, leaving the file
     /// untouched), caller stops (`Cancelled` / `Timeout`), and memory budget refusals.
-    /// Logs and ignores corrupt files as a cache miss without modifying them.
+    /// Logs and ignores corrupt or unreadable files as a cache miss without modifying them.
     pub(super) fn ensure_kept_loaded(
+        &self,
+        snapshot: &Snapshot,
+        slot_key: SlotKey,
+        expected_input: &InputKey,
+        opts: &QueryOptions,
+    ) -> Result<()> {
+        match self.reload_kept(snapshot, slot_key, expected_input, opts) {
+            Err(Error::Io(err)) => {
+                tracing::warn!(
+                    slot = slot_key.file_name(),
+                    error = %err,
+                    "could not read persisted kept classification"
+                );
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// [`ensure_kept_loaded`](Self::ensure_kept_loaded) for a caller that must tell a
+    /// result that is absent from one that could not be read: it also propagates
+    /// [`Error::Io`], after which a later call reads the file again.
+    pub(super) fn reload_kept(
         &self,
         snapshot: &Snapshot,
         slot_key: SlotKey,
@@ -1398,14 +1421,6 @@ impl Ontologies {
                     if slot.publication.is_none() && slot.active.is_none() {
                         slot.disk_state = DiskState::Absent;
                     }
-                    Ok(())
-                }
-                Err(Error::Io(err)) => {
-                    tracing::warn!(
-                        slot = slot_key.file_name(),
-                        error = %err,
-                        "could not read persisted kept classification"
-                    );
                     Ok(())
                 }
                 Err(other) => Err(other),

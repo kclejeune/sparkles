@@ -18967,7 +18967,11 @@ entity also matches. Equivalent names are at the same level, an unsatisfiable cl
 and a match that needed the classification has `inferred: true`. The newest kept result
 in memory is used, whichever commit it classified. After a restart a result is read from
 disk when it classified the watched graph alone, with or without its imports. Without a
-result the watch follows the asserted subtree. Each commit is matched once, against the
+result the watch follows the asserted subtree. A result that is kept and cannot be read,
+for example because its memory is refused or a newer release wrote it, holds back every
+match of the branch for up to 60 seconds while the read is tried again. After that the
+other matches go on, and the `inferred` watch gets one match with `exact: false` for the
+commits it could not check. Each commit is matched once, against the
 result kept at that time, so a commit that makes a reasoner place a class below the
 entity matches only when it also names a class that is already there. The scope needs
 access to every graph of the dataset without triple protections. An owner who loses that
@@ -18986,8 +18990,8 @@ named, in IRI order), `count`, `exact`, and `own` when the caller made the commi
 commit that names more members of one watch than the `largeCommit` bound is one entry
 with `summary: true` and no members. `partial` says that an ancestor walk stopped at the
 `maxAncestors` bound. `exact: false` marks a commit whose changes were not listed, such as
-a bulk load, or a stretch of history that is no longer readable, which may or may not
-change the entity. A watch keeps its 200 newest matches and then shows `overflow`. A
+a bulk load, a stretch of history that is no longer readable, or commits of an `inferred`
+watch whose kept classification could not be read, which may or may not change the entity. A watch keeps its 200 newest matches and then shows `overflow`. A
 graph with more than 2,000,000 hierarchy edges is not followed, and its subtree watches
 show `truncated` and match only the entity and, for an `inferred` watch, what the kept
 classification places below it.

@@ -421,7 +421,11 @@ first five.
   classification](../../API.md#reading-a-kept-classification). An edge of either is one
   level and equivalent names share a level. The follower holds the newest kept result
   while it reads a page of commits and copies nothing from it. It never classifies, and it
-  does not match a commit again when a newer result is kept, which item 1799 covers. Only
+  does not match a commit again when a newer result is kept, which item 1799 covers. A kept
+  result that cannot be read holds the branch's cursor for up to 60 seconds, so that a
+  refused reservation or a slow disk loses no match. The bound keeps an unreadable file
+  from ending the other watches of the branch, and the inferred watches then get an
+  unverified match in place of those they may have missed. Only
   an owner who reads every graph without triple protections may use the scope, because the
   kept classification has the same rule.
 - An owner's triple protections apply to the matching (item 807), as they apply to the

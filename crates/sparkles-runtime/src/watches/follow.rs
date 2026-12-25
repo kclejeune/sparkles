@@ -25,7 +25,10 @@
 //! when the page is read, joined with the asserted hierarchy, so that a class a reasoner
 //! placed below the entity matches. That classification may be of an earlier or later
 //! commit than those matched, and a commit is not matched again when a newer one is
-//! kept. Only an owner who reads the whole dataset sees it.
+//! kept. Only an owner who reads the whole dataset sees it. A classification that is kept
+//! but cannot be read holds the branch at the commit, which is read again at the next
+//! step. After [`HOLD`] the other matches go on, and an inferred watch gets an unverified
+//! match in place of those it may have missed.
 
 use super::http::{Sight, graph_term};
 use super::{MATCH_MEMBERS, MAX_GRAPH_EDGES, Match, Owner, Scope, Watch, now_text};
@@ -42,7 +45,7 @@ use sparkles::store::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the follower looks at the branches when nothing wakes it.
 const TICK: Duration = Duration::from_secs(1);
@@ -50,6 +53,11 @@ const TICK: Duration = Duration::from_secs(1);
 const PAGE: usize = 64;
 /// The pages one branch reads before the follower turns to the next branch.
 const PAGES: usize = 16;
+/// How long a branch waits at a commit for a kept classification that cannot be read.
+const HOLD: Duration = Duration::from_secs(60);
+/// The time the kept classifications of one page of commits may take to load.
+#[cfg(feature = "ontology")]
+const KEPT_READ: Duration = Duration::from_secs(10);
 
 pub const SUBCLASS: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 pub const SUBPROPERTY: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
@@ -84,12 +92,28 @@ pub fn spawn(weak: Weak<AppState>) {
 }
 
 /// The followers of every watched branch.
-#[derive(Default)]
 pub struct Followers {
     by_branch: HashMap<uuid::Uuid, Follower>,
+    /// [`HOLD`], which tests shorten
+    hold: Duration,
+}
+
+impl Default for Followers {
+    fn default() -> Followers {
+        Followers {
+            by_branch: HashMap::new(),
+            hold: HOLD,
+        }
+    }
 }
 
 impl Followers {
+    /// Wait `hold` for a kept classification that cannot be read (tests).
+    #[cfg(any(test, feature = "failpoints"))]
+    pub fn set_hold(&mut self, hold: Duration) {
+        self.hold = hold;
+    }
+
     /// The names every follower keeps (tests).
     #[cfg(all(any(test, feature = "failpoints"), feature = "auth"))]
     pub fn names(&self) -> usize {
@@ -140,7 +164,7 @@ impl Followers {
                 f.sync(ws, version, cursor);
             }
             let before = f.cursor;
-            let out = f.run(st, &ds, &main, &name, &bounds);
+            let out = f.run(st, &ds, &main, &name, &bounds, self.hold);
             let known: BTreeSet<String> = f.watches.iter().map(|w| w.id.clone()).collect();
             let saved = st.watches.record(
                 st,
@@ -224,6 +248,9 @@ pub struct Out {
     pub cursor: u64,
     pub found: Vec<(String, Match)>,
     pub truncated: BTreeMap<String, bool>,
+    /// watch → the last commit it may have matched through a kept classification that
+    /// could not be read
+    unsure: BTreeMap<usize, u64>,
 }
 
 /// One watch as the follower reads it.
@@ -378,16 +405,20 @@ struct Views {
     of: Vec<Option<usize>>,
     /// the hierarchy of the classification kept of a graph with an inferred subtree
     kept: HashMap<Option<String>, KeptHierarchy>,
+    /// the graphs whose kept classification could not be read
+    unread: BTreeSet<Option<String>>,
 }
 
 /// The dataset and branch a follower reads, to authorize the owners on.
 struct On<'a> {
-    st: &'a AppState,
+    st: &'a Arc<AppState>,
     main: &'a Dataset,
     branch: &'a str,
     /// the branch's own dataset object
     #[cfg_attr(not(feature = "ontology"), allow(dead_code))]
     ds: &'a Arc<Dataset>,
+    /// how long to wait for a kept classification that cannot be read
+    hold: Duration,
 }
 
 /// How a commit matched one watch.
@@ -416,6 +447,8 @@ pub struct Follower {
     binding: Binding,
     /// the store the subscription is on, by address, and the subscription
     sub: Option<(usize, DeltaSubscription)>,
+    /// since when a kept classification could not be read
+    unread: Option<Instant>,
 }
 
 impl Follower {
@@ -429,6 +462,7 @@ impl Follower {
             load: BTreeSet::new(),
             binding: Binding::default(),
             sub: None,
+            unread: None,
         }
     }
 
@@ -630,6 +664,7 @@ impl Follower {
             by_graph: HashMap::new(),
             of: Vec::with_capacity(self.watches.len()),
             kept: HashMap::new(),
+            unread: BTreeSet::new(),
         };
         // decided once per owner and graph
         let mut known: HashMap<(String, Option<&str>), Option<usize>> = HashMap::new();
@@ -676,22 +711,54 @@ impl Follower {
             }
             views.of.push(v);
         }
-        for view in views.list.iter().filter(|v| !v.inferred.is_empty()) {
-            if let Some(k) = kept_hierarchy(on, view.graph.as_deref()) {
-                views.kept.insert(view.graph.clone(), k);
+        views
+    }
+
+    /// The [`views`](Self::views) of one page with the kept classifications its inferred
+    /// watches follow. `None` while one of them cannot be read and the branch still
+    /// waits for it.
+    fn page_views(&mut self, on: &On) -> Option<Views> {
+        let mut views = self.views(on);
+        let graphs: BTreeSet<Option<String>> = views
+            .list
+            .iter()
+            .filter(|v| !v.inferred.is_empty())
+            .map(|v| v.graph.clone())
+            .collect();
+        let started = Instant::now();
+        let mut failed = None;
+        for g in graphs {
+            match kept_hierarchy(on, g.as_deref(), started) {
+                Ok(Some(k)) => {
+                    views.kept.insert(g, k);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    views.unread.insert(g);
+                    failed = Some(e);
+                }
             }
         }
-        views
+        let Some(e) = failed else {
+            self.unread = None;
+            return Some(views);
+        };
+        let since = *self.unread.get_or_insert_with(|| {
+            tracing::warn!(target: "sparkles::watches", "a classification kept of {}@{} cannot be read, so its watches wait up to {:?} for it: {e}", on.main.name, on.branch, on.hold);
+            started
+        });
+        (since.elapsed() >= on.hold).then_some(views)
     }
 
     /// Read the branch's new commits.
     fn run(
         &mut self,
-        st: &AppState,
+        st: &Arc<AppState>,
         ds: &Arc<Dataset>,
         main: &Dataset,
         branch: &str,
         bounds: &WatchSettings,
+        hold: Duration,
     ) -> Out {
         let store: &Store = &ds.store;
         let on = On {
@@ -699,6 +766,7 @@ impl Follower {
             main,
             branch,
             ds,
+            hold,
         };
         let dataset = main.name.as_str();
         let fresh = self
@@ -715,6 +783,7 @@ impl Follower {
             cursor: self.cursor,
             found: Vec::new(),
             truncated: BTreeMap::new(),
+            unsure: BTreeMap::new(),
         };
         let live = store.snapshot();
         if !self.load.is_empty() {
@@ -774,9 +843,17 @@ impl Follower {
                     self.cursor = at;
                     continue 'pages;
                 }
-                self.commit(store, &page.snapshot, c, bounds, &on, &mut views, &mut out);
+                if !self.commit(store, &page.snapshot, c, bounds, &on, &mut views, &mut out) {
+                    break 'pages;
+                }
                 self.cursor = c.seq;
             }
+        }
+        for (i, seq) in std::mem::take(&mut out.unsure) {
+            let (time, author) = meta(store, seq);
+            // the owner of an inferred watch hides nothing
+            let m = unverified_match(&self.watches[i], seq, time, author, None);
+            out.found.push((self.watches[i].id.clone(), m));
         }
         for w in &self.watches {
             let over =
@@ -792,27 +869,15 @@ impl Follower {
         let (time, author) = meta(store, seq);
         for (w, v) in self.watches.iter().zip(&views.of) {
             let Some(v) = *v else { continue };
-            out.found.push((
-                w.id.clone(),
-                Match {
-                    commit: seq,
-                    time: time.clone(),
-                    own: author.as_deref() == Some(w.owner.key().as_str()),
-                    author: author.clone(),
-                    members: Vec::new(),
-                    count: 0,
-                    summary: false,
-                    partial: false,
-                    exact: false,
-                    inferred: false,
-                    view: views.list[v].sight.view.clone(),
-                },
-            ));
+            let view = views.list[v].sight.view.clone();
+            let m = unverified_match(w, seq, time.clone(), author.clone(), view);
+            out.found.push((w.id.clone(), m));
         }
     }
 
     /// Match one commit whose changes are listed. `views` are those of its page, decided
-    /// at the page's first commit that changes a watched graph.
+    /// at the page's first commit that changes a watched graph. `false` when the commit
+    /// waits for a kept classification, and nothing of it was read then.
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
@@ -823,7 +888,7 @@ impl Follower {
         on: &On,
         views: &mut Option<Views>,
         out: &mut Out,
-    ) {
+    ) -> bool {
         let changes: Vec<([Id; 4], bool)> = c
             .removed
             .iter()
@@ -832,9 +897,14 @@ impl Follower {
             .filter(|(q, _)| self.binding.graphs.contains_key(&q[3]))
             .collect();
         if changes.is_empty() {
-            return;
+            return true;
         }
-        let views = &*views.get_or_insert_with(|| self.views(on));
+        if views.is_none() {
+            *views = self.page_views(on);
+        }
+        let Some(views) = views.as_ref() else {
+            return false;
+        };
         // the hierarchy changes, whose IRIs are named first so that a new child counts
         let mut edges: Vec<(Option<String>, u32, u32, u8, bool)> = Vec::new();
         for (q, add) in &changes {
@@ -905,8 +975,22 @@ impl Follower {
             }
             self.probe(views, &named, bounds, &mut hits);
         }
+        for view in &views.list {
+            if !views.unread.contains(&view.graph)
+                || !changes
+                    .iter()
+                    .any(|(q, _)| self.binding.graphs[&q[3]] == view.graph)
+            {
+                continue;
+            }
+            for i in &view.inferred {
+                if !hits.contains_key(i) {
+                    out.unsure.insert(*i, c.seq);
+                }
+            }
+        }
         if hits.is_empty() {
-            return;
+            return true;
         }
         let (time, author) = meta(store, c.seq);
         let exact = true;
@@ -945,6 +1029,7 @@ impl Follower {
                 },
             ));
         }
+        true
     }
 
     /// Match the names `named` in each view against its watches, in the hierarchy the
@@ -973,7 +1058,8 @@ impl Follower {
                 if let Some(k) = views.kept.get(&view.graph)
                     && !view.inferred.is_empty()
                 {
-                    let stopped = climb(self.names.iri(n), &self.names, h, k, max, |anc, depth| {
+                    let mut climb = Climb::new(&self.names, h, k, max);
+                    let stopped = climb.run(self.names.iri(n), |anc, depth| {
                         let ws = self.names.get(anc).and_then(|a| entities.get(&a));
                         for &i in ws.into_iter().flatten() {
                             let w = &self.watches[i];
@@ -1051,89 +1137,169 @@ fn walk(start: u32, h: &Hierarchy, hidden: u8, max: usize, mut f: impl FnMut(u32
     false
 }
 
-/// Where a [`climb`] is.
+/// Where a [`Climb`] is.
 enum Step<'a> {
     Iri(&'a str),
     Group(HierarchyGroup),
 }
 
-/// Visit the ancestors of `start` in the asserted hierarchy `h` joined with the
-/// classification `kept`, nearest first, with the bounds of [`walk`]. An asserted edge
-/// and a direct edge between two groups of the classification are one level each, and
-/// the names of one group are at the same level.
-fn climb<'a>(
-    start: &'a str,
+/// A walk up the asserted hierarchy `h` joined with the classification `kept`. An
+/// asserted edge and a direct edge between two groups of the classification are one
+/// level each, and the names of one group are at the same level.
+struct Climb<'a> {
     names: &'a Names,
     h: Option<&'a Hierarchy>,
     kept: &'a KeptHierarchy,
     max: usize,
-    mut f: impl FnMut(&'a str, u32),
-) -> bool {
-    let mut iris: HashSet<&str> = HashSet::new();
-    let mut groups: HashSet<HierarchyGroup> = HashSet::new();
-    // steps that stay at a level go to the front and those that leave it to the back,
-    // so the queue is in the order of the levels
-    let mut queue: VecDeque<(Step, u32)> = VecDeque::new();
-    queue.push_back((Step::Iri(start), 0));
-    let (mut visited, mut examined) = (0usize, 0usize);
-    let max_edges = max.saturating_mul(8);
-    while let Some((at, d)) = queue.pop_front() {
-        match at {
-            Step::Iri(iri) => {
-                if !iris.insert(iri) {
-                    continue;
-                }
-                if iri != start {
-                    visited += 1;
-                    if visited > max {
-                        return true;
-                    }
-                    f(iri, d);
-                }
-                let above = h.and_then(|h| h.parents.get(&names.get(iri)?));
-                for &p in above.into_iter().flat_map(BTreeMap::keys) {
-                    examined += 1;
-                    queue.push_back((Step::Iri(names.iri(p)), d + 1));
-                }
-                for g in kept.groups(iri) {
-                    queue.push_front((Step::Group(g), d));
-                }
-            }
-            Step::Group(g) => {
-                if !groups.insert(g) {
-                    continue;
-                }
-                for p in kept.parents(g) {
-                    examined += 1;
-                    queue.push_back((Step::Group(p), d + 1));
-                }
-                for m in kept.members(g).take(max_edges.saturating_add(1)) {
-                    examined += 1;
-                    queue.push_front((Step::Iri(m), d));
-                }
-            }
-        }
-        if examined > max_edges {
-            return true;
-        }
-    }
-    false
+    iris: HashSet<&'a str>,
+    groups: HashSet<HierarchyGroup>,
+    /// Steps that stay at a level go to the front and those that leave it to the back,
+    /// so the queue is in the order of the levels.
+    queue: VecDeque<(Step<'a>, u32)>,
+    /// the steps that may still be taken or queued
+    left: usize,
 }
 
-/// The hierarchy of the classification kept of `graph`, if there is one.
+impl<'a> Climb<'a> {
+    /// A walk with the bounds of [`walk`]: at most `max` ancestors and `8 × max` steps,
+    /// where an edge, a group of a name and a name of a group are a step each.
+    fn new(
+        names: &'a Names,
+        h: Option<&'a Hierarchy>,
+        kept: &'a KeptHierarchy,
+        max: usize,
+    ) -> Climb<'a> {
+        Climb {
+            names,
+            h,
+            kept,
+            max,
+            iris: HashSet::new(),
+            groups: HashSet::new(),
+            queue: VecDeque::new(),
+            left: max.saturating_mul(8),
+        }
+    }
+
+    /// Queue `step` at `level`, which is the current one with `near`. `false` when no
+    /// step is left, and the queue does not grow then.
+    fn push(&mut self, step: Step<'a>, level: u32, near: bool) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        let seen = match &step {
+            Step::Iri(iri) => self.iris.contains(iri),
+            Step::Group(g) => self.groups.contains(g),
+        };
+        if seen {
+            return true;
+        }
+        if near {
+            self.queue.push_front((step, level));
+        } else {
+            self.queue.push_back((step, level));
+        }
+        true
+    }
+
+    /// Visit the ancestors of `start` with their distance, nearest first. `true` when a
+    /// bound stopped it.
+    fn run(&mut self, start: &'a str, mut f: impl FnMut(&'a str, u32)) -> bool {
+        let (names, h, kept) = (self.names, self.h, self.kept);
+        self.queue.push_back((Step::Iri(start), 0));
+        let mut visited = 0usize;
+        while let Some((at, d)) = self.queue.pop_front() {
+            match at {
+                Step::Iri(iri) => {
+                    if !self.iris.insert(iri) {
+                        continue;
+                    }
+                    if iri != start {
+                        visited += 1;
+                        if visited > self.max {
+                            return true;
+                        }
+                        f(iri, d);
+                    }
+                    let above = h.and_then(|h| h.parents.get(&names.get(iri)?));
+                    for &p in above.into_iter().flat_map(BTreeMap::keys) {
+                        if !self.push(Step::Iri(names.iri(p)), d + 1, false) {
+                            return true;
+                        }
+                    }
+                    for g in kept.groups(iri) {
+                        if !self.push(Step::Group(g), d, true) {
+                            return true;
+                        }
+                    }
+                }
+                Step::Group(g) => {
+                    if !self.groups.insert(g) {
+                        continue;
+                    }
+                    for p in kept.parents(g) {
+                        if !self.push(Step::Group(p), d + 1, false) {
+                            return true;
+                        }
+                    }
+                    for m in kept.members(g) {
+                        if !self.push(Step::Iri(m), d, true) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A match of `w` that says commit `seq` may have changed it.
+fn unverified_match(
+    w: &W,
+    seq: u64,
+    time: String,
+    author: Option<String>,
+    view: Option<String>,
+) -> Match {
+    Match {
+        commit: seq,
+        time,
+        own: author.as_deref() == Some(w.owner.key().as_str()),
+        author,
+        members: Vec::new(),
+        count: 0,
+        summary: false,
+        partial: false,
+        exact: false,
+        inferred: false,
+        view,
+    }
+}
+
+/// The hierarchy of the classification kept of `graph`, if there is one, read until
+/// [`KEPT_READ`] after `started`. An error says that one may be kept and was not read.
 #[cfg(feature = "ontology")]
-fn kept_hierarchy(on: &On, graph: Option<&str>) -> Option<KeptHierarchy> {
+fn kept_hierarchy(
+    on: &On,
+    graph: Option<&str>,
+    started: Instant,
+) -> sparkles::Result<Option<KeptHierarchy>> {
     let targets = match on.st.watches.import_targets.get() {
         Some(f) => f(on.st, on.ds),
         None => Default::default(),
     };
-    let handle = on.ds.dataset.ontology();
-    handle.kept_hierarchy(graph, &targets, &Default::default())
+    let opts = crate::jobs::classify::background_read_options(on.st, on.ds, started + KEPT_READ);
+    on.ds
+        .dataset
+        .ontology()
+        .kept_hierarchy(graph, &targets, &opts)
 }
 
 #[cfg(not(feature = "ontology"))]
-fn kept_hierarchy(_: &On, _: Option<&str>) -> Option<KeptHierarchy> {
-    None
+fn kept_hierarchy(_: &On, _: Option<&str>, _: Instant) -> sparkles::Result<Option<KeptHierarchy>> {
+    Ok(None)
 }
 
 #[cfg(not(feature = "ontology"))]
@@ -1256,4 +1422,76 @@ fn owner_principal(st: &AppState, owner: &Owner) -> Option<crate::auth::Principa
     }
     #[cfg(not(feature = "auth"))]
     None
+}
+
+#[cfg(all(test, feature = "ontology"))]
+mod tests {
+    use super::*;
+    use sparkles::handles::ontology::classify::ClassifyRequest;
+    use sparkles::handles::ontology::{ImportTargets, OntologyRequest};
+    use sparkles::sparql::QueryOptions;
+
+    /// The kept hierarchy of the classes that `body` states.
+    fn kept(body: &str) -> KeptHierarchy {
+        let ds = sparkles::Dataset::memory();
+        ds.update(&format!(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {{ <urn:X> a owl:Class . {body} }}"
+        ))
+        .unwrap();
+        let (o, c) = (OntologyRequest::default(), ClassifyRequest::default());
+        let opts = QueryOptions::default();
+        ds.ontology().classify(&o, &c, &opts).unwrap();
+        ds.ontology()
+            .kept_hierarchy(None, &ImportTargets::default(), &opts)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Climb from `urn:X`: whether a bound stopped it, the names visited, and the room
+    /// the queue took, which a `VecDeque` never gives back.
+    fn climbed(
+        names: &Names,
+        h: &Hierarchy,
+        k: &KeptHierarchy,
+        max: usize,
+    ) -> (bool, usize, usize) {
+        let mut c = Climb::new(names, Some(h), k, max);
+        let mut visited = 0;
+        let stopped = c.run("urn:X", |_, _| visited += 1);
+        (stopped, visited, c.queue.capacity())
+    }
+
+    #[test]
+    fn a_climb_queues_no_more_than_its_bound() {
+        const FAN: usize = 200;
+        let each = |f: &dyn Fn(usize) -> String| (0..FAN).map(f).collect::<String>();
+        let mut names = Names::default();
+        let mut asserted = Hierarchy::default();
+        let x = names.intern("urn:X");
+        for i in 0..FAN {
+            let p = names.intern(&format!("urn:P{i}"));
+            asserted.add(x, p, 1);
+        }
+        let none = Hierarchy::default();
+        let parents =
+            each(&|i| format!("<urn:P{i}> a owl:Class . <urn:X> rdfs:subClassOf <urn:P{i}> . "));
+        let equals = each(&|i| format!("<urn:P{i}> a owl:Class ; owl:equivalentClass <urn:X> . "));
+        for (what, h, k) in [
+            ("asserted parents", &asserted, kept("")),
+            ("classified parents", &none, kept(&parents)),
+            ("equivalent names", &none, kept(&equals)),
+        ] {
+            let (stopped, visited, room) = climbed(&names, h, &k, 1);
+            assert!(stopped, "{what}");
+            assert!(visited <= 1, "{what}: {visited}");
+            // eight steps, however the queue rounds its room up
+            assert!(room <= 16, "{what}: room for {room}");
+            // a bound above the fan-out visits every name
+            let (stopped, visited, _) = climbed(&names, h, &k, 10 * FAN);
+            assert!(!stopped, "{what}");
+            assert!(visited >= FAN, "{what}: {visited}");
+        }
+    }
 }

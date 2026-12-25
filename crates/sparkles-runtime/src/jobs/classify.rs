@@ -340,6 +340,25 @@ pub fn waiting(ds: &Dataset, now_ms: i64) -> bool {
     ds.dataset.jobs().builtin_waiting(now_ms).unwrap_or(false)
 }
 
+/// The options of a read of the kept classification for a background reader without a
+/// request: the classification's memory allowance and the shared pool, until `deadline`
+/// or the server drains.
+pub(crate) fn background_read_options(
+    st: &Arc<AppState>,
+    ds: &Dataset,
+    deadline: Instant,
+) -> sparkles::sparql::QueryOptions {
+    let mut opts = worker_options(st, ds);
+    let server = Arc::downgrade(st);
+    opts.deadline = Some(deadline);
+    opts.cancellation = Some(sparkles::task::Cancellation::from_check(move || {
+        server
+            .upgrade()
+            .is_none_or(|st| st.phase() == crate::obs::Phase::Draining)
+    }));
+    opts
+}
+
 /// The worker uses its own memory allowance and draws from the shared pool
 /// without inheriting an HTTP request's grant or deadline.
 fn worker_options(st: &AppState, ds: &Dataset) -> sparkles::sparql::QueryOptions {
