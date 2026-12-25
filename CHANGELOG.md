@@ -41,6 +41,8 @@
   as `--ff-only`, `--resolve`, `--exempt`, `--include-inferences` and the expected heads.
   They also refuse a commit message that the server would refuse.
 - A remote merge of a missing branch now says so instead of reporting a missing dataset.
+- Fixed gate overrides made through the language bindings, which recorded their principal
+  as `<urn:x-sparkles:principal:embedded>` with angle brackets instead of the plain IRI.
 
 ### Batched membership tests
 

@@ -246,7 +246,7 @@ pub fn run_with_cancellation(
                 expect_source_id: Some(decode(&a["expectSourceId"])?),
                 expect_target_id: Some(decode(&a["expectTargetId"])?),
                 gate_override: Some(sparkles::guard::GateOverride {
-                    principal: caller.principal.to_string(),
+                    principal: caller.principal.as_str().to_string(),
                     reason: reason.into(),
                     checks,
                 }),
