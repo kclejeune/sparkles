@@ -484,8 +484,6 @@ export type WritePreview = {
   entailments?: EntailmentDiff | null;
   entailmentsUnavailable?: string;
   error?: string;
-  entailments?: EntailmentDiff | null;
-  entailmentsUnavailable?: string;
 };
 
 const PREVIEW = 'application/vnd.sparkles.update-preview+json';
