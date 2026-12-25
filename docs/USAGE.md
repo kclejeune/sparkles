@@ -4392,7 +4392,7 @@ read, and the badge and edge lenses are absent when it has neither. `Shift+1` to
 turn the size, colour, badge and edge lens off and on again.
 
 The legend in the canvas's corner lists each encoding in words, such as "size is degree
-in the dataset, larger is higher" and "colour 3 is ex:Employee", with the number of nodes
+in the dataset, larger is higher" and "colour 3 is `ex:Employee`", with the number of nodes
 of each entry. Clicking an entry, or `Enter` on it, rings its nodes and fades the rest,
 and a second click clears them. **List** shows the drawn nodes as a table with a column
 per active lens, ordered by the size lens's value when one is on, and a screen reader

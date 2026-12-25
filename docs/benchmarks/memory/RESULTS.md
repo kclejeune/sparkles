@@ -192,7 +192,7 @@ matching answers across modes). Namespace ABBA runs:
 
 | 10.5M, ms | Automatic | Eager | Streamed |
 |---|---:|---:|---:|
-| `exists-bind`, researchers grouped by BIND(EXISTS { ?p ex:authorOf ?d }) | 8.4 | 8.8 | **7.7** |
+| `exists-bind`, researchers grouped by BIND(EXISTS { ?p `ex:authorOf` ?d }) | 8.4 | 8.8 | **7.7** |
 | `exists-bind-join`, students grouped by BIND(NOT EXISTS) on the city of their advisor's employer | 7.4 | 7.9 | **7.3** |
 | `exists-optional`, students with an OPTIONAL advisor who wrote a paper | 12.9 | **12.5** | 57.4 |
 | `optional-filter`, the same OPTIONAL with a plain FILTER condition | 40.8 | **12.3** | 45.9 |
@@ -202,7 +202,7 @@ Atlas runs measure 1-thread nested `EXISTS` and sorted-merge conditional `OPTION
 
 | 10.5M, ms | Eager | Streamed |
 |---|---:|---:|
-| `exists-agg`, SUM(IF(EXISTS { ?p ex:authorOf ?d }, 1, 0)) over researchers | 16.0 | **14.7** |
+| `exists-agg`, SUM(IF(EXISTS { ?p `ex:authorOf` ?d }, 1, 0)) over researchers | 16.0 | **14.7** |
 | `not-exists`, the bench query | **17.1** | 17.2 |
 | `exists-bind`, as in the table above | 12.5 | **12.2** |
 | `exists-bind-join`, as in the table above | 10.7 | **10.4** |
