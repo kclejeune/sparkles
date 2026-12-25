@@ -119,7 +119,7 @@ pub(crate) struct Bound {
 impl Bound {
     /// The maximum rule-instance visits allowed for a deletion on `c`.
     pub(crate) fn max_visits_for(c: &Closure) -> u64 {
-        let facts = c.graph.offset() as u64 + c.graph.live() as u64;
+        let facts = c.graph.base_facts() + c.graph.live() as u64;
         facts.saturating_mul(VISITS_PER_FACT).max(MIN_VISITS)
     }
 
@@ -4557,7 +4557,7 @@ fn estimate_deletion_visits(
 ) -> anyhow::Result<u64> {
     let g = &c.graph;
     let hi = g.len();
-    let total_facts = g.offset() as u64 + g.live() as u64;
+    let total_facts = g.base_facts() + g.live() as u64;
     if total_facts == 0 || removed.is_empty() {
         return Ok(0);
     }

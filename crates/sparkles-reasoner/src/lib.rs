@@ -2400,7 +2400,7 @@ impl Derivation {
             {
                 return Ok(None);
             }
-            let offset = base.len().max(1);
+            let offset = graph::BASE_IDS;
             let max_derived_rows = u32::MAX as u128 - offset as u128;
             let expanded_bytes =
                 predicate_components::checked_vec_layout_bytes(counts.raw, size_of::<[u64; 3]>());

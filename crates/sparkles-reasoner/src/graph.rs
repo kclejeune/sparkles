@@ -2,10 +2,11 @@
 //! store's index permutations, see [`crate::facts`]) and the derived tier in memory
 //! ([`crate::tier`]), with a hash index from triple to fact id over the derived tier.
 //!
-//! Facts are numbered from 0. The base tier's facts are the ids `[0, offset)`, which are
-//! not addressable one by one: an access reads the whole base tier or none of it. The
-//! derived facts follow from `offset` on, in the order of their first derivation.
-//! Semi-naive evaluation restricts any access path to an id range (`[lo, hi)`).
+//! Facts are numbered from 0. The base tier is id 0 as a whole, whatever its size: an
+//! access reads all of it or none, so its facts take no ids of their own. The derived facts
+//! follow from `offset` on, which is [`BASE_IDS`] with a base tier and 0 without one, in
+//! the order of their first derivation. Semi-naive evaluation restricts any access path to
+//! an id range (`[lo, hi)`), and [`Graph::span`] counts the facts of one.
 //!
 //! The triple index is split into shards by a hash of the triple, so that a merge of new
 //! facts deduplicates and fills them with one task per shard ([`Graph::merge`]). The merge
@@ -31,6 +32,9 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 pub(crate) use crate::tier::{Cands, Triple};
+
+/// The ids before the first derived fact of a graph over a base tier.
+pub(crate) const BASE_IDS: u32 = 1;
 
 const SHARDS: usize = 64;
 /// Batches smaller than this are merged on the calling thread.
@@ -810,12 +814,11 @@ impl Graph {
         self.try_settle()
     }
 
-    /// A graph whose ids `[0, base.len)` are the base tier (at least one id, so that
-    /// a base tier that grows later, see [`set_base`](Self::set_base), is still read).
+    /// A graph over `base`, whose derived facts start at [`BASE_IDS`].
     #[cfg(test)]
     pub fn with_base(base: Arc<Base>) -> Graph {
         Graph {
-            tier: Tier::new(base.len().max(1)),
+            tier: Tier::new(BASE_IDS),
             base: Some(base),
             ..Graph::default()
         }
@@ -829,7 +832,7 @@ impl Graph {
     ) -> Result<Graph, BudgetFailure> {
         let held = Held::try_new(budget, Self::fixed_heap_bytes())?;
         Ok(Graph {
-            tier: Tier::new(base.len().max(1)),
+            tier: Tier::new(BASE_IDS),
             base: Some(base),
             index: shards(),
             in_base: shards(),
@@ -852,9 +855,8 @@ impl Graph {
         n: usize,
         budget: &Arc<Budget>,
     ) -> Result<Graph, BudgetFailure> {
-        let offset = base.len().max(1);
         let mut g = Graph::try_with_capacity(n, budget)?;
-        g.tier.set_offset(offset);
+        g.tier.set_offset(BASE_IDS);
         g.base = Some(base);
         Ok(g)
     }
@@ -885,9 +887,8 @@ impl Graph {
     }
 
     /// Replace the base tier by `base`, the input graphs of a later snapshot of the same
-    /// generation. The derived facts keep their ids: the base tier stays the ids before
-    /// [`offset`](Self::offset), which are only read as a whole, so the new tier may hold
-    /// more facts than that. The cache of base facts that merges found is emptied, since
+    /// generation. The derived facts keep their ids, since the base tier is read as a whole
+    /// through the ids before [`offset`](Self::offset), whatever its size. The cache of base facts that merges found is emptied, since
     /// the new tier may not hold them.
     pub fn set_base(&mut self, base: Arc<Base>) -> Result<(), BudgetFailure> {
         debug_assert!(self.base.is_some() && self.offset() > 0);
@@ -2213,9 +2214,31 @@ impl Graph {
     }
 
     /// The size of the base tier now (an upper bound), which [`set_base`](Self::set_base)
-    /// may have changed since [`offset`](Self::offset) was set.
+    /// may have changed.
     fn base_len(&self) -> usize {
         self.base.as_ref().map_or(0, |b| b.len() as usize)
+    }
+
+    /// The facts of the base tier for an estimate: at least one with a base tier, and none
+    /// without.
+    pub fn base_facts(&self) -> u64 {
+        self.base.as_ref().map_or(0, |b| b.len().max(1))
+    }
+
+    /// The facts an access to the ids `[lo, hi)` can read, dead ones included: the base
+    /// tier's when the range includes it, and one per derived id.
+    pub fn span(&self, lo: u32, hi: u32) -> u64 {
+        let derived = u64::from(hi.saturating_sub(lo.max(self.offset())));
+        if self.reads_base(lo, hi) {
+            derived.saturating_add(self.base_facts())
+        } else {
+            derived
+        }
+    }
+
+    /// The facts of both tiers, dead ones included, for an estimate.
+    pub fn fact_count(&self) -> u64 {
+        self.span(0, self.len())
     }
 
     pub fn distinct_subjects(&self) -> usize {

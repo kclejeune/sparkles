@@ -465,10 +465,63 @@ fn f16_estimates_follow_the_new_base() {
     g.set_base(Arc::new(Base::new(store.snapshot(), &graphs).unwrap()))
         .unwrap();
     assert_eq!(before, (1, 1));
+    assert_eq!((g.offset(), g.fact_count()), (BASE_IDS, 4_000));
     assert_eq!(
         (g.distinct_subjects(), g.distinct_objects()),
         (1_000, 1_000)
     );
+}
+
+/// The base tier takes one id whatever its size, and the counts the estimates read hold
+/// its facts all the same, before and after the base is replaced.
+#[test]
+fn the_base_tier_takes_one_id_and_counts_in_full() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    let graphs = [sparkles_core::id::Id::DEFAULT_GRAPH];
+    let budget = Budget::unlimited();
+    for n in [0u64, 1, 500] {
+        let store = Store::in_memory(StoreOptions::default());
+        let nt: String = (0..n)
+            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let base = || Arc::new(Base::new(store.snapshot(), &graphs).unwrap());
+        assert_eq!(base().len(), n);
+        let stored = n.max(1);
+        for mut g in [
+            Graph::with_base_in(base(), &budget).unwrap(),
+            Graph::try_with_base_capacity(base(), 8, &budget).unwrap(),
+        ] {
+            assert_eq!((g.offset(), g.len()), (BASE_IDS, BASE_IDS));
+            assert_eq!((g.base_facts(), g.fact_count()), (stored, stored));
+            // ids no term of the store has
+            let derived: Vec<Triple> = (0..10).map(|i| [900_000 + i, 800_000, 7]).collect();
+            g.merge(vec![derived.clone()], Held::new(&budget)).unwrap();
+            assert_eq!(g.position(&derived[3]), Some(BASE_IDS + 3));
+            assert_eq!(g.len(), BASE_IDS + 10);
+            assert_eq!(g.fact_count(), stored + 10);
+            // the base tier alone, a delta of derived facts, and nothing
+            assert_eq!(g.span(0, BASE_IDS), stored);
+            assert_eq!(g.span(BASE_IDS + 4, g.len()), 6);
+            assert_eq!(g.span(0, BASE_IDS + 4), stored + 4);
+            assert_eq!(g.span(0, 0), 0);
+            assert_eq!(g.span(5, 5), 0);
+            assert!(g.reads_base(0, BASE_IDS) && !g.reads_base(BASE_IDS, g.len()));
+            assert_eq!(g.try_like(0, &budget, true).unwrap().offset(), BASE_IDS);
+            g.set_base(base()).unwrap();
+            assert_eq!(g.position(&derived[9]), Some(BASE_IDS + 9));
+            assert_eq!(g.fact_count(), stored + 10);
+        }
+    }
+    let g = Graph::default();
+    assert_eq!((g.offset(), g.base_facts(), g.fact_count()), (0, 0, 0));
 }
 
 #[test]

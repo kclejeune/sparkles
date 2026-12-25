@@ -1844,7 +1844,7 @@ impl Session {
             })
             || expanded < 4096
             || expanded < self.compiled.rules().len().saturating_mul(32)
-            || graph.len() > 64
+            || graph.fact_count() > 64
             || !self.hidden.is_empty()
             || !finite_positive(self.compiled.rules(), &self.terms)
         {
@@ -3008,7 +3008,7 @@ fn estimate(g: &Graph, a: &Atom, bound: &[bool]) -> (f64, f64) {
         Slot::Any => false,
     };
     let (sb, pb, ob) = (b(a.s), b(a.p), b(a.o));
-    let n = g.len().max(1) as f64;
+    let n = g.fact_count().max(1) as f64;
     let fan = (n / g.distinct_subjects() as f64).max(1.0);
     let per_p = (n / g.distinct_predicates() as f64).max(1.0);
     let unknown = match (sb, ob) {

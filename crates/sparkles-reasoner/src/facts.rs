@@ -241,7 +241,7 @@ pub(crate) struct Base {
     /// the input graph ids, sorted, with their positions in `graphs`
     sorted: Vec<(u64, usize)>,
     /// an upper bound of the number of facts (the sum over the input graphs)
-    len: u32,
+    len: u64,
     /// per predicate: quads in the store (an upper bound of the tier's)
     counts: RwLock<FxHashMap<u64, u64>>,
     /// whether a count could not be read from the index, and [`UNCOUNTED`] stood for it
@@ -354,14 +354,11 @@ impl Base {
         for g in &ids {
             n += snap.count(Perm::Gspo, &[*g])?;
         }
-        if n >= (u32::MAX / 2) as u64 {
-            anyhow::bail!("the input graphs hold {n} triples, more than the reasoner's row space");
-        }
         Ok(Base {
             snap,
             graphs: ids,
             sorted,
-            len: n as u32,
+            len: n,
             counts: RwLock::new(FxHashMap::default()),
             uncounted: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
@@ -403,7 +400,7 @@ impl Base {
 
     /// An upper bound of the number of facts.
     #[inline]
-    pub fn len(&self) -> u32 {
+    pub fn len(&self) -> u64 {
         self.len
     }
 

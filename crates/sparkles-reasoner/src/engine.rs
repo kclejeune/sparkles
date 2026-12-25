@@ -983,8 +983,8 @@ fn estimate(a: &Atom, bound: &[bool], (lo, hi): (u32, u32), g: Option<&Graph>) -
     if hi <= lo {
         return 0.0;
     }
-    let span = (hi - lo) as f64;
-    let n = g.len().max(1) as f64;
+    let span = g.span(lo, hi) as f64;
+    let n = g.fact_count().max(1) as f64;
     let frac = span / n;
     match a.p {
         Slot::Const(p) => {

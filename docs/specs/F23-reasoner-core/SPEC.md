@@ -219,9 +219,14 @@ and to 26 bytes for one whose ids are scattered. The first layout with terms of 
 would take 32 bytes with the same position table, or 28 with a table of one order's
 places alone, so its case is speed and not memory. Measuring the first layout
 against it is roadmap item 862, and a merge that deduplicates against the sorted orders
-without the triple index is item 863. The ids still start after the base tier's facts,
-so an input of more than `u32::MAX / 2` triples is still refused, and item 864 moves the
-base tier off the id space.
+without the triple index is item 863.
+
+The base tier takes one id, 0, whatever its size, since an access reads all of it or none.
+The derived ids start at 1 and may fill the rest of the 32 bits, so the size of the input
+does not reduce them and no size of input is refused for its row numbers. The planner's
+estimates and the bound of a deletion's visits read the base tier's size from the tier
+rather than from the id range. A closure operator numbers the nodes and distinct edges of
+one relation in 32 bits, and a relation past that is refused with an error.
 
 The candidates of every probe are visited by ascending id, as the row lists gave them:
 the id list of a predicate ascends, a probe with a bound subject or object finds ids

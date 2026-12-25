@@ -633,7 +633,7 @@ impl Walk<'_, '_> {
             // a few places along it
             let stored = match p {
                 Some(p) => base.count_p(p),
-                None => base.len() as u64,
+                None => base.len(),
             };
             self.spent |= stored >= UNCOUNTED;
             let stored = stored as f64;

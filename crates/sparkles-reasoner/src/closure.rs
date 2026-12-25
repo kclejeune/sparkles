@@ -1879,6 +1879,19 @@ struct Local {
     _held: Held,
 }
 
+/// Refuse `n` nodes or edges of one relation past what the 32-bit numbers of [`Local`]
+/// count. The base tier has no such bound of its own, so an input can reach this one.
+fn index_room(n: usize, held: &Held) -> Result<(), BudgetFailure> {
+    if n < u32::MAX as usize {
+        return Ok(());
+    }
+    let budget = held.budget();
+    Err(BudgetFailure::local(
+        budget.used().saturating_add(budget.available()),
+        format!(" (a closure over {n} nodes or edges exceeds its 32-bit index)"),
+    ))
+}
+
 struct Builder {
     ids: Vec<u64>,
     at: FxHashMap<u64, u32>,
@@ -1952,6 +1965,7 @@ impl Builder {
         if let Some(&n) = self.at.get(&id) {
             return Ok((n, false));
         }
+        index_room(self.ids.len(), &self.held)?;
         self.room(1)?;
         let n = self.ids.len() as u32;
         self.ids.push(id);
@@ -1985,6 +1999,7 @@ impl Builder {
         let mut pairs = std::mem::take(&mut self.pairs);
         pairs.sort_unstable();
         pairs.dedup();
+        index_room(pairs.len(), &self.held)?;
         self.held
             .try_grow((n + 1 + pairs.len()) * size_of::<u32>())?;
         let mut off = vec![0u32; n + 1];
@@ -3979,6 +3994,17 @@ mod directed_tests {
             b.edge(x, z).unwrap();
         }
         b.finish(Vec::new()).unwrap()
+    }
+
+    /// An input past 32-bit counts is refused instead of wrapping its offsets.
+    #[test]
+    fn a_relation_past_the_local_index_is_refused() {
+        let held = Held::new(&Budget::unlimited());
+        index_room(u32::MAX as usize - 1, &held).unwrap();
+        for n in [u32::MAX as usize, 1 << 33] {
+            let e = index_room(n, &held).unwrap_err();
+            assert!(e.to_string().contains("32-bit index"), "{e}");
+        }
     }
 
     #[test]

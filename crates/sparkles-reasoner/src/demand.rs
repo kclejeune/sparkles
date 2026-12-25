@@ -2495,8 +2495,8 @@ fn collect_pass1_indexed(
     {
         let mut memo = crate::facts::Memo::default();
         let mut total_raw = 0u64;
-        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len() as u64)
-            .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
+        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len())
+            .then_some(base.len().max(WITNESS_RAW_LIMIT));
         let mut preds: Vec<u64> = Vec::with_capacity(vocab.schema.len() + 2);
         preds.extend(vocab.schema.iter().copied());
         for p in [terms.rdf_first, terms.rdf_rest] {
@@ -2712,8 +2712,8 @@ fn collect_pass2_indexed(
         let mut memo = crate::facts::Memo::default();
         let mut probes = 0usize;
         let mut total_raw = 0u64;
-        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len() as u64)
-            .then_some((base.len() as u64).max(WITNESS_RAW_LIMIT));
+        let total_raw_limit = (base.one_graph() || base.snap.len() > base.len())
+            .then_some(base.len().max(WITNESS_RAW_LIMIT));
         let is_schema_or_list_pred =
             |p: u64| vocab.schema.contains(&p) || p == terms.rdf_first || p == terms.rdf_rest;
 
@@ -3096,9 +3096,9 @@ pub(crate) fn refine_schema(
             return Ok(());
         }
     }
-    let prefer_full_scan = graph.base().is_some_and(|base| {
-        base.len() <= 4096 && base.snap.len() > (base.len() as u64).saturating_mul(2)
-    });
+    let prefer_full_scan = graph
+        .base()
+        .is_some_and(|base| base.len() <= 4096 && base.snap.len() > base.len().saturating_mul(2));
     let pass1 = if prefer_full_scan {
         PassOutcome::FallbackScan
     } else {

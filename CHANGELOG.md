@@ -22,6 +22,8 @@
 - Materialization sorts the derived facts of large runs through entries of 8 bytes instead
   of 16 when their terms fit 32 bits, and keeps the ids of a closure as intervals instead
   of lists. Both lower the memory that a run needs while it indexes a large closure.
+- Reasoning no longer refuses an input of more than 2,147,483,647 triples. One relation
+  that a closure operator computes may hold up to 4,294,967,294 distinct edges.
 
 ### Batched membership tests
 
