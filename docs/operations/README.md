@@ -262,7 +262,9 @@ A replica starts from a verified capture or backup. It needs whole-dataset read 
 mutual TLS peer in the configured roster. [Replication status](../API.md#replication) reports lag and
 the last contact. `/$/health/replica` succeeds when any replica is ready. The web console shows the same
 status under **Admin > Replication**, where a server admin can pause, resume, reseed, promote or demote
-the dataset. Pointing a replica at another primary needs the `sparkles` command.
+the dataset. The page does not point a replica at another primary, which takes
+[`sparkles replication follow`](../USAGE.md#replication) or
+[`POST /$/replication/{ds}/follow`](../API.md#replication).
 
 Failover is manual, and promoting a lagging replica can lose recent writes.
 

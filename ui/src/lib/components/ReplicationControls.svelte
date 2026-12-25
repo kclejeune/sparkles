@@ -11,6 +11,7 @@
     lagText,
     MAX_CATCH_UP_SECONDS,
     promotionRisk,
+    replicationIdentity,
     runReplicationAction,
     type ReplicationAction,
     type ReplicationStatus,
@@ -45,8 +46,20 @@
   let catchUp = $state<number | null>(0);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  // what the open dialog was about: consent to change one copy and its primary is not consent
+  // to change another, even if the first comes back
+  let asked = $state<string | null>(null);
+  let moved = $state(false);
   let gone = false;
   onDestroy(() => (gone = true));
+
+  const identity = $derived(replicationIdentity(status));
+  $effect(() => {
+    // the action under way may itself change the identity
+    if (open === null || busy || identity === asked) return;
+    moved = true;
+    typed = '';
+  });
 
   const actions = $derived(availableActions(status));
   const catchUpOk = $derived(
@@ -60,7 +73,9 @@
         ? 'The replication status is not current. Wait for a fresh read.'
         : !actions.includes(open)
           ? 'The dataset’s replication state changed, and this action no longer applies.'
-          : null,
+          : moved || identity !== asked
+            ? 'The dataset’s ID or its primary changed after this dialog opened. Cancel, and start again.'
+            : null,
   );
   const incomplete = $derived(
     open === null ||
@@ -71,6 +86,8 @@
 
   function ask(a: ReplicationAction) {
     open = a;
+    asked = identity;
+    moved = false;
     typed = '';
     catchUp = 0;
     error = null;
@@ -188,7 +205,7 @@
       />
     </label>
   {/if}
-  {#if blocked && !busy && !error}<p class="muted" role="status">{blocked}</p>{/if}
+  {#if blocked && !busy}<p class="muted" role="status">{blocked}</p>{/if}
 </ConfirmDangerModal>
 
 <style>

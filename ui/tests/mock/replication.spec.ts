@@ -308,6 +308,50 @@ test.describe('role changes', () => {
     await expect(confirm).toBeDisabled();
   });
 
+  const moves: [string, object][] = [
+    ['primary', { primary: { url: 'https://other.example.org:3030', dataset: 'uni' } }],
+    ['primary’s dataset', { primary: { ...REPLICA.primary, dataset: 'other' } }],
+    ['dataset ID', { datasetId: '22222222-0000-4000-8000-000000000000' }],
+  ];
+  for (const [what, change] of moves)
+    test(`another ${what} under an open dialog voids the typed name`, async ({ page }) => {
+      const { s, posts, dialog, confirm } = await promotable(page, ok({ role: 'primary' }));
+      const name = dialog.getByLabel('Type the dataset name to confirm');
+      await name.fill('uni');
+      await expect(confirm).toBeEnabled();
+      s.reply = ok({ ...REPLICA, ...change });
+      const notice = dialog.getByRole('status');
+      await expect(notice).toContainText('changed after this dialog opened', { timeout: 15_000 });
+      await expect(name).toHaveValue('');
+      await name.fill('uni');
+      await expect(confirm).toBeDisabled();
+      // the first state coming back does not bring the consent back
+      const asked = s.asked;
+      s.reply = ok(REPLICA);
+      await expect.poll(() => s.asked, { timeout: 15_000 }).toBeGreaterThan(asked + 1);
+      await expect(notice).toContainText('changed after this dialog opened');
+      await expect(confirm).toBeDisabled();
+      expect(posts).toEqual([]);
+      // a new dialog is about the state it shows
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await actions(page).getByRole('button', { name: 'Promote…' }).click();
+      await name.fill('uni');
+      await expect(confirm).toBeEnabled();
+    });
+
+  test('a failed permission check offers no action until it succeeds', async ({ page }) => {
+    await serve(page, ok(PRIMARY));
+    let broken = true;
+    await page.route('**/$/whoami', (route) => (broken ? offline(route) : route.fallback()));
+    await open(page);
+    await expect(role(page)).toHaveText('Standalone');
+    await expect(page.getByText('Could not check your permissions.')).toBeVisible();
+    await expect(actions(page)).toHaveCount(0);
+    broken = false;
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await expect(actions(page).getByRole('button', { name: 'Demote…' })).toBeEnabled();
+  });
+
   test('a status read from before the change does not undo it', async ({ page }) => {
     const s = await serve(page, ok(PRIMARY));
     await page.route('**/$/replication/uni/demote', ok({ role: 'demoted' }));

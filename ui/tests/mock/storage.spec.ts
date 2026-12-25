@@ -275,3 +275,130 @@ test('an in-memory dataset has no file sizes', async ({ page }) => {
   await expect(figure(page, 'On disk')).toHaveCount(0);
   await expect(panel(page, 'Branches').locator('tbody tr').first()).toContainText('In memory');
 });
+
+const compactTask = (id: string, dataset: string, message: string) => ({
+  id,
+  kind: 'compact',
+  dataset,
+  state: 'done',
+  startedAt: '2026-10-01T10:00:00.000Z',
+  message,
+});
+
+for (const outcome of ['success', 'failure'] as const)
+  test(`a pending compaction stays with the view that asked for it: ${outcome}`, async ({
+    page,
+  }) => {
+    await serve(page);
+    await page.route('**/$/compact/uni', (route) =>
+      route.fulfill({ status: 202, json: compactTask('new', 'uni', 'the new task') }),
+    );
+    const held = await hold(page, '**/$/compact/uni', (route) =>
+      outcome === 'success'
+        ? route.fulfill({ status: 202, json: compactTask('old', 'uni', 'the old task') })
+        : offline(route),
+    );
+    // its answer comes after the old one, so the old cleanup could end its busy state
+    const second = await hold(page, '**/$/compact/thes', (route) =>
+      route.fulfill({ status: 202, json: compactTask('t', 'thes', 'the thes task') }),
+    );
+    await open(page);
+    const button = page.getByRole('button', { name: 'Compact…' });
+    const dialog = page.getByRole('dialog', { name: 'Compact this dataset?' });
+    const confirm = dialog.getByRole('button', { name: 'Compact', exact: true });
+    await button.click();
+    await confirm.click();
+    await held.asked;
+
+    // the next dataset is not busy with it
+    await follow(page, '/ui/admin/storage?ds=thes');
+    await expect(page.getByText(/branches of thes/)).toBeVisible();
+    await expect(dialog).toBeHidden();
+    await button.click();
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await second.asked;
+
+    // neither is a new view of the same dataset, which keeps its own task
+    await follow(page, '/ui/admin/storage?ds=uni');
+    await expect(page.getByText(/branches of uni/)).toBeVisible();
+    await button.click();
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await expect(page.getByText('the new task')).toBeVisible();
+    await button.click();
+    await held.release();
+    await expect(
+      page.getByText(outcome === 'success' ? 'Compaction of uni started' : 'Could not compact uni'),
+    ).toBeVisible();
+    await expect(page.getByText('the new task')).toBeVisible();
+    await expect(page.getByText('the old task')).toHaveCount(0);
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await expect(confirm).toBeEnabled();
+    await second.release();
+    await expect(page.getByText('the thes task')).toHaveCount(0);
+  });
+
+test('an old compaction does not end the busy state of a newer one', async ({ page }) => {
+  await serve(page);
+  const newer = await hold(page, '**/$/compact/uni', (route) =>
+    route.fulfill({ status: 202, json: compactTask('new', 'uni', 'the new task') }),
+  );
+  // the route added last answers first
+  const older = await hold(page, '**/$/compact/uni', offline);
+  await open(page);
+  const button = page.getByRole('button', { name: 'Compact…' });
+  const dialog = page.getByRole('dialog', { name: 'Compact this dataset?' });
+  const confirm = dialog.getByRole('button', { name: 'Compact', exact: true });
+  await button.click();
+  await confirm.click();
+  await older.asked;
+  await follow(page, '/ui/admin/storage?ds=thes');
+  await expect(page.getByText(/branches of thes/)).toBeVisible();
+  await follow(page, '/ui/admin/storage?ds=uni');
+  await expect(page.getByText(/branches of uni/)).toBeVisible();
+  await button.click();
+  await confirm.click();
+  await newer.asked;
+  await older.release();
+  await expect(confirm).toBeDisabled();
+  await newer.release();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('the new task')).toBeVisible();
+});
+
+test('a dataset admin sees the sizes and cannot compact', async ({ page }) => {
+  await serve(page);
+  await page.route('**/$/whoami', (route) =>
+    route.fulfill({
+      json: {
+        authEnabled: true,
+        principal: { kind: 'user', name: 'keeper' },
+        method: 'session',
+        csrfToken: 'x',
+        server: [],
+        datasets: { uni: 'admin' },
+        canMintTokens: false,
+        logout: true,
+      },
+    }),
+  );
+  await open(page);
+  await expect(panel(page, 'Branches').locator('tbody tr')).toHaveCount(4);
+  await expect(page.getByText('Compacting needs the server-admin permission.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Compact…' })).toHaveCount(0);
+});
+
+test('a failed permission check offers no compaction until it succeeds', async ({ page }) => {
+  await serve(page);
+  let broken = true;
+  await page.route('**/$/whoami', (route) => (broken ? offline(route) : route.fallback()));
+  await open(page);
+  await expect(panel(page, 'Branches').locator('tbody tr')).toHaveCount(4);
+  await expect(page.getByText('Could not check your permissions.')).toBeVisible();
+  const button = page.getByRole('button', { name: 'Compact…' });
+  await expect(button).toHaveCount(0);
+  broken = false;
+  await page.getByRole('button', { name: 'Check again' }).click();
+  await expect(button).toBeVisible();
+});

@@ -96,6 +96,10 @@ export const runReplicationAction = (
       : { method: 'POST' },
   );
 
+/** Which copy this is and what it follows. A role change is confirmed for one of these. */
+export const replicationIdentity = (s: ReplicationStatus): string =>
+  JSON.stringify([s.datasetId ?? null, s.primary?.url ?? null, s.primary?.dataset ?? null]);
+
 /** Whether this server runs a follower for the replica. */
 export const hasFollower = (s: ReplicationStatus) =>
   s.role === 'replica' && s.maxContactAgeMs != null;

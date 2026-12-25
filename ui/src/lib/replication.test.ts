@@ -6,6 +6,7 @@ import {
   lagText,
   promotionRisk,
   replicationHealth,
+  replicationIdentity,
   replicationStatus,
   runReplicationAction,
   statusReport,
@@ -144,6 +145,29 @@ it('copies the status with its time and staleness', () => {
     observedAt: '2026-10-01T00:00:00.000Z',
     stale: true,
     role: 'primary',
+  });
+});
+
+describe('replicationIdentity', () => {
+  const s = {
+    dataset: 'org',
+    role: 'replica',
+    datasetId: 'a',
+    primary: { url: 'https://p', dataset: 'org' },
+  } as ReplicationStatus;
+
+  it('holds while the replica moves on', () => {
+    expect(replicationIdentity({ ...s, applied: 9, state: 'paused' })).toBe(replicationIdentity(s));
+  });
+
+  it('changes with the dataset ID, the primary and its dataset', () => {
+    const others = [
+      { ...s, datasetId: 'b' },
+      { ...s, primary: { url: 'https://q', dataset: 'org' } },
+      { ...s, primary: { url: 'https://p', dataset: 'other' } },
+      { ...s, primary: undefined },
+    ];
+    expect(new Set([s, ...others].map(replicationIdentity)).size).toBe(5);
   });
 });
 

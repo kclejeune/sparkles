@@ -22,6 +22,7 @@
   import PageActions from '$components/PageActions.svelte';
   import ReadNotice from '$components/ReadNotice.svelte';
   import ReplicationControls from '$components/ReplicationControls.svelte';
+  import ServerAdminNotice from '$components/ServerAdminNotice.svelte';
 
   const POLL_MS = 5_000;
   const STALE_MS = 20_000;
@@ -42,7 +43,6 @@
   const phase = $derived(read.ds === ds ? read.phase(now) : 'loading');
   const place = $derived(status ? topology(status) : null);
   const health = $derived(status ? replicationHealth(status) : null);
-  const admin = $derived(auth.loaded && auth.hasServer('server-admin'));
 
   onMount(() => {
     const tick = setInterval(() => (now = Date.now()), 1000);
@@ -308,7 +308,7 @@
     <section class="panel" aria-labelledby="actions-title">
       <div class="panel-head"><h2 id="actions-title">Actions</h2></div>
       <div class="panel-body">
-        {#if admin}
+        {#if auth.serverAdmin}
           {#key ds}
             {@const name = ds}
             <ReplicationControls
@@ -318,10 +318,8 @@
               onchanged={() => changed(name)}
             />
           {/key}
-        {:else if !auth.loaded}
-          <p class="faint">Checking your permissions…</p>
         {:else}
-          <p class="faint">Changing replication needs the server-admin permission.</p>
+          <ServerAdminNotice action="Changing replication" />
         {/if}
       </div>
     </section>

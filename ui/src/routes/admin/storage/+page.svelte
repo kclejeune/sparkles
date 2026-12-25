@@ -22,10 +22,12 @@
   import { useCommands } from '$lib/launcher.svelte';
   import { poll, type PollRetry } from '$lib/poll';
   import { DatasetRead } from '$lib/read-state.svelte';
+  import { Generation } from '$lib/supersede';
   import ConfirmDangerModal from '$components/ConfirmDangerModal.svelte';
   import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
   import ReadNotice from '$components/ReadNotice.svelte';
+  import ServerAdminNotice from '$components/ServerAdminNotice.svelte';
   import TaskProgress from '$components/TaskProgress.svelte';
 
   // Compaction moves while the page is open, and its status is cheap. The sizes walk the
@@ -87,10 +89,13 @@
 
   $effect(() => {
     const name = ds;
-    if (!name) return;
+    // a compaction asked for in an earlier view, even one of this dataset, is not this view's
+    view.bump();
     task = null;
-    asking = false;
+    asking = starting = false;
+    startError = null;
     allBranches = allGenerations = false;
+    if (!name) return;
     // the first reads start at once, and their state is no reason to start over
     const pollers = untrack(() => [
       poll((retry) => loadCompaction(name, retry), {
@@ -104,6 +109,7 @@
       }),
     ]);
     return () => {
+      view.bump();
       for (const p of pollers) p.stop();
       for (const r of reads) r.stop();
     };
@@ -116,21 +122,25 @@
   }
 
   // --- compacting now -------------------------------------------------------------------
+  /** One dataset shown once: a return to a dataset is a new view. */
+  const view = new Generation();
   let readOnly = $state(false);
   let asking = $state(false);
   let starting = $state(false);
   let startError = $state<string | null>(null);
   let task = $state.raw<api.Task | null>(null);
-  const canCompact = $derived(auth.loaded && !readOnly && auth.can(ds, 'admin'));
+  const canCompact = $derived(auth.serverAdmin && !readOnly);
 
   async function compact() {
     const name = ds;
-    if (!name || starting) return;
+    if (!name || starting || !canCompact) return;
+    const shown = view.current;
+    const current = () => view.isCurrent(shown) && name === ds;
     starting = true;
     startError = null;
     try {
       const started = await api.compact(name);
-      if (name !== ds) {
+      if (!current()) {
         toasts.push('info', `Compaction of ${name} started`, `Task ${started.id}`);
         return;
       }
@@ -138,10 +148,10 @@
       asking = false;
       void compaction.load(name);
     } catch (e) {
-      if (name === ds && asking) startError = api.errorMessage(e);
+      if (current() && asking && canCompact) startError = api.errorMessage(e);
       else toasts.error(`Could not compact ${name}`, e);
     } finally {
-      starting = false;
+      if (current()) starting = false;
     }
   }
 
@@ -207,6 +217,7 @@
       </p>
     {/if}
   {:else}
+    {#if !readOnly}<ServerAdminNotice action="Compacting" />{/if}
     {#if task}
       {#key task.id}<TaskProgress {task} onfinish={refresh} />{/key}
     {/if}
@@ -456,7 +467,7 @@
 </div>
 
 <ConfirmDangerModal
-  open={asking}
+  open={asking && canCompact}
   title="Compact this dataset?"
   confirmLabel="Compact"
   busy={starting}
