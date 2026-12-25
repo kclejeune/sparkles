@@ -947,7 +947,7 @@ impl<'a> Compiler<'_, 'a> {
                 Test::False => Ok(Vec::new()),
                 Test::Prop(p) if p.has.is_some() || p.min.is_some() => Ok(vec![Site {
                     target: p.path.target(),
-                    rest: (!p.is_some()).then(|| Test::Prop(p)),
+                    rest: (!p.is_some()).then_some(Test::Prop(p)),
                 }]),
                 _ => Err(Halt::Skip(UNTARGETED)),
             },
