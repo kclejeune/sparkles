@@ -385,6 +385,66 @@ test('a value typed over another one of a sequence path keeps both places apart'
   );
 });
 
+test('Keep mine puts each value of a sequence path back in its place', async ({
+  page,
+  request,
+}) => {
+  await update(
+    request,
+    `INSERT DATA {
+      ex:keeper a ex:Person ; rdfs:label "Keeper Person"@en ; ex:worksFor ex:andes ;
+        ex:knows ex:keepA , ex:keepB .
+      ex:keepA a ex:Person ; rdfs:label "Keep A"@en ; ex:email "a@keep.example" .
+      ex:keepB a ex:Person ; rdfs:label "Keep B"@en ; ex:email "b@keep.example" .
+    }`,
+  );
+  const stored = async () => {
+    const r = await request.get(`/${DS}/sparql`, {
+      params: {
+        query: `SELECT ?s ?e { ?s <${W}email> ?e FILTER(STRSTARTS(STR(?s), "${W}keep")) }`,
+      },
+      headers: { Accept: 'application/sparql-results+json' },
+    });
+    return (await r.json()).results.bindings
+      .map(
+        (b: { s: { value: string }; e: { value: string } }) =>
+          `${b.s.value.slice(W.length)} ${b.e.value}`,
+      )
+      .sort();
+  };
+  const form = await openEdit(page, 'keeper');
+  const inputs = form.locator('.ff', { hasText: 'Contact emails' }).locator('input');
+  await expect(inputs).toHaveCount(2);
+  const a = (await inputs.first().inputValue()) === 'a@keep.example' ? 0 : 1;
+  await inputs.nth(a).fill('c@keep.example');
+  // another writer replaces the value the person left alone
+  await update(
+    request,
+    'DELETE DATA { ex:keepB ex:email "b@keep.example" } ; INSERT DATA { ex:keepB ex:email "d@keep.example" }',
+  );
+  const save = form.getByRole('button', { name: 'Save' });
+  await save.click();
+  const conflicts = form.getByRole('region', { name: 'Conflicting changes' });
+  await expect(conflicts).toContainText('d@keep.example');
+  await conflicts.getByRole('button', { name: 'Keep mine' }).click();
+  await expect(conflicts).toHaveCount(0);
+  await save.click();
+  await expect(page.getByText(/^Saved commit/)).toBeVisible();
+  expect(await stored()).toEqual(['keepA c@keep.example', 'keepB b@keep.example']);
+
+  // when that value's statement is gone, the form cannot place it and says so
+  await expect(inputs).toHaveCount(2);
+  const c = (await inputs.first().inputValue()) === 'c@keep.example' ? 0 : 1;
+  await inputs.nth(c).fill('e@keep.example');
+  await update(request, 'DELETE DATA { ex:keepB ex:email "b@keep.example" }');
+  await save.click();
+  await expect(conflicts).toBeVisible();
+  await conflicts.getByRole('button', { name: 'Keep mine' }).click();
+  await expect(page.getByText('These values cannot be kept')).toBeVisible();
+  await expect(conflicts).toBeVisible();
+  expect(await stored()).toEqual(['keepA c@keep.example']);
+});
+
 test('the fields wait while a save is in flight', async ({ page }) => {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));

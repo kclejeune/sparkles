@@ -22,6 +22,7 @@ import {
   optionOf,
   reachable,
   nestedField,
+  rebaseOrigins,
   storedEntry,
   templateFits,
   valueReason,
@@ -777,6 +778,51 @@ describe('fields with complex paths', () => {
     ).toEqual({ [two.id]: from });
     expect(changes({ ...two, addable: undefined }, [lit('B'), lit('C')], from)).toEqual([
       { field: two.id, remove: [lit('A')], add: [lit('C')] },
+    ]);
+  });
+
+  it('keeps the person’s values in their places over a concurrent change', () => {
+    const terms = (text: string) => [...text].map((v) => (v === '-' ? undefined : lit(v)));
+    /** The change after `Keep mine`, for one-letter values (`-`: no origin). */
+    const kept = (loaded: string, now: string, mine: string, from: string) => {
+      const current = terms(mine).map((t) => t ?? null);
+      const origins = rebaseOrigins(
+        terms(loaded) as Term[],
+        terms(now) as Term[],
+        current,
+        terms(from),
+      );
+      if (!origins) return null;
+      const f = names({ values: [...now].map(at) });
+      const text = (ts: Term[]) => ts.map((t) => t.value).join('');
+      const [c] = changes(f, current, origins);
+      return c ? `${text(c.remove)}>${text(c.add)}` : '';
+    };
+    // B was replaced by D, so B goes back there, whatever the order of the stored values
+    expect(kept('AB', 'AD', 'CB', 'AB')).toBe('AD>CB');
+    expect(kept('AB', 'DA', 'CB', 'AB')).toBe('AD>CB');
+    // the place of an edited value was changed, and the other value was removed
+    expect(kept('AB', 'DB', 'C', 'A')).toBe('DB>C');
+    // B was dropped by the person, so the new value D goes too
+    expect(kept('AB', 'AD', 'C', 'A')).toBe('AD>C');
+    // a typed value keeps the place it had been given
+    expect(kept('AB', 'DA', 'NB', '-B')).toBe('AD>NB');
+    // both people wrote the same value
+    expect(kept('AB', 'CB', 'CB', 'AB')).toBe('');
+    // an unrelated value came or went
+    expect(kept('AB', 'ABD', 'CB', 'AB')).toBe('AD>C');
+    expect(kept('ABE', 'AB', 'CB', 'AB')).toBe('A>C');
+    // no single place is left for B: its statement is gone, or two of them changed
+    expect(kept('AB', 'A', 'CB', 'AB')).toBeNull();
+    expect(kept('AB', 'DE', 'CB', 'AB')).toBeNull();
+    expect(kept('AB', 'ADE', 'CB', 'AB')).toBeNull();
+    expect(kept('ABE', 'AD', 'CB', 'AB')).toBeNull();
+  });
+
+  it('never drops a value whose origin is no longer stored', () => {
+    const f = names({ values: [at('A'), at('D')] });
+    expect(changes(f, [lit('C'), lit('B')], [lit('A'), lit('B')])).toEqual([
+      { field: f.id, remove: [lit('A'), lit('D')], add: [lit('C'), lit('B')] },
     ]);
   });
 

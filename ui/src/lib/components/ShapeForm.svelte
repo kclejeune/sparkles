@@ -22,6 +22,7 @@
     choiceGroup,
     detachLost,
     entryOf,
+    rebaseOrigins,
     storedEntry,
     fieldDomId,
     fieldKey,
@@ -580,6 +581,19 @@
     const key = conflictKey(c);
     const f = conflictField(model, nodes, c);
     if (!f || !model) return;
+    let from: (Term | undefined)[] | null = null;
+    if (!take && f.addable === false && !f.constraints.list) {
+      const loaded = f.values.map((v) => v.term);
+      from = rebaseOrigins(loaded, c.now, current[key] ?? [], origins[key] ?? []);
+      if (!from) {
+        toasts.push(
+          'error',
+          'These values cannot be kept',
+          'Another commit changed this field, and the form cannot tell which statement each of your values replaces. Take the stored values or reload the form.',
+        );
+        return;
+      }
+    }
     if (!take && f.constraints.node?.length) {
       // the person keeps a child that another commit removed: it is saved as a new child
       // with all its values, and so are the stored children under it
@@ -615,6 +629,7 @@
         ]
       : c.now.map((term) => ({ term, graph }));
     if (take) entries[key] = entriesOf(fieldOf(key) ?? f, model);
+    else if (from) entries[key] = entries[key].map((e, i) => ({ ...e, from: from[i] }));
     confirmed = null;
     check = null;
     conflicts = (conflicts ?? []).filter((x) => conflictKey(x) !== key);

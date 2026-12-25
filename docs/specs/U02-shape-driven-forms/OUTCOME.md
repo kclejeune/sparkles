@@ -53,9 +53,11 @@ nested model, which refused such fields before.
 
 The browser keeps the stored value each input started from. A change to a field that cannot
 grow lists each new value at the position of the value it replaces, also when the new value
-equals another stored one, and **Add** appears only while a place is free. A nested child
-that another commit removed is not written again when it has values behind a complex path,
-because the steps in between went with it.
+equals another stored one, and **Add** appears only while a place is free. **Keep mine** on
+a conflict puts each value back in its place when the stored values show which place that
+is. Otherwise the form keeps the conflict open and asks the person to take the stored
+values or reload. A nested child that another commit removed is not written again when it
+has values behind a complex path, because the steps in between went with it.
 
 Library tests cover each kind of path, replacement by position, shared values, conflicts,
 nested children, the row allowance and the changes that are refused. Vitest covers the
@@ -107,27 +109,29 @@ touched resources, shared across shapes and both states. Exactly 500 is accepted
 next target refuses the check rather than returning a partial conformance report.
 
 Dependency analysis admits owned path normalization, generated prefixes and memo copies
-before cloning them. Lexical copies charge each 128-byte chunk to the same structural work
-allowance. SPARQL dependency localization follows joins and property paths from the focus
-node, and reads the property functions for lists and containers as the triples they walk. A
-dependency that it cannot connect to the focus node watches the predicates it reads
-instead. An `EXISTS`, `OPTIONAL` or `BIND` follows only the variables that its own group
-binds, since SPARQL decides it before the join with the rest of the query. The shape's
-actual targets are validated within the allowance when a change matches a watched pattern,
-when no pattern connects a query to its focus node, and when a query calls a function that
-reads an index, such as a text search. Streaming predicate and path traversal charges work
-before retaining new frontier entries. Cancellation and one absolute deadline cover
-discovery and validation. The allowance bounds target discovery and its retained state, not
-the entire SHACL heap or the separate validation engine's cold index decoder.
+before cloning them. Lexical copies, including variable names, blank node labels and
+datatype IRIs, charge each 128-byte chunk to the same structural work allowance. SPARQL
+dependency localization follows joins and property paths from the focus node, and reads the
+property functions for lists and containers as the triples they walk. A dependency that it
+cannot connect to the focus node watches the predicates it reads instead. An `EXISTS`,
+`OPTIONAL` or `BIND` follows only the variables that its own group binds, since SPARQL
+decides it before the join with the rest of the query. The shape's actual targets are
+validated within the allowance when a change matches a watched pattern, when no pattern
+connects a query to its focus node, and when a query calls a function that reads an index,
+such as a text search. Streaming predicate and path traversal charges work before retaining
+new frontier entries. Cancellation and one absolute deadline cover discovery and
+validation. The allowance bounds target discovery and its retained state, not the entire
+SHACL heap or the separate validation engine's cold index decoder.
 
 Target-node expressions and the filters of `sh:targetWhere` run in the validation engine
 with the discovery's allowance as a shared meter. Every row, value and nested query they
-evaluate counts, and the queries read only the graphs the caller can read. An evaluation
-either finishes with a complete answer or stops with the budget error before it outgrows
-the allowance. The same evaluation decides which fields a form model has. When the
-dependencies of such a target cannot be followed from the change, the check computes the
-targets in the base and the candidate state and validates those the change adds. Ordinary
-SHACL validation and the write guard keep their own contract.
+evaluate counts. Targets, filters and queries read only the graphs the caller can read, and
+a graph named by a blank node needs its own grant. An evaluation either finishes with a
+complete answer or stops with the budget error before it outgrows the allowance. The same
+evaluation decides which fields a form model has. When the dependencies of such a target
+cannot be followed from the change, the check computes the targets in the base and the
+candidate state and validates those the change adds. Ordinary SHACL validation and the
+write guard keep their own contract.
 
 A refused recheck invalidates the browser's previous approval of the same changes.
 With a reject guard, Save requests a new check and sends no save after another refusal.

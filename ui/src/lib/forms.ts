@@ -676,7 +676,8 @@ export function diffValues(loaded: Term[], current: Term[]): { remove: Term[]; a
  * removed one, which stands at the same position. `origins` has the stored value that each
  * of the `current` values started from. A stored value counts as replaced when its own
  * entry changed, even where another entry now holds the same term, so that turning `A`
- * and `B` into `B` and `C` writes `B` where `A` was and `C` where `B` was.
+ * and `B` into `B` and `C` writes `B` where `A` was and `C` where `B` was. An origin that
+ * is not among the `loaded` values names no place, and its value counts as a new one.
  */
 export function pairReplacements(
   loaded: Term[],
@@ -690,7 +691,7 @@ export function pairReplacements(
   current.forEach((t, i) => {
     const from = origins[i];
     if (!t) return;
-    if (!from) fresh.push(t);
+    if (!from || !has(loaded, from)) fresh.push(t);
     else if (sameTerm(from, t)) kept.push(t);
     else replaced.push({ from, to: t });
   });
@@ -712,6 +713,41 @@ export function pairReplacements(
   for (const t of [...wanted, ...fresh]) if (!has(kept, t) && !has(add, t)) add.push(t);
   for (const t of distinct(loaded)) if (!has(kept, t) && !has(remove, t)) remove.push(t);
   return { remove, add };
+}
+
+/**
+ * The origins of the `current` values once `now` are the stored ones instead of `loaded`,
+ * in a field whose values each have a place. A value keeps its place while the stored
+ * value there is still the same. When the change of the stored values is one value put in
+ * place of another, the value that had that place takes it from the new one. `null`: the
+ * stored values do not tell where each value goes.
+ */
+export function rebaseOrigins(
+  loaded: Term[],
+  now: Term[],
+  current: (Term | null)[],
+  origins: (Term | undefined)[],
+): (Term | undefined)[] | null {
+  const has = (terms: Term[], t: Term) => terms.some((x) => sameTerm(x, t));
+  const { remove, add } = pairReplacements(loaded, current, origins);
+  const gone = distinct(loaded).filter((t) => !has(now, t));
+  const arrived = distinct(now).filter((t) => !has(loaded, t));
+  const out: (Term | undefined)[] = [];
+  for (const [i, t] of current.entries()) {
+    const from = origins[i];
+    if (!t || (from && has(now, from))) {
+      out.push(from && has(now, from) ? from : undefined);
+      continue;
+    }
+    // the place the value has in the change of the loaded values
+    const k = add.findIndex((x) => sameTerm(x, t));
+    const place = k >= 0 ? remove[k] : has(loaded, t) ? t : undefined;
+    if (place && has(now, place)) out.push(place);
+    else if (has(now, t)) out.push(t);
+    else if (place && gone.length === 1 && arrived.length === 1) out.push(arrived[0]);
+    else return null;
+  }
+  return out;
 }
 
 /**
