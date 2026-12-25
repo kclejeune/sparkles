@@ -2592,8 +2592,9 @@ fn assert_cmd(
 // ----------------------------------------------------------------- forget ------
 
 /// Whether a graph holds an imported transcript: exactly
-/// `<base><principal>/<harness>/<project>/sessions/<id>`, or its `/part-N` for a session
-/// longer than one source holds. Every part is one percent-encoded segment.
+/// `<base><principal>/<harness>/<project>/sessions/<id>`, or one of the graphs
+/// `/part-2` to `/part-8` under it, which hold the rest of a session longer than one
+/// source. Each `<…>` is one percent-encoded segment.
 fn is_session_graph(graph: &str, base: &str) -> bool {
     let Some(tail) = graph.strip_prefix(base) else {
         return false;
@@ -2602,9 +2603,7 @@ fn is_session_graph(graph: &str, base: &str) -> bool {
     let (principal, harness, project, id) = match segments[..] {
         [principal, harness, project, "sessions", id] => (principal, harness, project, id),
         [principal, harness, project, "sessions", id, part]
-            if part
-                .strip_prefix("part-")
-                .is_some_and(|n| n.parse::<u32>().is_ok()) =>
+            if (2..=transcripts::MAX_PARTS).any(|n| part == format!("part-{n}")) =>
         {
             (principal, harness, project, id)
         }
@@ -4118,7 +4117,17 @@ mod tests {
             ("ana/sessions/github.com.acme.shop/memory/x", false),
             ("ana/other/project/sessions/s1", false),
             ("ana/claude-code/p/sessions/s1/notes", false),
+            ("ana/claude-code/p/sessions/s1/part-8", true),
+            // parts that no import writes
+            ("ana/claude-code/p/sessions/s1/part-", false),
+            ("ana/claude-code/p/sessions/s1/part-0", false),
+            ("ana/claude-code/p/sessions/s1/part-1", false),
+            ("ana/claude-code/p/sessions/s1/part-9", false),
+            ("ana/claude-code/p/sessions/s1/part-999", false),
+            ("ana/claude-code/p/sessions/s1/part-02", false),
+            ("ana/claude-code/p/sessions/s1/part-+2", false),
             ("ana/claude-code/p/sessions/s1/part-x", false),
+            ("ana/claude-code/p/sessions/s1/part-2/x", false),
             ("ana/claude-code/p/x/sessions/s1", false),
             ("/claude-code/p/sessions/s1", false),
             // memories and instructions
