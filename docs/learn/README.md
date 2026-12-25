@@ -6,15 +6,15 @@ description: Introduction to knowledge graphs, global identifiers, RDF, SPARQL, 
 
 A knowledge graph represents a domain as a set of directed, typed edges between entities
 and literal values. Unlike a relational database with fixed tables or a vector index over
-opaque text chunks, every node and edge type in a Semantic Web graph carries a global
-identifier, and the domain's rules sit beside the data in the same graph format.
+opaque text chunks, every named entity and edge type in a Semantic Web graph carries a
+global identifier, and the domain's rules sit beside the data in the same graph format.
 
 ## Knowledge graphs and global identity
 
 Formally, a Semantic Web graph is a set of triples `(subject, predicate, object)`.
-Subjects and predicates are global identifiers called IRIs (Internationalized Resource
-Identifiers), while objects are IRIs, unnamed nodes, or typed literals such as strings,
-numbers, and dates.
+Subjects are IRIs or blank nodes, predicates are IRIs, and objects are IRIs, blank nodes,
+literals, or triple terms. IRIs (Internationalized Resource Identifiers) give named
+entities and edge types global identity across independent datasets.
 
 Representing data as IRI-labeled triples changes how datasets merge, evolve, and answer
 queries:
@@ -33,7 +33,8 @@ queries:
 
 The W3C Semantic Web specifications layer four capabilities over this single graph model:
 RDF for data representation, SPARQL for querying and updates, RDFS and OWL for formal
-vocabularies and reasoning, and SHACL or ShEx for structural validation.
+vocabularies and reasoning, and SHACL (a W3C Recommendation) or ShEx (a W3C Community
+Group specification) for structural validation.
 
 ```mermaid
 flowchart TD

@@ -45,12 +45,12 @@ flowchart TD
   `prov:invalidatedAtTime` on the retired reifier, and links the replacement via
   `prov:wasRevisionOf`.
 
-```turtle
+```trig
 GRAPH <urn:ticket:ops-418> {
   ops:billing ops:primaryRegion "eu-central-1" .
   _:rev2 rdf:reifies <<( ops:billing ops:primaryRegion "eu-central-1" )>> ;
          prov:wasDerivedFrom <urn:ticket:ops-418> ;
-         prov:wasRevisionOf _:rev1 ;
+         prov:wasRevisionOf _:rev1 ;  # retired runbook claim
          spk:quote "Migrated billing primary region to eu-central-1" .
 }
 ```
@@ -82,8 +82,9 @@ beside each entity so reviewers inspect claims without writing SPARQL.
 
 ## Local preview and guides
 
-Start a local server over a data directory to inspect memory graphs and the review inbox
-at `http://127.0.0.1:3030/ui/`:
+Start a local server over a data directory that already holds a dataset to inspect memory
+graphs and the review inbox at `http://127.0.0.1:3030/ui/` (source builds require the
+optional UI build for `/ui/`):
 
 ```sh
 sparkles serve --data ./data

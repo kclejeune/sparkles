@@ -46,7 +46,7 @@ flowchart TD
 - **Leiden community reports:** hierarchical graph clustering builds cross-document
   summaries for broad thematic questions once review branches merge to `main`.
 
-```turtle
+```trig
 GRAPH <urn:docs:public> {
   ex:service-search ex:slaTarget "99.9%" .
   ex:claim-1 rdf:reifies <<( ex:service-search ex:slaTarget "99.9%" )>> ;
@@ -73,6 +73,9 @@ entities for audit.
 
 ## Limits
 
+- **Model and build setup:** document ingestion and Ask require `assistant.enabled`,
+  `assistant.ingest`, and a configured model role, and global community answers
+  additionally require `graphrag.enabled` and a completed GraphRAG build.
 - **Redaction defaults:** built-in secret patterns run by default during server ingestion,
   while optional personal-data detectors must be enabled explicitly in configuration.
 - **Report visibility:** reading GraphRAG community reports requires grants covering the
@@ -84,8 +87,10 @@ entities for audit.
 
 ## Local preview and guides
 
-Start a local server over a data directory to inspect Ask answers, audience graphs, and
-Leiden community reports at `http://127.0.0.1:3030/ui/`:
+Start a local server over a data directory that already holds a dataset with assistant and
+GraphRAG settings configured and community reports built to inspect Ask answers, audience
+graphs, and Leiden summaries at `http://127.0.0.1:3030/ui/` (source builds require the
+optional UI build for `/ui/`):
 
 ```sh
 sparkles serve --data ./data

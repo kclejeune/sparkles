@@ -52,6 +52,9 @@ grid:sub-east a grid:Substation ;
     geo:hasGeometry [ geo:asWKT "POINT(-122.2712 37.8044)"^^geo:wktLiteral ] ;
     grid:feeds grid:sub-bay {| grid:km 11.8 |} ,
                grid:sub-west {| grid:km 19.4 |} .
+
+grid:sub-bay  grid:feeds grid:sub-north {| grid:km 4.2 |} .
+grid:sub-west grid:feeds grid:sub-north {| grid:km 5.1 |} .
 ```
 
 ## Answers and workbench view
@@ -83,8 +86,9 @@ predicate-colored great-circle arcs across connected links.
 
 ## Local preview and guides
 
-Start a local server over a data directory to open Explore's Map view and run GeoSPARQL
-queries at `http://127.0.0.1:3030/ui/`:
+Start a local server over a data directory that already holds a dataset to open Explore's
+Map view and run GeoSPARQL queries at `http://127.0.0.1:3030/ui/` (source builds require
+the optional UI build for `/ui/`):
 
 ```sh
 sparkles serve --data ./data

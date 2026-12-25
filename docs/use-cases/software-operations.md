@@ -66,8 +66,8 @@ ORDER BY ?service
   `ops:aliasOf` bridges connecting an affected service to the vulnerable library.
 - **Branch merge review:** stages candidate patches off `main`, computes the exact triple
   delta, and flags overlapping edits from concurrent teams before commit.
-- **Pre-patch exposure audits:** re-runs the same exposure query against a pinned snapshot
-  after remediation to confirm which services cleared and which remain exposed.
+- **Pre-patch exposure audits:** runs the same exposure query against the pinned snapshot
+  and the current head, and compares the two to show which services cleared.
 
 When two teams update overlapping triples on separate branches, the web Merge preview
 highlights per-triple conflicts before any commit lands on `main`.
@@ -86,8 +86,9 @@ highlights per-triple conflicts before any commit lands on `main`.
 
 ## Local preview and guides
 
-Start a local server over a data directory to inspect dependency graphs, branches, and
-merge previews at `http://127.0.0.1:3030/ui/`:
+Start a local server over a data directory that already holds a dataset to inspect
+dependency graphs, branches, and merge previews at `http://127.0.0.1:3030/ui/` (source
+builds require the optional UI build for `/ui/`):
 
 ```sh
 sparkles serve --data ./data

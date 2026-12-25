@@ -76,14 +76,14 @@ const primaryLinks = primaryNavigation(currentSlug);
       {/* Top-level documentation sections, beside the brand on desktop screens. */}
       <nav
         aria-label="Primary"
-        class="hidden lg:flex items-center gap-0.5 xl:gap-1 ms-2 ps-3 border-s border-border h-6 min-w-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        class="hidden lg:flex items-center gap-0.5 xl:gap-1 ms-2 ps-3 border-s border-border h-6 min-w-0"
       >
         {primaryLinks.map((link) => (
           <a
             href={resolveSectionHref(link.href)}
             aria-current={link.current ? "page" : link.active ? "location" : undefined}
             class:list={[
-              "px-2 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors shrink-0 whitespace-nowrap",
+              "px-2 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors shrink-0 whitespace-nowrap focus-visible:-outline-offset-2",
               link.active ? "text-foreground bg-accent" : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
             ]}
           >

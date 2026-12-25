@@ -1,5 +1,5 @@
 ---
-description: Curate OWL 2 biomedical ontologies with consequence-based classification on edit, DL Query, unsatisfiability checks, and SHACL release gates.
+description: Curate OWL 2 biomedical ontologies with consequence-based classification when an edit is classified, DL Query, unsatisfiability checks, and SHACL release gates.
 ---
 
 # Biomedical ontology curation and release validation
@@ -50,6 +50,8 @@ flowchart TD
 ```text
 TransitiveObjectProperty(:partOf)
 SubObjectPropertyOf(ObjectPropertyChain(:locatedIn :partOf) :locatedIn)
+SubClassOf(:CardiacMuscleCell :Cell)
+SubClassOf(:CardiacMuscleCell ObjectSomeValuesFrom(:partOf :Heart))
 DisjointClasses(:Cell :Organ)
 EquivalentClasses(:CardiacDisorder
   ObjectIntersectionOf(:Disorder ObjectSomeValuesFrom(:locatedIn :Heart)))
@@ -64,9 +66,10 @@ SubClassOf(:Myocarditis
 - **Live DL Query:** evaluates Manchester class expressions such as
   `Disorder and (locatedIn some Heart)` against the kept taxonomy to retrieve both defined
   equivalents and inferred subclasses.
-- **Unsatisfiability debugging:** catches disjointness errors immediately on edit and
-  traces both the root conflict (`CardiacMuscleCell`) and every downstream disease class
-  that inherited it.
+- **Unsatisfiability debugging:** catches disjointness errors when the edit is classified
+  (or automatically after commit when enabled via `PUT /$/ontology/{ds}/auto`), tracing
+  both the root conflict and every downstream disease class that inherits it if a curator
+  also asserts `SubClassOf(:CardiacMuscleCell :Organ)`.
 - **Combined release gating:** enforces zero unsatisfiable classes alongside SHACL label
   and annotation checks before a branch merges or exports a release artifact.
 
@@ -90,8 +93,9 @@ one interface.
 
 ## Local preview and guides
 
-Start a local server over a data directory to open Ontology Workbench, DL Query, and
-semantic diffs at `http://127.0.0.1:3030/ui/`:
+Start a local server over a data directory that already holds a dataset to open Ontology
+Workbench, DL Query, and semantic diffs at `http://127.0.0.1:3030/ui/` (source builds
+require the optional UI build for `/ui/`):
 
 ```sh
 sparkles serve --data ./data
