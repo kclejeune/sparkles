@@ -293,6 +293,22 @@ impl Morsels {
     /// the memory budget cannot hold the morsel, which leaves the morsel unread for the
     /// scan's own batches.
     fn read(&mut self, ctx: &Arc<Ctx>, child: &mut Operator, want: usize) -> Result<bool> {
+        if child.progress.is_none() {
+            return self.read_now(ctx, child, want);
+        }
+        // the filter holds the rows that passed, as it holds a batch of its input
+        let held = std::cell::Cell::new(0);
+        child.watched(
+            |child| {
+                let read = self.read_now(ctx, child, want);
+                held.set(self.held.as_ref().map_or(0, OwnedCharge::bytes));
+                read
+            },
+            |_| Some(held.get()).filter(|&bytes| bytes > 0),
+        )
+    }
+
+    fn read_now(&mut self, ctx: &Arc<Ctx>, child: &mut Operator, want: usize) -> Result<bool> {
         debug_assert_eq!(self.rows, 0);
         let began = Instant::now();
         let (at, block) = (self.at, self.block);

@@ -58,6 +58,7 @@ pub mod patternplan;
 pub mod plan;
 pub mod policy;
 pub mod pool;
+pub mod progress;
 mod propertyext;
 pub(crate) mod query_memory;
 mod query_regex;
@@ -288,6 +289,11 @@ pub struct QueryOptions {
     /// Where the query keeps its live progress for another thread to read (see
     /// [`telemetry`]). `None` keeps none.
     pub telemetry: Option<Arc<QueryTelemetry>>,
+    /// Where the operators of the query report what they do while it runs (see
+    /// [`progress`]). Without it they report nothing, at the cost of one test per batch.
+    /// The `query` and `query_execution` functions read it. A cursor that is opened by
+    /// itself, such as with [`select_cursor`], runs without progress.
+    pub progress: Option<Arc<progress::Progress>>,
 }
 
 /// The most in-process SERVICE calls that nest inside one another.

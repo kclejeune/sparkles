@@ -185,6 +185,9 @@ impl Group {
             op.rows = n;
             op.info.actual_rows = n as i64;
             op.done = true;
+            if let Some(progress) = &op.progress {
+                progress.counted(op.rows, true);
+            }
             op.release_finished();
         };
         finish(source);

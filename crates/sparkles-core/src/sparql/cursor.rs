@@ -6,7 +6,9 @@ use super::expr::Expr;
 use super::exprcache::Report as ExprReport;
 use super::plan::{Kind, Node, RangeSpec, ScanSpec};
 use super::table::VarId;
-use super::{Ctx, PlanInfo, QueryKind, QueryOptions, QueryResult, Table, Timing, depth, exec};
+use super::{
+    Ctx, PlanInfo, QueryKind, QueryOptions, QueryResult, Table, Timing, depth, exec, progress,
+};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{Key, pad};
@@ -1758,6 +1760,8 @@ pub struct QueryCursor {
     shared: bool,
     /// The copy of the root's batches for the result cache, until the cursor completes.
     fill: Option<Box<cached::Fill>>,
+    /// What watches this query, unless the graph cursor around it reports its end.
+    progress: Option<Arc<progress::Progress>>,
     /// The result a cache hit serves, charged until the cursor ends.
     _cached: Option<OwnedCharge>,
     _plan_charge: OwnedCharge,
@@ -2081,6 +2085,7 @@ fn from_prepared(
             depth: levels,
             shared,
             fill,
+            progress: None,
             _cached: cached,
             _plan_charge: charge,
             _plan_payload: prepared.plan_payload,
@@ -2378,6 +2383,32 @@ pub(super) fn deliver(
     started: Instant,
     parse_ms: f64,
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
+    // The first query to run with a progress takes it.
+    let progress = options.progress.as_ref().filter(|p| p.claim());
+    let run = || {
+        deliver_watched(
+            snapshot, parsed, levels, query, options, cursor, mode, started, parse_ms, progress,
+        )
+    };
+    match progress {
+        None => run(),
+        Some(progress) => run().inspect_err(|failed| progress.fail(&failed.error)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_watched(
+    snapshot: Arc<Snapshot>,
+    parsed: &spargebra::Query,
+    levels: usize,
+    query: &str,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    mode: ExecutionMode,
+    started: Instant,
+    parse_ms: f64,
+    progress: Option<&Arc<progress::Progress>>,
+) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     let collected = mode == ExecutionMode::Eager;
     if !collected && (cursor.batch_rows == 0 || cursor.batch_bytes == 0) {
         return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
@@ -2389,7 +2420,8 @@ pub(super) fn deliver(
     depth::with_stack(prepared.plan_depth, || {
         // Streaming and automatic ASK go through finish_ask_with_plan,
         // which pulls just one row even from an in-memory VALUES table.
-        if collected {
+        // A watched query always runs from its cursor, whose operators report.
+        if collected && progress.is_none() {
             let mut result = prepared.collect(parsed, options, parse_ms, plan_ms)?;
             if result.kind == QueryKind::Select && !query.is_empty() {
                 super::select_star_order(query, &mut result)?;
@@ -2403,10 +2435,26 @@ pub(super) fn deliver(
             return Ok(QueryExecution::Eager(answer));
         }
         let kind = prepared.kind;
-        let (where_cursor, spec, kind) = from_prepared(
+        let (mut where_cursor, spec, kind) = from_prepared(
             prepared, parsed, query, options, cursor, started, parse_ms, plan_ms, levels, kind,
         )?;
-        execution_of(where_cursor, spec, kind, query.len())
+        let graph = matches!(kind, QueryKind::Construct | QueryKind::Describe);
+        if let Some(progress) = progress.filter(|_| !graph) {
+            where_cursor.watch(progress);
+        }
+        let mut execution = execution_of(where_cursor, spec, kind, query.len())?;
+        if let (Some(progress), QueryExecution::Graph(cursor)) = (progress, &mut execution) {
+            cursor.watch(progress);
+        }
+        if collected {
+            let result = execution.collect()?;
+            let depth = levels.max(result.plan().depth());
+            execution = QueryExecution::Eager(Box::new(MaterializedResult {
+                result: Some(result),
+                depth,
+            }));
+        }
+        Ok(execution)
     })
 }
 
@@ -2650,8 +2698,47 @@ impl QueryCursor {
         MemoryMeter(self.ctx.clone())
     }
 
-    pub(super) fn fail_output(&mut self, error: &Error) {
+    /// Report the operators to `progress`, from before their first pull.
+    fn watch(&mut self, progress: &Arc<progress::Progress>) {
+        let root = depth::with_stack(self.depth, || progress.plan(&self.ctx, &self.plan));
+        self.watch_root(root);
+        self.progress = Some(progress.clone());
+    }
+
+    /// Report the operators to the nodes from `root` on.
+    fn watch_root(&mut self, root: Option<progress::Handle>) {
+        let Some(root) = root else { return };
+        let cached = self._cached.is_some();
+        depth::with_stack(self.depth, || {
+            if let Some(operator) = &mut self.root {
+                if cached {
+                    // the plan below shows the operators that computed the cached rows
+                    operator.progress = Some(Box::new(root));
+                } else {
+                    operator.watch(root);
+                }
+            }
+        });
+    }
+
+    /// How many operators report to a progress.
+    #[cfg(test)]
+    pub(super) fn watched_operators(&self) -> usize {
+        fn count(op: &Operator) -> usize {
+            usize::from(op.progress.is_some()) + op.children.iter().map(count).sum::<usize>()
+        }
+        self.root.as_ref().map_or(0, count)
+    }
+
+    fn failed(&mut self, error: &Error) {
         self.failure = Some(error.to_string());
+        if let Some(progress) = &self.progress {
+            progress.fail(error);
+        }
+    }
+
+    pub(super) fn fail_output(&mut self, error: &Error) {
+        self.failed(error);
         if self.status == CursorStatus::Open {
             self.terminate(CursorStatus::Failed);
         }
@@ -2993,7 +3080,7 @@ impl QueryCursor {
                         root.update_plan(&mut self.plan);
                     }
                     self.plan.operator.warnings = self.ctx.warnings();
-                    self.failure = Some(error.to_string());
+                    self.failed(&error);
                     self.terminate(CursorStatus::Failed);
                     return Err(error);
                 }
@@ -3010,13 +3097,16 @@ impl QueryCursor {
                 if self.reports_rows {
                     self.ctx.report_rows(self.emitted);
                 }
+                if let Some(progress) = &self.progress {
+                    progress.sent(self.emitted);
+                }
                 Ok(batch)
             }
             Err(error) => {
                 // Produced private rows are not emitted when required publication
                 // storage refuses, even if the producer had just completed.
                 self.emitted = previous_emitted;
-                self.failure = Some(error.to_string());
+                self.failed(&error);
                 self.terminate(CursorStatus::Failed);
                 Err(error)
             }
@@ -3088,7 +3178,7 @@ impl QueryCursor {
                 Ok(batch)
             }
             Err(error) => {
-                self.failure = Some(error.to_string());
+                self.failed(&error);
                 self.terminate(CursorStatus::Failed);
                 Err(error)
             }
@@ -3116,6 +3206,10 @@ impl QueryCursor {
         // Destruction stays on the depth-protected calling thread.
         depth::with_stack(self.depth, || {
             self.root = None;
+            if let Some(progress) = &self.progress {
+                progress.sent(self.emitted);
+                progress.finish(&self.ctx, &self.plan, status);
+            }
         });
         self.ctx.release_cursor_work();
     }
@@ -3972,6 +4066,8 @@ struct Operator {
     ahead: Option<Box<Ahead>>,
     // The delegated operator's state drops before its clone admission and source plan.
     singleton_graph: Option<Box<SingletonGraph>>,
+    /// Where the operator reports its pulls, for a query that somebody watches.
+    progress: Option<Box<progress::Handle>>,
 }
 
 struct SingletonGraph {
@@ -4022,12 +4118,16 @@ impl GraphBranches {
         options: &CursorOptions,
         vars: &[VarId],
         cap: usize,
+        progress: Option<&progress::Handle>,
     ) -> Result<Option<Buffer>> {
         while let Some(plan) = self.plans.inputs.get(self.at) {
             ctx.check()?;
             if self.current.is_none() {
                 let copy = reserve_graph_branch_copy(ctx, plan, 0)?;
-                let operator = Operator::build(ctx, plan.clone(), self.fallback)?;
+                let mut operator = Operator::build(ctx, plan.clone(), self.fallback)?;
+                if let Some(node) = progress.and_then(|p| p.child(self.at)) {
+                    operator.watch(node);
+                }
                 let diagnostic = planned_graph_cursor(ctx, plan)?;
                 self.current = Some(GraphBranchOperator {
                     operator,
@@ -5265,6 +5365,7 @@ impl Operator {
             ahead,
             exists_work,
             singleton_graph: None,
+            progress: None,
         })
     }
 
@@ -5319,6 +5420,7 @@ impl Operator {
             ahead: None,
             exists_work: Box::default(),
             singleton_graph: None,
+            progress: None,
         })
     }
 
@@ -5335,6 +5437,10 @@ impl Operator {
             return;
         }
         self.released = true;
+        // a parent that has enough rows releases its inputs from its own pull
+        if let Some(progress) = &self.progress {
+            progress.enter();
+        }
         match &mut self.state {
             State::Scan(scan) => scan.base = None,
             State::MultiwayJoin { reader, charge } => {
@@ -5370,6 +5476,55 @@ impl Operator {
         for child in &mut self.children {
             child.release_finished();
         }
+        if let Some(progress) = &self.progress {
+            progress.released();
+        }
+    }
+
+    /// Report this operator and those below it to `node` and its children.
+    fn watch(&mut self, node: progress::Handle) {
+        for (index, child) in self.children.iter_mut().enumerate() {
+            if let Some(node) = node.child(index) {
+                child.watch(node);
+            }
+        }
+        self.progress = Some(Box::new(node));
+    }
+
+    /// Report the pull `run`, whose result holds the charged bytes of a batch as `batch`
+    /// reads them. The callers test for progress first, so a query without it runs the
+    /// pull alone.
+    #[cold]
+    #[inline(never)]
+    fn watched<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+        batch: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<T> {
+        let progress = self.progress.clone().expect("a watched operator");
+        progress.enter();
+        let result = run(self);
+        progress.exit(progress::Pulled {
+            rows: self.rows,
+            done: self.done,
+            batch: result.as_ref().ok().and_then(batch),
+            fraction: self.fraction(progress.ctx()),
+            kernel: &self.info.children,
+        });
+        result
+    }
+
+    /// How much of its key ranges a scan of the base index has read.
+    fn fraction(&self, ctx: &Ctx) -> Option<f64> {
+        let State::Scan(scan) = &self.state else {
+            return None;
+        };
+        // a filter that reads the scan in morsels keeps the position itself
+        let morsels = |c: &serde_json::Map<_, _>| c.contains_key("morselRows");
+        if self.info.counters.as_ref().is_some_and(morsels) {
+            return self.done.then_some(1.0);
+        }
+        scan.fraction(ctx)
     }
 
     /// Check, in debug builds, that a batch keeps the operator's order, within the
@@ -5475,6 +5630,9 @@ impl Operator {
     /// Mark this operator and those below it as never run, for `why`, as the eager plan
     /// marks an input that its parent did not need.
     fn mark_skipped(&mut self, why: &str) {
+        if let Some(progress) = &self.progress {
+            progress.skipped();
+        }
         self.info.actual_rows = -1;
         self.info.time_ms = 0.0;
         self.info.fidelity_mut().skipped = Some(why.to_string());
@@ -5700,6 +5858,13 @@ impl Operator {
     }
 
     fn count_input(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
+        if self.progress.is_some() {
+            return self.watched(|op| op.count_input_now(ctx, options), |_| None);
+        }
+        self.count_input_now(ctx, options)
+    }
+
+    fn count_input_now(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
         let began = Instant::now();
         let count = match &mut self.state {
             State::Walk(walk) if self.children.is_empty() => {
@@ -5761,6 +5926,24 @@ impl Operator {
     }
 
     fn next_shared(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        options: &CursorOptions,
+        vars: &[VarId],
+        want: usize,
+    ) -> Result<SharedAttempt> {
+        if self.progress.is_some() {
+            return self.watched(
+                |op| op.next_shared_now(ctx, options, vars, want),
+                // the scan keeps the charge of the block it shares
+                |attempt| matches!(attempt, SharedAttempt::Ready(Some(_))).then_some(0),
+            );
+        }
+        self.next_shared_now(ctx, options, vars, want)
+    }
+
+    #[inline]
+    fn next_shared_now(
         &mut self,
         ctx: &Arc<Ctx>,
         options: &CursorOptions,
@@ -5851,6 +6034,22 @@ impl Operator {
         options: &CursorOptions,
         want: usize,
     ) -> Result<Option<Buffer>> {
+        if self.progress.is_some() {
+            return self.watched(
+                |op| op.next_now(ctx, options, want),
+                |batch| batch.as_ref().map(|b| b.charge.bytes()),
+            );
+        }
+        self.next_now(ctx, options, want)
+    }
+
+    #[inline]
+    fn next_now(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        options: &CursorOptions,
+        want: usize,
+    ) -> Result<Option<Buffer>> {
         if self.done {
             return Ok(None);
         }
@@ -5927,6 +6126,16 @@ impl Operator {
     /// and join kernels serve the borrowed plan and an already opened cursor.
     /// No predicate, bound range, slice or effectful operator is admitted here.
     fn collect_morsel(&mut self, ctx: &Arc<Ctx>) -> Result<Buffer> {
+        if self.progress.is_some() {
+            return self.watched(
+                |op| op.collect_morsel_now(ctx),
+                |batch| Some(batch.charge.bytes()),
+            );
+        }
+        self.collect_morsel_now(ctx)
+    }
+
+    fn collect_morsel_now(&mut self, ctx: &Arc<Ctx>) -> Result<Buffer> {
         debug_assert!(self.whole_morsel && self.rows == 0 && !self.done);
         ctx.check()?;
         let began = Instant::now();
@@ -6217,7 +6426,8 @@ impl Operator {
                     b
                 }
                 State::GraphBranches(branches) => {
-                    let batch = branches.next(ctx, options, &self.vars, cap)?;
+                    let progress = self.progress.as_deref();
+                    let batch = branches.next(ctx, options, &self.vars, cap, progress)?;
                     self.done = branches.at == branches.plans.inputs.len();
                     batch
                 }
@@ -7067,6 +7277,25 @@ impl Scan {
 
     fn done(&self) -> bool {
         self.at == self.ranges.len()
+    }
+
+    /// How much of its ranges the scan has read, by blocks of the base index and by rows
+    /// within a block. `None` for a scan that merges a delta, whose position has no size.
+    fn fraction(&self, ctx: &Ctx) -> Option<f64> {
+        let Some((lo, hi, _)) = self.ranges.get(self.at) else {
+            return Some(1.0);
+        };
+        let base = self.base.as_ref()?;
+        let within = if base.end == 0 {
+            0.0
+        } else {
+            let (first, end) = ctx.snap.perm(self.spec.perm).key_block_range(lo, hi);
+            let row = base.row as f64 / base.row_end.max(1) as f64;
+            // the block being read is the one before `next`
+            (base.next as f64 - first as f64 - 1.0 + row).max(0.0)
+                / end.saturating_sub(first).max(1) as f64
+        };
+        Some(((self.at as f64 + within) / self.ranges.len() as f64).min(1.0))
     }
 
     /// Whether the scan reads blocks of the base index directly, keeping its position

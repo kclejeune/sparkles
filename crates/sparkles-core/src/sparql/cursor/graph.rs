@@ -10,6 +10,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::sparql::ctx::OwnedCharge;
 use crate::sparql::describe::{DescribeOptions, DescribedBatch};
+use crate::sparql::progress::{Owner, Progress, Pulled};
 use crate::sparql::{QueryKind, QueryOptions, depth};
 use crate::store::Snapshot;
 use oxrdf::{GraphName, Quad};
@@ -282,6 +283,8 @@ pub struct GraphCursor {
     described: crate::sparql::describe::Streamed,
     /// Whether a DESCRIBE has described its last WHERE batch.
     described_all: bool,
+    /// What watches this query.
+    progress: Option<Owner>,
 }
 
 pub fn graph_cursor(
@@ -355,6 +358,7 @@ pub(super) fn from_pattern(
             truncated: false,
             described: Default::default(),
             described_all: false,
+            progress: None,
         })
     })
 }
@@ -552,6 +556,9 @@ impl GraphCursor {
         }
         let began = Instant::now();
         let before = self.where_cursor.timing.exec_ms;
+        if let Some(progress) = &self.progress {
+            progress.0.enter();
+        }
         let result = depth::with_stack(self.where_cursor.depth, || self.pull(rows));
         self.transform_ms += (began.elapsed().as_secs_f64() * 1000.0
             - (self.where_cursor.timing.exec_ms - before))
@@ -559,6 +566,20 @@ impl GraphCursor {
         depth::with_stack(self.where_cursor.depth, || {
             self.plan.children[0] = self.where_cursor.plan.clone()
         });
+        if let Some(progress) = &self.progress {
+            let batch = result.as_ref().ok().and_then(Option::as_ref);
+            let rows = self
+                .emitted
+                .saturating_add(batch.map_or(0, |b| b.len() as u64));
+            progress.0.exit(Pulled {
+                rows: usize::try_from(rows).unwrap_or(usize::MAX),
+                done: false,
+                batch: batch.map(|b| b._charge.bytes()),
+                fraction: None,
+                kernel: &[],
+            });
+            progress.0.progress().sent(rows);
+        }
         match result {
             Ok(batch) => {
                 if let Some(batch) = &batch {
@@ -568,13 +589,13 @@ impl GraphCursor {
                 self.plan.operator.time_ms = self.stats().timing.exec_ms;
                 self.plan.operator.warnings = self.where_cursor.ctx.warnings();
                 if batch.is_none() {
-                    self.finish(CursorStatus::Complete);
                     self.plan.complete = true;
+                    self.finish(CursorStatus::Complete);
                 }
                 Ok(batch)
             }
             Err(error) => {
-                self.failure = Some(error.to_string());
+                self.failed(&error);
                 self.finish(CursorStatus::Failed);
                 Err(error)
             }
@@ -768,6 +789,21 @@ impl GraphCursor {
             }))
         }
     }
+    /// Report the operators to `progress`, from before their first pull.
+    pub(super) fn watch(&mut self, progress: &Arc<Progress>) {
+        let ctx = self.where_cursor.ctx.clone();
+        let root = depth::with_stack(self.where_cursor.depth, || progress.plan(&ctx, &self.plan));
+        if let Some(root) = root {
+            self.where_cursor.watch_root(root.child(0));
+            self.progress = Some(Owner(root));
+        }
+    }
+    fn failed(&mut self, error: &Error) {
+        self.failure = Some(error.to_string());
+        if let Some(progress) = &self.progress {
+            progress.0.progress().fail(error);
+        }
+    }
     fn finish(&mut self, status: CursorStatus) {
         self.status = status;
         self.ended = Some(Instant::now());
@@ -785,6 +821,12 @@ impl GraphCursor {
             self.described_all = true;
         });
         let _ = self.seen_charge.resize(self.base_bytes);
+        if let Some(progress) = &self.progress {
+            let ctx = &self.where_cursor.ctx;
+            depth::with_stack(self.where_cursor.depth, || {
+                progress.0.progress().finish(ctx, &self.plan, status);
+            });
+        }
     }
     pub(crate) fn check(&self) -> Result<()> {
         self.where_cursor.ctx.check()
@@ -800,7 +842,7 @@ impl GraphCursor {
         self.where_cursor.depth
     }
     pub(crate) fn fail_output(&mut self, error: &Error) {
-        self.failure = Some(error.to_string());
+        self.failed(error);
         self.finish(CursorStatus::Failed);
     }
     pub fn close(&mut self) {
