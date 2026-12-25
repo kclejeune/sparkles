@@ -17,8 +17,8 @@ import Code from "../components/ui/code/Code.astro";
 import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 import { config } from "virtual:nimbus/config";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
-import { getBenchmarkCharts } from "../lib/benchmark-charts";
-import { DOC_SECTIONS, sectionRoute } from "../lib/docs-manifest";
+import BenchmarkChart from "../components/BenchmarkChart.astro";
+import { getBenchmarkCharts, type BenchmarkChart as ChartData } from "../lib/benchmark-charts";
 import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
 import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
@@ -41,28 +41,28 @@ curl --retry 5 -fsS http://localhost:3030/$/ready`,
   nix: `nix run github:kclejeune/sparkles -- serve --data ./data`,
   http: `curl -fsS -X POST http://localhost:3030/$/datasets \\
   -H 'Content-Type: application/json' \\
-  -d '{"dbName":"catalog","dbType":"persistent"}'
-curl -fsS http://localhost:3030/catalog/sparql \\
+  -d '{"dbName":"ops","dbType":"persistent"}'
+curl -fsS http://localhost:3030/ops/sparql \\
   -H 'Accept: text/csv' \\
   --data-urlencode 'query=SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10'`,
   rust: `use sparkles::Dataset;
 
-let ds = Dataset::open("mydb")?;
-ds.load_file("data.ttl.gz")?;
+let ds = Dataset::open("ops")?;
+ds.load_file("services.ttl.gz")?;
 for row in &ds.select("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10")? {
     println!("{}", row.get("s").unwrap());
 }`,
   python: `from sparkles import Dataset
 
-with Dataset("mydb") as ds:
-    ds.load(path="data.ttl.gz")
+with Dataset("ops") as ds:
+    ds.load(path="services.ttl.gz")
     for row in ds.query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10"):
         print(row["s"], row["p"], row["o"])`,
   node: `import { Dataset } from "@sparkles-rdf/engine";
 
-const ds = await Dataset.open("mydb");
+const ds = await Dataset.open("ops");
 try {
-  await ds.load({ path: "data.ttl.gz" });
+  await ds.load({ path: "services.ttl.gz" });
   const rows = await ds.select("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10");
   for await (const row of rows) {
     console.log(row.get("s")?.value);
@@ -76,8 +76,8 @@ import java.util.List;
 import org.apache.jena.query.*;
 import org.apache.jena.system.Txn;
 
-try (var dsg = SparklesDatasets.open(Path.of("mydb"))) {
-  dsg.loadFiles(List.of(Path.of("data.ttl.gz")));
+try (var dsg = SparklesDatasets.open(Path.of("ops"))) {
+  dsg.loadFiles(List.of(Path.of("services.ttl.gz")));
   var ds = DatasetFactory.wrap(dsg);
   Txn.executeRead(ds, () -> {
     try (var q = QueryExecution.dataset(ds)
@@ -88,7 +88,87 @@ try (var dsg = SparklesDatasets.open(Path.of("mydb"))) {
 }`,
   mcp: `# Read-only MCP (writes require --mcp-allow-update)
 sparkles serve --data ./data \\
-  --mcp --mcp-dataset catalog --mcp-profile explore`,
+  --mcp --mcp-dataset ops --mcp-profile explore`,
+};
+
+const personaPaths = [
+  {
+    icon: "ph:terminal-window",
+    title: "Application and data engineers",
+    body: "Load graphs, run SPARQL over HTTP or embedded bindings, and deploy a Fuseki-compatible server.",
+    href: "/getting-started/",
+    linkLabel: "Quick start",
+  },
+  {
+    icon: "ph:sparkle",
+    title: "AI and agent builders",
+    body: "Store cited agent memory, answer questions with checked SPARQL, and serve scoped MCP tools.",
+    href: "/ai/",
+    linkLabel: "AI and agents",
+  },
+  {
+    icon: "ph:tree-structure",
+    title: "Ontologists and curators",
+    body: "Classify OWL 2 hierarchies, validate SHACL and ShEx shapes, and review changes on branches.",
+    href: "/visualization/ontology-workbench/",
+    linkLabel: "Ontology workbench",
+  },
+];
+
+const flagshipSteps = [
+  {
+    title: "Merged facts and policy",
+    body: "Load service dependencies, live telemetry aliases, and OWL deployment rules into one versioned graph without join glue.",
+  },
+  {
+    title: "Derived approval with a proof",
+    body: "Materialize inferences to discover that refund-worker reaches a PII store through an alias, and trace the exact derivation tree.",
+  },
+  {
+    title: "Contradiction catch and cited memory",
+    body: "Flag an agent's conflicting auto-deploy assertion before deployment runs, and anchor every remembered claim to its commit and source.",
+  },
+];
+
+const flagshipSnippets = {
+  policy: `PREFIX ops:  <https://ops.example/>
+PREFIX owl:  <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+ops:refund-worker    ops:dependsOn ops:payments-gateway .
+ops:payments-gateway owl:sameAs    ops:billing-api .
+ops:billing-api      ops:dependsOn ops:ledger-db .
+ops:ledger-db        a             ops:PiiStore .
+
+ops:dependsOn a owl:ObjectProperty , owl:TransitiveProperty .
+ops:PiiStore rdfs:subClassOf ops:SensitiveStore .
+[ a owl:Restriction ;
+  owl:onProperty ops:dependsOn ;
+  owl:someValuesFrom ops:SensitiveStore ] rdfs:subClassOf ops:RequiresHumanApproval .
+ops:AutoDeployEligible a owl:Class ; owl:disjointWith ops:RequiresHumanApproval .`,
+  proof: `# sparkles infer --loc ./ops --why 'ops:refund-worker a ops:RequiresHumanApproval'
+derivation 1 of 1 (depth 4, from commit 4):
+  ops:refund-worker a ops:RequiresHumanApproval    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
+    _:b0 rdfs:subClassOf ops:RequiresHumanApproval    asserted in graph default
+    ops:refund-worker a _:b0    derived by cls-svf1 (owl-rl, OWL 2 RL cls-svf1)
+      _:b0 owl:someValuesFrom ops:SensitiveStore    asserted in graph default
+      _:b0 owl:onProperty ops:dependsOn    asserted in graph default
+      ops:ledger-db a ops:SensitiveStore    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
+        ops:PiiStore rdfs:subClassOf ops:SensitiveStore    asserted in graph default
+        ops:ledger-db a ops:PiiStore    asserted in graph default
+      ops:refund-worker ops:dependsOn ops:ledger-db    derived by prp-trp (owl-rl, OWL 2 RL prp-trp)
+        ops:dependsOn a owl:TransitiveProperty    asserted in graph default
+        ops:refund-worker ops:dependsOn ops:billing-api    derived by eq-rep-o (owl-rl, OWL 2 RL eq-rep-o)
+          ops:payments-gateway owl:sameAs ops:billing-api    asserted in graph default
+          ops:refund-worker ops:dependsOn ops:payments-gateway    asserted in graph default
+        ops:billing-api ops:dependsOn ops:ledger-db    asserted in graph default`,
+  conflict: `sparkles update --loc ./ops \\
+  'PREFIX ops: <https://ops.example/> INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }'
+sparkles infer run --loc ./ops --profile owl-rl --check
+
+# Output (exits with status 1):
+# cax-dw         ops:refund-worker is an instance of the disjoint classes ops:AutoDeployEligible and ops:RequiresHumanApproval (uses inferences)
+# violations-found: 1 finding (19 checks; this is not a full OWL consistency check)`,
 };
 
 interface ShowcaseShot {
@@ -218,14 +298,15 @@ const showcaseTabs: readonly ShowcaseTab[] = [
   {
     label: "Branches, Diffs & Time Travel",
     summary:
-      "Stage edits on isolated branches, preview exact axiom and triple diffs before committing, and scrub graph changes across retained commits.",
+      "Editing an ontology axiom or shape can alter query answers even when facts stay the same. Stage changes on isolated branches, preview exact axiom and triple diffs plus inferred consequences before committing, and scrub graph history across retained commits.",
     highlights: [
-      "Dry-run previews of OWL axioms and triple diffs before commit",
+      "Dry-run previews of OWL axioms, triple diffs, and inferred consequences before commit",
       "Immutable commit log with AS OF time travel and zero-copy branches",
       "Merge gates backed by SHACL, ShEx, and SPARQL checks",
     ],
     links: [
       { href: "/storage/versioning/", label: "Versioning and branches guide" },
+      { href: "/reasoning/#explanations-entailment-diffs-and-justifications", label: "Entailment diffs and proofs" },
       { href: "/visualization/explore-and-query/#history-and-time-travel", label: "History and time travel" },
     ],
     shots: [
@@ -245,45 +326,76 @@ const showcaseTabs: readonly ShowcaseTab[] = [
   },
 ];
 
-// Each figure is the headline of a chart on the benchmark overview.
-const overview = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => tab.charts);
-const speed = [
-  {
-    id: "overview-elk-go",
-    title: "Ontology classification",
-    body: "An editor can see the effect of a change to the Gene Ontology's 51,986 classes. The time excludes parsing and uses 8 threads on an Intel Core i5-13500.",
-  },
-  {
-    id: "overview-load-dbpedia",
-    title: "Large graph load",
-    body: "English DBpedia, 1.24 billion input triples, loads on the same 16 GiB host under a 14 GiB memory cap.",
-  },
-  {
-    id: "overview-watdiv",
-    title: "Query latency",
-    body: "This is the geometric mean of 20 WatDiv query templates over HTTP on 10.97 million triples, measured on the same host.",
-  },
-].map((item) => {
-  const chart = overview?.find((entry) => entry.id === item.id);
-  if (!chart?.href) throw new Error(`Missing homepage benchmark: ${item.id}`);
-  return { ...item, value: chart.headline, href: chart.href, linkLabel: chart.hrefLabel ?? "Report" };
-});
+// Pull published comparative charts directly from the benchmark reports.
+const overviewCharts = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => tab.charts) ?? [];
+const fullTextCharts = getBenchmarkCharts("benchmarks/full-text")?.tabs?.flatMap((tab) => tab.charts) ?? [];
+const vectorCharts = getBenchmarkCharts("benchmarks/vector")?.charts ?? [];
+const spatialCharts = getBenchmarkCharts("benchmarks/spatial")?.charts ?? [];
 
-const consequences = [
+const pickChart = (
+  pool: readonly ChartData[],
+  id: string,
+  overrides?: Partial<ChartData>,
+): ChartData => {
+  const found = pool.find((entry) => entry.id === id);
+  if (!found) throw new Error(`Missing homepage benchmark: ${id}`);
+  return overrides ? { ...found, ...overrides } : found;
+};
+
+interface HomeBenchmarkTab {
+  readonly label: string;
+  readonly charts: readonly ChartData[];
+}
+
+const benchmarkTabs: readonly HomeBenchmarkTab[] = [
   {
-    title: "Edit preview",
-    body: "See the axioms and triples a change adds or removes before it is written.",
-    href: "/visualization/ontology-workbench/#ontology-editor",
+    label: "SPARQL & Loading",
+    charts: [
+      pickChart(overviewCharts, "overview-watdiv"),
+      pickChart(overviewCharts, "overview-load-dbpedia"),
+      pickChart(overviewCharts, "overview-load-10m"),
+      pickChart(overviewCharts, "overview-lubm-q2"),
+    ],
   },
   {
-    title: "Inferred consequences",
-    body: "Compare the inferred facts and trace each one to the rules behind it.",
-    href: "/reasoning/#explanations-entailment-diffs-and-justifications",
+    label: "OWL 2 Reasoning",
+    charts: [
+      pickChart(overviewCharts, "overview-elk-go", {
+        caption:
+          "The Gene Ontology's 51,986 classes are classified in this time, excluding parsing, with 8 threads on an Intel Core i5-13500.",
+      }),
+      pickChart(overviewCharts, "overview-dl-ore591"),
+      pickChart(overviewCharts, "overview-nemo-lubm100"),
+      pickChart(overviewCharts, "overview-elk-chebi"),
+    ],
   },
   {
-    title: "Gated merge",
-    body: "Work on a branch, and let shapes and queries gate the merge.",
-    href: "/storage/versioning/#branches-and-merges",
+    label: "Search & Spatial",
+    charts: [
+      pickChart(fullTextCharts, "ft-10m-text-join", {
+        href: "/benchmarks/full-text/",
+        hrefLabel: "Full-text report",
+      }),
+      pickChart(fullTextCharts, "ft-10m-rare-top10", {
+        href: "/benchmarks/full-text/",
+        hrefLabel: "Full-text report",
+      }),
+      pickChart(vectorCharts, "vec-latency", {
+        href: "/benchmarks/vector/",
+        hrefLabel: "Vector report",
+      }),
+      pickChart(spatialCharts, "geo-knn", {
+        href: "/benchmarks/spatial/",
+        hrefLabel: "GeoSPARQL report",
+      }),
+    ],
+  },
+  {
+    label: "Throughput & Memory",
+    charts: [
+      pickChart(overviewCharts, "overview-tput-10m"),
+      pickChart(overviewCharts, "overview-rss-10m"),
+    ],
   },
 ];
 
@@ -291,28 +403,28 @@ const designPrinciples = [
   {
     icon: "ph:stack",
     title: "Shared core across CLI, server, and bindings",
-    body: "Storage, querying, reasoning, validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI, Fuseki-compatible HTTP server, MCP server, and language bindings identical semantics.",
+    body: "Storage, querying, reasoning, validation, search, and versioning run in one Rust core, giving the CLI, Fuseki-compatible HTTP server, MCP server, and language bindings identical semantics.",
     href: "/integrations/",
     linkLabel: "Libraries and bindings",
   },
   {
     icon: "ph:lightning",
-    title: "Performance as a foundation",
-    body: "Compressed columnar storage, streaming execution with disk spill, and native Rust classification keep queries, reasoning, diffs, and search fast enough to run live while authoring.",
+    title: "Interactive speed at graph scale",
+    body: "Compressed columnar storage, streaming execution with disk spill, and native Rust classification keep queries, reasoning, diffs, and search fast enough to run while authoring.",
     href: "/benchmarks/",
     linkLabel: "Benchmarks",
   },
   {
     icon: "ph:git-branch",
-    title: "Data and schemas versioned together",
-    body: "Named branches, pinned commits, and graph diffs treat class axioms, validation shapes, and RDF data as one unit so teams can inspect inferred effects and test queries before merging.",
+    title: "Versioned schemas and data",
+    body: "Named branches, pinned commits, and graph diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect inferred effects and test queries before merging.",
     href: "/storage/versioning/",
     linkLabel: "Versions and branches",
   },
   {
     icon: "ph:wrench",
-    title: "First-class developer and curator tooling",
-    body: "The formatter, linter, language server, and browser workbench ship in the same binary as the database, keeping ontology authors and application engineers working against the same live graph.",
+    title: "Unified developer and curator tools",
+    body: "The formatter, linter, language server, and browser workbench ship in the same binary as the database, keeping ontology authors and application engineers on the same live graph.",
     href: "/visualization/ui-tour/",
     linkLabel: "Workbench and UI tour",
   },
@@ -353,9 +465,11 @@ const conformance = [
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Sparkles is a high-performance Rust RDF database, OWL 2 reasoner, and ontology
-              workbench in a single binary that pairs semantic web standards with modern
-              database engineering.
+              Semantic web standards give teams and AI agents global identifiers,
+              machine-checkable logic, and provable answers across evolving sources. Sparkles
+              unifies a billion-triple RDF database, an OWL 2 reasoner, SHACL and ShEx
+              validators, hybrid search, versioned branches, and a browser workbench in one
+              Rust binary.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
@@ -368,8 +482,8 @@ const conformance = [
                 Get started
               </LinkButton>
               <div class="flex flex-wrap gap-2 sm:items-center sm:gap-2.5">
-                <LinkButton href={href("/features/")} variant="secondary" size="lg" class="flex-1 justify-center px-3 sm:flex-none sm:px-5">
-                  Features
+                <LinkButton href={href("/learn/")} variant="secondary" size="lg" class="flex-1 justify-center px-3 sm:flex-none sm:px-5">
+                  Learn
                 </LinkButton>
                 <LinkButton href={href("/benchmarks/")} variant="secondary" size="lg" class="flex-1 justify-center px-3 sm:flex-none sm:px-5">
                   Benchmarks
@@ -411,20 +525,27 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Documentation sections, from the manifest ---- */}
-      <section aria-labelledby="docs-heading" class="border-b border-border bg-muted">
+      {/* ---- Fast-path entry cards (shared engine, non-silo entry) ---- */}
+      <section aria-labelledby="paths-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-          <h2 id="docs-heading" class="sr-only">Documentation</h2>
-          <ul class="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-3">
-            {DOC_SECTIONS.map((section) => (
+          <h2 id="paths-heading" class="sr-only">Starting paths</h2>
+          <ul class="grid gap-4 md:grid-cols-3">
+            {personaPaths.map((item) => (
               <li class="flex">
                 <a
-                  href={href(sectionRoute(section))}
-                  class="flex w-full flex-col rounded-xl border border-border bg-card p-3.5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                  href={href(item.href)}
+                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
                 >
-                  <Icon name={section.icon} class="size-4 text-brand" />
-                  <span class="mt-2 text-[0.8125rem] font-semibold leading-snug text-foreground">{section.label}</span>
-                  <span class="mt-1 text-xs leading-relaxed text-muted-foreground">{section.summary}</span>
+                  <div class="flex items-center gap-3">
+                    <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                      <Icon name={item.icon} class="size-4" />
+                    </span>
+                    <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
+                  </div>
+                  <p class="mt-2.5 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
+                  <span class="mt-auto pt-3 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                    {item.linkLabel} →
+                  </span>
                 </a>
               </li>
             ))}
@@ -432,71 +553,48 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Design principles ---- */}
-      <section aria-labelledby="principles-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div class="max-w-2xl">
-              <h2 id="principles-heading" class="sp-h2">
-                Design principles
-              </h2>
-              <p class="mt-2 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Sparkles is built to feel cohesive end to end, pairing semantic web standards
-                with modern database engineering around four core design principles.
-              </p>
-            </div>
-            <a href={href("/features/#design-principles")} class="sp-link shrink-0 text-sm">
-              Feature guide →
-            </a>
-          </div>
-          <div class="mt-6 grid gap-4 sm:grid-cols-2">
-            {designPrinciples.map((item) => (
-              <a
-                href={href(item.href)}
-                class="group flex flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-              >
-                <div class="flex items-center gap-3">
-                  <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                    <Icon name={item.icon} class="size-4" />
-                  </span>
-                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
-                </div>
-                <p class="mt-3 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
-                <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                  {item.linkLabel} →
-                </span>
-              </a>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ---- Consequence preview ---- */}
-      <section aria-labelledby="consequence-heading" class="border-b border-border">
-        <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[1fr_1.35fr] lg:items-center">
+      {/* ---- Flagship scenario: software operations and agent memory ---- */}
+      <section aria-labelledby="scenario-heading" class="border-b border-border">
+        <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[0.95fr_1.15fr] lg:items-center">
           <div>
-            <h2 id="consequence-heading" class="sp-h2">Change preview</h2>
-            <ol class="mt-6 grid gap-5">
-              {consequences.map((step, idx) => (
+            <h2 id="scenario-heading" class="sp-h2">Software operations and agent memory</h2>
+            <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
+              An operations assistant checks whether <code>refund-worker</code> is safe to
+              auto-deploy. One catalog lists service dependencies, a telemetry feed maps{" "}
+              <code>payments-gateway</code> to <code>billing-api</code>, and OWL policy rules
+              mark every transitive dependent of a PII database as requiring human approval.
+            </p>
+            <ol class="mt-6 grid gap-4">
+              {flagshipSteps.map((step, idx) => (
                 <li class="flex gap-3.5">
                   <span class="font-mono text-xs font-semibold leading-6 text-brand">0{idx + 1}</span>
                   <div>
-                    <h3 class="text-[0.9375rem] font-semibold leading-6">
-                      <a href={href(step.href)} class="sp-link">{step.title}</a>
-                    </h3>
+                    <h3 class="text-[0.9375rem] font-semibold leading-6 text-foreground">{step.title}</h3>
                     <p class="mt-1 text-[0.8125rem] leading-relaxed text-muted-foreground">{step.body}</p>
                   </div>
                 </li>
               ))}
             </ol>
+            <div class="mt-6 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+              <a href={href("/learn/")} class="sp-link">Learn the Semantic Web →</a>
+              <a href={href("/use-cases/")} class="sp-link">Use cases →</a>
+            </div>
           </div>
-          <Image
-            src={ontologyPreviewImg}
-            alt="A dry-run preview of a new teaching assistant class, listing the OWL axioms and triples it adds before the commit"
-            width={1200}
-            quality={85}
-            class="h-auto w-full rounded-xl border border-border shadow-lg"
-          />
+
+          <div class="sp-terminal min-w-0 rounded-xl border border-border bg-card shadow-lg">
+            <div class="flex items-center gap-1.5 border-b border-border px-4 py-2.5" aria-hidden="true">
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+              <span class="size-2.5 rounded-full bg-border-strong"></span>
+            </div>
+            <div class="sp-snippets p-3 sm:p-4">
+              <Tabs syncKey="sparkles-flagship">
+                <TabItem label="Graph & policy"><a class="sp-link text-xs" href={href("/getting-started/#local-quick-start")}>Run this example locally →</a><Code code={flagshipSnippets.policy} lang="turtle" /></TabItem>
+                <TabItem label="Proof trace"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#turning-deployment-policy-into-derived-facts-and-proofs")}>Full derivation walkthrough →</a><Code code={flagshipSnippets.proof} lang="text" /></TabItem>
+                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#catching-a-contradiction-before-an-agent-acts")}>Contradiction checks and agent memory →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
+              </Tabs>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -634,198 +732,68 @@ const conformance = [
         </dialog>
       </section>
 
-      {/* ---- Benchmark strip ---- */}
+      {/* ---- Comparative benchmarks ---- */}
       <section aria-labelledby="results-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
           <div class="flex flex-wrap items-end justify-between gap-4">
-            <h2 id="results-heading" class="sp-h2">Benchmark highlights</h2>
+            <h2 id="results-heading" class="sp-h2">Comparative benchmarks</h2>
             <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
               <a href={href("/benchmarks/")} class="sp-link">All benchmarks →</a>
               <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link">Known tradeoffs →</a>
             </div>
           </div>
-          <ul class="mt-6 grid gap-4 md:grid-cols-3">
-            {speed.map((item) => (
-              <li class="flex">
-                <a
-                  href={href(item.href)}
-                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-                >
-                  <span class="text-3xl font-semibold tracking-tight text-brand">{item.value}</span>
-                  <h3 class="mt-2 text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
-                  <p class="mt-2 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
-                  <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                    {item.linkLabel} →
-                  </span>
-                </a>
-              </li>
-            ))}
-          </ul>
+
+          <div class="sp-bench-home mt-6 rounded-2xl border border-border bg-muted/55 p-4 sm:p-6">
+            <Tabs syncKey="sparkles-home-benchmarks">
+              {benchmarkTabs.map((tab) => (
+                <TabItem label={tab.label}>
+                  <div class="sp-bench-home-grid grid gap-4 pt-1">
+                    {tab.charts.map((chart) => (
+                      <BenchmarkChart chart={chart} wide={tab.charts.length === 1} />
+                    ))}
+                  </div>
+                </TabItem>
+              ))}
+            </Tabs>
+            <p class="mt-4 text-xs leading-5 text-muted-foreground">
+              Measured on Forge (Intel Core i5-13500, 16 GiB RAM). For reasoning, Sparkles starts
+              with loaded data; Nemo includes parsing.{" "}
+              <a href={href("/benchmarks/reference/")} class="sp-link">Reference setup →</a>
+            </p>
+          </div>
         </div>
       </section>
 
-      {/* ---- Architecture ---- */}
-      <section aria-labelledby="architecture-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-16">
-          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <h2 id="architecture-heading" class="sp-h2">
-              Architecture
+      {/* ---- Design principles ---- */}
+      <section aria-labelledby="principles-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <h2 id="principles-heading" class="sp-h2">
+              Design principles
             </h2>
-            <a href={href("/architecture/")} class="sp-link shrink-0 text-sm">
-              Architecture guide →
-            </a>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
+              <a href={href("/features/#design-principles")} class="sp-link">Feature guide →</a>
+              <a href={href("/architecture/")} class="sp-link">Architecture guide →</a>
+            </div>
           </div>
-
-          <div class="mt-8 overflow-x-auto rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-8">
-            <svg
-              viewBox="0 0 920 532"
-              class="mx-auto block h-auto w-full min-w-[640px] max-w-[920px]"
-              role="img"
-              aria-label="Sparkles layered architecture: Access and Interfaces (HTTP/Fuseki API, CLI and Editor Tools, Embedded Bindings, MCP Server) pass through engine-enforced access views and budgets into three collaborating Engine subsystems (Reasoning and Validation, Query and Update Engine, Search Graph and AI) over the Storage and Transaction Core (QLever-style 7-permutation columnar indexes, 64-bit term dictionary, and MVCC, WAL and snapshots)."
-            >
-              <g transform="translate(-20, -16)">
-                {/* Layer 1: Access & Interfaces */}
-                <rect x="28" y="24" width="904" height="114" rx="12" fill="var(--nb-muted)" stroke="var(--nb-border-strong)" stroke-width="1.4" />
-                <text x="44" y="44" fill="var(--nb-muted-foreground)" font-size="10" font-weight="600" font-family="var(--nb-font-mono)">ACCESS &amp; INTERFACES</text>
-                <text x="916" y="44" text-anchor="end" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-mono)">single binary · embeddable Rust facade</text>
-
-                <rect x="44" y="54" width="209" height="70" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="56" y="75" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">HTTP / Fuseki API</text>
-                <text x="56" y="93" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">SPARQL 1.1/1.2 · GSP · GraphQL</text>
-                <text x="56" y="110" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">/$/ admin · SvelteKit Web UI</text>
-
-                <rect x="265" y="54" width="209" height="70" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="277" y="75" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">CLI &amp; Editor Tools</text>
-                <text x="277" y="93" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">sparkles load · query · serve</text>
-                <text x="277" y="110" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">fmt · lint · LSP · OpenAPI</text>
-
-                <rect x="486" y="54" width="209" height="70" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="498" y="75" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">Embedded Bindings</text>
-                <text x="498" y="93" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">Rust · Python · JVM · Node.js</text>
-                <text x="498" y="110" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">PyO3 · Jena FFI · napi-rs</text>
-
-                <rect x="707" y="54" width="209" height="70" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="719" y="75" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">MCP Server</text>
-                <text x="719" y="93" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">Streamable HTTP &amp; stdio</text>
-                <text x="719" y="110" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">scoped profiles · agent memory</text>
-
-                {/* Boundary: Access Views, Grants & Budgets */}
-                <line x1="28" y1="162" x2="932" y2="162" stroke="var(--nb-brand)" stroke-width="1.4" stroke-dasharray="5 4" />
-                <rect x="308" y="151" width="344" height="22" rx="11" fill="var(--nb-card)" />
-                <rect x="308" y="151" width="344" height="22" rx="11" fill="var(--nb-brand-wash)" stroke="var(--nb-brand)" stroke-width="1" />
-                <text x="480" y="166" text-anchor="middle" fill="var(--nb-brand)" font-size="9.5" font-weight="600" font-family="var(--nb-font-mono)">ACCESS VIEWS · GRANTS · MEMORY &amp; WORK BUDGETS</text>
-
-                {/* Layer 1 -> Layer 2 multi-path arrows */}
-                <line x1="167" y1="138" x2="167" y2="177" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="162,175 167,184 172,175" fill="var(--nb-border-strong)" />
-
-                <line x1="480" y1="138" x2="480" y2="150" stroke="var(--nb-brand)" stroke-width="2" />
-                <line x1="480" y1="173" x2="480" y2="177" stroke="var(--nb-brand)" stroke-width="2" />
-                <polygon points="475,175 480,184 485,175" fill="var(--nb-brand)" />
-
-                <line x1="793" y1="138" x2="793" y2="177" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="788,175 793,184 798,175" fill="var(--nb-border-strong)" />
-
-                {/* Layer 2A (Left): Reasoning & Validation */}
-                <rect x="28" y="186" width="278" height="198" rx="12" fill="var(--nb-muted)" stroke="var(--nb-border-strong)" stroke-width="1.4" />
-                <text x="42" y="207" fill="var(--nb-foreground)" font-size="13" font-weight="600" font-family="var(--nb-font-sans)">Reasoning &amp; Validation</text>
-                <text x="42" y="222" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">owl · reasoner · shacl · shex</text>
-
-                <rect x="40" y="232" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="52" y="250" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">OWL 2 classification</text>
-                <text x="52" y="266" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">EL · Horn-SHIQ · bounded DL</text>
-
-                <rect x="40" y="282" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="52" y="300" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Rules and query rewriting</text>
-                <text x="52" y="316" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">RDFS · RL rules · QL rewriting</text>
-
-                <rect x="40" y="332" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="52" y="350" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">SHACL &amp; ShEx Validators</text>
-                <text x="52" y="366" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">commit write guards · schema</text>
-
-                {/* Inter-engine connectors: Reasoning <-> Query & Update */}
-                <line x1="308" y1="274" x2="332" y2="274" stroke="var(--nb-brand)" stroke-width="1.8" />
-                <polygon points="330,269 339,274 330,279" fill="var(--nb-brand)" />
-                <line x1="339" y1="296" x2="315" y2="296" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="317,291 308,296 317,301" fill="var(--nb-border-strong)" />
-
-                {/* Layer 2B (Center, Hero): Query & Update Engine */}
-                <rect x="341" y="186" width="278" height="198" rx="12" fill="var(--nb-muted)" stroke="var(--nb-brand)" stroke-width="1.6" />
-                <text x="355" y="207" fill="var(--nb-foreground)" font-size="13" font-weight="600" font-family="var(--nb-font-sans)">Query &amp; Update Engine</text>
-                <text x="355" y="222" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">sparkles-core · incremental</text>
-
-                <rect x="353" y="232" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="365" y="250" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">SPARQL Planner &amp; Optimizer</text>
-                <text x="365" y="266" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">pruned DP · Leapfrog WCOJ · stars</text>
-
-                <rect x="353" y="282" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="365" y="300" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Streaming &amp; Spillable Executor</text>
-                <text x="365" y="316" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">columnar cursors · disk spill · cache</text>
-
-                <rect x="353" y="332" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="365" y="350" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Updates, Views &amp; Patching</text>
-                <text x="365" y="366" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">RDF Patch · incremental views · diffs</text>
-
-                {/* Inter-engine connectors: Query & Update <-> Search & AI */}
-                <line x1="621" y1="274" x2="645" y2="274" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="643,269 652,274 643,279" fill="var(--nb-border-strong)" />
-                <line x1="652" y1="296" x2="628" y2="296" stroke="var(--nb-brand)" stroke-width="1.8" />
-                <polygon points="630,291 621,296 630,301" fill="var(--nb-brand)" />
-
-                {/* Layer 2C (Right): Search, Graph & AI */}
-                <rect x="654" y="186" width="278" height="198" rx="12" fill="var(--nb-muted)" stroke="var(--nb-border-strong)" stroke-width="1.4" />
-                <text x="668" y="207" fill="var(--nb-foreground)" font-size="13" font-weight="600" font-family="var(--nb-font-sans)">Search, Graph &amp; AI</text>
-                <text x="668" y="222" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">text · geometry · graph · assist</text>
-
-                <rect x="666" y="232" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="678" y="250" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Full-Text, Vector &amp; Spatial</text>
-                <text x="678" y="266" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">Tantivy BM25 · HNSW · GeoSPARQL</text>
-
-                <rect x="666" y="282" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="678" y="300" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Ask (NL → SPARQL → Verify)</text>
-                <text x="678" y="316" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">schema-grounded · repair · cite</text>
-
-                <rect x="666" y="332" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="678" y="350" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Provenance &amp; GraphRAG</text>
-                <text x="678" y="366" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">Leiden summaries · review branches</text>
-
-                {/* Layer 2 <-> Layer 3 connectors */}
-                <line x1="167" y1="393" x2="167" y2="413" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="162,395 167,386 172,395" fill="var(--nb-border-strong)" />
-                <polygon points="162,411 167,420 172,411" fill="var(--nb-border-strong)" />
-                <text x="177" y="407" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">snapshots · commits</text>
-
-                <line x1="480" y1="393" x2="480" y2="413" stroke="var(--nb-brand)" stroke-width="2" />
-                <polygon points="475,395 480,386 485,395" fill="var(--nb-brand)" />
-                <polygon points="475,411 480,420 485,411" fill="var(--nb-brand)" />
-                <text x="490" y="407" fill="var(--nb-brand)" font-size="9.5" font-weight="600" font-family="var(--nb-font-mono)">scans · delta writes</text>
-
-                <line x1="793" y1="393" x2="793" y2="413" stroke="var(--nb-border-strong)" stroke-width="1.8" />
-                <polygon points="788,395 793,386 798,395" fill="var(--nb-border-strong)" />
-                <polygon points="788,411 793,420 798,411" fill="var(--nb-border-strong)" />
-                <text x="803" y="407" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">indexes · branches</text>
-
-                {/* Layer 3: Storage & Transaction Core */}
-                <rect x="28" y="422" width="904" height="118" rx="12" fill="var(--nb-muted)" stroke="var(--nb-brand)" stroke-width="1.5" />
-                <text x="44" y="442" fill="var(--nb-brand)" font-size="10" font-weight="600" font-family="var(--nb-font-mono)">STORAGE &amp; TRANSACTION CORE</text>
-                <text x="916" y="442" text-anchor="end" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-mono)">immutable generations · single-writer ACID · concurrent readers</text>
-
-                <rect x="44" y="452" width="282" height="74" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="58" y="473" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">QLever-Style Columnar Indexes</text>
-                <text x="58" y="492" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">7 sorted permutations (SPO..OPS, GSPO)</text>
-                <text x="58" y="511" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">32K LZ4 blocks · delta &amp; compaction</text>
-
-                <rect x="339" y="452" width="282" height="74" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="353" y="473" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">Term Dictionary &amp; 64-bit IDs</text>
-                <text x="353" y="492" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">Inline canonical literals · exact identity</text>
-                <text x="353" y="511" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">front-coded base · append-only delta</text>
-
-                <rect x="634" y="452" width="282" height="74" rx="8" fill="var(--nb-card)" stroke="var(--nb-border-strong)" stroke-width="1.1" />
-                <text x="648" y="473" fill="var(--nb-foreground)" font-size="12" font-weight="600" font-family="var(--nb-font-sans)">MVCC, WAL &amp; Snapshots</text>
-                <text x="648" y="492" fill="var(--nb-muted-foreground)" font-size="10" font-family="var(--nb-font-sans)">Lock-free ArcSwap reads · group commit</text>
-                <text x="648" y="511" fill="var(--nb-brand)" font-size="9.5" font-family="var(--nb-font-mono)">AS OF time travel · branches · backups</text>
-              </g>
-            </svg>
+          <div class="mt-6 grid gap-4 sm:grid-cols-2">
+            {designPrinciples.map((item) => (
+              <a
+                href={href(item.href)}
+                class="group flex flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+              >
+                <div class="flex items-center gap-3">
+                  <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                    <Icon name={item.icon} class="size-4" />
+                  </span>
+                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
+                </div>
+                <p class="mt-3 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
+                <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                  {item.linkLabel} →
+                </span>
+              </a>
+            ))}
           </div>
         </div>
       </section>
@@ -1096,6 +1064,23 @@ const conformance = [
     min-width: 0;
   }
   .sp-showcase :global([data-nb-tabs-content]) {
+    min-width: 0;
+  }
+  .sp-bench-home {
+    container-type: inline-size;
+  }
+  .sp-bench-home-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  @container (min-width: 44rem) {
+    .sp-bench-home-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sp-bench-home-grid :global(.sp-chart-wide) {
+      grid-column: 1 / -1;
+    }
+  }
+  .sp-bench-home :global([data-nb-tabs-content]) {
     min-width: 0;
   }
   /* ---- Clickable screenshot triggers & lightbox dialog ---- */

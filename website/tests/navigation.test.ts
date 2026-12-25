@@ -127,14 +127,15 @@ test("the chart export includes every panel, its scope, measurements and notes",
   }
 });
 
-test("homepage keeps the hero, lists the sections and shows the preview of a change", () => {
+test("homepage keeps the hero, lists the fast-path entries and includes the workbench preview and benchmarks", () => {
   const pagesDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/pages");
   const indexSource = fs.readFileSync(path.join(pagesDir, "index.astro"), "utf8");
   assert.ok(indexSource.includes("Semantic Web,"));
   assert.ok(indexSource.includes("made fabulous"));
   assert.ok(indexSource.includes("designPrinciples.map"));
-  assert.ok(indexSource.includes("DOC_SECTIONS.map"));
-  assert.ok(indexSource.includes("src={ontologyPreviewImg}"));
+  assert.ok(indexSource.includes("personaPaths.map"));
+  assert.ok(indexSource.includes("benchmarkTabs.map"));
+  assert.ok(indexSource.includes("ontologyPreviewImg"));
 
   const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
   assert.match(llmsSource, /WebMCP searches this documentation/);
