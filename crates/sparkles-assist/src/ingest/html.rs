@@ -482,9 +482,10 @@ fn title(toks: &[Token]) -> Option<String> {
 /// neither left out nor inside an element that is, or the whole page. One that is never
 /// closed runs to the end of the page.
 ///
-/// Two kinds of element that are left out can still hold the main content. A page may omit
-/// the end tag of an element such as `<head>`, and a page may wrap its whole body in a
-/// `<form>`.
+/// The main content can still follow the start of an element that is left out in two cases.
+/// The end tags of `<head>` and `<p>` may be omitted, and a `<main>` or `<article>` then
+/// ends the element. A page may also wrap its whole body in a `<form>`. Any other element
+/// without an end tag leaves out the rest of the page.
 fn content(toks: &[Token], ends: &[usize]) -> (usize, usize) {
     let mut i = 0;
     while i < toks.len() {
@@ -495,7 +496,9 @@ fn content(toks: &[Token], ends: &[usize]) -> (usize, usize) {
         } = &toks[i]
         {
             if dropped(&toks[i]) {
-                if ends[i] < toks.len() && (name != "form" || hidden(attrs)) {
+                let ended = ends[i] == toks.len() && (name == "head" || name == "p");
+                let wrapper = name == "form" && !hidden(attrs);
+                if !ended && !wrapper {
                     i = ends[i];
                 }
             } else if name == "main" || name == "article" {
@@ -796,7 +799,14 @@ let y = 2;</code></pre>
                 "<p>Body</p><aside><article>Related</article></aside>",
                 "Body\n",
             ),
-            // an omitted end tag, and a form around the whole page
+            // an element that is never closed leaves out all that follows it
+            ("<p>Visible</p><article hidden><article>Draft", "Visible\n"),
+            (
+                "<p>Visible</p><div hidden><article>Draft</article>",
+                "Visible\n",
+            ),
+            // omitted end tags, and a form around the whole page
+            ("<p hidden>Draft<main>Shown</main>", "Shown\n"),
             (
                 "<head><title>T</title><body><p>before</p><main>Shown</main>",
                 "Shown\n",
