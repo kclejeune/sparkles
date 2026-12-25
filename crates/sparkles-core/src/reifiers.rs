@@ -1199,6 +1199,8 @@ mod tests {
             vec![(Id(103), Id(1003))]
         );
         assert!(f.lookup(Id(1), 99).next().is_none());
+        // a mapped file must not change, so the mapping goes before the rewrite
+        drop(f);
 
         // unknown future version is refused cleanly
         let path = dir.path().join(FILE);
@@ -1321,6 +1323,8 @@ mod tests {
         // Matching metadata succeeds.
         let loaded = Loaded::open(dir.path(), Some(&info), 2);
         assert!(loaded.file.is_some() && loaded.is_indexed() && loaded.missing.is_none());
+        // The file is rewritten below, and a mapped file must not change.
+        drop(loaded);
 
         // Format mismatch rejected even when file is valid v1.
         let bad_fmt = ReifierInfo {

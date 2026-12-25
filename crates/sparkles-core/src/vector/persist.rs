@@ -728,6 +728,8 @@ mod tests {
         // a flipped id byte fails the open checksum
         let mut b = std::fs::read(&p).unwrap();
         let (o, _) = m.table[1];
+        // a mapped file must not change, so the mapping goes before the damage
+        drop(m);
         b[o] ^= 1;
         std::fs::write(&p, &b).unwrap();
         assert!(Mapped::open(&p, None, false).is_err());
