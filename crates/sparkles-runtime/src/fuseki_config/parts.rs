@@ -133,7 +133,7 @@ impl Converter<'_> {
                     .report
                     .ignored(place, format!("text:{local} has no Sparkles equivalent")),
                 _ if p.starts_with("http://www.w3.org/") => {}
-                _ => self.report.ignored(
+                _ => self.unknown_setting(
                     place,
                     format!(
                         "{} on the text index is not a setting Sparkles knows",
@@ -329,10 +329,11 @@ impl Converter<'_> {
                 (true, false) => "the GeoSPARQL schema's RDFS inference",
                 _ => "geo:hasDefaultGeometry",
             };
-            self.report.converted(
-                place,
-                format!("{what}: sparkles infer --vocab geosparql in load.sh"),
-            );
+            let how = match self.mode {
+                super::convert::Mode::Runtime => "materialized by a task",
+                _ => "sparkles infer --vocab geosparql in load.sh",
+            };
+            self.report.converted(place, format!("{what}: {how}"));
         }
         for (l, why) in [
             (
@@ -545,15 +546,7 @@ impl Converter<'_> {
         match location {
             Some(loc) => {
                 plan.memory = false;
-                self.report.manual(
-                    place,
-                    format!(
-                        "the {} database at {} becomes a Sparkles database; load.sh exports it \
-                         and loads the dump",
-                        if tdb1 { "TDB1" } else { "TDB2" },
-                        shown(&loc)
-                    ),
-                );
+                self.tdb_becomes(place, &loc, tdb1);
                 plan.tdb = Some(loc);
                 plan.tdb1 = tdb1;
             }

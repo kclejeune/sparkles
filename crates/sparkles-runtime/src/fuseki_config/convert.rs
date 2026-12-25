@@ -19,6 +19,8 @@ pub enum Mode {
     Files,
     /// `serve --fuseki-config`: in-memory datasets load their data at each start
     Serve,
+    /// a service description sent to a running server: the data loads once
+    Runtime,
 }
 
 /// Everything the converter reads.
@@ -142,23 +144,7 @@ pub(super) struct Converter<'a> {
 }
 
 pub fn convert(inputs: &Inputs, mode: Mode) -> Result<Plan> {
-    let mut c = Converter {
-        inputs,
-        mode,
-        report: Report::default(),
-        timeouts: Timeouts {
-            query: Vec::new(),
-            update: Vec::new(),
-        },
-        server_query_timeout: None,
-        server_update_timeout: None,
-        server_union: None,
-        server_mgmt: false,
-        server_aggregate_errors: None,
-        local_union: Vec::new(),
-        local_aggregate_errors: Vec::new(),
-    };
-    c.run()
+    Converter::new(inputs, mode).run()
 }
 
 /// The properties a resource may have, and the report of the others.
@@ -179,6 +165,27 @@ pub(super) fn f(l: &str) -> String {
 }
 pub(super) fn ja(l: &str) -> String {
     format!("{JA}{l}")
+}
+
+impl<'a> Converter<'a> {
+    pub(super) fn new(inputs: &'a Inputs, mode: Mode) -> Converter<'a> {
+        Converter {
+            inputs,
+            mode,
+            report: Report::default(),
+            timeouts: Timeouts {
+                query: Vec::new(),
+                update: Vec::new(),
+            },
+            server_query_timeout: None,
+            server_update_timeout: None,
+            server_union: None,
+            server_mgmt: false,
+            server_aggregate_errors: None,
+            local_union: Vec::new(),
+            local_aggregate_errors: Vec::new(),
+        }
+    }
 }
 
 impl Converter<'_> {

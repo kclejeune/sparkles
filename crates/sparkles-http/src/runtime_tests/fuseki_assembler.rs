@@ -1,8 +1,10 @@
 //! Fuseki configuration converter agreement with `POST /$/datasets` assembler parsing.
 
 use crate::fuseki::assembler;
+use sparkles::sparql::FileLoads;
+use sparkles_runtime::fuseki_config::convert::DatasetPlan;
 use sparkles_runtime::fuseki_config::{UserSource, convert::Mode, plan_for};
-use sparkles_runtime::state::{DbType, GspDirectNaming};
+use sparkles_runtime::state::GspDirectNaming;
 use std::path::PathBuf;
 
 const SUBDIRS: [&str; 6] = [
@@ -18,8 +20,64 @@ fn jena() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/fuseki/jena")
 }
 
+/// The settings and files of a dataset, to compare two readings of one description.
+fn settings(d: &DatasetPlan) -> String {
+    let file = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    let data: Vec<_> = d.data.iter().map(|x| (&x.path, &x.graph)).collect();
+    format!(
+        "text {:?} geo {:?} rdfs {:?} reasoning {:?} aggregates {:?} data {data:?}",
+        d.text,
+        d.geo,
+        d.rdfs.as_ref().map(file),
+        d.reasoning,
+        d.aggregate_errors
+    )
+}
+
+/// The GeoSPARQL and inference examples that only query are refused as they are, since a
+/// Sparkles dataset takes writes. With an update endpoint they convert as at startup.
+#[test]
+fn a10_query_only_examples_convert_with_an_update_endpoint() {
+    for name in [
+        "examples/config-inference-1.ttl",
+        "testing/GeoAssembler/geo-config.ttl",
+        "testing/GeoAssembler/geo-config-ex.ttl",
+    ] {
+        let original = jena().join(name);
+        let text = std::fs::read_to_string(&original).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file_loads = FileLoads::under(dir.path()).unwrap();
+        let server = assembler::Server {
+            union_default_graph: false,
+            gsp_direct_naming: &GspDirectNaming::OFF,
+            file_loads: &file_loads,
+        };
+        let turtle = oxrdfio::RdfFormat::Turtle;
+        let refused = assembler::parse(text.as_bytes(), turtle, &server)
+            .err()
+            .unwrap_or_else(|| panic!("{name} is accepted"));
+        assert!(refused.message.contains("read-only"), "{}", refused.message);
+        let writable = text.replacen(
+            "    fuseki:dataset ",
+            "    fuseki:endpoint [ fuseki:operation fuseki:update ] ;\n    fuseki:dataset ",
+            1,
+        );
+        assert_ne!(writable, text);
+        let FileLoads::Under(root) = &file_loads else {
+            unreachable!()
+        };
+        let f = root.join("config.ttl");
+        std::fs::write(&f, &writable).unwrap();
+        let spec = assembler::parse(writable.as_bytes(), turtle, &server)
+            .unwrap_or_else(|r| panic!("{name}: {}", r.message));
+        let p = plan_for(&[f], &UserSource::default(), Mode::Serve).unwrap();
+        assert_eq!(settings(&p.datasets[0]), settings(&spec.plan), "{name}");
+        assert!(spec.plan.reasoning.is_some(), "{name}");
+    }
+}
+
 /// A10: where the assembler bodies of `POST /$/datasets` accept a description, the
-/// converter makes a dataset of the same name and type.
+/// converter makes a dataset of the same name, type, indexes, inference and data files.
 #[test]
 fn a10_agrees_with_assembler_bodies() {
     let mut checked = 0;
@@ -35,10 +93,13 @@ fn a10_agrees_with_assembler_bodies() {
     files.sort();
     for f in files {
         let body = std::fs::read(&f).unwrap();
+        // relative files lead to the same place as the converter's
+        let file_loads = FileLoads::under(f.parent().unwrap()).unwrap();
         let accepts = |union: bool| {
             let server = assembler::Server {
                 union_default_graph: union,
                 gsp_direct_naming: &GspDirectNaming::OFF,
+                file_loads: &file_loads,
             };
             assembler::parse(&body, oxrdfio::RdfFormat::Turtle, &server).ok()
         };
@@ -46,6 +107,7 @@ fn a10_agrees_with_assembler_bodies() {
         let Some(spec) = plain.as_ref().or(union.as_ref()) else {
             continue;
         };
+        let spec = &spec.plan;
         let p = plan_for(
             std::slice::from_ref(&f),
             &UserSource::default(),
@@ -59,10 +121,11 @@ fn a10_agrees_with_assembler_bodies() {
             .unwrap_or_else(|| panic!("{}: no dataset {}", f.display(), spec.name));
         assert_eq!(
             ds.persistent(Mode::Serve),
-            spec.kind == DbType::Persistent,
+            spec.persistent(Mode::Runtime),
             "{}",
             f.display()
         );
+        assert_eq!(settings(ds), settings(spec), "{}", f.display());
         // a description that needs one union setting gets it
         match (plain.is_some(), union.is_some()) {
             (true, false) => assert!(!p.server.union_default_graph, "{}", f.display()),
@@ -73,6 +136,6 @@ fn a10_agrees_with_assembler_bodies() {
     }
     eprintln!("compared {checked} configurations");
     // the SHACL example is refused by the assembler in a build without SHACL
-    let least = if cfg!(feature = "shacl") { 5 } else { 4 };
+    let least = if cfg!(feature = "shacl") { 8 } else { 7 };
     assert!(checked >= least, "only {checked} configurations compared");
 }

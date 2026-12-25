@@ -212,12 +212,13 @@ pub(super) fn datasets(p: &mut Paths) {
             .ok("The datasets.", "DatasetList");
 
         POST "/$/datasets" => "createDataset", "Create a dataset"
-            .doc("The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).")
+            .doc("The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler). Its answer has the `report` of what each part of the description became, and it is `202` with a task when the description names data to load or rules to materialize.")
             .see("datasets-admin")
             .q_str("dbName", "The dataset name.")
             .q_str("dbType", "`persistent` (or `tdb2`, `tdb`) or `mem`.")
             .q_str("name", "The dataset name, as `dbName`.")
             .q_str("type", "The kind of dataset, as `dbType`.")
+            .q_bool("dryRun", "Report what a service description becomes and create nothing.")
             .body(false, "The dataset to create.", media_content([
                 ("application/json", sref("CreateDataset")),
                 ("application/x-www-form-urlencoded", sref("CreateDataset")),
@@ -228,7 +229,9 @@ pub(super) fn datasets(p: &mut Paths) {
                 ("application/rdf+xml", string()),
                 ("application/ld+json", string()),
             ]))
+            .ok_obj("The result of a dry run, with `accepted` and the `report`.")
             .created("Created.", "DatasetInfo")
+            .task()
             .errors(&[400, 409, 501]);
 
         GET "/$/datasets/{ds}" => "getDataset", "Get a dataset"

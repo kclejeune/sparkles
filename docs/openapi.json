@@ -43423,7 +43423,7 @@
         "x-sparkles-permission": "any caller"
       },
       "post": {
-        "description": "The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).",
+        "description": "The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler). Its answer has the `report` of what each part of the description became, and it is `202` with a task when the description names data to load or rules to materialize.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -43459,6 +43459,14 @@
             "name": "type",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Report what a service description becomes and create nothing.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -43509,6 +43517,16 @@
           "required": false
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The result of a dry run, with `accepted` and the `report`."
+          },
           "201": {
             "content": {
               "application/json": {
@@ -43518,6 +43536,9 @@
               }
             },
             "description": "Created."
+          },
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"

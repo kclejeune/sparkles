@@ -9,6 +9,7 @@ pub mod endpoints;
 pub mod graph;
 mod parts;
 pub mod report;
+pub mod runtime;
 mod service;
 pub mod users;
 pub mod write;
@@ -390,14 +391,12 @@ pub fn prepare_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<Pre
 fn query_profile(
     setting: &mut sparkles::reasoning::setting::QuerySetting,
     r: &convert::Reasoning,
-    rules: Option<&std::path::Path>,
-) -> Result<()> {
+    rules: Option<&str>,
+) {
     match rules {
-        Some(p) => {
+        Some(text) => {
             setting.profile = Some("rules".into());
-            setting.rules = Some(
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
-            );
+            setting.rules = Some(text.into());
         }
         None => {
             setting.profile = Some(r.profile.as_deref().unwrap_or("rdfs").into());
@@ -409,7 +408,93 @@ fn query_profile(
             "ontologyGraphs": [convert::SCHEMA_GRAPH],
         }));
     }
-    Ok(())
+}
+
+/// The query-time default of the GenericRuleReasoner's rule mode (spec F17 §5.3), set
+/// once: a dataset whose setting names a default keeps it. Returns whether the settings
+/// file let it be written.
+#[cfg(feature = "reasoning")]
+fn set_query_default(
+    st: &crate::state::AppState,
+    ds: &crate::state::Dataset,
+    r: &convert::Reasoning,
+    rules: Option<&str>,
+) -> sparkles::Result<bool> {
+    let current = ds.dataset.query_reasoning();
+    let Some(mode) = r.query_default else {
+        return Ok(true);
+    };
+    if current.as_ref().is_some_and(|s| s.default.is_some()) {
+        return Ok(true);
+    }
+    let mut setting = current.unwrap_or_default();
+    setting.default = Some(mode.to_string());
+    query_profile(&mut setting, r, rules);
+    let written = st.settings.write_query_reasoning(ds, Some(setting))?;
+    if written {
+        tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{} answers queries with reasoning={mode}", ds.name);
+    }
+    Ok(written)
+}
+
+/// The profile, extras and input graphs that materialize a reasoner's inferences.
+#[cfg(feature = "reasoning")]
+type Materialization = (
+    sparkles_reasoner::Profile,
+    sparkles_reasoner::Extras,
+    sparkles_reasoner::Inputs,
+);
+
+/// What to materialize for a reasoner, or `None` when it only derives on demand.
+#[cfg(feature = "reasoning")]
+fn materialization(r: &convert::Reasoning, rules: Option<&str>) -> Result<Option<Materialization>> {
+    if r.demand_only {
+        return Ok(None);
+    }
+    let profile = match rules {
+        Some(text) => sparkles_reasoner::Profile::Rules(text.into()),
+        None => r
+            .profile
+            .as_deref()
+            .unwrap_or("rdfs")
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown profile"))?,
+    };
+    let vocabs: Vec<&str> = if r.geo_vocab {
+        vec!["geosparql"]
+    } else {
+        vec![]
+    };
+    let extras = sparkles_reasoner::Extras::parse(&vocabs, r.default_geometry)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut inputs = sparkles_reasoner::Inputs::default();
+    if !r.schema.is_empty() {
+        inputs.ontology_graphs = vec![sparkles_reasoner::GraphRef::Named(
+            convert::SCHEMA_GRAPH.into(),
+        )];
+    }
+    Ok(Some((profile, extras, inputs)))
+}
+
+/// Start the task that materializes the inferences of `ds`.
+#[cfg(feature = "reasoning")]
+fn start_materialization(
+    st: &std::sync::Arc<crate::state::AppState>,
+    ds: std::sync::Arc<crate::state::Dataset>,
+    (profile, extras, inputs): Materialization,
+) -> crate::state::Task {
+    crate::reasoning::start_reason(
+        st,
+        ds,
+        profile,
+        extras,
+        inputs,
+        crate::reasoning::Trigger::Request,
+        false,
+        false,
+        None,
+        None,
+    )
 }
 
 /// After the datasets are attached: load the data files of in-memory datasets, and
@@ -459,66 +544,22 @@ pub fn start(
         let ds = st
             .get(name)
             .with_context(|| format!("--fuseki-config: no dataset /{name}"))?;
-        // the query-time default of the GenericRuleReasoner's rule mode (spec F17 §5.3),
-        // set once: a dataset whose setting names a default keeps it
-        if let Some(mode) = r.query_default
-            && ds
-                .dataset
-                .query_reasoning()
-                .is_none_or(|s| s.default.is_none())
-        {
-            let mut setting = ds.dataset.query_reasoning().unwrap_or_default();
-            setting.default = Some(mode.to_string());
-            query_profile(&mut setting, r, rules.as_deref())?;
-            anyhow::ensure!(
-                st.settings
-                    .write_query_reasoning(&ds, Some(setting))
-                    .with_context(|| format!(
-                        "--fuseki-config: the query-time reasoning of /{name}"
-                    ))?,
-                "--fuseki-config: the settings file locks queryReasoning for /{name}"
-            );
-            tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{name} answers queries with reasoning={mode}");
-        }
-        if r.demand_only || ds.read_reasoning().is_some() {
+        let rules = rules
+            .as_ref()
+            .map(|p| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display())))
+            .transpose()?;
+        anyhow::ensure!(
+            set_query_default(st, &ds, r, rules.as_deref())
+                .with_context(|| format!("--fuseki-config: the query-time reasoning of /{name}"))?,
+            "--fuseki-config: the settings file locks queryReasoning for /{name}"
+        );
+        if ds.read_reasoning().is_some() {
             continue;
         }
-        let profile = match rules {
-            Some(p) => sparkles_reasoner::Profile::Rules(
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
-            ),
-            None => r
-                .profile
-                .as_deref()
-                .unwrap_or("rdfs")
-                .parse()
-                .map_err(|_| anyhow::anyhow!("unknown profile"))?,
+        let Some(work) = materialization(r, rules.as_deref())? else {
+            continue;
         };
-        let vocabs: Vec<&str> = if r.geo_vocab {
-            vec!["geosparql"]
-        } else {
-            vec![]
-        };
-        let extras = sparkles_reasoner::Extras::parse(&vocabs, r.default_geometry)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut inputs = sparkles_reasoner::Inputs::default();
-        if !r.schema.is_empty() {
-            inputs.ontology_graphs = vec![sparkles_reasoner::GraphRef::Named(
-                convert::SCHEMA_GRAPH.into(),
-            )];
-        }
-        let task = crate::reasoning::start_reason(
-            st,
-            ds,
-            profile,
-            extras,
-            inputs,
-            crate::reasoning::Trigger::Request,
-            false,
-            false,
-            None,
-            None,
-        );
+        let task = start_materialization(st, ds, work);
         tracing::info!(
             target: "sparkles::fuseki_config",
             "fuseki-config: materializing the inferences of /{name} (task {})",

@@ -302,18 +302,58 @@ async fn create_dataset_inner(
             )
         })?),
     };
+    let dry_run = params.get("dryRun").is_some_and(truthy);
+    if dry_run && assembler.is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "dryRun=true needs a service description in an RDF syntax",
+        ));
+    }
+    let mut description = None;
     let (name, kind, geo, text) = if let Some(format) = assembler {
-        let server = fuseki::assembler::Server {
-            union_default_graph: st.store_opts.union_default_graph,
-            gsp_direct_naming: &st.gsp_direct_naming,
+        let (st2, body) = (st.clone(), body.clone());
+        let read = blocking(move || {
+            let server = fuseki::assembler::Server {
+                union_default_graph: st2.store_opts.union_default_graph,
+                gsp_direct_naming: &st2.gsp_direct_naming,
+                file_loads: &st2.file_loads,
+            };
+            Ok(match fuseki::assembler::parse(&body, format, &server) {
+                Ok(spec) => {
+                    let prepared = sparkles_runtime::fuseki_config::runtime::Prepared::new(
+                        spec.plan,
+                        &st2.file_loads,
+                    )?;
+                    Ok((prepared, spec.report))
+                }
+                Err(refusal) => Err(refusal),
+            })
+        })
+        .await?;
+        let (prepared, report) = match read {
+            Ok(read) => read,
+            Err(refusal) if dry_run => {
+                return Ok(Json(json!({
+                    "dryRun": true,
+                    "accepted": false,
+                    "report": refusal.report.items,
+                }))
+                .into_response());
+            }
+            Err(refusal) => return Err(err(StatusCode::BAD_REQUEST, refusal.message)),
         };
-        let spec = fuseki::assembler::parse(&body, format, &server)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-        let kind = match spec.kind {
+        let kind = match prepared.kind {
             DbType::Mem => "mem",
             DbType::Persistent => "persistent",
         };
-        (spec.name, kind.to_string(), None, None)
+        let options = (
+            prepared.name.clone(),
+            kind.to_string(),
+            sparkles_runtime::geo::create_option(&prepared.geo)?,
+            text_create_option(&prepared.text)?,
+        );
+        description = Some((prepared, report));
+        options
     } else if ct == "application/json" {
         let v: J = serde_json::from_slice(&body)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -388,11 +428,27 @@ async fn create_dataset_inner(
             format!("dataset /{name} is being created by task {t}"),
         ));
     }
+    let (mut description, report) = description.unzip();
+    if dry_run && let (Some(d), Some(report)) = (&description, &report) {
+        return Ok(Json(json!({
+            "dryRun": true,
+            "accepted": true,
+            "name": name,
+            "type": if kind == DbType::Mem { "mem" } else { "persistent" },
+            "text": d.text,
+            "geo": d.geo,
+            "report": report.items,
+        }))
+        .into_response());
+    }
+    if description.as_ref().is_some_and(|d| d.has_work()) {
+        task_start_check(&st, None, &name)?;
+    }
     let st2 = st.clone();
     let actor = actor.clone();
     // The continuing worker owns its terminal record once dispatched.
     *dispatched = true;
-    let ds = blocking(move || {
+    let (ds, task) = blocking(move || {
         let result = (|| -> ApiResult<Arc<Dataset>> {
             let ds = st2.create(&name, kind)?;
             // a new dataset with its spatial and full-text indexes, or none at all
@@ -406,6 +462,9 @@ async fn create_dataset_inner(
                 }
                 #[cfg(not(feature = "text"))]
                 let _ = text;
+                if let Some(d) = &mut description {
+                    d.configure(&st2, &ds)?;
+                }
                 Ok(())
             })();
             if let Err(e) = enabled {
@@ -433,10 +492,30 @@ async fn create_dataset_inner(
             ),
             Err(error) => actor.failed("dataset_created", Some(&name), error.audit_code()),
         }
-        result
+        let ds = result?;
+        let task = match description {
+            Some(d) => d.start(&st2, ds.clone())?,
+            None => None,
+        };
+        Ok((ds, task))
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(dataset_info(&st, &ds))).into_response())
+    let Some(report) = report else {
+        return Ok((StatusCode::CREATED, Json(dataset_info(&st, &ds))).into_response());
+    };
+    let Some(task) = task else {
+        let mut info = dataset_info(&st, &ds);
+        info["report"] = json!(report.items);
+        return Ok((StatusCode::CREATED, Json(info)).into_response());
+    };
+    let mut body = json!(task);
+    body["report"] = json!(report.items);
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/$/datasets/{}", ds.name))],
+        Json(body),
+    )
+        .into_response())
 }
 
 /// `POST /$/datasets/{ds}/clone?name=NEW[&inferences=copy|drop]` (query, form or JSON

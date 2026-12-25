@@ -1,74 +1,78 @@
-//! Assembler bodies on `POST /$/datasets`: the part of a Fuseki service description
-//! (`config.ttl`) that maps to a Sparkles dataset. A description names one
-//! `fuseki:Service` with a `fuseki:name` and a `fuseki:dataset`. The dataset is TDB2 or
-//! TDB1 (a persistent dataset) or an in-memory one (`ja:MemoryDataset`,
-//! `ja:DatasetTxnMem`, `ja:RDFDataset`, or TDB at `--mem--`). The endpoints may be any
-//! of the operations Sparkles serves, at the names it serves them at.
+//! Assembler bodies on `POST /$/datasets`: a Fuseki service description (`config.ttl`)
+//! that creates one dataset. A description names one `fuseki:Service` with a
+//! `fuseki:name` and a `fuseki:dataset`. The endpoints may be any of the operations
+//! Sparkles serves, at the names it serves them at.
 //!
-//! Everything else is refused with a `400` that names it: other dataset types (text
-//! indexes, inference, GeoSPARQL), data to load (`ja:data`), access control in the
-//! description, contexts, custom endpoint names, and services without a
+//! This module checks the service and its endpoints. The converter of
+//! `serve --fuseki-config` reads the dataset
+//! ([`runtime`](sparkles_runtime::fuseki_config::runtime)), so text indexes, GeoSPARQL,
+//! RDFS on read, inference and data files (`ja:data`) mean the same in both places.
+//!
+//! What has no equivalent is refused with a `400` that names it: access control in the
+//! description, timeouts, custom endpoint names, Java classes, and services without a
 //! write endpoint. `tdb2:location` is ignored, as Sparkles keeps its databases under its
 //! data directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`.
 
 use oxrdf::{NamedOrBlankNode, Term};
+use sparkles::sparql::FileLoads;
 use sparkles_runtime::fuseki_config::{
+    convert::DatasetPlan,
     endpoints,
-    graph::{ConfigGraph, FUSEKI, JA, RDF_TYPE, RDFS, TDB1, TDB2, as_subject, boolean},
+    graph::{ConfigGraph, FUSEKI, RDF_TYPE, RDFS, as_subject, short, show_term},
+    report::Report,
+    runtime,
 };
-use sparkles_runtime::state::DbType;
 
 /// What a description asks for.
-#[derive(Debug, PartialEq, Eq)]
 pub struct Spec {
-    pub name: String,
-    pub kind: DbType,
+    pub plan: DatasetPlan,
+    pub report: Report,
+}
+
+/// Why a description is refused: a message, and the report of its elements.
+#[derive(Debug)]
+pub struct Refusal {
+    pub message: String,
+    pub report: Report,
+}
+
+impl Refusal {
+    fn new(message: String) -> Refusal {
+        let mut report = Report::default();
+        report.unsupported("description", message.clone());
+        Refusal { message, report }
+    }
 }
 
 /// The server settings a description is checked against.
 pub struct Server<'a> {
     pub union_default_graph: bool,
     pub gsp_direct_naming: &'a sparkles_runtime::state::GspDirectNaming,
+    /// where relative file names of the description lead
+    pub file_loads: &'a FileLoads,
 }
 
 /// Read a description in `format`.
-pub fn parse(body: &[u8], format: oxrdfio::RdfFormat, server: &Server<'_>) -> Result<Spec, String> {
-    let graph = ConfigGraph::parse(
-        body,
-        format,
-        "http://base/",
-        std::path::Path::new("assembler"),
-    )
-    .map_err(|e| format!("Failed to read configuration: {e:#}"))?;
-    Description(graph).spec(server)
+pub fn parse(
+    body: &[u8],
+    format: oxrdfio::RdfFormat,
+    server: &Server<'_>,
+) -> Result<Spec, Refusal> {
+    let failed = |e: anyhow::Error| Refusal::new(format!("Failed to read configuration: {e:#}"));
+    let description = Description(runtime::parse(body, format, server.file_loads).map_err(failed)?);
+    let service = description.service(server).map_err(Refusal::new)?;
+    let (plan, report) =
+        runtime::convert(description.0, &service, server.union_default_graph).map_err(failed)?;
+    match (runtime::refusal(&report), plan) {
+        (None, Some(plan)) => Ok(Spec { plan, report }),
+        (message, _) => Err(Refusal {
+            message: message.unwrap_or_else(|| "the service has no dataset".into()),
+            report,
+        }),
+    }
 }
 
 struct Description(ConfigGraph);
-
-fn short(iri: &str) -> String {
-    for (p, ns) in [
-        ("fuseki:", FUSEKI),
-        ("ja:", JA),
-        ("tdb2:", TDB2),
-        ("tdb:", TDB1),
-        ("rdfs:", RDFS),
-    ] {
-        if let Some(l) = iri.strip_prefix(ns) {
-            return format!("{p}{l}");
-        }
-    }
-    if iri == RDF_TYPE {
-        return "rdf:type".into();
-    }
-    format!("<{iri}>")
-}
-
-fn term_str(t: &Term) -> String {
-    match t {
-        Term::NamedNode(n) => short(n.as_str()),
-        t => t.to_string(),
-    }
-}
 
 /// The operations Sparkles serves and the endpoint names it serves them at (`""` is the
 /// dataset URL itself).
@@ -103,22 +107,25 @@ impl Description {
         for t in self.0.about(s) {
             let p = t.predicate.as_str();
             if !allowed.contains(&p) && !p.starts_with(RDFS) {
-                return Err(format!(
-                    "{} on the {what} is not supported{}",
-                    short(p),
-                    hint(p)
-                ));
+                return Err(format!("{} on the {what} is not supported", short(p)));
             }
         }
         Ok(())
     }
 
-    fn spec(&self, server: &Server<'_>) -> Result<Spec, String> {
+    /// The one service, with its name and endpoints checked. The converter reports the
+    /// users of `fuseki:allowedUsers`.
+    fn service(&self, server: &Server<'_>) -> Result<NamedOrBlankNode, String> {
         let svc = self.0.single_service()?;
         let f = |l: &str| format!("{FUSEKI}{l}");
         let legacy = endpoints::LEGACY;
-        let mut allowed: Vec<String> =
-            vec![RDF_TYPE.into(), f("name"), f("dataset"), f("endpoint")];
+        let mut allowed: Vec<String> = vec![
+            RDF_TYPE.into(),
+            f("name"),
+            f("dataset"),
+            f("endpoint"),
+            f("allowedUsers"),
+        ];
         allowed.extend(legacy.iter().map(|(p, _)| f(p)));
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
         self.only(&svc, "service", &allowed)?;
@@ -128,7 +135,7 @@ impl Description {
             Some(t) => {
                 return Err(format!(
                     "Found {} : Service names are strings, which are then used to build the external URI",
-                    term_str(t)
+                    show_term(t)
                 ));
             }
             None => return Err("No name given in description of Fuseki service".into()),
@@ -146,13 +153,13 @@ impl Description {
                     t => {
                         let endpoint =
                             as_subject(t).ok_or_else(|| format!("invalid fuseki:{p} endpoint"))?;
-                        self.only(&endpoint, "endpoint", &[&f("name")])?;
+                        self.only(&endpoint, "endpoint", &[&f("name"), &f("allowedUsers")])?;
                         let name = match self.one(&endpoint, &f("name"))? {
                             Some(Term::Literal(l)) => l.value().to_owned(),
                             Some(t) => {
                                 return Err(format!(
                                     "endpoint name {} is not a string",
-                                    term_str(t)
+                                    show_term(t)
                                 ));
                             }
                             None => String::new(),
@@ -164,7 +171,11 @@ impl Description {
         }
         for e in self.0.objects(&svc, &f("endpoint")) {
             let e = as_subject(e).ok_or("a fuseki:endpoint is not a resource")?;
-            self.only(&e, "endpoint", &[&f("operation"), &f("name")])?;
+            self.only(
+                &e,
+                "endpoint",
+                &[&f("operation"), &f("name"), &f("allowedUsers")],
+            )?;
             let op = match self.one(&e, &f("operation"))? {
                 Some(Term::NamedNode(n)) => match n.as_str().strip_prefix(FUSEKI) {
                     Some(op) => op.to_string(),
@@ -175,12 +186,12 @@ impl Description {
                         ));
                     }
                 },
-                Some(t) => return Err(format!("the operation {} is not supported", term_str(t))),
+                Some(t) => return Err(format!("the operation {} is not supported", show_term(t))),
                 None => return Err("an endpoint without fuseki:operation".into()),
             };
             let ename = match self.one(&e, &f("name"))? {
                 Some(Term::Literal(l)) => l.value().to_string(),
-                Some(t) => return Err(format!("endpoint name {} is not a string", term_str(t))),
+                Some(t) => return Err(format!("endpoint name {} is not a string", show_term(t))),
                 None => String::new(),
             };
             endpoints.push((op, ename));
@@ -213,116 +224,13 @@ impl Description {
             );
         }
 
-        let ds = match self.one(&svc, &f("dataset"))? {
-            Some(t) => as_subject(t).ok_or("fuseki:dataset is not a resource")?,
-            None => {
-                return Err(format!(
-                    "the service \u{201c}{name}\u{201d} has no fuseki:dataset"
-                ));
-            }
-        };
-        let kind = self.dataset_kind(&ds, server)?;
-        Ok(Spec { name, kind })
-    }
-
-    fn dataset_kind(&self, ds: &NamedOrBlankNode, server: &Server<'_>) -> Result<DbType, String> {
-        let types = self.0.types(ds);
-        let known = [
-            format!("{TDB2}DatasetTDB2"),
-            format!("{TDB2}DatasetTDB"),
-            format!("{TDB1}DatasetTDB"),
-            format!("{JA}MemoryDataset"),
-            format!("{JA}DatasetTxnMem"),
-            format!("{JA}RDFDataset"),
-            format!("{JA}Object"),
-        ];
-        if let Some(t) = types.iter().find(|t| !known.contains(t)) {
-            return Err(format!(
-                "the dataset type {} is not supported{}",
-                short(t),
-                hint(t)
-            ));
+        match self.one(&svc, &f("dataset"))? {
+            Some(t) if as_subject(t).is_some() => Ok(svc),
+            Some(_) => Err("fuseki:dataset is not a resource".into()),
+            None => Err(format!(
+                "the service \u{201c}{name}\u{201d} has no fuseki:dataset"
+            )),
         }
-        let tdb2 = types
-            .iter()
-            .any(|t| *t == format!("{TDB2}DatasetTDB2") || *t == format!("{TDB2}DatasetTDB"));
-        let tdb1 = types.iter().any(|t| *t == format!("{TDB1}DatasetTDB"));
-        let mem = types.iter().any(|t| {
-            *t == format!("{JA}MemoryDataset")
-                || *t == format!("{JA}DatasetTxnMem")
-                || *t == format!("{JA}RDFDataset")
-        });
-        if !(tdb2 || tdb1 || mem) {
-            return Err("the dataset has no supported rdf:type (tdb2:DatasetTDB2, tdb:DatasetTDB, ja:MemoryDataset or ja:DatasetTxnMem)".into());
-        }
-        let ns = if tdb1 { TDB1 } else { TDB2 };
-        if tdb2 || tdb1 {
-            self.only(
-                ds,
-                "dataset",
-                &[
-                    RDF_TYPE,
-                    &format!("{ns}location"),
-                    &format!("{ns}unionDefaultGraph"),
-                ],
-            )?;
-            if let Some(u) = self.one(ds, &format!("{ns}unionDefaultGraph"))? {
-                let on = boolean(u).ok_or("unionDefaultGraph must be a boolean")?;
-                if on != server.union_default_graph {
-                    return Err(format!(
-                        "{}unionDefaultGraph {on} does not match the server, which runs {} --union-default-graph",
-                        if tdb1 { "tdb:" } else { "tdb2:" },
-                        if server.union_default_graph {
-                            "with"
-                        } else {
-                            "without"
-                        }
-                    ));
-                }
-            }
-            let in_memory = matches!(
-                self.one(ds, &format!("{ns}location"))?,
-                Some(Term::Literal(l)) if l.value() == "--mem--"
-            );
-            Ok(if in_memory {
-                DbType::Mem
-            } else {
-                DbType::Persistent
-            })
-        } else {
-            self.only(ds, "dataset", &[RDF_TYPE])?;
-            Ok(DbType::Mem)
-        }
-    }
-}
-
-/// What to do instead, for what is refused often.
-fn hint(iri: &str) -> &'static str {
-    match iri {
-        _ if iri == format!("{JA}data")
-            || iri == format!("{JA}defaultGraph")
-            || iri == format!("{JA}namedGraph") =>
-        {
-            ": create the dataset, then load data with the Graph Store Protocol or /upload"
-        }
-        _ if iri.starts_with("http://jena.apache.org/text#") => {
-            ": create the dataset, then enable full-text search with PUT /$/text/{ds}"
-        }
-        _ if iri.starts_with("http://jena.apache.org/spatial#")
-            || iri.starts_with("http://jena.apache.org/geosparql#") =>
-        {
-            ": create the dataset with \"geo\": true, or PUT /$/geo/{ds}"
-        }
-        _ if iri == format!("{JA}InfModel")
-            || iri.contains("DatasetRDFS")
-            || iri.contains("Reasoner") =>
-        {
-            ": create the dataset, then materialize inferences with POST /$/reason/{ds}"
-        }
-        _ if iri.ends_with("allowedUsers") || iri.ends_with("#unionGraph") => {
-            ": configure access per dataset with --auth-config"
-        }
-        _ => "",
     }
 }
 
@@ -330,23 +238,10 @@ fn hint(iri: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    const SERVER: Server<'static> = Server {
-        union_default_graph: false,
-        gsp_direct_naming: &sparkles_runtime::state::GspDirectNaming::OFF,
-    };
+    use sparkles_runtime::fuseki_config::graph::{JA, TDB1, TDB2};
+    use sparkles_runtime::state::GspDirectNaming;
 
-    fn spec(ttl: &str) -> Result<Spec, String> {
-        let doc = format!(
-            "@prefix fuseki: <{FUSEKI}> .\n@prefix ja: <{JA}> .\n@prefix tdb2: <{TDB2}> .\n\
-             @prefix tdb: <{TDB1}> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n{ttl}"
-        );
-        parse(doc.as_bytes(), oxrdfio::RdfFormat::Turtle, &SERVER)
-    }
-
-    fn parse_with(
-        ttl: &str,
-        naming: &sparkles_runtime::state::GspDirectNaming,
-    ) -> Result<Spec, String> {
+    fn read(ttl: &str, naming: &GspDirectNaming) -> Result<Spec, Refusal> {
         let doc = format!(
             "@prefix fuseki: <{FUSEKI}> .\n@prefix ja: <{JA}> .\n@prefix tdb2: <{TDB2}> .\n\
              @prefix tdb: <{TDB1}> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n{ttl}"
@@ -354,13 +249,27 @@ mod tests {
         let server = Server {
             union_default_graph: false,
             gsp_direct_naming: naming,
+            file_loads: &FileLoads::Disabled,
         };
         parse(doc.as_bytes(), oxrdfio::RdfFormat::Turtle, &server)
     }
 
+    /// The name of the dataset and whether it is in memory.
+    fn parse_with(ttl: &str, naming: &GspDirectNaming) -> Result<(String, bool), String> {
+        read(ttl, naming)
+            .map(|s| (s.plan.name, s.plan.memory))
+            .map_err(|r| {
+                assert!(r.report.has_unsupported(), "{}", r.message);
+                r.message
+            })
+    }
+
+    fn spec(ttl: &str) -> Result<(String, bool), String> {
+        parse_with(ttl, &GspDirectNaming::OFF)
+    }
+
     #[test]
     fn direct_endpoints_need_their_dataset_named() {
-        use sparkles_runtime::state::GspDirectNaming;
         let naming = |v: &[&str]| {
             GspDirectNaming::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
         };
@@ -393,13 +302,7 @@ mod tests {
                <#d> a tdb2:DatasetTDB2 ; tdb2:location "DB2" ."#,
         )
         .unwrap();
-        assert_eq!(
-            s,
-            Spec {
-                name: "ds".into(),
-                kind: DbType::Persistent
-            }
-        );
+        assert_eq!(s, ("ds".into(), false));
     }
 
     #[test]
@@ -410,13 +313,12 @@ mod tests {
                  fuseki:dataset [ a ja:DatasetTxnMem ] ."#,
         )
         .unwrap();
-        assert_eq!(s.name, "mem");
-        assert_eq!(s.kind, DbType::Mem);
+        assert_eq!(s, ("mem".into(), true));
         let s = spec(
             r#"[] a fuseki:Service ; fuseki:name "m" ; fuseki:dataset [ a tdb2:DatasetTDB2 ; tdb2:location "--mem--" ] ."#,
         )
         .unwrap();
-        assert_eq!(s.kind, DbType::Mem);
+        assert_eq!(s, ("m".into(), true));
     }
 
     #[test]
@@ -429,7 +331,7 @@ mod tests {
             let body = format!(
                 r#"[] fuseki:name "x" ; {endpoint} ; fuseki:dataset [ a ja:MemoryDataset ] ."#
             );
-            assert_eq!(spec(&body).unwrap().name, "x");
+            assert_eq!(spec(&body).unwrap().0, "x");
         }
         let bad = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:serviceUpdate [ fuseki:name "update"; fuseki:allowedUsers "me" ] ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
         assert!(bad.contains("allowedUsers"));
@@ -452,12 +354,20 @@ mod tests {
     #[test]
     fn refusals_name_what_is_refused() {
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a <http://jena.apache.org/text#TextDataset> ] ."#).unwrap_err();
+        assert!(e.contains("text:TextDataset has no text:index"), "{e}");
+        let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ; ja:dta "a.ttl" ] ."#).unwrap_err();
+        assert!(e.contains("ja:dta"), "{e}");
+        let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:DatasetRDFS ; ja:rdfsSchema <file:a.ttl>, <file:b.ttl> ; ja:dataset [ a ja:MemoryDataset ] ] ."#).unwrap_err();
+        assert!(e.contains("more than one ja:rdfsSchema"), "{e}");
+        let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ; ja:context [ ja:cxtName "arq:queryTimeout" ; ja:cxtValue "1000" ] ] ."#).unwrap_err();
+        assert!(e.contains("--timeout"), "{e}");
+        let e = spec(r#"[] a fuseki:Server ; fuseki:allowedUsers "u" . [] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
+        assert!(e.contains("--auth-config"), "{e}");
+        let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a <http://jena.apache.org/access#AccessControlledDataset> ; <http://jena.apache.org/access#registry> [ a <http://jena.apache.org/access#SecurityRegistry> ; <http://jena.apache.org/access#entry> ("u1" <urn:g1>) ] ; <http://jena.apache.org/access#dataset> [ a ja:MemoryDataset ] ] ."#).unwrap_err();
         assert!(
-            e.contains("<http://jena.apache.org/text#TextDataset>") && e.contains("/$/text"),
+            e.contains("AccessControlledDataset") && e.contains("\"u1\" to urn:g1"),
             "{e}"
         );
-        let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ; ja:data "a.ttl" ] ."#).unwrap_err();
-        assert!(e.contains("ja:data"), "{e}");
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:endpoint [ fuseki:operation fuseki:query ; fuseki:name "q" ] ; fuseki:endpoint [ fuseki:operation fuseki:update ] ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
         assert!(e.contains("\u{201c}q\u{201d}"), "{e}");
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:endpoint [ fuseki:operation fuseki:query ] ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
@@ -468,7 +378,7 @@ mod tests {
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a tdb2:DatasetTDB2 ; tdb2:unionDefaultGraph true ] ."#).unwrap_err();
         assert!(e.contains("--union-default-graph"), "{e}");
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:allowedUsers "u" ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
-        assert!(e.contains("--auth-config"), "{e}");
+        assert!(e.contains("--auth-config") && e.contains("\"u\""), "{e}");
         assert!(
             spec("<#a> <#b> <#c> .")
                 .unwrap_err()

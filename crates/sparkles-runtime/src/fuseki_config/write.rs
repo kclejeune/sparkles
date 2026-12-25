@@ -439,6 +439,38 @@ fn write_script(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The rules of a reasoner as one text: its files, its inline rules, the profile it
+/// extends and Jena's hybrid mode. `unreadable` hears of each file that cannot be read.
+pub(super) fn rules_text(
+    r: &super::convert::Reasoning,
+    mut unreadable: impl FnMut(&Path, std::io::Error),
+) -> String {
+    let mut text = String::new();
+    for f in &r.rule_files {
+        match std::fs::read_to_string(f) {
+            Ok(t) => {
+                text.push_str(&format!("# from {}\n", f.display()));
+                text.push_str(&t);
+                text.push('\n');
+            }
+            Err(e) => unreadable(f, e),
+        }
+    }
+    for t in &r.rule_texts {
+        text.push_str(t);
+        text.push('\n');
+    }
+    if let Some(profile) = &r.profile {
+        // a reasoner with both a profile and rules keeps the profile's rules too
+        text = format!("@include <{profile}> .\n{text}");
+    }
+    if r.hybrid_jena {
+        // Jena's hybrid mode runs a forward rule's nested backward rules on demand
+        text = format!("@hybrid jena .\n{text}");
+    }
+    text
+}
+
 /// The settings files of the datasets (text, geo, RDFS schema, rules) under `out`.
 pub fn write_dataset_files(plan: &Plan, out: &Path, report: &mut Report) -> Result<()> {
     for ds in &plan.datasets {
@@ -469,35 +501,12 @@ pub fn write_dataset_files(plan: &Plan, out: &Path, report: &mut Report) -> Resu
         }
         if let (Some(p), Some(r)) = (&files.rules, &ds.reasoning) {
             mkdir(p)?;
-            let mut text = String::new();
-            for f in &r.rule_files {
-                match std::fs::read_to_string(f) {
-                    Ok(t) => {
-                        text.push_str(&format!("# from {}\n", f.display()));
-                        text.push_str(&t);
-                        text.push('\n');
-                    }
-                    Err(e) => report.unsupported(
-                        &place,
-                        format!("the rule file {} cannot be read: {e}", f.display()),
-                    ),
-                }
-            }
-            for t in &r.rule_texts {
-                text.push_str(t);
-                text.push('\n');
-            }
-            if r.profile.is_some() {
-                // a reasoner with both a profile and rules keeps the profile's rules too
-                text = format!(
-                    "@include <{}> .\n{text}",
-                    r.profile.as_deref().unwrap_or("rdfs")
-                );
-            }
-            if r.hybrid_jena {
-                // Jena's hybrid mode runs a forward rule's nested backward rules on demand
-                text = format!("@hybrid jena .\n{text}");
-            }
+            let text = rules_text(r, |f, e| {
+                report.unsupported(
+                    &place,
+                    format!("the rule file {} cannot be read: {e}", f.display()),
+                )
+            });
             std::fs::write(out.join(p), text)?;
         }
     }

@@ -322,6 +322,292 @@ async fn datasets_from_assemblers() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
+/// A server without datasets whose service descriptions read files under `dir`.
+fn with_load_dir(dir: &std::path::Path) -> Server {
+    server_with(
+        StoreOptions::default(),
+        |st| st.file_loads = sparkles::sparql::FileLoads::under(dir).unwrap(),
+        None,
+    )
+}
+
+const CONFIG_PREFIXES: &str = r#"
+    @prefix fuseki: <http://jena.apache.org/fuseki#> .
+    @prefix ja: <http://jena.hpl.hp.com/2005/11/Assembler#> .
+    @prefix text: <http://jena.apache.org/text#> .
+    @prefix geosparql: <http://jena.apache.org/geosparql#> .
+    @prefix tdb2: <http://jena.apache.org/2016/tdb#> .
+"#;
+
+/// A service description of `/NAME` with the dataset `dataset`.
+fn description(name: &str, dataset: &str) -> Vec<u8> {
+    format!(
+        r#"{CONFIG_PREFIXES}
+        [] a fuseki:Service ; fuseki:name "{name}" ;
+           fuseki:endpoint [ fuseki:operation fuseki:query ] ;
+           fuseki:endpoint [ fuseki:operation fuseki:update ] ;
+           fuseki:dataset [ {dataset} ] ."#
+    )
+    .into_bytes()
+}
+
+async fn describe_dataset(s: &Server, query: &str, body: Vec<u8>) -> Resp {
+    let uri = format!("/$/datasets{query}");
+    call(&s.app, "POST", &uri, Some("text/turtle"), body).await
+}
+
+/// The task's record once it ended.
+async fn ended(app: &Router, id: &str) -> serde_json::Value {
+    for _ in 0..600 {
+        let t = get(app, &format!("/$/tasks/{id}"), "*/*").await.json();
+        if t["finished"].is_string() {
+            return t;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("task {id} did not end");
+}
+
+async fn ask(app: &Router, ds: &str, query: &str) -> bool {
+    let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
+    let r = get(
+        app,
+        &format!("/{ds}/sparql?query={q}"),
+        "application/sparql-results+json",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()["boolean"].as_bool().unwrap()
+}
+
+#[tokio::test]
+async fn an_assembler_loads_its_data_files_as_one_task() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.trig"),
+        "<urn:a> <urn:p> 1 . <urn:g> { <urn:b> <urn:p> 2 }",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.ttl"), "<urn:c> <urn:p> 3 .").unwrap();
+    std::fs::write(dir.path().join("bad.ttl"), "<urn:c> <urn:p> .").unwrap();
+    let s = with_load_dir(dir.path());
+    let body = description(
+        "data",
+        "a ja:MemoryDataset ; ja:data <file:a.trig>, \"b.ttl\"",
+    );
+
+    // a dry run reports and creates nothing
+    let r = describe_dataset(&s, "?dryRun=true", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!((&j["accepted"], &j["name"]), (&true.into(), &"data".into()));
+    assert!(j["report"].as_array().unwrap().len() >= 2, "{j}");
+    assert!(s.state.get("data").is_none());
+
+    let req = Request::post("/$/datasets")
+        .header(header::CONTENT_TYPE, "text/turtle")
+        .body(Body::from(body))
+        .unwrap();
+    let (r, headers) = send_h(&s.app, req).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(headers[header::LOCATION], "/$/datasets/data");
+    let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
+    assert_eq!(t["success"], true, "{t}");
+    let ds = s.state.get("data").unwrap();
+    assert_eq!(
+        (ds.store.snapshot().len(), ds.store.head_commit().seq),
+        (3, 1)
+    );
+
+    // one commit: a file that does not parse leaves none of them
+    let body = description(
+        "half",
+        "a ja:MemoryDataset ; ja:data <file:a.trig>, <file:bad.ttl>",
+    );
+    let r = describe_dataset(&s, "", body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
+    assert_eq!(t["success"], false, "{t}");
+    assert_eq!(s.state.get("half").unwrap().store.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn an_assembler_reads_files_of_the_load_directory_only() {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("load");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(outer.path().join("secret.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
+    let s = with_load_dir(&dir);
+    for (dataset, status, what) in [
+        ("ja:data <file:../secret.ttl>", 403, "load directory"),
+        ("ja:data <file:../absent.ttl>", 403, "load directory"),
+        ("ja:data <file:///etc/hostname>", 403, "load directory"),
+        ("ja:data <file:absent.ttl>", 400, "no such file"),
+    ] {
+        let body = description("x", &format!("a ja:MemoryDataset ; {dataset}"));
+        let r = describe_dataset(&s, "", body).await;
+        assert_eq!(r.status.as_u16(), status, "{dataset}: {}", r.text());
+        assert!(r.text().contains(what), "{dataset}: {}", r.text());
+        assert!(s.state.get("x").is_none(), "{dataset}");
+    }
+    let rdfs =
+        "a ja:DatasetRDFS ; ja:rdfsSchema <file:../secret.ttl> ; ja:dataset [ a ja:MemoryDataset ]";
+    let r = describe_dataset(&s, "", description("x", rdfs)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+
+    // no --load-dir: no file at all
+    let s = server();
+    let body = description("x", "a ja:MemoryDataset ; ja:data <file:a.ttl>");
+    let r = describe_dataset(&s, "", body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(r.text().contains("--load-dir"), "{}", r.text());
+}
+
+#[cfg(feature = "text")]
+#[tokio::test]
+async fn an_assembler_enables_a_text_index_over_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ttl"),
+        "<urn:a> <http://www.w3.org/2000/01/rdf-schema#label> \"green parrot\" ; <urn:p> \"blue parrot\" .",
+    )
+    .unwrap();
+    let s = with_load_dir(dir.path());
+    let dataset = r#"a text:TextDataset ;
+        text:dataset [ a ja:MemoryDataset ; ja:data <file:a.ttl> ] ;
+        text:index [ a text:TextIndexLucene ; text:directory "mem" ;
+            text:entityMap [ text:defaultField "label" ; text:entityField "uri" ;
+                text:map ( [ text:field "label" ;
+                    text:predicate <http://www.w3.org/2000/01/rdf-schema#label> ] ) ] ]"#;
+    let r = describe_dataset(&s, "", description("txt", dataset)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
+    assert_eq!(t["success"], true, "{t}");
+    let r = get(&s.app, "/txt/text?q=parrot", "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(
+        r.text().contains("green") && !r.text().contains("blue"),
+        "{}",
+        r.text()
+    );
+}
+
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn an_assembler_enables_a_spatial_index_without_a_task() {
+    let s = server();
+    let dataset = r#"a geosparql:GeosparqlDataset ; geosparql:inference false ;
+        geosparql:queryRewrite false ; geosparql:dataset [ a ja:MemoryDataset ]"#;
+    let r = describe_dataset(&s, "", description("g", dataset)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert!(r.json()["report"].is_array(), "{}", r.text());
+    let geo = get(&s.app, "/$/geo/g", "*/*").await.json();
+    assert_eq!(geo["enabled"], true, "{geo}");
+    assert_eq!(geo["config"]["queryRewrite"], false, "{geo}");
+}
+
+#[tokio::test]
+async fn an_assembler_sets_rdfs_on_read_and_aggregate_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("schema.ttl"),
+        "<urn:Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Animal> .",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a.ttl"), "<urn:rex> a <urn:Dog> .").unwrap();
+    let s = with_load_dir(dir.path());
+    let dataset = r#"a ja:DatasetRDFS ; ja:rdfsSchema <file:schema.ttl> ;
+        ja:context [ ja:cxtName "sparkles:aggregateErrors" ; ja:cxtValue "spec" ] ;
+        ja:dataset [ a ja:MemoryDataset ; ja:data <file:a.ttl> ]"#;
+    let r = describe_dataset(&s, "", description("r", dataset)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
+    assert!(ask(&s.app, "r", "ASK { <urn:rex> a <urn:Animal> }").await);
+    assert_eq!(
+        s.state.get("r").unwrap().store.aggregate_errors_setting(),
+        Some(sparkles::sparql::AggregateErrors::Spec)
+    );
+}
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn an_assembler_materializes_after_its_load() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("schema.ttl"),
+        "<urn:Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Animal> .",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a.ttl"), "<urn:rex> a <urn:Dog> .").unwrap();
+    std::fs::write(
+        dir.path().join("r.rules"),
+        "[r: (?x <urn:p> ?y) -> (?y <urn:q> ?x)]",
+    )
+    .unwrap();
+    let s = with_load_dir(dir.path());
+    let dataset = r#"a ja:RDFDataset ; ja:defaultGraph [ a ja:InfModel ;
+        ja:baseModel [ a ja:MemoryModel ; ja:content [ ja:externalContent <file:a.ttl> ] ] ;
+        ja:reasoner [ ja:reasonerURL <http://jena.hpl.hp.com/2003/RDFSExptRuleReasoner> ;
+            ja:schema [ a ja:MemoryModel ; ja:content [ ja:externalContent <file:schema.ttl> ] ] ] ]"#;
+    let r = describe_dataset(&s, "", description("inf", dataset)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let t = ended(&s.app, r.json()["taskId"].as_str().unwrap()).await;
+    assert_eq!(t["success"], true, "{t}");
+    let t = ended(&s.app, t["detail"]["reasonTask"].as_str().unwrap()).await;
+    assert_eq!(t["success"], true, "{t}");
+    assert!(ask(&s.app, "inf", "ASK { <urn:rex> a <urn:Animal> }").await);
+
+    // backward rules are a query-time setting, with nothing to run
+    let backward = r#"a ja:RDFDataset ; ja:defaultGraph [ a ja:InfModel ;
+        <http://jena.hpl.hp.com/2003/RuleReasoner#ruleMode> "backward" ;
+        ja:reasoner [ ja:reasonerURL <http://jena.hpl.hp.com/2003/GenericRuleReasoner> ;
+            ja:rulesFrom <file:r.rules> ] ]"#;
+    let r = describe_dataset(&s, "", description("back", backward)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let setting = s.state.get("back").unwrap().dataset.query_reasoning();
+    assert_eq!(setting.unwrap().default.as_deref(), Some("demand"));
+
+    // rules that do not parse are refused before the dataset exists
+    std::fs::write(dir.path().join("r.rules"), "[r: (?x").unwrap();
+    let r = describe_dataset(&s, "", description("bad", backward)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(s.state.get("bad").is_none());
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_a_refused_assembler() {
+    let s = server();
+    let body = description(
+        "x",
+        r#"a ja:MemoryDataset ; ja:context [ ja:cxtName "arq:queryTimeout" ; ja:cxtValue "1000" ]"#,
+    );
+    let r = describe_dataset(&s, "?dryRun=true", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["accepted"], false);
+    assert!(
+        j["report"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "unsupported"),
+        "{j}"
+    );
+    let r = describe_dataset(&s, "", body).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // a form names no elements to report on, and must not create the dataset
+    let r = call(
+        &s.app,
+        "POST",
+        "/$/datasets?dbName=y&dbType=mem&dryRun=true",
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(s.state.get("y").is_none());
+}
+
 #[tokio::test]
 async fn graph_store_takes_and_gives_jena_binary_syntaxes() {
     let s = server();

@@ -750,7 +750,7 @@ export interface paths {
         put?: never;
         /**
          * Create a dataset
-         * @description The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler).
+         * @description The form or JSON body has `dbName` and `dbType`, which may also be query parameters. `name` and `type` are accepted in their place. A body in an RDF syntax is a Fuseki service description (an assembler). Its answer has the `report` of what each part of the description became, and it is `202` with a task when the description names data to load or rules to materialize.
          */
         post: operations["createDataset"];
         delete?: never;
@@ -19008,6 +19008,8 @@ export interface operations {
                 name?: string;
                 /** @description The kind of dataset, as `dbType`. */
                 type?: string;
+                /** @description Report what a service description becomes and create nothing. */
+                dryRun?: boolean;
             };
             header?: never;
             path?: never;
@@ -19027,6 +19029,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The result of a dry run, with `accepted` and the `report`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
             /** @description Created. */
             201: {
                 headers: {
@@ -19036,6 +19047,7 @@ export interface operations {
                     "application/json": components["schemas"]["DatasetInfo"];
                 };
             };
+            202: components["responses"]["TaskStarted"];
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];

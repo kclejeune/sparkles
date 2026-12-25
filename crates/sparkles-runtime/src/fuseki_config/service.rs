@@ -399,7 +399,7 @@ impl Converter<'_> {
                 Some(i) => plan.text = self.text_index(g, &i, place),
                 None => self
                     .report
-                    .unsupported(place, "the text dataset has no text:index"),
+                    .unsupported(place, "the text:TextDataset has no text:index"),
             }
             return self.inner(g, d, &dsp, plan, graphs, place, depth);
         }
@@ -476,6 +476,10 @@ impl Converter<'_> {
         let union_p = format!("{ns}unionDefaultGraph");
         self.only(g, d, place, &[&loc_p, &union_p]);
         if let Ok(Some(u)) = g.one(d, &union_p) {
+            if self.mode == Mode::Runtime && boolean(u).is_none() {
+                self.report
+                    .unsupported(place, "unionDefaultGraph must be a boolean");
+            }
             plan.union = Some(boolean(u).unwrap_or(false));
         }
         match g.one(d, &loc_p).ok().flatten() {
@@ -488,17 +492,10 @@ impl Converter<'_> {
                 plan.memory = false;
                 plan.tdb = Some(loc.clone());
                 plan.tdb1 = tdb1;
-                self.report.manual(
-                    place,
-                    format!(
-                        "the {} database at {} becomes a Sparkles database; load.sh exports it \
-                         with {} and loads the dump",
-                        if tdb1 { "TDB1" } else { "TDB2" },
-                        shown(&loc),
-                        if tdb1 { "tdbdump" } else { "tdb2.tdbdump" }
-                    ),
-                );
+                self.tdb_becomes(place, &loc, tdb1);
             }
+            // the location of a body is not used, so it may be left out
+            None if self.mode == Mode::Runtime => plan.memory = false,
             None => self
                 .report
                 .unsupported(place, "the TDB dataset has no location"),
@@ -540,12 +537,42 @@ impl Converter<'_> {
         let mut k: Vec<&str> = known.to_vec();
         k.push(&ctx);
         for t in unknown(g, d, &k) {
-            let p = t.predicate.as_str();
-            self.report.ignored(
+            self.unknown_setting(
                 place,
-                format!("{} is not a setting Sparkles knows", short(p)),
+                format!(
+                    "{} is not a setting Sparkles knows",
+                    short(t.predicate.as_str())
+                ),
             );
         }
+    }
+
+    /// A property the converter does not know. A file's report is read before the result
+    /// is used, and a description sent to a running server takes effect at once, so there
+    /// it is refused.
+    pub(super) fn unknown_setting(&mut self, place: &str, message: String) {
+        match self.mode {
+            Mode::Runtime => self.report.unsupported(place, message),
+            Mode::Files | Mode::Serve => self.report.ignored(place, message),
+        }
+    }
+
+    /// Report a TDB database that becomes a Sparkles database.
+    pub(super) fn tdb_becomes(&mut self, place: &str, loc: &std::path::Path, tdb1: bool) {
+        let kind = if tdb1 { "TDB1" } else { "TDB2" };
+        let dump = if tdb1 { "tdbdump" } else { "tdb2.tdbdump" };
+        let message = match self.mode {
+            Mode::Runtime => format!(
+                "the {kind} database at its location is not read: the dataset starts empty in \
+                 Sparkles' data directory, and a dump from {dump} loads into it"
+            ),
+            Mode::Files | Mode::Serve => format!(
+                "the {kind} database at {} becomes a Sparkles database; load.sh exports it \
+                 with {dump} and loads the dump",
+                shown(loc)
+            ),
+        };
+        self.report.manual(place, message);
     }
 
     pub(super) fn data_file(
@@ -572,6 +599,16 @@ impl Converter<'_> {
                 place,
                 format!("{}{into}: loaded into memory at each start", shown(&path)),
             ),
+            Mode::Runtime => {
+                // the load directory's rules are checked before anything is said of the
+                // file, so that a description cannot probe for files elsewhere
+                self.report.converted(
+                    place,
+                    format!("{}{into}: loaded once, by a task", shown(&path)),
+                );
+                plan.data.push(DataFile { path, graph });
+                return;
+            }
         }
         if !path.is_file() {
             self.report.manual(
