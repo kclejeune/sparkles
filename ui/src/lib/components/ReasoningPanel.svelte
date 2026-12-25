@@ -48,14 +48,19 @@
 
   // --- status ----------------------------------------------------------------
   let status = $state<api.ReasoningStatus | null>(null);
+  /** Why the last read failed, while the status read before it stays shown. */
+  let statusError = $state<string | null>(null);
   let now = $state(Date.now());
 
   async function loadStatus(retry?: PollRetry) {
     try {
       status = await api.reasonStatus(target, retry);
-    } catch {
+      statusError = null;
+    } catch (e) {
       // older servers have no status route: fall back to the dataset info
-      status = null;
+      const missing = api.routeMissing(e);
+      if (missing) status = null;
+      statusError = missing ? null : api.errorMessage(e);
     }
   }
 
@@ -92,13 +97,15 @@
     const p = poll(
       async (retry) => {
         await loadStatus(retry);
-        return !!status?.auto.scheduledAt;
+        // a failed read backs off, and is tried again until one succeeds
+        return !statusError && !!status?.auto.scheduledAt;
       },
       {
         interval: 2000,
         idle: 5000,
         maxIdle: 60_000,
-        when: () => !!(status?.auto.scheduledAt || (status?.auto.enabled && status.stale)),
+        when: () =>
+          !!(statusError || status?.auto.scheduledAt || (status?.auto.enabled && status.stale)),
         target: () => panel,
         immediate: false,
       },
@@ -182,6 +189,13 @@
     {/if}
   </div>
   <div class="panel-body reason">
+    {#if statusError}
+      <p class="error-box" role="alert">
+        <strong>Could not read the reasoning status.</strong>
+        {statusError}
+        <button class="btn sm" type="button" onclick={() => void loadStatus()}>Retry</button>
+      </p>
+    {/if}
     {#if r}
       <div class="status" class:stale={stale !== false}>
         <span class="line">

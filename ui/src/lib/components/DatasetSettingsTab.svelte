@@ -4,6 +4,7 @@
   // buttons. Everyone who can read the dataset sees the tab; admins of the dataset change
   // the settings and run maintenance.
   import { onDestroy } from 'svelte';
+  import { errorMessage, routeMissing } from '$lib/api';
   import {
     latestOf,
     maintenanceStatus,
@@ -32,7 +33,10 @@
     branch?: string | null;
   } = $props();
 
+  /** Null on a server without memory maintenance, whose memory section shows no jobs. */
   let maintenance = $state<MaintenanceStatus | null>(null);
+  /** Why the state could not be read; the last one read stays shown. */
+  let maintenanceError = $state<string | null>(null);
   /** The newest pass of each job, in full (a task list holds only a summary of results). */
   let last = $state<Partial<Record<Job, review.IngestTask>>>({});
   let ctl: AbortController | null = null;
@@ -50,6 +54,7 @@
       ]);
       if (c.signal.aborted) return;
       maintenance = m;
+      maintenanceError = null;
       const tasks = l?.tasks ?? [];
       const found: Partial<Record<Job, review.IngestTask>> = {};
       for (const job of ['consolidation', 'retention'] as const) {
@@ -59,15 +64,18 @@
         if (t) found[job] = t;
       }
       if (!c.signal.aborted) last = found;
-    } catch {
-      // a server without memory maintenance: the memory section shows no jobs
-      if (!c.signal.aborted) maintenance = null;
+    } catch (e) {
+      if (c.signal.aborted) return;
+      const missing = routeMissing(e);
+      if (missing) maintenance = null;
+      maintenanceError = missing ? null : errorMessage(e);
     }
   }
 
   $effect(() => {
     void name;
     maintenance = null;
+    maintenanceError = null;
     last = {};
     void loadMaintenance();
   });
@@ -91,9 +99,20 @@
       url={datasetKindUrl(name, kind)}
       fields={DATASET_FIELDS[kind]}
       canEdit={canAdmin}
-      onchange={kind === 'memory' && maintenance ? () => void loadMaintenance() : undefined}
+      onchange={kind === 'memory' && (maintenance || maintenanceError)
+        ? () => void loadMaintenance()
+        : undefined}
     >
       {#snippet groupExtra(group: string)}
+        {#if kind === 'memory' && maintenanceError !== null && group === 'Consolidation'}
+          <p class="error-box" role="alert">
+            <strong>Could not read the state of memory maintenance.</strong>
+            {maintenanceError}
+            <button class="btn sm" type="button" onclick={() => void loadMaintenance()}
+              >Retry</button
+            >
+          </p>
+        {/if}
         {#if kind === 'memory' && maintenance && (group === 'Consolidation' || group === 'Retention')}
           {@const job = group === 'Consolidation' ? 'consolidation' : 'retention'}
           <MaintenanceJob

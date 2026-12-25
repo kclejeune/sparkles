@@ -84,7 +84,10 @@
       return;
     }
     open = c.seq;
-    if (diffs[c.seq]) return;
+    // opening a commit again reads its changes again after a failed read
+    if (diffs[c.seq] && !(diffs[c.seq] instanceof Error)) return;
+    delete diffs[c.seq];
+    const owns = runs.claim(`diff:${c.seq}`);
     try {
       const d = await api.diff(target, {
         from: String(Math.max(c.seq - 1, 0)),
@@ -94,10 +97,11 @@
         // no graph means every graph to the route, and the editor shows the default graph
         graph: graph ?? 'default',
       });
+      if (!owns()) return;
       diffs = { ...diffs, [c.seq]: d };
       void loadNames(changeIris(d.quads ?? []));
     } catch (e) {
-      diffs = { ...diffs, [c.seq]: e as Error };
+      if (owns()) diffs = { ...diffs, [c.seq]: e as Error };
     }
   }
 

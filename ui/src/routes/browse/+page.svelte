@@ -190,6 +190,10 @@
   let termError = $state<{ status: number | null; text: string } | null>(null);
   let tree = $state<Hierarchy | null>(null);
   let treeKind = $state<TreeKind | null>(null);
+  /** Why the hierarchy could not be read, or null while it loads or once it is there. */
+  let treeError = $state<string | null>(null);
+  /** The signal of the entity's reads, which a retry of one of them shares. */
+  let termSignal: AbortSignal | undefined;
   let piece = $state<GraphPiece | null>(null);
   /** The header of the graph's ontology or scheme, for the breadcrumbs and the infobox. */
   let termHead = $state<{ head: OntologyHead; scheme: boolean } | null>(null);
@@ -215,6 +219,7 @@
       const scope = JSON.stringify([t, g, a, i]);
       const keepForms = scope === termScope;
       termScope = scope;
+      termSignal = ctl.signal;
       void loadTerm(t, { graph: g, at: a }, i, ctl.signal, keepForms);
     });
     return () => ctl.abort();
@@ -232,6 +237,7 @@
     graphEpoch++;
     termError = null;
     tree = null;
+    treeError = null;
     piece = null;
     reuse = { checked: [], found: [], loading: false };
     let got: TermPage;
@@ -255,22 +261,36 @@
     piece = neighbourhood(got, prefixes);
     const kind = treeKindOf(got.kinds);
     treeKind = kind;
-    if (kind)
-      fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 }, signal).then(
-        (h) => {
-          if (signal.aborted) return;
-          tree = h;
-          if (piece) piece = mergePieces(piece, lineagePiece(h));
-        },
-        () => {},
-      );
+    if (kind) void loadTree(t, s, kind, i, signal);
     ontologyHead(t, s, langs, signal).then(
       (h) => {
         if (!signal.aborted) termHead = h;
       },
-      () => {},
+      () => {
+        // the dataset's own name stands in for the header, not the one read before
+        if (!signal.aborted) termHead = null;
+      },
     );
     void loadReuse(i, signal);
+  }
+
+  /** Read the hierarchy around the entity, for its card and the graph view. */
+  async function loadTree(
+    t: string,
+    s: BrowseSelection,
+    kind: TreeKind,
+    i: string,
+    signal?: AbortSignal,
+  ) {
+    treeError = null;
+    try {
+      const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 }, signal);
+      if (signal?.aborted) return;
+      tree = h;
+      if (piece) piece = mergePieces(piece, lineagePiece(h));
+    } catch (e) {
+      if (!signal?.aborted) treeError = api.errorMessage(e);
+    }
   }
 
   /**
@@ -866,7 +886,10 @@
       treeKind = kind;
       if (kind) {
         const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 });
-        if (t === target && i === iri && s.graph === graph && s.at === at) tree = h;
+        if (t === target && i === iri && s.graph === graph && s.at === at) {
+          tree = h;
+          treeError = null;
+        }
       }
     } catch (e) {
       toasts.error('Could not read the entity again', e);
@@ -1266,6 +1289,8 @@
   let landingError = $state<string | null>(null);
   let landingLoading = $state(false);
 
+  /** The signal of the landing page's reads, which a new dataset, graph or state aborts. */
+  let landingSignal: AbortSignal | undefined;
   $effect(() => {
     const t = target;
     const g = graph;
@@ -1273,6 +1298,7 @@
     void langs;
     if (!t || iri) return;
     const ctl = new AbortController();
+    landingSignal = ctl.signal;
     untrack(() => void loadLanding(t, { graph: g, at: a }, ctl.signal));
     return () => ctl.abort();
   });
@@ -1284,6 +1310,7 @@
     roots = null;
     rootItems = [];
     rootDefs = new Map();
+    rootBusy = false;
     landingError = null;
     landingLoading = true;
     const opts = { at: s.at ?? undefined, signal };
@@ -1366,19 +1393,26 @@
   }
 
   async function moreRoots() {
-    if (!roots || roots.next === null) return;
+    if (!roots || roots.next === null || rootBusy) return;
+    const t = target;
+    const s = sel;
+    const signal = landingSignal;
     rootBusy = true;
     try {
-      const r = await fetchHierarchy(target, sel, {
-        kind: roots.kind,
-        limit: 50,
-        offset: rootItems.length,
-      });
+      const r = await fetchHierarchy(
+        t,
+        s,
+        { kind: roots.kind, limit: 50, offset: rootItems.length },
+        signal,
+      );
+      if (signal?.aborted) return;
       roots = r;
       rootItems = [...rootItems, ...r.children];
-      void loadDefinitions(target, sel, r.children);
+      void loadDefinitions(t, s, r.children, signal);
+    } catch (e) {
+      if (!signal?.aborted) toasts.error('Could not read more of the hierarchy', e);
     } finally {
-      rootBusy = false;
+      if (!signal?.aborted) rootBusy = false;
     }
   }
 
@@ -2228,6 +2262,19 @@
                       answer={tree}
                       href={(i) => hrefOf(i)}
                     />
+                  {:else if treeError}
+                    <p class="error-box" role="alert">
+                      <strong>Could not read the hierarchy.</strong>
+                      {treeError}
+                      <button
+                        class="btn sm"
+                        type="button"
+                        onclick={() => {
+                          if (treeKind && iri)
+                            void loadTree(target, sel, treeKind, iri, termSignal);
+                        }}>Retry</button
+                      >
+                    </p>
                   {:else}
                     <p class="faint">Loading…</p>
                   {/if}

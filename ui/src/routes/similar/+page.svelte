@@ -255,20 +255,22 @@
   // the entity's vectors under the predicate: how many, and of which dimension
   type EntityVectors = { iri: string; predicate: string; values: string[] };
   let entityVectors = $state<EntityVectors | null>(null);
+  /** Why they could not be read; a search from the URL waits for a retry. */
+  let entityVectorsError = $state<string | null>(null);
+  let entityVectorsRetry = $state(0);
   let vectorChoice = $state(0);
   const entityRuns = new LatestRun();
   $effect(() => {
     const iri = needsVector && mode === 'entity' ? entity : null;
     const selected = scope;
+    void entityVectorsRetry;
     entityRuns.abortAll();
     entityVectors = null;
+    entityVectorsError = null;
     vectorChoice = 0;
     const p = predicate;
     const name = ds;
-    if (!iri || !p || !name) {
-      entityVectors = null;
-      return;
-    }
+    if (!iri || !p || !name) return;
     const owns = entityRuns.claim('entity');
     const t = setTimeout(async () => {
       try {
@@ -291,8 +293,8 @@
           choice < entityVectors.values.length
             ? choice
             : 0;
-      } catch {
-        if (owns()) entityVectors = null;
+      } catch (e) {
+        if (owns()) entityVectorsError = api.errorMessage(e);
       }
     }, 250);
     return () => clearTimeout(t);
@@ -757,6 +759,14 @@
               </label>
             {:else if ownVectors?.length === 1}
               <p class="faint small mono vecline">{abbreviateVector(ownVectors[0], 6)}</p>
+            {:else if entityVectorsError}
+              <p class="error-box" role="alert">
+                <strong>Could not read the entity's vectors.</strong>
+                {entityVectorsError}
+                <button class="btn sm" type="button" onclick={() => entityVectorsRetry++}
+                  >Retry</button
+                >
+              </p>
             {/if}
           {:else}
             <label class="field">
