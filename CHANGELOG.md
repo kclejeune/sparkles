@@ -5,10 +5,10 @@
 ### GraphQL mutations
 
 - **Generated GraphQL mutations.** A GraphQL configuration with `mutations` has `createT`,
-  `updateT` and `deleteT` for each mapped object type. A request's mutations run as one
-  write transaction with the access rules, write-time validation, previews, preconditions
-  and receipts of a SPARQL update. `graphql.json` moves to format 2 once a kept version
-  enables them.
+  `updateT` and `deleteT` for each mapped object type, except that a type whose only field
+  is `id` has no `updateT`. A request's mutations run as one write transaction with the
+  access rules, write-time validation, previews, preconditions and receipts of a SPARQL
+  update. `graphql.json` moves to format 2 once a kept version enables them.
 
 ### Cold counts and reader memory
 

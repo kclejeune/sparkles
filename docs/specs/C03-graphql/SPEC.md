@@ -573,6 +573,13 @@ allowance.
 The memory and intermediate-row budgets apply to each group, as they apply to each
 query.
 
+A mutation (§12.1) has one deadline and one row counter for the reads that decide its
+changes and the groups that answer its selections. The deadline is that of its write, and
+a write without one takes the query timeout from the start of the request. The input
+values and the list of changes are charged to the request's memory grant and limit beside
+its queries. A budget that runs out while the selections are read leaves the commit in
+place, and the response keeps the receipt.
+
 ### 6.4 Explanation
 
 With `explain=true` in the query string, the response adds
@@ -696,12 +703,13 @@ follows the October 2021 behaviour until that lands in an edition.
 | Unknown dataset, no schema installed, or not visible | `404` | `404` |
 | Endpoint not allowed (§10.2) | `403` | `403` |
 
-The body of every response, including `4xx` and `5xx`, is a GraphQL response with
-`errors`, so a client needs one parser. Under `application/json`, the GraphQL over HTTP
-draft asks for `200` on any well-formed HTTP request, and the adapter follows it for
-documents that do not parse or validate. Budgets, timeouts and cancellations are server
-conditions, not GraphQL errors. They keep the status codes they have on `/{ds}/sparql`
-under both media types, so that proxies, metrics and retry logic see them.
+The body of a response, including `4xx` and `5xx`, is a GraphQL response with `errors`,
+except that every `403` is the plain JSON object with `error` that the other endpoints
+return. Under `application/json`, the GraphQL over HTTP draft asks for `200` on any
+well-formed HTTP request, and the adapter follows it for documents that do not parse or
+validate. Budgets, timeouts and cancellations are server conditions, not GraphQL errors.
+They keep the status codes they have on `/{ds}/sparql` under both media types, so that
+proxies, metrics and retry logic see them.
 
 The draft also proposes `294` for responses with both data and errors. The adapter
 answers `200` until an edition settles it (§19).
@@ -804,20 +812,26 @@ default, and §12.1 is their design.
 ### 12.1 Generated mutations
 
 `mutations` in the configuration generates `createT`, `updateT` and `deleteT` for each
-object type. [API.md](../../API.md#graphql-mutations) specifies the inputs, the errors and
-the statuses. The design answers the problems of §12.2 as follows.
+object type. A type whose only field is `id` has no `updateT`, because an input object needs
+a field. [API.md](../../API.md#graphql-mutations) specifies the inputs, the errors and the
+statuses. The design answers the problems of §12.2 as follows.
 
 - **What a write replaces.** An input is a change of named fields. A list says `set`, `add`
   or `remove`, a `LangString` replaces the value of its own language, and a `String` refuses
   to drop language tags. An inverse field writes the swapped triple. A create asserts the
   class of the type, and membership through subclasses is only read.
 - **Which graph is written.** The configuration names one graph. A change that needs
-  another graph of `dataGraph` is refused rather than done in part.
+  another graph of `dataGraph` is refused rather than done in part. The graphs are read
+  merged, so the check reads the state after the removal.
 - **One checked write path.** The request is one transaction of the store's writer, so
   validation (C10), previews (C15), receipts, preconditions, branches and the write rules
   of C12 are the ones of an update. The reads that decide the change run inside that
   transaction with the caller's view, on the state the earlier fields left. A refusal that
   rests on data waits until that state is durable, as other refusals of a group commit do.
+- **Refusals come before the write.** The executor coerces arguments only when it answers,
+  which is after the commit. The adapter therefore checks the arguments of every selected
+  field first. The publication also checks that the branch still has the name for which
+  the caller was authorized.
 
 Mutations are not compiled to SPARQL Update text or algebra. An update cannot refuse a
 missing node or a hidden link, and the checks would need a second request.

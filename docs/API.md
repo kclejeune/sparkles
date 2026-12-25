@@ -5445,6 +5445,8 @@ Rust API is the crate `sparkles-graphql`.
 
 A configuration with `"mutations": {}` adds a `Mutation` type to the API schema, with
 three fields for each object type `T` of the mapping. Interfaces and unions have none.
+A type whose only field is `id` has nothing to change, so it has no `updateT` and no
+`TUpdateInput`.
 
 | Field | Effect |
 |---|---|
@@ -5474,6 +5476,10 @@ value, since the write would drop the tags. A created node must not have triples
 a node that is updated, deleted or linked to must be a member of the field's type that the
 caller can see. A hidden node answers `NOT_FOUND` as a missing one does.
 
+The arguments of every selected field are checked before the write starts. A missing or
+null value where the schema needs one, an integer as an `ID` and a list for a single-valued
+field are `BAD_USER_INPUT`, and nothing is committed.
+
 **One write.** The root fields of a request run in order in one write transaction, and
 each sees the changes of the ones before it. The request makes one commit or none, and an
 error in any field undoes them all. The checks and the changes hold the store's writer
@@ -5482,8 +5488,8 @@ state after the commit. A request that changes nothing makes no commit.
 
 **The write graph.** Mutations change the graph of `dataGraph`, and `mutations.graph`
 names one graph IRI, or `"default"`, when `dataGraph` is `"union"` or a list. A write that
-would leave a replaced value, or a deleted node's membership, in another graph of
-`dataGraph` is refused with `CONFLICT`.
+would leave a replaced or removed value, or a deleted node's membership, in another graph
+of `dataGraph` is refused with `CONFLICT`.
 
 **Checks.** A mutation is a write of the branch the request chooses, and it takes the
 checks and parameters of `/{ds}/update`. The caller needs `write` through the `update`
@@ -5495,16 +5501,27 @@ write over another head, and `Sparkles-Commit-Message`, `validate`, `validationL
 [preview document](#write-previews) instead of a GraphQL response. `at` is `400`. A
 mutation counts against the `update` rate-limit class as well as `query`.
 
+`If-None-Match` without `If-Match` has no effect, as for an update. When both are present,
+the head must also match none of the tags of `If-None-Match`. A write to a branch that is
+renamed before the commit is published is refused with `412`, since the caller was
+authorized for the old name. The receipt and the response headers name the branch that was
+checked.
+
+**Budgets.** The reads that decide the changes and those of the selections share one
+deadline and one count of rows produced. The deadline is that of an update, and without
+`--update-timeout` or `timeout` it is the query timeout from the start of the request. The
+values of the inputs and the list of changes count against `--query-memory-mb`.
+
 The response has the commit receipt in `extensions.sparkles.receipt`, with `dataset` and
-`branch`. An error while the selections are read comes after the commit, so such a
-response has both `errors` and the receipt.
+`branch`. An error while the selections are read, such as a budget or the deadline, comes
+after the commit, so such a response has both `errors` and the receipt.
 
 | Code | Status | Meaning |
 |---|---|---|
 | `ALREADY_EXISTS`, `NOT_FOUND` | `422`, or `200` as `application/json` | The node to create has triples, or a node is not a visible member of its type. |
 | `CONFLICT` | the same, or `409` from the store | The write would leave data in another graph, or the store reports a conflict. |
 | `VALIDATION_REJECTED` | `422` | The write guard refused the state. `extensions` has its report. |
-| `PRECONDITION_FAILED` | `412` | `If-Match` names another head. |
+| `PRECONDITION_FAILED` | `412` | `If-Match` names another head, or the branch has a new name. |
 | `UNAVAILABLE` | `503` | The store cannot take the write now. |
 
 A caller without `write` access receives the `401`, `403` or `404` of the update endpoint.

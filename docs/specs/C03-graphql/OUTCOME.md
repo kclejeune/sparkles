@@ -145,10 +145,11 @@ with the GraphQL response as JSON, not compacted as tables are, and there is no 
 `updateT` and `deleteT` for each object type, as [§12.1](SPEC.md#121-generated-mutations)
 describes. The adapter crate runs a request as one write transaction and the server gives
 it the checks and options of an update. `graphql.json` is written as format 2 once a kept
-version enables mutations, and as format 1 otherwise. The crate's tests cover the inputs,
-links, languages, blank nodes, named write graphs, rollback and concurrent creates, and the
-HTTP tests cover SHACL rejection, dry runs, `If-Match`, branches, a read-only server and the
-grants. The command line, the bindings and MCP run queries only, and nested creates and
+version enables mutations, and as format 1 otherwise, and a format 1 file that has
+mutations is refused. The crate's tests cover the inputs, links, languages, blank nodes,
+named write graphs, rollback, budgets, cancellation and concurrent creates, and the HTTP
+tests cover SHACL rejection, dry runs, `If-Match`, branches and their renaming, a read-only
+server and the grants. The command line, the bindings and MCP run queries only, and nested creates and
 upserts are not built.
 
 ### Roadmap follow-ups (2026-10-12)
