@@ -1339,16 +1339,17 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
             group_commit: true,
             ..Default::default()
         });
-        let r = call(
-            &s.app,
-            "PUT",
-            "/$/queries/d/mark",
-            &[("content-type", "application/json")],
-            r#"{"kind":"update","query":"INSERT DATA { <urn:stored> <urn:p> 1 }"}"#,
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         let ds = create_review(&s).await;
+        // a run resolves its name in the branch's own catalog, which starts empty
+        let mark = r#"{"kind":"update","query":"INSERT DATA { <urn:stored> <urn:p> 1 }"}"#;
+        ds.dataset
+            .queries()
+            .put(
+                "mark",
+                serde_json::from_str(mark).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
         let review = Review::of(&ds);
         let holder = ds.clone();
         let (locked, acquired) = tokio::sync::oneshot::channel();
