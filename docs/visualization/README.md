@@ -28,6 +28,10 @@ See [history](explore-and-query.md#history-and-time-travel) or the [museum tutor
 
 The [ontology editor](ontology-workbench.md#ontology-editor) compares asserted and inferred trees, showing why `Professor` classifies under `Teacher`. For individual triples, [inspect proofs in Explore](explore-and-query.md#explore).
 
+### Source withdrawals
+
+**Preview withdrawal** on a source or a named graph lists the facts, inferences and registered answers that would be lost, survive or stay unknown. See [Withdrawing a source](../USAGE.md#withdrawing-a-source).
+
 ## Web UI
 
 The shell provides global search, term display modes, and admin views.

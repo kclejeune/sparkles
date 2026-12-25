@@ -8,6 +8,13 @@
   stored answers a merge changes or a gate blocks, lists the changed rows with related
   statements, and compares the old and new locks of vocabulary upgrade proposals.
 
+### Source withdrawal explorer
+
+- Added **Preview withdrawal** to the web UI for cited sources, named graphs and claims.
+  It lists dependent facts, inferences and registered answers as lost, surviving or
+  unknown, and withdraws the target after consent while the previewed commit is still the
+  head of the branch.
+
 ### Console replication and storage pages
 
 - Added **Admin > Replication** to the web console, with a dataset's role, lag, last

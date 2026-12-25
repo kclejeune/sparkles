@@ -5552,6 +5552,41 @@ would create with their possible duplicates. **Use existing** makes the branch n
 existing entity instead of a new one, **Edit value** replaces a fact's object, and
 **Reject** retracts a fact on the branch. **Merge** opens the merge preview.
 
+### Withdrawing a source
+
+**Preview withdrawal** answers what stops being true if a source is removed. The
+**Sources** card of the Memory page offers it for each cited source, the **Graphs** table
+of a dataset for each named graph, and **Admin > Sources** for each graph of a load. The
+same dialog accepts a claim by its IRI, which **Withdraw a claim** on the Memory page
+opens. A preview writes nothing.
+
+The dialog puts each dependent fact, inference and registered answer in one list.
+
+| List | Meaning |
+|---|---|
+| **Lost** | The result no longer holds after the withdrawal. |
+| **Survives via other support** | Another source, graph or derivation still supports the result. |
+| **Unknown / capped** | A limit, a stale closure or a failed read leaves the result unproven. It does not count as surviving. |
+
+A list states how many results it leaves out, or that they were not counted. **Show
+proof** opens the derivations of an inference. One preview lists up to 100 facts of a
+source and reads the derivations of up to 40 related inferences.
+
+Registered answers stay unknown until **Compare answers on a draft branch** runs. It
+creates a draft branch, withdraws the target there and runs up to 20 stored queries of up
+to 1,000 rows on both states. Queries with parameters stay unknown, and the draft branch
+remains until someone deletes it.
+
+**Withdraw** needs write access and an explicit consent. A commit made after the preview
+clears the consent, and the server refuses the write if the branch has moved. What the
+withdrawal writes depends on the target.
+
+- A source keeps its records. The facts that only it supports are deleted, and the source
+  and their reifiers get `prov:invalidatedAtTime`. A source withdrawn earlier does not
+  count as support.
+- A named graph is dropped.
+- A claim is withdrawn through `POST /{ds}/claims/withdraw`.
+
 With `conversationFacts: "review"` for an agent in the memory settings, that agent's
 writes to `main` land on its branch `proposals.{agent}.inbox` and wait in the inbox.
 `recall` on a review branch reports the facts only that branch asserts as `proposed`.
