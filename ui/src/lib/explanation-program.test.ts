@@ -43,14 +43,17 @@ describe('matchProgram', () => {
 
   it('refuses other rules and vocabularies', () => {
     expect(matchProgram('', null, {}).ok).toBe(false);
-    expect(matchProgram('', record({ profile: 'rules' }), {})).toMatchObject({
+    // an explanation applies backward rules, which the comparison skips, whatever is set
+    for (const setting of [null, {}, { profile: 'rules' }, { profile: 'rdfs' }])
+      expect(matchProgram('', record({ profile: 'rules' }), setting)).toMatchObject({
+        ok: false,
+        message: expect.stringContaining('custom rules'),
+      });
+    // a named program is compared and explained without the recorded rules
+    expect(matchProgram('rdfs', record({ profile: 'rules' }), {})).toMatchObject({
       ok: true,
-      profile: undefined,
+      profile: 'rdfs',
     });
-    expect(matchProgram('', record({ profile: 'rules' }), { profile: 'rdfs' }).ok).toBe(false);
-    expect(matchProgram('', record({ profile: 'rules' }), { requestedProfile: 'auto' }).ok).toBe(
-      false,
-    );
     const geo = record({ vocabularies: ['geosparql'] });
     expect(matchProgram('', geo, {}).ok).toBe(true);
     // the recorded vocabularies join an explanation of the same profile

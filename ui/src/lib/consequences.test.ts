@@ -467,6 +467,7 @@ describe('ConsequenceDrawer (SSR)', () => {
         ds: 'uni@dev',
         subject: 'An edit',
         input: i,
+        generation: null,
         heads: [],
         prefixes: {},
         tab,

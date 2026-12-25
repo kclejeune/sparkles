@@ -2,6 +2,7 @@
   // The consequences of a pending write in one non-modal drawer: facts, inferences, shapes
   // and answers. The page or dialog behind it stays usable. It is a manual popover, so it
   // sits over a dialog it is opened from, and a proof opens as a modal over it.
+  import { untrack } from 'svelte';
   import * as api from '$lib/api';
   import { onBranch, splitTarget } from '$lib/branches';
   import {
@@ -33,6 +34,7 @@
     ds,
     subject,
     input,
+    generation,
     heads,
     prefixes,
     profile = '',
@@ -51,6 +53,11 @@
     /** What the write is, for the heading. */
     subject: string;
     input: ConsequenceInput;
+    /**
+     * The accepted preview itself, compared by identity. Another one starts the checks of
+     * its branches anew, also when it read the same commit numbers.
+     */
+    generation: unknown;
     /** The branch heads the preview read. */
     heads: ReadHead[];
     prefixes: PrefixMap;
@@ -80,19 +87,19 @@
 
   // --- the target: whether its heads moved, and its results before the write ---------
 
-  let branches = $state.raw<{ of: string; list: api.Branch[]; heads: ReadHead[] } | null>(null);
-  let guard = $state.raw<{ ds: string; head: number; value: api.WriteValidation | null } | null>(
-    null,
-  );
+  let branches = $state.raw<{ of: unknown; list: api.Branch[]; heads: ReadHead[] } | null>(null);
+  let guard = $state.raw<{
+    of: unknown;
+    ds: string;
+    head: number;
+    value: api.WriteValidation | null;
+  } | null>(null);
   const head = $derived(input.facts.report?.head ?? null);
-
-  /** The heads one preview read, as a key that a rerender of the page keeps. */
-  const reading = $derived(JSON.stringify([where.name, heads]));
 
   $effect(() => {
     // every list is asked for after the preview it is held against
-    const of = reading;
-    const [name, read] = JSON.parse(of) as [string, ReadHead[]];
+    const [of, name] = [generation, where.name];
+    const read = untrack(() => heads);
     if (!read.length) return;
     const ctl = new AbortController();
     let known = read;
@@ -113,12 +120,12 @@
   });
 
   $effect(() => {
-    const [target, at] = [ds, head];
+    const [of, target, at] = [generation, ds, head];
     if (at === null) return;
     const ctl = new AbortController();
     api.writeValidation(target, ctl.signal).then(
       (value) => {
-        if (!ctl.signal.aborted) guard = { ds: target, head: at, value };
+        if (!ctl.signal.aborted) guard = { of, ds: target, head: at, value };
       },
       // without it, the results before the write stay unknown
       () => {},
@@ -128,8 +135,12 @@
 
   const view = $derived(
     consequencesOf(input, {
-      moved: branches?.of === reading ? movedHeads(branches.list, branches.heads) : null,
-      validation: guard && guard.ds === ds && guard.head === head ? guard.value : undefined,
+      moved:
+        branches && branches.of === generation ? movedHeads(branches.list, branches.heads) : null,
+      validation:
+        guard && guard.of === generation && guard.ds === ds && guard.head === head
+          ? guard.value
+          : undefined,
     }),
   );
   const counts = $derived(tabCounts(view));
@@ -354,7 +365,7 @@
         {#if view.inferences.data.newFindings.length && !candidate?.exact}
           <p class="faint">
             {candidate
-              ? 'No commit holds the merged state, so a justification of a new finding in it is unavailable. The source branch alone can be inspected.'
+              ? candidate.limit
               : 'Supports for a new finding can be read once the change is on a branch.'}
           </p>
         {/if}

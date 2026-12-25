@@ -2,8 +2,8 @@
   // The merge page's reads as the consequence drawer takes them.
   import type { MergeDryRun, MergeOutcome } from '$lib/api';
   import { onBranch } from '$lib/branches';
-  import type { ConsequenceReport, Failure } from '$lib/consequences';
-  import type { GateVerdict } from '$lib/merge-gate';
+  import type { ConsequenceReport, Failure, SupportState } from '$lib/consequences';
+  import { gateOfPreview, type GateVerdict } from '$lib/merge-gate';
   import type { PrefixMap } from '$lib/rdf';
   import ConsequenceDrawer from './ConsequenceDrawer.svelte';
 
@@ -55,7 +55,7 @@
 
   /** A preview under an override answers, so the refusal before it is only its context. */
   const refused = $derived(dry ? null : gate);
-  const verdict = $derived(dry?.merge?.gate ?? refused ?? preview?.gate ?? null);
+  const verdict = $derived(gateOfPreview(dry, gate, preview?.gate ?? null));
   const why = $derived<Failure | null>(
     failure ??
       (refused
@@ -93,6 +93,37 @@
   );
   const report = $derived(dry ?? upToDate);
   const inferred = $derived(dry?.entailments !== undefined ? dry : (upToDate ?? plain ?? dry));
+
+  /**
+   * Supports are read on the source, under the program that the source records or a named
+   * one. The comparison uses the target's record, so only a named program is the same on
+   * both, and only a fast-forward has the source's facts.
+   */
+  const candidate = $derived.by<SupportState | null>(() => {
+    if (!preview) return null;
+    const seq = preview.source.seq;
+    const at = { ds: onBranch(name, source), commit: seq };
+    if (!preview.fastForward)
+      return {
+        ...at,
+        exact: false,
+        notice: `This inspects ${source} at commit ${seq} alone. It is not a proof of the merged state, whose justification is unavailable because no commit holds it. A result that also needs facts of ${target} has no support here.`,
+        limit:
+          'No commit holds the merged state, so a justification of a new finding in it is unavailable. The source branch alone can be inspected.',
+      };
+    if (!profile)
+      return {
+        ...at,
+        exact: false,
+        notice: `This inspects ${source} at commit ${seq} under the rule program that ${source} records. It is not a proof of the merged state, because the preview uses the program that ${target} records, which can differ.`,
+        limit: `The merged state has the facts of ${source}, but each branch records its own rule program, so a justification on ${source} can use other rules than this comparison. Choosing a named program uses the same rules for both.`,
+      };
+    return {
+      ...at,
+      exact: true,
+      notice: `This merge is a fast-forward, so the merged state is ${source} at commit ${seq}.`,
+    };
+  });
 </script>
 
 <ConsequenceDrawer
@@ -106,29 +137,20 @@
       report: inferred,
       failure: inferred ? null : why,
     },
-    gate: verdict,
-    overridden: dry ? gate : null,
+    gate: verdict.gate,
+    overridden: verdict.overridden,
     provisional: open
       ? `This preview keeps the values of ${target} for ${open} conflict${open === 1 ? '' : 's'} without a choice.`
       : null,
   }}
+  generation={preview}
   heads={preview
     ? [
         { branch: preview.target.branch, seq: preview.target.seq, id: preview.target.branchId },
         { branch: preview.source.branch, seq: preview.source.seq, id: preview.source.branchId },
       ]
     : []}
-  candidate={preview
-    ? {
-        ds: onBranch(name, source),
-        commit: preview.source.seq,
-        // a fast-forward makes the target the source's state
-        exact: preview.fastForward === true,
-        notice: preview.fastForward
-          ? `This merge is a fast-forward, so the merged state is ${source} at commit ${preview.source.seq}.`
-          : `This inspects ${source} at commit ${preview.source.seq} alone. It is not a proof of the merged state, whose justification is unavailable because no commit holds it. A result that also needs facts of ${target} has no support here.`,
-      }
-    : null}
+  {candidate}
   {prefixes}
   {profile}
   canWrite={canMerge}

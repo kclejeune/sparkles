@@ -769,20 +769,23 @@ keep inference explanation requests separate from query-plan explanations.
 
 ### Consequence drawer, 2026-12-24
 
-The merge page and the editors' write previews open one drawer with the facts,
-inferences, shape results and removed supports of a pending write. It adds no route. A lost
-triple is explained by `/explain` at the preview's head commit, and the answer is refused
-when it comes from another commit. A gained triple has no stored state to explain, so the
-drawer asks for a `whyNot` answer on the state before the write and accepts a hypothesis
-only when the write adds every missing fact to a graph the program names, removes no
-premise, and the tree has no cut or unexplained node. An explanation can use another
-program or other input graphs than a comparison, because the query-time reasoning setting
-applies to it alone, so the drawer compares both first and refuses a proof when they
-differ. Findings and unsatisfiable classes use `/justify`, which takes no other triple and
-reads one commit. For a merge that is not a fast-forward it can only inspect the source
-branch, and the drawer labels it so. Which stored answers a write changes stays unknown,
-since no route reports it. That needs the executable answer contracts for merges listed
-under the roadmap's [delivery checks](../ROADMAP-DETAILS.md#delivery-checks).
+The merge page and the editors' write previews open one drawer with the facts, inferences,
+shape results and removed supports of a pending write. It adds no route. A lost triple is
+explained by `/explain` at the preview's head commit, and the answer is refused when it
+comes from another commit. A gained triple has no stored state to explain, so the drawer
+asks for a `whyNot` answer on the state before the write and accepts a hypothesis only
+when the write adds every missing fact to a graph the program names, removes no premise,
+and the tree has no cut or unexplained node. An explanation can use another program or
+other input graphs than a comparison, because the query-time reasoning setting applies to
+it alone, so the drawer compares both first and refuses a proof when they differ. It
+refuses every recorded custom rule set, whose backward rules take part in an explanation
+and not in a comparison. Findings and unsatisfiable classes use `/justify`, which takes no
+other triple and reads one commit under the program recorded on its branch, unless the
+request names one. Supports on the source branch therefore justify the merged state only
+for a fast-forward under a named program. In every other case the drawer labels them an
+inspection of the source. Which stored answers a write changes stays unknown, since no
+route reports it. That needs the executable answer contracts for merges listed under the
+roadmap's [delivery checks](../ROADMAP-DETAILS.md#delivery-checks).
 
 ### U10 Phase 3, 2026-10-24
 

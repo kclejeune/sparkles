@@ -9,8 +9,8 @@ import type { QueryReasoningConfig, ReasoningStatus, ReasonInputs } from './api'
 export type ProgramMatch =
   | {
       ok: true;
-      /** The profile to name in the request, or undefined for the recorded rules. */
-      profile: string | undefined;
+      /** The profile to name in the request, so that no setting replaces it. */
+      profile: string;
       inputs: ReasonInputs;
     }
   | { ok: false; message: string };
@@ -70,10 +70,10 @@ export function matchProgram(
     extras: profile ? null : record,
     inputs: filled(profile ? null : record!.inputs),
   };
-  const named = NAMED.includes(compared.profile);
-  // rule text cannot be sent, so nothing may stand in front of the recorded rules
-  if (!named && (profile || setting?.profile || setting?.requestedProfile || setting?.rules))
-    return refuse('explanations use another rule program than the preview');
+  // An explanation also applies the backward rules of a custom program, which a comparison
+  // under the recorded program skips, and the record does not say whether it has any.
+  if (!NAMED.includes(compared.profile))
+    return refuse('explanations can apply custom rules that the preview skips');
   const used = {
     extras: record?.profile === compared.profile ? record : null,
     inputs: filled(setting?.inputs ?? record?.inputs),
@@ -84,7 +84,7 @@ export function matchProgram(
     return refuse('explanations use other rule vocabularies than the preview');
   if (inputsKey(used.inputs) !== inputsKey(compared.inputs))
     return refuse('explanations read other input graphs than the preview');
-  return { ok: true, profile: named ? compared.profile : undefined, inputs: compared.inputs };
+  return { ok: true, profile: compared.profile, inputs: compared.inputs };
 }
 
 /** Read what the explanation route would use for `ds`, and match it. */

@@ -210,7 +210,7 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
       },
     });
   });
-  let justified: { url: string; body: { at?: string } } | null = null;
+  let justified: { url: string; body: { at?: string; profile?: string } } | null = null;
   await page.route(/\/\$\/reason\/cq-proof\/justify\?branch=dev$/, async (route) => {
     justified = { url: route.request().url(), body: route.request().postDataJSON() };
     await route.fulfill({
@@ -268,10 +268,24 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
     { mode: 'why', source: 'demand', profile: 'rdfs' },
   ]);
 
-  await drawer(page).getByRole('button', { name: 'Why?', exact: true }).click();
+  // dev and main can record different programs, so the recorded one proves nothing on dev
+  const justify = drawer(page).getByRole('button', { name: 'Why?', exact: true });
+  await expect(drawer(page)).toContainText('each branch records its own rule program');
+  await expect(justify).toHaveCount(0);
+  await drawer(page).getByRole('button', { name: 'Inspect on the source' }).click();
+  await expect(proof).toContainText('Source branch inspection');
+  await expect(proof).toContainText('It is not a proof of the merged state');
+  await expect(proof).not.toContainText('the merged state is dev');
+  expect(justified!.body.profile).toBeUndefined();
+  await page.keyboard.press('Escape');
+
+  // a named program is the same on both branches
+  await drawer(page).getByRole('combobox', { name: 'Program' }).selectOption('rdfs');
+  await justify.click();
   await expect(proof).toContainText('Minimal asserted supports');
   await expect(proof).toContainText('Data assertions');
   await expect(proof).toContainText('the merged state is dev at commit');
+  expect(justified!.body.profile).toBe('rdfs');
   expect(justified!.body.at).toBe(
     String((await (await request.get('/$/branches/cq-proof/dev')).json()).head),
   );
@@ -405,6 +419,17 @@ test('a branch that is replaced at the same commit makes the drawer stale', asyn
   replaced = true;
   await expect(state(page)).toHaveAttribute('data-state', 'stale', { timeout: 20_000 });
   await expect(state(page)).toContainText('The branch dev was replaced');
+
+  // the refreshed preview read the new branch at the same commit
+  const relisted = page.waitForResponse('**/$/branches/cq-replaced');
+  await drawer(page).getByRole('button', { name: 'Refresh the preview' }).click();
+  await relisted;
+  await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toContainText('urn:note');
+  await expect(state(page)).toHaveCount(0);
+  // a later check still holds it to the new identity
+  await page.waitForResponse('**/$/branches/cq-replaced', { timeout: 20_000 });
+  await page.waitForTimeout(500);
+  await expect(state(page)).toHaveCount(0);
 });
 
 test('a late branch list cannot replace a newer one', async ({ page, request }) => {
@@ -486,11 +511,14 @@ test('a gate override shows its own preview beside the refusal it overrides', as
     };
     if (!body.gateOverride)
       return route.fulfill({ status: 422, json: { code: 'gate-failed', error: 'Blocked', gate } });
-    const { gateOverride: _, expect: heads, ...rest } = body;
+    const { gateOverride, expect: heads, ...rest } = body;
     const response = await route.fetch({
       postData: { ...rest, expect: { source: heads.source, target: heads.target } },
     });
-    await route.fulfill({ response });
+    // the server keeps the failed verdict and adds the override that admits it
+    const value = await response.json();
+    value.merge.gate = { ...gate, overridden: { principal: 'user:admin', ...gateOverride } };
+    await route.fulfill({ response, json: value });
   });
   await page.goto(merge('cq-gate'));
   await expect(page.getByText('Merge gate refused this candidate.')).toBeVisible({
@@ -509,9 +537,11 @@ test('a gate override shows its own preview beside the refusal it overrides', as
   await tab(page, 'Shapes').click();
   await expect(state(page)).not.toContainText('merge gate refused');
   await tab(page, 'Answers').click();
-  await expect(drawer(page).getByRole('region', { name: 'Overridden refusal' })).toContainText(
-    '1 blocking: urn:check',
-  );
+  const refusal = drawer(page).getByRole('region', { name: 'Overridden refusal' });
+  await expect(refusal).toContainText('1 blocking: urn:check');
+  await expect(refusal).toContainText('Overridden');
+  await expect(refusal.getByText('Blocked', { exact: true })).toHaveCount(0);
+  await expect(drawer(page)).toContainText('Reason for the override: known exception');
   await expect(drawer(page).getByRole('region', { name: 'Required checks' })).toHaveCount(0);
 });
 

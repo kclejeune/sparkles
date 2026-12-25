@@ -39,13 +39,13 @@
   }
 </script>
 
-{#snippet checks(label: string, gate: GateVerdict)}
+{#snippet checks(label: string, gate: GateVerdict, refused = 'Blocked')}
   <section aria-label={label}>
     <h3>{label}</h3>
     <ul>
       {#each gate.suites as s (s.suite)}
         <li>
-          <span class="badge {s.passed ? 'ok' : 'danger'}">{s.passed ? 'Passed' : 'Blocked'}</span>
+          <span class="badge {s.passed ? 'ok' : 'danger'}">{s.passed ? 'Passed' : refused}</span>
           <span class="mono">{s.suite}</span>
           {#if s.error}<span>{s.error}</span>{/if}
           {#if s.blocked.length}
@@ -63,7 +63,10 @@
   <p class="faint">
     The merge gate refused this candidate. This preview overrides the checks that blocked it.
   </p>
-  {@render checks('Overridden refusal', impact.overridden)}
+  {#if impact.overridden.overridden}
+    <p>Reason for the override: {impact.overridden.overridden.reason}</p>
+  {/if}
+  {@render checks('Overridden refusal', impact.overridden, 'Overridden')}
 {/if}
 <section aria-label="Removed support">
   <h3>

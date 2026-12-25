@@ -531,10 +531,17 @@ export function candidateDerivation(
 }
 
 /**
- * A commit to read supports from for what only the candidate holds. Unless it is `exact`,
- * the commit is not the candidate state, so its supports are an inspection and no proof.
+ * A commit to read supports from for what only the candidate holds. It is `exact` when it
+ * has the candidate's facts and is read under the program of the comparison. Otherwise its
+ * supports are an inspection and no proof, and `limit` says why.
  */
-export type SupportState = { ds: string; commit: number; notice: string; exact: boolean };
+export type SupportState = {
+  ds: string;
+  commit: number;
+  notice: string;
+  exact: boolean;
+  limit?: string;
+};
 
 export type InferenceProof =
   | { kind: 'before'; triple: WhyTriple }

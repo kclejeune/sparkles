@@ -114,6 +114,7 @@
   {ds}
   {subject}
   input={{ facts, inferences: { ...inferred, requested } }}
+  generation={preview}
   heads={preview ? [{ branch: splitTarget(ds).branch, seq: preview.head, id: branchId }] : []}
   {prefixes}
   {profile}

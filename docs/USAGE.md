@@ -4470,16 +4470,20 @@ Escape closes it and returns the focus to the button that opened it, and it has 
   before the write. Choosing a gained triple shows a derivation that uses facts the write
   adds, when the server finds one within its bounds. A proof is shown only when
   explanations use the preview's rule program and input graphs and every premise of the
-  derivation is known. Otherwise the drawer says that the proof cannot be verified.
-  After a fast-forward the merged state is the source's, so a new finding or unsatisfiable
-  class shows its minimal supports there. Any other merged state has no commit until the
+  derivation is known. Otherwise the drawer says that the proof cannot be verified. It says
+  so for every recorded custom rule set, because explanations apply backward rules that the
+  preview skips.
+  The merged state of a fast-forward has the source's facts, so a new finding or
+  unsatisfiable class shows its minimal supports there when a named program is selected.
+  Under **Recorded program** the source can record other rules than the target, so its
+  supports are offered as an inspection. Any other merged state has no commit until the
   merge lands, so its justification is unavailable. **Inspect on the source** reads the
   source branch alone, where a finding that also needs facts of the target has no support.
 - **Shapes** shows the write-time guard's SHACL or ShEx outcome, with the blocking results
   the write introduces, the ones it resolves and the ones that remain. A dataset without a
   guard has no result here.
 - **Answers** shows the merge gate's required checks, or the refusal that a previewed
-  override sets aside, and the removed facts, each with a
+  override sets aside with the reason for it, and the removed facts, each with a
   **Preview removal** action. It creates a draft branch after a confirmation and shows
   what stops being inferred when only that fact is removed.
   Sparkles does not report which stored answers a write changes, and the tab says that they
