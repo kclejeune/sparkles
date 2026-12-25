@@ -517,7 +517,11 @@ async fn memberships_on_a_branch_say_they_are_not_available() {
 /// A dataset on disk with GraphRAG on.
 async fn on_disk(f: &Fixture, db: &std::path::Path) -> std::sync::Arc<crate::state::Dataset> {
     let ds = f.st.attach("disk", DbType::Persistent, Some(db)).unwrap();
-    let s = json!({ "enabled": true, "projection": { "graphs": [ORG] } });
+    let s = json!({
+        "enabled": true,
+        "principal": "reports",
+        "projection": { "graphs": [ORG] }
+    });
     assert_eq!(
         patch(&f.app, "/$/settings/disk/graphrag", s).await,
         StatusCode::OK
@@ -574,7 +578,9 @@ async fn the_inbox_reports_community_reports_it_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
     let bulk = StoreOptions {
-        bulk_threshold: 1,
+        // zero asks for the index builder. With any other threshold a short text goes to
+        // the write-ahead log, and no read touches the index files.
+        bulk_threshold: 0,
         ..StoreOptions::default()
     };
     let store = Store::open(&db, bulk).unwrap();
@@ -597,6 +603,7 @@ async fn the_inbox_reports_community_reports_it_cannot_read() {
     for index in ["spo", "sop", "pso", "pos", "osp", "ops", "gspo"] {
         let path = db.join(current.trim()).join(format!("{index}.dat"));
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        assert!(file.metadata().unwrap().len() > 4, "{index} holds no block");
         file.write_all_at(&[255; 4], 0).unwrap();
     }
     let f = fixture(3);

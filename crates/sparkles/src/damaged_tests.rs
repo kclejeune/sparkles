@@ -10,7 +10,9 @@ pub(crate) fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, PathB
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let bulk = StoreOptions {
-        bulk_threshold: 1,
+        // zero asks for the index builder. With any other threshold a short text goes to
+        // the write-ahead log, and no read touches the index files.
+        bulk_threshold: 0,
         ..StoreOptions::default()
     };
     let s = Store::open(&root, bulk).unwrap();
@@ -25,6 +27,7 @@ pub(crate) fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, PathB
     for index in indexes {
         let path = root.join(current.trim()).join(format!("{index}.dat"));
         let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        assert!(f.metadata().unwrap().len() > 4, "{index} holds no block");
         f.write_all_at(&[255; 4], 0).unwrap();
     }
     (dir, root)
