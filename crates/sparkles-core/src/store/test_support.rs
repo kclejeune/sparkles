@@ -11,6 +11,35 @@ pub(crate) fn flat_options() -> super::StoreOptions {
     }
 }
 
+/// Options of a dataset whose first index build is `partitioned`, whatever the process
+/// default is.
+pub(crate) fn partitioned_options() -> super::StoreOptions {
+    super::StoreOptions {
+        build: crate::builder::BuildOptions::default()
+            .with_index_format(crate::builder::IndexFormat::Partitioned),
+        ..Default::default()
+    }
+}
+
+/// Run a check that takes the options of its datasets as the tests `<name>::flat` and
+/// `<name>::partitioned`. Behaviour that does not depend on the layout is tested on both.
+macro_rules! for_each_layout {
+    ($name:ident) => {
+        mod $name {
+            #[test]
+            fn flat() {
+                super::$name(crate::store::flat_options);
+            }
+
+            #[test]
+            fn partitioned() {
+                super::$name(crate::store::partitioned_options);
+            }
+        }
+    };
+}
+pub(crate) use for_each_layout;
+
 /// Shorthands that do what the methods of the same names on the `sparkles` crate's
 /// `Dataset` do, so the tests that used a `Dataset` before it moved out of the engine run
 /// unchanged on a `Store`. The geometry tests are the only users.

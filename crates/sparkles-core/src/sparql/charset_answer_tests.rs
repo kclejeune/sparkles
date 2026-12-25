@@ -234,10 +234,9 @@ fn exact_sets_answer_class_counts() {
     assert!(has_desc(r.plan(), "exact"), "{:#?}", r.plan());
 }
 
-#[test]
-fn a_delta_falls_back_until_compaction() {
+fn a_delta_falls_back_until_compaction(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
+    let s = Store::open(&dir.path().join("db"), options()).unwrap();
     load(&s, &films(400), RdfFormat::Turtle);
     s.compact().unwrap();
     check(&s, true);
@@ -271,9 +270,11 @@ fn a_delta_falls_back_until_compaction() {
     s.compact().unwrap();
     check(&s, true);
     drop(s);
-    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
+    let s = Store::open(&dir.path().join("db"), options()).unwrap();
     check(&s, true);
 }
+
+crate::store::for_each_layout!(a_delta_falls_back_until_compaction);
 
 #[test]
 fn a_transaction_view_falls_back() {

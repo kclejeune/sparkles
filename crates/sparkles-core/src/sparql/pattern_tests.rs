@@ -196,10 +196,9 @@ fn check_all_unchecked(s: &Store) {
 }
 
 /// A4: the delta, before and after full and partial compactions.
-#[test]
-fn a4_delta_and_compactions() {
+fn a4_delta_and_compactions(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
+    let s = Store::open(&dir.path().join("db"), options()).unwrap();
     load(&s, &films(), RdfFormat::TriG);
     s.compact().unwrap();
     let q = "SELECT ?p (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s a ex:Film . ?s ?p ?o } GROUP BY ?p";
@@ -246,8 +245,9 @@ fn a4_delta_and_compactions() {
             ..Default::default()
         })
         .unwrap();
-    // new terms need a full build
-    assert_eq!(rep.mode, "full", "{rep:?}");
+    // new terms need a full build of the flat layout only
+    let flat = s.snapshot().generation.meta.directory.is_none();
+    assert_eq!(rep.mode, if flat { "full" } else { "partial" }, "{rep:?}");
     check_all(&s);
     update(
         &s,
@@ -266,10 +266,12 @@ fn a4_delta_and_compactions() {
     assert!(problems.is_empty(), "{problems:?}");
     // reopened, the tables are read again
     drop(s);
-    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
+    let s = Store::open(&dir.path().join("db"), options()).unwrap();
     assert!(s.snapshot().generation.patterns.file.is_some());
     check_all(&s);
 }
+
+crate::store::for_each_layout!(a4_delta_and_compactions);
 
 /// Uncommitted changes in a transaction: a later operation of one update sees an
 /// earlier one's changes through the corrected tables.
@@ -695,16 +697,15 @@ fn cursors_run_pattern_plans_without_materializing() {
 }
 
 /// A partial compaction with patterns turned off writes none.
-#[test]
-fn partial_compaction_honours_patterns_off() {
+fn partial_compaction_honours_patterns_off(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
-    let s = Store::open(&db, crate::store::flat_options()).unwrap();
+    let s = Store::open(&db, options()).unwrap();
     load(&s, &films(), RdfFormat::TriG);
     s.compact().unwrap();
     assert!(s.snapshot().generation.patterns.file.is_some());
     drop(s);
-    let mut o = crate::store::flat_options();
+    let mut o = options();
     o.build.patterns = false;
     let s = Store::open(&db, o).unwrap();
     update(&s, "INSERT DATA { ex:f1 ex:knows ex:f2 }");
@@ -726,6 +727,8 @@ fn partial_compaction_honours_patterns_off() {
     );
     check_all_unchecked(&s);
 }
+
+crate::store::for_each_layout!(partial_compaction_honours_patterns_off);
 
 /// Review round 2: row limits count output rows, not reserved capacity, and a native
 /// pattern count in a cursor checks its rows as the eager executor does.

@@ -153,7 +153,7 @@ pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
 #[cfg(test)]
-pub(crate) use test_support::flat_options;
+pub(crate) use test_support::{flat_options, for_each_layout, partitioned_options};
 mod vector;
 pub(crate) use diff::QuadKey;
 pub(crate) use embed::embed_query_text;

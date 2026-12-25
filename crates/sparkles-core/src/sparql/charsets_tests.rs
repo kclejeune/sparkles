@@ -619,8 +619,7 @@ fn loads_at_every_thread_count_write_the_same_statistics() {
     }
 }
 
-#[test]
-fn characteristic_pairs_condition_the_second_end_of_a_link() {
+fn characteristic_pairs_condition_the_second_end_of_a_link(options: fn() -> StoreOptions) {
     let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
     for i in 0..600 {
         data.push_str(&format!("ex:s{i} ex:link ex:o{i} ; a ex:o{i} .\n"));
@@ -630,7 +629,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load_base(&[Source::from_bytes(
         data.into_bytes(),
         RdfFormat::Turtle,
@@ -638,7 +637,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     )])
     .unwrap();
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     let snap = s.snapshot();
     let stats = &snap.generation.stats;
     let c = stats.correlations.get().unwrap();
@@ -694,6 +693,8 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     assert_eq!(rows.len(), 199);
     assert_eq!(rows, answer(&snap, q, off()));
 }
+
+crate::store::for_each_layout!(characteristic_pairs_condition_the_second_end_of_a_link);
 
 #[test]
 fn v1_generations_keep_sets_without_link_statistics() {

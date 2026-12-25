@@ -6,7 +6,7 @@ use sparkles_core::index::{Key, Perm, PermIndex};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
-use sparkles_core::store::Store;
+use sparkles_core::store::{Store, StoreOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -34,16 +34,20 @@ fn data() -> Source {
     Source::from_bytes(t.into_bytes(), RdfFormat::TriG, None)
 }
 
+/// The index layouts of the templates. Tests that damage index files use the first.
+const LAYOUTS: [fn() -> StoreOptions; 2] = [crate::flat_options, crate::partitioned_options];
+
 /// A database with a bulk load, WAL updates (inserts, deletes, a DELETE/INSERT), a
 /// compaction, more updates after it, full-text search (when built with it) and a
-/// reasoning status, closed cleanly. Built once; each test works on a copy.
-fn template() -> &'static Path {
-    static T: OnceLock<PathBuf> = OnceLock::new();
-    T.get_or_init(|| {
+/// reasoning status, closed cleanly. Built once for each layout; each test works on a
+/// copy.
+fn template(layout: usize) -> &'static Path {
+    static T: [OnceLock<PathBuf>; 2] = [const { OnceLock::new() }; 2];
+    T[layout].get_or_init(|| {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("check-template-{}", std::process::id()));
+            .join(format!("check-template-{}-{layout}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let s = Store::open(&root, crate::flat_options()).unwrap();
+        let s = Store::open(&root, LAYOUTS[layout]()).unwrap();
         s.load(&[data()]).unwrap();
         upd(&s, "PREFIX ex: <http://ex.org/> INSERT DATA { ex:new ex:label \"a brand new label\" . GRAPH ex:g9 { ex:new ex:p 1 } }");
         upd(&s, "PREFIX ex: <http://ex.org/> DELETE DATA { ex:s0 ex:label \"item number 0\"@en }");
@@ -82,11 +86,16 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// A fresh copy of the template.
+/// A fresh copy of the `flat` template.
 fn fresh() -> (tempfile::TempDir, PathBuf) {
+    fresh_in(0)
+}
+
+/// A fresh copy of the template of one layout.
+fn fresh_in(layout: usize) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    copy_dir(template(), &root);
+    copy_dir(template(layout), &root);
     (dir, root)
 }
 
@@ -152,7 +161,13 @@ fn gen_dir(root: &Path) -> PathBuf {
 
 #[test]
 fn a_clean_database_passes_in_both_modes() {
-    let (_d, root) = fresh();
+    for layout in 0..LAYOUTS.len() {
+        a_clean_database_passes_in_both_modes_in(layout);
+    }
+}
+
+fn a_clean_database_passes_in_both_modes_in(layout: usize) {
+    let (_d, root) = fresh_in(layout);
     for quick in [false, true] {
         let r = run(&root, quick);
         assert_eq!(r.status, Status::Ok, "{}", r.to_text());
@@ -178,14 +193,20 @@ fn a_clean_database_passes_in_both_modes() {
         assert!(names.contains(&"text"));
     }
     // and the database still opens (the check left nothing half-done)
-    let s = Store::open(&root, crate::flat_options()).unwrap();
+    let s = Store::open(&root, LAYOUTS[layout]()).unwrap();
     assert_eq!(s.head_commit().seq, 7);
 }
 
 #[test]
 fn checking_next_to_a_writing_store_finds_no_errors() {
-    let (_d, root) = fresh();
-    let s = Store::open(&root, crate::flat_options()).unwrap();
+    for layout in 0..LAYOUTS.len() {
+        checking_next_to_a_writing_store_finds_no_errors_in(layout);
+    }
+}
+
+fn checking_next_to_a_writing_store_finds_no_errors_in(layout: usize) {
+    let (_d, root) = fresh_in(layout);
+    let s = Store::open(&root, LAYOUTS[layout]()).unwrap();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             for i in 0..40 {
@@ -465,7 +486,13 @@ fn a_duplicated_key_across_blocks_is_found_from_metadata() {
 
 #[test]
 fn a_wal_checksum_mismatch_mid_log_is_an_error() {
-    let (_d, root) = fresh();
+    for layout in 0..LAYOUTS.len() {
+        a_wal_checksum_mismatch_mid_log_is_an_error_in(layout);
+    }
+}
+
+fn a_wal_checksum_mismatch_mid_log_is_an_error_in(layout: usize) {
+    let (_d, root) = fresh_in(layout);
     let path = gen_dir(&root).join("wal.log");
     let mut b = std::fs::read(&path).unwrap();
     b[33 + 5] ^= 0x01; // a data record of the first transaction, after the header
@@ -478,7 +505,7 @@ fn a_wal_checksum_mismatch_mid_log_is_an_error() {
         r.to_text()
     );
     // which open refuses too
-    assert!(Store::open(&root, crate::flat_options()).is_err());
+    assert!(Store::open(&root, LAYOUTS[layout]()).is_err());
 }
 
 /// A commit's new terms and its WAL records are synced at the same time, so after a crash
@@ -486,6 +513,12 @@ fn a_wal_checksum_mismatch_mid_log_is_an_error() {
 /// drops. The same for an earlier commit is damage, which open refuses.
 #[test]
 fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
+    for layout in 0..LAYOUTS.len() {
+        a_final_wal_transaction_whose_terms_were_lost_is_a_warning_in(layout);
+    }
+}
+
+fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning_in(layout: usize) {
     let chunk_ends = |path: &Path| {
         sparkles_core::vocab::delta::chunk_ends(&std::fs::read(path).unwrap()).unwrap()
     };
@@ -497,7 +530,7 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
             .set_len(len)
             .unwrap()
     };
-    let (_d, root) = fresh();
+    let (_d, root) = fresh_in(layout);
     let vocab = gen_dir(&root).join("delta.vocab");
     // a chunk with ex:later and its label (commit 5), then one with the two labels of
     // commit 7, which loses its end before commit 7 was published to commits.bin
@@ -514,14 +547,14 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
     );
     assert_eq!(r.head, Some(6));
     assert_eq!(
-        Store::open(&root, crate::flat_options())
+        Store::open(&root, LAYOUTS[layout]())
             .unwrap()
             .head_commit()
             .seq,
         6
     );
     // commit 5's label lost as well: damage before the last commit
-    let (_d, root) = fresh();
+    let (_d, root) = fresh_in(layout);
     let vocab = gen_dir(&root).join("delta.vocab");
     cut(&vocab, ends[0] as u64 - 5);
     let r = run(&root, false);
@@ -531,12 +564,18 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
         "{}",
         r.to_text()
     );
-    assert!(Store::open(&root, crate::flat_options()).is_err());
+    assert!(Store::open(&root, LAYOUTS[layout]()).is_err());
 }
 
 #[test]
 fn a_torn_final_wal_transaction_is_a_warning() {
-    let (_d, root) = fresh();
+    for layout in 0..LAYOUTS.len() {
+        a_torn_final_wal_transaction_is_a_warning_in(layout);
+    }
+}
+
+fn a_torn_final_wal_transaction_is_a_warning_in(layout: usize) {
+    let (_d, root) = fresh_in(layout);
     let path = gen_dir(&root).join("wal.log");
     let good = std::fs::read(&path).unwrap();
     // an interrupted append: a copy of the last transaction whose commit record is damaged
@@ -568,7 +607,7 @@ fn a_torn_final_wal_transaction_is_a_warning() {
     assert_eq!(r.status, Status::Warning, "{}", r.to_text());
     // open agrees: the head is unchanged
     std::fs::write(&path, &torn).unwrap();
-    let s = Store::open(&root, crate::flat_options()).unwrap();
+    let s = Store::open(&root, LAYOUTS[layout]()).unwrap();
     assert_eq!(s.head_commit().seq, 7);
 }
 

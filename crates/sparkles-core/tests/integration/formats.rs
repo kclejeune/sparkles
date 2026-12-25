@@ -447,11 +447,11 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     for torn in [&[][..], &[0u8; 33][..], &b"\x89SPKWAL\n\x01"[..]] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("db");
-        drop(Store::open(&root, crate::flat_options()).unwrap());
+        drop(Store::open(&root, StoreOptions::default()).unwrap());
         let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
         let wal = root.join(current.trim()).join("wal.log");
         std::fs::write(&wal, torn).unwrap();
-        let s = Store::open(&root, crate::flat_options()).unwrap();
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 0);
         update(
             &s,
@@ -466,7 +466,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
             b"\x89SPKWAL\n",
             "the log starts with its header again"
         );
-        let s = Store::open(&root, crate::flat_options()).unwrap();
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(s.head_commit().seq, 1);
         assert_eq!(s.snapshot().len(), 1);
         drop(s);
@@ -475,7 +475,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
     {
-        let s = Store::open(&root, crate::flat_options()).unwrap();
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
         update(
             &s,
             "INSERT DATA { <http://ex.org/s> <http://ex.org/p> 1 }",
@@ -489,7 +489,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     let mut zeroed = good.clone();
     zeroed[..33].fill(0);
     std::fs::write(&wal, &zeroed).unwrap();
-    let e = Store::open(&root, crate::flat_options()).err().unwrap();
+    let e = Store::open(&root, StoreOptions::default()).err().unwrap();
     assert!(matches!(e, sparkles_core::Error::Corrupt(_)), "{e}");
     assert!(e.to_string().contains("header record is zeros"), "{e}");
     assert_eq!(
@@ -510,7 +510,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     assert!(plan.steps.is_empty());
     std::fs::write(&wal, &good).unwrap();
     assert_eq!(
-        Store::open(&root, crate::flat_options())
+        Store::open(&root, StoreOptions::default())
             .unwrap()
             .head_commit()
             .seq,
@@ -822,7 +822,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
 /// A closed database whose `dataset.json` another release of this format wrote, without
 /// a `writtenBy`. A write-open by this build would change it.
 fn old_stamped_database(root: &Path) {
-    drop(Store::open(root, crate::flat_options()).unwrap());
+    drop(Store::open(root, StoreOptions::default()).unwrap());
     let path = root.join("dataset.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     v.as_object_mut().unwrap().remove("writtenBy");
@@ -858,7 +858,7 @@ fn a_refused_open_changes_no_files() {
         old_stamped_database(&root);
         let before = std::fs::read(root.join("dataset.json")).unwrap();
         std::fs::write(root.join(name), serde_json::to_vec(content).unwrap()).unwrap();
-        match Store::open(&root, crate::flat_options()) {
+        match Store::open(&root, StoreOptions::default()) {
             Err(sparkles_core::error::Error::Unsupported(_)) => {}
             Err(e) => failures.push(format!("{name}: {e:?} is not Unsupported")),
             Ok(_) => failures.push(format!("{name}: the open succeeded")),
@@ -880,7 +880,7 @@ fn a_newer_informational_file_does_not_refuse() {
         ("restore.json", r#"{"restoreFormat": 9}"#),
     ] {
         std::fs::write(root.join(name), body).unwrap();
-        drop(Store::open(&root, crate::flat_options()).unwrap());
+        drop(Store::open(&root, StoreOptions::default()).unwrap());
     }
 }
 
@@ -902,7 +902,7 @@ fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
 
 /// A database with a sealed generation and a current one, each with a headered log.
 fn two_generation_database(root: &Path) {
-    let s = Store::open(root, crate::flat_options()).unwrap();
+    let s = Store::open(root, StoreOptions::default()).unwrap();
     update(
         &s,
         "INSERT DATA { <http://e/a> <http://e/p> 1 }",
@@ -919,7 +919,7 @@ fn two_generation_database(root: &Path) {
 }
 
 fn open_err(root: &Path) -> String {
-    match Store::open(root, crate::flat_options()) {
+    match Store::open(root, StoreOptions::default()) {
         Ok(_) => "opened".into(),
         Err(sparkles_core::error::Error::Unsupported(m)) => format!("Unsupported({m})"),
         Err(e) => format!("other: {e:?}"),
@@ -994,7 +994,7 @@ fn an_index_meta_without_a_version_is_corrupt() {
             }
             std::fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();
         }
-        match Store::open(&root, crate::flat_options()) {
+        match Store::open(&root, StoreOptions::default()) {
             Err(sparkles_core::error::Error::Corrupt(_)) => {}
             Err(e) => panic!("{bad}: {e:?}"),
             Ok(_) => panic!("{bad}: opened"),
@@ -1011,7 +1011,7 @@ fn a_newer_managed_registry_refuses_writes_not_the_open() {
     use sparkles_core::managed::{OwnerEntry, OwnerKind};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    let s = Store::open(&root, crate::flat_options()).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     let settings = br#"{"format":1,"profile":1}"#;
     s.enable_managed(
         OwnerKind::Evidence,
@@ -1030,7 +1030,7 @@ fn a_newer_managed_registry_refuses_writes_not_the_open() {
     )
     .unwrap();
     assert!(sparkles_core::formats::check_dataset_dir(&root).is_ok());
-    let s = Store::open(&root, crate::flat_options()).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     sparkles_core::sparql::query(s.snapshot(), "ASK { ?s ?p ?o }", &QueryOptions::default())
         .unwrap();
     match update(
@@ -1049,7 +1049,7 @@ fn every_permutation_decodes_the_same_generation_after_reopen() {
     use sparkles_core::store::{CompactOptions, PartialMode};
     use sparkles_core::vocab::VocabRank;
 
-    // Format 6 rotates labels and can insert between grid points. Compare the
+    // `partitioned` rotates labels and can insert between grid points. Compare the
     // decoded rows, and check ranks against their own generation only.
     let rows = |store: &Store, perm: Perm| {
         let snap = store.snapshot();

@@ -81,11 +81,15 @@ fn build_runs(
 }
 
 fn seed_base_store(path: &Path, bulk_threshold: u64) -> Store {
+    seed_with(path, bulk_threshold, StoreOptions::default)
+}
+
+fn seed_with(path: &Path, bulk_threshold: u64, options: fn() -> StoreOptions) -> Store {
     let opts = StoreOptions {
         bulk_threshold,
         change_log: true,
         change_log_bulk_max_quads: 5_000,
-        ..crate::store::flat_options()
+        ..options()
     };
     let store = Store::open(path, opts).unwrap();
     let mut w = store.write();
@@ -236,8 +240,9 @@ fn replace_graph_runs_keeps_a_large_staged_replacement_out_of_the_wal() {
     assert_eq!(snap.count(Perm::Gspo, &[g.0]).unwrap(), 7);
 }
 
-#[test]
-fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
+fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
     let spill_parent = dir.path().join("spills");
     std::fs::create_dir_all(&spill_parent).unwrap();
@@ -246,8 +251,8 @@ fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
     let path_vec = dir.path().join("store_vec");
     // Low threshold so small deltas stay on WAL and larger replacements trigger BulkRebuild.
     let bulk_threshold = 40;
-    let store_runs = seed_base_store(&path_runs, bulk_threshold);
-    let store_vec = seed_base_store(&path_vec, bulk_threshold);
+    let store_runs = seed_with(&path_runs, bulk_threshold, options);
+    let store_vec = seed_with(&path_vec, bulk_threshold, options);
 
     // 1. Empty graph -> empty replacement: zero-cost NoOp.
     {
@@ -445,7 +450,7 @@ fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
     drop(store_vec);
     let reopen_opts = StoreOptions {
         bulk_threshold,
-        ..crate::store::flat_options()
+        ..options()
     };
     let reopened_runs = Store::open(&path_runs, reopen_opts.clone()).unwrap();
     let reopened_vec = Store::open(&path_vec, reopen_opts).unwrap();
@@ -481,12 +486,17 @@ fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
 
-#[test]
-fn replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits() {
+crate::store::for_each_layout!(
+    replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen
+);
+
+fn replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
     let spill_parent = dir.path().join("spills");
     std::fs::create_dir_all(&spill_parent).unwrap();
-    let store = seed_base_store(&dir.path().join("db"), 20);
+    let store = seed_with(&dir.path().join("db"), 20, options);
 
     let mut w = store.write();
     let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
@@ -515,7 +525,7 @@ fn replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits() {
     assert!(r.commit.bulk);
     drop(store);
 
-    let reopened = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
+    let reopened = Store::open(&dir.path().join("db"), options()).unwrap();
     let snap = reopened.snapshot();
     assert_all_perms_consistent(&snap);
     let g_id = snap.lookup_iri(TARGET_GRAPH).unwrap();
@@ -524,6 +534,10 @@ fn replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits() {
     assert_eq!(snap.count(Perm::Gspo, &[other_id.0]).unwrap(), 11);
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
+
+crate::store::for_each_layout!(
+    replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits
+);
 
 #[test]
 fn dropped_cancelled_and_rejected_transactions_preserve_old_snapshot_and_clean_temp_runs() {
@@ -690,8 +704,7 @@ fn replace_graph_runs_validates_target_graph_and_term_tags() {
     }
 }
 
-#[test]
-fn replace_graph_runs_respects_bounded_changelog_cap_under_and_over() {
+fn replace_graph_runs_respects_bounded_changelog_cap_under_and_over(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let spill_parent = dir.path().join("spills");
     std::fs::create_dir_all(&spill_parent).unwrap();
@@ -703,7 +716,7 @@ fn replace_graph_runs_respects_bounded_changelog_cap_under_and_over() {
             bulk_threshold: 20,
             change_log: true,
             change_log_bulk_max_quads: 100,
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -777,6 +790,8 @@ fn replace_graph_runs_respects_bounded_changelog_cap_under_and_over() {
     assert_all_perms_consistent(&store.snapshot());
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
+
+crate::store::for_each_layout!(replace_graph_runs_respects_bounded_changelog_cap_under_and_over);
 
 #[test]
 fn replace_graph_runs_handles_prior_txn_edits_and_repeated_replacement() {
@@ -998,7 +1013,7 @@ fn replace_graph_runs_wal_replay_error_rolls_back_atomically() {
                 }
             },
         );
-        let mem_store = Store::private_memory(crate::store::flat_options(), Some(parent)).unwrap();
+        let mem_store = Store::private_memory(StoreOptions::default(), Some(parent)).unwrap();
         let g = {
             let mut w = mem_store.write();
             let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
@@ -1232,15 +1247,14 @@ fn replace_graph_runs_truncated_multi_block_run_fails_and_preserves_snapshot() {
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
 
-#[test]
-fn bulk_history_sorted_candidates_obey_byte_admission() {
+fn bulk_history_sorted_candidates_obey_byte_admission(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(
         &dir.path().join("db"),
         StoreOptions {
             bulk_threshold: 1,
             change_log_bulk_max_quads: 12,
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -1274,8 +1288,11 @@ fn bulk_history_sorted_candidates_obey_byte_admission() {
     );
 }
 
-#[test]
-fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff() {
+crate::store::for_each_layout!(bulk_history_sorted_candidates_obey_byte_admission);
+
+fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
     let spill_parent = dir.path().join("spills");
     std::fs::create_dir_all(&spill_parent).unwrap();
@@ -1289,7 +1306,7 @@ fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff() {
             bulk_threshold: 20,
             change_log: true,
             change_log_bulk_max_quads: 100,
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -1369,6 +1386,10 @@ fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff() {
     assert_all_perms_consistent(&store.snapshot());
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
+
+crate::store::for_each_layout!(
+    replace_graph_runs_streams_changelog_candidates_without_full_state_diff
+);
 
 #[test]
 fn vector_replacement_shares_run_diffs_and_restores_editable_staging() {
@@ -1544,7 +1565,7 @@ fn graph_edit_buffer_and_streaming_replay_have_the_same_wal_semantics() {
         assert_eq!(receipt.commit.deleted, removed as u64);
         assert_eq!(before.count(Perm::Gspo, &[g.0]).unwrap(), 100);
         drop((before, store));
-        let reopened = Store::open(&root, crate::store::flat_options()).unwrap();
+        let reopened = Store::open(&root, StoreOptions::default()).unwrap();
         let snap = reopened.snapshot();
         for i in 0..100 {
             assert_eq!(snap.contains(&row(i)).unwrap(), i >= removed);

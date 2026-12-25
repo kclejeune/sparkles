@@ -62,8 +62,8 @@ fn gens(root: &Path) -> Vec<String> {
 }
 
 /// A persistent source whose quads are all in its base generation.
-fn source(root: &Path) -> Store {
-    let s = Store::open(root, crate::store::flat_options()).unwrap();
+fn source(root: &Path, options: fn() -> StoreOptions) -> Store {
+    let s = Store::open(root, options()).unwrap();
     load(&s, TRIG);
     s.set_prefix("ex", "http://ex.org/").unwrap();
     assert!(s.snapshot().delta.is_empty());
@@ -73,7 +73,7 @@ fn source(root: &Path) -> Store {
 fn checked(dir: &Path) -> Store {
     let report = crate::check::check(dir, &crate::check::CheckOptions { quick: false }).unwrap();
     assert_eq!(report.errors, 0, "{report:?}");
-    Store::open(dir, crate::store::flat_options()).unwrap()
+    Store::open(dir, StoreOptions::default()).unwrap()
 }
 
 #[cfg(unix)]
@@ -87,7 +87,7 @@ fn inode(p: &Path) -> u64 {
 #[test]
 fn shared_files_match_a_rebuild() {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), crate::store::flat_options);
     std::fs::write(dir.path().join("src/.migrate-checked"), b"remove-old").unwrap();
     let want = dump(&src);
     let mut seen = Vec::new();
@@ -156,11 +156,10 @@ fn shared_files_match_a_rebuild() {
 }
 
 /// Writes, compactions and the removal of either side never reach the other.
-#[test]
-fn clones_by_link_are_independent() {
+fn clones_by_link_are_independent(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
-    let src = source(&root);
+    let src = source(&root, options);
     let want = dump(&src);
     let out = dir.path().join("dst");
     let o = CloneOptions {
@@ -168,7 +167,7 @@ fn clones_by_link_are_independent() {
         ..Default::default()
     };
     src.clone_to(&out, &o).unwrap();
-    let c = Store::open(&out, crate::store::flat_options()).unwrap();
+    let c = Store::open(&out, options()).unwrap();
     upd(
         &c,
         "INSERT DATA { <urn:a> <urn:p> 1 } ; \
@@ -191,11 +190,12 @@ fn clones_by_link_are_independent() {
     assert_eq!(dump(&c), cd);
 }
 
+crate::store::for_each_layout!(clones_by_link_are_independent);
+
 /// A bulk commit switches the source's generation while the clone copies the old one:
 /// the lease keeps it (shown as `clone:<label>`), the clone holds exactly the captured
 /// state, and the old generation is collected once the clone is done.
-#[test]
-fn a_generation_switch_during_the_copy() {
+fn a_generation_switch_during_the_copy(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
     // every load is a bulk commit, which switches generations
@@ -203,7 +203,7 @@ fn a_generation_switch_during_the_copy() {
         &root,
         StoreOptions {
             bulk_threshold: 2,
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -258,12 +258,13 @@ fn a_generation_switch_during_the_copy() {
     assert_ne!(gens(&root)[0], rep.generation);
 }
 
+crate::store::for_each_layout!(a_generation_switch_during_the_copy);
+
 /// Blank nodes made and deleted again since the base was built are never handed out
 /// again by the clone.
-#[test]
-fn the_blank_node_counter_survives_shared_files() {
+fn the_blank_node_counter_survives_shared_files(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), options);
     upd(&src, "INSERT DATA { <urn:n> <urn:p> [] }");
     let gone = objects(&src, "urn:n");
     upd(&src, "DELETE WHERE { <urn:n> <urn:p> ?o }");
@@ -271,19 +272,20 @@ fn the_blank_node_counter_survives_shared_files() {
     let out = dir.path().join("dst");
     let rep = src.clone_to(&out, &CloneOptions::default()).unwrap();
     assert_ne!(rep.method, CloneMethod::Rebuild);
-    let c = Store::open(&out, crate::store::flat_options()).unwrap();
+    let c = Store::open(&out, options()).unwrap();
     upd(&c, "INSERT DATA { <urn:m> <urn:p> [] }");
     let new = objects(&c, "urn:m");
     assert_eq!(new.len(), 1);
     assert_ne!(new, gone);
 }
 
+crate::store::for_each_layout!(the_blank_node_counter_survives_shared_files);
+
 /// A clone with changes in the delta, of a past state, or of some graphs is rebuilt,
 /// and says why.
-#[test]
-fn rebuilds_say_why() {
+fn rebuilds_say_why(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), options);
     let some = CloneOptions {
         graphs: Some(Graphs::Only(GraphRule::new(["http://ex.org/g"], &[]))),
         ..Default::default()
@@ -315,12 +317,13 @@ fn rebuilds_say_why() {
     assert_eq!(rep.quads, 7);
 }
 
+crate::store::for_each_layout!(rebuilds_say_why);
+
 /// Graph selections: the default graph, IRIs and patterns; patterns never match the
 /// inferred graph, and blank-node graphs are never selected.
-#[test]
-fn partial_clones_copy_the_selected_graphs() {
+fn partial_clones_copy_the_selected_graphs(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), options);
     let inferred = "urn:x-sparkles:inferred";
     let cases: [(&[&str], u64, u64); 5] = [
         (&["default"], 2, 1),
@@ -353,15 +356,16 @@ fn partial_clones_copy_the_selected_graphs() {
     assert_eq!((rep.quads, rep.graphs), (4, 3));
 }
 
+crate::store::for_each_layout!(partial_clones_copy_the_selected_graphs);
+
 /// In-memory clones of a persistent store (by shared files) and of an in-memory one
 /// (rebuilt): the same data and blank nodes, independent of the source.
-#[test]
-fn in_memory_clones() {
+fn in_memory_clones(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), options);
     let want = dump(&src);
     let (m, rep) = src
-        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
+        .clone_to_memory(&CloneOptions::default(), options())
         .unwrap();
     assert_ne!(rep.method, CloneMethod::Rebuild);
     assert!(m.root().is_none());
@@ -381,7 +385,7 @@ fn in_memory_clones() {
     );
     // and once more from the in-memory clone, which is rebuilt
     let (m2, rep) = m
-        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
+        .clone_to_memory(&CloneOptions::default(), options())
         .unwrap();
     assert_eq!(rep.method, CloneMethod::Rebuild);
     assert_eq!(rep.rebuild_reason, Some("the source is in memory"));
@@ -389,7 +393,7 @@ fn in_memory_clones() {
     // an in-memory clone stays within its limit
     let small = StoreOptions {
         max_memory_bytes: Some(1024),
-        ..crate::store::flat_options()
+        ..options()
     };
     let e = src
         .clone_to_memory(&CloneOptions::default(), small)
@@ -398,6 +402,8 @@ fn in_memory_clones() {
     assert!(matches!(e, Error::StorageFull(_)), "{e}");
 }
 
+crate::store::for_each_layout!(in_memory_clones);
+
 /// Both kinds of clone take the validation and stored query files that were current with
 /// the snapshot. A memory clone that needs validation refuses writes until a dataset adopts
 /// it.
@@ -405,7 +411,7 @@ fn in_memory_clones() {
 fn clones_take_the_settings_of_the_captured_state() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
-    let src = source(&root);
+    let src = source(&root, crate::store::flat_options);
     let config = crate::guard::config::CONFIG_FILE;
     let first: [(&str, &[u8]); 2] = [
         (config, br#"{"mode":"reject"}"#),
@@ -559,7 +565,7 @@ fn an_archive_takes_the_index_settings_of_a_captured_memory_store() {
 fn a_clone_reads_only_bounded_regular_settings_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
-    let src = source(&root);
+    let src = source(&root, crate::store::flat_options);
     let queries = root.join(crate::stored::FILE);
     let refused = |what: &str| {
         let errors = [
@@ -586,10 +592,9 @@ fn a_clone_reads_only_bounded_regular_settings_files() {
     refused("size limit");
 }
 
-#[test]
-fn a_cancelled_file_clone_leaves_nothing() {
+fn a_cancelled_file_clone_leaves_nothing(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let src = source(&dir.path().join("src"));
+    let src = source(&dir.path().join("src"), options);
     let out = dir.path().join("dst");
     let o = CloneOptions {
         cancel: Some(Arc::new(AtomicBool::new(true))),
@@ -605,6 +610,8 @@ fn a_cancelled_file_clone_leaves_nothing() {
     );
 }
 
+crate::store::for_each_layout!(a_cancelled_file_clone_leaves_nothing);
+
 /// A clone's root commit is no earlier than the commit it copies, and it takes its time
 /// from the store's clock: a clock behind the copied commit cannot give the clone a
 /// state that precedes the copied writes (spec C27 §4.3).
@@ -613,7 +620,7 @@ fn clone_roots_never_precede_the_copied_commit() {
     // 2100-01-01: later than any wall clock this test runs under
     const LATE: i64 = 4_102_444_800_000;
     let dir = tempfile::tempdir().unwrap();
-    let src = Store::open(&dir.path().join("src"), crate::store::flat_options()).unwrap();
+    let src = Store::open(&dir.path().join("src"), StoreOptions::default()).unwrap();
     src.set_clock(Arc::new(|| LATE));
     upd(&src, "INSERT DATA { <urn:s> <urn:p> 1 }");
     let copied = src.head_commit();
@@ -622,10 +629,10 @@ fn clone_roots_never_precede_the_copied_commit() {
     src.set_clock(Arc::new(|| 1_000));
     let out = dir.path().join("clone");
     src.clone_to(&out, &CloneOptions::default()).unwrap();
-    let c = Store::open(&out, crate::store::flat_options()).unwrap();
+    let c = Store::open(&out, StoreOptions::default()).unwrap();
     assert_eq!(c.head_commit().timestamp_ms, LATE);
     let (m, _) = src
-        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
+        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
         .unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE);
     // a past state's clone is bounded by the commit it copies, not by the later head
@@ -637,15 +644,11 @@ fn clone_roots_never_precede_the_copied_commit() {
         at: Some(crate::history::At::Commit(copied.seq)),
         ..Default::default()
     };
-    let (m, _) = src
-        .clone_to_memory(&at, crate::store::flat_options())
-        .unwrap();
+    let (m, _) = src.clone_to_memory(&at, StoreOptions::default()).unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE);
     // a clock ahead of the copied commit is the root's time
     src.set_clock(Arc::new(|| LATE + 5_000));
-    let (m, _) = src
-        .clone_to_memory(&at, crate::store::flat_options())
-        .unwrap();
+    let (m, _) = src.clone_to_memory(&at, StoreOptions::default()).unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE + 5_000);
 }
 
@@ -653,7 +656,7 @@ fn clone_roots_never_precede_the_copied_commit() {
 fn format6_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");
-    let store = source(&root);
+    let store = source(&root, crate::store::flat_options);
     assert_eq!(store.snapshot().generation.meta.format_version, 5);
     upd(
         &store,
@@ -720,7 +723,7 @@ fn format6_roundtrip() {
 fn format6_refusals() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");
-    let store = source(&root);
+    let store = source(&root, crate::store::flat_options);
     store
         .compact_with(&crate::store::CompactOptions {
             format6: true,
@@ -778,7 +781,7 @@ fn format6_refusals() {
 fn format6_numeric_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("db");
-    let store = source(&root);
+    let store = source(&root, crate::store::flat_options);
     upd(
         &store,
         r#"INSERT DATA { <urn:n> <urn:value> "0049"^^<http://www.w3.org/2001/XMLSchema#int> }"#,
@@ -867,7 +870,7 @@ fn format6_empty_and_fsst() {
 fn check_detects_a_damaged_set_record_without_trusting_its_header() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");
-    let store = source(&root);
+    let store = source(&root, crate::store::flat_options);
     let path = root
         .join(&store.snapshot().generation.name)
         .join("stats.bin");
@@ -888,7 +891,7 @@ fn check_detects_a_damaged_set_record_without_trusting_its_header() {
 fn format5_copies_require_the_mapped_file_at_its_declared_path() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");
-    let store = source(&root);
+    let store = source(&root, crate::store::flat_options);
     let snap = store.snapshot();
     assert_eq!(snap.generation.meta.format_version, 5);
     let dataset: serde_json::Value =

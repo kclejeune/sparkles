@@ -2,8 +2,8 @@
 //! crashes, bulk commits, cancellation, history, quotas, backups and the free-space
 //! reserve are handled.
 //!
-//! Tests of physical block and Format 6 range rewrites select the legacy writer.
-//! A Format 7 flush can leave the seed intact and append an immutable run.
+//! Tests of physical block and `partitioned` range rewrites select the legacy writer.
+//! An `lsm` flush can leave the seed intact and append an immutable run.
 
 use super::compaction::in_writer_profile;
 use super::*;
@@ -267,13 +267,12 @@ fn volume_zero_floor_bulk_and_commit_obey_a_sibling_promise() {
     store.load_base(&[nt(200, 0)]).unwrap();
 }
 
-#[test]
-fn commits_made_during_the_build_are_carried_over() {
+fn commits_made_during_the_build_are_carried_over(options: fn() -> StoreOptions) {
     for persistent in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let s = match persistent {
-            true => Store::open(&root, crate::store::flat_options()).unwrap(),
+            true => Store::open(&root, options()).unwrap(),
             false => Store::in_memory(StoreOptions::default()),
         };
         let control = Arc::new(Store::in_memory(StoreOptions::default()));
@@ -338,18 +337,19 @@ fn commits_made_during_the_build_are_carried_over() {
         if persistent {
             let head = s.head_commit();
             drop(s);
-            let s = Store::open(&root, crate::store::flat_options()).unwrap();
+            let s = Store::open(&root, options()).unwrap();
             assert_eq!(s.head_commit(), head);
             assert_eq!(dump(&s), dump(&control));
         }
     }
 }
 
-#[test]
-fn a_reopen_replays_the_carried_commits() {
+for_each_layout!(commits_made_during_the_build_are_carried_over);
+
+fn a_reopen_replays_the_carried_commits(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(1000, 0)]).unwrap();
     s.set_failpoint(
         "compact-built",
@@ -364,7 +364,7 @@ fn a_reopen_replays_the_carried_commits() {
     let delta = s.snapshot().delta.inserts() + s.snapshot().delta.deletes();
     assert!(delta > 0);
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(s.head_commit(), head);
     assert_eq!(dump(&s), d);
     assert_eq!(
@@ -375,7 +375,7 @@ fn a_reopen_replays_the_carried_commits() {
     churn(&s, 100);
     let d = dump(&s);
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(dump(&s), d);
     // the integrity check finds nothing wrong, next to the open store too
     let r = crate::check::check(&root, &Default::default()).unwrap();
@@ -391,9 +391,7 @@ fn a_reopen_replays_the_carried_commits() {
     assert_eq!(r.errors, 0, "{}", r.to_text());
     let readable = crate::history::reconstructable_offline(
         &root,
-        Store::open(&root, crate::store::flat_options())
-            .unwrap()
-            .dataset_id(),
+        Store::open(&root, options()).unwrap().dataset_id(),
     )
     .unwrap();
     assert!(
@@ -402,11 +400,12 @@ fn a_reopen_replays_the_carried_commits() {
     );
 }
 
-#[test]
-fn writes_and_reads_go_on_during_a_compaction() {
+for_each_layout!(a_reopen_replays_the_carried_commits);
+
+fn writes_and_reads_go_on_during_a_compaction(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Arc::new(Store::open(&root, crate::store::flat_options()).unwrap());
+    let s = Arc::new(Store::open(&root, options()).unwrap());
     let control = Arc::new(Store::in_memory(StoreOptions::default()));
     for x in [&*s, &*control] {
         x.load(&[nt(4000, 0)]).unwrap();
@@ -475,10 +474,12 @@ fn writes_and_reads_go_on_during_a_compaction() {
     assert_eq!(dump(&s), dump(&control));
     let head = s.head_commit();
     drop(Arc::into_inner(s).unwrap());
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(s.head_commit(), head);
     assert_eq!(dump(&s), dump(&control));
 }
+
+for_each_layout!(writes_and_reads_go_on_during_a_compaction);
 
 #[test]
 fn queries_answer_the_same_after_a_compaction() {
@@ -672,13 +673,12 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode, format6: boo
     }
 }
 
-#[test]
-fn a_bulk_commit_during_the_build_makes_it_moot() {
+fn a_bulk_commit_during_the_build_makes_it_moot(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let opts = StoreOptions {
         bulk_threshold: 1000,
-        ..crate::store::flat_options()
+        ..options()
     };
     let s = Store::open(&root, opts.clone()).unwrap();
     s.load(&[nt(500, 0)]).unwrap();
@@ -732,11 +732,12 @@ fn a_bulk_commit_during_the_build_makes_it_moot() {
     assert!(dump(&s).len() > d.len());
 }
 
-#[test]
-fn a_cancelled_compaction_leaves_nothing_behind() {
+for_each_layout!(a_bulk_commit_during_the_build_makes_it_moot);
+
+fn a_cancelled_compaction_leaves_nothing_behind(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(500, 0)]).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     s.set_failpoint(
@@ -762,6 +763,8 @@ fn a_cancelled_compaction_leaves_nothing_behind() {
     s.compact().unwrap();
     assert_ne!(gens(&root), before);
 }
+
+for_each_layout!(a_cancelled_compaction_leaves_nothing_behind);
 
 #[test]
 fn only_one_compaction_runs_at_a_time() {
@@ -817,11 +820,10 @@ fn rebuilds_are_counted_by_reason() {
     assert_eq!(s.rebuilds(RebuildReason::Bulk).count(), 1);
 }
 
-#[test]
-fn named_snapshots_and_history_stay_readable() {
+fn named_snapshots_and_history_stay_readable(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(300, 0)]).unwrap();
     for i in 0..10 {
         churn(&s, i);
@@ -860,18 +862,19 @@ fn named_snapshots_and_history_stay_readable() {
     assert_eq!(dump_at(&s, seq), d);
     assert_eq!(dump_at(&s, mid), mid_dump);
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(dump_at(&s, seq), d);
     assert_eq!(dump_at(&s, mid), mid_dump);
 }
 
-#[test]
-fn the_retention_window_is_never_cut_short_by_waiting() {
+for_each_layout!(named_snapshots_and_history_stay_readable);
+
+fn the_retention_window_is_never_cut_short_by_waiting(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let opts = StoreOptions {
         history_max_generations: 2,
-        ..crate::store::flat_options()
+        ..options()
     };
     let s = Store::open(&root, opts).unwrap();
     s.load(&[nt(100, 0)]).unwrap();
@@ -907,12 +910,13 @@ fn the_retention_window_is_never_cut_short_by_waiting() {
     assert_eq!(s.compaction_blocker(false), None);
 }
 
-#[test]
-fn a_backup_lease_and_too_little_disk_make_it_wait() {
+for_each_layout!(the_retention_window_is_never_cut_short_by_waiting);
+
+fn a_backup_lease_and_too_little_disk_make_it_wait(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     {
-        let s = Store::open(&root, crate::store::flat_options()).unwrap();
+        let s = Store::open(&root, options()).unwrap();
         s.load(&[nt(100, 0)]).unwrap();
         let cur = commit::generation_number(&s.snapshot().generation.name);
         let id = s
@@ -940,7 +944,7 @@ fn a_backup_lease_and_too_little_disk_make_it_wait() {
         &root,
         StoreOptions {
             min_free_disk_bytes: Some(u64::MAX / 4),
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -948,11 +952,12 @@ fn a_backup_lease_and_too_little_disk_make_it_wait() {
     assert_eq!(s.compaction_blocker(false), None);
 }
 
-#[test]
-fn the_quota_does_not_count_the_generation_being_built() {
+for_each_layout!(a_backup_lease_and_too_little_disk_make_it_wait);
+
+fn the_quota_does_not_count_the_generation_being_built(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(3000, 0)]).unwrap();
     s.compact().unwrap();
     s.quota.invalidate();
@@ -985,11 +990,13 @@ fn the_quota_does_not_count_the_generation_being_built() {
     assert!(s.quota.used() < used + (64 << 10));
 }
 
+for_each_layout!(the_quota_does_not_count_the_generation_being_built);
+
 #[test]
 fn settings_are_kept_in_compaction_json() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     assert!(s.compaction_settings().is_empty());
     let mut own = CompactionSettings::default();
     own.set("deltaRatio", "0.02").unwrap();
@@ -1007,25 +1014,24 @@ fn settings_are_kept_in_compaction_json() {
     };
     assert!(s.set_compaction_settings(Some(bad)).is_err());
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     assert_eq!(s.compaction_settings(), own);
     let p = CompactionPolicy::default().with(&s.compaction_settings());
     assert!(!p.enabled && p.delta_ratio == 0.02 && p.min_delta_quads == 10_000);
     s.set_compaction_settings(None).unwrap();
     assert!(!root.join(COMPACTION_FILE).exists());
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     assert!(s.compaction_settings().is_empty());
     // a damaged file fails the open rather than being ignored
     drop(s);
     std::fs::write(root.join(COMPACTION_FILE), b"{\"deltaRatio\": \"x\"}").unwrap();
-    assert!(Store::open(&root, crate::store::flat_options()).is_err());
+    assert!(Store::open(&root, StoreOptions::default()).is_err());
 }
 
-#[test]
-fn linked_branch_threshold_discounts_only_its_own_deletions() {
+fn linked_branch_threshold_discounts_only_its_own_deletions(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
-    let main = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+    let main = Store::open(dir.path(), options()).unwrap();
     main.load_base(&[nt(10, 0)]).unwrap();
     upd(&main, "DELETE DATA { <urn:s0> <urn:q> 0 }");
     assert_eq!(main.compaction_measures().delta_deletes, 1);
@@ -1050,8 +1056,9 @@ fn linked_branch_threshold_discounts_only_its_own_deletions() {
     assert_eq!(policy.effective_threshold(&m), 3);
 }
 
-#[test]
-fn measures_follow_commits_and_compactions() {
+for_each_layout!(linked_branch_threshold_discounts_only_its_own_deletions);
+
+fn measures_follow_commits_and_compactions(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let now = Arc::new(AtomicI64::new(5_000_000_000_000));
@@ -1059,7 +1066,7 @@ fn measures_follow_commits_and_compactions() {
         let now = now.clone();
         Arc::new(move || now.load(Ordering::SeqCst)) as Clock
     };
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.set_clock(clock.clone());
     s.load(&[nt(100, 0)]).unwrap();
     s.compact().unwrap();
@@ -1104,13 +1111,15 @@ fn measures_follow_commits_and_compactions() {
     assert_eq!(m.idle_ms, Some(0));
     drop(s);
     // a reopen finds the same
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.set_clock(clock);
     let m = s.compaction_measures();
     assert_eq!((m.base_seq, m.head), (3, 5));
     assert_eq!(m.oldest_change_ms, Some(10));
     assert_eq!(m.idle_ms, Some(0));
 }
+
+for_each_layout!(measures_follow_commits_and_compactions);
 
 #[test]
 fn a_build_can_be_held_to_a_write_rate() {
@@ -1150,11 +1159,10 @@ fn a_build_can_be_held_to_a_write_rate() {
 }
 
 #[cfg(feature = "text")]
-#[test]
-fn full_text_search_sees_the_commits_carried_over() {
+fn full_text_search_sees_the_commits_carried_over(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(300, 0)]).unwrap();
     s.enable_text(crate::text::TextConfig::default()).unwrap();
     s.set_failpoint(
@@ -1177,9 +1185,12 @@ fn full_text_search_sees_the_commits_carried_over() {
     };
     assert_eq!(hits(&s), 2);
     drop(s);
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(hits(&s), 2);
 }
+
+#[cfg(feature = "text")]
+for_each_layout!(full_text_search_sees_the_commits_carried_over);
 
 /// A store at `root` loaded with `n` subjects of [`nt`], whose compactions are partial as
 /// `mode` says.
@@ -1807,8 +1818,9 @@ fn leftovers(root: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn open_removes_a_compaction_that_a_power_loss_left_without_its_marker() {
+fn open_removes_a_compaction_that_a_power_loss_left_without_its_marker(
+    options: fn() -> StoreOptions,
+) {
     // A power loss can keep the new generation's directory while its build marker and
     // its commit.json are empty or missing, and CURRENT on the old generation. Open
     // removes the directory all the same.
@@ -1820,7 +1832,7 @@ fn open_removes_a_compaction_that_a_power_loss_left_without_its_marker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let crash = dir.path().join("crash");
-        let s = Store::open(&root, crate::store::flat_options()).unwrap();
+        let s = Store::open(&root, options()).unwrap();
         s.load(&[nt(300, 0)]).unwrap();
         churn(&s, 0);
         s.set_failpoint(
@@ -1848,27 +1860,28 @@ fn open_removes_a_compaction_that_a_power_loss_left_without_its_marker() {
             "{point}: {:?}",
             leftovers(&crash)
         );
-        let s = Store::open(&crash, crate::store::flat_options()).unwrap();
+        let s = Store::open(&crash, options()).unwrap();
         assert_eq!(gens(&crash), vec![old.clone()], "{point}");
         let d = dump(&s);
         drop(s);
         assert_eq!(leftovers(&crash), Vec::<String>::new(), "{point}");
         // a compaction afterwards reuses the number
-        let s = Store::open(&crash, crate::store::flat_options()).unwrap();
+        let s = Store::open(&crash, options()).unwrap();
         s.compact().unwrap();
         assert_eq!(current(&crash), newer[0], "{point}");
         assert_eq!(dump(&s), d, "{point}");
     }
 }
 
-#[test]
-fn open_removes_only_unfinished_generations_newer_than_current() {
+for_each_layout!(open_removes_a_compaction_that_a_power_loss_left_without_its_marker);
+
+fn open_removes_only_unfinished_generations_newer_than_current(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     // every load a bulk commit, which builds a new generation
     let bulk = StoreOptions {
         bulk_threshold: 0,
-        ..crate::store::flat_options()
+        ..options()
     };
     let s = Store::open(&root, bulk.clone()).unwrap();
     s.load(&[nt(50, 0)]).unwrap();
@@ -1941,6 +1954,8 @@ fn open_removes_only_unfinished_generations_newer_than_current() {
     assert_eq!(current(&root), commit::generation_name(no + 1));
 }
 
+for_each_layout!(open_removes_only_unfinished_generations_newer_than_current);
+
 /// The generations open set aside in `root`.
 fn set_aside(root: &Path) -> Vec<String> {
     gens(root)
@@ -1951,9 +1966,12 @@ fn set_aside(root: &Path) -> Vec<String> {
 
 /// A dataset compacted three times, whose last generation took commits after its
 /// compaction, and a copy of its directory for each test to damage.
-fn compacted(dir: &Path) -> (std::path::PathBuf, String, Vec<String>, uuid::Uuid) {
+fn compacted(
+    dir: &Path,
+    options: fn() -> StoreOptions,
+) -> (std::path::PathBuf, String, Vec<String>, uuid::Uuid) {
     let root = dir.join("db");
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     s.load(&[nt(100, 0)]).unwrap();
     // a pinned commit keeps an older generation to point CURRENT at
     churn(&s, 0);
@@ -1972,15 +1990,14 @@ fn compacted(dir: &Path) -> (std::path::PathBuf, String, Vec<String>, uuid::Uuid
     (root, cur, d, id)
 }
 
-#[test]
-fn open_refuses_to_create_a_database_over_generations_without_current() {
+fn open_refuses_to_create_a_database_over_generations_without_current(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let (root, cur, d, _) = compacted(dir.path());
+    let (root, cur, d, _) = compacted(dir.path(), options);
     let before = gens(&root);
     std::fs::remove_file(root.join("CURRENT")).unwrap();
-    let e = Store::open(&root, crate::store::flat_options())
-        .err()
-        .expect("refused");
+    let e = Store::open(&root, options()).err().expect("refused");
     let m = e.to_string();
     assert!(
         m.contains("no CURRENT") && m.contains("sparkles check"),
@@ -1990,15 +2007,15 @@ fn open_refuses_to_create_a_database_over_generations_without_current() {
     assert_eq!(gens(&root), before, "nothing moved or removed");
     // writing CURRENT back recovers everything
     std::fs::write(root.join("CURRENT"), cur.as_bytes()).unwrap();
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(dump(&s), d);
     drop(s);
     // a creation that a crash interrupted before CURRENT is finished by the next open
     let fresh = dir.path().join("fresh");
-    drop(Store::open(&fresh, crate::store::flat_options()).unwrap());
+    drop(Store::open(&fresh, options()).unwrap());
     std::fs::remove_file(fresh.join("CURRENT")).unwrap();
     std::fs::remove_file(fresh.join("gen-0001").join("wal.log")).ok();
-    let s = Store::open(&fresh, crate::store::flat_options()).unwrap();
+    let s = Store::open(&fresh, options()).unwrap();
     assert_eq!(s.snapshot().len(), 0);
     drop(s);
     // a lone gen-0001 without a log that holds quads is not an interrupted creation
@@ -2007,7 +2024,7 @@ fn open_refuses_to_create_a_database_over_generations_without_current() {
         &full,
         StoreOptions {
             bulk_threshold: 0,
-            ..crate::store::flat_options()
+            ..options()
         },
     )
     .unwrap();
@@ -2019,7 +2036,7 @@ fn open_refuses_to_create_a_database_over_generations_without_current() {
     std::fs::rename(full.join(&built), full.join("gen-0001")).unwrap();
     std::fs::remove_file(full.join("gen-0001").join("wal.log")).unwrap();
     std::fs::remove_file(full.join("CURRENT")).unwrap();
-    let m = Store::open(&full, crate::store::flat_options())
+    let m = Store::open(&full, options())
         .err()
         .expect("refused")
         .to_string();
@@ -2030,7 +2047,7 @@ fn open_refuses_to_create_a_database_over_generations_without_current() {
     for g in gens(&root) {
         std::fs::rename(root.join(&g), root.join(format!("{g}.set-aside-1"))).unwrap();
     }
-    let m = Store::open(&root, crate::store::flat_options())
+    let m = Store::open(&root, options())
         .err()
         .expect("refused")
         .to_string();
@@ -2038,15 +2055,18 @@ fn open_refuses_to_create_a_database_over_generations_without_current() {
     assert!(!m.contains("generation to open into CURRENT"), "{m}");
 }
 
-#[test]
-fn open_sets_aside_newer_generations_when_current_was_restored_older() {
+for_each_layout!(open_refuses_to_create_a_database_over_generations_without_current);
+
+fn open_sets_aside_newer_generations_when_current_was_restored_older(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let (root, cur, d, _) = compacted(dir.path());
+    let (root, cur, d, _) = compacted(dir.path(), options);
     let older: Vec<String> = gens(&root).into_iter().filter(|g| *g < cur).collect();
     let old = older.last().expect("the pinned generation").clone();
     // CURRENT restored from an older copy: the newest generation holds commits past it
     std::fs::write(root.join("CURRENT"), old.as_bytes()).unwrap();
-    drop(Store::open(&root, crate::store::flat_options()).unwrap());
+    drop(Store::open(&root, options()).unwrap());
     assert!(!root.join(&cur).exists(), "{:?}", gens(&root));
     let aside = set_aside(&root);
     assert_eq!(aside.len(), 1, "{:?}", gens(&root));
@@ -2058,9 +2078,11 @@ fn open_sets_aside_newer_generations_when_current_was_restored_older() {
     // renaming it back and pointing CURRENT at it recovers everything
     std::fs::rename(root.join(&kept), root.join(&cur)).unwrap();
     std::fs::write(root.join("CURRENT"), cur.as_bytes()).unwrap();
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(dump(&s), d);
 }
+
+for_each_layout!(open_sets_aside_newer_generations_when_current_was_restored_older);
 
 #[test]
 fn open_refuses_a_dataset_without_commit_json_and_leaves_its_generations() {
@@ -2069,7 +2091,7 @@ fn open_refuses_a_dataset_without_commit_json_and_leaves_its_generations() {
     // message instead of recording a baseline and setting the newer generation aside.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    drop(Store::open(&root, crate::store::flat_options()).unwrap());
+    drop(Store::open(&root, StoreOptions::default()).unwrap());
     let cur = current(&root);
     let no = commit::generation_number(&cur);
     let g = commit::generation_name(no + 1);
@@ -2082,9 +2104,7 @@ fn open_refuses_a_dataset_without_commit_json_and_leaves_its_generations() {
     assert!(!root.join(&g).join("compacting").exists());
     let log = std::fs::read(root.join(&g).join("wal.log")).unwrap();
     let before = gens(&root);
-    let e = Store::open(&root, crate::store::flat_options())
-        .err()
-        .unwrap();
+    let e = Store::open(&root, StoreOptions::default()).err().unwrap();
     assert!(matches!(e, crate::Error::Unsupported(_)), "{e}");
     assert!(e.to_string().contains("sparkles dump"), "{e}");
     assert_eq!(gens(&root), before);
@@ -2094,19 +2114,20 @@ fn open_refuses_a_dataset_without_commit_json_and_leaves_its_generations() {
     assert_eq!(std::fs::read(root.join(&g).join("wal.log")).unwrap(), log);
 }
 
-#[test]
-fn open_removes_a_newer_generation_whose_commits_current_already_holds() {
+fn open_removes_a_newer_generation_whose_commits_current_already_holds(
+    options: fn() -> StoreOptions,
+) {
     // A compaction that a crash stopped after its commit.json but before CURRENT: its
     // commit.json is complete and its log ends at or before the head, so CURRENT holds
     // every commit it has, and open removes it. A generation whose log goes past the
     // head is set aside instead.
     let dir = tempfile::tempdir().unwrap();
-    let (root, cur, d, _) = compacted(dir.path());
+    let (root, cur, d, _) = compacted(dir.path(), options);
     let no = commit::generation_number(&cur);
     let g = commit::generation_name(no + 1);
     copy_dir(&root.join(&cur), &root.join(&g));
     assert!(root.join(&g).join("commit.json").is_file());
-    let s = Store::open(&root, crate::store::flat_options()).unwrap();
+    let s = Store::open(&root, options()).unwrap();
     assert_eq!(dump(&s), d);
     assert!(!root.join(&g).exists(), "{:?}", gens(&root));
     assert_eq!(set_aside(&root), Vec::<String>::new());
@@ -2117,7 +2138,7 @@ fn open_removes_a_newer_generation_whose_commits_current_already_holds() {
     copy_dir(&root.join(&cur), &root.join(&ahead));
     let older: Vec<String> = gens(&root).into_iter().filter(|x| *x < cur).collect();
     std::fs::write(root.join("CURRENT"), older.last().unwrap().as_bytes()).unwrap();
-    drop(Store::open(&root, crate::store::flat_options()).unwrap());
+    drop(Store::open(&root, options()).unwrap());
     let aside = set_aside(&root);
     assert_eq!(aside.len(), 2, "{:?}", gens(&root));
     assert!(
@@ -2132,11 +2153,14 @@ fn open_removes_a_newer_generation_whose_commits_current_already_holds() {
     );
 }
 
-#[test]
-fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
+for_each_layout!(open_removes_a_newer_generation_whose_commits_current_already_holds);
+
+fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json(
+    options: fn() -> StoreOptions,
+) {
     for case in ["damaged", "foreign", "marker of another dataset"] {
         let dir = tempfile::tempdir().unwrap();
-        let (root, cur, _, id) = compacted(dir.path());
+        let (root, cur, _, id) = compacted(dir.path(), options);
         let no = commit::generation_number(&cur);
         let g = commit::generation_name(no + 1);
         copy_dir(&root.join(&cur), &root.join(&g));
@@ -2148,7 +2172,7 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
                 std::fs::write(&cj, b).unwrap();
             }
             "foreign" => {
-                let other = Store::open(&dir.path().join("other"), crate::store::flat_options())
+                let other = Store::open(&dir.path().join("other"), options())
                     .unwrap()
                     .dataset_id();
                 let b = std::fs::read_to_string(&cj).unwrap();
@@ -2162,7 +2186,7 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
             .unwrap(),
         }
         let log = std::fs::read(root.join(&g).join("wal.log")).unwrap();
-        drop(Store::open(&root, crate::store::flat_options()).unwrap());
+        drop(Store::open(&root, options()).unwrap());
         assert!(!root.join(&g).exists(), "{case}: {:?}", gens(&root));
         let aside = set_aside(&root);
         assert_eq!(aside.len(), 1, "{case}: {aside:?}");
@@ -2172,7 +2196,7 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
             "{case}: the data is kept"
         );
         // the next compaction takes the number without touching it
-        let s = Store::open(&root, crate::store::flat_options()).unwrap();
+        let s = Store::open(&root, options()).unwrap();
         s.compact().unwrap();
         assert_eq!(current(&root), g, "{case}");
         assert!(root.join(&aside[0]).is_dir(), "{case}");
@@ -2186,11 +2210,14 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
     }
 }
 
-#[test]
-fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence() {
+for_each_layout!(open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json);
+
+fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence(
+    options: fn() -> StoreOptions,
+) {
     for sustained in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+        let s = Store::open(dir.path(), options()).unwrap();
         s.load(&[nt(10, 0)]).unwrap();
         let large = |store: &Store| {
             let mut w = store.write();
@@ -2231,16 +2258,19 @@ fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence() {
         let head = s.head_commit();
         let rows = dump(&s);
         drop(s);
-        let reopened = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+        let reopened = Store::open(dir.path(), options()).unwrap();
         assert_eq!(reopened.head_commit(), head);
         assert_eq!(dump(&reopened), rows);
     }
 }
 
-#[test]
-fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail() {
+for_each_layout!(oversized_publication_tail_drains_unlocked_and_rechecks_the_fence);
+
+fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+    let s = Store::open(dir.path(), options()).unwrap();
     s.load(&[nt(100, 0)]).unwrap();
     s.compact().unwrap();
     let base = s.head_commit().seq;
@@ -2265,11 +2295,13 @@ fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail() {
     file.set_len(file.metadata().unwrap().len() + (2 << 20) + 7)
         .unwrap();
     drop(file);
-    let reopened = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+    let reopened = Store::open(dir.path(), options()).unwrap();
     assert_eq!(reopened.head_commit(), head);
     assert_eq!(dump(&reopened), expected);
     assert_eq!(dump_at(&reopened, base), original);
 }
+
+for_each_layout!(replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail);
 
 #[test]
 fn skewed_hub_and_type_edges_match_a_fresh_build() {
@@ -2907,7 +2939,7 @@ fn format6_memory_refusal_and_exhausted_range_repopulation() {
 fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let store = Store::open(root, crate::store::flat_options()).unwrap();
+    let store = Store::open(root, StoreOptions::default()).unwrap();
     let id = store.dataset_id();
     let base = store.head_commit();
     let current = base.generation;
@@ -2943,8 +2975,12 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     }
 }
 
-fn stage_foreign_generation(root: &Path, record_name: &str) -> (String, Vec<u8>) {
-    let store = Store::open(root, crate::store::flat_options()).unwrap();
+fn stage_foreign_generation(
+    root: &Path,
+    record_name: &str,
+    options: fn() -> StoreOptions,
+) -> (String, Vec<u8>) {
+    let store = Store::open(root, options()).unwrap();
     churn(&store, 0);
     let mut record = store.head_commit();
     record.generation = commit::generation_number(&current(root)) + 1;
@@ -2957,12 +2993,13 @@ fn stage_foreign_generation(root: &Path, record_name: &str) -> (String, Vec<u8>)
     (name, bytes)
 }
 
-#[test]
-fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
+fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number(
+    options: fn() -> StoreOptions,
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let (name, bytes) = stage_foreign_generation(root, "commit.json.deleting");
-    let reopened = Store::open(root, crate::store::flat_options()).unwrap();
+    let (name, bytes) = stage_foreign_generation(root, "commit.json.deleting", options);
+    let reopened = Store::open(root, options()).unwrap();
     let aside = set_aside(root);
     assert_eq!(aside.len(), 1);
     assert!(aside[0].starts_with(&format!("{name}.set-aside-")));
@@ -2976,6 +3013,8 @@ fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
     assert_eq!(std::fs::read(kept.join("payload")).unwrap(), b"foreign");
 }
 
+for_each_layout!(windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number);
+
 #[test]
 fn windows_retirement_blocked_set_aside_prevents_compaction_and_bulk_reuse() {
     for record_name in ["commit.json.deleting", "commit.json"] {
@@ -2986,7 +3025,7 @@ fn windows_retirement_blocked_set_aside_prevents_compaction_and_bulk_reuse() {
 fn check_blocked_set_aside(record_name: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let (name, bytes) = stage_foreign_generation(root, record_name);
+    let (name, bytes) = stage_foreign_generation(root, record_name, StoreOptions::default);
     let dir = root.join(&name);
     let before = current(root);
     // An occupied set-aside name must survive even on systems where a
@@ -2998,7 +3037,7 @@ fn check_blocked_set_aside(record_name: &str) {
         root,
         StoreOptions {
             bulk_threshold: 0,
-            ..crate::store::flat_options()
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3061,7 +3100,7 @@ fn windows_retirement_refuses_redirected_branch_and_generation_roots() {
 fn windows_retirement_reopen_accepts_blank_zero_and_damaged_records() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    drop(Store::open(root, crate::store::flat_options()).unwrap());
+    drop(Store::open(root, StoreOptions::default()).unwrap());
     let no = commit::generation_number(&current(root));
     for (i, bytes) in [b"".as_slice(), b" \n", &[0; 256], b"{torn"]
         .into_iter()
@@ -3071,7 +3110,7 @@ fn windows_retirement_reopen_accepts_blank_zero_and_damaged_records() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("commit.json.deleting"), bytes).unwrap();
     }
-    drop(Store::open(root, crate::store::flat_options()).unwrap());
+    drop(Store::open(root, StoreOptions::default()).unwrap());
     for n in no + 1..=no + 4 {
         assert!(!root.join(commit::generation_name(n)).exists());
     }
@@ -3083,11 +3122,12 @@ fn windows_retirement_reopen_accepts_blank_zero_and_damaged_records() {
     );
 }
 
-#[test]
-fn windows_retirement_reopen_after_second_interruption_keeps_identity_until_last() {
+fn windows_retirement_reopen_after_second_interruption_keeps_identity_until_last(
+    options: fn() -> StoreOptions,
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let store = Store::open(root, crate::store::flat_options()).unwrap();
+    let store = Store::open(root, options()).unwrap();
     churn(&store, 0);
     store.compact().unwrap();
     let name = current(root);
@@ -3108,12 +3148,14 @@ fn windows_retirement_reopen_after_second_interruption_keeps_identity_until_last
     std::fs::write(older.join("nested/second"), b"old").unwrap();
 
     crate::fsutil::windows::INTERRUPT_RETIREMENT.set(true);
-    let result = Store::open(root, crate::store::flat_options());
+    let result = Store::open(root, options());
     assert!(
         matches!(result, Err(crate::Error::Io(ref e)) if e.to_string() == "interrupted retirement")
     );
     assert_eq!(std::fs::read(&marker).unwrap(), record);
     assert_eq!(std::fs::read_dir(&older).unwrap().count(), 2);
-    drop(Store::open(root, crate::store::flat_options()).unwrap());
+    drop(Store::open(root, options()).unwrap());
     assert!(!older.exists());
 }
+
+for_each_layout!(windows_retirement_reopen_after_second_interruption_keeps_identity_until_last);

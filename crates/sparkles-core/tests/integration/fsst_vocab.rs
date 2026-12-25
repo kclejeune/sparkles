@@ -559,6 +559,15 @@ fn branch_rebuilds_read_the_live_dataset_index_policy() {
 
 #[test]
 fn explicit_patterns_respect_the_budget_without_forcing_full_compaction() {
+    for options in [
+        crate::flat_options as fn() -> StoreOptions,
+        crate::partitioned_options,
+    ] {
+        check_explicit_patterns(options);
+    }
+}
+
+fn check_explicit_patterns(options: fn() -> StoreOptions) {
     use sparkles_core::store::IndexSettings;
 
     let temp = tempfile::tempdir().unwrap();
@@ -568,9 +577,9 @@ fn explicit_patterns_respect_the_budget_without_forcing_full_compaction() {
             bulk_threshold: 0,
             build: BuildOptions {
                 pattern_bytes: 1,
-                ..crate::flat_options().build
+                ..options().build
             },
-            ..crate::flat_options()
+            ..options()
         },
     )
     .unwrap();

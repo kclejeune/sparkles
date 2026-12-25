@@ -67,13 +67,14 @@ fn assert_bulk_summary(store: &Store, seq: u64, inserted: u64, deleted: u64) {
     assert!(found);
 }
 
-#[test]
-fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
+fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires(
+    options: fn() -> StoreOptions,
+) {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         bulk_threshold: 0,
         change_log_segment_bytes: 4096,
-        ..crate::store::flat_options()
+        ..options()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     let write = |i, limit| {
@@ -143,8 +144,13 @@ fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
     check(&Store::open(dir.path(), opts).unwrap(), first);
 }
 
-#[test]
-fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
+crate::store::for_each_layout!(
+    bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires
+);
+
+fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head(
+    options: fn() -> StoreOptions,
+) {
     // Obstruct the next run only once the replacement is reading its last
     // source. The earlier sources are either empty or already on disk.
     struct ObstructRun {
@@ -183,7 +189,7 @@ fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..crate::store::flat_options()
+        ..options()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     let source = history_source("<urn:s> <urn:p> <urn:o> .\n");
@@ -234,6 +240,10 @@ fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
         1
     );
 }
+
+crate::store::for_each_layout!(
+    bulk_history_failed_final_write_and_generation_overflow_preserve_the_head
+);
 
 #[test]
 fn bulk_history_record_budget_charges_shared_terms_once_and_keeps_live_credit() {
@@ -1153,7 +1163,7 @@ fn admitted_history_reads_check_between_chunks() {
 
     // 2. File-backed `ChangeLog::read_with` over a > 256 KiB record.
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
     store.change_log().unwrap().set_background(false);
     crate::sparql::update::update(
         &store,
@@ -1239,7 +1249,7 @@ fn published_history_changes_check_cold_indexes_and_bound_records() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 4096,
-        ..crate::store::flat_options()
+        ..Default::default()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -1507,7 +1517,7 @@ fn cold_sidecar_capacity_and_overlap_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 4096,
-        ..crate::store::flat_options()
+        ..Default::default()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2012,7 +2022,7 @@ fn cold_index_and_record_overlap_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 768 << 10,
-        ..crate::store::flat_options()
+        ..Default::default()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2142,7 +2152,7 @@ fn time_bound_cold_sidecar_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 768 << 10,
-        ..crate::store::flat_options()
+        ..Default::default()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2971,13 +2981,14 @@ fn unified_changelog_decoder_and_settings_parity_across_controls() {
     ));
 }
 
-#[test]
-fn bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen() {
+fn bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen(
+    options: fn() -> StoreOptions,
+) {
     let root = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         bulk_threshold: 1,
         change_log_bulk_max_quads: 10_000,
-        ..crate::store::flat_options()
+        ..options()
     };
     let store = Store::open(root.path(), opts.clone()).unwrap();
     let rows = |start, end| {
@@ -3016,3 +3027,7 @@ fn bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen
         .unwrap();
     assert_eq!(seen, 8500);
 }
+
+crate::store::for_each_layout!(
+    bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen
+);

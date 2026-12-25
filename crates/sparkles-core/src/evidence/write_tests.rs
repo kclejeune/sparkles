@@ -714,12 +714,13 @@ fn reifiers_about_indexed_respects_triple_masks_on_base_and_delta() {
     assert!(lookup(prepared.snapshot()).is_empty());
 }
 
-#[test]
-fn reifiers_partial_compaction_rebuilds_and_removes_index() {
+fn reifiers_partial_compaction_rebuilds_and_removes_index(
+    options: fn() -> crate::store::StoreOptions,
+) {
     use crate::store::{CompactOptions, PartialMode, Store};
 
     let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(tmp.path(), crate::store::flat_options()).unwrap();
+    let s = Store::open(tmp.path(), options()).unwrap();
     let reifies = crate::reifiers::RDF_REIFIES;
     // Seed base vocabulary with all terms that subsequent partial-compaction edits reuse.
     crate::sparql::update::update(
@@ -797,6 +798,8 @@ fn reifiers_partial_compaction_rebuilds_and_removes_index() {
     assert!(lookup(&s.snapshot(), "urn:e1").is_empty());
     assert!(lookup(&s.snapshot(), "urn:e2").is_empty());
 }
+
+crate::store::for_each_layout!(reifiers_partial_compaction_rebuilds_and_removes_index);
 
 #[test]
 fn reifiers_dvocab_rollback_invalidates_cached_predicate_id() {

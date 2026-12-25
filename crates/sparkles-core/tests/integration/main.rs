@@ -142,3 +142,12 @@ fn flat_options() -> sparkles_core::store::StoreOptions {
         ..Default::default()
     }
 }
+
+/// Options of a dataset whose first index build is `partitioned`.
+fn partitioned_options() -> sparkles_core::store::StoreOptions {
+    sparkles_core::store::StoreOptions {
+        build: sparkles_core::builder::BuildOptions::default()
+            .with_index_format(sparkles_core::builder::IndexFormat::Partitioned),
+        ..Default::default()
+    }
+}
