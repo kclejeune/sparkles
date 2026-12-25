@@ -890,6 +890,10 @@ struct IntroducedBody {
     language: Option<String>,
 }
 
+/// The commit the record names for a result, and the last one observed before it when
+/// others were not.
+type Introduced = (u64, Option<u64>);
+
 /// A search for introducing commits, which can move from the request into a task.
 struct Finder {
     st: Arc<AppState>,
@@ -897,9 +901,8 @@ struct Finder {
     rec: Recorded,
     name: String,
     head: u64,
-    /// the results asked for, with the commit the record names and the last one observed
-    /// before it when others were not
-    keys: Vec<(u128, Option<(u64, Option<u64>)>)>,
+    /// the results asked for, with what the record says about each
+    keys: Vec<(u128, Option<Introduced>)>,
     /// the focus nodes of the results to search for
     focus: HashMap<u128, oxrdf::Term>,
     search: Search,
