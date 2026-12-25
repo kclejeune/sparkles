@@ -1448,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_mid_sample_stops_the_read_and_keeps_nothing() {
+    fn cancellation_mid_sample_stops_the_read_and_keeps_no_partial_count() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (store, spec, key) = hot(4000);
 
@@ -1469,40 +1469,51 @@ mod tests {
         assert!((300..=300 + 256).contains(&seen), "{seen}");
 
         // Cancel the preparation of a group at each of its checks in turn. None of them
-        // may leave a probe map, a charge or a cached count behind.
-        let mut values = Table::new(vec![0]);
-        values.push_row(&[key]);
-        let leaves = [
-            vec![Node::leaf(
-                Kind::Values(values),
-                vec![0],
-                1.0,
-                String::new(),
-            )],
-            vec![Node::leaf(
-                Kind::Scan(spec),
-                vec![0, 1],
-                4000.0,
-                String::new(),
-            )],
-        ];
+        // leaves a probe map or a charge behind. The snapshot may keep a count that had
+        // finished before the cancellation, since it is exact, and never a partial one.
+        // Each round loads its own store, so that no round reads what another cached.
         for n in 0.. {
+            let (store, spec, key) = hot(4000);
+            let mut values = Table::new(vec![0]);
+            values.push_row(&[key]);
+            let leaves = [
+                vec![Node::leaf(
+                    Kind::Values(values),
+                    vec![0],
+                    1.0,
+                    String::new(),
+                )],
+                vec![Node::leaf(
+                    Kind::Scan(spec),
+                    vec![0, 1],
+                    4000.0,
+                    String::new(),
+                )],
+            ];
             let mut ctx = Ctx::new(store.snapshot());
             let checks = AtomicUsize::new(0);
             ctx.cancellation = Some(crate::task::Cancellation::from_check(move || {
                 checks.fetch_add(1, Ordering::Relaxed) >= n
             }));
             let before = ctx.live_bytes();
-            match prepare(&ctx, &leaves) {
+            let prepared = prepare(&ctx, &leaves);
+            let mut cached = 0;
+            ctx.snap.counts.each_probed(|k, m| {
+                assert_eq!((&*k.keys, &*m.counts), (&[key][..], &[4000][..]), "{n}");
+                cached += 1;
+            });
+            match prepared {
                 Err(e) => {
                     assert!(matches!(e, Error::Cancelled), "check {n}: {e}");
                     assert!(ctx.probes.lock().is_none(), "check {n}");
                     assert_eq!(ctx.live_bytes(), before, "check {n}");
+                    // the 4000 rows alone take 15 checks, so no count has finished here
+                    assert!(n >= 15 || cached == 0, "check {n}");
                 }
                 Ok(group) => {
                     assert!(group.is_some());
                     assert!(ctx.probes.lock().as_ref().unwrap().contains_key(&0));
-                    // the 4000 rows alone take 15 checks
+                    assert_eq!(cached, 1);
                     assert!(n > 15, "{n}");
                     break;
                 }

@@ -269,6 +269,17 @@ impl CountCache {
         p.insert(k, m);
     }
 
+    /// Call `f` with every cached probe count.
+    #[cfg(test)]
+    pub(super) fn each_probed(
+        &self,
+        mut f: impl FnMut(&super::keyprobe::ProbeKey, &super::keyprobe::CachedCounts),
+    ) {
+        for (k, m) in self.probed.lock().iter() {
+            f(k, m);
+        }
+    }
+
     /// The visible named graphs of a graph view's read rule, by the rule's key, if a
     /// live caller still retains them. Dead entries are pruned on lookup.
     pub(crate) fn view(&self, k: &str) -> Option<VisibleGraphs> {
