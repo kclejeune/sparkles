@@ -120,6 +120,11 @@
 - A long view-maintenance pass of one dataset no longer holds up the views of other
   datasets, which run their passes on their own threads until the shared workers are free.
 
+### Join planning
+
+- A filtered pattern with too many rows to sample is declined before any of its blocks are
+  read, and no longer uses up the sampling budget of the patterns after it.
+
 ### Reasoning
 
 - A SHACL or SPIN rule that reads `se:cacheLs` is evaluated in full on every run instead of

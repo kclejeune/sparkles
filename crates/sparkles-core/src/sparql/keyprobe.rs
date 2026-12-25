@@ -377,19 +377,26 @@ struct PrefixScan {
 }
 
 impl PrefixScan {
+    /// Admit the reads of a prefix scan to `work`. For a scan that must read its whole
+    /// prefix, `planned` carries the rows that this scan and the ones planned before it
+    /// are known to inspect. A scan is declined here, before any read, when they exceed the
+    /// row budget. Blocks that straddle the prefix's ends are not known without a
+    /// read, so the visit still enforces the budget.
     fn plan(
         ctx: &Ctx,
         spec: &ScanSpec,
         prefix: &[u64],
         work: &mut Work,
-        target: bool,
+        planned: Option<&mut u64>,
     ) -> Option<Self> {
         let (lo, hi) = (pad(prefix, 0), pad(prefix, u64::MAX));
-        let (b0, b1) = ctx.snap.perm(spec.perm).key_block_range(&lo, &hi);
+        let base = ctx.snap.perm(spec.perm);
+        let (b0, b1) = base.key_block_range(&lo, &hi);
         work.blocks = work.blocks.checked_sub(b1 - b0)?;
         let pi = spec.perm.index();
         let deleted = Delta::count_prefix(&ctx.snap.delta.del[pi], prefix);
-        let merge = deleted != 0 || Delta::count_prefix(&ctx.snap.delta.ins[pi], prefix) != 0;
+        let inserted = Delta::count_prefix(&ctx.snap.delta.ins[pi], prefix);
+        let merge = deleted != 0 || inserted != 0;
         let scan = Self {
             lo,
             hi,
@@ -403,7 +410,20 @@ impl PrefixScan {
             // The merge owns its reads and cannot reuse our pins.
             work.decodes = work.decodes.checked_sub(b1 - b0)?;
             work.rows -= deleted as usize;
-        } else if target {
+        }
+        let Some(planned) = planned else {
+            return Some(scan);
+        };
+        let whole = base.blocks[b0..b1]
+            .iter()
+            .filter(|m| m.first >= lo && m.last <= hi)
+            .map(|m| u64::from(m.rows))
+            .sum::<u64>();
+        *planned += whole.saturating_sub(deleted) + inserted;
+        if *planned > work.rows as u64 {
+            return None;
+        }
+        if !merge {
             for b in scan.blocks.clone() {
                 scan.slot(ctx, spec, b, work)?;
             }
@@ -651,7 +671,7 @@ fn source_values(
             read_all = false;
         } else {
             let limit = if sub.probe.is_some() { KEYS } else { MAX_ROWS };
-            let Some(scan) = PrefixScan::plan(ctx, spec, &spec.prefix, &mut budget.work, false)
+            let Some(scan) = PrefixScan::plan(ctx, spec, &spec.prefix, &mut budget.work, None)
             else {
                 return Ok(None);
             };
@@ -913,6 +933,7 @@ fn count_keys(
     // masks and slots already admitted by this group need no extra reads.
     // No pin, cache or group counter changes if even the last key is too wide.
     let mut work = budget.work;
+    let mut planned = 0;
     let mut out = vec![0u64; keys.len()];
     let mut scans = Vec::new();
     let mut edges = Vec::new();
@@ -926,7 +947,8 @@ fn count_keys(
         ctx.check()?;
         prefix[kc] = key.0;
         if !unfiltered_base {
-            let Some(scan) = PrefixScan::plan(ctx, spec, &prefix, &mut work, true) else {
+            let Some(scan) = PrefixScan::plan(ctx, spec, &prefix, &mut work, Some(&mut planned))
+            else {
                 return Ok(None);
             };
             scans.push((i, scan));
@@ -1201,7 +1223,8 @@ pub(super) fn check_block_sample(ctx: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::Perm;
+    use crate::error::Error;
+    use crate::index::{BLOCK_ROWS, Perm};
     use crate::io::{RdfFormat, Source};
     use crate::sparql::plan::GraphFilter;
     use crate::store::{Store, StoreOptions};
@@ -1241,7 +1264,6 @@ mod tests {
 
     #[test]
     fn wide_target_leaves_later_probes_and_large_source_samples_usable() {
-        use crate::index::BLOCK_ROWS;
         use std::fmt::Write;
         let store = Store::in_memory(StoreOptions::default());
         let mut ttl = String::new();
@@ -1345,6 +1367,147 @@ mod tests {
         let n = (4 * BLOCK_ROWS) as f64;
         assert_eq!(est(n, m.rows, m), n);
         assert_eq!(budget.pins.iter().flatten().count(), 4);
+    }
+
+    /// `rows` subjects of one object in the default graph, and a filtered scan of them:
+    /// the removal of duplicates makes a count inspect each row.
+    fn hot(rows: usize) -> (Store, ScanSpec, Id) {
+        let store = Store::in_memory(StoreOptions::default());
+        let ttl = (0..rows)
+            .map(|i| format!("<urn:s{i}> <urn:p> <urn:hot> .\n"))
+            .collect::<String>();
+        store
+            .load_base(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let spec = ScanSpec {
+            perm: Perm::Pos,
+            prefix: vec![snap.lookup_iri("urn:p").unwrap().0],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: vec![],
+            graph: GraphFilter::Default,
+            graph_col: 3,
+            dedup: true,
+            src: None,
+        };
+        let key = snap.lookup_iri("urn:hot").unwrap();
+        (store, spec, key)
+    }
+
+    #[test]
+    fn a_filtered_target_over_the_row_budget_is_declined_before_any_read() {
+        let (store, spec, key) = hot(BLOCK_ROWS + 10);
+        let ctx = Ctx::new(store.snapshot());
+        let base = ctx.snap.perm(Perm::Pos);
+        assert_eq!(base.block_range(&[spec.prefix[0], key.0]), (0, 2));
+        let mut budget = Budget::default();
+        let before = budget.work;
+        assert!(
+            count_keys(&ctx, &spec, &[key], &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        assert!(budget.work == before);
+        assert!(budget.pins.iter().all(Option::is_none));
+        assert!((0..2).all(|b| !ctx.snap.cache.has_cols(base, b, 1 << 1)));
+    }
+
+    #[test]
+    fn the_row_preflight_adds_up_the_pending_rows_of_every_key() {
+        let (store, spec, _) = hot(1);
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:x> <urn:p> <urn:a>, <urn:b> . <urn:y> <urn:p> <urn:a>, <urn:b> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        assert!(!ctx.snap.delta.is_empty());
+        let keys = ["urn:a", "urn:b"].map(|n| ctx.snap.lookup_iri(n).unwrap());
+        let mut budget = Budget::default();
+        budget.work.rows = 3;
+        let before = budget.work;
+        assert!(
+            count_keys(&ctx, &spec, &keys, &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        assert!(budget.work == before);
+        budget.work.rows = 4;
+        assert_eq!(
+            count_keys(&ctx, &spec, &keys, &mut budget)
+                .unwrap()
+                .unwrap(),
+            [2, 2]
+        );
+        assert_eq!(budget.work.rows, 0);
+    }
+
+    #[test]
+    fn cancellation_mid_sample_stops_the_read_and_keeps_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (store, spec, key) = hot(4000);
+
+        // a cancellation between two checks stops the sample at the next one
+        let ctx = Ctx::new(store.snapshot());
+        let mut budget = Budget::default();
+        let prefix = [spec.prefix[0], key.0];
+        let scan = PrefixScan::plan(&ctx, &spec, &prefix, &mut budget.work, None).unwrap();
+        let mut seen = 0;
+        let stopped = scan.visit(&ctx, &spec, &mut budget, |_| {
+            seen += 1;
+            if seen == 300 {
+                ctx.cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert!(matches!(stopped, Err(Error::Cancelled)));
+        assert!((300..=300 + 256).contains(&seen), "{seen}");
+
+        // Cancel the preparation of a group at each of its checks in turn. None of them
+        // may leave a probe map, a charge or a cached count behind.
+        let mut values = Table::new(vec![0]);
+        values.push_row(&[key]);
+        let leaves = [
+            vec![Node::leaf(
+                Kind::Values(values),
+                vec![0],
+                1.0,
+                String::new(),
+            )],
+            vec![Node::leaf(
+                Kind::Scan(spec),
+                vec![0, 1],
+                4000.0,
+                String::new(),
+            )],
+        ];
+        for n in 0.. {
+            let mut ctx = Ctx::new(store.snapshot());
+            let checks = AtomicUsize::new(0);
+            ctx.cancellation = Some(crate::task::Cancellation::from_check(move || {
+                checks.fetch_add(1, Ordering::Relaxed) >= n
+            }));
+            let before = ctx.live_bytes();
+            match prepare(&ctx, &leaves) {
+                Err(e) => {
+                    assert!(matches!(e, Error::Cancelled), "check {n}: {e}");
+                    assert!(ctx.probes.lock().is_none(), "check {n}");
+                    assert_eq!(ctx.live_bytes(), before, "check {n}");
+                }
+                Ok(group) => {
+                    assert!(group.is_some());
+                    assert!(ctx.probes.lock().as_ref().unwrap().contains_key(&0));
+                    // the 4000 rows alone take 15 checks
+                    assert!(n > 15, "{n}");
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

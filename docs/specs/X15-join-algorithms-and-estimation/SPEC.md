@@ -133,8 +133,12 @@ probe signatures no longer allocate temporary column lists per lookup.
 Key probes share two general reads and eight single-column reads inside
 unfiltered prefixes per group. They admit up to 512 block visits and 16,384
 inspected rows. Before reading a target, the planner checks all sampled keys
-against the remaining block budget using index metadata. A target that needs
-too many blocks leaves the budget intact. A group pins admitted columns for
+against the remaining block budget using index metadata. A filtered target is also
+checked against the row budget, from the rows of the blocks that lie wholly within
+its keys' ranges and the pending inserts and deletions of those ranges. A target that
+needs too many blocks or rows leaves the budget intact, so later variables can still be
+probed. The rows of a block that straddles a range are not known in advance, and a count
+that runs out of rows there still spends the budget. A group pins admitted columns for
 reuse, requiring up to roughly 2 MiB of temporary key-column pin memory across
 the eight single-column interior reads during probe preparation. A single-graph
 base can use prefix counts with a pending delta, checking
