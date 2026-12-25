@@ -5735,6 +5735,7 @@ dependencies = [
  "sparkles-backup",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-cypher",
  "sparkles-fmt",
  "sparkles-graphql",
  "sparkles-incremental",

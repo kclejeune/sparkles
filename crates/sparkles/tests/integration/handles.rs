@@ -760,6 +760,80 @@ fn sparkles_reasoner_options() -> sparkles::reasoning::reasoner::diagnostics::Di
     }
 }
 
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_settings_and_queries() {
+    use sparkles::handles::cypher::{CypherError, Options, Settings};
+    use sparkles::history::At;
+    let (dir, ds) = persistent();
+    ds.update(
+        "INSERT DATA { <http://ex.org/a> a <http://ex.org/Person> ; <http://ex.org/name> \"Ann\" }",
+    )
+    .unwrap();
+    let commit = ds.head_commit().seq;
+    let cypher = ds.cypher();
+    assert_eq!(*cypher.settings(), Settings::default());
+    let settings = Settings {
+        namespace: Some("http://ex.org/".into()),
+        ..Default::default()
+    };
+    cypher.set_settings(settings.clone()).unwrap();
+    assert_eq!(*ds.cypher().settings(), settings);
+    assert!(walk(dir.path()).iter().any(|p| p.ends_with("cypher.json")));
+    assert_eq!(ds.head_commit().seq, commit);
+
+    let parameters = serde_json::json!({ "name": "Ann" });
+    let parameters = parameters.as_object().unwrap();
+    let q = "MATCH (p:Person {name: $name}) RETURN p.name AS name";
+    let answer = cypher.query(q, parameters, &Options::default()).unwrap();
+    assert_eq!(answer.fields(), ["name"]);
+    assert_eq!(answer.len(), 1);
+
+    ds.update("DELETE WHERE { <http://ex.org/a> ?p ?o }")
+        .unwrap();
+    assert_eq!(
+        cypher
+            .query(q, parameters, &Options::default())
+            .unwrap()
+            .len(),
+        0
+    );
+    let past = cypher
+        .prepare(
+            q,
+            parameters,
+            Some(&At::Commit(commit)),
+            &Options::default(),
+        )
+        .unwrap()
+        .run(false)
+        .unwrap();
+    assert_eq!(past.len(), 1);
+    let refused = cypher.query(
+        "MATCH (n) DELETE n",
+        &Default::default(),
+        &Options::default(),
+    );
+    assert!(
+        matches!(refused, Err(CypherError::Query(d)) if d.code.as_str() == "cypher-unsupported")
+    );
+}
+
+/// Every file below `dir`.
+#[cfg(feature = "cypher")]
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
 #[cfg(feature = "graphql")]
 #[test]
 fn graphql_drafts_installs_and_runs() {

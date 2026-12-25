@@ -1,5 +1,5 @@
 //! The handles of a [`Dataset`]: small objects for snapshots, history, indexes,
-//! settings, schema, stored queries, reasoning, validation, GraphQL, backups and the
+//! settings, schema, stored queries, reasoning, validation, GraphQL, Cypher, backups and the
 //! OWL 2 ontology.
 //!
 //! Each handle holds a clone of the dataset, which is an `Arc`, so handles are `Clone`,
@@ -26,6 +26,8 @@
 pub mod algorithms;
 #[cfg(feature = "backup")]
 pub mod backups;
+#[cfg(feature = "cypher")]
+pub mod cypher;
 pub mod graph;
 #[cfg(feature = "graphql")]
 pub mod graphql;
@@ -44,6 +46,8 @@ pub mod views;
 pub use algorithms::{Algorithms, Projections};
 #[cfg(feature = "backup")]
 pub use backups::Backups;
+#[cfg(feature = "cypher")]
+pub use cypher::Cypher;
 pub use graph::Graph;
 #[cfg(feature = "graphql")]
 pub use graphql::GraphQl;
@@ -123,6 +127,12 @@ impl Dataset {
     #[cfg(feature = "graphql")]
     pub fn graphql(&self) -> GraphQl {
         GraphQl { ds: self.clone() }
+    }
+
+    /// Read-only openCypher queries and their settings.
+    #[cfg(feature = "cypher")]
+    pub fn cypher(&self) -> Cypher {
+        Cypher { ds: self.clone() }
     }
 
     /// The dataset's backups in `repo`.

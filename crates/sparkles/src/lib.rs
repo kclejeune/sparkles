@@ -71,6 +71,8 @@ pub use dataset::{
 pub use error_class::{ErrorCategory, ErrorExt};
 #[cfg(feature = "backup")]
 pub use handles::Backups;
+#[cfg(feature = "cypher")]
+pub use handles::Cypher;
 #[cfg(feature = "graphql")]
 pub use handles::GraphQl;
 #[cfg(feature = "ontology")]

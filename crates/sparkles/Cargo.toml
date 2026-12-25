@@ -46,6 +46,7 @@ smallvec = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
 sparkles-graphql = { workspace = true, optional = true }
+sparkles-cypher = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true }
 # the runtime that the blocking backup calls run on (feature `backup`)
@@ -115,6 +116,8 @@ shacl = ["dep:sparkles-shacl"]
 shex = ["dep:sparkles-shex"]
 # the GraphQL configuration of a dataset
 graphql = ["dep:sparkles-graphql"]
+# read-only openCypher queries and the Cypher settings of a dataset
+cypher = ["dep:sparkles-cypher"]
 # backup repositories: `ds.backups(&repo)` and `sparkles::backup` (file systems and S3,
 # the backup crate's defaults)
 backup = ["dep:sparkles-backup", "dep:tokio", "dep:toml", "dep:zeroize"]
@@ -142,6 +145,7 @@ full = [
     "backup",
     "backup-s3",
     "graphql",
+    "cypher",
     "fmt",
     "mapping-sqlite",
     "mapping-parquet",

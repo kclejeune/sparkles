@@ -50,6 +50,9 @@ def _resolve(tree: ast.Module, name: str) -> None:
 
 # Keys whose Python binding is deliberately deferred.
 DEFERRED = {
+    "cypher.query",
+    "cypher.set_settings",
+    "cypher.settings",
     "store.export_archive",
     "settings.service_cache.reset",
     "settings.service_cache.set",

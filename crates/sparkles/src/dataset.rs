@@ -70,6 +70,7 @@ pub const ORIGIN_FILE: &str = "origin.json";
 /// Opening a dataset sets up what its directory configures, as the server does: the
 /// write guard of `validation.json`, RDFS on read from `rdfs.json`, the stored queries
 /// of `queries.json`, the GraphQL configuration of `graphql.json` (feature `graphql`),
+/// the Cypher settings of `cypher.json` (feature `cypher`),
 /// the reasoning record of `reasoning.json` and the clone origin of `origin.json`.
 #[derive(Clone)]
 pub struct Dataset {
@@ -267,6 +268,12 @@ pub struct DatasetState {
     /// the GraphQL configuration (`graphql.json`)
     #[cfg(feature = "graphql")]
     pub graphql: sparkles_graphql::Catalog,
+    /// the Cypher settings (`cypher.json`)
+    #[cfg(feature = "cypher")]
+    pub(crate) cypher: sparkles_cypher::Catalog,
+    /// the classes and predicates of the views that Cypher queries read last
+    #[cfg(feature = "cypher")]
+    pub(crate) cypher_facts: sparkles_cypher::FactsCache,
     /// the record of the last materialization (`reasoning.json`)
     reasoning: RwLock<Arc<RecordedReasoning>>,
     // The RDF writer must never wait for record persistence or the import
@@ -910,6 +917,15 @@ impl Dataset {
                 shown()
             );
         }
+        #[cfg(feature = "cypher")]
+        let cypher = sparkles_cypher::Catalog::open_or_broken(store.root());
+        #[cfg(feature = "cypher")]
+        if let Some(e) = cypher.broken() {
+            tracing::error!(
+                "Cypher settings of {}: {e}; the defaults apply, and they cannot be changed until the file is fixed",
+                shown()
+            );
+        }
         let origin = match store.root() {
             Some(root) => read_origin(&root.join(ORIGIN_FILE)),
             None => opts.origin,
@@ -959,6 +975,10 @@ impl Dataset {
             algo,
             #[cfg(feature = "graphql")]
             graphql,
+            #[cfg(feature = "cypher")]
+            cypher,
+            #[cfg(feature = "cypher")]
+            cypher_facts: Default::default(),
             #[cfg(feature = "reasoning")]
             published_reasoning: Mutex::new(Arc::downgrade(&reasoning)),
             reasoning: RwLock::new(reasoning),
