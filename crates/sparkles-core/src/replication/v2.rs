@@ -367,8 +367,51 @@ pub struct MergedFrom {
     pub flags: u8,
 }
 
+/// What a commit's configuration reference names. The reference is a neutral slot: its kind
+/// says how to resolve the digest, so another commit-bound meaning reuses the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigurationKind {
+    /// A generation of the dataset's configuration history.
+    Generation,
+}
+
+impl ConfigurationKind {
+    /// The kind's byte in a payload, and its value in the commit flags of WAL version 4.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Generation => 0,
+        }
+    }
+
+    /// The kind with `code`. An unknown kind is refused, because a reader that cannot
+    /// resolve it cannot say what the commit means.
+    pub fn from_code(code: u8) -> Result<ConfigurationKind> {
+        match code {
+            0 => Ok(Self::Generation),
+            _ => Err(Error::Unsupported(format!(
+                "configuration reference kind {code} is unknown to Sparkles {}",
+                crate::formats::SPARKLES_VERSION
+            ))),
+        }
+    }
+}
+
+/// The configuration that a commit's data is interpreted under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigurationRef {
+    pub kind: ConfigurationKind,
+    pub digest: Hash,
+}
+
 /// Tag 1: a commit of one member. The quads travel beside the event, which binds their
 /// digest, so a streamed bulk commit and a generation copy are the same record.
+///
+/// The record hash covers every quad that the commit inserts or deletes, whatever wrote it.
+/// The quads of a [`CommitKind::Reason`] commit are therefore covered while inference is
+/// stored in a graph of the dataset. Derived facts stored outside the commit's quads, as in
+/// the derived layer, make no change here and are not covered. A later format that binds
+/// them to a commit does so by an explicit reference, never through `changes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataCommit {
     pub branch_id: Uuid,
@@ -381,11 +424,13 @@ pub struct DataCommit {
     pub merged_from: Option<MergedFrom>,
     /// The blank nodes that the commit renamed, sorted by their former label number.
     pub bnode_map: Option<BTreeMap<u64, u64>>,
-    /// The configuration generation that the commit is bound to.
-    pub configuration: Option<Hash>,
+    /// The configuration that the commit is bound to. The record hash covers it, so a
+    /// follower verifies how to interpret the data as well as the data.
+    pub configuration: Option<ConfigurationRef>,
     /// The coupled control payload.
     pub control: Option<Vec<u8>>,
-    /// [`compute_changes_hash`] of the commit's net changes.
+    /// [`compute_changes_hash`] of the commit's net changes. It is not optional: a bulk
+    /// commit has one too, whether its quads are streamed or its generation is copied.
     pub changes: Hash,
 }
 
@@ -587,7 +632,10 @@ impl EventV2 {
                         e.u64(*to);
                     }
                 });
-                e.option(c.configuration.as_ref(), |e, h| e.raw(h));
+                e.option(c.configuration.as_ref(), |e, r| {
+                    e.u8(r.kind.code());
+                    e.raw(&r.digest);
+                });
                 e.option(c.control.as_ref(), |e, b| e.bytes(b));
                 e.raw(&c.changes);
             }
@@ -830,7 +878,12 @@ fn decode_data(d: &mut Dec) -> Result<DataCommit> {
         bnode_map: d
             .option(|d| d.sorted(|d| Ok((d.u64()?, d.u64()?)), |e| &e.0))?
             .map(|v| v.into_iter().collect()),
-        configuration: d.option(Dec::hash)?,
+        configuration: d.option(|d| {
+            Ok(ConfigurationRef {
+                kind: ConfigurationKind::from_code(d.u8()?)?,
+                digest: d.hash()?,
+            })
+        })?,
         control: d.option(Dec::bytes)?,
         changes: d.hash()?,
     })

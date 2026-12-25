@@ -16,7 +16,7 @@
 
 use crate::commit;
 use crate::error::{Error, Result};
-use crate::replication::v2::RecordStamp;
+use crate::replication::v2::{ConfigurationKind, RecordStamp};
 use crate::store::{WAL_COMMIT, WAL_REC};
 use uuid::Uuid;
 
@@ -24,12 +24,21 @@ use uuid::Uuid;
 pub const POSITION: u8 = 6;
 /// The record with a transaction's record hash.
 pub const HASH: u8 = 7;
+/// Reserved for a signature over the transaction's record hash. Version 4 refuses it, so a
+/// release that writes one raises the version and no reader can overlook it.
+pub const RESERVED_SIGNATURE: u8 = 8;
+/// Reserved for a reference to derived facts that the commit binds and that are stored
+/// outside its quads. Version 4 refuses it, as it does [`RESERVED_SIGNATURE`].
+pub const RESERVED_DERIVED_TIER: u8 = 9;
 /// The bytes that a stamp adds to a transaction.
 pub const STAMP_BYTES: usize = 2 * WAL_REC;
 /// The commit flag, in version 4 only, for a commit that may have changed the default
 /// graph. The quads of a replicated commit are its net changes, which cannot always
 /// reproduce what the original writer recorded.
 pub const FLAG_DEFAULT_GRAPH: u8 = 0x10;
+/// The commit flags, in version 4 only, with the kind of the configuration reference (see
+/// [`ConfigurationKind`]). The reference's own record holds nothing but the digest.
+pub const CONFIGURATION_KIND: u8 = 0x60;
 
 fn damaged(what: &str) -> Error {
     Error::Corrupt(format!("invalid sealed WAL family stamp: {what}"))
@@ -82,6 +91,19 @@ pub fn split(data: &[u8], flags: u8) -> Result<(&[u8], RecordStamp)> {
         record_hash: hash[1..].try_into().expect("a digest"),
     };
     stamp.check()?;
+    if let Some(r) = rest
+        .as_chunks::<WAL_REC>()
+        .0
+        .iter()
+        .find(|r| matches!(r[0], RESERVED_SIGNATURE | RESERVED_DERIVED_TIER))
+    {
+        return Err(damaged(&format!("the reserved record tag {}", r[0])));
+    }
+    let kind = (flags & CONFIGURATION_KIND) >> CONFIGURATION_KIND.trailing_zeros();
+    if flags & commit::WAL_FLAG_CONFIGURATION == 0 && kind != 0 {
+        return Err(damaged("a configuration kind without its reference"));
+    }
+    ConfigurationKind::from_code(kind)?;
     // Quads, control chunks and the configuration reference keep the version 3 rules, and
     // so do the flags that describe them.
     crate::store::wal::configuration_records(
@@ -272,6 +294,27 @@ mod tests {
         }
     }
 
+    /// The reference's record keeps its digest, and the flags name how to resolve it.
+    #[test]
+    fn an_unknown_configuration_kind_is_refused() {
+        let v3 = plain(1, false);
+        let mut records = v3.as_chunks::<WAL_REC>().0.to_vec();
+        let at = records.len() - 1;
+        let mut reference = [0xcc; WAL_REC];
+        reference[0] = crate::store::WAL_CONFIGURATION;
+        records[at][27] |= commit::WAL_FLAG_CONFIGURATION;
+        records.insert(at, reference);
+        let mut v4 = PreparedTransaction::new(records.concat(), false)
+            .unwrap()
+            .seal(&stamp())
+            .unwrap();
+        assert!(open(&v4).unwrap().is_some());
+        let flags = v4.len() - WAL_REC + 27;
+        v4[flags] |= 0x20;
+        reseal(&mut v4);
+        assert!(matches!(open(&v4), Err(Error::Unsupported(_))));
+    }
+
     #[test]
     fn sealed_transactions_with_a_bad_stamp_are_corrupt() {
         let v3 = plain(2, true);
@@ -318,6 +361,12 @@ mod tests {
             commit::WAL_FLAG_CONFIGURATION,
         ] {
             edit(&|r| r[n - 1][27] ^= flag);
+        }
+        // the tags reserved for a signature and a derived-tier reference
+        for tag in [RESERVED_SIGNATURE, RESERVED_DERIVED_TIER] {
+            for at in [0, n - 3, n - 1] {
+                edit(&|r| r.insert(at, [tag; WAL_REC]));
+            }
         }
         // a transaction of an earlier version
         let mut txn = v3;

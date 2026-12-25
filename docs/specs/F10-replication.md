@@ -3355,11 +3355,26 @@ identifier, transfer mode or JSON serialization order.
 
 | Tag | Event | Payload |
 |---|---|---|
-| 1 | `data-commit` | The branch, the parent sequence, the format 1 commit metadata in its order, the default-graph flag, the optional merge source, blank-node map, configuration and control payload, and the digest of the net changes. |
+| 1 | `data-commit` | The branch, the parent sequence, the format 1 commit metadata in its order, the default-graph flag, the optional merge source, blank-node map, configuration reference and control payload, and the digest of the net changes. |
 | 2 | `settings-update` | The previous and new tags, the exact bytes or deletion of each changed file, the changed prefixes, and the optional managed and evidence references. |
 | 3 | `branch-lifecycle` | The branch, ordinal, name, operation, fork, upstream and complete logical policy. |
 | 4 | `control-only` | The control sequence, the commit it follows, and the control frame. |
 | 5 | `term-start` | The previous dataset, the fork position and hash, the decision digest, and the new identity map with its digest. |
+
+The configuration reference is a kind byte and a digest, and the record hash covers both.
+A follower therefore verifies how to interpret the data as well as the data. Kind 0 names a
+generation of the configuration history. Another commit-bound meaning takes another kind in
+the same slot, and a reader refuses a kind that it does not know.
+
+The digest of the net changes is required in every data commit, bulk commits included, so
+the chain has no hole at a bulk commit. A record without quads cannot prove its digest, so a
+follower that copies a bulk commit computes the digest from the copy before it installs it.
+The digest covers every quad that the commit inserts or
+deletes, whatever wrote it. The inferred quads of a `reason` commit are covered while
+inference is stored in a graph of the dataset. Derived facts stored outside the commit's
+quads, such as [F16](F16-materialization-at-scale.md)'s derived layer, are not covered.
+Moving inference out of the graph changes the content of later commits and no earlier hash.
+A later format that binds derived facts to a commit uses an explicit reference.
 
 `streamId` never changes. `datasetId` and `branchId` are the public IDs at the record's
 position. `lineage` is the digest of the public identity map, which holds the predecessor
@@ -3391,7 +3406,7 @@ tag and the evidence of the last term.
 | File | Version | Content |
 |---|---|---|
 | `dataset.json` | Reader 22 | An ordered root also has the marker `familyOrdering: 1`, because a reader level alone enables nothing. |
-| `wal.log` | 4 | A version 3 transaction with two more records before the commit record. The first has tag 6, `streamPos`, `fencingEpoch` and `clusterIncarnation`. The second has tag 7 and the record hash. Commit flag `0x10` keeps the default-graph hint. The two records add 66 bytes to each transaction. |
+| `wal.log` | 4 | A version 3 transaction with two more records before the commit record. The first has tag 6, `streamPos`, `fencingEpoch` and `clusterIncarnation`. The second has tag 7 and the record hash. Commit flag `0x10` keeps the default-graph hint, and flags `0x60` hold the kind of the configuration reference. Tags 8 and 9 are reserved for a signature and a derived-tier reference and must be absent. The two records add 66 bytes to each transaction. |
 | `family.log` | 1 | A 32-byte header with the magic `89 53 50 4b 46 41 4d 0a`, the version, the stream ID and a checksum. Each frame is a `u32` body length, a frame version, a kind, a payload and a CRC-32 over all of them. The first frame is a checkpoint and the others are format 2 events. A body is at most 64 MiB. |
 | `gen-*/commit.json` | 3 | The family base: the stream, the originating IDs, the lineage, the position and hash, the anchor kind and the last term. |
 | `replication.json` | 3 | The ordered cursor and lineage beside the existing role, holds and intents. |

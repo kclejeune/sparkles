@@ -60,7 +60,10 @@ fn data(seq: u64) -> DataCommit {
             flags: 2,
         }),
         bnode_map: Some(BTreeMap::from([(3, 7)])),
-        configuration: Some([0xcc; 32]),
+        configuration: Some(ConfigurationRef {
+            kind: ConfigurationKind::Generation,
+            digest: [0xcc; 32],
+        }),
         control: Some(b"ctl".to_vec()),
         changes: compute_changes_hash(&quads()),
     }
@@ -174,18 +177,18 @@ fn wire(envs: &[EnvelopeV2], binary: bool) -> Vec<u8> {
 fn v2_golden_events() {
     let (envs, cut) = golden();
     let payloads = [
-        "6c51dad75e6c0c9b7aa6e4e45d7abcf05b6188eea836849c7ff64cd7b66a3f03",
+        "12d7fc1e6020ef8bec8832dbed85e662bfcdfb3492628b17029c265f80c8a617",
         "98a811c1f1d50d25dae88c5be1d90294114422d517de08b7c19d08b4bb52e0a3",
-        "74140629450c4ce27c1b9dc8428dd33aadd693221f6fae420f07600db51f1b17",
+        "9a58c7ee8a96066512fe7822cc6f7d27df37dcd372ffe550709d499dccbc691d",
         "8410f2aa508dd453d108b9e911ce69d6caa92cdbce5b28862dda24f837d9f127",
-        "038c6073a861f6cc43d76553f96765bb8373dbe2d2d48fe536df5edfb61e9c95",
+        "2a70e0ff555a69dd0dabff9e37c7142614045b2b542a8a7a4cfd4318edc9c5cc",
     ];
     let hashes = [
-        "4891f3338375ac0f4bbf828774f0221024e74d092c42c739411122305136a413",
-        "a079a4c471e1a6a7f3180ae2e3981ddba41124208ef6c5badaf75098aadf3c77",
-        "532d19dc1add3cfad5a91fcd1a0d62f54ed16cda82230a46f41386c534f6a021",
-        "19c2e04cb3a697e69a0f15bb4d4c62297024b7984b5b1dd2f704b71770847455",
-        "dfd4c645d595241b8487ef8feb07a613d06c1640039016288d5056b9d99dd8ef",
+        "cdf73da02af646ae940fee7b874b02937f3e8d258a6ec81456ed05ab1be002c9",
+        "9841fb711a2d776be932d568a8cf7e76ce925b09ccb5a28f106648965ed559b4",
+        "14695f27d1472545530099b1b00fc37af9fd5c51405d8c049f80b832798b0efd",
+        "71344c2b61b1b1a65b0cf73bf8347e5cd45471655e925bcfc338ccd2458c62ef",
+        "64c96635a91c523f9720fcdfc4646cbd010af0156b4cbdcd4dbe382946eaf178",
     ];
     for ((env, payload), hash) in envs.iter().zip(payloads).zip(hashes) {
         let bytes = env.event.payload().unwrap();
@@ -203,7 +206,7 @@ fn v2_golden_events() {
     let bytes = cut.encode().unwrap();
     assert_eq!(
         hex_encode(&payload_digest(&bytes)),
-        "0f53ce923a436162e8a15843da17db9d9bef71f922ee44e89d78eb84438eba22"
+        "21adc502834bb52cc67d58a08b6d261d2f64029060cd53257beec15b1b7d8189"
     );
     assert_eq!(StreamCut::decode(&bytes).unwrap(), cut);
 }
@@ -251,10 +254,10 @@ fn text_wire_is_frozen() {
          H datasetId \"{}\" .\n\
          H lineage \"{}\" .\n\
          H streamPos \"2\"^^<{int}> .\n\
-         H parentRecordHash \"4891f3338375ac0f4bbf828774f0221024e74d092c42c739411122305136a413\" .\n\
+         H parentRecordHash \"cdf73da02af646ae940fee7b874b02937f3e8d258a6ec81456ed05ab1be002c9\" .\n\
          H clusterIncarnation \"00000000-0000-0000-0000-000000000000\" .\n\
          H fencingEpoch \"0\"^^<{int}> .\n\
-         H recordHash \"a079a4c471e1a6a7f3180ae2e3981ddba41124208ef6c5badaf75098aadf3c77\" .\n\
+         H recordHash \"9841fb711a2d776be932d568a8cf7e76ce925b09ccb5a28f106648965ed559b4\" .\n\
          H variant \"settings-update\" .\n\
          H payload \"{}\" .\n\
          Z .\n",
@@ -269,7 +272,7 @@ fn text_wire_is_frozen() {
     );
     assert_eq!(
         hex_encode(&payload_digest(&wire(&envs, true))),
-        "BINARY_GOLDEN"
+        "25bce7db2655d57112cbe95311830d6d8507233c8e7684c3a1d7848224ac6e59"
     );
 }
 
@@ -306,7 +309,7 @@ fn wire_headers_are_strict() {
     refused(text.replace("settings-update", "settings-change"));
     refused(text.replace("settings-update", "control-only"));
     refused(text.replace("replicationFormat \"2\"", "replicationFormat \"3\""));
-    refused(text.replace("recordHash \"a0", "recordHash \"A0"));
+    refused(text.replace("9841fb", "9841FB"));
     refused(text.replace("fencingEpoch \"0\"", "fencingEpoch \"1\""));
 }
 
@@ -323,7 +326,7 @@ fn the_hash_covers_every_field() {
     };
     let base = data(1);
     let mut seen = BTreeSet::from([hash(&base)]);
-    let edits: [fn(&mut DataCommit); 20] = [
+    let edits: [fn(&mut DataCommit); 21] = [
         |c| c.branch_id = id(7),
         |c| c.commit.seq = 2,
         |c| c.commit.timestamp_ms += 1,
@@ -342,6 +345,7 @@ fn the_hash_covers_every_field() {
         |c| c.merged_from = None,
         |c| c.bnode_map = None,
         |c| c.configuration = None,
+        |c| c.configuration.as_mut().unwrap().digest[0] ^= 1,
         |c| c.control = None,
         |c| c.changes[0] ^= 1,
     ];
@@ -522,4 +526,19 @@ fn terms_chain_and_only_advance() {
         assert!(fenced(&t5, 0xd4, incarnation, epoch).is_err());
     }
     fenced(&t5, 0xd4, 0xaa, 6).unwrap();
+}
+
+/// The kind of a configuration reference is part of the payload, and an unknown one is
+/// refused rather than resolved as a configuration generation.
+#[test]
+fn a_configuration_reference_names_its_kind() {
+    let bytes = EventV2::DataCommit(data(1)).payload().unwrap();
+    let digest = bytes.windows(32).position(|w| w == [0xcc; 32]).unwrap();
+    assert_eq!(bytes[digest - 2..digest], [1, 0]);
+    let mut other = bytes;
+    other[digest - 1] = 1;
+    assert!(matches!(
+        EventV2::from_payload(1, &other),
+        Err(Error::Unsupported(_))
+    ));
 }
