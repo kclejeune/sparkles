@@ -478,6 +478,8 @@ impl Lending {
 /// runs the closures given to [`run`](Self::run) in order until [`commit`](Self::commit)
 /// or [`abort`](Self::abort). Dropping the worker aborts the transaction.
 pub struct TxnWorker {
+    /// the dataset whose callbacks may not wait for this worker
+    dataset: uuid::Uuid,
     jobs: Option<Sender<Msg>>,
     base: u64,
     finished: parking_lot::Mutex<Receiver<()>>,
@@ -517,6 +519,10 @@ impl TxnWorker {
         opts: crate::guard::WriteOptions,
         caller: std::thread::ThreadId,
     ) -> Result<Option<TxnWorker>> {
+        // The worker's thread knows nothing of a query callback on this one, whose own
+        // query may hold the lock that the worker would wait for.
+        let dataset = ds.store().owner_dataset_id();
+        sparkles_core::sparql::extensions::check_dispatch(dataset)?;
         if let Some(c) = expect_commit
             && ds.snapshot().commit != c
         {
@@ -567,6 +573,7 @@ impl TxnWorker {
         }
         match admission {
             Ok(Ok(Some(base))) => Ok(Some(TxnWorker {
+                dataset,
                 jobs: Some(jobs_tx),
                 base,
                 finished: parking_lot::Mutex::new(finished),
@@ -598,6 +605,7 @@ impl TxnWorker {
     }
 
     fn send(&self, job: Job) -> Result<()> {
+        sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
         let jobs = self.jobs.as_ref().ok_or_else(ended)?;
         // counted before it is sent, so that `try_here` cannot overtake it
         self.lending.pending.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1114,6 +1122,55 @@ mod tests {
         assert!(ds.branch_info("child").unwrap().note.is_none());
         assert_eq!(ds.branch_info("peer").unwrap().note.as_deref(), Some("ok"));
         ds.delete_branch_with("peer", &Default::default()).unwrap();
+    }
+
+    /// A callback that starts a write on its query's dataset, or uses the transaction that
+    /// runs its query, would wait for a lock or a thread that its own query holds.
+    #[test]
+    fn a_query_callback_cannot_wait_for_a_worker_of_its_dataset() {
+        use crate::sparql::QueryOptions;
+        use crate::sparql::extensions::{ExtensionRegistry, ScalarContext, ScalarDescriptor};
+        use oxrdf::Term;
+
+        let ds = data();
+        let shared: Arc<parking_lot::Mutex<Option<Arc<TxnWorker>>>> = Default::default();
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = ExtensionRegistry::builder();
+        let (target, open, count) = (ds.clone(), shared.clone(), refused.clone());
+        registry
+            .register_scalar(
+                ScalarDescriptor::new(
+                    "urn:test:write",
+                    1..=1,
+                    move |_: &ScalarContext<'_>, args: &[Term]| {
+                        // Hiding the refusal does not hide it from the query.
+                        let begun = TxnWorker::begin(&target, None);
+                        let ran = open.lock().as_ref().map(|w| w.run(|_| Ok(())));
+                        if begun.is_err() && ran.is_none_or(|r| r.is_err()) {
+                            count.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        Ok(args[0].clone())
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let opts = QueryOptions {
+            extensions: Some(registry.build()),
+            ..ds.query_options()
+        };
+        let text = "SELECT (<urn:test:write>(1) AS ?y) {}";
+        assert!(ds.query_with(text, &opts).is_err());
+        assert_eq!(refused.load(AtomicOrdering::Relaxed), 1);
+        let worker = Arc::new(TxnWorker::begin(&ds, None).unwrap().unwrap());
+        *shared.lock() = Some(worker.clone());
+        let failed = worker.run(move |tx| Ok(tx.query_with(text, &opts).is_err()));
+        assert!(failed.unwrap());
+        assert_eq!(refused.load(AtomicOrdering::Relaxed), 2);
+        shared.lock().take();
+        drop(worker);
+        // The lock is free again for a caller that is not in a callback.
+        TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
     }
 
     #[test]
