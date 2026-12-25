@@ -15,9 +15,9 @@ use sparkles::read_receipt::{
     ReasoningFreshness,
 };
 use sparkles::reasoning::ReasoningRecord;
-use sparkles::sparql::evidence::{Sources, holds_inferences, sources};
+use sparkles::sparql::CursorStats;
+use sparkles::sparql::evidence::{Reading, Sources, holds_inferences, sources};
 use sparkles::sparql::reasoning::{Applied, EmptyRun, Materialization, ReadWarning};
-use sparkles::sparql::{CursorStats, QueryExecution};
 use sparkles::store::{INFERRED_GRAPH, Snapshot};
 
 /// The receipt of an answer whose format has no member for it, as JSON in ASCII.
@@ -37,12 +37,13 @@ pub(super) fn revision(ds: &Dataset, opts: &QueryOptions) -> Option<u64> {
     (!opts.default_graph_extra.is_empty()).then(|| ds.dataset.query_config_revision())
 }
 
-/// An opened query, of which the headers and the receipt tell the same.
+/// An opened query, of which the headers and the receipt tell the same. The export of a
+/// projection is the query that it was planned with.
 pub(super) struct Read<'a> {
     pub ds: &'a Dataset,
     pub query: &'a str,
     pub opts: &'a QueryOptions,
-    pub execution: &'a QueryExecution,
+    pub execution: Reading<'a>,
     pub commit: u64,
     pub historical: bool,
     pub applied: Option<&'a Applied>,

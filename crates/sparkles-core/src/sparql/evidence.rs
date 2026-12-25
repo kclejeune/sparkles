@@ -2,7 +2,8 @@
 //! read receipt names (spec C35 §2.1). The algebra decides, so the answer is known before
 //! the query runs, and a source that no row reaches still counts.
 
-use super::ctx::UNION_GRAPH_IRI;
+use super::ctx::{Ctx, UNION_GRAPH_IRI};
+use super::reasoning::{EmptyRun, ReadWarning};
 use super::walk::{Algebra, Visit, visit_algebra_controlled};
 use super::{ParsedQuery, QueryOptions};
 use crate::INFERRED_GRAPH;
@@ -112,6 +113,42 @@ pub fn holds_inferences(snap: &Snapshot) -> Result<bool> {
         Ok(!any)
     })?;
     Ok(any)
+}
+
+/// What the caller of an opened read sees of the materialized inferences. The read is a
+/// query or the export of a projection.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Reading<'a>(pub(super) &'a Ctx);
+
+impl Reading<'_> {
+    /// The warning selected with the materialization that the read decided on.
+    pub fn read_warning(&self) -> Option<ReadWarning> {
+        self.0.read_warning
+    }
+
+    /// Set when the reasoner's decision was about a materialization whose run inferred
+    /// nothing. The read keeps this as it keeps [`read_warning`](Self::read_warning).
+    pub fn read_empty_run(&self) -> Option<EmptyRun> {
+        self.0.read_empty_run
+    }
+
+    /// Whether the caller may read the graph of materialized inferences. The policy of the
+    /// read decides, whose guards are bound to the snapshot it reads.
+    pub fn may_read_inferences(&self) -> bool {
+        let policy = self.0.graphs.as_ref();
+        policy.is_none_or(|a| a.read.allows_named_iri(INFERRED_GRAPH))
+    }
+
+    /// Whether the materialized inferences that the caller sees have a quad. The policy
+    /// decides on the graph, and the snapshot lacks the quads that the caller's
+    /// protections hide.
+    pub fn holds_inferences(&self) -> Result<bool> {
+        if !self.may_read_inferences() {
+            return Ok(false);
+        }
+        holds_inferences(&self.0.snap)
+    }
 }
 
 /// Whether the engine answers a `SERVICE` of this name itself, from the dataset's commit.
@@ -293,8 +330,9 @@ mod tests {
                     super::super::ExecutionMode::Auto,
                 )
                 .unwrap();
-                assert_eq!(execution.may_read_inferences(), seen, "{query}");
-                assert_eq!(execution.holds_inferences().unwrap(), seen, "{query}");
+                let reading = execution.reading();
+                assert_eq!(reading.may_read_inferences(), seen, "{query}");
+                assert_eq!(reading.holds_inferences().unwrap(), seen, "{query}");
             }
         }
     }

@@ -176,6 +176,8 @@ pub struct ProjectionExport {
     ctx: Arc<Ctx>,
     id: Uuid,
     info: ExportInfo,
+    /// the query that the projection was planned with
+    query: String,
 }
 
 impl ProjectionExport {
@@ -261,6 +263,7 @@ impl ProjectionExport {
             ctx,
             id,
             info,
+            query: text,
         })
     }
 
@@ -273,10 +276,16 @@ impl ProjectionExport {
         self.ctx.reasoning.clone()
     }
 
-    /// The warning about the materialized inferences that the projection read.
+    /// What the caller sees of the materialized inferences.
     #[doc(hidden)]
-    pub fn read_warning(&self) -> Option<super::reasoning::ReadWarning> {
-        self.ctx.read_warning
+    pub fn reading(&self) -> super::evidence::Reading<'_> {
+        super::evidence::Reading(&self.ctx)
+    }
+
+    /// The query whose algorithm call reads the projection.
+    #[doc(hidden)]
+    pub fn query(&self) -> &str {
+        &self.query
     }
 
     /// Set to stop the export at its next check.

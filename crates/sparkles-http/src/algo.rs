@@ -335,7 +335,7 @@ pub(super) async fn export(
     let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     super::query_reasoning(&st, &ds, &params, &mut opts)?;
     asked.apply(&mut opts);
-    let inferences = super::sparql::QueryInferences::new(&ds, &opts);
+    let revision = super::read_receipt::revision(&ds, &opts);
     let timeout = opts.timeout;
     // A client that goes away sets the flag, while the projection is built through this
     // future and afterwards through the body.
@@ -362,13 +362,21 @@ pub(super) async fn export(
                 .dataset
                 .algorithms()
                 .export_of(snapshot, &req, &opts)?;
+            let commit = export.info().commit;
+            let derived = export.reasoning();
+            let read = super::read_receipt::Read {
+                ds: &source,
+                query: export.query(),
+                opts: &opts,
+                execution: export.reading(),
+                commit,
+                historical: resolved.as_ref().is_some_and(|r| r.historical),
+                applied: derived.as_deref(),
+                revision,
+            };
+            let inferences = read.inferences(read.sources(false), false);
             Ok(stream::Opened {
-                meta: (
-                    export.info().commit,
-                    resolved,
-                    export.reasoning(),
-                    export.read_warning(),
-                ),
+                meta: (commit, resolved, derived, inferences),
                 control: stream::StreamControl::new(
                     export.cancellation_token(),
                     export.deadline(),
@@ -397,7 +405,7 @@ pub(super) async fn export(
     )
     .await
     .map_err(|e| super::params::with_timeout(e, timeout))?;
-    let (commit, resolved, derived, warning) = opened.meta;
+    let (commit, resolved, derived, inferences) = opened.meta;
     let serialized = opened
         .serialized
         .map_err(|e| super::params::with_timeout(e, timeout))?;
@@ -414,14 +422,12 @@ pub(super) async fn export(
     let response = ([(header::CONTENT_TYPE, MEDIA_TYPE)], body).into_response();
     let response = super::with_commit(response, &ds, commit);
     let response = super::history::history_headers(response, resolved.as_ref(), &uri);
-    let mut response = inferences.headers(
-        response,
-        &ds,
-        commit,
-        resolved.is_some_and(|r| r.historical),
-        derived.as_deref(),
-        warning,
-    );
+    let mut response = super::with_reasoning(response, derived.as_deref());
+    if let Some(value) = inferences.header() {
+        response
+            .headers_mut()
+            .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, value);
+    }
     if let Some(abort) = abort {
         response.extensions_mut().insert(abort);
     }

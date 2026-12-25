@@ -238,3 +238,44 @@ async fn an_inherited_commit_is_exported_from_a_branch() {
     assert_eq!(r.body, before);
     assert_eq!(commit_header(&headers), shared);
 }
+
+/// `Sparkles-Inferences` follows what the export could read, as that of a query does.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn an_export_reports_stale_inferences() {
+    let s = algo_server();
+    let property = "<http://www.w3.org/2000/01/rdf-schema#subPropertyOf>";
+    insert(
+        &s,
+        "/g/update",
+        &format!("<http://ex/p> {property} <http://ex/q>"),
+    )
+    .await;
+    let ds = s.state.get("g").unwrap();
+    let request = sparkles::reasoning::ReasonRequest::default();
+    ds.dataset.reasoning().run(&request).unwrap();
+    let inferred = r#"{"graph":"urn:x-sparkles:inferred"}"#;
+    let check = async |query: &str, body: &str, header: Option<&str>| {
+        let (r, h) = export(&s, query, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let sent = h.get("sparkles-inferences").map(|v| v.to_str().unwrap());
+        assert_eq!(sent, header, "{query} {body}");
+    };
+    check("", BODY, None).await;
+    let fresh = ds.store.snapshot().commit;
+
+    insert(&s, "/g/update", "<http://ex/e> <http://ex/p> <http://ex/f>").await;
+    let stale = Some("stale; commits-since=1");
+    check("", BODY, stale).await;
+    check("?reasoning=false", BODY, None).await;
+    // the export names the graph itself
+    check("?reasoning=false", inferred, stale).await;
+    check(&format!("?at={fresh}"), BODY, None).await;
+
+    // the record outlives the graph's quads
+    ds.dataset
+        .update("CLEAR GRAPH <urn:x-sparkles:inferred>")
+        .unwrap();
+    assert!(ds.dataset.reasoning().record().is_some());
+    check("", BODY, None).await;
+}
