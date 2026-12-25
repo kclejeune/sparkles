@@ -15,8 +15,8 @@ use crate::error::{Error, Result};
 const ALIGN: usize = 64;
 /// The bytes before the metadata of a message: the continuation marker and the size.
 const FRAME: usize = 8;
-/// The bytes [`batch`] takes at most for the header of a batch of three columns.
-pub(super) const BATCH_HEADER_BYTES: usize = 512;
+/// The most bytes that the header of a batch of three columns takes.
+const BATCH_HEADER_BYTES: usize = 512;
 
 /// The end of a stream.
 pub(super) const END: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
@@ -66,17 +66,24 @@ impl Slot {
     }
 }
 
-/// A FlatBuffers document written front to back. An offset points forward, so an object
-/// is written after the table or vector that refers to it.
-struct Flat {
-    buf: Vec<u8>,
+/// A FlatBuffers document in its frame, written front to back into space that its caller
+/// allocated. An offset points forward, so an object is written after the table or vector
+/// that refers to it. The frame is 8 bytes long, the largest alignment of a field, so a
+/// position in the message is aligned as it is in the document.
+///
+/// The callers bound the size of a document by [`schema_bytes`] or [`BATCH_HEADER_BYTES`]
+/// before they start it. Both are at most `i32::MAX`, so every offset, length and size in
+/// a document fits its field.
+struct Flat<'a> {
+    buf: &'a mut Vec<u8>,
 }
 
-impl Flat {
-    fn new(capacity: usize) -> Flat {
-        let mut buf = Vec::with_capacity(capacity);
-        // the offset of the root table
-        buf.extend_from_slice(&[0; 4]);
+impl Flat<'_> {
+    fn new(buf: &mut Vec<u8>) -> Flat<'_> {
+        debug_assert!(buf.is_empty());
+        buf.extend_from_slice(&[0xff; 4]);
+        // the size of the metadata, and the offset of the root table
+        buf.extend_from_slice(&[0; 8]);
         Flat { buf }
     }
 
@@ -107,30 +114,22 @@ impl Flat {
             }
         }
         self.buf.resize(end, 0);
-        let put = |buf: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
             buf[at..at + bytes.len()].copy_from_slice(bytes);
-        };
-        put(&mut self.buf, vtable, &(vtable_bytes as u16).to_le_bytes());
-        put(
-            &mut self.buf,
-            vtable + 2,
-            &((end - table) as u16).to_le_bytes(),
-        );
+        }
+        put(self.buf, vtable, &(vtable_bytes as u16).to_le_bytes());
+        put(self.buf, vtable + 2, &((end - table) as u16).to_le_bytes());
         for (i, at) in at.iter().enumerate() {
             let offset = (at - table) as u16;
-            put(&mut self.buf, vtable + 4 + 2 * i, &offset.to_le_bytes());
+            put(self.buf, vtable + 4 + 2 * i, &offset.to_le_bytes());
         }
-        put(
-            &mut self.buf,
-            table,
-            &((table - vtable) as i32).to_le_bytes(),
-        );
+        put(self.buf, table, &((table - vtable) as i32).to_le_bytes());
         for (&at, slot) in at.iter().zip(slots) {
             match slot {
-                Slot::U8(v) => put(&mut self.buf, at, &[v]),
-                Slot::I16(v) => put(&mut self.buf, at, &v.to_le_bytes()),
-                Slot::I32(v) => put(&mut self.buf, at, &v.to_le_bytes()),
-                Slot::I64(v) => put(&mut self.buf, at, &v.to_le_bytes()),
+                Slot::U8(v) => put(self.buf, at, &[v]),
+                Slot::I16(v) => put(self.buf, at, &v.to_le_bytes()),
+                Slot::I32(v) => put(self.buf, at, &v.to_le_bytes()),
+                Slot::I64(v) => put(self.buf, at, &v.to_le_bytes()),
                 Slot::Absent | Slot::Ref => {}
             }
         }
@@ -160,15 +159,14 @@ impl Flat {
     }
 
     /// A vector of structs of two 64-bit integers that the offset at `from` points to.
-    fn pairs(&mut self, from: usize, pairs: &[(i64, i64)]) {
+    fn pairs(&mut self, from: usize, len: usize, pairs: impl Iterator<Item = (i64, i64)>) {
         // the length stands right before the first struct, which is on 8 bytes
         if self.buf.len() % 8 != 4 {
             self.buf.extend_from_slice(&[0; 4]);
         }
         let at = self.buf.len();
         self.point(from, at);
-        self.buf
-            .extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(len as u32).to_le_bytes());
         for (a, b) in pairs {
             self.buf.extend_from_slice(&a.to_le_bytes());
             self.buf.extend_from_slice(&b.to_le_bytes());
@@ -183,32 +181,46 @@ impl Flat {
             Slot::Ref,
             Slot::I64(body),
         ]);
-        self.point(0, table);
+        self.point(FRAME, table);
         at[2]
     }
 
-    /// The document in its frame, padded so that what follows it is aligned.
-    fn framed(self) -> Vec<u8> {
-        let size = (FRAME + self.buf.len()).next_multiple_of(ALIGN) - FRAME;
-        let mut out = Vec::with_capacity(FRAME + size);
-        out.extend_from_slice(&[0xff; 4]);
-        out.extend_from_slice(&(size as u32).to_le_bytes());
-        out.extend_from_slice(&self.buf);
-        out.resize(FRAME + size, 0);
-        out
+    /// Pad the document so that what follows it is aligned, and write its size.
+    fn finish(mut self) {
+        self.align(ALIGN);
+        let size = (self.buf.len() - FRAME) as u32;
+        self.buf[4..FRAME].copy_from_slice(&size.to_le_bytes());
     }
 }
 
-/// An upper bound of what [`schema`] allocates at once.
-pub(super) fn schema_bytes(columns: &[Column], metadata: &[(&str, String)]) -> usize {
-    let text: usize = metadata.iter().map(|(k, v)| k.len() + v.len()).sum();
-    // the document and its framed copy, and the doubling of the document as it grows
-    3 * (512 + 256 * columns.len() + 64 * metadata.len() + text)
+/// An upper bound of the size of a [`schema`] of `columns` columns and of metadata whose
+/// entries have a key and a value of `texts` bytes together. Fails when the message could
+/// pass the signed 32-bit size that the format gives it.
+pub(super) fn schema_bytes(
+    columns: usize,
+    texts: impl IntoIterator<Item = usize>,
+) -> Result<usize> {
+    let mut sum = columns.checked_mul(256);
+    for text in texts {
+        sum = sum.and_then(|sum| sum.checked_add(text)?.checked_add(64));
+    }
+    sum.and_then(|sum| sum.checked_add(512))
+        .filter(|&bytes| i32::try_from(bytes).is_ok())
+        .ok_or_else(|| Error::invalid("the metadata of an Arrow schema passes 2 GiB"))
 }
 
-/// The schema message that starts a stream.
-pub(super) fn schema(columns: &[Column], metadata: &[(&str, String)]) -> Vec<u8> {
-    let mut f = Flat::new(1024);
+/// Write the schema message that starts a stream to the empty `out`. It takes at most
+/// [`schema_bytes`].
+pub(super) fn schema(
+    out: &mut Vec<u8>,
+    columns: &[Column],
+    metadata: &[(&str, String)],
+) -> Result<()> {
+    let most = schema_bytes(
+        columns.len(),
+        metadata.iter().map(|(k, v)| k.len() + v.len()),
+    )?;
+    let mut f = Flat::new(out);
     let header = f.message(HEADER_SCHEMA, 0);
     // endianness (little), fields and custom_metadata
     let (table, at) = f.table([Slot::I16(0), Slot::Ref, Slot::Ref]);
@@ -249,50 +261,72 @@ pub(super) fn schema(columns: &[Column], metadata: &[(&str, String)]) -> Vec<u8>
         f.string(at[0], key);
         f.string(at[1], value);
     }
-    f.framed()
+    f.finish();
+    debug_assert!(out.len() <= most);
+    Ok(())
 }
 
-/// Where the buffers of a record batch are in its message.
-pub(super) struct Batch {
-    /// the framed metadata, which the body follows
-    pub(super) header: Vec<u8>,
-    /// the bytes of the body, with the padding after each buffer
-    pub(super) body: usize,
+fn too_large() -> Error {
+    Error::invalid("the size of an Arrow record batch overflows")
 }
 
-/// The header of a record batch of `rows` rows. `columns` has the size in bytes of each
-/// buffer of each column besides its validity bitmap, which a column without nulls
-/// leaves out. The buffers follow the header in this order, each padded with
-/// [`pad`].
-pub(super) fn batch(rows: usize, columns: &[&[usize]]) -> Result<Batch> {
-    let too_large = || Error::invalid("the size of an Arrow record batch overflows");
-    let mut nodes = Vec::with_capacity(columns.len());
-    let mut buffers = Vec::with_capacity(3 * columns.len());
-    let mut body = 0usize;
-    for column in columns {
-        // the rows of the column and its nulls
-        nodes.push((rows as i64, 0));
-        buffers.push((body as i64, 0));
-        for &size in *column {
-            buffers.push((body as i64, size as i64));
-            body = size
-                .checked_next_multiple_of(ALIGN)
-                .and_then(|padded| body.checked_add(padded))
-                .filter(|&end| i64::try_from(end).is_ok())
-                .ok_or_else(too_large)?;
-        }
-    }
-    let mut f = Flat::new(BATCH_HEADER_BYTES);
+/// The position after a buffer of `size` bytes at `start`, and its padding.
+fn after(start: usize, size: usize) -> Result<usize> {
+    size.checked_next_multiple_of(ALIGN)
+        .and_then(|padded| start.checked_add(padded))
+        .filter(|&end| i64::try_from(end).is_ok())
+        .ok_or_else(too_large)
+}
+
+/// The bytes of the body of a record batch, with the padding after each buffer.
+/// `columns` is that of [`batch`].
+fn body_bytes(columns: &[&[usize]]) -> Result<usize> {
+    columns
+        .iter()
+        .flat_map(|column| column.iter())
+        .try_fold(0, |end, &size| after(end, size))
+}
+
+/// An upper bound of the size of a record batch message of at most three columns.
+/// `columns` is that of [`batch`].
+pub(super) fn batch_bytes(columns: &[&[usize]]) -> Result<usize> {
+    body_bytes(columns)?
+        .checked_add(BATCH_HEADER_BYTES)
+        .ok_or_else(too_large)
+}
+
+/// Write the header of a record batch of `rows` rows to the empty `out`, and return the
+/// size of the whole message. `columns` has the size in bytes of each buffer of each
+/// column besides its validity bitmap, which a column without nulls leaves out. The
+/// buffers follow the header in this order, each padded with [`pad`].
+pub(super) fn batch(out: &mut Vec<u8>, rows: usize, columns: &[&[usize]]) -> Result<usize> {
+    let body = body_bytes(columns)?;
+    let rows = i64::try_from(rows).map_err(|_| too_large())?;
+    let mut f = Flat::new(out);
     let header = f.message(HEADER_BATCH, body as i64);
     // length, nodes and buffers
-    let (table, at) = f.table([Slot::I64(rows as i64), Slot::Ref, Slot::Ref]);
+    let (table, at) = f.table([Slot::I64(rows), Slot::Ref, Slot::Ref]);
     f.point(header, table);
-    f.pairs(at[1], &nodes);
-    f.pairs(at[2], &buffers);
-    Ok(Batch {
-        header: f.framed(),
-        body,
-    })
+    // the rows of each column and its nulls
+    f.pairs(at[1], columns.len(), columns.iter().map(|_| (rows, 0)));
+    let mut start = 0;
+    let buffers = columns.iter().flat_map(|column| {
+        // the validity bitmap has no bytes
+        std::iter::once(0).chain(column.iter().copied())
+    });
+    f.pairs(
+        at[2],
+        columns.iter().map(|column| 1 + column.len()).sum(),
+        buffers.map(|size| {
+            let at = start;
+            // `body_bytes` checked every end
+            start += size.next_multiple_of(ALIGN);
+            (at as i64, size as i64)
+        }),
+    );
+    f.finish();
+    debug_assert!(columns.len() > 3 || out.len() <= BATCH_HEADER_BYTES);
+    out.len().checked_add(body).ok_or_else(too_large)
 }
 
 /// Pad a message whose last buffer was just written.
@@ -319,6 +353,18 @@ mod tests {
         assert!(message[hex.len() / 2..].iter().all(|&b| b == 0));
     }
 
+    /// The message, written without more space than its bound.
+    fn schema_of(columns: &[Column], metadata: &[(&str, String)]) -> Vec<u8> {
+        let texts = metadata.iter().map(|(k, v)| k.len() + v.len());
+        let bound = schema_bytes(columns.len(), texts).unwrap();
+        let mut message = Vec::with_capacity(bound);
+        let space = message.as_ptr();
+        schema(&mut message, columns, metadata).unwrap();
+        assert!(message.len() <= bound);
+        assert_eq!(message.as_ptr(), space);
+        message
+    }
+
     // The bytes below were read back with pyarrow: the schemas with their fields, their
     // nullability and their metadata, and the batch with a body.
     #[test]
@@ -328,8 +374,7 @@ mod tests {
             ("sparkles.commit", "7".to_string()),
         ];
         let nodes = [column("index", Type::UInt32), column("node", Type::Utf8)];
-        let message = schema(&nodes, &metadata);
-        assert!(message.len() < schema_bytes(&nodes, &metadata));
+        let message = schema_of(&nodes, &metadata);
         check(
             &message,
             384,
@@ -352,7 +397,7 @@ mod tests {
             column("weight", Type::Float32),
         ];
         check(
-            &schema(&edges, &[]),
+            &schema_of(&edges, &[]),
             320,
             concat!(
                 "ffffffff38010000100000000c00180004000600080010000c0000000400010020000000",
@@ -370,11 +415,13 @@ mod tests {
 
     #[test]
     fn a_batch_header_has_the_bytes_that_arrow_reads() {
-        let batch = batch(3, &[&[12], &[16, 31]]).unwrap();
-        assert_eq!(batch.body, 3 * 64);
-        assert!(batch.header.len() <= BATCH_HEADER_BYTES);
+        let columns: [&[usize]; 2] = [&[12], &[16, 31]];
+        let mut header = Vec::new();
+        let size = batch(&mut header, 3, &columns).unwrap();
+        assert_eq!(size, header.len() + 3 * 64);
+        assert_eq!(batch_bytes(&columns).unwrap(), BATCH_HEADER_BYTES + 3 * 64);
         check(
-            &batch.header,
+            &header,
             256,
             concat!(
                 "fffffffff8000000100000000c00180004000600080010000c0000000400030020000000",
@@ -389,7 +436,35 @@ mod tests {
 
     #[test]
     fn a_body_past_the_format_is_refused() {
-        assert!(batch(1, &[&[usize::MAX]]).is_err());
-        assert!(batch(1, &[&[usize::MAX / 2], &[usize::MAX / 2]]).is_err());
+        let bodies: [&[&[usize]]; 3] = [
+            &[&[usize::MAX]],
+            &[&[usize::MAX / 2], &[usize::MAX / 2]],
+            &[&[i64::MAX as usize]],
+        ];
+        for columns in bodies {
+            assert!(batch_bytes(columns).is_err());
+            let mut out = Vec::new();
+            assert!(batch(&mut out, 1, columns).is_err());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn metadata_past_a_signed_size_is_refused() {
+        let most = i32::MAX as usize;
+        let fixed = schema_bytes(3, [0]).unwrap();
+        assert_eq!(schema_bytes(3, [most - fixed]).unwrap(), most);
+        assert!(schema_bytes(3, [most - fixed + 1]).is_err());
+        // the sum of the entries counts, and it may not wrap
+        assert!(schema_bytes(3, [most / 2, most / 2]).is_err());
+        assert!(schema_bytes(3, [usize::MAX, 1]).is_err());
+        assert!(schema_bytes(usize::MAX, []).is_err());
+    }
+
+    #[test]
+    fn the_widest_batch_header_stays_within_its_bound() {
+        let mut out = Vec::new();
+        batch(&mut out, 1, &[&[4, 4], &[4, 4], &[4, 4]]).unwrap();
+        assert!(out.len() <= BATCH_HEADER_BYTES);
     }
 }

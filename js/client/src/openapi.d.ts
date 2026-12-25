@@ -30,7 +30,7 @@ export interface paths {
         put?: never;
         /**
          * Export a graph projection
-         * @description Streams the edges that an algorithm would run on as Arrow IPC streams, read from one commit through the caller's view. The nodes are `index` and `node`, an IRI or a blank node label with `_:`. The edges are `src` and `dst`, which are node indexes, and `weight` for a projection with weights or counts. Without `table` the answer is the stream of the nodes followed by the stream of the edges. The metadata of each schema names the commit, the numbers of nodes and edges, the direction and the definition. Without a direction the edges are read forward, and an undirected projection holds each edge in both directions. The export needs read through the query endpoint and uses the Query limits. A failure after the response has started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.
+         * @description Streams the edges that an algorithm would run on as Arrow IPC streams, read from one commit through the caller's view. The nodes are `index` and `node`, an IRI or a blank node label with `_:`. The edges are `src` and `dst`, which are node indexes, and `weight` for a projection with a weight property or with the aggregation `sum` or `count`. The answer is the stream of the nodes followed by the stream of the edges. A node index is valid only within one answer, because another export can number the same nodes otherwise, even at the same commit. The metadata of each schema names the export with a UUID that both tables share, the commit, the numbers of nodes and edges, the direction and the definition. Without a direction the edges are read forward, and an undirected projection holds each edge in both directions. The export needs read through the query endpoint and uses the Query limits. A failure after the response has started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.
          */
         post: operations["exportAlgorithmProjection"];
         delete?: never;
@@ -17714,8 +17714,6 @@ export interface operations {
     exportAlgorithmProjection: {
         parameters: {
             query?: {
-                /** @description Send only this table. */
-                table?: "nodes" | "edges";
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */

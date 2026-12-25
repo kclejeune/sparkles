@@ -166,6 +166,20 @@ async fn an_export_uses_the_query_limits() {
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// The server's limit on exports applies, and a request can only lower it.
+#[tokio::test]
+async fn an_export_uses_the_export_size_limit() {
+    let s = configured(&[], false, false, |st| {
+        st.limits.max_export_bytes = Some(500);
+    });
+    for path in ["/$/algo/g/export", "/$/algo/g/export?max-result-mb=8"] {
+        let r = send(&s.app, request(path, "{}", None)).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+        assert_eq!(r.json()["budget"], "result-bytes");
+        assert_eq!(r.json()["limit"], 500);
+    }
+}
+
 #[cfg(feature = "auth")]
 #[tokio::test]
 async fn body_aware_update_only_creates_task() {

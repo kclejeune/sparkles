@@ -167,6 +167,7 @@ fn tables_of(export: &ProjectionExport) -> (Read, Read) {
         assert_eq!(size, bytes.len() as u64);
         let read = read(&bytes);
         assert_eq!(read.metadata["sparkles.table"], table.name());
+        assert_eq!(read.metadata["sparkles.export"], export.info().export);
         read
     });
     assert_eq!(nodes.columns, ["index", "node"]);
@@ -255,7 +256,12 @@ fn multiplicity_and_weights() {
     assert_eq!(edges(&export(None, true)), ["a b 2", "a b 3.5", "b c 0.5"]);
     assert_eq!(edges(&export(Some("sum"), true)), ["a b 5.5", "b c 0.5"]);
     assert_eq!(edges(&export(Some("max"), true)), ["a b 3.5", "b c 0.5"]);
+    assert_eq!(edges(&export(Some("sum"), false)), ["a b 2", "b c 1"]);
     assert_eq!(edges(&export(Some("count"), false)), ["a b 2", "b c 1"]);
+    // the maximum of edges without weights is no weight
+    let unweighted = export(Some("max"), false);
+    assert!(!unweighted.info().weighted);
+    assert_eq!(edges(&unweighted), ["a b", "b c"]);
     let (nodes, _) = tables_of(&export(Some("sum"), true));
     let m = &nodes.metadata;
     assert_eq!(m["sparkles.format"], "projection");
@@ -312,7 +318,6 @@ fn a_named_projection_is_resolved_and_an_unknown_one_refused() {
     let refused = open(&s, serde_json::json!({"projection": "other"}), &opts);
     assert!(matches!(refused, Err(Error::Invalid(m)) if m.contains("'other'")));
     assert!(ExportRequest::from_json(serde_json::json!({"algorithm": "wcc"})).is_err());
-    assert!(ExportTable::from_name("triples").is_err());
 }
 
 #[test]
@@ -339,6 +344,57 @@ fn only_the_graphs_the_caller_reads_are_exported() {
     assert_eq!(rows(None, &only), [""; 0]);
     assert_eq!(rows(Some("ex:g2"), &only), [""; 0]);
     assert_eq!(rows(Some("ex:none"), &all), [""; 0]);
+}
+
+#[test]
+fn hidden_triples_are_not_exported() {
+    use crate::access::{Caller, Limits, Protection, Rule, TripleRules};
+    let s = store(
+        "ex:a ex:p ex:b ; ex:secret ex:c . ex:b ex:secret ex:a .
+         ex:g { ex:d ex:p ex:e . ex:d ex:secret ex:f . }",
+    );
+    let all = QueryOptions::default();
+    let masked = QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::none(),
+            TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(Protection {
+                        name: "secret".into(),
+                        predicates: Some(vec!["http://ex/secret".into()]),
+                        classes: None,
+                        subclasses: false,
+                        graphs: None,
+                        pattern: None,
+                        prefixes: Default::default(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::none(),
+                    write: Graphs::none(),
+                }],
+                caller: Caller::default(),
+                limits: Limits::default(),
+            },
+        ))),
+        ..Default::default()
+    };
+    let secret = serde_json::json!({"projection": {"predicates": ["ex:secret"]}});
+    let graph = serde_json::json!({"graph": "ex:g"});
+    let rows = |json: &serde_json::Value, opts: &QueryOptions| {
+        edges(&open(&s, json.clone(), opts).unwrap())
+    };
+    // the projections of an unrestricted caller are in the cache when the other one reads
+    assert_eq!(rows(&serde_json::json!({}), &all), ["a b", "a c", "b a"]);
+    assert_eq!(rows(&secret, &all), ["a c", "b a"]);
+    assert_eq!(rows(&graph, &all), ["d e", "d f"]);
+    let visible = open(&s, serde_json::json!({}), &masked).unwrap();
+    assert_eq!(edges(&visible), ["a b"]);
+    // nor is a node that only hidden triples name
+    assert_eq!((visible.info().nodes, visible.info().edges), (2, 1));
+    assert_eq!(rows(&secret, &masked), [""; 0]);
+    assert_eq!(rows(&graph, &masked), ["d e"]);
+    assert_eq!(rows(&serde_json::json!({}), &all), ["a b", "a c", "b a"]);
 }
 
 #[test]
@@ -408,7 +464,7 @@ fn a_table_larger_than_the_budget_is_streamed_within_it() {
     assert!(size > LIMIT, "{size}");
     // a batch that a reader keeps stays charged after the export is gone
     let batch = export
-        .next_batch(&mut BatchCursor::new(ExportTable::Edges))
+        .next_batch(&mut export.cursor(ExportTable::Edges))
         .unwrap()
         .unwrap();
     drop(export);
@@ -441,7 +497,7 @@ fn cancellation_and_the_deadline_stop_the_export() {
     };
     let export = open(&s, serde_json::json!({}), &opts).unwrap();
     assert!(export.deadline().is_some());
-    let mut cursor = BatchCursor::new(ExportTable::Edges);
+    let mut cursor = export.cursor(ExportTable::Edges);
     export.cancellation_token().store(true, Ordering::SeqCst);
     assert!(matches!(
         export.next_batch(&mut cursor),
@@ -476,4 +532,220 @@ fn an_export_keeps_reading_its_own_commit() {
     let later = open(&s, serde_json::json!({}), &QueryOptions::default()).unwrap();
     assert_eq!(edges(&later), ["a b", "b c"]);
     assert!(later.info().commit > commit);
+}
+
+#[test]
+fn a_compaction_can_renumber_a_commit_but_not_an_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let insert = |triples: &str| {
+        crate::sparql::update::update(
+            &s,
+            &format!("PREFIX ex: <http://ex/> INSERT DATA {{ {triples} }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    };
+    insert("ex:m ex:p ex:n . ex:n ex:p ex:o");
+    s.compact().unwrap();
+    // a term that sorts before every term of the base index
+    insert("ex:a ex:p ex:m , ex:o");
+    let opts = QueryOptions::default();
+    let all = ["a m", "a o", "m n", "n o"];
+    let before = open(&s, serde_json::json!({}), &opts).unwrap();
+    let (nodes_before, edges_before) = tables_of(&before);
+    s.compact().unwrap();
+    let after = open(&s, serde_json::json!({}), &opts).unwrap();
+    assert_eq!(after.info().commit, before.info().commit);
+    let (nodes_after, edges_after) = tables_of(&after);
+    // The numbers moved, so tables of two exports of one commit do not fit together, and
+    // their metadata shows that they are of two exports.
+    assert_ne!(nodes_after.names(), nodes_before.names());
+    assert_ne!(edges_after.numbers(1), edges_before.numbers(1));
+    assert_ne!(after.info().export, before.info().export);
+    assert_ne!(
+        nodes_before.metadata["sparkles.export"],
+        edges_after.metadata["sparkles.export"]
+    );
+    // each export is right on its own, the first one also when it is read again
+    assert_eq!(edges(&before), all);
+    assert_eq!(edges(&after), all);
+    assert_eq!(tables_of(&before).0.names(), nodes_before.names());
+    // as is one that takes its projection from the cache
+    assert_eq!(edges(&open(&s, serde_json::json!({}), &opts).unwrap()), all);
+}
+
+#[test]
+fn a_cursor_of_another_export_is_refused() {
+    let opts = QueryOptions::default();
+    let large = star(100, 1);
+    let small = store("ex:a ex:p ex:b .");
+    let large = open(&large, serde_json::json!({}), &opts).unwrap();
+    let small = open(&small, serde_json::json!({}), &opts).unwrap();
+    for table in ExportTable::ALL {
+        let mut cursor = large.cursor(table);
+        assert!(large.next_batch(&mut cursor).unwrap().is_some());
+        // past the rows of the other export, and at its start
+        for mut foreign in [cursor, large.cursor(table)] {
+            assert!(matches!(
+                small.next_batch(&mut foreign),
+                Err(Error::Invalid(m)) if m.contains("another projection export")
+            ));
+        }
+        // the cursor still works where it belongs, also past the end
+        for _ in 0..2 {
+            assert!(large.next_batch(&mut cursor).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn cancellation_is_seen_within_the_columns_of_one_node() {
+    use std::sync::atomic::AtomicUsize;
+    let s = star(BATCH_ROWS, 1);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(AtomicUsize::new(usize::MAX));
+    let opts = QueryOptions {
+        cancellation: Some(crate::task::Cancellation::from_check({
+            let (polls, last) = (polls.clone(), last.clone());
+            move || polls.fetch_add(1, Ordering::SeqCst) >= last.load(Ordering::SeqCst)
+        })),
+        ..Default::default()
+    };
+    let export = open(&s, serde_json::json!({}), &opts).unwrap();
+    let start = polls.load(Ordering::SeqCst);
+    let whole = export
+        .next_batch(&mut export.cursor(ExportTable::Edges))
+        .unwrap()
+        .unwrap();
+    let used = polls.load(Ordering::SeqCst) - start;
+    // `src` and `dst` are each checked once for every CHECK_ROWS rows
+    assert!(used >= 2 * (BATCH_ROWS / CHECK_ROWS) - 1, "{used}");
+    let mut cursor = export.cursor(ExportTable::Edges);
+    for part in [used / 4, used * 3 / 4] {
+        last.store(polls.load(Ordering::SeqCst) + part, Ordering::SeqCst);
+        assert!(matches!(
+            export.next_batch(&mut cursor),
+            Err(Error::Cancelled)
+        ));
+    }
+    // a batch that failed is made again from its start
+    last.store(usize::MAX, Ordering::SeqCst);
+    let again = export.next_batch(&mut cursor).unwrap().unwrap();
+    assert!(again.as_ref() == whole.as_ref());
+}
+
+fn limited(bytes: u64) -> Control {
+    Control::new(Arc::new(AtomicBool::new(false)), None, bytes)
+}
+
+fn refused_memory<T>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+}
+
+#[test]
+fn a_batch_is_charged_before_it_is_allocated() {
+    let columns: [&[usize]; 3] = [&[4000]; 3];
+    let need = arrowipc::batch_bytes(&columns).unwrap() as u64;
+    assert!(refused_memory(Message::new(
+        1000,
+        &columns,
+        &limited(need - 1)
+    )));
+    let ctl = limited(need);
+    let message = Message::new(1000, &columns, &ctl).unwrap();
+    // the header is written in place, so the message is the only allocation
+    assert_eq!(ctl.peak(), need);
+    assert!(message.data.capacity() as u64 <= need);
+    assert!(message.len as u64 <= need);
+    drop(message);
+    assert_eq!(ctl.remaining(), need);
+}
+
+#[test]
+fn a_schema_is_charged_with_its_metadata() {
+    const NAME: usize = 20_000;
+    let s = store("ex:a ex:p ex:b .");
+    let weight = format!("http://ex/{}", "w".repeat(NAME));
+    let json = serde_json::json!({"projection": {"weight": weight}});
+    let export = open(&s, json, &QueryOptions::default()).unwrap();
+    let ctl = Control::unlimited();
+    let message = export.schema_in(ExportTable::Nodes, &ctl).unwrap();
+    assert!(message.as_ref().len() > 2 * NAME);
+    // the metadata names the weight twice, and so does the message that copies it
+    let peak = ctl.peak();
+    assert!(
+        peak >= (message.bytes.capacity() + 2 * NAME) as u64,
+        "{peak}"
+    );
+    // the metadata itself is refused, and then the message
+    for bytes in [NAME as u64, 3 * NAME as u64, peak - 1] {
+        let ctl = limited(bytes);
+        assert!(refused_memory(export.schema_in(ExportTable::Nodes, &ctl)));
+        assert_eq!(ctl.remaining(), bytes);
+    }
+    let again = export
+        .schema_in(ExportTable::Nodes, &limited(peak))
+        .unwrap();
+    assert_eq!(again.as_ref(), message.as_ref());
+}
+
+#[test]
+fn a_past_state_and_its_export_share_one_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let insert = |triples: String| {
+        crate::sparql::update::update(
+            &s,
+            &format!("PREFIX ex: <http://ex/> INSERT DATA {{ {triples} }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        s.snapshot().commit
+    };
+    insert("ex:a ex:p ex:b".into());
+    // triples of the past state that the projection does not read
+    let noise = (0..40_000).map(|i| format!("ex:s{i} ex:noise \"{i:0100}\" . "));
+    let past = crate::history::At::Commit(insert(noise.collect()));
+    insert("ex:b ex:p ex:c".into());
+    let json = serde_json::json!({"projection": {"predicates": ["ex:p"]}});
+    let options = |bytes: u64| QueryOptions {
+        max_memory_bytes: Some(bytes),
+        timeout: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    };
+    // the budget is enough for the projection, and not for the replay as well
+    let small = 2 << 20;
+    assert!(open(&s, json.clone(), &options(small)).is_ok());
+    assert!(refused_memory(s.snapshot_for_read(
+        None,
+        &past,
+        &mut options(small)
+    )));
+    let pool = QueryPool::new(1 << 30);
+    let grant = Arc::new(pool.empty_grant());
+    let mut opts = options(256 << 20);
+    opts.grant = Some(grant.clone());
+    let (snapshot, resolved) = s.snapshot_for_read(None, &past, &mut opts).unwrap();
+    assert!(resolved.historical);
+    // what the snapshot keeps is charged, and it is missing from what the export may use
+    let kept = grant.used();
+    assert!(kept > 0);
+    assert!(opts.max_memory_bytes.unwrap() + kept <= 256 << 20);
+    assert!(opts.timeout.unwrap() < Duration::from_secs(3600));
+    let prefixes = [("ex".to_string(), "http://ex/".to_string())];
+    let export = ProjectionExport::open(snapshot, &request(json), &prefixes, &opts).unwrap();
+    assert_eq!(edges(&export), ["a b"]);
+    assert!(grant.used() > 0);
+    drop(export);
+    assert_eq!(grant.used(), 0);
+    // a timeout that has passed stops the replay
+    let mut late = QueryOptions {
+        timeout: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.snapshot_for_read(None, &past, &mut late),
+        Err(Error::Timeout)
+    ));
 }

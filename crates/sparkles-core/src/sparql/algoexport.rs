@@ -11,8 +11,14 @@
 //!
 //! `index` counts from 0 without gaps, and `src` and `dst` are values of it. `node` is an
 //! IRI, or `_:` and the label of a blank node. The edges are sorted by `src` and `dst`.
-//! The schema of each table names in its metadata the commit, the direction, the
-//! aggregation and the weights of the projection (see [`ProjectionExport::metadata`]).
+//! The schema of each table names in its metadata, whose keys start with `sparkles.`, the
+//! commit, the direction, the aggregation and the weights of the projection, and
+//! `sparkles.definition` is its definition in JSON.
+//!
+//! The numbering belongs to one export. A later one can number the same nodes otherwise,
+//! even at the same commit, because a compaction reorders the terms of the store. Both
+//! tables of an export have the same `sparkles.export`, so a reader can tell that two
+//! tables belong together.
 //!
 //! The projection itself comes from the projection cache or is built there, and it is
 //! charged to the query's memory like that of an algorithm. The tables are never held:
@@ -37,6 +43,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
+use uuid::Uuid;
 
 /// The version of the tables and of their metadata, in `sparkles.version`.
 pub const VERSION: u32 = 1;
@@ -46,8 +53,14 @@ pub const MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
 const BATCH_ROWS: usize = 1 << 16;
 /// A batch of nodes ends after the name that reaches this many bytes of names.
 const BATCH_TEXT: usize = 4 << 20;
-/// Nodes between two checks of the deadline and the cancel flag.
-const CHECK_NODES: usize = 1 << 12;
+/// Rows, or nodes without rows, between two checks of the deadline and the cancel flag.
+const CHECK_ROWS: usize = 1 << 12;
+/// The most entries of the metadata of a table.
+const METADATA_ENTRIES: usize = 16;
+/// The most memory of the metadata of a table besides the texts that a request decides
+/// the length of. Its largest entry is the default weight, whose 330 digits a growing
+/// string holds three times at most.
+const METADATA_BYTES: usize = 4096;
 
 /// What to export.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -89,20 +102,14 @@ impl ExportTable {
             ExportTable::Edges => "edges",
         }
     }
-
-    /// The table named `name`.
-    pub fn from_name(name: &str) -> Result<ExportTable> {
-        Self::ALL
-            .into_iter()
-            .find(|t| t.name() == name)
-            .ok_or_else(|| invalid(format!("the table '{name}' is nodes or edges")))
-    }
 }
 
 /// What an export holds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportInfo {
+    /// a random UUID that both tables of this export carry, and no table of another one
+    pub export: String,
     /// the commit the projection was read at
     pub commit: u64,
     pub nodes: u64,
@@ -148,24 +155,15 @@ impl AsRef<[u8]> for IpcMessage {
     }
 }
 
-/// Where the next record batch of a table starts.
+/// Where the next record batch of a table starts, in the export that made the cursor (see
+/// [`ProjectionExport::cursor`]).
 #[derive(Clone, Copy, Debug)]
 pub struct BatchCursor {
+    export: Uuid,
     table: ExportTable,
     row: usize,
     /// the node whose edges the row is one of
     node: usize,
-}
-
-impl BatchCursor {
-    /// The start of `table`.
-    pub fn new(table: ExportTable) -> BatchCursor {
-        BatchCursor {
-            table,
-            row: 0,
-            node: 0,
-        }
-    }
 }
 
 /// A projection ready to be written. It holds the snapshot, and the projection's memory
@@ -175,6 +173,7 @@ pub struct ProjectionExport {
     graph: Arc<Graph>,
     _charge: Control,
     ctx: Arc<Ctx>,
+    id: Uuid,
     info: ExportInfo,
 }
 
@@ -230,7 +229,9 @@ impl ProjectionExport {
             None => Arc::new(no_graph(&definition, &par, &ctl)?),
         };
         drop(par);
+        let id = Uuid::new_v4();
         let info = ExportInfo {
+            export: id.to_string(),
             commit,
             nodes: projection.n() as u64,
             edges: projection.m() as u64,
@@ -257,6 +258,7 @@ impl ProjectionExport {
             graph: projection,
             _charge: ctl,
             ctx,
+            id,
             info,
         })
     }
@@ -310,14 +312,50 @@ impl ProjectionExport {
         }
     }
 
-    /// The metadata in the schema of `table`. Every key starts with `sparkles.`, and
-    /// `sparkles.definition` is the definition in JSON.
-    pub fn metadata(&self, table: ExportTable) -> Result<Vec<(&'static str, String)>> {
+    /// The size of the definition in JSON.
+    fn definition_bytes(&self) -> Result<usize> {
+        struct Count(usize);
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, &self.info.definition).map_err(unwritable)?;
+        Ok(count.0)
+    }
+
+    /// The most memory that [`metadata`](Self::metadata) allocates, with a definition of
+    /// `definition` bytes.
+    fn metadata_bytes(&self, definition: usize) -> Result<usize> {
         let info = &self.info;
-        let mut m = vec![
+        [&info.weight, &info.graph, &info.projection]
+            .into_iter()
+            .flatten()
+            .chain([&info.direction, &info.aggregate, &info.export])
+            .map(String::len)
+            .try_fold(METADATA_BYTES, usize::checked_add)
+            .and_then(|sum| sum.checked_add(definition))
+            .ok_or_else(|| invalid("the size of the metadata overflows"))
+    }
+
+    /// The metadata in the schema of `table`. The caller has charged its memory.
+    fn metadata(
+        &self,
+        table: ExportTable,
+        definition: usize,
+    ) -> Result<Vec<(&'static str, String)>> {
+        let info = &self.info;
+        let mut m = Vec::with_capacity(METADATA_ENTRIES);
+        m.extend([
             ("sparkles.format", "projection".to_string()),
             ("sparkles.version", VERSION.to_string()),
             ("sparkles.table", table.name().to_string()),
+            ("sparkles.export", info.export.clone()),
             ("sparkles.commit", info.commit.to_string()),
             ("sparkles.nodes", info.nodes.to_string()),
             ("sparkles.edges", info.edges.to_string()),
@@ -325,7 +363,7 @@ impl ProjectionExport {
             ("sparkles.symmetric", info.symmetric.to_string()),
             ("sparkles.aggregate", info.aggregate.clone()),
             ("sparkles.weighted", info.weighted.to_string()),
-        ];
+        ]);
         m.extend(info.weight.clone().map(|w| ("sparkles.weight", w)));
         m.extend(
             info.default_weight
@@ -333,9 +371,11 @@ impl ProjectionExport {
         );
         m.extend(info.graph.clone().map(|g| ("sparkles.graph", g)));
         m.extend(info.projection.clone().map(|p| ("sparkles.projection", p)));
-        let definition = serde_json::to_string(&info.definition)
-            .map_err(|e| invalid(format!("the definition cannot be written: {e}")))?;
-        m.push(("sparkles.definition", definition));
+        let mut json = Vec::with_capacity(definition);
+        serde_json::to_writer(&mut json, &info.definition).map_err(unwritable)?;
+        let json = String::from_utf8(json).map_err(unwritable)?;
+        m.push(("sparkles.definition", json));
+        debug_assert!(m.len() <= METADATA_ENTRIES);
         Ok(m)
     }
 
@@ -348,13 +388,21 @@ impl ProjectionExport {
 
     /// The message that starts the stream of `table`.
     pub fn schema(&self, table: ExportTable) -> Result<IpcMessage> {
-        let ctl = self.message_memory()?;
+        self.schema_in(table, &self.message_memory()?)
+    }
+
+    fn schema_in(&self, table: ExportTable, ctl: &Control) -> Result<IpcMessage> {
         let columns = self.columns(table);
-        let metadata = self.metadata(table)?;
-        let charge = Reservation::new(&ctl, arrowipc::schema_bytes(columns, &metadata) as u64)?;
+        let definition = self.definition_bytes()?;
+        // held until the message has its own copy of the metadata, which dies first
+        let _held = Reservation::new(ctl, self.metadata_bytes(definition)? as u64)?;
+        let metadata = self.metadata(table, definition)?;
+        let texts = metadata.iter().map(|(key, value)| key.len() + value.len());
+        let mut message = Bytes::new(arrowipc::schema_bytes(columns.len(), texts)?, ctl)?;
+        arrowipc::schema(&mut message.data, columns, &metadata)?;
         Ok(IpcMessage {
-            bytes: arrowipc::schema(columns, &metadata),
-            _charge: charge,
+            bytes: message.data,
+            _charge: message.charge,
         })
     }
 
@@ -363,8 +411,22 @@ impl ProjectionExport {
         &arrowipc::END
     }
 
-    /// The record batch at `cursor`, which moves past it; `None` after the last one.
+    /// The start of `table`.
+    pub fn cursor(&self, table: ExportTable) -> BatchCursor {
+        BatchCursor {
+            export: self.id,
+            table,
+            row: 0,
+            node: 0,
+        }
+    }
+
+    /// The record batch at `cursor`, which moves past it; `None` after the last one. A
+    /// cursor of another export is refused, because its position means nothing here.
     pub fn next_batch(&self, cursor: &mut BatchCursor) -> Result<Option<IpcMessage>> {
+        if cursor.export != self.id {
+            return Err(invalid("the cursor belongs to another projection export"));
+        }
         let ctl = self.message_memory()?;
         match cursor.table {
             ExportTable::Nodes => self.node_batch(cursor, &ctl),
@@ -382,7 +444,7 @@ impl ProjectionExport {
         let mut text = Bytes::new(64 * most, ctl)?;
         let mut rows = 0usize;
         for &node in &ids[..most] {
-            if rows.is_multiple_of(CHECK_NODES) {
+            if rows.is_multiple_of(CHECK_ROWS) {
                 self.ctx.check()?;
             }
             self.name(Id(node), &mut text, ctl)?;
@@ -400,7 +462,10 @@ impl ProjectionExport {
             &[&[4 * rows], &[4 * (rows + 1), text.data.len()]],
             ctl,
         )?;
-        message.numbers((first..first + rows).map(|i| (i as u32).to_le_bytes()));
+        message.numbers(
+            (first..first + rows).map(|i| (i as u32).to_le_bytes()),
+            &self.ctx,
+        )?;
         // the offsets of the names start with 0
         message.data.extend_from_slice(&[0; 4]);
         message.buffer(&ends.data);
@@ -435,27 +500,32 @@ impl ProjectionExport {
         let columns = &columns[..self.columns(ExportTable::Edges).len()];
         let mut message = Message::new(rows, columns, ctl)?;
         let end = first + rows;
-        let (mut row, mut node, mut passed) = (first, cursor.node, 0usize);
+        let (mut row, mut node, mut unchecked) = (first, cursor.node, 0usize);
         while row < end {
+            // One node can have all the rows of the batch, and a class filter can leave
+            // long runs of nodes without any.
+            if unchecked >= CHECK_ROWS {
+                self.ctx.check()?;
+                unchecked = 0;
+            }
             let node_end = csr.off[node + 1] as usize;
             if node_end <= row {
                 node += 1;
-                passed += 1;
-                // a class filter can leave long runs of nodes without edges
-                if passed.is_multiple_of(CHECK_NODES) {
-                    self.ctx.check()?;
-                }
+                unchecked += 1;
                 continue;
             }
-            let run = node_end.min(end) - row;
+            let run = (node_end.min(end) - row).min(CHECK_ROWS);
             let source = (node as u32).to_le_bytes();
             message.numbers_unpadded(std::iter::repeat_n(source, run));
             row += run;
+            unchecked += run;
         }
         arrowipc::pad(&mut message.data);
-        message.numbers(csr.adj[first..end].iter().map(|v| v.to_le_bytes()));
+        let targets = csr.adj[first..end].iter().map(|v| v.to_le_bytes());
+        message.numbers(targets, &self.ctx)?;
         if let Some(w) = &csr.w {
-            message.numbers(w[first..end].iter().map(|v| v.to_le_bytes()));
+            let weights = w[first..end].iter().map(|v| v.to_le_bytes());
+            message.numbers(weights, &self.ctx)?;
         }
         cursor.row = end;
         cursor.node = node;
@@ -468,7 +538,7 @@ impl ProjectionExport {
         out.write_all(schema.as_ref())?;
         let mut size = schema.as_ref().len();
         drop(schema);
-        let mut cursor = BatchCursor::new(table);
+        let mut cursor = self.cursor(table);
         while let Some(batch) = self.next_batch(&mut cursor)? {
             out.write_all(batch.as_ref())?;
             size += batch.as_ref().len();
@@ -492,9 +562,14 @@ impl Bytes {
     }
 
     fn push(&mut self, bytes: &[u8], ctl: &Control) -> Result<()> {
-        let need = self.data.len() + bytes.len();
+        let need = self
+            .data
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| invalid("the names of the nodes overflow"))?;
         if need > self.data.capacity() {
-            let mut next = Bytes::new(need.max(2 * self.data.capacity()), ctl)?;
+            let capacity = need.max(self.data.capacity().saturating_mul(2));
+            let mut next = Bytes::new(capacity, ctl)?;
             next.data.extend_from_slice(&self.data);
             *self = next;
         }
@@ -513,12 +588,8 @@ struct Message {
 
 impl Message {
     fn new(rows: usize, columns: &[&[usize]], ctl: &Control) -> Result<Message> {
-        let mut charge = Reservation::new(ctl, arrowipc::BATCH_HEADER_BYTES as u64)?;
-        let batch = arrowipc::batch(rows, columns)?;
-        let len = batch.header.len() + batch.body;
-        charge.grow_to((arrowipc::BATCH_HEADER_BYTES + len) as u64)?;
-        let mut data = allocate("projection-export", len, ctl)?;
-        data.extend_from_slice(&batch.header);
+        let Bytes { mut data, charge } = Bytes::new(arrowipc::batch_bytes(columns)?, ctl)?;
+        let len = arrowipc::batch(&mut data, rows, columns)?;
         Ok(Message { data, charge, len })
     }
 
@@ -535,9 +606,18 @@ impl Message {
         }
     }
 
-    fn numbers(&mut self, values: impl ExactSizeIterator<Item = [u8; 4]>) {
-        self.numbers_unpadded(values);
+    fn numbers(
+        &mut self,
+        mut values: impl ExactSizeIterator<Item = [u8; 4]>,
+        ctx: &Ctx,
+    ) -> Result<()> {
+        while values.len() != 0 {
+            ctx.check()?;
+            let rows = values.len().min(CHECK_ROWS);
+            self.numbers_unpadded(values.by_ref().take(rows));
+        }
         arrowipc::pad(&mut self.data);
+        Ok(())
     }
 
     fn finish(self) -> IpcMessage {
@@ -547,6 +627,10 @@ impl Message {
             _charge: self.charge,
         }
     }
+}
+
+fn unwritable(e: impl std::fmt::Display) -> crate::error::Error {
+    invalid(format!("the definition cannot be written: {e}"))
 }
 
 /// A query with one algorithm call on the projection. PageRank reads the edges of a

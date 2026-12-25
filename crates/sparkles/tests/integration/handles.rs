@@ -1018,6 +1018,15 @@ fn a_projection_is_exported_as_arrow_streams() {
         for table in ExportTable::ALL {
             export.write_ipc(table, &mut out).unwrap();
         }
+        // each export has a UUID of its own, which both tables name
+        let id = export.info().export.as_bytes();
+        let ids: Vec<usize> = (0..out.len())
+            .filter(|&at| out[at..].starts_with(id))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        for at in ids {
+            out[at..at + id.len()].fill(b'-');
+        }
         out
     };
     let head = ds.algorithms().export(&req, &opts).unwrap();

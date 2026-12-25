@@ -127,10 +127,12 @@ impl PyProjectionTable {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let table = self.table;
+        let cursor = self.export.get().read(py, move |e| Ok(e.cursor(table)))?;
         let source = ProjectionSource {
             export: self.export.clone_ref(py),
-            table: self.table,
-            cursor: BatchCursor::new(self.table),
+            table,
+            cursor,
         };
         py.import("sparkles._arrow")?
             .getattr("projection_stream")?

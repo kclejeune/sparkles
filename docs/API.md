@@ -10524,7 +10524,7 @@ projection, and an empty object stands for every predicate between resources exc
 `rdf:type`.
 
 ```sh
-curl -s 'http://localhost:3030/$/algo/social/export?table=edges' -o edges.arrows \
+curl -s 'http://localhost:3030/$/algo/social/export' -o people.arrows \
   -H 'Content-Type: application/json' \
   -d '{"projection": {"predicates": ["http://xmlns.com/foaf/0.1/knows"], "direction": "undirected"}}'
 ```
@@ -10536,45 +10536,59 @@ curl -s 'http://localhost:3030/$/algo/social/export?table=edges' -o edges.arrows
 
 | Query parameter | Meaning |
 |---|---|
-| `table` | `nodes` or `edges`. Without it the body is the stream of the nodes followed by the stream of the edges. |
 | `at`, `branch` | The state to read, as on a query. |
 | `timeout`, `memory-mb`, `max-result-mb` | A lower time, memory or size limit for this export. |
 | `reasoning`, `reasoningProfile`, `maxDerived` | Whether inferred edges are read, as on a query. |
 
 The answer has the type `application/vnd.apache.arrow.stream`, and `Sparkles-Commit` names
-the commit. Each table is an Arrow IPC stream of its own.
+the commit. The body is the Arrow IPC stream of the nodes followed by that of the edges, and
+an Arrow reader opens one after the other:
+
+```python
+import pyarrow as pa
+
+with open("people.arrows", "rb") as file:
+    nodes = pa.ipc.open_stream(file).read_all()
+    edges = pa.ipc.open_stream(file).read_all()
+```
 
 | Table | Columns |
 |---|---|
 | `nodes` | `index` is a `uint32` that counts from 0. `node` is a string with the IRI, or with `_:` and the label of a blank node. |
-| `edges` | `src` and `dst` are `uint32` values of `index`. `weight` is a `float32` and is present only when the projection has weights or aggregates its edges with `sum`, `max` or `count`. |
+| `edges` | `src` and `dst` are `uint32` values of `index`. `weight` is a `float32` and is present when the projection has a `weight` property or aggregates its edges with `sum` or `count`. |
 
-* **Numbering.** An `index` belongs to one export. Two requests with the same definition
-  at the same commit through the same view number the nodes alike, and a client that
-  fetches the tables with two requests passes the `Sparkles-Commit` of the first as `at`
-  to the second.
+* **Numbering.** An `index` is valid only within one export. Another export can number the
+  same nodes otherwise, even at the same commit, because a compaction reorders the stored
+  terms without a new commit. The two tables are therefore always sent together. Both have
+  the same UUID in the metadata `sparkles.export`, and tables with different UUIDs must not
+  be joined by `index`.
 * **Direction.** An edge runs from the subject to the object with `forward`, which is the
   default of an export, and from the object to the subject with `backward`. With
   `undirected` each edge has a row in both directions, and a self-loop has one row.
 * **Multiplicity.** With the `aggregate` value `none`, parallel edges are separate rows.
-  `sum`, `max` and `count` make one row of them.
+  `sum`, `max` and `count` make one row of them. Without a `weight` property every edge
+  counts as 1, so `sum` and `count` give the number of parallel edges, and `max` gives no
+  `weight` column.
 * **Isolated nodes.** The nodes of a `nodeClasses` definition include those without edges.
 * **Metadata.** The metadata of both schemas holds `sparkles.format` (`projection`),
-  `sparkles.version` (`1`), `sparkles.table`, `sparkles.commit`, `sparkles.nodes`,
-  `sparkles.edges`, `sparkles.direction`, `sparkles.symmetric`, `sparkles.aggregate` and
-  `sparkles.weighted`. It also has `sparkles.definition`, the definition as JSON with full
-  IRIs, and `sparkles.weight`, `sparkles.defaultWeight`, `sparkles.graph` and
-  `sparkles.projection` when they apply.
+  `sparkles.version` (`1`), `sparkles.table`, `sparkles.export`, `sparkles.commit`,
+  `sparkles.nodes`, `sparkles.edges`, `sparkles.direction`, `sparkles.symmetric`,
+  `sparkles.aggregate` and `sparkles.weighted`. It also has `sparkles.definition`, the
+  definition as JSON with full IRIs, and `sparkles.weight`, `sparkles.defaultWeight`,
+  `sparkles.graph` and `sparkles.projection` when they apply.
 
 An export needs `read` through the query endpoint and uses the Query limits. It holds the
-edges that the caller may read, under the same graph and triple protections as a query. The
-projection comes from the projection cache or is built there, and it is charged to the
+edges that the caller may read, under the same graph and triple protections as a query.
+The projection comes from the projection cache or is built there, and it is charged to the
 request's memory until the body ends. The tables are made one record batch at a time, with
-at most 65,536 rows each, so they add at most a few batches to that memory. Closing the
-connection, cancelling the request among the running queries or reaching the timeout stops
-the export. The time that the server waits for the client does not count against the
-timeout. `--max-export-mb` limits the body. A failure after the response has started aborts
-the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.
+at most 65,536 rows each, so they add at most a few batches to that memory. With `at`, the
+state that is rebuilt from the history is charged to the same memory, and the time to
+rebuild it counts against the same timeout. Closing the connection, cancelling the request
+among the running queries or reaching the timeout stops the export. The time that the
+server waits for the client does not count against the timeout. `--max-export-mb` limits
+the body, and `max-result-mb` can lower that limit. A failure after the response has
+started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow
+IPC.
 
 ## GeoSPARQL
 

@@ -4,8 +4,28 @@ use sparkles::sparql::algoexport::{ExportRequest, ExportTable, MEDIA_TYPE};
 
 const BODY: &str = r#"{"projection":{"predicates":["http://ex/p"]}}"#;
 
-/// What the library writes for `body` on the head of dataset `name`.
-fn expected(s: &Server, name: &str, body: &str, tables: &[ExportTable]) -> Vec<u8> {
+/// Take the UUIDs of the export out of the schemas in `body`, so that two exports can be
+/// compared. Returns the UUIDs.
+fn take_ids(body: &mut [u8]) -> Vec<String> {
+    // the key with its final zero, and the length of the value
+    const KEY: &[u8] = b"sparkles.export\0\x24\0\0\0";
+    let starts: Vec<usize> = body
+        .windows(KEY.len())
+        .enumerate()
+        .filter(|(_, window)| *window == KEY)
+        .map(|(at, _)| at + KEY.len())
+        .collect();
+    let take = |at: usize| {
+        let value = &mut body[at..at + 36];
+        let id = String::from_utf8(value.to_vec()).unwrap();
+        value.fill(b'-');
+        id
+    };
+    starts.into_iter().map(take).collect()
+}
+
+/// What the library writes for `body` on the head of dataset `name`, without its UUID.
+fn expected(s: &Server, name: &str, body: &str) -> Vec<u8> {
     let ds = s.state.get(name).unwrap();
     let req = ExportRequest::from_json(serde_json::from_str(body).unwrap()).unwrap();
     let export = ds
@@ -14,15 +34,23 @@ fn expected(s: &Server, name: &str, body: &str, tables: &[ExportTable]) -> Vec<u
         .export(&req, &Default::default())
         .unwrap();
     let mut out = Vec::new();
-    for &table in tables {
+    for table in ExportTable::ALL {
         export.write_ipc(table, &mut out).unwrap();
     }
+    let id = &export.info().export;
+    assert_eq!(take_ids(&mut out), [id.clone(), id.clone()]);
     out
 }
 
 async fn export(s: &Server, query: &str, body: &str) -> (Resp, axum::http::HeaderMap) {
     let path = format!("/$/algo/g/export{query}");
-    send_h(&s.app, json_req("POST", &path, body)).await
+    let (mut r, headers) = send_h(&s.app, json_req("POST", &path, body)).await;
+    if r.status == StatusCode::OK {
+        let ids = take_ids(&mut r.body);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1], "both tables are of one export");
+    }
+    (r, headers)
 }
 
 async fn insert(s: &Server, path: &str, triple: &str) {
@@ -38,23 +66,17 @@ async fn insert(s: &Server, path: &str, triple: &str) {
 }
 
 #[tokio::test]
-async fn both_tables_or_one_of_them() {
+async fn both_tables_are_sent_together() {
     let s = algo_server();
-    for (query, tables) in [
-        ("", &ExportTable::ALL[..]),
-        ("?table=nodes", &[ExportTable::Nodes]),
-        ("?table=edges", &[ExportTable::Edges]),
-    ] {
-        let (r, headers) = export(&s, query, BODY).await;
+    // an empty object exports every predicate but rdf:type
+    for body in [BODY, "{}"] {
+        let (r, headers) = export(&s, "", body).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(r.content_type, MEDIA_TYPE);
-        assert_eq!(r.body, expected(&s, "g", BODY, tables), "{query}");
+        assert_eq!(r.body, expected(&s, "g", body));
         let head = s.state.get("g").unwrap().store.snapshot().commit;
         assert_eq!(commit_header(&headers), head);
     }
-    // an empty object exports every predicate but rdf:type
-    let (r, _) = export(&s, "", "{}").await;
-    assert_eq!(r.body, expected(&s, "g", "{}", &ExportTable::ALL));
 }
 
 #[tokio::test]
@@ -73,13 +95,12 @@ async fn a_named_projection_and_invalid_requests() {
     let named = r#"{"projection": "links"}"#;
     let (r, _) = export(&s, "", named).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(r.body, expected(&s, "g", named, &ExportTable::ALL));
+    assert_eq!(r.body, expected(&s, "g", named));
     for (query, body) in [
         ("", r#"{"projection": "missing"}"#),
         ("", r#"{"projection": {"direction": "sideways"}}"#),
         ("", r#"{"algorithm": "wcc"}"#),
         ("", "not json"),
-        ("?table=triples", BODY),
         ("?memory-mb=none", BODY),
     ] {
         let (r, _) = export(&s, query, body).await;
@@ -93,7 +114,7 @@ async fn a_named_projection_and_invalid_requests() {
 #[tokio::test]
 async fn a_branch_is_exported() {
     let s = algo_server();
-    let main = expected(&s, "g", BODY, &ExportTable::ALL);
+    let main = expected(&s, "g", BODY);
     let r = send(
         &s.app,
         json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
@@ -117,7 +138,7 @@ async fn a_branch_is_exported() {
 async fn a_past_commit_is_exported() {
     let s = algo_server();
     let seq = s.state.get("g").unwrap().store.snapshot().commit;
-    let before = expected(&s, "g", BODY, &ExportTable::ALL);
+    let before = expected(&s, "g", BODY);
     insert(&s, "/g/update", "<http://ex/e> <http://ex/p> <http://ex/f>").await;
     let (r, headers) = export(&s, &format!("?at={seq}"), BODY).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -148,5 +169,72 @@ async fn a_larger_export_is_streamed_whole() {
     let (r, _) = export(&s, "", BODY).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.len() > 2 << 20);
-    assert!(r.body == expected(&s, "g", BODY, &ExportTable::ALL));
+    assert!(r.body == expected(&s, "g", BODY));
+}
+
+#[tokio::test]
+async fn an_export_past_its_size_limit_is_refused() {
+    let s = algo_server();
+    let data: String = (0..20_000)
+        .map(|i| format!("<http://ex/hub> <http://ex/p> <http://ex/{i:0100}> .\n"))
+        .collect();
+    s.state
+        .get("g")
+        .unwrap()
+        .store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let (r, _) = export(&s, "?max-result-mb=1", BODY).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert_eq!(r.json()["budget"], "result-bytes");
+    assert_eq!(r.json()["limit"], 1 << 20);
+    let (r, _) = export(&s, "?max-result-mb=8", BODY).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.len() > 2 << 20);
+}
+
+/// The replay of a past state is charged to the request like its projection.
+#[tokio::test]
+async fn a_past_state_counts_against_the_memory_of_the_export() {
+    let s = algo_server();
+    // triples of the past state that the projection does not read
+    let noise: String = (0..60_000)
+        .map(|i| format!("<http://ex/s{i}> <http://ex/noise> \"{i:0100}\" . "))
+        .collect();
+    insert(&s, "/g/update", &noise).await;
+    let past = s.state.get("g").unwrap().store.snapshot().commit;
+    insert(&s, "/g/update", "<http://ex/e> <http://ex/p> <http://ex/f>").await;
+    let (r, _) = export(&s, &format!("?at={past}&memory-mb=4"), BODY).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert_eq!(r.json()["budget"], "memory");
+    // the projection alone fits, and the past state fits in more memory
+    let (r, _) = export(&s, "?memory-mb=4", BODY).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (r, headers) = export(&s, &format!("?at={past}&memory-mb=256"), BODY).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(commit_header(&headers), past);
+}
+
+/// A commit that a branch shares with its upstream is read there within the same limits.
+#[tokio::test]
+async fn an_inherited_commit_is_exported_from_a_branch() {
+    let s = algo_server();
+    let shared = s.state.get("g").unwrap().store.snapshot().commit;
+    let before = expected(&s, "g", BODY);
+    insert(&s, "/g/update", "<http://ex/e> <http://ex/p> <http://ex/f>").await;
+    let r = send(
+        &s.app,
+        json_req("POST", "/$/branches/g", r#"{"name": "dev"}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let query = format!("?branch=dev&at={shared}&memory-mb=64&timeout=60");
+    let (r, headers) = export(&s, &query, BODY).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.body, before);
+    assert_eq!(commit_header(&headers), shared);
 }

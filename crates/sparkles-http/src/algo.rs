@@ -311,11 +311,12 @@ pub(super) async fn run(
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
 }
 
-/// `POST /$/algo/{ds}/export[?table=&at=&branch=&timeout=]`: the projection of the body as
-/// Arrow IPC streams, first the nodes and then the edges, or the one that `table` names.
-/// Both come from one snapshot, which `Sparkles-Commit` names. The body is made while it
-/// is sent, one record batch at a time, and the projection stays charged to the request's
-/// memory grant until its last byte.
+/// `POST /$/algo/{ds}/export[?at=&branch=&timeout=]`: the projection of the body as two
+/// Arrow IPC streams, first the nodes and then the edges. They are always sent together,
+/// because the numbers of the nodes hold only within one export: a compaction between two
+/// requests can change them without a new commit. The body is made while it is sent, one
+/// record batch at a time, and the projection stays charged to the request's memory grant
+/// until its last byte, as does what the snapshot of a past state holds.
 pub(super) async fn export(
     State(st): St,
     Path(name): Path<String>,
@@ -325,10 +326,6 @@ pub(super) async fn export(
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     let params = Params::from_query(&uri);
-    let tables = match params.get("table") {
-        None => ExportTable::ALL.to_vec(),
-        Some(table) => vec![ExportTable::from_name(table)?],
-    };
     let at = super::history::at_param(&params)?;
     let asked = super::budgets::Overrides::parse(&params)?;
     let j: J = serde_json::from_slice(&body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
@@ -359,7 +356,8 @@ pub(super) async fn export(
         false,
         timeouts,
         move || {
-            let (snapshot, resolved) = super::history::snapshot_for(&source, at.as_ref(), &opts)?;
+            let (snapshot, resolved) =
+                super::history::snapshot_for_read(&source, at.as_ref(), &mut opts)?;
             let export = source
                 .dataset
                 .algorithms()
@@ -381,7 +379,7 @@ pub(super) async fn export(
             })
         },
         move |export, w| {
-            for table in tables {
+            for table in ExportTable::ALL {
                 export.write_ipc(table, w)?;
             }
             Ok(())
