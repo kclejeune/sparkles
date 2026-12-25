@@ -2455,7 +2455,12 @@ pub fn audit_gate_override(name: &str, r: &MergeReport) {
 /// does not cover the verdict, the merge failed otherwise, or it conflicts. `code` is
 /// the refusal's error code. A dry run that fails after the authorization check
 /// writes none, since it would not have merged in any case.
-fn audit_override_refused(name: &str, target: &str, g: &sparkles::guard::GateOverride, code: &str) {
+pub fn audit_override_refused(
+    name: &str,
+    target: &str,
+    g: &sparkles::guard::GateOverride,
+    code: &str,
+) {
     tracing::warn!(
         target: "sparkles::audit",
         event = "gate_override_refused",
@@ -2471,7 +2476,7 @@ fn audit_override_refused(name: &str, target: &str, g: &sparkles::guard::GateOve
 }
 
 /// The code of a merge's conflict refusal.
-const MERGE_CONFLICT: &str = "merge-conflict";
+pub const MERGE_CONFLICT: &str = "merge-conflict";
 
 /// Count a merge's outcome in the merge metrics.
 pub fn count_outcome(st: &AppState, name: &str, out: &MergeOutcome, secs: f64) {

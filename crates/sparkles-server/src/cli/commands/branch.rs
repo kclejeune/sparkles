@@ -13,6 +13,8 @@ use sparkles::store::{Store, StoreOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+mod gate;
+
 /// The explicit global `--branch` spelling, including `main`.
 static BRANCH: OnceLock<Option<String>> = OnceLock::new();
 
@@ -218,6 +220,11 @@ pub enum BranchCmd {
         #[arg(long)]
         off: bool,
     },
+    /// The gate suites that merges into a protected branch must pass, and their runs
+    Gate {
+        #[command(subcommand)]
+        cmd: gate::GateCmd,
+    },
 }
 
 pub fn run_branch(cmd: BranchCmd, opts: StoreOptions) -> Result<()> {
@@ -247,6 +254,7 @@ pub fn run_branch(cmd: BranchCmd, opts: StoreOptions) -> Result<()> {
 
 fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Actor) -> Result<()> {
     match cmd {
+        BranchCmd::Gate { cmd } => gate::run(cmd, opts, actor),
         BranchCmd::Relink {
             target,
             name,
@@ -928,6 +936,31 @@ pub struct MergeArgs {
     /// The target head the conflicts were read at
     #[arg(long)]
     pub expect_target: Option<u64>,
+    /// The id of the source branch the merge was reviewed for
+    #[arg(long, value_name = "UUID", conflicts_with = "dry_run")]
+    pub expect_source_id: Option<uuid::Uuid>,
+    /// The id of the target branch the merge was reviewed for
+    #[arg(long, value_name = "UUID", conflicts_with = "dry_run")]
+    pub expect_target_id: Option<uuid::Uuid>,
+    /// Merge although a required gate suite fails, and record this reason. It needs
+    /// admin on the target, every blocking check and both heads and branch ids, which
+    /// the refusal and --dry-run give
+    #[arg(
+        long,
+        value_name = "REASON",
+        conflicts_with = "dry_run",
+        requires_all = [
+            "gate_override_check",
+            "expect_source",
+            "expect_target",
+            "expect_source_id",
+            "expect_target_id",
+        ]
+    )]
+    pub gate_override_reason: Option<String>,
+    /// A blocking check that --gate-override-reason accepts (repeatable)
+    #[arg(long, value_name = "IRI", requires = "gate_override_reason")]
+    pub gate_override_check: Vec<String>,
     /// Merge the inferred graph too
     #[arg(long)]
     pub include_inferences: bool,
@@ -945,7 +978,8 @@ pub struct MergeArgs {
 /// The exit status of a merge stopped by conflicts.
 pub const CONFLICT_EXIT: i32 = 2;
 
-/// `sparkles merge`: 0 after a merge or when up to date, 2 when conflicts stopped it.
+/// `sparkles merge`: 0 after a merge or when up to date, 2 when conflicts stopped it, 1
+/// when a required gate suite refused it or would refuse the dry run.
 pub fn run_merge_exit(a: MergeArgs, opts: StoreOptions) -> Result<()> {
     let code = run_merge(a, opts)?;
     if code != 0 {
@@ -992,22 +1026,41 @@ pub fn run_merge(a: MergeArgs, opts: StoreOptions) -> Result<i32> {
         Some(loc) => local_merge(loc, &a, resolutions.as_ref(), opts)?,
         None => remote_merge(&a, resolutions)?,
     };
-    let code = match &out {
-        Out::Conflicts(_) => CONFLICT_EXIT,
-        _ => 0,
-    };
     print_merge(&out, &a)?;
-    Ok(code)
+    Ok(out.code())
 }
 
 enum Out {
     Done(J),
     Conflicts(J),
+    /// a merge its gate refused: the `gate-failed` answer of the API
+    Refused(J),
+}
+
+impl Out {
+    fn json(&self) -> &J {
+        match self {
+            Out::Done(j) | Out::Conflicts(j) | Out::Refused(j) => j,
+        }
+    }
+
+    fn code(&self) -> i32 {
+        match self {
+            Out::Conflicts(_) => CONFLICT_EXIT,
+            Out::Refused(_) => 1,
+            Out::Done(j) => i32::from(gate_blocks(&j["gate"])),
+        }
+    }
+}
+
+/// Whether a gate verdict stops the merge: it failed and nothing overrode it.
+fn gate_blocks(gate: &J) -> bool {
+    gate["passed"] == false && gate["overridden"].is_null()
 }
 
 fn report_json(r: &MergeReport) -> J {
     let side = |c: &NamedCommitRef| json!({ "branch": c.branch, "seq": c.seq });
-    json!({
+    let mut j = json!({
         "merged": r.merged,
         "upToDate": r.up_to_date,
         "fastForward": r.fast_forward,
@@ -1028,7 +1081,11 @@ fn report_json(r: &MergeReport) -> J {
                 .collect::<Vec<J>>()
         }),
         "inferences": r.inferences_excluded.map(|n| json!({ "excluded": n })),
-    })
+    });
+    if let Some(g) = &r.gate {
+        j["gate"] = g.to_json();
+    }
+    j
 }
 
 fn conflicts_json(c: &ConflictReport) -> J {
@@ -1071,6 +1128,16 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
         },
         expect_source: a.expect_source,
         expect_target: a.expect_target,
+        expect_source_id: a.expect_source_id,
+        expect_target_id: a.expect_target_id,
+        // whoever holds the directory administers it, and the record names the user
+        gate_override: a.gate_override_reason.as_ref().map(|reason| {
+            sparkles::guard::GateOverride {
+                principal: crate::audit::Actor::local().principal().to_string(),
+                reason: reason.clone(),
+                checks: a.gate_override_check.iter().map(|c| plain_iri(c)).collect(),
+            }
+        }),
         include_inferences: a.include_inferences,
         exempt: exempt_predicates(&a.exempt)?,
         ..Default::default()
@@ -1093,10 +1160,52 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
             None => Out::Done(report_json(&r)),
         });
     }
-    Ok(match s.merge(&a.source, &a.into, &o)? {
-        MergeOutcome::UpToDate(r) | MergeOutcome::Merged(r) => Out::Done(report_json(&r)),
-        MergeOutcome::Conflicts(c) => Out::Conflicts(conflicts_json(&c)),
+    let merged = s.merge(&a.source, &a.into, &o);
+    if let Some(g) = &o.gate_override {
+        audit_override(&s, &a.into, g, &merged);
+    }
+    Ok(match merged {
+        Ok(MergeOutcome::UpToDate(r) | MergeOutcome::Merged(r)) => Out::Done(report_json(&r)),
+        Ok(MergeOutcome::Conflicts(c)) => Out::Conflicts(conflicts_json(&c)),
+        Err(e) => match &e {
+            sparkles::Error::GateFailed(v) => Out::Refused(json!({
+                "error": e.to_string(),
+                "code": e.code(),
+                "gate": v.to_json(),
+            })),
+            // its findings are printed from the error itself
+            sparkles::Error::Rejected(_) => return Err(e.into()),
+            _ => return Err(gate::coded(e)),
+        },
     })
+}
+
+/// The audit event of a local merge that asked for a gate override, as the server
+/// writes it. A local database has no server name, so its dataset id stands for it.
+fn audit_override(
+    s: &Store,
+    target: &str,
+    g: &sparkles::guard::GateOverride,
+    merged: &sparkles::Result<MergeOutcome>,
+) {
+    use crate::http::branches::{MERGE_CONFLICT, audit_gate_override, audit_override_refused};
+    let dataset = s.dataset_id().to_string();
+    match merged {
+        Ok(MergeOutcome::Merged(r)) => audit_gate_override(&dataset, r),
+        Ok(MergeOutcome::UpToDate(_)) => {}
+        Ok(MergeOutcome::Conflicts(_)) => {
+            audit_override_refused(&dataset, target, g, MERGE_CONFLICT);
+        }
+        Err(e) => audit_override_refused(&dataset, target, g, e.code()),
+    }
+}
+
+/// An IRI argument, as `<iri>` or plain.
+fn plain_iri(s: &str) -> String {
+    s.strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(s)
+        .to_string()
 }
 
 /// A resolution of `--resolve`, in the API's form.
@@ -1170,12 +1279,16 @@ fn remote_conflict_outcome(
             .send()
     }
     .with_context(|| format!("cannot reach {}", r.base))?;
-    if resp.status() == reqwest::StatusCode::CONFLICT {
-        let j = resp.json_value()?;
-        if j["code"] == "merge-conflict" {
-            return Ok(Out::Conflicts(j));
-        }
-        bail!("409: {}", j["error"].as_str().unwrap_or_default());
+    let status = resp.status();
+    // `check` words a missing login and a missing dataset
+    if !status.is_success() && !matches!(status.as_u16(), 401 | 404) {
+        let text = resp.text()?;
+        let j: J = serde_json::from_str(&text).unwrap_or_default();
+        return match j["code"].as_str() {
+            Some("merge-conflict") => Ok(Out::Conflicts(j)),
+            Some("gate-failed") => Ok(Out::Refused(j)),
+            _ => Err(gate::refusal(status, &text)),
+        };
     }
     let j = r.check(Ok(resp), Some(ds))?.json_value()?;
     if dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
@@ -1204,8 +1317,29 @@ fn remote_merge(a: &MergeArgs, res: Option<J>) -> Result<Out> {
     if let Some(res) = res {
         body["resolutions"] = res;
     }
-    if a.expect_source.is_some() || a.expect_target.is_some() {
-        body["expect"] = json!({ "source": a.expect_source, "target": a.expect_target });
+    // the server refuses a null head or id, so only those given are sent
+    let expect: serde_json::Map<String, J> = [
+        ("source", a.expect_source.map(J::from)),
+        ("target", a.expect_target.map(J::from)),
+        (
+            "sourceId",
+            a.expect_source_id.map(|id| id.to_string().into()),
+        ),
+        (
+            "targetId",
+            a.expect_target_id.map(|id| id.to_string().into()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| Some((k.to_string(), v?)))
+    .collect();
+    if !expect.is_empty() {
+        body["expect"] = expect.into();
+    }
+    // the server records the caller it authenticated and requires admin on the target
+    if let Some(reason) = &a.gate_override_reason {
+        let checks: Vec<String> = a.gate_override_check.iter().map(|c| plain_iri(c)).collect();
+        body["gateOverride"] = json!({ "reason": reason, "checks": checks });
     }
     if let Some(m) = &a.message {
         body["message"] = m.clone().into();
@@ -1246,11 +1380,17 @@ fn short(t: &J) -> String {
 }
 
 fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
-    let j = match out {
-        Out::Done(j) | Out::Conflicts(j) => j,
-    };
+    let j = out.json();
+    if let Out::Refused(j) = out {
+        eprintln!("Error: {}", j["error"].as_str().unwrap_or_default());
+    }
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);
+        return Ok(());
+    }
+    if let Out::Refused(j) = out {
+        print_gate(&j["gate"]);
+        println!("nothing merged");
         return Ok(());
     }
     let base = match j["base"]["branch"].as_str() {
@@ -1263,6 +1403,10 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     );
     match out {
         Out::Done(j) if j["upToDate"] == true => println!("already up to date, nothing merged"),
+        Out::Done(j) if gate_blocks(&j["gate"]) => {
+            print_gate(&j["gate"]);
+            println!("the merge would be refused");
+        }
         Out::Done(j) => {
             let replayed = j["replayed"].as_array().map_or(0, Vec::len);
             let what = if replayed > 0 {
@@ -1286,10 +1430,60 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
                 j["conflicts"]["found"].as_u64().unwrap_or(0),
                 j["conflicts"]["resolved"].as_u64().unwrap_or(0)
             );
+            if let Some(by) = j["gate"]["overridden"]["principal"].as_str() {
+                println!("the merge gate was overridden by {by}");
+            }
         }
         Out::Conflicts(j) => print_conflicts(j, &a.into, &a.source),
+        Out::Refused(_) => {}
     }
     Ok(())
+}
+
+/// The suites a gate verdict failed and, when an administrator can override it, the
+/// options that do, bound to the branches and heads the verdict is about.
+fn print_gate(gate: &J) {
+    let mut checks: Vec<&str> = Vec::new();
+    let mut judged = true;
+    for s in gate["suites"].as_array().into_iter().flatten() {
+        if s["passed"] == true {
+            continue;
+        }
+        println!("GATE  <{}> failed", s["suite"].as_str().unwrap_or_default());
+        let blocked: Vec<&str> = s["blocked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(J::as_str)
+            .collect();
+        for c in &blocked {
+            println!("  blocked by <{c}>");
+        }
+        if let Some(code) = s["error"].as_str() {
+            println!("  not judged ({code}), which no override covers");
+        }
+        judged &= s["error"].is_null() && !blocked.is_empty();
+        checks.extend(blocked);
+    }
+    let (source, target) = (&gate["source"], &gate["target"]);
+    if let (true, Some(sid), Some(tid)) = (
+        judged,
+        source["branchId"].as_str(),
+        target["branchId"].as_str(),
+    ) {
+        let mut options = vec![
+            "--gate-override-reason REASON".to_string(),
+            format!("--expect-source {} --expect-source-id {sid}", source["seq"]),
+            format!("--expect-target {} --expect-target-id {tid}", target["seq"]),
+        ];
+        options.extend(
+            checks
+                .iter()
+                .map(|c| format!("--gate-override-check '{c}'")),
+        );
+        println!("An administrator of the target can override it with:");
+        println!("  {}", options.join(" \\\n  "));
+    }
 }
 
 /// The cells of a conflict report, and how to resolve them.
@@ -1406,13 +1600,8 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
         Some(loc) => local_pick(loc, &pick, &branch, &a, resolutions.as_ref(), opts)?,
         None => remote_pick(&pick, &branch, &a, resolutions)?,
     };
-    let code = match &out {
-        Out::Conflicts(_) => CONFLICT_EXIT,
-        _ => 0,
-    };
-    let j = match &out {
-        Out::Done(j) | Out::Conflicts(j) => j,
-    };
+    let code = out.code();
+    let j = out.json();
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);
         return Ok(code);
@@ -1447,6 +1636,8 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
             };
             print_conflicts(j, &branch, &theirs)
         }
+        // a protected branch refuses both before any gate runs
+        Out::Refused(j) => println!("{}", j["error"].as_str().unwrap_or_default()),
     }
     Ok(code)
 }

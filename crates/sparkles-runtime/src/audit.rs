@@ -48,6 +48,11 @@ impl Actor {
         actor
     }
 
+    /// The identity the actor's events record.
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
     pub fn in_scope<T>(&self, work: impl FnOnce() -> T) -> T {
         tracing::dispatcher::with_default(&self.dispatch, || self.span.in_scope(work))
     }

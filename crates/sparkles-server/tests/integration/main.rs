@@ -31,6 +31,7 @@ mod cli_fmt_turtle;
 mod cli_fmt_turtle_stream;
 #[cfg(all(feature = "text", feature = "geo", feature = "backup"))]
 mod cli_formats;
+mod cli_gate;
 mod cli_geo;
 mod cli_git;
 #[cfg(feature = "graphql")]
