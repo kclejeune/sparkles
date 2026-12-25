@@ -6,8 +6,9 @@ use super::{
 };
 use crate::ast::*;
 use crate::error::{Code, Diagnostic, Pos, Result, later, semantic};
+use crate::meter::Meter;
 use crate::names::{Numbers, RDF_REIFIES, Role, reifies};
-use crate::value::Const;
+use crate::value::{Const, bounded};
 use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Variable};
 use spargebra::algebra::{AggregateFunction, PropertyPathExpression};
@@ -33,39 +34,54 @@ struct Lookup {
 /// A read of a multi-valued property: the subject, the property and the expression.
 type Read = ((Variable, NamedNode), Expr);
 
+/// The bytes of the two comparisons for a pair of reads: the nodes with each other in a
+/// test of the row, and the nodes and the values in the choice.
+const PAIR: usize = 8 * size_of::<E>() + 6 * 64;
+
 /// Conditions that choose the values of the properties they read together.
 #[derive(Clone)]
 struct Group<'e> {
     conditions: Vec<&'e Expr>,
+    /// one read of each property of each variable
     reads: Vec<Read>,
-    /// how many groups this one is made of
-    merged: usize,
+    /// the groups that this one is made of, by number
+    parts: Vec<usize>,
 }
 
 impl<'e> Group<'e> {
     /// The groups with this one, merged with each that has a read that `touch` relates to
-    /// one of its own.
+    /// one of its own. No two of `groups` have a read in common.
     fn merge(
         mut self,
         groups: Vec<Group<'e>>,
         touch: impl Fn(&(Variable, NamedNode), &(Variable, NamedNode)) -> bool,
-    ) -> Vec<Group<'e>> {
-        let (joined, mut apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| {
-            g.reads
-                .iter()
-                .any(|(a, _)| self.reads.iter().any(|(b, _)| touch(a, b)))
-        });
-        for g in joined {
+        meter: &mut Meter,
+    ) -> Result<Vec<Group<'e>>> {
+        let own = self.reads.len();
+        let mut apart = Vec::with_capacity(groups.len() + 1);
+        for g in groups {
+            let mut joined = false;
+            for (a, _) in &g.reads {
+                meter.tick()?;
+                if self.reads[..own].iter().any(|(b, _)| touch(a, b)) {
+                    joined = true;
+                    break;
+                }
+            }
+            if !joined {
+                apart.push(g);
+                continue;
+            }
             self.conditions.extend(g.conditions);
+            self.parts.extend(g.parts);
             for r in g.reads {
-                if !self.reads.iter().any(|(k, _)| *k == r.0) {
+                if !self.reads[..own].iter().any(|(k, _)| *k == r.0) {
                     self.reads.push(r);
                 }
             }
-            self.merged += g.merged;
         }
         apart.push(self);
-        apart
+        Ok(apart)
     }
 }
 
@@ -1548,48 +1564,77 @@ impl Compiler<'_> {
             let group = Group {
                 conditions: vec![e],
                 reads,
-                merged: 1,
+                parts: Vec::new(),
             };
-            groups = group.merge(groups, |a, b| a == b);
+            groups = group.merge(groups, |a, b| a == b, &mut self.meter)?;
         }
         // Two variables can hold one node, as the ends of a path of length zero do, and
-        // then their conditions choose its value together too. Most rows have two nodes
-        // there, so the test of all the conditions at once is for the other rows.
+        // then their conditions choose its value together too.
         let mut wide: Vec<Group<'_>> = Vec::new();
-        for g in &groups {
+        for (i, g) in groups.iter().enumerate() {
             let one = Group {
-                merged: 1,
+                parts: vec![i],
                 ..g.clone()
             };
-            wide = one.merge(wide, |a, b| a.1 == b.1);
+            wide = one.merge(wide, |a, b| a.1 == b.1, &mut self.meter)?;
         }
-        for g in &groups {
-            let test = self.choice(t, g)?;
-            t.filters.push(test);
-        }
-        for g in wide.iter().filter(|g| g.merged > 1) {
-            let mut one_node: Option<E> = None;
-            for (i, ((a, p), _)) in g.reads.iter().enumerate() {
-                for ((b, q), _) in &g.reads[i + 1..] {
-                    if p == q && a != b {
-                        let (a, b) = (self.key(t, a), self.key(t, b));
-                        let same = E::Coalesce(vec![
-                            alg::same(alg::var(&a), alg::var(&b)),
-                            alg::boolean(false),
-                        ]);
-                        one_node = Some(match one_node.take() {
-                            Some(e) => alg::or(e, same),
-                            None => same,
-                        });
-                    }
-                }
+        for g in &wide {
+            let mut alone = Vec::with_capacity(g.parts.len());
+            for i in &g.parts {
+                alone.push(self.choice(t, &groups[*i])?);
             }
-            if let Some(one_node) = one_node {
-                let test = self.choice(t, g)?;
-                t.filters.push(alg::iff(one_node, test, alg::boolean(true)));
+            if alone.len() < 2 {
+                t.filters.extend(alone);
+                continue;
             }
+            let mut nodes = Vec::with_capacity(g.reads.len());
+            for ((subject, _), _) in &g.reads {
+                nodes.push(self.key(t, subject));
+            }
+            let mut one_node = Vec::new();
+            for (i, j) in self.pairs(&g.reads)? {
+                one_node.push(alg::same(alg::var(&nodes[i]), alg::var(&nodes[j])));
+            }
+            let Some(one_node) = alg::balanced(one_node, alg::or).map(alg::holds) else {
+                t.filters.extend(alone);
+                continue;
+            };
+            let together = self.choice(t, g)?;
+            let apart = if g.conditions.iter().any(|e| e.volatile()) {
+                // each row evaluates `rand()` in one of the two tests, never in both
+                alg::balanced(alone, alg::and)
+            } else {
+                // Conditions that hold together hold apart, so the tests of single
+                // variables stand by themselves, where the planner can move each to the
+                // pattern that binds its variable.
+                t.filters.extend(alone);
+                None
+            };
+            t.filters.push(alg::iff(
+                one_node,
+                together,
+                apart.unwrap_or_else(|| alg::boolean(true)),
+            ));
         }
         Ok(())
+    }
+
+    /// The pairs of reads of one property through two variables. Their number can grow
+    /// with the square of the reads, so the comparisons of each are admitted here, before
+    /// they are built.
+    fn pairs(&mut self, reads: &[Read]) -> Result<Vec<(usize, usize)>> {
+        let mut out = Vec::new();
+        for (i, ((a, p), _)) in reads.iter().enumerate() {
+            for (j, ((b, q), _)) in reads.iter().enumerate().skip(i + 1) {
+                self.meter.tick()?;
+                if p == q && a != b {
+                    bounded((out.len() as u64 + 1).saturating_mul(PAIR as u64))?;
+                    self.embed(PAIR as u64)?;
+                    out.push((i, j));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Whether one choice of the values that a group reads makes its conditions true.
@@ -1622,16 +1667,15 @@ impl Compiler<'_> {
         }
         // two variables that hold one node choose the same value
         let mut tests = Vec::new();
-        for (i, ((a, p), v)) in choices.iter().enumerate() {
-            for (j, ((b, q), w)) in choices.iter().enumerate().skip(i + 1) {
-                if p == q && a != b {
-                    let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
-                    tests.push(E::Coalesce(vec![
-                        alg::or(alg::not(same(&nodes[i], &nodes[j])), same(v, w)),
-                        alg::boolean(true),
-                    ]));
-                }
-            }
+        for (i, j) in self.pairs(&g.reads)? {
+            let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
+            tests.push(E::Coalesce(vec![
+                alg::or(
+                    alg::not(same(&nodes[i], &nodes[j])),
+                    same(&choices[i].1, &choices[j].1),
+                ),
+                alg::boolean(true),
+            ]));
         }
         let before = self.choices.len();
         self.choices.extend(choices);
@@ -1639,7 +1683,7 @@ impl Compiler<'_> {
             tests.push(self.condition(t, e)?);
         }
         self.choices.truncate(before);
-        Ok(alg::exists(alg::filter(p, alg::all(tests))))
+        Ok(alg::exists(alg::filter(p, alg::balanced(tests, alg::and))))
     }
 
     /// The reads of multi-valued properties in a condition.

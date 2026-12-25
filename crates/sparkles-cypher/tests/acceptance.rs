@@ -1275,6 +1275,40 @@ fn variables_that_hold_one_node_share_its_choice() {
     );
 }
 
+/// Each pair of the variables is compared, so the comparisons are admitted, and they form
+/// a tree that the engine can walk.
+#[test]
+fn many_variables_that_read_one_property_are_compared_in_a_flat_tree() {
+    let db = db("");
+    let query = |n: usize| {
+        let nodes: Vec<String> = (0..n).map(|i| format!("(n{i}:Person)")).collect();
+        let tests: Vec<String> = (0..n)
+            .map(|i| format!("n{i}.name STARTS WITH 'B'"))
+            .collect();
+        format!(
+            "MATCH {} WHERE {} RETURN count(*)",
+            nodes.join(", "),
+            tests.join(" AND ")
+        )
+    };
+    db.prepared(&query(100), QueryOptions::default())
+        .unwrap()
+        .explain()
+        .unwrap();
+    let r = db.prepared(&query(300), memory(16 << 20));
+    assert_eq!(stopped(r), Some(BudgetKind::Memory));
+}
+
+/// A row draws `rand()` for the test of one node or for the test of two, not for both.
+#[test]
+fn a_random_condition_is_drawn_once() {
+    let db = db("");
+    let q = "UNWIND range(1, 4000) AS i MATCH (a:Person)-[:KNOWS*0]->(b) WHERE a.name = 'Alice' AND (b.name = 'never' OR (i > 0 AND rand() < 0.5)) RETURN count(*)";
+    let found = db.rows(q)[0][0].as_u64().unwrap();
+    // two draws would keep 1000 rows, and a deviation of 300 is over nine sigma
+    assert!((1700..=2300).contains(&found), "{found}");
+}
+
 /// A join on a property with several values meets each of them.
 #[test]
 fn a_comparison_with_an_earlier_node_reads_every_value() {

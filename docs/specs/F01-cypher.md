@@ -374,7 +374,10 @@ results change from run to run. Sparkles defines the value instead.
    a node's property, also when two variables of the row hold that node or one of them
    reaches it through `startNode(r)` or `endNode(r)`. `MATCH (a)-[:KNOWS*0]->(b) WHERE
    a.name = 'Bob' AND b.name = 'Robert'` therefore does not match one node that has both
-   names.
+   names. The query compares each pair of variables that read one such property, and the
+   comparisons count toward the memory limit. A row draws `rand()` either for the
+   conditions of all variables together, when two of them hold one node, or for those of
+   each variable.
 3. **Everywhere else,** in `RETURN`, `WITH`, `ORDER BY`, aggregates and expressions that
    build values, `n.p` is the least value in SPARQL's `ORDER BY` order under the default
    policy `multi-valued=first`. When a value was chosen from several, the response
@@ -727,11 +730,12 @@ count toward the `rows-produced` budget.
 A query opens as a cursor. Each pull returns a batch of typed values, and the shaper reads
 only the nodes, relationships and properties of that batch. It reserves memory on the
 request's account before it builds them, and the memory returns when the batch is dropped.
-Compiling charges the same account. One list or map may take at most 4 GiB as text, also when the request has no memory limit,
-and lists and maps nest at most 512 levels deep. A list is an RDF literal in the algebra and
-in the SPARQL formats, and each level of nesting escapes the levels inside it, so a list
-nested about 28 levels deep reaches that size there. Cypher JSON writes the levels without
-escapes.
+Compiling charges the same account. One list or map may take at most 4 GiB as text, also
+when the request has no memory limit, and lists and maps nest at most 512 levels deep. Both
+limits hold for a returned value as a whole, and a part that it shows in several places
+counts in each of them. A list is an RDF literal in the algebra and in the SPARQL formats,
+and each level of nesting escapes the levels inside it, so a list nested about 28 levels
+deep reaches that size there. Cypher JSON writes the levels without escapes.
 
 ### 6.4 Statistics-driven choices
 

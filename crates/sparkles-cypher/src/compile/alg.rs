@@ -85,6 +85,23 @@ pub(crate) fn all(list: impl IntoIterator<Item = E>) -> Option<E> {
     list.into_iter().reduce(and)
 }
 
+/// The expressions under one associative operator, as a tree whose depth is the logarithm
+/// of their number.
+pub(crate) fn balanced(mut list: Vec<E>, join: fn(E, E) -> E) -> Option<E> {
+    while list.len() > 1 {
+        let mut next = Vec::with_capacity(list.len().div_ceil(2));
+        let mut rest = list.into_iter();
+        while let Some(a) = rest.next() {
+            next.push(match rest.next() {
+                Some(b) => join(a, b),
+                None => a,
+            });
+        }
+        list = next;
+    }
+    list.pop()
+}
+
 pub(crate) fn equal(a: E, b: E) -> E {
     E::Equal(Box::new(a), Box::new(b))
 }
@@ -237,4 +254,31 @@ pub(crate) fn aggregate(name: AggregateFunction, expr: E, distinct: bool) -> Agg
 pub(crate) fn engine_aggregate(iri: &str) -> AggregateFunction {
     debug_assert!(cypher::AGGREGATES.contains(&iri));
     AggregateFunction::Custom(NamedNode::new_unchecked(iri))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_balanced_tree_keeps_every_expression_in_order() {
+        fn leaves(e: &E, depth: usize, out: &mut Vec<String>) -> usize {
+            match e {
+                E::Or(a, b) => leaves(a, depth + 1, out).max(leaves(b, depth + 1, out)),
+                e => {
+                    out.push(e.to_string());
+                    depth
+                }
+            }
+        }
+        assert_eq!(balanced(Vec::new(), or), None);
+        for n in [1, 2, 3, 7, 4950] {
+            let list: Vec<E> = (0..n).map(integer).collect();
+            let want: Vec<String> = list.iter().map(E::to_string).collect();
+            let mut out = Vec::new();
+            let depth = leaves(&balanced(list, or).unwrap(), 0, &mut out);
+            assert_eq!(out, want);
+            assert!(depth <= 13, "{n}: {depth}");
+        }
+    }
 }

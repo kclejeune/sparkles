@@ -1275,9 +1275,7 @@ impl Compiler<'_> {
                 "an aggregate cannot hold another aggregate",
             ));
         }
-        let mut volatile = false;
-        arg.walk(&mut |e| volatile |= matches!(&e.kind, Kind::Call { name, .. } if name == "rand"));
-        if volatile {
+        if arg.volatile() {
             return Err(semantic(
                 arg.pos,
                 "NonConstantExpression",

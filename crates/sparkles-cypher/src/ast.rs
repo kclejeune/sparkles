@@ -183,6 +183,20 @@ impl Expr {
         found
     }
 
+    /// Whether two evaluations of the expression can differ, which `rand()` causes, also
+    /// in the property map of a pattern.
+    pub fn volatile(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |e| {
+            found |= match &e.kind {
+                Kind::Call { name, .. } => name == "rand",
+                Kind::Pattern(p) => p.properties().any(Expr::volatile),
+                _ => false,
+            }
+        });
+        found
+    }
+
     pub fn is_aggregate(&self) -> bool {
         match &self.kind {
             Kind::CountStar => true,
@@ -231,6 +245,17 @@ pub struct Part {
     pub path: Option<Var>,
     pub start: NodePattern,
     pub chain: Vec<(RelPattern, NodePattern)>,
+}
+
+impl Part {
+    /// The property maps of its nodes and relationships.
+    fn properties(&self) -> impl Iterator<Item = &Expr> {
+        self.start.props.iter().chain(
+            self.chain
+                .iter()
+                .flat_map(|(r, n)| r.props.iter().chain(&n.props)),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
