@@ -338,7 +338,7 @@ async function batch(
 
 /**
  * The results of one batch of nodes from the guard's quality record, or null when the
- * record does not have the head's results.
+ * record does not have the head's results or keeps only one of several alike.
  */
 async function recorded(
   ds: string,
@@ -364,13 +364,12 @@ async function recorded(
   const revision = servingRevision(ds, res.headers);
   const page = (await res.json()) as ValidationResults;
   if (!page.results || page.results.length !== page.total) return null;
+  // the record keeps one of the results that share a key, and the others can differ
+  if (page.results.some((r) => r.count > 1)) return null;
   return {
-    results: page.results.flatMap((r) => {
-      const one =
-        lang === 'shex' ? fromShex(r.result as ShexResult) : [fromShacl(r.result as ShaclResult)];
-      // results that differ only in what the record does not tell apart share a row
-      return Array.from({ length: r.count }, () => one).flat();
-    }),
+    results: page.results.flatMap((r) =>
+      lang === 'shex' ? fromShex(r.result as ShexResult) : [fromShacl(r.result as ShaclResult)],
+    ),
     revision,
   };
 }

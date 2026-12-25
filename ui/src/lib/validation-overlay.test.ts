@@ -319,7 +319,7 @@ describe('requests', () => {
         calls.push(url);
         form = new URLSearchParams(String(init.body));
         return Response.json(
-          { total: 1, results: [{ key: 'k', count: 2, introducedIn: 4, result }] },
+          { total: 1, results: [{ key: 'k', count: 1, introducedIn: 4, result }] },
           { headers: mainHeaders },
         );
       }),
@@ -328,9 +328,38 @@ describe('requests', () => {
     const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes);
     expect(calls).toEqual(['/$/validation/ds/results', '/$/validation/ds/results']);
     expect(form.getAll('focus')).toEqual([`<${EX}n500>`]);
-    // two results with one key, in each of the two answers
-    expect(results).toHaveLength(4);
+    expect(results).toHaveLength(2);
     expect(results[0]).toMatchObject({ kind: 'minCount', path: EX + 'name', severity: 'warning' });
+  });
+
+  it('validates when the record keeps one of several results that can differ', async () => {
+    const shape = { type: 'bnode', value: 'b0' };
+    const result = (severity: string) => ({
+      focusNode: uri(EX + 'n'),
+      sourceShape: shape,
+      sourceConstraintComponent: uri('http://www.w3.org/ns/shacl#MinCountConstraintComponent'),
+      severity: uri(`http://www.w3.org/ns/shacl#${severity}`),
+      messages: [severity],
+    });
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url.split('?')[0]);
+        return Response.json(
+          url.includes('/results')
+            ? {
+                total: 1,
+                results: [{ key: 'k', count: 2, introducedIn: 4, result: result('Warning') }],
+              }
+            : { conforms: false, results: [result('Warning'), result('Violation')] },
+          { headers: mainHeaders },
+        );
+      }),
+    );
+    const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
+    expect(calls).toEqual(['/$/validation/ds/results', '/ds/shacl']);
+    expect(results.map((r) => r.severity)).toEqual(['warning', 'violation']);
   });
 
   it('validates when the record lacks the head, has more results, or is not the guard', async () => {

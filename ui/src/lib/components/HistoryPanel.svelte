@@ -135,6 +135,8 @@
     void target;
     void refreshKey;
     void reload();
+    // a lookup of a linked commit still under way reads the reloaded history
+    untrack(() => opening != null && void openCommit(opening));
   });
 
   // --- which commits changed the ontology, the rules or the shapes -----------------
@@ -173,7 +175,10 @@
 
   onMount(() => {
     const t = setInterval(() => (now = Date.now()), 15_000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      runs.abortAll();
+    };
   });
 
   const oldest = $derived(shown.length ? shown[shown.length - 1].seq : null);
@@ -210,6 +215,7 @@
         to: normalizeAt(diffForm.to) ?? 'head',
         quads: true,
         limit: DIFF_LIMIT,
+        signal: runs.signal('diff'),
       });
       if (!owns()) return;
       diff = d;
@@ -228,35 +234,70 @@
   function showDiff(c: api.Commit) {
     const parent = commitParent(c);
     if (parent == null) return;
+    // a newer choice than a linked commit still being looked up
+    retireLink();
     diffForm = { from: String(parent), to: String(c.seq) };
     void loadDiff();
   }
 
   let section = $state<HTMLElement>();
 
+  /** The linked commit being looked up. */
+  let opening: number | null = null;
+  /** The diff on screen is that of the link. */
+  let linked = false;
+  function retireLink() {
+    runs.claim('commit');
+    opening = null;
+    linked = false;
+  }
+
   /** Open the changes of the commit a link names. */
   async function openCommit(seq: number) {
     const owns = runs.claim('commit');
+    opening = seq;
     section?.scrollIntoView({ block: 'start' });
     try {
-      const listed = (await api.commits(target, { before: seq + 1, limit: 1 })).commits[0];
+      const signal = runs.signal('commit');
+      const page = await api.commits(target, { before: seq + 1, limit: 1, signal });
+      const listed = page.commits[0];
       if (!owns()) return;
       if (listed?.seq !== seq) throw new Error(`Commit ${seq} is no longer listed.`);
       if (commitParent(listed) == null) throw new Error(`Commit ${seq} has no parent.`);
       graphOn = false;
       showDiff(listed);
+      linked = true;
     } catch (e) {
-      if (owns()) toasts.error(`Could not show commit ${seq}`, e);
+      if (!owns()) return;
+      opening = null;
+      toasts.error(`Could not show commit ${seq}`, e);
     }
   }
 
+  // a diff and a search belong to the dataset and branch they were read from
+  let shownOf: string | null = null;
   $effect(() => {
-    void target;
-    if (commit != null) untrack(() => void openCommit(commit));
+    const [of, seq] = [target, commit];
+    untrack(() => {
+      if (shownOf != null && shownOf !== of) {
+        closeDiff();
+        runs.claim('changes');
+        histLoading = false;
+        hist = null;
+        histError = null;
+      }
+      shownOf = of;
+      if (seq != null) void openCommit(seq);
+      // the link is gone, and with it what it still loads
+      else if (linked && diffLoading) closeDiff();
+      else if (opening != null) retireLink();
+    });
   });
 
   function closeDiff() {
+    retireLink();
     runs.claim('diff');
+    diffLoading = false;
     diffForm = null;
     diff = null;
     diffError = null;
@@ -545,6 +586,7 @@
             class="diff-head"
             onsubmit={(e) => {
               e.preventDefault();
+              retireLink();
               void loadDiff();
             }}
           >

@@ -2,7 +2,7 @@
   // The Quality card (docs/specs/U07-data-quality-and-schema-diagram.md §2.1): how the
   // results of write-time validation changed over the commits, the commits that introduced
   // many of them, and the current results with their introducing commits.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
@@ -22,9 +22,12 @@
     groupConstraint,
     hasTimes,
     introducedGroups,
+    introducedText,
     isTask,
     jumps,
     nearest,
+    noResults,
+    pastText,
     qualityPoints,
     severityName,
     stepPath,
@@ -82,6 +85,8 @@
   let asTable = $state(false);
 
   const runs = new LatestRun();
+  /** The opened group and the searches, which belong to the results on screen. */
+  const reads = new LatestRun();
 
   async function load() {
     const owns = runs.claim('load');
@@ -113,15 +118,28 @@
           throw e;
         });
       if (!owns()) return;
+      const open = opened?.key;
+      retire();
       loaded = { target: ds, timeline, results, guards: guards.filter((g) => g.record) };
       failure = null;
+      // a group stays open over a reload, with the results of the new state
+      const again = results?.truncated ? null : results?.groups.find((g) => groupKey(g) === open);
+      if (again) void show(again);
     } catch (e) {
       if (!owns() || isAbort(e)) return;
+      retire();
       loaded = null;
       // no record, no access to every graph, or a server without one: no card
       const absent = e instanceof api.ApiError && [403, 404, 501].includes(e.status);
       failure = absent ? null : { target: ds, message: api.errorMessage(e) };
     }
+  }
+
+  /** Drop what was read about the results on screen, and stop the reads still under way. */
+  function retire() {
+    reads.abortAll();
+    opened = null;
+    found = {};
   }
 
   $effect(() => {
@@ -130,9 +148,10 @@
     void range;
     void picked;
     void at;
-    opened = null;
-    found = {};
-    void load();
+    untrack(() => {
+      retire();
+      void load();
+    });
   });
   // a language of one dataset's guard is not a choice for the next
   $effect(() => {
@@ -142,8 +161,12 @@
   });
 
   let panel = $state<HTMLElement>();
-  const stamp = (t: api.ValidationTimeline) =>
-    `${t.head}|${t.current}|${t.firstCommit}|${t.recordedFrom}|${t.entries.at(-1)?.commit}`;
+  const stamp = (t: api.ValidationTimeline) => {
+    // a new configuration can add an entry for the same commit
+    const e = t.entries.at(-1);
+    const last = [e?.commit, e?.reconfigured, e?.bySeverity];
+    return JSON.stringify([t.head, t.current, t.firstCommit, t.recordedFrom, last]);
+  };
   onMount(() => {
     // other clients write too: ask for the last entry, and reload once it moved
     const p = poll(
@@ -170,6 +193,7 @@
     return () => {
       p.stop();
       runs.abortAll();
+      reads.abortAll();
     };
   });
 
@@ -248,35 +272,50 @@
   /** A group's introducing commits shown before "and N more". */
   const COMMITS = 3;
 
-  type Open = { key: string; rows: { r: VResult; since: number | null }[]; total: number };
+  type Row = { r: VResult; since: number | null; after?: number; alike: number };
+  type Open = { key: string; rows: Row[]; total: number };
   let opened = $state<{ key: string; open: Open | null; error?: string } | null>(null);
 
-  async function toggle(g: api.RecordedGroup) {
-    const k = groupKey(g);
-    if (opened?.key === k) {
+  function toggle(g: api.RecordedGroup) {
+    if (opened?.key === groupKey(g)) {
+      // stops a read of the group that is still under way
+      reads.claim('group');
       opened = null;
-      return;
-    }
-    const owns = runs.claim('group');
+    } else void show(g);
+  }
+
+  async function show(g: api.RecordedGroup) {
+    const shown = view;
+    if (!shown?.results) return;
+    const k = groupKey(g);
+    const owns = reads.claim('group');
     opened = { key: k, open: null };
     try {
-      const r = await api.validationResults(target, {
-        at: at == null ? undefined : `commit:${at}`,
+      const { language } = shown.timeline;
+      const r = await api.validationResults(shown.target, {
+        // the state on screen, which later writes do not change
+        at: `commit:${shown.results.commit}`,
         group: g,
         limit: LISTED,
         language,
-        signal: runs.signal('group'),
+        signal: reads.signal('group'),
       });
-      if (!owns() || opened?.key !== k) return;
+      if (!owns() || view !== shown) return;
       const rows = (r.results ?? []).flatMap((x) =>
         (language === 'shex'
           ? fromShex(x.result as api.ShexResult)
           : [fromShacl(x.result as api.ShaclResult)]
-        ).map((r) => ({ r, since: x.introducedIn })),
+        ).map((r) => ({
+          r,
+          since: x.introducedIn,
+          after: x.introducedAfter,
+          alike: x.count - 1,
+        })),
       );
       opened = { key: k, open: { key: k, rows, total: r.total ?? rows.length } };
     } catch (e) {
-      if (owns() && !isAbort(e)) opened = { key: k, open: null, error: api.errorMessage(e) };
+      if (owns() && view === shown && !isAbort(e))
+        opened = { key: k, open: null, error: api.errorMessage(e) };
     }
   }
 
@@ -291,10 +330,13 @@
   let found = $state<Record<string, Search>>({});
 
   async function find(g: api.RecordedGroup) {
+    const shown = view;
+    if (!shown?.results) return;
     const k = groupKey(g);
-    const ds = target;
-    const owns = runs.claim(`find ${k}`);
-    const signal = runs.signal(`find ${k}`);
+    const ds = shown.target;
+    const { language } = shown.timeline;
+    const owns = reads.claim(`find ${k}`);
+    const signal = reads.signal(`find ${k}`);
     found[k] = { busy: true };
     try {
       const group = { shape: g.shape, component: g.component, path: g.path ?? null };
@@ -305,10 +347,12 @@
         if (t.state !== 'done') throw new Error(t.message ?? `The search was ${t.state}.`);
         answer = t.detail as api.IntroducedResults;
       } else answer = r;
-      if (!owns() || ds !== target) return;
+      if (!owns() || view !== shown) return;
+      if (answer.head !== shown.results.head)
+        throw new Error('The dataset changed. Search again once the card shows its results.');
       found[k] = { busy: false, found: foundCommits(answer.results), more: answer.more };
     } catch (e) {
-      if (owns() && ds === target && !isAbort(e))
+      if (owns() && view === shown && !isAbort(e))
         found[k] = { busy: false, error: api.errorMessage(e) };
     }
   }
@@ -396,7 +440,9 @@
               {@const top = introducedGroups(timeline, p.entry)[0]}
               <li>
                 <span class="mark" aria-hidden="true">▲</span>
-                <a href={historyHref(p.commit)}>commit {p.commit}</a>
+                {#if p.entry.after == null}
+                  <a href={historyHref(p.commit)}>commit {p.commit}</a>
+                {:else}{introducedText(p.commit, p.entry.after)}{/if}
                 {#if byline(p.entry)}<span class="faint">· {byline(p.entry)}</span>{/if}
                 · +{fmtInt(p.entry.introducedCount ?? 0)}
                 {#if top}<span class="mono">({groupText(top.group)})</span>{/if}
@@ -527,7 +573,8 @@
         <tr><th>Commit</th><th>Write</th><th>Results after</th><th>Change</th></tr>
       </thead>
       <tbody>
-        {#each [...points].reverse() as p (p.commit)}
+        <!-- a new configuration adds an entry for a commit that has one -->
+        {#each [...points].reverse() as p, i (i)}
           <tr>
             <td class="num"
               >{p.commit}{#if p.jump}<span title="Jump"> ▲</span>{/if}</td
@@ -536,7 +583,9 @@
             {#if p.counts}
               <td>{countsOf(p.counts, language)}</td>
               <td
-                >{changeText(p.entry)}{#if p.entry.backfilled}
+                >{changeText(p.entry)}{#if p.entry.reconfigured}
+                  <span class="faint">(new validation configuration)</span
+                  >{/if}{#if p.entry.backfilled}
                   <span class="faint">(backfilled)</span>{/if}</td
               >
             {:else}
@@ -561,11 +610,7 @@
     {/if}
   {:else if recorded}
     <div class="older">
-      <span class="faint"
-        >{first < recorded
-          ? `Commits ${first} to ${recorded - 1} were validated by a backfill.`
-          : `Commits before ${recorded} are not validated.`}</span
-      >
+      <span class="faint">{pastText(first, recorded)}</span>
       {#if canEdit && at == null}
         <select class="select sm" bind:value={every} aria-label="Commits to validate">
           <option value={1}>Every commit</option>
@@ -591,52 +636,60 @@
         ? 'The head was not validated. The next validated write records its results.'
         : `The record does not have the results of commit ${at}.`}
     </p>
-  {:else if !r.groups.length}
+  {:else if noResults(r)}
     <p class="faint">{at == null ? 'No results at the head.' : `No results at commit ${at}.`}</p>
   {:else}
-    <div class="scroll">
-      <table class="data groups">
-        <caption>{at == null ? 'Current results by shape' : `Results at commit ${at}`}</caption>
-        <thead>
-          <tr
-            ><th>Shape</th><th>Constraint</th><th>Path</th><th class="num">Results</th><th
-              >Introduced in</th
-            ></tr
-          >
-        </thead>
-        <tbody>
-          {#each r.groups as g (groupKey(g))}
-            {@const k = groupKey(g)}
-            {@const isOpen = opened?.key === k}
-            <tr>
-              <td class="mono">
-                {#if r.truncated}{iri(g.shape)}{:else}<button
-                    class="open"
-                    aria-expanded={isOpen}
-                    title="List the results"
-                    onclick={() => toggle(g)}
-                    ><Icon name={isOpen ? 'chevronDown' : 'chevron'} size={11} />
-                    {iri(g.shape)}</button
-                  >{/if}
-              </td>
-              <td title={g.component}>{groupConstraint(g, language)}</td>
-              <td class="mono" title={g.path ?? undefined}>{g.path ? iri(g.path) : '—'}</td>
-              <td class="num">{fmtInt(g.count)}</td>
-              <td>{@render introduced(g, k)}</td>
-            </tr>
-            {#if isOpen}
-              <tr><td colspan="5" class="inner">{@render listed()}</td></tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
-    </div>
     {#if r.truncated}
-      <p class="faint">
-        There are too many results to follow one by one, so their introducing commits are not known.
+      <p>
+        {at == null ? 'The head has' : `Commit ${at} has`}
+        {countsOf(r.bySeverity, language)}.
+        <span class="faint"
+          >These are too many to follow one by one, so their introducing commits are not known.</span
+        >
       </p>
     {/if}
+    {#if r.groups.length}{@render grouped(r)}{/if}
   {/if}
+{/snippet}
+
+{#snippet grouped(r: api.ValidationResults)}
+  <div class="scroll">
+    <table class="data groups">
+      <caption>{at == null ? 'Current results by shape' : `Results at commit ${at}`}</caption>
+      <thead>
+        <tr
+          ><th>Shape</th><th>Constraint</th><th>Path</th><th class="num">Results</th><th
+            >Introduced in</th
+          ></tr
+        >
+      </thead>
+      <tbody>
+        {#each r.groups as g (groupKey(g))}
+          {@const k = groupKey(g)}
+          {@const isOpen = opened?.key === k}
+          <tr>
+            <td class="mono">
+              {#if r.truncated}{iri(g.shape)}{:else}<button
+                  class="open"
+                  aria-expanded={isOpen}
+                  title="List the results"
+                  onclick={() => toggle(g)}
+                  ><Icon name={isOpen ? 'chevronDown' : 'chevron'} size={11} />
+                  {iri(g.shape)}</button
+                >{/if}
+            </td>
+            <td title={g.component}>{groupConstraint(g, language)}</td>
+            <td class="mono" title={g.path ?? undefined}>{g.path ? iri(g.path) : '—'}</td>
+            <td class="num">{fmtInt(g.count)}</td>
+            <td>{@render introduced(g, k)}</td>
+          </tr>
+          {#if isOpen}
+            <tr><td colspan="5" class="inner">{@render listed()}</td></tr>
+          {/if}
+        {/each}
+      </tbody>
+    </table>
+  </div>
 {/snippet}
 
 {#snippet introduced(g: api.RecordedGroup, k: string)}
@@ -644,15 +697,19 @@
   {@const others = g.introducedIn.slice(COMMITS)}
   {@const rest = others.reduce((n, c) => n + c.count, 0) + (g.introducedInOthers ?? 0)}
   <ul class="commits">
-    {#each g.introducedIn.slice(0, COMMITS) as c (c.commit)}
+    {#each g.introducedIn.slice(0, COMMITS) as c (`${c.commit} ${c.after}`)}
       <li>
-        <strong>{fmtInt(c.count)}</strong> in commit {c.commit}
-        {#if byline(c)}<span class="faint">({byline(c)})</span>{/if}
-        <a
-          href={historyHref(c.commit)}
-          aria-label="Changes of commit {c.commit}"
-          title="Show what commit {c.commit} changed">diff</a
-        >
+        <strong>{fmtInt(c.count)}</strong>
+        {introducedText(c.commit, c.after)}
+        <!-- one of several commits introduced the others, so no diff shows how -->
+        {#if c.after == null}
+          {#if byline(c)}<span class="faint">({byline(c)})</span>{/if}
+          <a
+            href={historyHref(c.commit)}
+            aria-label="Changes of commit {c.commit}"
+            title="Show what commit {c.commit} changed">diff</a
+          >
+        {/if}
       </li>
     {/each}
     {#if rest}<li class="faint">{fmtInt(rest)} in earlier commits</li>{/if}
@@ -660,7 +717,8 @@
       {#if s?.found}
         {#each s.found as f (f.text)}
           <li>
-            <strong>{fmtInt(f.count)}</strong> in {f.text}
+            <strong>{fmtInt(f.count)}</strong>
+            {f.text}
             {#if f.commit != null}
               <a href={historyHref(f.commit)} aria-label="Changes of commit {f.commit}">diff</a>
             {/if}
@@ -692,7 +750,7 @@
     <p class="faint"><span class="spinner"></span> Loading…</p>
   {:else}
     <ul class="results" aria-label="Results">
-      {#each opened.open.rows as { r, since }, i (i)}
+      {#each opened.open.rows as { r, since, after, alike }, i (i)}
         <li>
           {#if r.focus.type === 'uri'}
             <a
@@ -704,7 +762,10 @@
           {:else}<TermView term={r.focus} {prefixes} />{/if}
           {#if r.value}<TermView term={r.value} {prefixes} />{/if}
           {#if r.messages[0]}<span>{r.messages[0]}</span>{/if}
-          <span class="faint">{since == null ? 'older than the record' : `commit ${since}`}</span>
+          {#if alike}<span class="faint">and {fmtInt(alike)} alike</span>{/if}
+          <span class="faint"
+            >{since == null ? 'older than the record' : introducedText(since, after)}</span
+          >
         </li>
       {/each}
     </ul>

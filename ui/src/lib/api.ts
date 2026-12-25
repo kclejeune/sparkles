@@ -3811,6 +3811,8 @@ export type ValidationTimelineEntry = CommitFacts & {
   truncated?: boolean;
   /** The recorded commit this one is compared with. */
   base?: number;
+  /** The last commit observed before this one, when the one before was not. */
+  after?: number;
   start?: boolean;
   reconfigured?: boolean;
   backfilled?: boolean;
@@ -3825,7 +3827,7 @@ export type ValidationTimeline = {
   head: number;
   /** The record has the results of the head. */
   current: boolean;
-  /** The first recorded or backfilled commit. */
+  /** The first recorded or backfilled commit, whatever the range. */
   firstCommit: number | null;
   /** Where the record of the validated writes begins. */
   recordedFrom: number | null;
@@ -3838,7 +3840,8 @@ export type ValidationTimeline = {
 export type RecordedGroup = ValidationGroup & {
   count: number;
   severity?: string | null;
-  introducedIn: (CommitFacts & { commit: number; count: number })[];
+  /** `after` as in {@link RecordedResult}'s `introducedAfter`. A commit can have an entry for each. */
+  introducedIn: (CommitFacts & { commit: number; count: number; after?: number })[];
   introducedInOthers?: number;
   /** Results older than the record. */
   older: number | null;
@@ -3846,8 +3849,11 @@ export type RecordedGroup = ValidationGroup & {
 
 export type RecordedResult = {
   key: string;
+  /** Above 1, `result` is one of results that can differ in what the key leaves out. */
   count: number;
   introducedIn: number | null;
+  /** The last commit observed without the result, when it is not the one before `introducedIn`. */
+  introducedAfter?: number;
   /** A SHACL result or a ShEx result-map entry, by the record's language. */
   result: ShaclResult | ShexResult;
 };

@@ -9,7 +9,10 @@ import {
   hasTimes,
   introducedGroups,
   jumps,
+  introducedText,
   nearest,
+  noResults,
+  pastText,
   qualityPoints,
   stepPath,
   summary,
@@ -102,6 +105,20 @@ describe('jumps', () => {
     expect(jumps(ps).map((p) => p.commit)).toEqual([5, 3]);
   });
 
+  it('does not mark a new configuration, which can share its commit', () => {
+    const ps = qualityPoints([
+      entry(1, 0, null, { start: true }),
+      entry(2, 20, 20),
+      entry(2, 60, 40, { base: 2, reconfigured: true }),
+    ]);
+    expect(jumps(ps).map((p) => p.entry.introducedCount)).toEqual([20]);
+    expect(describePoint(ps[2], 'shacl')).toBe(
+      'Commit 2 · 60 violations · 40 introduced · the validation configuration changed',
+    );
+    const x = xScale(ps, 'commit', 10);
+    expect(stepPath(ps, 'violation', x, 60, 60, 10, true)).toBe('M0 60h0.1H10V40H10V0H10');
+  });
+
   it('orders the groups a commit introduced results in', () => {
     const groups = [
       { shape: 'a', component: 'x' },
@@ -145,6 +162,32 @@ describe('words', () => {
     );
   });
 
+  it('says no results only of a state known to have none', () => {
+    const none = { violation: 0, warning: 0, info: 0 };
+    expect(noResults({ truncated: false, groups: [], bySeverity: none })).toBe(true);
+    const many = { ...none, violation: 300_000 };
+    expect(noResults({ truncated: true, groups: [], bySeverity: many })).toBe(false);
+    expect(noResults({ truncated: true, groups: [], bySeverity: none })).toBe(false);
+  });
+
+  it('keeps the commits apart that a record did not observe', () => {
+    expect(introducedText(7)).toBe('in commit 7');
+    expect(introducedText(7, 4)).toBe('after commit 4, by commit 7');
+    // commit 0 is a commit too
+    expect(introducedText(7, 0)).toBe('after commit 0, by commit 7');
+    const [p] = qualityPoints([entry(7, 3, 3, { after: 4 })]);
+    expect(describePoint(p, 'shacl')).toBe(
+      'Commit 7 · 3 violations · 3 introduced · compared with commit 4',
+    );
+  });
+
+  it('does not claim that a backfill validated every commit', () => {
+    expect(pastText(3, 10)).toBe(
+      'Commits before 10 were validated by a backfill from commit 3, which may have left some out.',
+    );
+    expect(pastText(10, 10)).toBe('Commits before 10 are not validated.');
+  });
+
   it('groups what a search found', () => {
     const r = (commit: number | null, exact: boolean, after?: number) => ({
       key: 'k',
@@ -163,10 +206,10 @@ describe('words', () => {
         r(null, false),
       ]),
     ).toEqual([
-      { text: 'commit 9', commit: 9, count: 1 },
-      { text: 'commit 4', commit: 4, count: 2 },
+      { text: 'in commit 9', commit: 9, count: 1 },
+      { text: 'in commit 4', commit: 4, count: 2 },
       { text: 'after commit 5, by commit 7', commit: null, count: 1 },
-      { text: 'commit 1 or before', commit: null, count: 1 },
+      { text: 'in commit 1 or before', commit: null, count: 1 },
       { text: 'not found in the readable commits', commit: null, count: 1 },
     ]);
   });

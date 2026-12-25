@@ -5,6 +5,7 @@ import type {
   IntroducedResult,
   Task,
   ValidationGroup,
+  ValidationResults,
   ValidationTimeline,
   ValidationTimelineEntry,
 } from './api';
@@ -34,6 +35,8 @@ export type QualityPoint = {
 const JUMP = 10;
 
 export function isJump(e: ValidationTimelineEntry): boolean {
+  // the results of another configuration are not the work of the commit
+  if (e.reconfigured) return false;
   const n = e.introducedCount ?? 0;
   const s = e.bySeverity;
   if (!n || !s) return false;
@@ -166,6 +169,20 @@ export function countsOf(c: Record<Severity, number>, language: 'shacl' | 'shex'
   return parts.length ? parts.join(', ') : 'no results';
 }
 
+/** Whether a state is known to have no results. A truncated state can lack its groups. */
+export const noResults = (r: Pick<ValidationResults, 'truncated' | 'groups' | 'bySeverity'>) =>
+  !r.truncated && !r.groups.length && SEVERITIES.every((s) => !r.bySeverity[s]);
+
+/** Which commits before the record were validated. A backfill can pass over commits. */
+export const pastText = (first: number, recorded: number) =>
+  first < recorded
+    ? `Commits before ${recorded} were validated by a backfill from commit ${first}, which may have left some out.`
+    : `Commits before ${recorded} are not validated.`;
+
+/** Where results were introduced: one commit, or one of the commits after `after`. */
+export const introducedText = (commit: number, after?: number | null) =>
+  after == null ? `in commit ${commit}` : `after commit ${after}, by commit ${commit}`;
+
 /** What a commit did to the results, such as `27 introduced, 3 resolved`. */
 export function changeText(e: ValidationTimelineEntry): string {
   if (e.start) return 'the record begins';
@@ -194,8 +211,8 @@ export function describePoint(p: QualityPoint, language: 'shacl' | 'shex'): stri
     parts.push(countsOf(p.counts, language));
     const change = changeText(e);
     if (change) parts.push(change);
-    if (e.base != null && e.base < e.commit - 1 && !e.start)
-      parts.push(`compared with commit ${e.base}`);
+    const base = e.after ?? e.base;
+    if (base != null && base < e.commit - 1 && !e.start) parts.push(`compared with commit ${base}`);
     if (e.reconfigured) parts.push('the validation configuration changed');
     if (e.backfilled) parts.push('validated by a backfill');
   }
@@ -265,10 +282,10 @@ export function foundCommits(results: IntroducedResult[]): Found[] {
       r.commit == null
         ? 'not found in the readable commits'
         : r.exact
-          ? `commit ${r.commit}`
+          ? introducedText(r.commit)
           : r.after != null
-            ? `after commit ${r.after}, by commit ${r.commit}`
-            : `commit ${r.commit} or before`;
+            ? introducedText(r.commit, r.after)
+            : `in commit ${r.commit} or before`;
     const f = by.get(text);
     if (f) f.count++;
     else by.set(text, { text, commit: r.exact ? r.commit : null, count: 1 });

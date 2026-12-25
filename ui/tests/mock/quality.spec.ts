@@ -184,3 +184,80 @@ test('a long search and a backfill run as tasks', async ({ page }) => {
   await expect(page.getByText('no commit can be read')).toBeVisible();
   await expect(historyPanel(page)).toBeVisible();
 });
+
+test('two entries of one commit, a truncated head and an uncertain commit', async ({ page }) => {
+  await record(page, {
+    timeline: {
+      json: {
+        ...TIMELINE,
+        entries: [
+          entry(3, 2, null, { start: true }),
+          entry(6, 5, 3, { base: 3, after: 3 }),
+          entry(6, 40, 35, { base: 6, reconfigured: true }),
+        ],
+      },
+    },
+    results: {
+      json: {
+        ...RESULTS,
+        truncated: true,
+        groups: [],
+        bySeverity: { violation: 300000, warning: 0, info: 0 },
+      },
+    },
+  });
+  await page.goto(`/ui/datasets/${NAME}`);
+  const card = qualityCard(page);
+  await expect(card).toContainText('300,000 violations');
+  await expect(card).not.toContainText('No results at the head');
+  await expect(card.getByRole('list', { name: 'Jumps' }).getByRole('listitem')).toHaveCount(1);
+  await expect(card.getByRole('list', { name: 'Jumps' })).toContainText(
+    'after commit 3, by commit 6',
+  );
+  await card.getByRole('button', { name: 'Table' }).click();
+  const rows = card.getByRole('table', { name: 'Recorded commits' }).getByRole('row');
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(1)).toContainText('new validation configuration');
+});
+
+test('an answer for an earlier choice of commits is dropped', async ({ page }) => {
+  await record(page, { timeline: { json: TIMELINE }, results: { json: RESULTS } });
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  let asked = '';
+  await page.route(`**/$/validation/${NAME}/results?*shape=*`, async (route) => {
+    asked = new URL(route.request().url()).searchParams.get('at') ?? '';
+    await held;
+    // the page stopped the request
+    await route.fulfill({ json: { ...RESULTS, total: 0, results: [] } }).catch(() => {});
+  });
+  await page.goto(`/ui/datasets/${NAME}`);
+  const card = qualityCard(page);
+  const group = card.getByRole('button', { name: /urn:S/ });
+  await group.click();
+  await expect.poll(() => asked).toBe('commit:7');
+  await card.getByRole('combobox', { name: 'Range' }).selectOption({ label: 'Last 2,000 commits' });
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
+  release();
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
+  await expect(card.getByRole('list', { name: 'Results' })).toHaveCount(0);
+});
+
+test('a link removed during its lookup opens nothing', async ({ page }) => {
+  await record(page, { timeline: { json: TIMELINE }, results: { json: RESULTS } });
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  let asked = false;
+  await page.route(`**/$/commits/${NAME}?*before=7*`, async (route) => {
+    asked = true;
+    await held;
+    await route.continue().catch(() => {});
+  });
+  await page.goto(`/ui/datasets/${NAME}`);
+  await qualityCard(page).getByRole('link', { name: 'Changes of commit 6' }).click();
+  await expect.poll(() => asked).toBe(true);
+  await page.goBack();
+  release();
+  await expect(historyPanel(page).getByRole('textbox', { name: 'to', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Could not show commit 6')).toHaveCount(0);
+});
