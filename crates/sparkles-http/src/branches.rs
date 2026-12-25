@@ -58,6 +58,7 @@ const ADMIN_BRANCH_ROUTES: &[&str] = &[
     "text",
     "geo",
     "vector",
+    "vector-projections",
     "rdfs",
     "cache",
     "backups",

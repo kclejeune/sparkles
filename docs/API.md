@@ -9800,14 +9800,16 @@ from an unrestricted one in these points.
 * An index without a vector the caller reads answers the same `404` as a missing index.
 
 `GET /$/vector-projections/{ds}` lists the indexes a caller can project, with the `methods`
-open to it. An index configured with `"hnsw": false` has no neighbour graph, so its `methods`
-are `["pca"]`. The status route `/$/vector/{ds}` counts every vector, so it answers `403` to a
-restricted caller, who finds its indexes here. For that caller `limited` is `true`, `methods`
-is `["pca"]`, and the list leaves out every index without a vector the caller reads, whether
-the index is hidden, still being built or failed. An ordinary literal under the predicate and
-a vector of another dimension are no vectors of the index. The listing looks for the first such vector
-of each index, so an index whose vectors are all hidden is read through once per request,
-within the server's query timeout.
+open to it. `?branch=NAME` lists those of another branch, as it selects the branch of the
+two projection routes, and the default is `main`. An index configured with `"hnsw": false`
+has no neighbour graph, so its `methods` are `["pca"]`. The status route `/$/vector/{ds}`
+counts every vector, so it answers `403` to a restricted caller, who finds its indexes here.
+For that caller `limited` is `true`, `methods` is `["pca"]`, and the list leaves out every
+index without a vector the caller reads, whether the index is hidden, still being built or
+failed. An ordinary literal under the predicate and a vector of another dimension are no
+vectors of the index. The listing looks for the first such vector of each index, so an index
+whose vectors are all hidden is read through once per request, within the server's query
+timeout.
 
 The library computes a projection with
 `ds.indexes().vector().projection(name, &ProjectionConfig, &Control)`, or with

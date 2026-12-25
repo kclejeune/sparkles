@@ -633,6 +633,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
     routes! { p, tag = "Search", see = "embedding-map" => {
         POST "/$/vector/{ds}/{name}/projection" => "computeVectorProjection", "Compute a projection of a vector index"
             .doc("Computes a two-dimensional projection of the index's entities at the head and keeps it for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A persistent dataset also writes its projections beside the index, so that a restart does not compute them again. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.")
+            .param("branch")
             .query("method", string_enum(&["pca", "neighbours"]).default_val("pca"), "How the vectors are placed.")
             .param("timeout")
             .json_inline_body(false, "The sample, seed and layout steps.", closed_schema! {
@@ -646,6 +647,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
 
         GET "/$/vector/{ds}/{name}/projection" => "getVectorProjection", "Read a kept projection of a vector index"
             .doc("Returns the kept projection's method, commit, bounds, a density grid of 256 by 256 cells, its classes, and up to 50,000 points as `{entity, x, y, class?, colour?}`. `bbox` returns the points inside a region and its density, at most `limit`, those of lowest sampling priority when there are more, so zooming in keeps the points already shown. `colour` names a predicate whose first value per point is returned as an index into `colour.values`. `Accept: application/x-sparkles-points` returns the binary points format of the embedding map guide. A projection read at an older commit than the head has `stale: true`. A projection of a caller limited to part of the dataset is answered only at the commit it read.")
+            .param("branch")
             .q_enum("method", &["pca", "neighbours"], "The projection's method. The most recent of any method when absent.")
             .q_str("bbox", "`minX,minY,maxX,maxY`.")
             .query("limit", int_range(0, 50000).default_val(50000), "The most points to return.")
@@ -676,6 +678,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
 
         GET "/$/vector-projections/{ds}" => "listVectorProjections", "List the vector indexes a caller can project"
             .doc("Returns the vector indexes whose projection the caller may read, with the methods open to it, where `neighbours` needs an index with an HNSW graph. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.")
+            .param("branch")
             .ok_inline("The indexes.", obj_schema! {
                 *"limited": boolean() => "Whether the caller's access covers part of the dataset.",
                 *"indexes": array(obj_schema! {
@@ -686,7 +689,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
                     *"methods": array(string_enum(&["pca", "neighbours"])),
                 }),
             })
-            .errors(&[403, 404, 408, 503, 507]);
+            .errors(&[400, 403, 404, 408, 503, 507]);
     }}
 
     p.add(

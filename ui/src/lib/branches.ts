@@ -60,6 +60,7 @@ const BRANCH_ROUTES = new Set([
   'text',
   'geo',
   'vector',
+  'vector-projections',
   'rdfs',
   'cache',
   'backups',

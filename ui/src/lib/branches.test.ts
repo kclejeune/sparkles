@@ -95,6 +95,9 @@ describe('dataset targets', () => {
     expect(branchPath('/$/vector/prod%40dev/emb/recall')).toBe(
       '/$/vector/prod/emb/recall?branch=dev',
     );
+    expect(branchPath('/$/vector-projections/prod%40dev')).toBe(
+      '/$/vector-projections/prod?branch=dev',
+    );
   });
 
   it('leaves main, and the routes without branches, alone', () => {

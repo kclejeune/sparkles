@@ -75921,6 +75921,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "responses": {
@@ -75985,6 +75988,9 @@
               }
             },
             "description": "The indexes."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -76259,6 +76265,9 @@
             "$ref": "#/components/parameters/name"
           },
           {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
             "description": "The projection's method. The most recent of any method when absent.",
             "in": "query",
             "name": "method",
@@ -76444,6 +76453,9 @@
           },
           {
             "$ref": "#/components/parameters/name"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "description": "How the vectors are placed.",

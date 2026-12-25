@@ -525,6 +525,43 @@ async fn the_listing_names_the_methods_of_each_index() {
     assert_eq!(methods["flat"], &json!(["pca"]));
 }
 
+/// `branch=` lists the indexes of that branch, which need not be those of `main`.
+#[tokio::test]
+async fn the_listing_names_the_indexes_of_the_chosen_branch() {
+    let s = server_with(5, DbType::Persistent, None).await;
+    let (st, j) = json_of(&s.app, post("/$/branches/d", r#"{"name":"dev"}"#)).await;
+    assert_eq!(st, StatusCode::CREATED, "{j}");
+    let only_dev =
+        format!(r#"{{"predicate":"{EX}other","dimension":{DIM},"metric":"cosine","hnsw":false}}"#);
+    let (st, j) = json_of(
+        &s.app,
+        Request::put("/$/vector/d/only-dev?branch=dev")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(only_dev))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{j}");
+    for (query, want) in [
+        ("", vec!["e"]),
+        ("?branch=main", vec!["e"]),
+        ("?branch=dev", vec!["e", "only-dev"]),
+    ] {
+        let uri = format!("/$/vector-projections/d{query}");
+        let (st, listed) = json_of(&s.app, get(&uri)).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {listed}");
+        let names: Vec<&str> = listed["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, want, "{uri}");
+    }
+    let (st, j) = json_of(&s.app, get("/$/vector-projections/d?branch=none")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{j}");
+}
+
 /// A projection of a branch is kept for that branch, not swept as a stale dataset.
 #[tokio::test]
 async fn a_branch_keeps_its_projection() {

@@ -32627,7 +32627,10 @@ export interface operations {
     };
     listVectorProjections: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -32657,6 +32660,7 @@ export interface operations {
                     };
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -32796,6 +32800,8 @@ export interface operations {
     getVectorProjection: {
         parameters: {
             query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description The projection's method. The most recent of any method when absent. */
                 method?: "pca" | "neighbours";
                 /** @description `minX,minY,maxX,maxY`. */
@@ -32864,6 +32870,8 @@ export interface operations {
     computeVectorProjection: {
         parameters: {
             query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description How the vectors are placed. */
                 method?: "pca" | "neighbours";
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
