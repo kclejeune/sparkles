@@ -29,6 +29,8 @@
   import { LatestRun } from '$lib/supersede';
   import Icon from '$components/Icon.svelte';
   import InboxPanel from '$components/InboxPanel.svelte';
+  import SourceWithdrawalExplorer from '$components/SourceWithdrawalExplorer.svelte';
+  import type { WithdrawalTarget } from '$lib/source-withdrawal';
   import { reviewCounts } from '$lib/review-count.svelte';
   import IngestSettings from '$components/IngestSettings.svelte';
   import PageSearch from '$components/PageSearch.svelte';
@@ -52,6 +54,8 @@
   const scope = $derived({ target, at, graph, actor });
   let filter = $state<MemoryFilter>({ graphs: new Set(), agents: new Set() });
   let inboxCount = $state<number | null>(null);
+  /** The target of the withdrawal explorer, with the dataset target it was opened for. */
+  let withdrawal = $state.raw<{ ds: string; target: WithdrawalTarget } | null>(null);
 
   function showTab(t: 'overview' | 'inbox') {
     const q = new URLSearchParams(page.url.searchParams);
@@ -457,7 +461,14 @@
         </section>
 
         <section class="panel" aria-label="Sources">
-          <div class="panel-head"><h2>Sources</h2></div>
+          <div class="panel-head">
+            <h2>Sources</h2>
+            {#if !at}<button
+                class="btn sm"
+                onclick={() => (withdrawal = { ds: target, target: { kind: 'claim', iri: '' } })}
+                >Withdraw a claim</button
+              >{/if}
+          </div>
           <div class="panel-body card-body">
             {#if sources.loading}
               <p class="faint"><span class="spinner"></span></p>
@@ -467,7 +478,11 @@
               <p class="faint">No facts cite a source yet.</p>
             {:else}
               <table class="data">
-                <thead><tr><th>Source</th><th class="num">Facts</th></tr></thead>
+                <thead
+                  ><tr
+                    ><th>Source</th><th class="num">Facts</th>{#if !at}<th>Withdrawal</th>{/if}</tr
+                  ></thead
+                >
                 <tbody>
                   {#each sources.rows as r (v(r.source))}
                     <tr>
@@ -475,6 +490,20 @@
                         ><TermView term={r.source} {prefixes} onopen={openIri} /></td
                       >
                       <td class="num">{fmtInt(n(r.facts))}</td>
+                      {#if !at}<td>
+                          <!-- a passage belongs to its source, which is what is withdrawn -->
+                          {#if r.source?.type === 'uri' && !v(r.source).includes('#char=')}
+                            <button
+                              class="btn sm"
+                              aria-label={`Preview withdrawal of ${v(r.source)}`}
+                              onclick={() =>
+                                (withdrawal = {
+                                  ds: target,
+                                  target: { kind: 'source', iri: v(r.source) },
+                                })}>Preview withdrawal</button
+                            >
+                          {/if}
+                        </td>{/if}
                     </tr>
                   {/each}
                 </tbody>
@@ -572,6 +601,20 @@
     {/if}
   {/if}
 </div>
+
+{#if withdrawal && withdrawal.ds === target && !at}
+  <SourceWithdrawalExplorer
+    ds={withdrawal.ds}
+    target={withdrawal.target}
+    {prefixes}
+    canWrite={auth.can(ds, 'write')}
+    suggestions={{
+      source: sources.rows.map((r) => v(r.source)).filter((iri) => iri && !iri.includes('#char=')),
+    }}
+    onapplied={() => ds && loadOverview(ds, scope)}
+    onclose={() => (withdrawal = null)}
+  />
+{/if}
 
 <style>
   .page {

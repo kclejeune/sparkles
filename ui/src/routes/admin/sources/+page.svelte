@@ -1,6 +1,8 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import PageActions from '$components/PageActions.svelte';
+  import SourceWithdrawalExplorer from '$components/SourceWithdrawalExplorer.svelte';
+  import type { WithdrawalTarget } from '$lib/source-withdrawal';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -42,6 +44,8 @@
   let bundleId = $state('');
   let bundleVersion = $state('');
   let active = $state<AbortController | null>(null);
+
+  let withdrawal = $state.raw<{ ds: string; target: WithdrawalTarget } | null>(null);
 
   const admin = $derived(auth.hasServer('server-admin'));
   const sources = $derived(resources.filter((item) => item.kind === 'source'));
@@ -384,10 +388,23 @@
       {#if manifest}
         <div class="panel-body table-scroll">
           <table class="data">
-            <thead><tr><th>Graph</th><th>Distribution</th></tr></thead>
+            <thead><tr><th>Graph</th><th>Distribution</th><th>Withdrawal</th></tr></thead>
             <tbody>
               {#each manifest.plan.files as file, i (i)}
-                <tr><td class="mono">{file.graph}</td><td>{file.url}</td></tr>
+                <tr
+                  ><td class="mono">{file.graph}</td><td>{file.url}</td><td
+                    ><button
+                      class="btn sm"
+                      disabled={busy || !dataset}
+                      aria-label={`Preview withdrawal of ${file.graph}`}
+                      onclick={() =>
+                        (withdrawal = {
+                          ds: dataset,
+                          target: { kind: 'graph', iri: file.graph },
+                        })}>Preview withdrawal</button
+                    ></td
+                  ></tr
+                >
               {/each}
             </tbody>
           </table>
@@ -396,6 +413,18 @@
     </section>
   {/if}
 </div>
+
+{#if withdrawal && withdrawal.ds === dataset}
+  <SourceWithdrawalExplorer
+    ds={withdrawal.ds}
+    target={withdrawal.target}
+    prefixes={app.prefixes(withdrawal.ds)}
+    canWrite={auth.can(withdrawal.ds, 'write')}
+    suggestions={{ graph: [...new Set(manifest?.plan.files.map((f) => f.graph))] }}
+    onapplied={() => void app.refreshDatasets()}
+    onclose={() => (withdrawal = null)}
+  />
+{/if}
 
 <style>
   .fields {

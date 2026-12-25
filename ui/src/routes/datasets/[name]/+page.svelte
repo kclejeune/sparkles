@@ -62,6 +62,8 @@
   import CommunitiesPanel from '$components/CommunitiesPanel.svelte';
   import StatChips from '$components/StatChips.svelte';
   import CloneDialog from '$components/CloneDialog.svelte';
+  import SourceWithdrawalExplorer from '$components/SourceWithdrawalExplorer.svelte';
+  import type { WithdrawalTarget } from '$lib/source-withdrawal';
   import DatasetDialogs from '$components/DatasetDialogs.svelte';
   import DatasetSettingsTab from '$components/DatasetSettingsTab.svelte';
   import DescribePanel from '$components/DescribePanel.svelte';
@@ -375,6 +377,8 @@
 
   const uploads = useUploadDrafts();
   const canUpload = $derived(auth.can(name, 'write'));
+  /** The graph whose withdrawal is previewed, with the dataset target it belongs to. */
+  let withdrawal = $state.raw<{ ds: string; target: WithdrawalTarget } | null>(null);
   const uploadIdentity = $derived(
     uploadMetadata?.visit === branchVisit ? uploadMetadata.destination : null,
   );
@@ -1982,7 +1986,9 @@ ex:PersonShape a sh:NodeShape ;
           <table class="data">
             <thead
               ><tr
-                ><th>Graph</th><th class="num">Quads</th>{#if !revision}<th>Download</th>{/if}</tr
+                ><th>Graph</th><th class="num">Quads</th>{#if !revision}<th>Download</th><th
+                    >Withdrawal</th
+                  >{/if}</tr
               ></thead
             >
             <tbody>
@@ -2000,6 +2006,15 @@ ex:PersonShape a sh:NodeShape ;
                         href={headUrl(target, g.name)}
                         aria-label={'Download ' + (g.name ?? 'default graph')}>Download graph</a
                       ></td
+                    ><td
+                      >{#if g.name && !g.name.startsWith('urn:x-sparkles:')}{@const iri = g.name}
+                        <button
+                          class="btn sm"
+                          aria-label={`Preview withdrawal of ${iri}`}
+                          onclick={() =>
+                            (withdrawal = { ds: target, target: { kind: 'graph', iri } })}
+                          >Preview withdrawal</button
+                        >{/if}</td
                     >{/if}
                 </tr>
               {/each}
@@ -2066,6 +2081,18 @@ ex:PersonShape a sh:NodeShape ;
   graphs={stats?.graphs ?? []}
   onstarted={() => taskKick++}
 />
+
+{#if withdrawal && withdrawal.ds === target && !revision}
+  <SourceWithdrawalExplorer
+    ds={withdrawal.ds}
+    target={withdrawal.target}
+    {prefixes}
+    canWrite={canUpload && !readOnly}
+    suggestions={{ graph: namedGraphs.filter((g) => !g.startsWith('urn:x-sparkles:')) }}
+    onapplied={refreshAll}
+    onclose={() => (withdrawal = null)}
+  />
+{/if}
 
 <style>
   .review-link {
