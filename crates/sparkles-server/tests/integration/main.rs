@@ -11,6 +11,8 @@ mod cli_analysis;
 mod cli_auth;
 #[cfg(feature = "backup")]
 mod cli_backup;
+#[cfg(feature = "bolt")]
+mod cli_bolt;
 mod cli_branch;
 mod cli_branch_ops;
 mod cli_branch_relink;

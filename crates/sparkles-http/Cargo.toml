@@ -21,6 +21,7 @@ sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true, features = ["json"] }
 sparkles-graphql = { workspace = true, optional = true }
 sparkles-cypher = { workspace = true, optional = true }
+sparkles-bolt = { workspace = true, optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true
 spargebra.workspace = true
@@ -52,6 +53,7 @@ libc.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
+tokio-rustls.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
@@ -80,7 +82,7 @@ clap = { workspace = true, features = ["env"] }
 rustix.workspace = true
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "cypher", "embed-local", "mapping-sqlite", "mapping-parquet"]
+default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "cypher", "bolt", "embed-local", "mapping-sqlite", "mapping-parquet"]
 mcp = ["sparkles-runtime/mcp"]
 failpoints = ["sparkles-runtime/failpoints"]
 # Dev-only test fixture feature (opt-in via downstream `[dev-dependencies]`, never in default/production builds).
@@ -108,6 +110,7 @@ backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/en
 fmt = ["sparkles/fmt", "dep:sparkles-fmt", "sparkles-runtime/fmt"]
 graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql"]
 cypher = ["dep:sparkles-cypher", "sparkles/cypher", "sparkles-runtime/cypher"]
+bolt = ["cypher", "dep:sparkles-bolt", "dep:base64"]
 mimalloc = ["sparkles-runtime/mimalloc"]
 otel = ["sparkles-runtime/otel"]
 

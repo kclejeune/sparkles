@@ -745,6 +745,9 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     if let Some(addr) = &a.metrics_addr {
         exposure::check_metrics_addr(addr, a.auth_config.is_some(), a.allow_open_network)?;
     }
+    #[cfg(feature = "bolt")]
+    a.bolt
+        .check(a.auth_config.is_some(), a.allow_open_network)?;
     ensure!(
         a.tls.tls_cert.is_none() || a.unix_socket.is_none(),
         "TLS requires TCP"
@@ -863,11 +866,15 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
             overrides.insert(key, v);
         }
     }
+    #[cfg(feature = "bolt")]
+    let bolt_bind = &a.bolt.bolt_bind;
+    #[cfg(not(feature = "bolt"))]
+    let bolt_bind = None::<&str>;
     let mut plan = json!({
         "version": 1,
         "server": {
             "host": a.host, "port": a.port, "data": a.data, "unixSocket": a.unix_socket,
-            "metricsAddr": a.metrics_addr, "readOnly": a.read_only, "timeout": a.timeout.unwrap_or(60.),
+            "metricsAddr": a.metrics_addr, "boltBind": bolt_bind, "readOnly": a.read_only, "timeout": a.timeout.unwrap_or(60.),
             "shutdownGrace": a.shutdown_grace, "watchConfig": watch, "readiness": ready,
             "allowOpenNetwork": a.allow_open_network, "auth": a.auth_config.is_some(),
         },

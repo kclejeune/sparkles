@@ -41,6 +41,8 @@ pub use sparkles_runtime::http::caller;
 mod changes;
 mod commit_graph;
 pub use sparkles_runtime::http::conditional;
+#[cfg(feature = "bolt")]
+pub mod bolt;
 pub mod cursor;
 #[cfg(feature = "cypher")]
 mod cypher;

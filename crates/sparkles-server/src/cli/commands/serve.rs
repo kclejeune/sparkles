@@ -1,6 +1,8 @@
 //! `sparkles serve`: run the Fuseki-compatible HTTP/SPARQL server with web UI and optional
 //! MCP, GraphQL, TLS, replication, and OpenTelemetry services.
 
+#[cfg(feature = "bolt")]
+mod bolt;
 mod listener;
 pub(crate) mod plan;
 use super::{shex as shex_cmd, vector as vector_cmd};
@@ -276,6 +278,9 @@ pub struct ServeArgs {
         help_heading = "Optional services and models"
     )]
     pub cypher_max_path_length: u32,
+    #[cfg(feature = "bolt")]
+    #[command(flatten, next_help_heading = "Network and HTTP")]
+    pub bolt: bolt::BoltArgs,
     // what the imports of a ShEx schema may read
     #[command(flatten, next_help_heading = "Search, reasoning, and validation")]
     pub shex_imports: shex_cmd::ImportArgs,
@@ -1004,6 +1009,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         graphql,
         #[cfg(feature = "cypher")]
         cypher_max_path_length,
+        #[cfg(feature = "bolt")]
+            bolt: bolt_args,
         shex_imports,
         gsp_direct_naming,
         no_access_log,
@@ -1125,6 +1132,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     if let Some(addr) = &metrics_addr {
         exposure::check_metrics_addr(addr, auth_config.is_some(), allow_open_network)?;
     }
+    #[cfg(feature = "bolt")]
+    bolt_args.check(auth_config.is_some(), allow_open_network)?;
     if tls_args.tls_cert.is_some() && unix_socket.is_some() {
         bail!("--tls-cert applies to the TCP listener, not to --unix-socket");
     }
@@ -1511,6 +1520,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     ) {
         tracing::warn!(target: "sparkles", "{w}");
     }
+    #[cfg(feature = "bolt")]
+    if let Some(w) = bolt_args.warning(tls_args.tls_cert.is_some()) {
+        tracing::warn!(target: "sparkles", "{w}");
+    }
     let st = Arc::new(st);
     providers.attach(&st);
     otel::register_metrics(&st);
@@ -1740,6 +1753,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 }
             });
         }
+        #[cfg(feature = "bolt")]
+        let mut bolt = bolt_args.start(&st, listener.as_ref(), grace).await?;
+        #[cfg(feature = "bolt")]
+        let stop_bolt = bolt.as_mut().and_then(bolt::Running::stopper);
         #[cfg(unix)]
         let unix = match &unix_socket {
             Some(path) => Some(bind_unix(path)?),
@@ -1890,6 +1907,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             }
             tracing::info!(target: "sparkles", "shutting down: finishing requests in flight (up to {grace:?})");
             let _ = draining_tx.send(());
+            #[cfg(feature = "bolt")]
+            if let Some(stop) = stop_bolt {
+                let _ = stop.send(());
+            }
         };
         let limits = connection_limits;
         let stats = st.transport.get_or_init(Default::default).clone();
@@ -1923,6 +1944,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             };
             let serve = transport::serve(l, app, limits, stats, shutdown);
             let drained = shutdown::drain(serve, draining, grace).await?;
+            #[cfg(feature = "bolt")]
+            if let Some(b) = bolt {
+                b.stopped(grace).await;
+            }
             if drained == shutdown::Drained::GraceElapsed {
                 tracing::warn!(target: "sparkles",
                     "shutdown grace of {grace:?} elapsed: cancelling the requests still in flight"
@@ -1953,6 +1978,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             }
             None => shutdown::Drained::Finished,
         };
+        #[cfg(feature = "bolt")]
+        if let Some(b) = bolt {
+            b.stopped(grace).await;
+        }
         if drained == shutdown::Drained::GraceElapsed {
             tracing::warn!(target: "sparkles",
                 "shutdown grace of {grace:?} elapsed: cancelling the requests still in flight"

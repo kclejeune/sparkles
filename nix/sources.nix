@@ -173,6 +173,7 @@ let
     "sparkles-office"
     "sparkles-memory-import"
     "sparkles-client"
+    "sparkles-bolt"
     "sparkles-openapi"
     "sparkles-lsp"
   ];

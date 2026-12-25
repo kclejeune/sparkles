@@ -185,6 +185,7 @@ fn standard_profile() -> bool {
             feature = "tls",
             feature = "graphql",
             feature = "cypher",
+            feature = "bolt",
             feature = "pdf",
             feature = "pdf-ocr",
             feature = "office",
