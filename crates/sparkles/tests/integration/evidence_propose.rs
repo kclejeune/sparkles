@@ -1354,10 +1354,26 @@ fn cross_dataset_stored_fact_is_held_and_protected_from_retention() {
             .unwrap()
             .is_empty()
     );
-    // releasing the hold lets retention reclaim fact_b
+    // releasing the hold lets retention reclaim fact_b, which the change log rebuilds
+    // for as long as it records the commits since
     assert!(evidence::release_hold(&b, hold_id).unwrap());
     b.store().compact().unwrap();
     b.store().history_tick().unwrap();
+    let kept = b.store().history().reconstructable;
+    assert!(
+        !kept.iter().any(|&(x, y)| (x..=y).contains(&fact_b)),
+        "{kept:?}"
+    );
+    Resolution::new(Control::none())
+        .unwrap()
+        .stored_fact("f", &cat, &fact_ref, |_, _| all())
+        .unwrap();
+    b.store()
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(
         code(Resolution::new(Control::none()).unwrap().stored_fact(
             "f",

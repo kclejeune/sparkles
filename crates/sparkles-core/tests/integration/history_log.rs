@@ -191,6 +191,14 @@ fn opts() -> StoreOptions {
     }
 }
 
+/// Whether a retained generation holds the state of a commit.
+fn kept(s: &Store, seq: u64) -> bool {
+    s.history()
+        .reconstructable
+        .iter()
+        .any(|&(a, b)| (a..=b).contains(&seq))
+}
+
 #[test]
 fn every_commit_equals_the_replayed_states() {
     for persistent in [true, false] {
@@ -435,11 +443,8 @@ fn history_reaches_back_past_compactions_and_collected_generations() {
         &s,
         "DELETE DATA { <urn:a> <urn:name> \"Anna\" } ; INSERT DATA { <urn:a> <urn:name> \"Annie\" }",
     );
-    // commit 1 can no longer be read, but its changes are recorded
-    assert!(
-        s.snapshot_at(&At::Commit(1), &HistoryOptions::default())
-            .is_err()
-    );
+    // no generation holds commit 1, but its changes are recorded
+    assert!(!kept(&s, 1));
     let r = s
         .history_changes(&HistoryQuery {
             subjects: vec![Term::NamedNode(NamedNode::new("urn:a").unwrap())],
@@ -1470,10 +1475,7 @@ fn diffs_read_the_change_log_where_states_are_gone() {
             };
         }
         assert_eq!((rem, add), delta(&states[&a], &states[&b]), "{a}..{b}");
-        let readable = s
-            .snapshot_at(&At::Commit(a.min(b)), &HistoryOptions::default())
-            .is_ok();
-        if !readable && a != b {
+        if !kept(&s, a.min(b)) && a != b {
             via_log += 1;
             assert_eq!(d.method, sparkles_core::store::DiffMethod::Log, "{a}..{b}");
         }
@@ -1513,11 +1515,7 @@ fn the_change_feed_reads_the_change_log_where_generations_are_gone() {
     upd(&s, "INSERT DATA { <urn:last> <urn:p0> 1 }");
     states.insert(s.head_commit().seq, live(&s));
     let head = s.head_commit().seq;
-    assert!(
-        s.snapshot_at(&At::Commit(1), &HistoryOptions::default())
-            .is_err(),
-        "the first commits' generations are collected"
-    );
+    assert!(!kept(&s, 1), "the first commits' generations are collected");
     // follow the feed from the start in pages of several sizes
     for size in [1, 7, 100] {
         let o = ChangesOptions {
@@ -1610,6 +1608,249 @@ fn a_log_ahead_of_the_data_starts_again() {
         "<urn:new>"
     );
     assert_eq!(r.changes.last().unwrap().commit.seq, 6);
+}
+
+/// The lines of the state at `seq`.
+fn state_at(s: &Store, seq: u64) -> sparkles_core::Result<BTreeSet<String>> {
+    let (snap, r) = s.snapshot_at(&At::Commit(seq), &HistoryOptions::default())?;
+    assert_eq!((r.commit.seq, snap.commit), (seq, seq));
+    // what the state counts and scans agree
+    let lines = lines(&snap);
+    assert_eq!(snap.len(), lines.len() as u64, "commit {seq}");
+    Ok(lines)
+}
+
+/// Whether `seq` lies in one of `ranges`.
+fn within(ranges: &[(u64, u64)], seq: u64) -> bool {
+    ranges.iter().any(|&(a, b)| a <= seq && seq <= b)
+}
+
+#[test]
+fn expired_states_are_reconstructed_from_the_log() {
+    for persistent in [true, false] {
+        for seed in [3, 11, 42] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("db");
+            let s = match persistent {
+                true => Store::open(&root, opts()).unwrap(),
+                false => Store::in_memory(opts()),
+            };
+            let states = churn(&s, seed, 200);
+            if persistent {
+                s.compact().unwrap();
+            }
+            let check = |s: &Store| {
+                let kept = s.history().reconstructable;
+                let from_log = s.reconstructable_from_log().unwrap();
+                assert!(!from_log.is_empty());
+                let mut rebuilt = 0;
+                for (&seq, want) in &states {
+                    assert_ne!(
+                        within(&kept, seq),
+                        within(&from_log, seq),
+                        "commit {seq} is in one of {kept:?} and {from_log:?}"
+                    );
+                    assert_eq!(&state_at(s, seq).unwrap(), want, "commit {seq}");
+                    rebuilt += u64::from(within(&from_log, seq));
+                }
+                assert!(rebuilt > 100, "{rebuilt}");
+            };
+            check(&s);
+            if persistent {
+                // from the files alone
+                drop(s);
+                check(&Store::open(&root, opts()).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reconstructed_state_answers_queries_through_a_view() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&dir.path().join("db"), opts()).unwrap();
+    upd(
+        &s,
+        "INSERT DATA { <urn:a> <urn:name> \"Ann\" . GRAPH <urn:secret> { <urn:a> <urn:pay> \"ten\" } \
+         <urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:a> <urn:name> \"Ann\" )>> }",
+    );
+    // the terms leave the store, and a compaction leaves their entries behind
+    upd(&s, "DROP ALL");
+    upd(&s, "INSERT DATA { <urn:z> <urn:name> \"Zed\" }");
+    s.compact().unwrap();
+    assert_eq!(s.reconstructable_from_log().unwrap(), [(0, 2)]);
+    let (snap, _) = s
+        .snapshot_at(&At::Commit(1), &HistoryOptions::default())
+        .unwrap();
+    let all = "SELECT ?s ?o WHERE { { ?s <urn:name>|<urn:pay> ?o } UNION { GRAPH ?g { ?s <urn:name>|<urn:pay> ?o } } }";
+    assert_eq!(select(snap.clone(), all, &QueryOptions::default()).len(), 2);
+    let reified = "SELECT ?r WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:a> <urn:name> ?n )>> }";
+    assert_eq!(
+        select(snap.clone(), reified, &QueryOptions::default()).len(),
+        1
+    );
+    // the caller's view applies to the reconstructed state as to any other
+    let view = GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["default"], &[])),
+        Graphs::none(),
+    );
+    let o = QueryOptions {
+        graphs: Some(Arc::new(view)),
+        ..Default::default()
+    };
+    let got = select(snap, all, &o);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(!got[0].contains("ten"), "{got:?}");
+    // nothing reached the live state
+    assert_eq!(live(&s).len(), 1);
+}
+
+#[test]
+fn a_hole_in_the_log_ends_reconstruction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let s = Store::open(&root, opts()).unwrap();
+    let set = |on: bool| {
+        s.set_change_log_settings(ChangeLogSettings {
+            enabled: Some(on),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    for i in 1..=3 {
+        upd(&s, &format!("INSERT DATA {{ <urn:s{i}> <urn:p> {i} }}"));
+    }
+    set(false);
+    upd(&s, "INSERT DATA { <urn:s4> <urn:p> 4 }");
+    set(true);
+    for i in 5..=7 {
+        upd(&s, &format!("INSERT DATA {{ <urn:s{i}> <urn:p> {i} }}"));
+    }
+    s.compact().unwrap();
+    assert_eq!(s.history().reconstructable, [(7, 7)]);
+    assert_eq!(s.reconstructable_from_log().unwrap(), [(4, 6)]);
+    assert_eq!(state_at(&s, 4).unwrap().len(), 4);
+    let Err(Error::HistoryGone(g)) = state_at(&s, 3) else {
+        panic!("commit 4 is not recorded")
+    };
+    assert!(
+        g.message
+            .contains("the change log does not record commit 4 "),
+        "{}",
+        g.message
+    );
+    assert_eq!(g.reconstructable, [(7, 7)]);
+    // a pin holds a generation, which no expired commit has
+    assert!(matches!(
+        s.create_snapshot("late", &At::Commit(5), None),
+        Err(Error::HistoryGone(_))
+    ));
+    // without the log nothing is rebuilt, cached or not
+    state_at(&s, 5).unwrap();
+    set(false);
+    assert!(s.reconstructable_from_log().unwrap().is_empty());
+    assert!(matches!(state_at(&s, 5), Err(Error::HistoryGone(_))));
+}
+
+#[test]
+fn a_bulk_commit_the_log_summarizes_ends_reconstruction() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 1,
+            change_log_bulk_max_quads: 50,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let nt = |n: usize, off: usize| {
+        let s: String = (off..off + n)
+            .map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"))
+            .collect();
+        Source::from_bytes(s.into_bytes(), RdfFormat::Turtle, None)
+    };
+    s.load(&[nt(20, 0)]).unwrap();
+    s.load(&[nt(60, 20)]).unwrap();
+    upd(&s, "INSERT DATA { <urn:x> <urn:p> 1 }");
+    s.compact().unwrap();
+    assert_eq!(s.reconstructable_from_log().unwrap(), [(2, 2)]);
+    assert_eq!(state_at(&s, 2).unwrap().len(), 80);
+    let Err(Error::HistoryGone(g)) = state_at(&s, 1) else {
+        panic!("commit 2 is a summary")
+    };
+    assert!(
+        g.message.contains("commit 2 (a bulk commit"),
+        "{}",
+        g.message
+    );
+}
+
+#[test]
+fn reconstruction_stays_within_its_budget_and_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let s = Store::open(&root, opts()).unwrap();
+    for i in 0..50 {
+        let quads: String = (0..20)
+            .map(|j| format!("<urn:s{i}> <urn:p{j}> \"value {i} {j}\" . "))
+            .collect();
+        upd(&s, &format!("INSERT DATA {{ {quads} }}"));
+    }
+    upd(&s, "DROP ALL");
+    s.compact().unwrap();
+    // the state is kept in the history cache
+    let before = s.history();
+    state_at(&s, 50).unwrap();
+    let built = s.history();
+    assert_eq!(built.materializations, before.materializations + 1);
+    assert_eq!(built.cache_entries, 1);
+    assert!(built.cache_bytes > 0);
+    state_at(&s, 50).unwrap();
+    let again = s.history();
+    assert_eq!(again.materializations, built.materializations);
+    assert!(again.hits > built.hits);
+    // a request's own memory limit holds
+    let e = s
+        .snapshot_at_limited(&At::Commit(49), &HistoryOptions::default(), 64 << 10)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+    let (snap, _, bytes) = s
+        .snapshot_at_limited_bytes(&At::Commit(49), &HistoryOptions::default(), 64 << 20)
+        .unwrap();
+    assert_eq!(snap.len(), 980);
+    assert!(bytes > 0);
+    // so do a cancellation and a deadline
+    let cancelled = HistoryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.snapshot_at(&At::Commit(48), &cancelled),
+        Err(Error::Cancelled)
+    ));
+    let late = HistoryOptions {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.snapshot_at(&At::Commit(48), &late),
+        Err(Error::Timeout)
+    ));
+    // and the size of the history cache
+    drop(s);
+    let s = Store::open(
+        &root,
+        StoreOptions {
+            history_cache_bytes: 16 << 10,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let e = state_at(&s, 50).unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
 }
 
 /// The directory benchmarks write to: `SPARKLES_BENCH_DIR`, or a temporary directory

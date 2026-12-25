@@ -2761,6 +2761,23 @@ impl Store {
             (None, None)
         };
 
+        // The change log's records up to this head belong to the history being replaced.
+        // Drop them before the intent is durable, so that no crash can leave a log that a
+        // change feed or a reconstruction would apply to the adopted states. An adoption
+        // that fails after this loses recorded changes, never correctness.
+        if is_same_head
+            && let Some(log) = &self.changelog
+            && let Err(e) = log.remove_all()
+        {
+            cleanup_adopt_rollback_files(
+                root,
+                rollback_commits_file.as_deref(),
+                rollback_annotations_file.as_deref(),
+            );
+            let _ = std::fs::remove_dir_all(&local_gen_dir);
+            return Err(e);
+        }
+
         // Persist `pending_adoption` intent BEFORE touching live catalog/annotations or
         // switching `CURRENT` (P1-1, P1-2). Enter the same-head epoch guard atomically
         // with durable intent persistence so any subsequent fault (including `after-intent`)
@@ -3101,7 +3118,7 @@ impl Store {
                 for (no, dir) in superseded {
                     h.gens.remove(&no);
                     h.open.retain(|(n, _)| *n != no);
-                    h.cache.retain(|c| c.generation != no);
+                    h.forget_states(no);
                     h.superseded_gens.insert(no, dir);
                 }
             } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {

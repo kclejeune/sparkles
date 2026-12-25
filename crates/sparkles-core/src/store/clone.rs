@@ -1301,7 +1301,11 @@ impl Store {
         }
         // Rebuilds can read a filtered, linked or delta-bearing snapshot. A
         // damaged base must fail capture even when only a subset is needed.
-        let generation = &snap.generation;
+        // A state rebuilt from the change log reads the files of the one it starts from.
+        let mut generation = &snap.generation;
+        while let Some(base) = &generation._base {
+            generation = base;
+        }
         if let Some(d) = &generation.meta.directory
             && let Some(src) = generation
                 .link

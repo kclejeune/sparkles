@@ -207,6 +207,24 @@ async fn pagination() {
     // once a report of the new snapshot replaces it, the old cursor is stale
     let fresh = ok(&s.app, "/$/schema/t/classes?limit=1").await;
     assert_eq!(fresh["total"], 2501);
+    // unless the change log rebuilds its snapshot
+    let rebuilt = ok(
+        &s.app,
+        &format!("/$/schema/t/classes?limit=1000&cursor={next}"),
+    )
+    .await;
+    assert_eq!(iris(&rebuilt), iris(&p2));
+    let (status, _) = get(&s.app, "/$/schema/t/classes?limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    s.state
+        .get("t")
+        .unwrap()
+        .store
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let (status, j) = get(
         &s.app,
         &format!("/$/schema/t/classes?limit=1000&cursor={next}"),

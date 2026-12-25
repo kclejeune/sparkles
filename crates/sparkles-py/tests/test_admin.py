@@ -58,10 +58,15 @@ def test_retention_and_memory_history() -> None:
     assert names(ds, at=1) == ["A"]
     with pytest.raises(NotFoundError):
         names(ds, at=99)
-    # without a window or a snapshot, an in-memory dataset keeps no past states
+    # without a window or a snapshot, an in-memory dataset keeps no past states, and
+    # reads them for as long as its change log can rebuild them
     other = Dataset()
     other.add(Triple(ex("a"), ex("name"), Literal("A")))
     other.add(Triple(ex("b"), ex("name"), Literal("B")))
+    assert names(other, at=1) == ["A"]
+    from_log = other.settings.retention.reset()["reconstructableFromLog"]
+    assert any(r["from"] <= 1 <= r["to"] for r in from_log or [])
+    other.settings.change_log.set({"enabled": False})
     with pytest.raises(NotFoundError, match="no longer reconstructable"):
         names(other, at=1)
 

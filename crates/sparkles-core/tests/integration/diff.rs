@@ -801,11 +801,12 @@ fn budgets_and_cancellation() {
 fn in_memory_history_and_diffs() {
     let s = Store::in_memory(StoreOptions {
         bulk_threshold: 6,
+        change_log: false,
         ..Default::default()
     });
     let u = |q: &str| update(&s, q, &QueryOptions::default()).unwrap();
     u("INSERT DATA { <urn:a> <urn:p> 1 }");
-    // without retention or pins only the head is readable
+    // without retention, pins or a change log only the head is readable
     let e = s
         .snapshot_at(&At::Commit(0), &Default::default())
         .err()

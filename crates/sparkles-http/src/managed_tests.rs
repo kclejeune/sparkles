@@ -1366,6 +1366,13 @@ async fn cross_dataset_claims_proposal_holds_referenced_dataset_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    // the change log would rebuild the state that the hold no longer keeps
+    inv.store
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     inv.store.compact().unwrap();
     inv.store.history_tick().unwrap();
     let (status, gone) = call(

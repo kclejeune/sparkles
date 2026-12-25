@@ -702,6 +702,7 @@ fn history_status<'py>(
             "dataset":ds.name().unwrap_or("dataset"),"datasetId":ds.dataset_id(),
             "head":h.head,"oldestReconstructable":h.oldest_reconstructable(),
             "reconstructable":h.reconstructable.iter().map(|(a,b)|serde_json::json!({"from":a,"to":b})).collect::<Vec<_>>(),
+            "reconstructableFromLog":ds.history().reconstructable_from_log().ok().map(|r|r.iter().map(|(a,b)|serde_json::json!({"from":a,"to":b})).collect::<Vec<_>>()),
             "bytes":h.bytes,"retention":retention_json(h.retention),"snapshots":h.snapshots,
             "schedules":ds.settings().retention().get().schedules.iter().map(|s|serde_json::json!({"prefix":s.prefix,"every":format!("{}s",s.every_ms/1000),"keepLast":s.keep_last})).collect::<Vec<_>>(),
             "changeLog":ds.settings().change_log().status(),

@@ -43,6 +43,18 @@ fn snapshot_json(s: &NamedSnapshot) -> J {
     json
 }
 
+/// The ranges of expired commits that the change log can reconstruct, null when its index
+/// cannot be read.
+fn from_log(ds: &Dataset) -> J {
+    match ds.dataset.history().reconstructable_from_log() {
+        Ok(r) => ranges(&r),
+        Err(e) => {
+            tracing::warn!(dataset = %ds.name, error = %e, "cannot read the change log's index");
+            J::Null
+        }
+    }
+}
+
 fn history_json(name: &str, ds: &Dataset, h: &sparkles::history::HistoryStatus) -> J {
     json!({
         "dataset": name,
@@ -50,6 +62,7 @@ fn history_json(name: &str, ds: &Dataset, h: &sparkles::history::HistoryStatus) 
         "head": h.head,
         "oldestReconstructable": h.oldest_reconstructable(),
         "reconstructable": ranges(&h.reconstructable),
+        "reconstructableFromLog": from_log(ds),
         "bytes": h.bytes,
         "generations": h.generations.iter().map(|g| json!({
             "name": g.name,
@@ -420,8 +433,11 @@ pub(super) async fn delete_snapshot(
 
 pub(super) async fn get_history(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
-    let h = ds.dataset.history().status();
-    Ok(Json(history_json(&name, &ds, &h)))
+    blocking(move || {
+        let h = ds.dataset.history().status();
+        Ok(Json(history_json(&name, &ds, &h)))
+    })
+    .await
 }
 
 pub(super) async fn put_history(
@@ -675,7 +691,12 @@ pub(super) fn negotiate_datetime(ds: &Dataset, ms: i64) -> sparkles::Result<At> 
         Err(sparkles::Error::NotFound(_)) => 0,
         Err(e) => return Err(e),
     };
-    let readable = &h.reconstructable;
+    let mut readable = h.reconstructable;
+    if !readable.iter().any(|&(a, b)| (a..=b).contains(&wanted)) {
+        // disjoint from the ranges of the retained states
+        readable.extend(ds.dataset.history().reconstructable_from_log()?);
+        readable.sort_unstable();
+    }
     let seq = readable
         .iter()
         .rev()

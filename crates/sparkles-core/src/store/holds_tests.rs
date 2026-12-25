@@ -10,6 +10,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 
 const EV: OwnerKind = OwnerKind::Evidence;
 
+/// Without a change log, from which a read would bring back the states that these tests
+/// expect a release to end.
+fn kept_only() -> StoreOptions {
+    StoreOptions {
+        change_log: false,
+        ..Default::default()
+    }
+}
+
 fn upd(s: &Store, u: &str) {
     crate::sparql::update::update(s, u, &crate::sparql::QueryOptions::default()).unwrap();
 }
@@ -68,7 +77,7 @@ fn minimum_reader(root: &Path) -> u64 {
 fn setup() -> (tempfile::TempDir, PathBuf, Store) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("ds");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     bump(&s, 3);
     assert_eq!(s.head_commit().seq, 3);
     (dir, root, s)
@@ -105,7 +114,7 @@ fn a_hold_keeps_its_generation_across_compaction_and_reopens() {
     assert!(readable(&s, 1));
     assert!(!readable(&s, 4), "commit 4 was only in gen-0002");
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap(), std::slice::from_ref(&a.hold));
     assert_eq!(gens(&root), ["gen-0001", "gen-0003"]);
     assert!(readable(&s, 1));
@@ -115,7 +124,7 @@ fn a_hold_keeps_its_generation_across_compaction_and_reopens() {
     assert_eq!(gens(&root), ["gen-0003"]);
     assert!(!readable(&s, 1));
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert!(s.source_holds().unwrap().is_empty());
 }
 
@@ -268,7 +277,7 @@ fn branch_commits_are_held_where_they_were_made_and_hold_the_branch() {
     assert!(s.branch("dev").is_err());
     assert_ne!(a.hold.id, id(2));
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap().len(), 1);
     assert!(readable(&s, 2));
     // the deleted branch cannot be held again
@@ -325,10 +334,10 @@ fn a_held_branch_starting_commit_stays_readable_on_the_branch() {
         .unwrap();
     check(&s);
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     check(&s);
     // the same in memory, where the branch's window passes its starting commit
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(kept_only());
     s.set_retention(Retention {
         keep_commits: Some(1),
         keep_age_ms: None,
@@ -353,7 +362,7 @@ fn a_held_branch_starting_commit_stays_readable_on_the_branch() {
 
 #[test]
 fn in_memory_holds_keep_their_states() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(kept_only());
     s.set_retention(Retention {
         keep_commits: Some(2),
         keep_age_ms: None,
@@ -495,7 +504,7 @@ fn the_holds_are_bounded() {
         .len();
     assert!(size < crate::holds::MAX_FILE_BYTES, "{size}");
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.held_commits().unwrap(), crate::holds::MAX_COMMITS);
     s.release_holds(EV, &[id(1)]).unwrap();
     s.acquire_hold(EV, id(100), &[at(&s, 1)]).unwrap();
@@ -521,7 +530,7 @@ fn crash_acquiring(failpoint: &'static str) -> (tempfile::TempDir, PathBuf, Stor
     let protects_2 = s.family.holds.index.load().holds(s.dataset_id(), 2);
     assert_eq!(live.contains(&id(2)), protects_2, "{failpoint}");
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     (dir, root, s)
 }
 
@@ -569,7 +578,7 @@ fn an_interrupted_release_keeps_the_hold_or_drops_it_whole() {
     // released on disk, still protected in the stopped process
     assert!(s.family.holds.index.load().holds(s.dataset_id(), 1));
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert!(s.source_holds().unwrap().is_empty());
     assert_eq!(gens(&root), ["gen-0002"]);
 }
@@ -602,7 +611,7 @@ fn an_interrupted_branch_deletion_releases_before_it_deletes() {
     }));
     assert!(r.is_err());
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert!(s.source_holds().unwrap().is_empty());
     assert!(s.branch("dev").is_ok(), "the branch stays");
     s.delete_branch("dev", false).unwrap();
@@ -616,7 +625,7 @@ fn unreadable_holds_keep_every_past_state() {
     bump(&s, 1);
     drop(s);
     std::fs::write(root.join(crate::holds::FILE), b"{not json").unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(code(s.source_holds()), "holds-unavailable");
     assert_eq!(
         code(s.acquire_hold(EV, id(1), &[at(&s, 4)])),
@@ -649,14 +658,14 @@ fn unreadable_holds_keep_every_past_state() {
     drop(s);
     let other = crate::holds::encode(id(5), &Default::default());
     std::fs::write(root.join(crate::holds::FILE), other).unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(code(s.source_holds()), "holds-unavailable");
     drop(s);
     // a newer format refuses the open
     let newer = format!(r#"{{"format":3,"datasetId":"{}"}}"#, id(5));
     std::fs::write(root.join(crate::holds::FILE), newer).unwrap();
     assert!(matches!(
-        Store::open(&root, StoreOptions::default()),
+        Store::open(&root, kept_only()),
         Err(Error::Unsupported(_))
     ));
 }
@@ -715,7 +724,7 @@ fn a_cross_dataset_hold_writes_format_2_reopens_and_checks_origin_conflicts() {
     bump(&s, 2);
     s.compact().unwrap();
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     let holds = s.source_hold_details().unwrap();
     assert_eq!(holds.len(), 2);
     assert_eq!(holds[0].for_dataset, None);
@@ -843,7 +852,7 @@ fn readable_commits_report_an_unreadable_current() {
 fn offline_retention_of_a_dataset_in_a_directory_named_branches_reads_its_own_holds() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(crate::store::BRANCHES_DIR).join("ds");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     s.set_retention(Retention {
         keep_commits: Some(100),
         keep_age_ms: None,
@@ -875,7 +884,7 @@ fn an_oversized_holds_file_opens_the_dataset_and_fails_closed() {
     let mut bytes = vec![b' '; crate::holds::MAX_FILE_BYTES as usize + 1];
     bytes.extend_from_slice(br#"{"format":3}"#);
     std::fs::write(root.join(crate::holds::FILE), bytes).unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(code(s.source_holds()), "holds-unavailable");
     bump(&s, 3);
     s.compact().unwrap();
@@ -901,7 +910,7 @@ fn a_hold_whose_rename_fails_stays_protected_and_is_written_on_retry() {
     let again = s.acquire_hold(EV, id(1), &[at(&s, 1)]).unwrap();
     assert!(!again.created);
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap().len(), 1);
     assert!(readable(&s, 1));
 }
@@ -1027,7 +1036,7 @@ fn a_hold_whose_file_is_replaced_stays_protected_in_the_running_store() {
     s.compact().unwrap();
     assert!(readable(&s, 1));
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap().len(), 1);
     assert!(readable(&s, 1));
 }
@@ -1070,7 +1079,7 @@ fn held_memory_states_keep_their_commit_metadata_past_the_ring() {
 
 #[test]
 fn a_branch_deletion_drops_the_memory_states_it_released() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(kept_only());
     s.set_retention(Retention {
         keep_commits: Some(2),
         keep_age_ms: None,
@@ -1112,7 +1121,7 @@ fn damaged_holds_files_open_and_fail_closed() {
     let path = root.join(crate::holds::FILE);
     let good = std::fs::read(&path).unwrap();
     std::fs::write(&path, br#"{"format":"one"}"#).unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(code(s.source_holds()), "holds-unavailable");
     bump(&s, 1);
     drop(s);
@@ -1123,14 +1132,14 @@ fn damaged_holds_files_open_and_fail_closed() {
         std::fs::write(&path, &good).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&path).is_err() {
-            let s = Store::open(&root, StoreOptions::default()).unwrap();
+            let s = Store::open(&root, kept_only()).unwrap();
             assert_eq!(code(s.source_holds()), "holds-unavailable");
             drop(s);
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     std::fs::write(&path, &good).unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap().len(), 1);
 }
 
@@ -1138,7 +1147,7 @@ fn damaged_holds_files_open_and_fail_closed() {
 /// the holds acquired since.
 #[test]
 fn concurrent_memory_holds_never_lose_a_held_state() {
-    let s = Arc::new(Store::in_memory(StoreOptions::default()));
+    let s = Arc::new(Store::in_memory(kept_only()));
     s.set_retention(Retention {
         keep_commits: Some(2),
         keep_age_ms: None,
@@ -1200,7 +1209,7 @@ fn an_uncertain_write_is_repeated_before_a_hold_is_acknowledged_again() {
     let again = s.acquire_hold(EV, id(1), &[at(&s, 1)]).unwrap();
     assert!(!again.created);
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.source_holds().unwrap().len(), 1);
     // a certain file is not written for a repeated acquisition
     let before = std::fs::metadata(root.join(crate::holds::FILE))

@@ -236,6 +236,37 @@ fn branch_archive_validates_the_active_blank_node_frontier() {
     assert_eq!(fresh[0], format!("_:b{:x}", stored + 1));
 }
 
+/// A commit that no generation holds is rebuilt from the change log, and cloned as any
+/// other past state.
+#[test]
+fn an_expired_commit_is_cloned_from_the_change_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Store::open(&dir.path().join("src"), StoreOptions::default()).unwrap();
+    upd(
+        &src,
+        "INSERT DATA { <urn:a> <urn:p> 1 . GRAPH <urn:g> { <urn:b> <urn:p> \"two\" } }",
+    );
+    let cut = src.snapshot().commit;
+    let expected = dump(&src);
+    upd(&src, "DROP ALL ; INSERT DATA { <urn:later> <urn:p> 1 }");
+    src.compact().unwrap();
+    assert_eq!(
+        src.reconstructable_from_log().unwrap().last().unwrap().1,
+        cut
+    );
+    let dst = dir.path().join("copy");
+    src.clone_to(
+        &dst,
+        &CloneOptions {
+            at: Some(sparkles_core::history::At::Commit(cut)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let copy = Store::open(&dst, StoreOptions::default()).unwrap();
+    assert_eq!(dump(&copy), expected);
+}
+
 #[test]
 fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
     let dir = tempfile::tempdir().unwrap();

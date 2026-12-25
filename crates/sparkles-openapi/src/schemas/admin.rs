@@ -70,7 +70,8 @@ fn history(put: &mut dyn FnMut(&str, J)) {
         *"datasetId": string(),
         *"head": int(),
         "oldestReconstructable": nullable("integer"),
-        *"reconstructable": array(obj_schema! { *"from": int(), *"to": int() }),
+        *"reconstructable": array(obj_schema! { *"from": int(), *"to": int() }) => "The commits whose states are kept.",
+        "reconstructableFromLog": or_null(array(obj_schema! { *"from": int(), *"to": int() })) => "The other commits that a read rebuilds from the change log. `null` when its index cannot be read.",
         *"bytes": int() => "Disk of the kept generations that are not current.",
         *"generations": array(obj_schema! {
             *"name": string(),

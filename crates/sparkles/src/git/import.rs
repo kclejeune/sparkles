@@ -5030,6 +5030,13 @@ mod tests {
             );
             src.store().compact().unwrap();
         }
+        // the change log would rebuild the first commit's state
+        src.store()
+            .set_change_log_settings(crate::store::ChangeLogSettings {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
         src.store().history_tick().unwrap();
         let genesis = |ds: &Dataset| {
             ds.store()

@@ -178,6 +178,13 @@ impl History {
         self.ds.store().history()
     }
 
+    /// The commits that no retained state holds and that a read reconstructs from the
+    /// change log, as ascending inclusive ranges. [`status`](Self::status) lists the
+    /// others.
+    pub fn reconstructable_from_log(&self) -> Result<Vec<(u64, u64)>> {
+        self.ds.store().reconstructable_from_log()
+    }
+
     /// One commit with its annotation. `Ok(None)` when there is no such commit (after
     /// the head, or an IRI of another dataset); [`Error::NotFound`] when its metadata is
     /// no longer retained.

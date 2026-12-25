@@ -208,7 +208,7 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
         }
         SnapshotCmd::History { loc, format } => {
             let store = branch::open_db(&loc, opts)?;
-            print_history(&store.history(), &format)?;
+            print_history(&store, &store.history(), &format)?;
         }
         SnapshotCmd::Retain {
             loc,
@@ -232,7 +232,7 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
                         .transpose()?,
                 }
             };
-            print_history(&store.set_retention(r)?, "text")?;
+            print_history(&store, &store.set_retention(r)?, "text")?;
         }
         SnapshotCmd::Schedule {
             loc,
@@ -281,7 +281,7 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
             if pruned > 0 {
                 println!("pruned {pruned} commit records");
             }
-            print_history(&store.history(), "text")?;
+            print_history(&store, &store.history(), "text")?;
         }
         SnapshotCmd::Catalog {
             loc,
@@ -298,17 +298,23 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
                     keep_age_ms: keep_age.as_deref().map(parse_duration_ms).transpose()?,
                 }
             };
-            print_history(&store.set_catalog_horizon(c)?, "text")?;
+            print_history(&store, &store.set_catalog_horizon(c)?, "text")?;
         }
     }
     Ok(())
 }
 
-fn print_history(h: &sparkles::history::HistoryStatus, format: &str) -> Result<()> {
+fn print_history(
+    store: &sparkles::store::Store,
+    h: &sparkles::history::HistoryStatus,
+    format: &str,
+) -> Result<()> {
+    let from_log = store.reconstructable_from_log()?;
     if format == "json" {
         let j = serde_json::json!({
             "head": h.head,
             "reconstructable": h.reconstructable.iter().map(|(a, b)| serde_json::json!({"from": a, "to": b})).collect::<Vec<_>>(),
+            "reconstructableFromLog": from_log.iter().map(|(a, b)| serde_json::json!({"from": a, "to": b})).collect::<Vec<_>>(),
             "bytes": h.bytes,
             "generations": h.generations.iter().map(|g| serde_json::json!({
                 "name": g.name, "baseSeq": g.base_seq, "endSeq": g.end_seq, "bytes": g.bytes,
@@ -322,18 +328,27 @@ fn print_history(h: &sparkles::history::HistoryStatus, format: &str) -> Result<(
         println!("{}", serde_json::to_string_pretty(&j)?);
         return Ok(());
     }
-    let ranges: Vec<String> = h
-        .reconstructable
-        .iter()
-        .map(|(a, b)| {
-            if a == b {
-                a.to_string()
-            } else {
-                format!("{a}..{b}")
-            }
-        })
-        .collect();
-    println!("head {}   readable commits: {}", h.head, ranges.join(", "));
+    let list = |ranges: &[(u64, u64)]| {
+        let ranges: Vec<String> = ranges
+            .iter()
+            .map(|(a, b)| {
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}..{b}")
+                }
+            })
+            .collect();
+        ranges.join(", ")
+    };
+    println!(
+        "head {}   readable commits: {}",
+        h.head,
+        list(&h.reconstructable)
+    );
+    if !from_log.is_empty() {
+        println!("readable from the change log: {}", list(&from_log));
+    }
     for g in &h.generations {
         let held: Vec<String> = g.held_by.iter().map(|x| x.to_string()).collect();
         println!(

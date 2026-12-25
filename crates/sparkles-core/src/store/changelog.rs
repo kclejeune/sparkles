@@ -2982,7 +2982,7 @@ impl ChangeLog {
         Ok(dropped)
     }
 
-    fn remove_all(&self) -> Result<()> {
+    pub(super) fn remove_all(&self) -> Result<()> {
         self.require_writable()?;
         self.pending.lock().clear();
         let mut inner = self.inner.lock();
@@ -4300,9 +4300,11 @@ impl Store {
     /// The net changes from readable commit `a` to `b` as keys, when the two states are
     /// small enough to compare (`None` otherwise, or when either is gone).
     fn bulk_change_keys(&self, a: u64, b: u64, max: u64) -> Option<Vec<(QuadKey, bool)>> {
+        // Recovery is writing the log, so these reads must not reconstruct from it.
         let o = crate::history::HistoryOptions::default();
-        let (sa, _) = self.snapshot_at(&crate::history::At::Commit(a), &o).ok()?;
-        let (sb, _) = self.snapshot_at(&crate::history::At::Commit(b), &o).ok()?;
+        let state = |seq| self.snapshot_at_retained(&crate::history::At::Commit(seq), &o);
+        let (sa, _) = state(a).ok()?;
+        let (sb, _) = state(b).ok()?;
         state_change_keys(&sa, &sb, max, change_bytes_for(&self.opts.build))
     }
 

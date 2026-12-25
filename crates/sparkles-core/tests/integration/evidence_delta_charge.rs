@@ -595,7 +595,11 @@ fn evicted_cached_state_stays_accounted_in_history_budget_while_pinned_by_resolv
 
 #[test]
 fn unpinned_memory_history_deltas_stay_charged_to_the_resolver() {
-    let store = Store::in_memory(StoreOptions::default());
+    // no change log to bring a dropped state back from
+    let store = Store::in_memory(StoreOptions {
+        change_log: false,
+        ..Default::default()
+    });
     assert_eq!(store.retention(), Default::default());
     const QUADS: usize = 600;
     const CAP: u64 = 2 << 20;

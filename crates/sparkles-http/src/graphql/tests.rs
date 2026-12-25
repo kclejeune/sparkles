@@ -413,8 +413,17 @@ async fn queries_pages_and_status_codes() {
         r.json()["data"]["allPerson"]["nodes"][0]["id"],
         "http://example.org/a00"
     );
-    // after a compaction drops the commit, the cursor has expired
+    // after a compaction drops the commit, the change log still rebuilds it
     ds.store.compact().unwrap();
+    let r = gql(&s.app, &next).await;
+    assert_eq!(r.header("sparkles-commit"), commit, "{}", r.body);
+    // without the log, the cursor has expired
+    ds.store
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let r = gql(&s.app, &next).await;
     assert_eq!(r.codes(), ["CURSOR_EXPIRED"], "{}", r.body);
     // A11: limits are 422 under graphql-response+json and 200 under json

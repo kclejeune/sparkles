@@ -17474,6 +17474,7 @@
             ]
           },
           "reconstructable": {
+            "description": "The commits whose states are kept.",
             "items": {
               "properties": {
                 "from": {
@@ -17490,6 +17491,32 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "reconstructableFromLog": {
+            "description": "The other commits that a read rebuilds from the change log. `null` when its index cannot be read.",
+            "oneOf": [
+              {
+                "items": {
+                  "properties": {
+                    "from": {
+                      "type": "integer"
+                    },
+                    "to": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "retention": {
             "properties": {

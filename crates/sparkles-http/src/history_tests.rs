@@ -232,7 +232,7 @@ async fn snapshots_history_and_gone_commits() {
     );
     let commits = get(&s.app, "/$/commits/h").await.json();
     assert_eq!(commits["oldestReconstructable"], 0);
-    // deleting the pin: commit 1 is gone for good
+    // deleting the pin: no state holds commit 1, and the change log rebuilds it
     let r = send(
         &s.app,
         Request::delete("/$/snapshots/h/v1")
@@ -241,6 +241,24 @@ async fn snapshots_history_and_gone_commits() {
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let h = get(&s.app, "/$/history/h").await.json();
+    assert_eq!(h["oldestReconstructable"], 3);
+    assert_eq!(
+        h["reconstructableFromLog"],
+        serde_json::json!([{"from": 0, "to": 2}])
+    );
+    assert_eq!(rows(&subjects(&s.app, "1").await), ["urn:a"]);
+    // without the log it is gone for good
+    let r = send(
+        &s.app,
+        Request::put("/$/history/h")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"changeLog":{"enabled":false}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["reconstructableFromLog"], serde_json::json!([]));
     let r = subjects(&s.app, "1").await;
     assert_eq!(r.status, StatusCode::GONE);
     let j = r.json();

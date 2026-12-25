@@ -399,6 +399,11 @@ pub(crate) trait ReadControl {
     fn require_retained_prefix(&self) -> bool {
         false
     }
+    /// Whether a commit that no retained generation holds may be reconstructed from the
+    /// change log. A reader that proves or compares retained states leaves it off.
+    fn reconstructs_from_log(&self) -> bool {
+        false
+    }
     /// Optional external memory admission hook for callers whose memory budget is
     /// enforced outside [`ReadLimit::memory`] (such as [`Store::changed_ids_metered`]).
     /// `bytes` is the total live bytes required under this `ReadLimit` tree.
@@ -437,6 +442,10 @@ impl ReadControl for HistoryOptions {
         Ok(())
     }
 
+    fn reconstructs_from_log(&self) -> bool {
+        true
+    }
+
     fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
         crate::access::Preparation::new(
             crate::task::Control {
@@ -464,6 +473,51 @@ impl ReadControl for crate::access::Preparation {
 
     fn no_wait(&self) -> bool {
         self.refuses_wait()
+    }
+}
+
+/// The controls of `inner`, with its choice of reconstructing expired commits from the
+/// change log replaced by `from_log`.
+pub(crate) struct LogStates<'a> {
+    pub(crate) inner: &'a dyn ReadControl,
+    pub(crate) from_log: bool,
+}
+
+impl ReadControl for LogStates<'_> {
+    fn check_read(&self) -> Result<()> {
+        self.inner.check_read()
+    }
+
+    fn no_wait(&self) -> bool {
+        self.inner.no_wait()
+    }
+
+    fn no_wait_on_settle(&self) -> bool {
+        self.inner.no_wait_on_settle()
+    }
+
+    fn require_retained_prefix(&self) -> bool {
+        self.inner.require_retained_prefix()
+    }
+
+    fn reconstructs_from_log(&self) -> bool {
+        self.from_log
+    }
+
+    fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+        self.inner.admit_read_bytes(bytes)
+    }
+
+    fn sync_read_bytes(&self, bytes: u64) {
+        self.inner.sync_read_bytes(bytes);
+    }
+
+    fn adopt_temporary_bytes(&self, new_total: u64, bytes: u64) -> Result<()> {
+        self.inner.adopt_temporary_bytes(new_total, bytes)
+    }
+
+    fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+        self.inner.temporary(memory_bytes)
     }
 }
 
@@ -1006,7 +1060,7 @@ pub(crate) struct Lease {
 
 /// A materialized past state in the history cache.
 pub(crate) struct Cached {
-    /// the generation that served it
+    /// the generation that served it, or [`LOG_GENERATION`]
     pub generation: u32,
     pub seq: u64,
     pub snap: Arc<Snapshot>,
@@ -1016,6 +1070,10 @@ pub(crate) struct Cached {
     /// starts from this state
     pub end: crate::store::wal::WalPoint,
 }
+
+/// The generation number of a cached state that the change log reconstructed. No
+/// generation serves it, and generation numbers never reach this value.
+pub(crate) const LOG_GENERATION: u32 = u32::MAX;
 
 /// One reconstruction of a past state in progress. The reader that starts it replays
 /// the log outside the history lock, and other readers of the same state wait on the
@@ -1264,6 +1322,14 @@ impl HistoryState {
             .iter()
             .map(|(&no, g)| (no, g.base.seq, if no == current { head } else { g.end }))
             .collect()
+    }
+
+    /// Drop the cached states of generation `no`, which is leaving the history. States
+    /// reconstructed from the change log go with it, since one may be built on it and
+    /// would keep its files open.
+    pub(crate) fn forget_states(&mut self, no: u32) {
+        self.cache
+            .retain(|c| c.generation != no && c.generation != LOG_GENERATION);
     }
 
     /// The generation that serves commit `seq`: the newest retained one covering it.

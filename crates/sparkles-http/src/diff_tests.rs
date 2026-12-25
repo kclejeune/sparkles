@@ -498,7 +498,7 @@ async fn the_change_feed_keeps_its_budget() {
     assert_eq!(r.json()["code"], "history-gone");
 }
 
-/// Compact `h` and wait until commit 1 can no longer be read.
+/// Compact `h` and wait until no retained state holds commit 1.
 async fn compact_until_gone(s: &Server) {
     let r = send(
         &s.app,
@@ -508,12 +508,12 @@ async fn compact_until_gone(s: &Server) {
     assert!(r.status.is_success());
     // the compaction is a background task, slow on a loaded machine
     for _ in 0..6000 {
-        if get(&s.app, "/h/sparql?at=1&query=ASK%7B%7D").await.status == StatusCode::GONE {
+        if get(&s.app, "/$/history/h").await.json()["oldestReconstructable"].as_u64() > Some(1) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("commit 1 stayed readable after compaction");
+    panic!("commit 1 was kept by the compaction");
 }
 
 #[tokio::test]
@@ -1216,13 +1216,13 @@ async fn diff_errors_tags_and_budgets() {
     // the compaction is a background task, slow on a loaded machine
     let mut gone = false;
     for _ in 0..6000 {
-        if get(&s.app, "/h/sparql?at=1&query=ASK%7B%7D").await.status == StatusCode::GONE {
+        if get(&s.app, "/$/history/h").await.json()["oldestReconstructable"].as_u64() > Some(1) {
             gone = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(gone, "commit 1 stayed readable after compaction");
+    assert!(gone, "commit 1 was kept by the compaction");
     // the change log still has the changes of commit 3, whose parent state is gone
     let r = get(&s.app, "/h/diff?from=commit:2&to=commit:3").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -1376,9 +1376,16 @@ async fn retention_bytes_schedules_expiry_and_metrics() {
 async fn in_memory_datasets_keep_history() {
     let s = server(|_| {}).await;
     s.state.attach("m", DbType::Mem, None).unwrap();
-    // without a window, a past commit is gone
+    // without a window, a past commit is rebuilt from the change log
     update(&s.app, "m", "INSERT DATA { <urn:x> <urn:p> 1 }").await;
     update(&s.app, "m", "INSERT DATA { <urn:y> <urn:p> 2 }").await;
+    let r = get(&s.app, "/m/data?at=1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("urn:x") && !r.text().contains("urn:y"));
+    // and without the log it is gone
+    let off = r#"{"changeLog":{"enabled":false}}"#;
+    let r = put_json(&s.app, "/$/history/m", off).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(&s.app, "/m/data?at=1").await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
     let r = put_json(&s.app, "/$/history/m", r#"{"keepCommits":5}"#).await;

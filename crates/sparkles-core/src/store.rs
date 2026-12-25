@@ -128,6 +128,7 @@ mod publish;
 #[cfg(test)]
 mod publish_tests;
 mod quota;
+mod reconstruct;
 mod replay;
 pub(crate) mod replay_contract;
 pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
@@ -6199,13 +6200,38 @@ impl Store {
 
     /// The state at `at`: the live snapshot when it names the current state, otherwise
     /// the retained generation's base index with its WAL replayed through the commit
-    /// (cached, within `history_cache_bytes`).
+    /// (cached, within `history_cache_bytes`). A commit that no retained generation holds
+    /// is reconstructed from the next retained state when the change log records every
+    /// commit between them (see [`reconstructable_from_log`](Self::reconstructable_from_log)).
     pub fn snapshot_at(
         &self,
         at: &crate::history::At,
         o: &crate::history::HistoryOptions,
     ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
-        let (snap, resolved, _) = self.snapshot_at_inner(at, o, None)?;
+        self.snapshot_at_from(at, o, o)
+    }
+
+    /// [`snapshot_at`](Self::snapshot_at) from the retained generations alone, without
+    /// the change log.
+    pub(super) fn snapshot_at_retained(
+        &self,
+        at: &crate::history::At,
+        o: &crate::history::HistoryOptions,
+    ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
+        let control = crate::history::LogStates {
+            inner: o,
+            from_log: false,
+        };
+        self.snapshot_at_from(at, o, &control)
+    }
+
+    fn snapshot_at_from(
+        &self,
+        at: &crate::history::At,
+        o: &crate::history::HistoryOptions,
+        control: &dyn crate::history::ReadControl,
+    ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
+        let (snap, resolved, _) = self.snapshot_at_inner(at, control, None)?;
         let snap = if !matches!(at, crate::history::At::Head) && self.configuration_activated() {
             use crate::history::ReadControl;
             let prep = o.temporary(crate::evidence::resolve::MEMORY_BYTES)?;
@@ -6264,7 +6290,11 @@ impl Store {
     ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
         preparation.check()?;
         let (allowance, mut held) = preparation.reserve_available()?;
-        let own = self.snapshot_at_inner(at, preparation, Some(allowance));
+        let control = crate::history::LogStates {
+            inner: preparation,
+            from_log: true,
+        };
+        let own = self.snapshot_at_inner(at, &control, Some(allowance));
         let (mut snap, resolved, charge, owner) = match (own, main) {
             (Err(e), Some(main)) if crate::branch::inherited_commit(&e).is_some() => {
                 let (snap, resolved, _, charge) =
@@ -6509,9 +6539,17 @@ impl Store {
                         _ => None,
                     };
                     if self.starts_at(seq) {
-                        Err(self.inherited_with(at, seq, &limit)?)
-                    } else {
-                        Err(self.mem_gone_with(seq, r.head, name, Some(r.commit), &limit)?)
+                        return Err(self.inherited_with(at, seq, &limit)?);
+                    }
+                    match self.state_from_log(seq, &r, limit, live)? {
+                        reconstruct::LogState::Read(snap, charge) => Ok((snap, r, charge)),
+                        reconstruct::LogState::Gone(why) => Err(why.explain(self.mem_gone_with(
+                            seq,
+                            r.head,
+                            name,
+                            Some(r.commit),
+                            &limit,
+                        )?)),
                     }
                 }
             };
@@ -6549,14 +6587,21 @@ impl Store {
                     drop(h);
                     return Err(self.inherited_with(at, seq, &limit)?);
                 }
-                return Err(self.history_gone_with(
+                // The change log is read, and another state built, outside the lock.
+                drop(h);
+                let why = match self.state_from_log(seq, &r, limit, live)? {
+                    reconstruct::LogState::Read(snap, charge) => return Ok((snap, r, charge)),
+                    reconstruct::LogState::Gone(why) => why,
+                };
+                let h = limit.read_limit().lock(hist)?;
+                return Err(why.explain(self.history_gone_with(
                     &h,
                     seq,
                     r.head,
                     snapshot_name,
                     Some(r.commit),
                     &limit,
-                )?);
+                )?));
             };
             let mut cached = None;
             for (index, entry) in h.cache.iter().enumerate() {
@@ -6718,7 +6763,7 @@ impl Store {
         let dvocab_len = generation.dvocab.len_with(&limit)?;
         #[cfg(test)]
         self.failpoint("history-after-vocabulary-length");
-        let mut snap =
+        let snap =
             SnapshotBuilder::of_generation_with_len(self.shared(), generation, seq, dvocab_len)
                 .delta(delta)
                 .index_failures(live.index_failures.clone())
@@ -6762,9 +6807,31 @@ impl Store {
             lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
             return Ok((snap, r, charge));
         }
+        let snap = if current_entry {
+            Self::cache_snapshot(&mut h, snap, owner, seq, bytes, end, current, r.head)
+        } else {
+            Arc::new(snap)
+        };
+        lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
+        Ok((snap, r, charge))
+    }
+
+    /// Keep `snap`, commit `seq` as generation `owner` serves it, in the history cache
+    /// when the shared budget has room for its `bytes` once colder states are evicted.
+    #[allow(clippy::too_many_arguments)]
+    fn cache_snapshot(
+        h: &mut crate::history::HistoryState,
+        mut snap: Snapshot,
+        owner: u32,
+        seq: u64,
+        bytes: u64,
+        end: wal::WalPoint,
+        current: u32,
+        head: u64,
+    ) -> Arc<Snapshot> {
         // Charge the shared history budget before evicting so states still pinned
         // by active controlled views or derived masks stay accounted through eviction.
-        let hold = if bytes > 0 && current_entry {
+        let hold = if bytes > 0 {
             caches::BudgetHold::new(h.budget.clone(), bytes)
         } else {
             None
@@ -6773,10 +6840,10 @@ impl Store {
             .pins
             .values()
             .filter(|p| p.warm)
-            .filter_map(|p| h.owner(p.seq, current, r.head).map(|o| (o, p.seq)))
+            .filter_map(|p| h.owner(p.seq, current, head).map(|o| (o, p.seq)))
             .collect();
         let new_is_warm = warm.contains(&(owner, seq));
-        while current_entry && h.budget.over() && !h.cache.is_empty() {
+        while h.budget.over() && !h.cache.is_empty() {
             if let Some(i) = (0..h.cache.len())
                 .rev()
                 .find(|&i| !warm.contains(&(h.cache[i].generation, h.cache[i].seq)))
@@ -6790,26 +6857,23 @@ impl Store {
         }
         // Other stores' caches, warm pins, or evicted states still pinned by active
         // views can leave the shared budget over capacity; do not cache the new state.
-        let snap = if current_entry && (bytes == 0 || hold.is_some()) && !h.budget.over() {
-            snap.history_charge = hold;
-            let snap = Arc::new(snap);
-            h.cache.insert(
-                0,
-                crate::history::Cached {
-                    generation: owner,
-                    seq,
-                    snap: snap.clone(),
-                    bytes,
-                    end,
-                },
-            );
-            snap
-        } else {
+        if h.budget.over() || (bytes > 0 && hold.is_none()) {
             drop(hold);
-            Arc::new(snap)
-        };
-        lead.settle(crate::history::FlightOutcome::Built(snap.clone()));
-        Ok((snap, r, charge))
+            return Arc::new(snap);
+        }
+        snap.history_charge = hold;
+        let snap = Arc::new(snap);
+        h.cache.insert(
+            0,
+            crate::history::Cached {
+                generation: owner,
+                seq,
+                snap: snap.clone(),
+                bytes,
+                end,
+            },
+        );
+        snap
     }
 
     /// Materialize the warm pins' states that the history cache does not hold (a
@@ -16499,7 +16563,7 @@ fn collect_generations(
     let mut retired = Vec::new();
     for (no, dir) in doomed {
         h.open.retain(|(n, _)| *n != no);
-        h.cache.retain(|c| c.generation != no);
+        h.forget_states(no);
         match crate::history::retire_generation(root, &dir) {
             Ok(d) => {
                 h.gens.remove(&no);
@@ -16522,7 +16586,7 @@ fn collect_generations(
         .collect();
     for (no, dir) in doomed_superseded {
         h.open.retain(|(n, _)| *n != no);
-        h.cache.retain(|c| c.generation != no);
+        h.forget_states(no);
         match crate::history::retire_generation(root, &dir) {
             Ok(d) => {
                 h.superseded_gens.remove(&no);

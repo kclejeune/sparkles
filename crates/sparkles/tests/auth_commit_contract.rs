@@ -1195,6 +1195,13 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
 #[test]
 fn unretained_commit_refuses_without_falling_back_to_head_and_branch_pins_stay_isolated() {
     let mem = configured_memory_dataset();
+    // the change log would rebuild the state that the history no longer keeps
+    mem.store()
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let principal = iri("urn:x-sparkles:principal:alice");
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
     let write_req =

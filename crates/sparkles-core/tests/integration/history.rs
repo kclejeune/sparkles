@@ -76,6 +76,15 @@ fn gens(root: &Path) -> Vec<String> {
     v
 }
 
+/// Without a change log, from which a read would bring back the states that no generation
+/// keeps.
+fn kept_only() -> StoreOptions {
+    StoreOptions {
+        change_log: false,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn free_history_and_selectors() {
     let dir = tempfile::tempdir().unwrap();
@@ -114,7 +123,7 @@ fn free_history_and_selectors() {
 fn compaction_ends_unpinned_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = setup(&root, StoreOptions::default());
+    let s = setup(&root, kept_only());
     upd(&s, "INSERT DATA { <urn:c> <urn:p> 3 }");
     s.compact().unwrap();
     assert_eq!(gens(&root), ["gen-0002"]);
@@ -131,7 +140,7 @@ fn compaction_ends_unpinned_history() {
 fn pins_keep_their_generation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    let s = setup(&root, StoreOptions::default());
+    let s = setup(&root, kept_only());
     let (v1, created) = s
         .create_snapshot("v1", &At::Commit(1), Some("before".into()))
         .unwrap();
@@ -160,7 +169,7 @@ fn pins_keep_their_generation() {
     assert_eq!(at(&s, "2").unwrap().len(), 2);
     // across a restart
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, kept_only()).unwrap();
     assert_eq!(s.snapshots()[0].name, "v1");
     assert_eq!(s.snapshots()[0].note.as_deref(), Some("before"));
     assert_eq!(at(&s, "snapshot:v1").unwrap(), ["<urn:a>"]);
@@ -312,7 +321,7 @@ fn damage_after_the_target_commit_does_not_matter() {
 
 #[test]
 fn in_memory_stores_keep_only_what_pins_and_the_window_hold() {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(kept_only());
     upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
     upd(&s, "INSERT DATA { <urn:b> <urn:p> 1 }");
     assert!(matches!(

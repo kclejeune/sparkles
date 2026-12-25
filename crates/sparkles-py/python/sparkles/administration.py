@@ -145,6 +145,7 @@ class HistoryStatus(TypedDict):
     head: int
     oldestReconstructable: int | None
     reconstructable: list[dict[str, int]]
+    reconstructableFromLog: list[dict[str, int]] | None
     bytes: int
     retention: dict[str, int | str | None]
     snapshots: int

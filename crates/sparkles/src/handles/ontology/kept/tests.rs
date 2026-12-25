@@ -1150,6 +1150,13 @@ fn strict_core_queries_cancel_and_reject_unsafe_continuations() {
 #[test]
 fn a_publication_does_not_resurrect_pruned_memory_history() {
     let ds = ds(":A a owl:Class .");
+    // the change log would rebuild the pruned state
+    ds.store()
+        .set_change_log_settings(crate::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let p = classify(&ds);
     ds.update(&format!("{BASE} INSERT DATA {{ :B a owl:Class }}"))
         .unwrap();
@@ -2715,6 +2722,13 @@ fn kept_reads_keep_their_scope_and_report_mismatch_without_switching() {
 #[test]
 fn a_pinned_snapshot_reads_its_own_commit_after_memory_history_is_gone() {
     let ds = ds(TAXONOMY);
+    // the change log would rebuild the pruned state
+    ds.store()
+        .set_change_log_settings(crate::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let p = classify(&ds);
     let snap = ds.store().snapshot();
     assert_eq!(snap.commit, p.source.commit);

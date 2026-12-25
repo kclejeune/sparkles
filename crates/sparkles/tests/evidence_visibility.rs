@@ -906,6 +906,54 @@ fn diff_changes_history_and_incremental_views_enforce_support_visibility() {
     );
 }
 
+/// A state rebuilt from the change log is read under the same projection visibility as
+/// the state that was kept.
+#[test]
+fn states_rebuilt_from_the_change_log_enforce_support_visibility() {
+    let ds = configured(false);
+    let ca = propose_in(&ds, SOURCES_A, CLAIMS_A, "src-a", "a1", affected());
+    let cb = propose_in(&ds, SOURCES_B, CLAIMS_B, "src-b", "b1", affected_two());
+    decide(&ds, &ca, Disposition::Accepted, None);
+    decide(&ds, &cb, Disposition::Accepted, None);
+    let accepted = ds.store().head_commit().seq;
+    ds.update("INSERT DATA { <urn:later> <urn:p> 1 }").unwrap();
+    let read = |access: &Arc<GraphAccess>| -> Vec<String> {
+        let (snap, _) = ds
+            .store()
+            .snapshot_at(&At::Commit(accepted), &Default::default())
+            .unwrap();
+        let q = format!(
+            "SELECT ?o WHERE {{ GRAPH <{OUTPUT}> {{ <urn:release> <urn:affectedBy> ?o }} }}"
+        );
+        let opts = QueryOptions {
+            graphs: Some(access.clone()),
+            ..Default::default()
+        };
+        let mut v: Vec<String> = sparkles::sparql::query(snap, &q, &opts)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|r| r.values()[0].as_ref().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let supported = reading(&[OUTPUT, DECISIONS, SUPPORTS, CLAIMS_A, SOURCES_A]);
+    let unsupported = reading(&[OUTPUT]);
+    assert_eq!(read(&supported), ["<urn:cve-1>"]);
+    assert!(read(&unsupported).is_empty());
+    // without the window, only the change log has the commit
+    ds.store().set_retention(Default::default()).unwrap();
+    let kept = ds.store().history().reconstructable;
+    assert!(
+        !kept.iter().any(|&(a, b)| (a..=b).contains(&accepted)),
+        "{kept:?}"
+    );
+    assert_eq!(read(&supported), ["<urn:cve-1>"]);
+    assert!(read(&unsupported).is_empty());
+}
+
 #[test]
 fn stored_fact_enforces_branch_retention_blank_anchor_and_recursive_projection_visibility() {
     let ds = configured(false);
@@ -3920,7 +3968,8 @@ fn view_containment_follows_earlier_stored_fact_support_under_bound_guards() {
         }
     }
 
-    // Releasing the source hold and trimming history loses the support
+    // Releasing the source hold, trimming history and dropping the change log, which
+    // would rebuild the state, loses the support
     // without publishing another RDF commit or changing the evidence policy.
     let before = ds.store().snapshot();
     let holds = evidence::holds(&ds).unwrap();
@@ -3932,6 +3981,12 @@ fn view_containment_follows_earlier_stored_fact_support_under_bound_guards() {
     ds.store()
         .set_retention(sparkles::history::Retention {
             keep_commits: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    ds.store()
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
             ..Default::default()
         })
         .unwrap();

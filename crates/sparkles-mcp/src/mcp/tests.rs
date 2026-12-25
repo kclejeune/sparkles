@@ -1599,6 +1599,21 @@ async fn a09_at_commit() {
     assert_eq!(s["incoming"]["total"], 2);
     assert!(server.shared.pins.holds(&ds, 1));
     server.shared.pins.advance(Duration::from_secs(11 * 60));
+    // the change log rebuilds the state that no pin holds
+    let r = j(c
+        .text(
+            "sparql_query",
+            json!({"query": count, "format": "json", "atCommit": 1}),
+        )
+        .await);
+    assert_eq!(r["commit"], 1);
+    server.shared.pins.advance(Duration::from_secs(11 * 60));
+    ds.store
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     let (t, e) = c
         .error("sparql_query", json!({"query": count, "atCommit": 1}))
         .await;
@@ -1744,6 +1759,12 @@ async fn at_reads_retained_history() {
         .set_retention(sparkles::history::Retention::default())
         .unwrap();
     ds.store.delete_snapshot("two").unwrap();
+    ds.store
+        .set_change_log_settings(sparkles::store::ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     server.shared.pins.advance(Duration::from_secs(11 * 60));
     let (t, e) = c
         .error("sparql_query", json!({"query": count, "atCommit": 1}))

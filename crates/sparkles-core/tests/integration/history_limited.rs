@@ -181,7 +181,11 @@ fn bounded_origin_selection_follows_only_the_requested_family() {
 
 #[test]
 fn missing_memory_history_is_not_replaced_by_head() {
-    let store = Store::in_memory(StoreOptions::default());
+    let store = Store::in_memory(StoreOptions {
+        // nothing to bring a past state back from
+        change_log: false,
+        ..Default::default()
+    });
     write(&store, "INSERT DATA { <urn:a> <urn:p> 1 }");
     assert!(matches!(
         store.snapshot_at_limited(&At::Commit(0), &HistoryOptions::default(), 2 << 20),
@@ -277,7 +281,11 @@ fn ignored_zero_local_capacity_cannot_override_a_shared_scope() {
 fn capped_and_uncapped_reads_refuse_alike() {
     let root = tempfile::tempdir().unwrap();
     let disk = Store::open(root.path(), StoreOptions::default()).unwrap();
-    let memory = Store::in_memory(StoreOptions::default());
+    let memory = Store::in_memory(StoreOptions {
+        // nothing to bring a past state back from
+        change_log: false,
+        ..Default::default()
+    });
     let options = HistoryOptions::default();
     for store in [&disk, &memory] {
         write(store, "INSERT DATA { <urn:a> <urn:p> 1 }");
@@ -292,7 +300,7 @@ fn capped_and_uncapped_reads_refuse_alike() {
         assert!(message.contains("(history starts at "), "{message}");
         assert_eq!(plain, capped);
     }
-    // an in-memory store without a retention window keeps only its head
+    // an in-memory store without a retention window and a change log keeps only its head
     let past = At::Commit(memory.head_commit().seq - 1);
     let gone = |r: Result<_, Error>| match r {
         Err(Error::HistoryGone(g)) => (g.message, g.seq, g.head, g.reconstructable),

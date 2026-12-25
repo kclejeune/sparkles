@@ -10212,10 +10212,16 @@ export interface components {
             }[];
             head: number;
             oldestReconstructable?: number | null;
+            /** @description The commits whose states are kept. */
             reconstructable: {
                 from: number;
                 to: number;
             }[];
+            /** @description The other commits that a read rebuilds from the change log. `null` when its index cannot be read. */
+            reconstructableFromLog?: {
+                from: number;
+                to: number;
+            }[] | null;
             retention: {
                 /** @description `7d`, or seconds. */
                 keepAge?: string | number | null;
