@@ -156,24 +156,25 @@ fn configured(m: &crate::assist::MemorySettings) -> bool {
         })
 }
 
-/// What a count of `ds` reads: the dataset, its head, its branches and its settings.
-fn fingerprint(ds: &Arc<Dataset>, m: &crate::assist::MemorySettings) -> u64 {
-    let branches: Vec<(String, &str, u64, Option<u64>)> = ds
-        .store
-        .branches()
-        .unwrap_or_default()
+/// What a count of `ds` reads: the dataset, its head, its branches and its settings. A
+/// failed branch listing is an error, so that no count is kept under it.
+fn fingerprint(
+    ds: &Arc<Dataset>,
+    m: &crate::assist::MemorySettings,
+) -> sparkles::error::Result<u64> {
+    let branches: Vec<(String, &str, u64, Option<u64>)> = crate::mcp::branches::listed(ds)?
         .into_iter()
         .filter_map(|b| {
             let kind = branch_review_kind(&b)?;
             Some((b.name, kind, b.ahead, b.head.map(|h| h.seq)))
         })
         .collect();
-    hash(&(
+    Ok(hash(&(
         Arc::as_ptr(ds) as usize,
         ds.store.head_commit().seq,
         branches,
         serde_json::to_string(m).unwrap_or_default(),
-    ))
+    )))
 }
 
 /// The time of an `xsd:dateTime` lexical form, in milliseconds (UTC when it has no zone).
@@ -267,7 +268,19 @@ pub fn refresh(
         reg.counts.lock().remove(&ds.name);
         return None;
     }
-    let fp = fingerprint(ds, &memory);
+    // the counts of this instance, kept when a new count fails
+    let kept = || {
+        live(st, ds)
+            .then(|| reg.get(&ds.name).filter(|c| applicable(c, ds)))
+            .flatten()
+    };
+    let fp = match fingerprint(ds, &memory) {
+        Ok(fp) => fp,
+        Err(e) => {
+            tracing::warn!(target: "sparkles::mcp::memory::pending", dataset = %ds.name, "the branches of the review inbox cannot be listed: {e}");
+            return kept();
+        }
+    };
     if let Some(c) = reg.get(&ds.name)
         && applicable(&c, ds)
         && c.fingerprint == fp
@@ -287,9 +300,7 @@ pub fn refresh(
         }
         Err(e) => {
             tracing::warn!(target: "sparkles::mcp::memory::pending", dataset = %ds.name, code = %e.code, "counting the review inbox: {}", e.message);
-            live(st, ds)
-                .then(|| reg.get(&ds.name).filter(|c| applicable(c, ds)))
-                .flatten()
+            kept()
         }
     }
 }
@@ -495,10 +506,8 @@ fn count(
         tracing::warn!(target: "sparkles::mcp::memory::pending", dataset = %ds.name, "{e:#}");
     }
     // the open review branches, newest first
-    let mut branches: Vec<OpenBranch> = ds
-        .store
-        .branches()
-        .unwrap_or_default()
+    let mut branches: Vec<OpenBranch> = crate::mcp::branches::listed(ds)
+        .map_err(eng)?
         .into_iter()
         .filter(|b| b.ahead > 0)
         .filter_map(|b| {

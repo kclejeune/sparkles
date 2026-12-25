@@ -914,9 +914,7 @@ impl Tools<'_> {
         ctx: &ErrorContext,
     ) -> Result<Vec<Value>, ToolError> {
         let p = self.call.principal.clone().on_branch(None);
-        let Ok(infos) = ds.store.branches() else {
-            return Ok(Vec::new());
-        };
+        let infos = crate::mcp::branches::listed(ds).map_err(|e| ctx.engine(e))?;
         let mut list: Vec<_> = infos
             .into_iter()
             // a branch without commits of its own (merged, or not written yet) has
@@ -1237,11 +1235,10 @@ impl Tools<'_> {
             .iter()
             .map(|f| fact_json(f, None, "reviewed", &labels, &mut terms))
             .collect();
-        let info = ds
-            .store
-            .branches()
-            .ok()
-            .and_then(|l| l.into_iter().find(|x| x.name == b));
+        let info = crate::mcp::branches::listed(ds)
+            .map_err(eng)?
+            .into_iter()
+            .find(|x| x.name == b);
         let kind = info
             .as_ref()
             .and_then(branch_review_kind)

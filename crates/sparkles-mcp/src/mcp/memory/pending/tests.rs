@@ -227,7 +227,7 @@ fn replacement_touch_resolves_the_new_dataset() {
     let cached = registry(&st).get("org").unwrap();
     assert_eq!(
         cached.fingerprint,
-        fingerprint(&new, &crate::assist::memory_settings(&st, &new))
+        fingerprint(&new, &crate::assist::memory_settings(&st, &new)).unwrap()
     );
     assert!(cached.kinds(|_| true).values().all(|k| k.open == 0));
     assert!(
@@ -269,6 +269,32 @@ fn pruning_rechecks_live_names_and_cache_hits_are_reused() {
     assert!(st.delete("org").unwrap());
     refresh_all(&st);
     assert!(registry(&st).get("org").is_none());
+}
+
+/// A branch listing that fails keeps the counts of the last good one and caches none.
+#[test]
+fn a_failed_branch_listing_keeps_the_counts() {
+    let (st, ds) = fixture();
+    // the listing refuses a caller whose thread holds a branch transaction
+    let failing = |f: &dyn Fn()| {
+        ds.dataset
+            .branch("consolidation.test")
+            .unwrap()
+            .transaction(|_| {
+                assert!(ds.store.branches().is_err());
+                f();
+                Ok(())
+            })
+            .unwrap();
+    };
+    failing(&|| {
+        assert!(refresh(&st, &ds, None).is_none());
+        assert!(registry(&st).get("org").is_none(), "no count was made");
+    });
+    let good = refresh(&st, &ds, None).unwrap();
+    assert_eq!(good.branches.len(), 1);
+    failing(&|| assert!(Arc::ptr_eq(&good, &refresh(&st, &ds, None).unwrap())));
+    assert!(Arc::ptr_eq(&good, &registry(&st).get("org").unwrap()));
 }
 
 #[test]
@@ -331,7 +357,7 @@ fn expired_gates_are_pruned_and_fallback_never_uses_an_old_instance() {
     let recovered = refresh(&st, &new, None).unwrap();
     assert_eq!(
         recovered.fingerprint,
-        fingerprint(&new, &crate::assist::memory_settings(&st, &new))
+        fingerprint(&new, &crate::assist::memory_settings(&st, &new)).unwrap()
     );
     assert!(
         recovered

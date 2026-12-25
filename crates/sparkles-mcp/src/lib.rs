@@ -198,6 +198,21 @@ mod integration_hook_tests {
             events::scratch_expiring(&st, "org", t + TimeDelta::minutes(10)),
             Some(Raised::Suppressed)
         );
+        // a listing that fails, as it does for a caller whose thread holds a branch
+        // transaction, leaves the condition raised
+        ds.dataset
+            .branch("kept")
+            .unwrap()
+            .transaction(|_| {
+                assert!(ds.store.branches().is_err());
+                assert_eq!(events::scratch_expiring(&st, "org", t), None);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            events::scratch_expiring(&st, "org", t + TimeDelta::minutes(20)),
+            Some(Raised::Suppressed)
+        );
         ds.dataset.delete_branch("busy", true).unwrap();
         assert_eq!(events::scratch_expiring(&st, "org", t), None);
     }

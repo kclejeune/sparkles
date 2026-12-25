@@ -1511,21 +1511,30 @@ impl Expiring {
     }
 }
 
+/// The branches of the dataset that `ds` is, or is a branch of. A dataset that cannot have
+/// branches has none. Any other failure is an error, because a caller that read it as an
+/// empty list would clear a warning or cache a count of zero.
+pub(super) fn listed(ds: &Dataset) -> sparkles::error::Result<Vec<BranchInfo>> {
+    let main = ds.main();
+    match main.as_deref().unwrap_or(ds).store.branches() {
+        Err(Error::Branch(b)) if b.code == "branches-unsupported" => Ok(Vec::new()),
+        r => r,
+    }
+}
+
 /// The scratch branches of `ds` that expire within its `notifyBefore` window at
 /// `now_ms`, soonest first, under the TTL that `default` and the dataset's setting give.
-/// Empty without a window or a TTL.
+/// Empty without a window or a TTL, and an error when the branches cannot be listed.
 pub fn expiring(
     st: &AppState,
     ds: &Dataset,
     default: Option<Duration>,
     now_ms: i64,
-) -> Vec<Expiring> {
+) -> sparkles::error::Result<Vec<Expiring>> {
     let (Some(window), Some(ttl)) = (notify_window(st, ds), dataset_ttl(st, ds, default)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(infos) = ds.store.branches() else {
-        return Vec::new();
-    };
+    let infos = listed(ds)?;
     let mut out: Vec<Expiring> = infos
         .iter()
         .filter(|b| !b.broken)
@@ -1548,7 +1557,7 @@ pub fn expiring(
             .cmp(&b.expires_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
-    out
+    Ok(out)
 }
 
 /// The scratch branches of `ds` that `p` created or was handed off to and may see, with
@@ -1802,8 +1811,12 @@ pub fn sweep(st: &AppState, default: impl Into<Option<Duration>>, now_ms: i64) -
         };
         EXPIRING.store(true, Ordering::Relaxed);
         let cutoff = now_ms - ttl.as_millis() as i64;
-        let Ok(infos) = ds.store.branches() else {
-            continue;
+        let infos = match listed(ds) {
+            Ok(infos) => infos,
+            Err(e) => {
+                tracing::warn!(target: "sparkles::mcp::branches", dataset = %ds.name, "scratch-branch expiry skipped the dataset, whose branches cannot be listed: {e}");
+                continue;
+            }
         };
         for b in infos {
             if b.scratch.as_ref().is_none_or(|s| s.keep)
@@ -1979,10 +1992,14 @@ pub fn scratch_expiring_event(
         .filter(|m| !st.read_only && m.cfg.allow_update)
         .map(|m| m.cfg.scratch_ttl);
     let soon: Vec<Expiring> = match server_expiry {
-        Some(default) => expiring(st, &ds, default, now.timestamp_millis())
-            .into_iter()
-            .filter(|b| b.ahead > 0)
-            .collect(),
+        Some(default) => match expiring(st, &ds, default, now.timestamp_millis()) {
+            Ok(all) => all.into_iter().filter(|b| b.ahead > 0).collect(),
+            Err(e) => {
+                // the condition stays as it is until a listing says otherwise
+                tracing::warn!(target: "sparkles::mcp::branches", dataset = name, "the expiring scratch branches cannot be listed: {e}");
+                return None;
+            }
+        },
         None => Vec::new(),
     };
     if soon.is_empty() {

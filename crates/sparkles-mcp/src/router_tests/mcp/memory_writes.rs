@@ -840,10 +840,14 @@ async fn item435_kept_branches_and_the_warning_window() {
     let at = crate::mcp::branches::expires_ms(&w, Some(Duration::from_secs(3600))).unwrap();
     let window = 2 * 3_600_000;
     let ttl = Some(Duration::from_secs(3600));
-    let soon = crate::mcp::branches::expiring(&s.state, &ds, ttl, at - window);
+    let soon = crate::mcp::branches::expiring(&s.state, &ds, ttl, at - window).unwrap();
     assert_eq!(soon.len(), 1, "{soon:?}");
     assert_eq!(soon[0].name, "w");
-    assert!(crate::mcp::branches::expiring(&s.state, &ds, ttl, at - window - 1).is_empty());
+    assert!(
+        crate::mcp::branches::expiring(&s.state, &ds, ttl, at - window - 1)
+            .unwrap()
+            .is_empty()
+    );
     // without a TTL nothing expires, so nothing warns
     crate::assist::write_file(
         &s.state,
@@ -852,7 +856,11 @@ async fn item435_kept_branches_and_the_warning_window() {
         &json!({"scratchBranches": {"notifyBefore": "2h", "ttl": "off"}}),
     )
     .unwrap();
-    assert!(crate::mcp::branches::expiring(&s.state, &ds, ttl, at).is_empty());
+    assert!(
+        crate::mcp::branches::expiring(&s.state, &ds, ttl, at)
+            .unwrap()
+            .is_empty()
+    );
     let r = tool(&s.app, "list_branches", json!({}), &[]).await;
     let list = r["structuredContent"]["branches"]
         .as_array()
