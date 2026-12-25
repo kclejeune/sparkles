@@ -146,7 +146,7 @@ async fn a_restore_reproduces_the_backed_up_database() {
 async fn check_levels() {
     let (dir, repo, _) = setup().await;
     for (level, mode) in [(CheckLevel::Full, Some("full")), (CheckLevel::None, None)] {
-        let tmp = dir.path().join(format!("r-{mode:?}"));
+        let tmp = dir.path().join(format!("r-{}", mode.unwrap_or("none")));
         let o = RestoreOptions {
             check: level,
             ..Default::default()
@@ -952,6 +952,55 @@ fn swap_dir_refuses_a_target_with_a_pending_migration() {
     }
 }
 
+/// Windows cannot rename a directory whose lock file is open, so its swap must have closed
+/// the lock by the first rename, while other systems hold it across both renames.
+#[test]
+fn swap_dir_releases_the_lock_before_renaming_only_when_asked() {
+    for release in [true, cfg!(windows)] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = db_with(dir.path(), "db", "old");
+        let restored = db_with(dir.path(), "db.restore-1", "new");
+        let free = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (seen, locked) = (free.clone(), target.clone());
+        BEFORE_FIRST_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                seen.set(Some(lock_database(&locked).is_ok()));
+            }));
+        });
+        swap_dir_with(&target, &restored, false, release).unwrap();
+        assert_eq!(free.get(), Some(release));
+        assert_eq!(
+            std::fs::read_to_string(target.join("marker")).unwrap(),
+            "new"
+        );
+        assert_eq!(entries(dir.path()), ["db"]);
+    }
+}
+
+/// A process that opens the database after the swap released the lock keeps it.
+#[cfg(windows)]
+#[test]
+fn swap_dir_refuses_a_database_opened_before_the_first_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = db_with(dir.path(), "db", "old");
+    let restored = db_with(dir.path(), "db.restore-1", "new");
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (slot, locked) = (held.clone(), target.clone());
+    BEFORE_FIRST_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() = Some(lock_database(&locked).unwrap());
+        }));
+    });
+    let e = swap_dir(&target, &restored, false).unwrap_err();
+    assert_eq!(e.code(), Code::DatasetBusy);
+    assert_eq!(
+        std::fs::read_to_string(target.join("marker")).unwrap(),
+        "old"
+    );
+    assert_eq!(entries(dir.path()), ["db", "db.restore-1"]);
+    drop(held);
+}
+
 #[test]
 fn swap_dir_refuses_an_open_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -1089,6 +1138,15 @@ async fn branch_ordinal_reservation_reads_legacy_and_current_manifest_metadata()
 
 thread_local! {
     static AFTER_LOCK_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_FIRST_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the hook that [`BEFORE_FIRST_RENAME`] holds, once.
+pub(super) fn before_first_rename() {
+    let hook = BEFORE_FIRST_RENAME.with(|h| h.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 pub(super) fn after_lock_open() {

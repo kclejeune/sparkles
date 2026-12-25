@@ -1033,7 +1033,7 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
         if t.is_dir() {
             sync_tree(&e.path())?;
         } else if t.is_file() {
-            File::open(e.path())?.sync_all()?;
+            sparkles_core::fsutil::sync_file(&e.path())?;
         }
     }
     sync_dir(dir)
@@ -1106,7 +1106,21 @@ fn reserve_restore_space(
 /// its target is missing between the migration's two renames. After the pending check,
 /// the locked file must still be the current target's lock; a stale handle also refuses
 /// publication with `dataset-busy` and leaves both directories untouched.
+///
+/// Windows refuses to rename a directory that holds an open file, including the lock file,
+/// so there the lock is released just before the first rename. That refusal then protects
+/// `target`: a process that opened the database meanwhile holds its lock file open, the
+/// rename fails with `dataset-busy`, and both directories stay as they were.
 pub fn swap_dir(target: &Path, restored: &Path, keep_replaced: bool) -> Result<()> {
+    swap_dir_with(target, restored, keep_replaced, cfg!(windows))
+}
+
+fn swap_dir_with(
+    target: &Path,
+    restored: &Path,
+    keep_replaced: bool,
+    release_before_rename: bool,
+) -> Result<()> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -1145,9 +1159,24 @@ pub fn swap_dir(target: &Path, restored: &Path, keep_replaced: bool) -> Result<(
             format!("{} exists; remove it first", replaced.display()),
         ));
     }
-    std::fs::rename(target, &replaced)?;
+    let lock = (!release_before_rename).then_some(lock);
+    #[cfg(test)]
+    tests::before_first_rename();
+    std::fs::rename(target, &replaced).map_err(|e| {
+        if release_before_rename && e.kind() == std::io::ErrorKind::PermissionDenied {
+            BackupError::new(
+                Code::DatasetBusy,
+                format!(
+                    "database {} cannot be moved aside; another process may be using it: {e}",
+                    target.display()
+                ),
+            )
+        } else {
+            e.into()
+        }
+    })?;
     if let Err(e) = rename_second(restored, target) {
-        // put the original back; the lock handle moved with it
+        // put the original back; a lock still held moved with it
         if let Err(back) = std::fs::rename(&replaced, target) {
             return Err(BackupError::internal(format!(
                 "replacing {} failed ({e}), and so did moving the original back from {} ({back})",
