@@ -739,7 +739,8 @@ its own. The rewrite follows these rules.
 
 - The control state is captured under the writer lock that captures the snapshot, so the
   records and the quads are one cut. The option is refused for a past state, a graph
-  selection, a branch and an archive transfer, which have no such cut.
+  selection, excluded inferences, a branch and an archive transfer, which have no such
+  cut.
 - The complete rewritten state is written as the clone's `control.bin` before `CURRENT`.
   It keeps the source's sequence number and follows commit 0. A cancelled or failed clone
   leaves nothing, and no reader ever sees an unpaused copy.
@@ -752,15 +753,22 @@ its own. The rewrite follows these rules.
   it, including the retry of an ended run. Unresolved deliveries are paused as possible
   duplicates, and recurring jobs are paused under a new revision.
 - Submission operations keep their idempotency keys under the clone's scope. Commit
-  numbers become 0. A pin of the captured commit becomes a pin of commit 0. The resume of
-  a copied run takes its source hold, and is refused when the clone does not hold a pinned
-  commit.
+  numbers become 0. A pin of the captured commit becomes a pin of commit 0, and any other
+  pin keeps the source's branch id, which nothing in the clone resolves.
 - `analysis` runs are left out, since they are private to their principal and bound to
   commits of the source. So is the checkpoint of a `classify` publication, which names
   one. The source's epoch, recovery and origin entry stay behind.
 - The records keep their existing versions and shapes, so the clone needs the reader that
-  its records and settings need and no newer one. A record of an unknown family or version
-  refuses the clone.
+  its records and settings need and no newer one. Every record is checked, also one that
+  the clone leaves out or writes anew, and one of an unknown family or version refuses the
+  clone.
+
+The resume of a paused run first takes the source hold of its pinned inputs, in a clone and
+in a restore alike, and is refused when the dataset cannot hold one of them. The decision
+rests on the pins alone, so it needs no mark on a copied run and holds after further
+backups, restores and clones. A pin names the dataset it was taken on, so a pinned run is
+not resumed after a restore under a new identity. A resume that is refused releases the
+hold of a run that was cancelled meanwhile.
 
 Restoring an old backup cannot recover evidence that a remote receiver accepted after
 that capture. The recovery interface calls out that uncertainty. A provider with an
@@ -986,13 +994,17 @@ the source's settings.
 `jobs=copy` copies the job records into a clone, as [§7.3](#73-backup-restore-and-clone)
 describes. `Store::clone_to` and `Store::clone_to_memory` capture the control state with
 the snapshot and hand it to a rewrite in `crates/sparkles/src/jobs/copy.rs` after the
-writer lock is released. The rewrite shares unchanged payloads with the source, checks the
-clone's cancellation and deadline every 256 records, and counts toward the memory limit of
-an in-memory clone. The option is on the HTTP route, `sparkles clone`, `sparkles dataset
-clone`, the OpenAPI description and its generated clients, and the Python binding. The
-library tests cover A10 for persistent and in-memory clones, deliveries, recurring jobs,
-pinned inputs, refusals and cancellation, and an HTTP test covers the route and the
-recovery of its clone.
+writer lock is released. The rewrite shares unchanged payloads with the source. It checks
+the clone's cancellation and deadline every 256 records or 4 MiB, as the encoding of the
+checkpoint does, and once more before `CURRENT` is written. The records count toward the
+memory limit of an in-memory clone together with its data and configuration history, and
+the checkpoint of a persistent one keeps the free-space reserve. The option is on the
+HTTP route, `sparkles clone`, `sparkles dataset clone`, the OpenAPI description and its
+generated clients, and the Python binding. The library tests cover A10 for persistent and
+in-memory clones, deliveries, recurring jobs, pinned inputs, refusals and cancellation,
+and an HTTP test covers the route and the recovery of its clone. Backups of a clone
+restored under both identities cover the pins. The Node.js and JVM bindings and the web
+UI do not offer the option, which is item 1798.
 
 The core tests cover each crash row of §7.2 that the store owns. They stop at failpoints
 before and after the control log append, its synchronization, the publication of a

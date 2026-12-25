@@ -177,6 +177,10 @@
   Runs, attempts, publications and deliveries get new ids, no lease of the source is valid
   in the clone, and unfinished work waits paused for `POST /$/jobs/{ds}/recover`. Runs of
   maintained analyses are left out. The default stays an empty ledger.
+- Resuming a paused run now takes the hold of its pinned input commits first, in a restore
+  as well as in a clone. It is refused with `409` when the dataset does not hold them, which
+  includes every pinned run after a restore under a new identity. Such a run was dispatched
+  before with inputs that nothing kept readable.
 - The clone task's `detail` counts the copied records. `store::CloneOptions::control`,
   `store::CloneReport::jobs` and `cloning::Spec::jobs` are new public fields, so struct
   literals need them or `..Default::default()`.

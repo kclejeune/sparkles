@@ -116,10 +116,10 @@ combining newly scoped operational work with items promoted from later tiers.
   parallel partitioned grouping (852, 855, 947, 1066).
 - **Operational completeness and polish:** close narrow operational fixes
   (1758, 1759, 1760, 1761, 1765, 1165) and browser E2E CI coverage (1158), and
-  expose branch and component rank detail for citations (1770). Ship multi-threaded RDF/XML loading (669), and
-  typed `sparkles-client` admin routes with opt-in proactive rate-limit pacing
-  from the `RateLimit` header (47). Close the remaining JSON-LD 1.1 processing
-  and framing gaps (1782).
+  expose branch and component rank detail for citations (1770). Ship
+  multi-threaded RDF/XML loading (669), and typed `sparkles-client` admin routes
+  with opt-in proactive rate-limit pacing from the `RateLimit` header (47). Close
+  the remaining JSON-LD 1.1 processing and framing gaps (1782).
 - **Product, AI, ontology and web workbench:** measure the overhead of live query
   profiling and ship verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), compiled agent memory

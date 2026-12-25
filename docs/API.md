@@ -2249,23 +2249,24 @@ have sent it, and the clone would send it under a different webhook id that rece
 cannot match to the first.
 
 The records are part of the head of the main branch. A request that combines `jobs=copy`
-with another `at` than `head`, with `graph`, with a branch as its source or with an
-archive transfer gets `400`. The caller needs `admin` on the source, since the records
-hold the payloads and principals of every submitter.
+with another `at` than `head`, with `graph`, with `inferences=drop`, with a branch as its
+source or with an archive transfer gets `400`. The caller needs `admin` on the source,
+since the records hold the payloads and principals of every submitter.
 
-Some records do not carry over. Runs of [maintained analyses](USAGE.md#maintained-analyses)
-belong to their principals and to commits that the clone does not hold, so they are left
-out and counted as `skipped`. The checkpoint of a published `classify` run is left out as
-well, because it names a commit of the source. A run that pins input commits keeps them.
-A pin of the copied commit becomes a pin of the clone's commit `0`, and resuming a run
-with any other pin gets `409`. Commit numbers of submissions and publications become `0`,
-the root commit that holds their results.
+Some records do not carry over. Runs of
+[maintained analyses](USAGE.md#maintained-analyses) belong to their principals and to
+commits that the clone does not hold, so they are left out and counted as `skipped`. The checkpoint of
+a published `classify` run is left out as well, because it names a commit of the source.
+A run that pins input commits keeps them. A pin of the copied commit becomes a pin of the
+clone's commit `0`, and resuming a run with any other pin gets `409`, as it does in a
+[restore](#durable-jobs). Commit numbers of submissions and publications become `0`, the
+root commit that holds their results.
 
 Repeating a submission with its idempotency key returns the copied run. Ended runs that
 were copied stay in the ledger while the clone keeps its recovery record, as after a
 restore. The copied records count toward the memory limit of an in-memory clone and the
-disk limit of a persistent one. They take about as much memory again as the source's
-records while the clone is written.
+disk limit and the free-space reserve of a persistent one. They take about as much memory
+again as the source's records while the clone is written.
 
 ## Ontology
 
@@ -17905,7 +17906,10 @@ recovery, with the source dataset, the captured commit, its phase and the counts
 paused and resumed runs, and the runs it resumed. An empty list reads the recovery. A
 request that arrives before every restored run is paused is `409 jobs-recovering`, and
 the server finishes the pausing before it answers, so the operator decides on a complete
-paused set with the next request. The recovery stays after its last paused run is
+paused set with the next request. A run that pins input commits is resumed only when the
+dataset can hold them, and gets `409` otherwise. A pin names the dataset and branch that it
+was taken on, so a restore under a new identity cannot resume a pinned run, which is
+cancelled and submitted again. The recovery stays after its last paused run is
 resumed or cancelled, and a retry of a restored run creates its new run paused in the
 same set. A clone starts with an empty ledger and the source's registered job
 definitions, unless it is made with [`jobs=copy`](#job-records-in-a-clone).
