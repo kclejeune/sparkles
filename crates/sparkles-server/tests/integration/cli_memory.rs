@@ -2241,8 +2241,8 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     assert_eq!(graphs.len(), 2, "{sy:#}");
 }
 
-/// `forget --sessions` deletes transcripts, and keeps memories and instruction files whose
-/// key starts with "session".
+/// `forget --sessions` deletes transcripts, and keeps memories whose key starts with
+/// "session" and other graphs with a `sessions` segment.
 #[test]
 fn memory_forget_sessions_keeps_memories_named_session() {
     let s = start_server(&["--mem", DS]);
@@ -2288,15 +2288,34 @@ fn memory_forget_sessions_keeps_memories_named_session() {
         &["sync", "claude-code", "--project", p, "--transcripts"],
     );
     let session = format!("{G}/sessions/s1");
-    let kept = ["session-handoff", "sessions"].map(|k| format!("{G}/memory/{k}"));
+    // other sources under the base: a `sessions` segment elsewhere, and no session id
+    let others = [
+        format!("{BASE}team/sessions/notes"),
+        format!("{BASE}ana/sessions/notes"),
+        format!("{G}/sessions/"),
+    ];
+    for g in &others {
+        s.update(&format!(
+            "INSERT DATA {{ GRAPH <{g}> {{ <{g}> <urn:x-sparkles:contentDigest> \"sha256:0\" }} }}"
+        ));
+    }
+    // a later part of a long session goes with it
+    let part = format!("{session}/part-2");
+    s.update(&format!(
+        "INSERT DATA {{ GRAPH <{part}> {{ <{part}> <urn:x-sparkles:contentDigest> \"sha256:0\" }} }}"
+    ));
+    let mut kept = ["session-handoff", "sessions"]
+        .map(|k| format!("{G}/memory/{k}"))
+        .to_vec();
+    kept.extend(others);
     let exists = |g: &str| s.ask(&format!("ASK {{ GRAPH <{g}> {{ ?s ?p ?o }} }}"));
-    for g in kept.iter().chain([&session]) {
+    for g in kept.iter().chain([&session, &part]) {
         assert!(exists(g), "{g}: {sy:#}");
     }
 
     let fg = mem_json(&f, &s, "ana", &["forget", "--sessions", "--yes"]);
-    assert_eq!(fg["deleted"], json!([session]), "{fg:#}");
-    assert!(!exists(&session));
+    assert_eq!(fg["deleted"], json!([session, part]), "{fg:#}");
+    assert!(!exists(&session) && !exists(&part));
     for g in &kept {
         assert!(exists(g), "{g}: {fg:#}");
     }

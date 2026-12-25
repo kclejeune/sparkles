@@ -2591,13 +2591,29 @@ fn assert_cmd(
 
 // ----------------------------------------------------------------- forget ------
 
-/// Whether an import graph under `base` holds a transcript, `…/sessions/<id>`. A memory or
-/// instruction key is one percent-encoded segment, so one that starts with "session" does
-/// not match, and neither does a base with a `sessions` segment of its own.
+/// Whether a graph holds an imported transcript: exactly
+/// `<base><principal>/<harness>/<project>/sessions/<id>`, or its `/part-N` for a session
+/// longer than one source holds. Every part is one percent-encoded segment.
 fn is_session_graph(graph: &str, base: &str) -> bool {
-    graph
-        .strip_prefix(base)
-        .is_some_and(|tail| tail.contains("/sessions/"))
+    let Some(tail) = graph.strip_prefix(base) else {
+        return false;
+    };
+    let segments: Vec<&str> = tail.split('/').collect();
+    let (principal, harness, project, id) = match segments[..] {
+        [principal, harness, project, "sessions", id] => (principal, harness, project, id),
+        [principal, harness, project, "sessions", id, part]
+            if part
+                .strip_prefix("part-")
+                .is_some_and(|n| n.parse::<u32>().is_ok()) =>
+        {
+            (principal, harness, project, id)
+        }
+        _ => return false,
+    };
+    !principal.is_empty()
+        && !project.is_empty()
+        && !id.is_empty()
+        && Harness::ALL.iter().any(|h| h.segment() == harness)
 }
 
 fn forget(
@@ -4081,6 +4097,46 @@ fn export(env: &Env, a: ExportArgs) -> Result<i32, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_graphs_have_the_documented_structure() {
+        let base = "https://example.org/import/";
+        for (tail, want) in [
+            ("ana/claude-code/github.com.acme.shop/sessions/s1", true),
+            ("ana/codex/user/sessions/a%2Fb%20c", true),
+            ("ana%2Fx/generic/local.p.0123abcd/sessions/s1/part-2", true),
+            // no id
+            ("ana/claude-code/github.com.acme.shop/sessions/", false),
+            ("ana/claude-code/github.com.acme.shop/sessions", false),
+            (
+                "ana/claude-code/github.com.acme.shop/sessions//part-2",
+                false,
+            ),
+            // other graphs with a sessions segment
+            ("team/sessions/", false),
+            ("team/sessions/notes", false),
+            ("ana/sessions/github.com.acme.shop/memory/x", false),
+            ("ana/other/project/sessions/s1", false),
+            ("ana/claude-code/p/sessions/s1/notes", false),
+            ("ana/claude-code/p/sessions/s1/part-x", false),
+            ("ana/claude-code/p/x/sessions/s1", false),
+            ("/claude-code/p/sessions/s1", false),
+            // memories and instructions
+            ("ana/claude-code/p/memory/session-handoff", false),
+            ("ana/claude-code/p/memory/sessions", false),
+            ("ana/claude-code/p/instructions/sessions%2Fs1", false),
+        ] {
+            assert_eq!(
+                is_session_graph(&format!("{base}{tail}"), base),
+                want,
+                "{tail}"
+            );
+        }
+        assert!(!is_session_graph(
+            "https://example.com/ana/claude-code/p/sessions/s1",
+            base
+        ));
+    }
 
     #[test]
     fn detached_local_sync_preserves_write_intent_without_replaying_remote_defaults() {
