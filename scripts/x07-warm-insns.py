@@ -24,12 +24,12 @@ import http.client
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
+
+from scratch_server import ScratchServer
 
 
 def request(conn, path):
@@ -116,18 +116,16 @@ def main():
         q = open(os.path.join(args.queries, n + ".rq")).read()
         paths[n] = "/bench/sparql?" + urllib.parse.urlencode({"query": q})
 
-    data = tempfile.mkdtemp(prefix="x07-warm-server-")
-    log = open(os.path.join(args.out, "server.log"), "w")
-    server = subprocess.Popen(
-        ["taskset", "-c", args.server_cpu, args.bin, "--result-cache-mb", "0", "serve",
-         "--data", data, "--loc", f"bench={args.store}", "--port", str(args.port),
-         "--timeout", "600"],
-        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-    )
     me = os.path.abspath(__file__)
     client = ["taskset", "-c", args.client_cpu, sys.executable, me, "--client",
               "--port", str(args.port)]
-    try:
+    with ScratchServer("x07-warm-server-") as scratch:
+        with open(os.path.join(args.out, "server.log"), "w") as log:
+            server = scratch.start(
+                ["taskset", "-c", args.server_cpu, args.bin, "--result-cache-mb", "0", "serve",
+                 "--data", scratch.path, "--loc", f"bench={args.store}", "--port", str(args.port),
+                 "--timeout", "600"],
+                stdout=log, stderr=subprocess.STDOUT)
         wait_ready(args.port, server)
         with open(os.path.join(args.out, "insns.jsonl"), "w") as rows:
             for n in names:
@@ -156,20 +154,8 @@ def main():
                 rows.flush()
                 print(f"{args.label} {n}: {row['insns_per_req']:.0f} insns/req,"
                       f" {len(hashes)} distinct answer(s)", flush=True)
-    finally:
-        stop(server)
-        subprocess.run(["rm", "-rf", data])
     if not args.skip_madvise:
         madvise_pass(args, names, paths, client)
-
-
-def stop(server):
-    os.killpg(server.pid, signal.SIGTERM)
-    try:
-        server.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        os.killpg(server.pid, signal.SIGKILL)
-        server.wait()
 
 
 def advice(lines):
@@ -188,18 +174,16 @@ def madvise_pass(args, names, paths, client):
     starts under strace. Each call carries its time (-ttt), and each request's window
     attributes the calls to a query and phase.
     """
-    data = tempfile.mkdtemp(prefix="x07-warm-server-")
     sl = os.path.join(args.out, "madvise.strace")
-    log = open(os.path.join(args.out, "server-strace.log"), "w")
-    server = subprocess.Popen(
-        [args.strace, "-f", "-qq", "-ttt", "-e", "trace=madvise", "-o", sl,
-         "taskset", "-c", args.server_cpu, args.bin, "--result-cache-mb", "0", "serve",
-         "--data", data, "--loc", f"bench={args.store}", "--port", str(args.port),
-         "--timeout", "600"],
-        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-    )
     windows = []
-    try:
+    with ScratchServer("x07-warm-server-") as scratch:
+        with open(os.path.join(args.out, "server-strace.log"), "w") as log:
+            server = scratch.start(
+                [args.strace, "-f", "-qq", "-ttt", "-e", "trace=madvise", "-o", sl,
+                 "taskset", "-c", args.server_cpu, args.bin, "--result-cache-mb", "0", "serve",
+                 "--data", scratch.path, "--loc", f"bench={args.store}", "--port", str(args.port),
+                 "--timeout", "600"],
+                stdout=log, stderr=subprocess.STDOUT)
         wait_ready(args.port, server)
         time.sleep(0.5)
         for n in names:
@@ -210,9 +194,6 @@ def madvise_pass(args, names, paths, client):
             t2 = time.time()
             windows.append((n, t0, t1, t2))
         time.sleep(0.5)
-    finally:
-        stop(server)
-        subprocess.run(["rm", "-rf", data])
     calls = []
     for l in open(sl):
         f = l.split(None, 2)

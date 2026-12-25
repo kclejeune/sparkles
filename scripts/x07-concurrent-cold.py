@@ -16,17 +16,18 @@ shows up.
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
 import socket
 import statistics
-import subprocess
-import tempfile
 import threading
 import time
 import urllib.request
+
+from scratch_server import ScratchServer
 
 P = "PREFIX ex: <http://example.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> "
 
@@ -61,51 +62,39 @@ def query(port, q):
     return (t1 - t0) * 1000, digest, t0, t1
 
 
-def start(a, prefix=()):
+@contextlib.contextmanager
+def server(a, prefix=()):
+    """A ready server on a data directory of its own. Both are gone when the block ends."""
     try:
         socket.create_connection(("127.0.0.1", a.port), timeout=0.25).close()
     except OSError:
         pass
     else:
         raise RuntimeError(f"port {a.port} is in use")
-    data = tempfile.mkdtemp(prefix="x07-a6-")
-    log = open(os.path.join(os.path.dirname(os.path.abspath(a.out)), "a6-server.log"), "ab")
-    proc = subprocess.Popen(
-        [*prefix, a.bin, "--result-cache-mb", "0", "serve", "--data", data,
-         "--loc", f"bench={a.db}", "--port", str(a.port), "--timeout", "600", "--read-only"],
-        stdout=log, stderr=log, start_new_session=True)
-    log.close()
-    try:
+    with ScratchServer("x07-a6-", stop_timeout=30) as scratch:
+        log_path = os.path.join(os.path.dirname(os.path.abspath(a.out)), "a6-server.log")
+        with open(log_path, "ab") as log:
+            proc = scratch.start(
+                [*prefix, a.bin, "--result-cache-mb", "0", "serve", "--data", scratch.path,
+                 "--loc", f"bench={a.db}", "--port", str(a.port), "--timeout", "600", "--read-only"],
+                stdout=log, stderr=log)
         for _ in range(1200):
             if proc.poll() is not None:
-                raise RuntimeError("server exited")
+                raise RuntimeError(f"server exited with {proc.returncode}, see {log_path}")
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{a.port}/$/ready", timeout=1).close()
-                return proc, data
+                break
             except OSError:
                 time.sleep(0.05)
-        raise RuntimeError("server did not start")
-    except BaseException:
-        # every failed start stops its own server and removes its directory
-        stop(proc, data)
-        raise
-
-
-def stop(proc, data):
-    os.killpg(proc.pid, 15)
-    try:
-        proc.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, 9)
-        proc.wait()
-    subprocess.run(["rm", "-rf", data])
+        else:
+            raise RuntimeError("server did not start")
+        yield
 
 
 def sample(a, mode, people, prefix=()):
     evict(a.db)
-    proc, data = start(a, prefix)
-    ready = time.time()
-    try:
+    with server(a, prefix):
+        ready = time.time()
         results, errors = {}, {}
 
         def one(key, q):
@@ -127,8 +116,6 @@ def sample(a, mode, people, prefix=()):
             t.start()
         for t in threads:
             t.join()
-    finally:
-        stop(proc, data)
     if errors:
         key, e = next(iter(errors.items()))
         raise RuntimeError(f"{mode} sample: request {key} failed: {e!r}")
