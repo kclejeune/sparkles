@@ -887,11 +887,13 @@ mod compaction {
 
     #[test]
     fn a_property_index_that_is_an_iri_is_compacted() {
-        for index in ["http://v.test/kind", "v:kind"] {
+        // a prefix need not have the form of a scheme
+        for index in ["http://v.test/kind", "v:kind", "v_1:kind"] {
             // the IRI is a term of its own, and has a shorter one
             let context = json!({
                 "@vocab": "http://v.test/",
                 "v": "http://v.test/",
+                "v_1": "http://v.test/",
                 "states": {"@container": "@index", "@index": index},
                 (index): {},
                 "k": "http://v.test/kind"

@@ -283,7 +283,7 @@ impl Expansion<'_> {
 
 /// The parts of a possible compact IRI: around the first colon, which is not the first
 /// character.
-fn compact_parts(value: &str) -> Option<(&str, &str)> {
+pub(super) fn compact_parts(value: &str) -> Option<(&str, &str)> {
     value.split_once(':').filter(|(p, _)| !p.is_empty())
 }
 

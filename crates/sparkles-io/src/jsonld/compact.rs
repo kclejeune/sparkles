@@ -1,11 +1,11 @@
 //! The compaction algorithm (JSON-LD 1.1 API §6.1).
 
-use super::context::{Container, Context, Direction, Scope};
+use super::context::{Container, Context, Direction, Scope, compact_parts};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    MAP_ENTRY, Map, add_value, has, has_scheme, into_items, is_empty_map, is_graph_object, items,
-    map_entry, single,
+    MAP_ENTRY, Map, add_value, has, into_items, is_empty_map, is_graph_object, items, map_entry,
+    single,
 };
 use serde_json::Value;
 use std::rc::Rc;
@@ -521,8 +521,8 @@ impl Processor<'_> {
                 },
                 // a term keeps its name. Compacting its IRI could give the name of another
                 // term or none, since that choice depends on the type of the value. An IRI
-                // is compacted even when it is defined as a term
-                Some(term) if !has_scheme(term) && context.term(term).is_some() => {
+                // or a compact IRI is compacted even when it is defined as a term
+                Some(term) if compact_parts(term).is_none() && context.term(term).is_some() => {
                     take_first(&mut compacted, term, as_array)
                 }
                 Some(index_key) => {
