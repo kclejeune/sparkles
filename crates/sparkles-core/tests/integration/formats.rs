@@ -97,7 +97,7 @@ fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
     for format6 in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let store = Store::open(root, StoreOptions::default()).unwrap();
+        let store = Store::open(root, crate::flat_options()).unwrap();
         update(
             &store,
             "INSERT DATA { <urn:s> <urn:p> 1 }",
@@ -120,7 +120,7 @@ fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
         assert_eq!(versions.minimum_reader, if packed { 18 } else { 17 });
         drop(store);
         assert_eq!(
-            Store::open(root, StoreOptions::default())
+            Store::open(root, crate::flat_options())
                 .unwrap()
                 .snapshot()
                 .len(),
@@ -153,7 +153,7 @@ fn format6_codec_transition_across_partial_compaction() {
     // The writer choice is process-wide. Reopen in a fresh process without
     // changing the environment of other tests in this harness.
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
-        let store = Store::open(Path::new(&root), StoreOptions::default()).unwrap();
+        let store = Store::open(Path::new(&root), crate::flat_options()).unwrap();
         assert_eq!(store.snapshot().len(), 1);
         assert_ne!(packed_generation(&store), packed_writer());
         update(
@@ -167,7 +167,7 @@ fn format6_codec_transition_across_partial_compaction() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let store = Store::open(root, StoreOptions::default()).unwrap();
+    let store = Store::open(root, crate::flat_options()).unwrap();
     update(
         &store,
         "INSERT DATA { <urn:s> <urn:p> 1 }",
@@ -191,7 +191,7 @@ fn format6_codec_transition_across_partial_compaction() {
         .unwrap();
     assert!(status.success());
     assert_clean(root);
-    let store = Store::open(root, StoreOptions::default()).unwrap();
+    let store = Store::open(root, crate::flat_options()).unwrap();
     assert_eq!(store.snapshot().len(), 2);
     assert_ne!(packed_generation(&store), packed_writer());
     // The dataset still protects any retained generation in the older history.
@@ -214,7 +214,7 @@ fn every_fixture_opens_in_place() {
         let plan = sparkles_core::migrate::plan(&db).unwrap();
         assert!(plan.in_window(), "{:?}", plan.refused);
 
-        let s = Store::open(&db, StoreOptions::default()).unwrap();
+        let s = Store::open(&db, crate::flat_options()).unwrap();
         let head = s.snapshot();
         assert_eq!(head.len(), recorded_count(&fixture, "count"));
         // a generation without predicate patterns answers predicate listings from the
@@ -240,7 +240,7 @@ fn every_fixture_opens_in_place() {
         let n = s.snapshot().len();
         drop(s);
         assert_clean(&db);
-        let s = Store::open(&db, StoreOptions::default()).unwrap();
+        let s = Store::open(&db, crate::flat_options()).unwrap();
         assert_eq!(s.snapshot().len(), n);
         assert_eq!(n, recorded_count(&fixture, "count") + 1);
         // the compaction wrote the patterns this build reads
@@ -279,7 +279,7 @@ fn every_pre_release_fixture_is_refused_with_dump_and_reload() {
         let db = tmp.path().join("data/databases/books");
         let before = files_under(&db);
         let written_by = sparkles_core::commit::read_written_by(&db);
-        let e = Store::open(&db, StoreOptions::default()).err().unwrap();
+        let e = Store::open(&db, crate::flat_options()).err().unwrap();
         let message = e.to_string();
         assert!(
             matches!(e, sparkles_core::Error::Unsupported(_)),
@@ -318,7 +318,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
     let root = tmp.path().join("db");
     {
         // a commit, so that the log holds records after its header
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::flat_options()).unwrap();
         update(
             &s,
             "INSERT DATA { <http://ex.org/s> <http://ex.org/p> 1 }",
@@ -329,7 +329,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
     let dataset = root.join("dataset.json");
     let original = std::fs::read(&dataset).unwrap();
     let refusal = |root: &Path| {
-        Store::open(root, StoreOptions::default())
+        Store::open(root, crate::flat_options())
             .err()
             .expect("the removed form opened")
     };
@@ -368,7 +368,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
     );
     assert!(!e.contains("sparkles dump"), "{e}");
     std::fs::write(&dataset, &original).unwrap();
-    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    drop(Store::open(&root, crate::flat_options()).unwrap());
 
     // the pre-release index formats, and a format 5 generation without its vocab.idx
     let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
@@ -406,7 +406,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
         "{e}"
     );
     std::fs::write(&idx, &original_idx).unwrap();
-    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    drop(Store::open(&root, crate::flat_options()).unwrap());
 
     // a delta vocabulary of the entries alone, without the framed header
     let delta = gen_dir.join("delta.vocab");
@@ -418,7 +418,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
         "{e}"
     );
     std::fs::write(&delta, &original_delta).unwrap();
-    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    drop(Store::open(&root, crate::flat_options()).unwrap());
 
     // a headerless log: the records of a committed transaction without the header record
     let wal = gen_dir.join("wal.log");
@@ -434,7 +434,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
         "{e}"
     );
     std::fs::write(&wal, &original_wal).unwrap();
-    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    drop(Store::open(&root, crate::flat_options()).unwrap());
 }
 
 /// A header record that a crash at the log's creation tore, an empty file, zeros or a
@@ -447,11 +447,11 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     for torn in [&[][..], &[0u8; 33][..], &b"\x89SPKWAL\n\x01"[..]] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("db");
-        drop(Store::open(&root, StoreOptions::default()).unwrap());
+        drop(Store::open(&root, crate::flat_options()).unwrap());
         let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
         let wal = root.join(current.trim()).join("wal.log");
         std::fs::write(&wal, torn).unwrap();
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::flat_options()).unwrap();
         assert_eq!(s.head_commit().seq, 0);
         update(
             &s,
@@ -466,7 +466,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
             b"\x89SPKWAL\n",
             "the log starts with its header again"
         );
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::flat_options()).unwrap();
         assert_eq!(s.head_commit().seq, 1);
         assert_eq!(s.snapshot().len(), 1);
         drop(s);
@@ -475,7 +475,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
     {
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::flat_options()).unwrap();
         update(
             &s,
             "INSERT DATA { <http://ex.org/s> <http://ex.org/p> 1 }",
@@ -489,7 +489,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     let mut zeroed = good.clone();
     zeroed[..33].fill(0);
     std::fs::write(&wal, &zeroed).unwrap();
-    let e = Store::open(&root, StoreOptions::default()).err().unwrap();
+    let e = Store::open(&root, crate::flat_options()).err().unwrap();
     assert!(matches!(e, sparkles_core::Error::Corrupt(_)), "{e}");
     assert!(e.to_string().contains("header record is zeros"), "{e}");
     assert_eq!(
@@ -510,7 +510,7 @@ fn a_torn_log_header_is_recreated_and_a_zeroed_one_with_records_is_corrupt() {
     assert!(plan.steps.is_empty());
     std::fs::write(&wal, &good).unwrap();
     assert_eq!(
-        Store::open(&root, StoreOptions::default())
+        Store::open(&root, crate::flat_options())
             .unwrap()
             .head_commit()
             .seq,
@@ -562,7 +562,7 @@ fn a_newer_pattern_file_is_not_used() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
     two_generation_database(&root);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     s.compact().unwrap();
     let gen_dir = s.snapshot().generation.dir.clone().unwrap();
     drop(s);
@@ -574,7 +574,7 @@ fn a_newer_pattern_file_is_not_used() {
     let c = r.get("patterns").unwrap();
     assert_eq!(c.status, Status::Warning, "{}", r.to_text());
     assert!(r.to_text().contains("version 99"), "{}", r.to_text());
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let snap = s.snapshot();
     assert!(snap.generation.patterns.file.is_none());
     assert!(
@@ -598,7 +598,7 @@ fn a_newer_pattern_file_is_not_used() {
 fn a_newer_reifier_file_is_not_used() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     sparkles_core::sparql::update::update(
         &s,
@@ -626,7 +626,7 @@ fn a_newer_reifier_file_is_not_used() {
     assert_eq!(c.status, Status::Warning, "{}", r.to_text());
     assert!(r.to_text().contains("version 99"), "{}", r.to_text());
 
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let snap = s.snapshot();
     assert!(snap.generation.reifiers.file.is_none());
     assert!(!snap.generation.reifiers.is_indexed());
@@ -667,7 +667,7 @@ fn a_newer_reifier_file_is_not_used() {
 fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     sparkles_core::sparql::update::update(
         &s,
@@ -716,7 +716,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
     );
 
     // Runtime open rejects the damaged sidecar, falls back to scanning, and returns only c1.
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let snap = s.snapshot();
     assert!(snap.generation.reifiers.file.is_none());
     assert!(!snap.generation.reifiers.is_indexed());
@@ -763,7 +763,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
             r.to_text()
         );
     }
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert!(s.snapshot().generation.reifiers.file.is_none());
     assert!(!s.snapshot().generation.reifiers.is_indexed());
     assert!(s.snapshot().generation.reifiers.missing.is_some());
@@ -779,7 +779,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
         "{}",
         r.to_text()
     );
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert!(!s.snapshot().generation.reifiers.is_indexed());
     assert!(s.snapshot().generation.reifiers.missing.is_some());
     drop(s);
@@ -796,7 +796,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
         "{}",
         r.to_text()
     );
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert!(!s.snapshot().generation.reifiers.is_indexed());
     assert!(s.snapshot().generation.reifiers.missing.is_some());
     drop(s);
@@ -812,7 +812,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
         "{}",
         r.to_text()
     );
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert!(!s.snapshot().generation.reifiers.is_indexed());
     assert!(s.snapshot().generation.reifiers.missing.is_none());
 }
@@ -822,7 +822,7 @@ fn damaged_reifier_payload_and_metadata_mismatch_fall_back_and_fail_check() {
 /// A closed database whose `dataset.json` another release of this format wrote, without
 /// a `writtenBy`. A write-open by this build would change it.
 fn old_stamped_database(root: &Path) {
-    drop(Store::open(root, StoreOptions::default()).unwrap());
+    drop(Store::open(root, crate::flat_options()).unwrap());
     let path = root.join("dataset.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     v.as_object_mut().unwrap().remove("writtenBy");
@@ -858,7 +858,7 @@ fn a_refused_open_changes_no_files() {
         old_stamped_database(&root);
         let before = std::fs::read(root.join("dataset.json")).unwrap();
         std::fs::write(root.join(name), serde_json::to_vec(content).unwrap()).unwrap();
-        match Store::open(&root, StoreOptions::default()) {
+        match Store::open(&root, crate::flat_options()) {
             Err(sparkles_core::error::Error::Unsupported(_)) => {}
             Err(e) => failures.push(format!("{name}: {e:?} is not Unsupported")),
             Ok(_) => failures.push(format!("{name}: the open succeeded")),
@@ -880,7 +880,7 @@ fn a_newer_informational_file_does_not_refuse() {
         ("restore.json", r#"{"restoreFormat": 9}"#),
     ] {
         std::fs::write(root.join(name), body).unwrap();
-        drop(Store::open(&root, StoreOptions::default()).unwrap());
+        drop(Store::open(&root, crate::flat_options()).unwrap());
     }
 }
 
@@ -902,7 +902,7 @@ fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
 
 /// A database with a sealed generation and a current one, each with a headered log.
 fn two_generation_database(root: &Path) {
-    let s = Store::open(root, StoreOptions::default()).unwrap();
+    let s = Store::open(root, crate::flat_options()).unwrap();
     update(
         &s,
         "INSERT DATA { <http://e/a> <http://e/p> 1 }",
@@ -919,7 +919,7 @@ fn two_generation_database(root: &Path) {
 }
 
 fn open_err(root: &Path) -> String {
-    match Store::open(root, StoreOptions::default()) {
+    match Store::open(root, crate::flat_options()) {
         Ok(_) => "opened".into(),
         Err(sparkles_core::error::Error::Unsupported(m)) => format!("Unsupported({m})"),
         Err(e) => format!("other: {e:?}"),
@@ -994,7 +994,7 @@ fn an_index_meta_without_a_version_is_corrupt() {
             }
             std::fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();
         }
-        match Store::open(&root, StoreOptions::default()) {
+        match Store::open(&root, crate::flat_options()) {
             Err(sparkles_core::error::Error::Corrupt(_)) => {}
             Err(e) => panic!("{bad}: {e:?}"),
             Ok(_) => panic!("{bad}: opened"),
@@ -1011,7 +1011,7 @@ fn a_newer_managed_registry_refuses_writes_not_the_open() {
     use sparkles_core::managed::{OwnerEntry, OwnerKind};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     let settings = br#"{"format":1,"profile":1}"#;
     s.enable_managed(
         OwnerKind::Evidence,
@@ -1030,7 +1030,7 @@ fn a_newer_managed_registry_refuses_writes_not_the_open() {
     )
     .unwrap();
     assert!(sparkles_core::formats::check_dataset_dir(&root).is_ok());
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     sparkles_core::sparql::query(s.snapshot(), "ASK { ?s ?p ?o }", &QueryOptions::default())
         .unwrap();
     match update(
@@ -1075,7 +1075,7 @@ fn every_permutation_decodes_the_same_generation_after_reopen() {
     assert_eq!(expected.len(), 5);
     for format6 in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let open = || Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let open = || Store::open(dir.path(), crate::flat_options()).unwrap();
         let store = open();
         for (command, partial) in [(initial, PartialMode::Off), (delta, PartialMode::Always)] {
             update(&store, command, &QueryOptions::default()).unwrap();

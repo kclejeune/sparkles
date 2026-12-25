@@ -563,6 +563,8 @@ fn spilled_sort_admits_sparse_mapped_vocabulary_hints() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = StoreOptions::default();
     opts.build.vocab_codec = Some(sparkles_core::builder::VocabCodec::Front);
+    // the bounds below are those of the flat layout
+    opts.build.index_format = Some(sparkles_core::builder::IndexFormat::Format5);
     let s = Store::open(dir.path(), opts).unwrap();
     let mut data = String::new();
     for i in 0..8192 {

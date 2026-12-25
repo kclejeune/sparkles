@@ -34,6 +34,9 @@ fn damaged(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
         // zero asks for the index builder. With any other threshold a short text goes to
         // the write-ahead log, and no read touches the index files.
         bulk_threshold: 0,
+        // the damage below names the files of the flat layout
+        build: sparkles_core::builder::BuildOptions::default()
+            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
         ..StoreOptions::default()
     };
     let s = Store::open(&root, bulk).unwrap();

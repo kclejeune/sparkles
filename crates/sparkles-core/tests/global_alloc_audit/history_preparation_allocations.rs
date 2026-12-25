@@ -68,7 +68,7 @@ fn measurement_preexisting_frees_cannot_hide_new_caller_storage() {
 fn cold_replay_refuses_transaction_growth_before_allocating_the_transaction() {
     let _lock = serial();
     let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(root.path(), crate::flat_options()).unwrap();
     let data = (0..12_000)
         .map(|n| format!("<urn:s{n}> <urn:p> 1 ."))
         .collect::<String>();
@@ -129,7 +129,7 @@ fn selector_metadata_is_refused_before_clone() {
 fn moving_transaction_growth_counts_old_and_replacement_together() {
     let _lock = serial();
     let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(root.path(), crate::flat_options()).unwrap();
     let data = (0..12_000)
         .map(|n| format!("<urn:s{n}> <urn:p> 1 ."))
         .collect::<String>();
@@ -406,7 +406,7 @@ fn segmented_base_lookup(backward: bool) {
             root.path(),
             StoreOptions {
                 cache_bytes: 0,
-                ..Default::default()
+                ..crate::flat_options()
             },
         )
         .unwrap();

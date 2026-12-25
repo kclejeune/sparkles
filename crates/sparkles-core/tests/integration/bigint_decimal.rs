@@ -665,7 +665,7 @@ fn dos_bounds_reject_pathological_digit_counts_cleanly() {
 #[test]
 fn legacy_spkvnum3_file_is_ignored_so_big_integers_are_not_dropped() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(dir.path(), crate::flat_options()).unwrap();
     let ttl = r#"
         @prefix ex: <http://example.org/> .
         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
@@ -696,7 +696,7 @@ fn legacy_spkvnum3_file_is_ignored_so_big_integers_are_not_dropped() {
     }
     assert!(patched, "expected vocab.num in compacted generation");
 
-    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(dir.path(), crate::flat_options()).unwrap();
     assert!(
         s.snapshot().generation.vocab.numeric().is_none(),
         "stale SPKVNUM3 vocab.num must be ignored"
@@ -714,7 +714,7 @@ fn legacy_spkvnum3_file_is_ignored_so_big_integers_are_not_dropped() {
     assert!(rebuilt.is_some(), "stale SPKVNUM3 should be rebuilt");
     assert_eq!(s.add_numeric_column().unwrap(), None);
     drop(s);
-    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(dir.path(), crate::flat_options()).unwrap();
     assert!(
         s.snapshot().generation.vocab.numeric().is_some(),
         "rebuilt SPKVNUM4 vocab.num should load on reopen"

@@ -2082,7 +2082,7 @@ fn a21_cell_conflicts_match_the_dumps() {
 #[test]
 fn a_linked_branch_compacts_partially_from_its_upstreams_files() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    let s = Store::open(&dir.path().join("ds"), crate::store::flat_options()).unwrap();
     let mut nt = String::new();
     for i in 0..2000 {
         nt.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 50));
@@ -2112,7 +2112,7 @@ fn a_linked_branch_compacts_partially_from_its_upstreams_files() {
     assert!(dev.snapshot().generation.linked().is_none());
     drop(dev);
     drop(s);
-    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    let s = Store::open(&dir.path().join("ds"), crate::store::flat_options()).unwrap();
     assert_eq!(dump(&s.branch("dev").unwrap()), before);
 }
 
@@ -2122,7 +2122,7 @@ fn a_linked_branch_compacts_partially_from_its_upstreams_files() {
 fn a18_the_first_rebuild_of_a_linked_branch_keeps_the_quota() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("ds");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::store::flat_options()).unwrap();
     let mut nt = String::new();
     for i in 0..5000 {
         nt.push_str(&format!("<urn:s{i}> <urn:p> \"value {i}\" .\n"));

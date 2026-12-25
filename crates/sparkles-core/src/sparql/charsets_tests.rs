@@ -630,7 +630,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::store::flat_options()).unwrap();
     s.load_base(&[Source::from_bytes(
         data.into_bytes(),
         RdfFormat::Turtle,
@@ -638,7 +638,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     )])
     .unwrap();
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::store::flat_options()).unwrap();
     let snap = s.snapshot();
     let stats = &snap.generation.stats;
     let c = stats.correlations.get().unwrap();

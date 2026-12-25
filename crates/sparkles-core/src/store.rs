@@ -151,6 +151,8 @@ pub(crate) mod text_recovery;
 // the geometry tests are the only users
 #[cfg(all(test, feature = "geo"))]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::flat_options;
 mod vector;
 pub(crate) use diff::QuadKey;
 pub(crate) use embed::embed_query_text;
@@ -12363,11 +12365,11 @@ impl Store {
                 change_bytes = remaining;
             }
             builder.add_prefixes(self.prefixes());
-            let meta = if self.root.is_some() && snap.generation.meta.prefer_virtual_gspo() {
+            let meta = if self.root.is_some() && self.builds_partitioned(&snap.generation, None) {
                 builder.finish_partitioned(
                     self.dataset_id(),
                     commit::generation_number(&name),
-                    true,
+                    snap.generation.meta.prefer_virtual_gspo(),
                 )
             } else {
                 builder.finish()
@@ -12498,7 +12500,8 @@ impl Store {
     /// the graphs `graphs` only, when given), the `prefixes`, and new blank nodes
     /// numbered from `next_bnode` on. Building stops with `507` once the file system
     /// would keep less than `reserve` bytes free. `indexing` is called between writing
-    /// the quads and building the indexes.
+    /// the quads and building the indexes. `origin`, the dataset id and generation number
+    /// of the result, makes it partitioned.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_from_snapshot(
         &self,
@@ -12510,6 +12513,7 @@ impl Store {
         prefixes: BTreeMap<String, String>,
         keep: impl FnMut(&[Id; 4]) -> Result<bool>,
         indexing: impl FnOnce(),
+        origin: Option<(uuid::Uuid, u32)>,
     ) -> Result<IndexMeta> {
         let mut bopts = self.build_options(&snap.generation);
         bopts.first_bnode = next_bnode;
@@ -12528,7 +12532,14 @@ impl Store {
         write_snapshot(&builder, &snap.asserted_view(), graphs, keep, &[])?;
         indexing();
         builder.add_prefixes(prefixes);
-        builder.finish()
+        match origin {
+            Some((dataset, generation)) => builder.finish_partitioned(
+                dataset,
+                generation,
+                snap.generation.meta.prefer_virtual_gspo(),
+            ),
+            None => builder.finish(),
+        }
     }
 
     /// The configuration files of the indexes that a copy of this store rebuilds when
@@ -17476,7 +17487,7 @@ mod tests {
             dir.path(),
             StoreOptions {
                 bulk_threshold: 1,
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -17518,7 +17529,7 @@ mod tests {
         let mut offsets = std::fs::read(&path).unwrap();
         offsets[93 * 8..94 * 8].fill(0);
         std::fs::write(path, offsets).unwrap();
-        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let reopened = Store::open(dir.path(), crate::store::flat_options()).unwrap();
         let mut w = reopened.write();
         assert_eq!(
             w.base

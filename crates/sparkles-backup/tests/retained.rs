@@ -8,7 +8,12 @@ async fn retained_format5_requires_the_declared_binary_sets() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("db");
     make_db(&dir);
-    let db = Store::open(&dir, Default::default()).unwrap();
+    let options = sparkles_core::store::StoreOptions {
+        build: sparkles_core::builder::BuildOptions::default()
+            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+        ..Default::default()
+    };
+    let db = Store::open(&dir, options).unwrap();
     db.compact().unwrap();
     common::upd(&db, "INSERT DATA { <urn:c> <urn:p> 3 }");
     db.create_snapshot("early", &At::Commit(4), None).unwrap();

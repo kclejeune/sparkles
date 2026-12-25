@@ -2184,7 +2184,7 @@ fn the_numeric_column_answers_as_decoding_does() {
             .collect()
     };
     let with = {
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::store::flat_options()).unwrap();
         load(&s, &ttl, RdfFormat::Turtle);
         // numbers added by an update are delta terms, decoded from `delta.vocab`
         update(
@@ -2209,7 +2209,7 @@ fn the_numeric_column_answers_as_decoding_does() {
         }
     }
     assert_eq!(removed, 1);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::store::flat_options()).unwrap();
     assert!(s.snapshot().generation.vocab.numeric().is_none());
     let without = answers(&s);
     let mut nonempty = 0;
@@ -2227,7 +2227,7 @@ fn the_numeric_column_answers_as_decoding_does() {
     // the column, added back
     assert!(s.add_numeric_column().unwrap().unwrap() > 10_000);
     drop(s);
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::store::flat_options()).unwrap();
     assert!(s.snapshot().generation.vocab.numeric().is_some());
     assert_eq!(answers(&s), with);
 }

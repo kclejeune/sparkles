@@ -8,6 +8,17 @@ use crate::io::{RdfFormat, Source};
 use crate::sparql::update::UpdateStats;
 use crate::sparql::{QueryOptions, QueryResult};
 
+/// Options of a dataset whose first index build keeps the flat Format 5 layout, for tests
+/// that read or damage its files or assert the streaming, staged and block-level
+/// partial builds.
+pub(crate) fn flat_options() -> super::StoreOptions {
+    super::StoreOptions {
+        build: crate::builder::BuildOptions::default()
+            .with_index_format(crate::builder::IndexFormat::Format5),
+        ..Default::default()
+    }
+}
+
 impl Store {
     /// Load RDF text in one commit and return the number of new quads.
     pub(crate) fn load_str(&self, data: &str, format: RdfFormat) -> Result<u64> {

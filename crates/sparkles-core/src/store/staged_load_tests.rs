@@ -17,9 +17,9 @@ fn options() -> StoreOptions {
         bulk_threshold: 1,
         build: crate::builder::BuildOptions {
             threads: 1,
-            ..Default::default()
+            ..crate::store::flat_options().build
         },
-        ..Default::default()
+        ..crate::store::flat_options()
     }
 }
 
@@ -773,7 +773,7 @@ fn a_staged_load_that_cannot_publish_leaves_a_running_compaction_alone() {
 
 /// A small store whose loads stay transactional.
 fn transactional(dir: &Path) -> Store {
-    let store = Store::open(dir, StoreOptions::default()).unwrap();
+    let store = Store::open(dir, crate::store::flat_options()).unwrap();
     store
         .load(&[source("<urn:seed> <urn:p> <urn:o> .\n")])
         .unwrap();
@@ -838,7 +838,7 @@ fn a_transactional_load_stops_preparing_at_the_byte_cap() {
         dir.path(),
         StoreOptions {
             bulk_threshold: u64::MAX,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();
@@ -871,7 +871,7 @@ fn an_oversized_quad_goes_to_the_transaction_without_being_prepared() {
         dir.path(),
         StoreOptions {
             bulk_threshold: u64::MAX,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();

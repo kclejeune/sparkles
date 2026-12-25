@@ -34,9 +34,9 @@ fn cold_fixture() -> (tempfile::TempDir, Store, u64) {
     let options = StoreOptions {
         build: sparkles_core::builder::BuildOptions {
             threads: 1,
-            ..Default::default()
+            ..crate::flat_options().build
         },
-        ..Default::default()
+        ..crate::flat_options()
     };
     let store = Store::open(root.path(), options.clone()).unwrap();
     store
@@ -161,9 +161,9 @@ fn cold_mapped_giant_base_key_is_not_reconstructed_during_preparation() {
         build: sparkles_core::builder::BuildOptions {
             threads: 1,
             vocab_codec: Some(sparkles_core::builder::VocabCodec::Front),
-            ..Default::default()
+            ..crate::flat_options().build
         },
-        ..Default::default()
+        ..crate::flat_options()
     };
     let store = Store::open(root.path(), options.clone()).unwrap();
     let text = format!("<urn:base> <urn:p> \"{}\" .", "x".repeat(400_000));
@@ -219,9 +219,9 @@ fn cold_replay_with_giant_base_triple_term_respects_allowance() {
         build: sparkles_core::builder::BuildOptions {
             threads: 1,
             vocab_codec: Some(sparkles_core::builder::VocabCodec::Front),
-            ..Default::default()
+            ..crate::flat_options().build
         },
-        ..Default::default()
+        ..crate::flat_options()
     };
     let store = Store::open(root.path(), options.clone()).unwrap();
     let reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";

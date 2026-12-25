@@ -1,7 +1,7 @@
 //! Working sets for the successive phases of a bulk build. These limits cover
 //! builder buffers. They cannot limit other users of the process or the page cache.
 
-use super::BuildOptions;
+use super::{BuildOptions, MIN_PLAN_BYTES};
 use crate::error::{Budget, BudgetKind, Error, Result};
 #[cfg(unix)]
 use std::ffi::{OsStr, OsString};
@@ -70,8 +70,8 @@ impl BuildPlan {
     }
 
     pub(super) fn for_bytes(opts: &mut BuildOptions, bytes: usize) -> Result<Self> {
-        if bytes < 128 * MIB {
-            return Err(exceeded(bytes, 128 * MIB));
+        if bytes < MIN_PLAN_BYTES as usize {
+            return Err(exceeded(bytes, MIN_PLAN_BYTES as usize));
         }
         // A full slot has 16 MiB of quads, 8 wide, 32 key bytes, 8 offsets,
         // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,

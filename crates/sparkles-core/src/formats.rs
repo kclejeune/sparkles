@@ -164,7 +164,8 @@ fn list(v: &[u32]) -> String {
 }
 
 /// The generation index formats this build reads (`format_version` of `meta.json`).
-/// [`crate::builder::FORMAT_VERSION`] is the one it writes. A change that is read and
+/// [`crate::builder::FORMAT_VERSION`] is the flat one, and a new persistent dataset builds
+/// [`crate::builder::IndexFormat::default`]. A change that is read and
 /// rewritten at compaction adds the new format here and keeps the previous one. The
 /// first release reads one format, since the cutoff of spec X16 Phase 1 refuses the
 /// pre-release formats 2 to 4.
@@ -231,7 +232,9 @@ pub const SEGMENT_CACHE: FileKind = FileKind {
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
 /// Format 5 is the segmented layout of spec X07 §6.5 with the `features` list of spec
 /// X11 §7.1 always present in meta.json, empty for a generation without one, and the
-/// sparse vocabulary index `vocab.idx` required.
+/// sparse vocabulary index `vocab.idx` required. `writes` is that layout, which holds
+/// every empty first generation. Formats 6 and 7 are written as well, for the datasets
+/// that [`crate::builder::IndexFormat`] or the Format 7 writer selects.
 pub const INDEX: FileKind = FileKind {
     id: "index",
     files: "gen-*/meta.json and the index files",

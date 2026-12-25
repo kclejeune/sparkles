@@ -325,7 +325,7 @@ fn streaming_full_compaction_matches_reference_across_all_7_perms_types_tombston
     let r_root = dir.path().join("reference");
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -499,7 +499,7 @@ fn streaming_full_compaction_matches_reference_across_all_7_perms_types_tombston
     drop(r);
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -516,7 +516,7 @@ fn streaming_full_compaction_matches_reference_for_rdf12_triple_terms_and_reifie
     let r_root = dir.path().join("reference-rdf12");
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -588,7 +588,7 @@ DELETE DATA {
     drop(r);
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -605,7 +605,7 @@ fn streaming_full_compaction_matches_reference_with_concurrent_commits_and_histo
     let r_root = dir.path().join("reference-conc");
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -759,7 +759,7 @@ fn streaming_full_compaction_matches_reference_with_concurrent_commits_and_histo
     drop(r);
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -777,7 +777,7 @@ fn streaming_full_compaction_cancellation_cleans_up_temp_files_and_in_memory_par
         &root,
         StoreOptions {
             bulk_threshold: 0,
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();
@@ -842,7 +842,7 @@ fn streaming_full_compaction_cancellation_cleans_up_temp_files_and_in_memory_par
     // 2. In-memory store differential parity across streaming vs reference full compaction.
     let mem_opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let mem_s = Store::in_memory(mem_opts.clone());
     let mem_r = Store::in_memory(mem_opts);
@@ -869,7 +869,7 @@ fn streaming_full_compaction_matches_reference_across_multiple_blocks_and_concur
     let r_root = dir.path().join("reference-multi");
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -939,7 +939,7 @@ fn streaming_full_compaction_matches_reference_across_multiple_blocks_and_concur
     drop(r);
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -954,7 +954,7 @@ fn streaming_full_compaction_late_fallback_cleans_up_and_completes_via_reference
     let r_root = dir.path().join("reference");
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, opts.clone()).unwrap();
     let r = Store::open(&r_root, opts).unwrap();
@@ -1053,7 +1053,7 @@ fn streaming_full_compaction_cancels_mid_lower_delta_vocab_interleave() {
         &root,
         StoreOptions {
             bulk_threshold: 0,
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();
@@ -1156,9 +1156,9 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
             bulk_threshold: 0,
             build: sparkles_core::builder::BuildOptions {
                 patterns: false,
-                ..Default::default()
+                ..crate::flat_options().build
             },
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();
@@ -1369,9 +1369,9 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
             build: sparkles_core::builder::BuildOptions {
                 vocab_codec: Some(VocabCodec::Fsst),
                 patterns: false,
-                ..Default::default()
+                ..crate::flat_options().build
             },
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();
@@ -1444,9 +1444,9 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
         bulk_threshold: 0,
         build: sparkles_core::builder::BuildOptions {
             vocab_codec: Some(VocabCodec::Fsst),
-            ..Default::default()
+            ..crate::flat_options().build
         },
-        ..Default::default()
+        ..crate::flat_options()
     };
     let s = Store::open(&s_root, fsst_opts.clone()).unwrap();
     let r = Store::open(&r_root, fsst_opts).unwrap();
@@ -1507,9 +1507,9 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
             build: sparkles_core::builder::BuildOptions {
                 vocab_codec: Some(VocabCodec::Fsst),
                 patterns: false,
-                ..Default::default()
+                ..crate::flat_options().build
             },
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();
@@ -1714,7 +1714,7 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
 #[test]
 fn format6_interleaved_fsst_history_and_gap_exhaustion() {
     let temp = tempfile::tempdir().unwrap();
-    let db = Store::open(temp.path(), StoreOptions::default()).unwrap();
+    let db = Store::open(temp.path(), crate::flat_options()).unwrap();
     db.set_index_settings(IndexSettings {
         vocab_codec: Some(VocabCodec::Fsst),
         patterns: Some(true),
@@ -1761,7 +1761,7 @@ fn format6_interleaved_fsst_history_and_gap_exhaustion() {
     );
     let at = db.snapshot().commit;
     drop(db);
-    let db = Store::open(temp.path(), StoreOptions::default()).unwrap();
+    let db = Store::open(temp.path(), crate::flat_options()).unwrap();
     assert_eq!(dump_at(&db, original_commit), original);
     assert_eq!(dump_at(&db, at), expected);
     // Fill a gap with more keys than its remaining 255 labels.

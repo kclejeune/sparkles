@@ -100,6 +100,10 @@ pub struct BuildOptions {
     /// generation format 5 (`fsst-vocab`). `None` is [`VocabCodec::default`] for a new database, and
     /// the codec of the generation it replaces for a compaction or a bulk commit.
     pub vocab_codec: Option<VocabCodec>,
+    /// The index format of the first generation built over an empty base index of a
+    /// persistent dataset. `None` is [`IndexFormat::process_default`]. A dataset whose
+    /// base already holds data keeps the format of the generation it replaces.
+    pub index_format: Option<IndexFormat>,
     /// Distinct node signatures the node-set pass counts exactly at most
     /// ([`correlations::MAX_NODE_SETS_SEEN`] by default). If the subject
     /// candidates exhaust their byte allowance, the node pass caps candidates at
@@ -143,6 +147,51 @@ impl BuildOptions {
         self.vocab_codec = Some(codec);
         self
     }
+
+    pub fn with_index_format(mut self, format: IndexFormat) -> Self {
+        self.index_format = Some(format);
+        self
+    }
+}
+
+/// The index formats a new persistent dataset can select. Format 7 is not among them,
+/// since its writer switch (`SPARKLES_FORMAT7_LSM=1`) applies to the whole process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IndexFormat {
+    /// One file per permutation column set and one vocabulary.
+    #[default]
+    Format5,
+    /// Partitioned vocabularies and permutation ranges (spec X16 Phase 7).
+    Format6,
+}
+
+impl IndexFormat {
+    /// The format of `SPARKLES_INDEX_FORMAT` (`5` or `6`), read once per process, else
+    /// Format 5. Any other value is reported and ignored.
+    pub fn process_default() -> Self {
+        static DEFAULT: std::sync::LazyLock<IndexFormat> =
+            std::sync::LazyLock::new(|| match std::env::var_os("SPARKLES_INDEX_FORMAT") {
+                None => IndexFormat::default(),
+                Some(value) => IndexFormat::parse(&value).unwrap_or_else(|| {
+                    tracing::warn!(
+                        target: "sparkles::builder",
+                        ?value,
+                        "SPARKLES_INDEX_FORMAT must be 5 or 6, using Format 5"
+                    );
+                    IndexFormat::default()
+                }),
+            });
+        *DEFAULT
+    }
+
+    pub(crate) fn parse(value: &std::ffi::OsStr) -> Option<Self> {
+        match value.to_str()? {
+            "5" => Some(Self::Format5),
+            "6" => Some(Self::Format6),
+            _ => None,
+        }
+    }
 }
 
 impl Default for BuildOptions {
@@ -162,6 +211,7 @@ impl Default for BuildOptions {
             patterns: true,
             pattern_bytes: crate::patterns::DEFAULT_BUDGET,
             vocab_codec: None,
+            index_format: None,
             node_sets_seen: correlations::MAX_NODE_SETS_SEEN,
         }
     }
@@ -412,12 +462,17 @@ impl IndexMeta {
     }
 }
 
-/// The default index format this build writes (spec X16 Phase 1).
+/// The flat index format (spec X16 Phase 1), which [`Builder::finish`] writes. It holds
+/// the empty first generation of every dataset, in-memory datasets, and datasets that
+/// do not select [`IndexFormat::Format6`].
 /// Each column is one frame per segment with a `.seg` directory (spec X07 §6.5), the
 /// `features` of [`IndexMeta`] are always listed, and the sparse vocabulary index
 /// `vocab.idx` is required. The pre-release formats 2 to 4 are refused with the
 /// dump-and-reload message.
 pub const FORMAT_VERSION: u32 = 5;
+
+/// The smallest memory plan of a [`Builder`], which every partitioned build needs.
+pub(crate) const MIN_PLAN_BYTES: u64 = 128 << 20;
 
 /// The vocabulary's suffixes are FSST-coded, with the tables in `vocab.fsst` (spec X11
 /// §4.1).

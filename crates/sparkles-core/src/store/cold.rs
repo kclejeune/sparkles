@@ -1016,9 +1016,9 @@ mod tests {
             StoreOptions {
                 build: crate::builder::BuildOptions {
                     threads: 1,
-                    ..Default::default()
+                    ..crate::store::flat_options().build
                 },
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();

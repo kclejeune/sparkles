@@ -121,7 +121,7 @@ fn opts(tier: &Arc<SegmentTier>) -> StoreOptions {
         segment_tier: Some(tier.clone()),
         cache_bytes: 0,
         result_cache_bytes: 0,
-        ..Default::default()
+        ..crate::flat_options()
     }
 }
 fn compact() -> CompactOptions {
@@ -225,7 +225,7 @@ fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
         .write_to(&dst)
         .unwrap();
     assert_eq!(
-        Store::open(&dst, Default::default())
+        Store::open(&dst, crate::flat_options())
             .unwrap()
             .snapshot()
             .len(),
@@ -234,7 +234,7 @@ fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
     let clone = tmp.path().join("clone");
     store.clone_to(&clone, &Default::default()).unwrap();
     assert_eq!(
-        Store::open(&clone, Default::default())
+        Store::open(&clone, crate::flat_options())
             .unwrap()
             .snapshot()
             .len(),
@@ -450,7 +450,7 @@ fn identical_cold_members_check_and_clone_to_distinct_files() {
         )
         .unwrap();
     assert_eq!(
-        Store::open(&dst, Default::default())
+        Store::open(&dst, crate::flat_options())
             .unwrap()
             .snapshot()
             .len(),
@@ -884,7 +884,7 @@ fn format7_cold_seed_folds_without_runs() {
 fn format7_existing_format6_tier_and_link_fold() {
     let name = "format7_existing_format6_tier_and_link_fold";
     if let Some(root) = std::env::var_os("SPARKLES_LEGACY_SEED") {
-        let store = Store::open(Path::new(&root), Default::default()).unwrap();
+        let store = Store::open(Path::new(&root), crate::flat_options()).unwrap();
         update(
             &store,
             "INSERT DATA { <urn:s> <urn:p> 1 }",
@@ -920,7 +920,7 @@ fn format7_existing_format6_tier_and_link_fold() {
             .success()
     );
     {
-        let store = Store::open(&root, Default::default()).unwrap();
+        let store = Store::open(&root, crate::flat_options()).unwrap();
         let dev = store.branch("dev").unwrap();
         assert!(dev.snapshot().generation.linked().is_some());
         assert_eq!(dev.compact_with(&compact()).unwrap().mode, "full");

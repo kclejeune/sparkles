@@ -3377,7 +3377,7 @@ mod tests {
         let make_store = |seg_rows: usize| {
             let dir = tempfile::tempdir().unwrap();
             {
-                let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+                let store = Store::open(dir.path(), crate::store::flat_options()).unwrap();
                 let mut quads = Vec::with_capacity(12_000);
                 for i in 0..12_000 {
                     quads.push(q(
@@ -3391,7 +3391,7 @@ mod tests {
                 store.compact().unwrap();
             }
             rewrite_perm_seg_rows(dir.path(), Perm::Spo, seg_rows);
-            let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            let store = Store::open(dir.path(), crate::store::flat_options()).unwrap();
             (dir, store)
         };
 
@@ -3665,7 +3665,7 @@ mod tests {
     }
     fn triangle_fixture(n: usize, format6: bool) -> (tempfile::TempDir, Arc<Snapshot>) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let store = Store::open(dir.path(), crate::store::flat_options()).unwrap();
         let mut quads = Vec::with_capacity(6 * n + 150);
         let h = "http://ex/hub".to_string();
         for i in 0..n {

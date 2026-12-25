@@ -1368,6 +1368,7 @@ impl Store {
                 Ok(true)
             },
             || ctl.progress.report(0.35, "indexing snapshot"),
+            None,
         )?;
         drop(snap);
         ctl.check()?;
@@ -1602,8 +1603,7 @@ impl Store {
         };
         let partitioned;
         let o = if !o.format6
-            && (snap0.generation.meta.prefer_virtual_gspo()
-                || snap0.generation.meta.format_version == crate::format6::runs::VERSION)
+            && self.builds_partitioned(&snap0.generation, o.max_memory_bytes)
             && relink.is_none()
         {
             partitioned = o.clone().with_format6(true);
@@ -2434,6 +2434,35 @@ impl Store {
             commit::require_reader(root, reader)?;
         }
         Ok(())
+    }
+
+    /// Whether the generation that replaces `base` is partitioned (Format 6 or 7). A
+    /// persistent dataset keeps the layout of a base that holds data, and an empty base
+    /// takes [`BuildOptions::index_format`](crate::builder::BuildOptions::index_format).
+    /// A memory limit below the smallest partitioned build plan selects the streaming
+    /// Format 5 build, which can honour it, unless a process-wide writer switch or a
+    /// Format 7 base requires a partitioned one.
+    pub(super) fn builds_partitioned(&self, base: &Generation, limit: Option<u64>) -> bool {
+        let meta = &base.meta;
+        if meta.prefer_virtual_gspo() || meta.format_version == crate::format6::runs::VERSION {
+            return true;
+        }
+        self.root.is_some()
+            && limit.is_none_or(|bytes| bytes >= crate::builder::MIN_PLAN_BYTES)
+            && if meta.quads == 0 && meta.terms == 0 {
+                self.default_partitioned()
+            } else {
+                meta.directory.is_some()
+            }
+    }
+
+    /// Whether a new persistent dataset builds Format 6.
+    pub(super) fn default_partitioned(&self) -> bool {
+        self.opts
+            .build
+            .index_format
+            .unwrap_or_else(crate::builder::IndexFormat::process_default)
+            == crate::builder::IndexFormat::Format6
     }
 
     /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].
@@ -5744,7 +5773,7 @@ mod tests {
             },
         );
 
-        let store = Store::private_memory(StoreOptions::default(), Some(parent)).unwrap();
+        let store = Store::private_memory(crate::store::flat_options(), Some(parent)).unwrap();
         let mut nt = String::new();
         for i in 0..20 {
             nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
@@ -5852,9 +5881,9 @@ mod tests {
                 bulk_threshold: 0,
                 build: crate::builder::BuildOptions {
                     sort_mem_quads: Some(1),
-                    ..Default::default()
+                    ..crate::store::flat_options().build
                 },
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -5905,9 +5934,9 @@ mod tests {
             StoreOptions {
                 build: crate::builder::BuildOptions {
                     sort_mem_quads: Some(1),
-                    ..Default::default()
+                    ..crate::store::flat_options().build
                 },
-                ..Default::default()
+                ..crate::store::flat_options()
             },
             Some(parent),
         )
@@ -5976,7 +6005,7 @@ mod tests {
             StoreOptions {
                 bulk_threshold: 0,
                 max_memory_bytes: Some(256 << 10),
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -6030,9 +6059,9 @@ mod tests {
                 bulk_threshold: 0,
                 build: crate::builder::BuildOptions {
                     patterns: false,
-                    ..Default::default()
+                    ..crate::store::flat_options().build
                 },
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -6151,7 +6180,7 @@ mod tests {
             &empty_base_root,
             StoreOptions {
                 bulk_threshold: 1_000_000,
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -6204,7 +6233,7 @@ mod tests {
     #[test]
     fn pacing_deadline_can_pass_inside_the_hook() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        let store = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
         let output = dir.path().join("gen");
         std::fs::create_dir(&output).unwrap();
         std::fs::write(output.join("data"), [0; 100]).unwrap();
@@ -6237,7 +6266,7 @@ mod tests {
         std::fs::create_dir_all(&gen_dir).unwrap();
         // 100 KiB at 1 byte/sec -> >100,000 s pacing backlog unless `peer_stop` breaks out.
         std::fs::write(gen_dir.join("data.bin"), vec![0u8; 100 << 10]).unwrap();
-        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let store = Store::open(&db, crate::store::flat_options()).unwrap();
         let peer_stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -6314,9 +6343,9 @@ mod tests {
                 build: crate::builder::BuildOptions {
                     vocab_codec: Some(codec),
                     threads: 1,
-                    ..Default::default()
+                    ..crate::store::flat_options().build
                 },
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -6383,9 +6412,9 @@ mod tests {
             bulk_threshold: 0,
             build: crate::builder::BuildOptions {
                 sort_mem_quads: Some(1),
-                ..Default::default()
+                ..crate::store::flat_options().build
             },
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let store = Store::open(&root, opts).unwrap();
         let mut nt = String::new();
@@ -6444,7 +6473,7 @@ mod tests {
         let opts = StoreOptions {
             bulk_threshold: 0,
             build: crate::builder::BuildOptions::default().with_memory_budget(128 << 20),
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let store = Store::open(&root, opts).unwrap();
         let mut nt = String::new();
@@ -6534,7 +6563,7 @@ mod tests {
             StoreOptions {
                 bulk_threshold: 0,
                 build: crate::builder::BuildOptions::default().with_memory_budget(192 << 20),
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();
@@ -6609,7 +6638,7 @@ mod tests {
             &root,
             StoreOptions {
                 bulk_threshold: 0,
-                ..Default::default()
+                ..crate::store::flat_options()
             },
         )
         .unwrap();

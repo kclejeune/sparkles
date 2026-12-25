@@ -2562,6 +2562,7 @@ impl Store {
                 Ok(true)
             },
             || report(0.7, "building indexes"),
+            None,
         )?;
         drop(snap);
         control.check()?;

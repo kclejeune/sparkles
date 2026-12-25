@@ -199,7 +199,7 @@ fn check_all_unchecked(s: &Store) {
 #[test]
 fn a4_delta_and_compactions() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
     load(&s, &films(), RdfFormat::TriG);
     s.compact().unwrap();
     let q = "SELECT ?p (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s a ex:Film . ?s ?p ?o } GROUP BY ?p";
@@ -266,7 +266,7 @@ fn a4_delta_and_compactions() {
     assert!(problems.is_empty(), "{problems:?}");
     // reopened, the tables are read again
     drop(s);
-    let s = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let s = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
     assert!(s.snapshot().generation.patterns.file.is_some());
     check_all(&s);
 }
@@ -699,12 +699,12 @@ fn cursors_run_pattern_plans_without_materializing() {
 fn partial_compaction_honours_patterns_off() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
-    let s = Store::open(&db, StoreOptions::default()).unwrap();
+    let s = Store::open(&db, crate::store::flat_options()).unwrap();
     load(&s, &films(), RdfFormat::TriG);
     s.compact().unwrap();
     assert!(s.snapshot().generation.patterns.file.is_some());
     drop(s);
-    let mut o = StoreOptions::default();
+    let mut o = crate::store::flat_options();
     o.build.patterns = false;
     let s = Store::open(&db, o).unwrap();
     update(&s, "INSERT DATA { ex:f1 ex:knows ex:f2 }");

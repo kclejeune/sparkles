@@ -519,6 +519,8 @@ fn small_bulk_commits_into_large_datasets_are_recorded() {
         let o = StoreOptions {
             bulk_threshold: 10,
             change_log_bulk_max_quads: 100,
+            // the test damages a Format 5 permutation file
+            build: crate::flat_options().build,
             ..opts()
         };
         let s = if persistent {

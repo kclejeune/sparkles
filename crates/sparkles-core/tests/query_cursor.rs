@@ -22,6 +22,13 @@ fn uncached() -> StoreOptions {
     }
 }
 
+/// [`uncached`] with the flat Format 5 layout, whose `vocab.num` the legacy tests replace.
+fn uncached_flat() -> StoreOptions {
+    let mut options = uncached();
+    options.build.index_format = Some(sparkles_core::builder::IndexFormat::Format5);
+    options
+}
+
 // The test-only reference evaluator (roadmap item 512), the oracle of the seeded
 // differential queries.
 #[path = "support/reference/mod.rs"]
@@ -9305,7 +9312,7 @@ ex:d_pinf_upper ex:v "+INF"^^xsd:double .
 ex:d_num ex:v "1.50"^^xsd:double .
 "#;
     {
-        let store = Store::open(dir.path(), uncached()).unwrap();
+        let store = Store::open(dir.path(), uncached_flat()).unwrap();
         store
             .load(&[Source::from_bytes(
                 ttl.as_bytes().to_vec(),
@@ -9398,7 +9405,7 @@ ex:d_num ex:v "1.50"^^xsd:double .
         report.to_text()
     );
 
-    let store = Store::open(dir.path(), uncached()).unwrap();
+    let store = Store::open(dir.path(), uncached_flat()).unwrap();
     assert!(
         store.snapshot().generation.vocab.numeric().is_none(),
         "legacy SPKVNUM2 must not be loaded"
@@ -9499,7 +9506,7 @@ ex:d_num ex:v "1.50"^^xsd:double .
     let clean = check(dir.path(), &CheckOptions { quick: false }).unwrap();
     assert_eq!(clean.status, Status::Ok, "{}", clean.to_text());
 
-    let reopened = Store::open(dir.path(), uncached()).unwrap();
+    let reopened = Store::open(dir.path(), uncached_flat()).unwrap();
     assert!(reopened.snapshot().generation.vocab.numeric().is_some());
     assert_eq!(reopened.add_numeric_column().unwrap(), None);
     verify_queries(&reopened);
@@ -9523,7 +9530,7 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
 "#;
     let gen_dir;
     {
-        let store = Store::open(dir.path(), uncached()).unwrap();
+        let store = Store::open(dir.path(), uncached_flat()).unwrap();
         store
             .load(&[Source::from_bytes(
                 ttl.as_bytes().to_vec(),
@@ -9604,7 +9611,7 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
     let report = check(dir.path(), &CheckOptions { quick: false }).unwrap();
     assert_eq!(report.status, Status::Warning, "{}", report.to_text());
 
-    let store = Store::open(dir.path(), uncached()).unwrap();
+    let store = Store::open(dir.path(), uncached_flat()).unwrap();
     assert_eq!(store.add_numeric_column().unwrap(), Some(0));
     assert!(
         !gen_dir.join(FILE).exists(),

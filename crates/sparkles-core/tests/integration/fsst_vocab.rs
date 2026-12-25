@@ -42,9 +42,9 @@ fn options(codec: Option<VocabCodec>) -> StoreOptions {
     StoreOptions {
         build: BuildOptions {
             vocab_codec: codec,
-            ..Default::default()
+            ..crate::flat_options().build
         },
-        ..Default::default()
+        ..crate::flat_options()
     }
 }
 
@@ -214,14 +214,14 @@ fn a_damaged_sparse_digest_is_refused_before_lookup() {
         let mut bad = good.clone();
         bad[offset] ^= 0x40;
         std::fs::write(&index, &bad).unwrap();
-        let err = Store::open(&root, StoreOptions::default()).err().unwrap();
+        let err = Store::open(&root, crate::flat_options()).err().unwrap();
         assert!(err.to_string().contains("vocab.idx"), "{err}");
         let report = check(&root, &CheckOptions { quick: true }).unwrap();
         assert_eq!(report.status, Status::Error, "{}", report.to_text());
         assert_eq!(std::fs::read(&index).unwrap(), bad);
     }
     std::fs::write(&index, good).unwrap();
-    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    drop(Store::open(&root, crate::flat_options()).unwrap());
     assert_clean(&root);
 }
 
@@ -240,7 +240,7 @@ fn unknown_features_and_damaged_tables_are_refused() {
     let mut v: serde_json::Value = serde_json::from_slice(&meta).unwrap();
     v["features"] = serde_json::json!(["fsst-vocab", "zz-future-blocks"]);
     std::fs::write(&meta_path, serde_json::to_vec(&v).unwrap()).unwrap();
-    let e = Store::open(&root, StoreOptions::default())
+    let e = Store::open(&root, crate::flat_options())
         .err()
         .unwrap()
         .to_string();
@@ -261,17 +261,17 @@ fn unknown_features_and_damaged_tables_are_refused() {
     let at = bad.len() / 2;
     bad[at] ^= 0x40;
     std::fs::write(&tables, &bad).unwrap();
-    assert!(Store::open(&root, StoreOptions::default()).is_err());
+    assert!(Store::open(&root, crate::flat_options()).is_err());
     let r = check(&root, &CheckOptions { quick: true }).unwrap();
     assert_eq!(r.status, Status::Error, "{}", r.to_text());
     std::fs::remove_file(&tables).unwrap();
-    let e = Store::open(&root, StoreOptions::default())
+    let e = Store::open(&root, crate::flat_options())
         .err()
         .unwrap()
         .to_string();
     assert!(e.contains("vocab.fsst"), "{e}");
     std::fs::write(&tables, &good).unwrap();
-    assert!(Store::open(&root, StoreOptions::default()).is_ok());
+    assert!(Store::open(&root, crate::flat_options()).is_ok());
 }
 
 /// A release that read index formats 2 and 3 refuses a generation of this release's
@@ -332,7 +332,7 @@ fn migration_preflight_checks_features_and_tables() {
         "{:?}",
         plan.refused
     );
-    assert!(Store::open(&root, StoreOptions::default()).is_err());
+    assert!(Store::open(&root, crate::flat_options()).is_err());
 }
 
 #[test]
@@ -568,9 +568,9 @@ fn explicit_patterns_respect_the_budget_without_forcing_full_compaction() {
             bulk_threshold: 0,
             build: BuildOptions {
                 pattern_bytes: 1,
-                ..Default::default()
+                ..crate::flat_options().build
             },
-            ..Default::default()
+            ..crate::flat_options()
         },
     )
     .unwrap();

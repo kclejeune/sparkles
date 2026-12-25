@@ -63,7 +63,7 @@ fn gens(root: &Path) -> Vec<String> {
 
 /// A persistent source whose quads are all in its base generation.
 fn source(root: &Path) -> Store {
-    let s = Store::open(root, StoreOptions::default()).unwrap();
+    let s = Store::open(root, crate::store::flat_options()).unwrap();
     load(&s, TRIG);
     s.set_prefix("ex", "http://ex.org/").unwrap();
     assert!(s.snapshot().delta.is_empty());
@@ -73,7 +73,7 @@ fn source(root: &Path) -> Store {
 fn checked(dir: &Path) -> Store {
     let report = crate::check::check(dir, &crate::check::CheckOptions { quick: false }).unwrap();
     assert_eq!(report.errors, 0, "{report:?}");
-    Store::open(dir, StoreOptions::default()).unwrap()
+    Store::open(dir, crate::store::flat_options()).unwrap()
 }
 
 #[cfg(unix)]
@@ -168,7 +168,7 @@ fn clones_by_link_are_independent() {
         ..Default::default()
     };
     src.clone_to(&out, &o).unwrap();
-    let c = Store::open(&out, StoreOptions::default()).unwrap();
+    let c = Store::open(&out, crate::store::flat_options()).unwrap();
     upd(
         &c,
         "INSERT DATA { <urn:a> <urn:p> 1 } ; \
@@ -203,7 +203,7 @@ fn a_generation_switch_during_the_copy() {
         &root,
         StoreOptions {
             bulk_threshold: 2,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();
@@ -271,7 +271,7 @@ fn the_blank_node_counter_survives_shared_files() {
     let out = dir.path().join("dst");
     let rep = src.clone_to(&out, &CloneOptions::default()).unwrap();
     assert_ne!(rep.method, CloneMethod::Rebuild);
-    let c = Store::open(&out, StoreOptions::default()).unwrap();
+    let c = Store::open(&out, crate::store::flat_options()).unwrap();
     upd(&c, "INSERT DATA { <urn:m> <urn:p> [] }");
     let new = objects(&c, "urn:m");
     assert_eq!(new.len(), 1);
@@ -361,7 +361,7 @@ fn in_memory_clones() {
     let src = source(&dir.path().join("src"));
     let want = dump(&src);
     let (m, rep) = src
-        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
+        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
         .unwrap();
     assert_ne!(rep.method, CloneMethod::Rebuild);
     assert!(m.root().is_none());
@@ -381,7 +381,7 @@ fn in_memory_clones() {
     );
     // and once more from the in-memory clone, which is rebuilt
     let (m2, rep) = m
-        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
+        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
         .unwrap();
     assert_eq!(rep.method, CloneMethod::Rebuild);
     assert_eq!(rep.rebuild_reason, Some("the source is in memory"));
@@ -389,7 +389,7 @@ fn in_memory_clones() {
     // an in-memory clone stays within its limit
     let small = StoreOptions {
         max_memory_bytes: Some(1024),
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let e = src
         .clone_to_memory(&CloneOptions::default(), small)
@@ -613,7 +613,7 @@ fn clone_roots_never_precede_the_copied_commit() {
     // 2100-01-01: later than any wall clock this test runs under
     const LATE: i64 = 4_102_444_800_000;
     let dir = tempfile::tempdir().unwrap();
-    let src = Store::open(&dir.path().join("src"), StoreOptions::default()).unwrap();
+    let src = Store::open(&dir.path().join("src"), crate::store::flat_options()).unwrap();
     src.set_clock(Arc::new(|| LATE));
     upd(&src, "INSERT DATA { <urn:s> <urn:p> 1 }");
     let copied = src.head_commit();
@@ -622,10 +622,10 @@ fn clone_roots_never_precede_the_copied_commit() {
     src.set_clock(Arc::new(|| 1_000));
     let out = dir.path().join("clone");
     src.clone_to(&out, &CloneOptions::default()).unwrap();
-    let c = Store::open(&out, StoreOptions::default()).unwrap();
+    let c = Store::open(&out, crate::store::flat_options()).unwrap();
     assert_eq!(c.head_commit().timestamp_ms, LATE);
     let (m, _) = src
-        .clone_to_memory(&CloneOptions::default(), StoreOptions::default())
+        .clone_to_memory(&CloneOptions::default(), crate::store::flat_options())
         .unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE);
     // a past state's clone is bounded by the commit it copies, not by the later head
@@ -637,11 +637,15 @@ fn clone_roots_never_precede_the_copied_commit() {
         at: Some(crate::history::At::Commit(copied.seq)),
         ..Default::default()
     };
-    let (m, _) = src.clone_to_memory(&at, StoreOptions::default()).unwrap();
+    let (m, _) = src
+        .clone_to_memory(&at, crate::store::flat_options())
+        .unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE);
     // a clock ahead of the copied commit is the root's time
     src.set_clock(Arc::new(|| LATE + 5_000));
-    let (m, _) = src.clone_to_memory(&at, StoreOptions::default()).unwrap();
+    let (m, _) = src
+        .clone_to_memory(&at, crate::store::flat_options())
+        .unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE + 5_000);
 }
 
@@ -803,7 +807,7 @@ fn format6_numeric_fallback() {
     let mut raw = std::fs::read(&path).unwrap();
     raw[..8].copy_from_slice(b"SPKVNUM9");
     std::fs::write(path, raw).unwrap();
-    let opened = Store::open(&root, StoreOptions::default()).unwrap();
+    let opened = Store::open(&root, crate::store::flat_options()).unwrap();
     assert!(opened.snapshot().generation.vocab.numeric().is_none());
     let q = "SELECT ?v WHERE { <urn:n> <urn:value> ?v FILTER(?v = 49) }";
     let result = crate::sparql::query(opened.snapshot(), q, &QueryOptions::default()).unwrap();
@@ -830,9 +834,9 @@ fn format6_empty_and_fsst() {
         let opts = StoreOptions {
             build: crate::builder::BuildOptions {
                 vocab_codec: Some(crate::builder::VocabCodec::Fsst),
-                ..Default::default()
+                ..crate::store::flat_options().build
             },
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let store = Store::open(temp.path(), opts).unwrap();
         if !empty {
@@ -922,7 +926,7 @@ fn format6_default_graph_clone_preserves_grid_and_first_named_write() {
     use crate::store::{CompactOptions, PartialMode};
 
     let tmp = tempfile::tempdir().unwrap();
-    let source = Store::open(&tmp.path().join("source"), Default::default()).unwrap();
+    let source = Store::open(&tmp.path().join("source"), crate::store::flat_options()).unwrap();
     load(&source, "<urn:z> <urn:p> 1 . <urn:a> <urn:q> <urn:z> .");
     let widths = Arc::new(Mutex::new(Vec::new()));
     let log = widths.clone();
@@ -995,7 +999,7 @@ fn format6_default_gspo_closure_and_named_transition() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("primary");
-    let mut opts = StoreOptions::default();
+    let mut opts = crate::store::flat_options();
     if std::env::var("SPARKLES_FORMAT6_BP128").as_deref() == Ok("1") {
         // Exercise the external merge path as well as the resident build.
         opts.build.batch_quads = Some(2048);
@@ -1182,7 +1186,7 @@ fn format7_sealed_runs_and_retention() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("primary");
-    let store = Store::open(&root, Default::default()).unwrap();
+    let store = Store::open(&root, crate::store::flat_options()).unwrap();
     let opts = CompactOptions {
         partial: Some(PartialMode::Always),
         ..Default::default()
@@ -1288,7 +1292,7 @@ fn format7_sealed_runs_and_retention() {
     std::fs::write(&wal, &tail).unwrap();
     let refuse = || {
         assert!(matches!(
-            Store::open(&backup, Default::default()),
+            Store::open(&backup, crate::store::flat_options()),
             Err(crate::Error::Unsupported(_))
         ));
         assert_eq!(std::fs::read(&wal).unwrap(), tail);
@@ -1375,7 +1379,7 @@ fn format7_segment_and_block_boundaries() {
     use std::fmt::Write;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    let store = Store::open(&root, Default::default()).unwrap();
+    let store = Store::open(&root, crate::store::flat_options()).unwrap();
     let mut input = String::new();
     for n in 0..32771 {
         writeln!(input, "<urn:s> <urn:p> {} .", n * 2).unwrap();
@@ -1490,7 +1494,7 @@ mod format7_regressions {
         }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let store = Store::open(root, Default::default()).unwrap();
+        let store = Store::open(root, crate::store::flat_options()).unwrap();
         load(&store, seed);
         upd(&store, "INSERT DATA { <urn:s> <urn:p> 3 }");
         assert_eq!(
@@ -1578,7 +1582,7 @@ mod format7_regressions {
             let mut tail = std::fs::read(&wal).unwrap();
             tail.extend_from_slice(&[1, 2, 3]);
             std::fs::write(&wal, &tail).unwrap();
-            let main = Store::open(root, Default::default()).unwrap();
+            let main = Store::open(root, crate::store::flat_options()).unwrap();
             assert!(main.branch("dev").is_err());
             assert_eq!(std::fs::read(wal).unwrap(), tail);
         });
@@ -1621,7 +1625,7 @@ mod format7_regressions {
             std::fs::write(&wal, &tail).unwrap();
             let vocab = dir.join("delta.vocab");
             std::fs::remove_file(&vocab).unwrap();
-            let main = Store::open(root, Default::default()).unwrap();
+            let main = Store::open(root, crate::store::flat_options()).unwrap();
             assert!(main.branch("dev").is_err());
             assert_eq!(std::fs::read(wal).unwrap(), tail);
             assert!(!vocab.exists());
@@ -1671,7 +1675,7 @@ mod format7_regressions {
                     "{p:?}"
                 );
             }
-            assert!(Store::open(root, Default::default()).is_err());
+            assert!(Store::open(root, crate::store::flat_options()).is_err());
             let report = crate::check::check(root, &crate::check::CheckOptions { quick: true });
             assert!(report.is_err() || report.unwrap().errors > 0);
         });
@@ -1754,7 +1758,11 @@ mod format7_regressions {
             })
             .unwrap();
         drop(store);
-        (Store::open(root, Default::default()).unwrap(), at, name)
+        (
+            Store::open(root, crate::store::flat_options()).unwrap(),
+            at,
+            name,
+        )
     }
 
     #[test]
@@ -1828,7 +1836,7 @@ mod format7_regressions {
             upd(&store, "INSERT DATA { <urn:s> <urn:p> 2004 }");
             store.compact_with(&Default::default()).unwrap();
             drop(store);
-            let store = Store::open(root, Default::default()).unwrap();
+            let store = Store::open(root, crate::store::flat_options()).unwrap();
             let opts = HistoryOptions::default();
             let (warm, _) = store.snapshot_at(&at, &opts).unwrap();
             assert_eq!(warm.generation.name, name);

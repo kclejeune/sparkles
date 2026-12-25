@@ -6,7 +6,7 @@ use sparkles_core::index::{Key, Perm, PermIndex};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
-use sparkles_core::store::{Store, StoreOptions};
+use sparkles_core::store::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -43,7 +43,7 @@ fn template() -> &'static Path {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("check-template-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::flat_options()).unwrap();
         s.load(&[data()]).unwrap();
         upd(&s, "PREFIX ex: <http://ex.org/> INSERT DATA { ex:new ex:label \"a brand new label\" . GRAPH ex:g9 { ex:new ex:p 1 } }");
         upd(&s, "PREFIX ex: <http://ex.org/> DELETE DATA { ex:s0 ex:label \"item number 0\"@en }");
@@ -178,14 +178,14 @@ fn a_clean_database_passes_in_both_modes() {
         assert!(names.contains(&"text"));
     }
     // and the database still opens (the check left nothing half-done)
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert_eq!(s.head_commit().seq, 7);
 }
 
 #[test]
 fn checking_next_to_a_writing_store_finds_no_errors() {
     let (_d, root) = fresh();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             for i in 0..40 {
@@ -478,7 +478,7 @@ fn a_wal_checksum_mismatch_mid_log_is_an_error() {
         r.to_text()
     );
     // which open refuses too
-    assert!(Store::open(&root, StoreOptions::default()).is_err());
+    assert!(Store::open(&root, crate::flat_options()).is_err());
 }
 
 /// A commit's new terms and its WAL records are synced at the same time, so after a crash
@@ -514,7 +514,7 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
     );
     assert_eq!(r.head, Some(6));
     assert_eq!(
-        Store::open(&root, StoreOptions::default())
+        Store::open(&root, crate::flat_options())
             .unwrap()
             .head_commit()
             .seq,
@@ -531,7 +531,7 @@ fn a_final_wal_transaction_whose_terms_were_lost_is_a_warning() {
         "{}",
         r.to_text()
     );
-    assert!(Store::open(&root, StoreOptions::default()).is_err());
+    assert!(Store::open(&root, crate::flat_options()).is_err());
 }
 
 #[test]
@@ -568,7 +568,7 @@ fn a_torn_final_wal_transaction_is_a_warning() {
     assert_eq!(r.status, Status::Warning, "{}", r.to_text());
     // open agrees: the head is unchanged
     std::fs::write(&path, &torn).unwrap();
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let s = Store::open(&root, crate::flat_options()).unwrap();
     assert_eq!(s.head_commit().seq, 7);
 }
 

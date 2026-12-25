@@ -716,10 +716,10 @@ fn reifiers_about_indexed_respects_triple_masks_on_base_and_delta() {
 
 #[test]
 fn reifiers_partial_compaction_rebuilds_and_removes_index() {
-    use crate::store::{CompactOptions, PartialMode, Store, StoreOptions};
+    use crate::store::{CompactOptions, PartialMode, Store};
 
     let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(tmp.path(), StoreOptions::default()).unwrap();
+    let s = Store::open(tmp.path(), crate::store::flat_options()).unwrap();
     let reifies = crate::reifiers::RDF_REIFIES;
     // Seed base vocabulary with all terms that subsequent partial-compaction edits reuse.
     crate::sparql::update::update(

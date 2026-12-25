@@ -258,11 +258,12 @@ impl Store {
         };
         let name = "gen-0001";
         let gdir = dir.join(name);
-        // the clone's file system keeps the same free space as this store's
-        let built = self.clone_generation(&gdir, &cap, opts, self.opts.min_free_disk_bytes)?;
-        let snap = &cap.snap;
         // a new lineage: its own id and root commit, forked from the snapshot
         let id = uuid::Uuid::new_v4();
+        // the clone's file system keeps the same free space as this store's
+        let built =
+            self.clone_generation(&gdir, &cap, opts, self.opts.min_free_disk_bytes, Some(id))?;
+        let snap = &cap.snap;
         let now = self.clone_root_time(snap);
         let root = root_commit(now, built.meta.quads, 1);
         let forked_from = ForkedFrom {
@@ -464,7 +465,7 @@ impl Store {
         let mut cap = self.clone_capture(opts, SettingsScope::Memory, None)?;
         let tmp = tempfile::Builder::new().prefix("sparkles-mem-").tempdir()?;
         let built =
-            self.clone_generation(tmp.path(), &cap, opts, store_opts.min_free_disk_bytes)?;
+            self.clone_generation(tmp.path(), &cap, opts, store_opts.min_free_disk_bytes, None)?;
         if let Some(max) = store_opts.max_memory_bytes {
             let size = dir_size(tmp.path());
             if size > max {
@@ -1113,13 +1114,16 @@ impl Store {
     }
 
     /// Make the clone's generation in `gdir`: share the captured generation's files when
-    /// the clone allows it, else rebuild from the snapshot.
+    /// the clone allows it, else rebuild from the snapshot. `persistent` is the id of a
+    /// clone on disk. Its rebuild keeps a partitioned source's layout, and a rebuild of
+    /// an in-memory source takes the format of a new dataset.
     fn clone_generation(
         &self,
         gdir: &Path,
         cap: &Capture,
         opts: &CloneOptions,
         reserve: Option<u64>,
+        persistent: Option<uuid::Uuid>,
     ) -> Result<Built> {
         let snap = &cap.snap;
         let excluded: HashSet<u64> = opts
@@ -1213,6 +1217,12 @@ impl Store {
                 Ok(true)
             },
             || report(opts, 0.7, "building indexes"),
+            persistent
+                .filter(|_| {
+                    snap.generation.meta.directory.is_some()
+                        || (self.root.is_none() && self.default_partitioned())
+                })
+                .map(|id| (id, 1)),
         )?;
         Ok(Built {
             meta,

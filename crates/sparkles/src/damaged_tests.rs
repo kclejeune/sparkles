@@ -17,6 +17,9 @@ pub(crate) fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, PathB
         // zero asks for the index builder. With any other threshold a short text goes to
         // the write-ahead log, and no read touches the index files.
         bulk_threshold: 0,
+        // the damage below names the files of the flat layout
+        build: crate::builder::BuildOptions::default()
+            .with_index_format(crate::builder::IndexFormat::Format5),
         ..StoreOptions::default()
     };
     let s = Store::open(&root, bulk).unwrap();

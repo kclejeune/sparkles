@@ -85,7 +85,7 @@ fn seed_base_store(path: &Path, bulk_threshold: u64) -> Store {
         bulk_threshold,
         change_log: true,
         change_log_bulk_max_quads: 5_000,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(path, opts).unwrap();
     let mut w = store.write();
@@ -445,7 +445,7 @@ fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
     drop(store_vec);
     let reopen_opts = StoreOptions {
         bulk_threshold,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let reopened_runs = Store::open(&path_runs, reopen_opts.clone()).unwrap();
     let reopened_vec = Store::open(&path_vec, reopen_opts).unwrap();
@@ -515,7 +515,7 @@ fn replace_graph_runs_handles_blank_nodes_delta_terms_and_other_graph_edits() {
     assert!(r.commit.bulk);
     drop(store);
 
-    let reopened = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    let reopened = Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap();
     let snap = reopened.snapshot();
     assert_all_perms_consistent(&snap);
     let g_id = snap.lookup_iri(TARGET_GRAPH).unwrap();
@@ -703,7 +703,7 @@ fn replace_graph_runs_respects_bounded_changelog_cap_under_and_over() {
             bulk_threshold: 20,
             change_log: true,
             change_log_bulk_max_quads: 100,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();
@@ -998,7 +998,7 @@ fn replace_graph_runs_wal_replay_error_rolls_back_atomically() {
                 }
             },
         );
-        let mem_store = Store::private_memory(StoreOptions::default(), Some(parent)).unwrap();
+        let mem_store = Store::private_memory(crate::store::flat_options(), Some(parent)).unwrap();
         let g = {
             let mut w = mem_store.write();
             let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
@@ -1240,7 +1240,7 @@ fn bulk_history_sorted_candidates_obey_byte_admission() {
         StoreOptions {
             bulk_threshold: 1,
             change_log_bulk_max_quads: 12,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();
@@ -1289,7 +1289,7 @@ fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff() {
             bulk_threshold: 20,
             change_log: true,
             change_log_bulk_max_quads: 100,
-            ..Default::default()
+            ..crate::store::flat_options()
         },
     )
     .unwrap();
@@ -1544,7 +1544,7 @@ fn graph_edit_buffer_and_streaming_replay_have_the_same_wal_semantics() {
         assert_eq!(receipt.commit.deleted, removed as u64);
         assert_eq!(before.count(Perm::Gspo, &[g.0]).unwrap(), 100);
         drop((before, store));
-        let reopened = Store::open(&root, Default::default()).unwrap();
+        let reopened = Store::open(&root, crate::store::flat_options()).unwrap();
         let snap = reopened.snapshot();
         for i in 0..100 {
             assert_eq!(snap.contains(&row(i)).unwrap(), i >= removed);

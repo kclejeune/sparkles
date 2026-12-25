@@ -4615,6 +4615,7 @@ impl Store {
                     up.prefixes(),
                     |_| Ok(true),
                     || {},
+                    None,
                 )?;
                 (meta, gdir.clone())
             } else {

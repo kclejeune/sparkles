@@ -108,12 +108,23 @@ pub fn make_db(root: &Path) -> Uuid {
     s.dataset_id()
 }
 
+/// Options of a dataset whose first index build keeps the flat Format 5 layout, for tests
+/// that read or damage its files or assert the streaming, staged and block-level
+/// partial builds.
+fn flat_options() -> StoreOptions {
+    StoreOptions {
+        build: sparkles_core::builder::BuildOptions::default()
+            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+        ..Default::default()
+    }
+}
+
 /// A larger database at `root`: the acceptance commits, 3000 quads in commit 4, a
 /// compaction (`gen-0002`, whose index files span several pieces), and commit 5
 /// `INSERT <urn:c>`. Head 5, 3002 quads.
 pub fn make_big_db(root: &Path) -> Uuid {
     let id = make_db(root);
-    let s = Store::open(root, StoreOptions::default()).unwrap();
+    let s = Store::open(root, flat_options()).unwrap();
     let mut q = String::from("INSERT DATA {");
     for i in 0..3000 {
         q.push_str(&format!(" <urn:s{i}> <urn:p{}> \"value {i}\" .", i % 7));

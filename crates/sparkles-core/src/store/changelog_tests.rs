@@ -73,7 +73,7 @@ fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
     let opts = StoreOptions {
         bulk_threshold: 0,
         change_log_segment_bytes: 4096,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     let write = |i, limit| {
@@ -183,7 +183,7 @@ fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         bulk_threshold: 0,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     let source = history_source("<urn:s> <urn:p> <urn:o> .\n");
@@ -356,7 +356,7 @@ fn bulk_history_byte_refusal_keeps_published_data_and_no_partial_detail() {
         let opts = StoreOptions {
             bulk_threshold: 1,
             change_log_bulk_max_quads: 100,
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let db = dir.path().join("db");
         let store = if persistent {
@@ -452,7 +452,7 @@ fn bulk_history_reuses_comparison_credit_for_a_complete_graph_change() {
         let dir = tempfile::tempdir().unwrap();
         let opts = StoreOptions {
             bulk_threshold: 1,
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let store = if persistent {
             let store = Store::open(dir.path(), opts).unwrap();
@@ -534,7 +534,7 @@ fn check_duplicate_history(copies: usize, staged: bool) {
         let opts = StoreOptions {
             bulk_threshold: 1,
             change_log_bulk_max_quads: MAX,
-            ..Default::default()
+            ..crate::store::flat_options()
         };
         let store = if persistent {
             Store::open(dir.path(), opts.clone()).unwrap()
@@ -1153,7 +1153,7 @@ fn admitted_history_reads_check_between_chunks() {
 
     // 2. File-backed `ChangeLog::read_with` over a > 256 KiB record.
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(dir.path(), crate::store::flat_options()).unwrap();
     store.change_log().unwrap().set_background(false);
     crate::sparql::update::update(
         &store,
@@ -1239,7 +1239,7 @@ fn published_history_changes_check_cold_indexes_and_bound_records() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 4096,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -1507,7 +1507,7 @@ fn cold_sidecar_capacity_and_overlap_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 4096,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2012,7 +2012,7 @@ fn cold_index_and_record_overlap_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 768 << 10,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2142,7 +2142,7 @@ fn time_bound_cold_sidecar_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
     let opts = StoreOptions {
         change_log_segment_bytes: 768 << 10,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(dir.path(), opts).unwrap();
     store.change_log().unwrap().set_background(false);
@@ -2977,7 +2977,7 @@ fn bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen
     let opts = StoreOptions {
         bulk_threshold: 1,
         change_log_bulk_max_quads: 10_000,
-        ..Default::default()
+        ..crate::store::flat_options()
     };
     let store = Store::open(root.path(), opts.clone()).unwrap();
     let rows = |start, end| {

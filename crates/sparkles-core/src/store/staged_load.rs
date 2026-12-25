@@ -1016,8 +1016,7 @@ impl Store {
         let head = self.snapshot();
         // Partitioned member origins need the final generation number.
         // Use the locked bulk builder, which assigns it before encoding.
-        if head.generation.meta.prefer_virtual_gspo()
-            || head.generation.meta.format_version == crate::format6::runs::VERSION
+        if self.builds_partitioned(&head.generation, None)
             || head.is_empty()
             || head.mask.is_some()
             || head.generation.link.is_some()
