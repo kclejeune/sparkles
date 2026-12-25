@@ -113,6 +113,11 @@ pub(crate) fn try_spawn(
             }
             st.release_startup();
             if st.mark_ready() {
+                // refreshes that failed while the datasets opened (spec C21)
+                #[cfg(feature = "backup")]
+                if let Some(b) = &st.backup {
+                    b.refreshes.started(&st, b, b.policies.now());
+                }
                 let (status, ready) = crate::obs::server_status(&st);
                 tracing::info!(
                     target: "sparkles::startup",

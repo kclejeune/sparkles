@@ -8,10 +8,12 @@ use super::*;
 
 /// The durations that the server's parser takes and that are above zero: an optional `+`,
 /// a decimal number with an optional exponent, and one unit, with white space around the
-/// number and the unit. The two alternatives of the number are a whole part with a digit
-/// other than 0, and a whole part of zeros or none with such a digit after the point. A
-/// pattern cannot express the shortest interval of one minute, which the server checks.
-const DURATION: &str = r"^[\s\u0085]*\+?(0*[1-9][0-9]*(\.[0-9]*)?|0*\.0*[1-9][0-9]*)([eE][+-]?[0-9]+)?[\s\u0085]*[smhdwy][\s\u0085]*$";
+/// number and the unit. The white space is what Rust trims, written out because `\s`
+/// differs between regex dialects: in a browser it takes U+FEFF and leaves out U+0085.
+/// The two alternatives of the number are a whole part with a digit other than 0, and a
+/// whole part of zeros or none with such a digit after the point. A pattern cannot
+/// express the shortest interval of one minute, which the server checks.
+const DURATION: &str = r"^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*\+?(0*[1-9][0-9]*(\.[0-9]*)?|0*\.0*[1-9][0-9]*)([eE][+-]?[0-9]+)?[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*[smhdwy][\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$";
 
 /// A mail address as the server checks it: printable ASCII with one `@`, a local part of
 /// at most 64 characters, and a domain of letters, digits and `-` between dots.

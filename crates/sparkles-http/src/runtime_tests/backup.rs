@@ -2704,7 +2704,11 @@ async fn refresh_failures_are_counted_in_order_and_swept() {
     let t0 = chrono::Utc::now();
     let at = |h: i64| t0 + chrono::TimeDelta::hours(h);
     let failed = || Outcome::Failed("no route to host".into());
-    let end = |ticket: u64, o: Outcome, h: i64| b.refreshes.finish(&b, "gone", ticket, o, at(h));
+    let generation = b.generation("gone").unwrap();
+    let end = |ticket: u64, o: Outcome, h: i64| {
+        b.refreshes
+            .finish(&b, "gone", (generation, ticket), o, at(h))
+    };
     let none: [&str; 0] = [];
     let ds = "repository.refresh.failed/gone/ds";
     let wiki = "repository.refresh.failed/gone/wiki";
@@ -2765,6 +2769,137 @@ async fn refresh_failures_are_counted_in_order_and_swept() {
     assert_eq!(refresh_events(&s.st), none);
     end(13, failed(), 27);
     assert_eq!(refresh_events(&s.st), none);
+}
+
+/// An outcome that ends after the registry entry it was read from was replaced counts
+/// for nothing, and a repository at another location does not inherit the failures of the
+/// one whose name it took (spec C21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_superseded_refresh_does_not_touch_the_replacement() {
+    use refresh::Outcome;
+    let (s, _outside, _block) = failing_repository().await;
+    notify_after(&s, "ds", json!(2)).await;
+    let b = s.b();
+    let now = chrono::Utc::now();
+    let failed = || Outcome::Failed("no route to host".into());
+    let end = |generation: u64, ticket: u64, o: Outcome| {
+        b.refreshes.finish(&b, "gone", (generation, ticket), o, now)
+    };
+    let replace = |path: &str| {
+        let mut config = b.registry.config("gone").unwrap();
+        config.path = Some(path.into());
+        let entry = registry::RepoEntry::new(config, ConfigSource::Api);
+        b.registry.repos.write().insert("gone".into(), entry);
+        b.generation("gone").unwrap()
+    };
+    let none: [&str; 0] = [];
+    let event = ["repository.refresh.failed/gone/ds"];
+    let first = b.generation("gone").unwrap();
+    end(first, 1, failed());
+    // the refresh with ticket 2 read the old entry and ends after the replacement
+    let second = replace("/srv/other");
+    assert_ne!(first, second);
+    end(first, 2, failed());
+    assert_eq!(refresh_events(&s.st), none);
+    // the replacement counts from its own first failure
+    end(second, 3, failed());
+    assert_eq!(refresh_events(&s.st), none);
+    end(second, 4, failed());
+    assert_eq!(refresh_events(&s.st), event);
+    // nor does a late success of the old entry clear the replacement's event
+    end(first, 5, Outcome::Refreshed);
+    assert_eq!(refresh_events(&s.st), event);
+    // a new entry at the same location goes on counting
+    let third = replace("/srv/other");
+    end(third, 6, failed());
+    assert_eq!(refresh_events(&s.st), event);
+    // and one elsewhere drops the event with the count
+    let fourth = replace("/srv/third");
+    end(fourth, 7, failed());
+    assert_eq!(refresh_events(&s.st), none);
+}
+
+/// The first refreshes run before the datasets open, so a failure then is reported once
+/// the server is ready (spec C21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_that_fails_during_the_start_is_reported_when_ready() {
+    let (s, _outside, _block) = failing_repository().await;
+    notify_after(&s, "ds", json!(1)).await;
+    let Srv { dir, st, app } = s;
+    drop(app);
+    drop(st);
+    let (mut st, pending) = AppState::deferred(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    assert!(pending.contains(&"ds".to_string()), "{pending:?}");
+    sparkles_runtime::notify::enable_for_tests(&mut st, dir.path());
+    st.backup = Some(Arc::new(BackupState::new(dir.path(), None, 2).unwrap()));
+    let st = Arc::new(st);
+    let b = st.backup.clone().unwrap();
+    b.refreshes.report_to(&st);
+    b.refresh("gone").await;
+    let none: [&str; 0] = [];
+    assert_eq!(refresh_events(&st), none, "no dataset is open");
+    let opening = sparkles_runtime::startup::spawn(
+        st.clone(),
+        pending,
+        sparkles_runtime::startup::Options::default(),
+        |_, _| Ok(()),
+        |e| panic!("fatal: {e}"),
+    );
+    condition(&st, "repository.refresh.failed/gone/ds", true).await;
+    opening.stop_and_join();
+    let sent = notified(&st, "repository.refresh.failed", 1).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// A run over several datasets that fails refreshes the repository, as a failed backup
+/// of one dataset does (spec C21).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_run_refreshes_the_repository() {
+    let (s, repo) = with_local(false).await;
+    backup_ds(&s, "b1").await;
+    for (uri, body) in [
+        (
+            "/$/repositories/local/backups",
+            json!({"datasets": ["ds", "wiki"], "name": "r1"}),
+        ),
+        (
+            "/$/server/backups",
+            json!({"repository": "local", "datasets": ["ds", "wiki"], "name": "r2"}),
+        ),
+    ] {
+        update(
+            &s,
+            "wiki",
+            &format!("INSERT DATA {{ <urn:n> <urn:p> '{uri}' }}"),
+        );
+        // let the refresh of the request before end
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.b().registry.update("local", |e| e.stats = None);
+        if !freeze(repo.path(), true) {
+            freeze(repo.path(), false);
+            eprintln!("writes to a read-only directory succeed here (root?): skipped");
+            return;
+        }
+        let t = run(&s, uri, body).await;
+        let mut refreshed = false;
+        for _ in 0..200 {
+            refreshed = s.b().registry.repos.read()["local"].stats.is_some();
+            if refreshed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        freeze(repo.path(), false);
+        assert_eq!(t.state, "failed", "{uri}: {:?}", t.message);
+        assert!(refreshed, "{uri}");
+    }
 }
 
 /// A verification that finds a backup in error raises `backup.verify.failed` for the

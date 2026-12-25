@@ -1811,6 +1811,50 @@ async fn a_config_file_policy_counts_from_when_it_is_first_seen() {
     assert!(step("2026-09-30T14:21:00Z"));
 }
 
+/// Two reloads of the backup config that disable a policy and enable it again start its
+/// count again, although the scheduler does not step between them (spec C21).
+#[test]
+fn reloads_between_scheduler_steps_restart_the_overdue_count() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("etc/backup.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let write = |schedule: &str, enabled: bool| {
+        std::fs::write(
+            &path,
+            format!(
+                "version = 1\n[repositories.local]\ntype = \"fs\"\npath = {:?}\n\
+                 [policies.c]\nrepository = \"local\"\nschedule = {schedule:?}\nenabled = {enabled}\n",
+                root.path().join("repo")
+            ),
+        )
+        .unwrap();
+    };
+    write("0 * * * *", true);
+    let b = BackupState::new(&root.path().join("data"), Some(path.clone()), 2).unwrap();
+    let clock = FakeClock::at("2026-09-30T12:00:00Z");
+    b.policies.set_clock(clock.clone());
+    let reload = |at: &str| {
+        clock.set(at);
+        b.reload().unwrap();
+        let inner = b.policies.test_inner().lock();
+        let enabled = &inner.state.policies["c"].enabled;
+        enabled.as_ref().map(|e| e.since.clone())
+    };
+    let first = Some("2026-09-30T12:00:00.000Z".to_string());
+    assert_eq!(reload("2026-09-30T12:00:00Z"), first);
+    assert_eq!(reload("2026-09-30T13:00:00Z"), first, "nothing changed");
+    write("0 * * * *", false);
+    assert_eq!(reload("2026-09-30T14:00:00Z"), None);
+    write("0 * * * *", true);
+    let second = Some("2026-09-30T14:00:01.000Z".to_string());
+    assert_eq!(reload("2026-09-30T14:00:01Z"), second);
+    // the time of the last reload is the one that a restart reads
+    let again = Policies::load(&root.path().join("data/backup"), &Registry::default()).unwrap();
+    let inner = again.test_inner().lock();
+    let saved = inner.state.policies["c"].enabled.as_ref();
+    assert_eq!(saved.map(|e| e.since.clone()), second);
+}
+
 /// Overdue counts scheduled instants, so a weekday schedule is not overdue over the
 /// weekend (spec C21).
 #[tokio::test]

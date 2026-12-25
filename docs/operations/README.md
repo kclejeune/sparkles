@@ -99,10 +99,14 @@ directory. Keep an independent copy of that key:
 
 Sealing does not cover RDF or log files, which rely on disk encryption.
 
-[Notifications](../USAGE.md#sending-notifications) report backup and GC failures, stale
-reviews and exhausted token budgets through webhook, ntfy and email
+[Notifications](../USAGE.md#sending-notifications) report backup and GC failures, overdue
+policies, stale reviews and exhausted token budgets through webhook, ntfy and email
 [retry queues](../API.md#notifications). [Watches](../API.md#watches) email digests of
 entity or subtree changes to verified addresses.
+
+A backup policy without a success counts as overdue from when it was enabled. The dataset
+setting `backup.refresh.notifyAfterFailures` also reports a [backup repository](#backups)
+that the server repeatedly fails to read, which is off by default.
 
 ### Memory and resource limits
 

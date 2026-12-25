@@ -24,6 +24,7 @@ import {
   type NewChannel,
 } from './notifications';
 import { formOf, type SettingsKind } from './settings';
+import schema from './notifications-schema.json';
 
 /** A `notifications` kind: phone and ops declared, mail added at runtime, old removed. */
 const notifications = (over: Partial<SettingsKind> = {}): SettingsKind => ({
@@ -309,5 +310,19 @@ describe('alternativesBody', () => {
 
   it('distinct keeps the first of each value', () => {
     expect(distinct(['a', 'b', 'a'])).toEqual(['a', 'b']);
+  });
+});
+
+describe('the repeatEvery pattern', () => {
+  const text = JSON.stringify(schema);
+  const pattern = JSON.parse(
+    /"repeatEvery":\{[^{}]*?"pattern":("(?:[^"\\]|\\.)*")/.exec(text)?.[1] ?? '""',
+  ) as string;
+  it.each(['', 'u'])('takes the white space that the server trims with flags %j', (flags) => {
+    const re = new RegExp(pattern, flags);
+    for (const d of ['1d', ' 1d ', '1 d', '\u00851d', '1\u00a0d', '1d\u3000', '+1.5e1h'])
+      expect(re.test(d), JSON.stringify(d)).toBe(true);
+    for (const d of ['\ufeff1d', '1\ufeffd', '1d\ufeff', '\u200b1d', '\u180e1d', '0s', ''])
+      expect(re.test(d), JSON.stringify(d)).toBe(false);
   });
 });

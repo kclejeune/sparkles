@@ -3,7 +3,8 @@
 //! `repository.refresh.failed` is sent, kept in `<db>/backup.json`.
 
 use crate::settings::{Providers, Typed};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 /// The file in a dataset's directory that keeps the runtime layer.
 pub const BACKUP_FILE: &str = "backup.json";
@@ -18,8 +19,24 @@ pub const MAX_NOTIFY_AFTER_FAILURES: u32 = 1000;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BackupSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub refresh: Option<RefreshSettings>,
+}
+
+/// Read a member that is an object. A derived struct would also take an array of its
+/// members in order, which the published schema refuses.
+fn object<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RefreshSettings>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v @ Value::Object(_) => RefreshSettings::deserialize(v)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("refresh: an object")),
+    }
 }
 
 /// The background refresh of the repositories the dataset is backed up into.
@@ -53,7 +70,7 @@ impl Typed for BackupSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn check(v: Value) -> Result<(), String> {
         let s: BackupSettings = serde_json::from_value(v).map_err(|e| e.to_string())?;
@@ -81,6 +98,9 @@ mod tests {
             json!({"refresh": {"notifyAfterFailures": 1.5}}),
             json!({"refresh": {"notifyAfterFailures": "3"}}),
             json!({"refresh": {"after": 3}}),
+            json!({"refresh": [3]}),
+            json!({"refresh": []}),
+            json!({"refresh": 3}),
             json!({"repository": "local"}),
         ] {
             assert!(check(bad.clone()).is_err(), "{bad}");

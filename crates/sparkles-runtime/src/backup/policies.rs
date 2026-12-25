@@ -543,13 +543,34 @@ impl Policies {
         self.save_state(&inner);
     }
 
-    /// Record a created or edited policy as enabled or disabled from now on.
+    /// Record a created, edited or reloaded policy as enabled or disabled from now on.
     fn track_enabled(&self, p: &PolicyConfig) {
         let now = self.now();
         let mut inner = self.inner.lock();
         let state = inner.state.policies.entry(p.name.clone()).or_default();
         if state.track_enabled(p, now) {
             self.save_state(&inner);
+        }
+    }
+
+    /// Bring the enabled times in line with the config-file policies that a reload has
+    /// published. A policy that one reload disables and the next enables starts over, even
+    /// when the scheduler does not step between them. The caller serializes reloads.
+    pub(crate) fn reconcile(&self, registry: &Registry) {
+        let (all, configured): (Vec<PolicyConfig>, Vec<PolicyConfig>) = {
+            let policies = registry.policies.read();
+            let all = policies.values().map(|e| e.config.clone()).collect();
+            // an edit through the API records its own change
+            let configured = policies
+                .values()
+                .filter(|e| e.source == ConfigSource::Config)
+                .map(|e| e.config.clone())
+                .collect();
+            (all, configured)
+        };
+        self.untrack_absent(&all);
+        for p in &configured {
+            self.track_enabled(p);
         }
     }
 

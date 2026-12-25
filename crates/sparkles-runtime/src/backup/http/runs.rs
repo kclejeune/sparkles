@@ -109,18 +109,19 @@ async fn start(st: Arc<AppState>, repo: String, request: Request, server: bool) 
                 ctl: Ctl::from(h.control()),
                 ..Default::default()
             };
-            let mut sources = Vec::with_capacity(members.len());
-            for ds in &members {
-                sources.push(
-                    ops::capture_member(&app, &b, ds, &opts, request.include_history)
-                        .map_err(ops::task_error)?,
-                );
-            }
-            let root = server.then_some(app.data_dir.as_path());
-            let report = b
-                .block_on(r.create_run(sources, root, &opts))?
-                .map_err(ops::task_error)?;
+            let create = || {
+                let mut sources = Vec::with_capacity(members.len());
+                for ds in &members {
+                    let source = ops::capture_member(&app, &b, ds, &opts, request.include_history)?;
+                    sources.push(source);
+                }
+                let root = server.then_some(app.data_dir.as_path());
+                b.block_on(r.create_run(sources, root, &opts))?
+            };
+            let report = create();
+            // whether it succeeded or not, as after a backup of one dataset
             b.refresh_later(&repo);
+            let report = report.map_err(ops::task_error)?;
             h.set_detail(serde_json::to_value(&report)?);
             Ok(format!(
                 "backed up {} datasets into {repo}/{}",
@@ -178,10 +179,10 @@ pub(super) async fn copy(State(st): St, Path(repo): Path<String>, body: Bytes) -
             allow_plaintext_destination: req.allow_plaintext_destination,
             ctl: Ctl::from(h.control()),
         };
-        let report = b
-            .block_on(src.copy_to(&dst, &options))?
-            .map_err(ops::task_error)?;
+        let report = b.block_on(src.copy_to(&dst, &options)).and_then(|r| r);
+        // a copy that fails may have written some of the backups
         b.refresh_later(&req.destination);
+        let report = report.map_err(ops::task_error)?;
         h.set_detail(serde_json::to_value(&report)?);
         Ok(format!("copied {} backups", report.copied.len()))
     });

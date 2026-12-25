@@ -905,7 +905,9 @@ async fn encrypted_post_open_backend_errors_are_static_in_admin_status_and_test_
     s.b().refresh("enc").await;
     // the text of `repository.refresh.failed` is as static as the status
     assert_eq!(
-        s.b().read_status("enc").await,
+        s.b()
+            .read_status("enc", s.b().generation("enc").unwrap())
+            .await,
         refresh::Outcome::Failed("encrypted repository statistics are unavailable".into())
     );
     let (status, view) = call(&s.app, "GET", "/$/repositories/enc", Value::Null).await;

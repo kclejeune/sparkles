@@ -596,6 +596,17 @@ fn notification_settings_schema_agrees_with_the_servers_validation() {
     same(crate::notify::config::defaults(), true);
 
     let repeat = |d: &str| json!({ "repeatEvery": d });
+    // white space is what Rust trims, in every regex dialect: `\s` differs in ECMAScript
+    let pattern = &schemas["NotificationsSettings"]["properties"]["repeatEvery"]["pattern"];
+    assert!(!pattern.as_str().unwrap().contains("\\s"), "{pattern}");
+    let invisible = "\u{180e}\u{200b}\u{200c}\u{200d}\u{200e}\u{2060}\u{feff}";
+    for c in ('\0'..='\u{ffff}')
+        .filter(|&c| c.is_whitespace() || c.is_control() || invisible.contains(c))
+    {
+        for d in [format!("{c}1d"), format!("1{c}d"), format!("1d{c}")] {
+            same(repeat(&d), c.is_whitespace());
+        }
+    }
     for d in [
         "1m",
         "60s",

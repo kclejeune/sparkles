@@ -265,6 +265,13 @@ impl Sources {
             drop(declarations);
             Ok(())
         })?;
+        // Before another reload can publish, so that each one's policies are seen.
+        #[cfg(feature = "backup")]
+        if let Some(b) = &st.backup
+            && b.config_path.is_some()
+        {
+            b.policies.reconcile(&b.registry);
+        }
         drop(_guard);
         #[cfg(feature = "backup")]
         if let Some(b) = &st.backup
@@ -320,6 +327,41 @@ mod tests {
         fs::write(&backup, "version = 1").unwrap();
         assert_eq!(src.reload(st.clone()).await.unwrap(), 1);
         assert_eq!(policy().realm, "after");
+    }
+
+    /// Each reload records the policies it publishes, so one that disables a policy is
+    /// seen although the next one enables it before the scheduler steps (spec C21).
+    #[cfg(feature = "backup")]
+    #[tokio::test]
+    async fn each_reload_records_the_enabled_backup_policies() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let path = root.path().join("etc/backup.toml");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let write = |enabled: bool| {
+            let repo = root.path().join("repo");
+            let text = format!(
+                "version = 1\n[repositories.local]\ntype = \"fs\"\npath = {repo:?}\n\
+                 [policies.c]\nrepository = \"local\"\nschedule = \"0 * * * *\"\nenabled = {enabled}\n"
+            );
+            fs::write(&path, text).unwrap();
+        };
+        write(true);
+        let mut st = AppState::new(&data, Default::default(), Duration::from_secs(1)).unwrap();
+        st.backup = Some(Arc::new(
+            crate::backup::BackupState::new(&data, Some(path.clone()), 1).unwrap(),
+        ));
+        let st = Arc::new(st);
+        let src = Arc::new(Sources::default());
+        let mut tracked = Vec::new();
+        for enabled in [true, false, true] {
+            write(enabled);
+            src.clone().reload(st.clone()).await.unwrap();
+            let policies = &st.backup.as_ref().unwrap().policies;
+            let inner = policies.test_inner().lock();
+            tracked.push(inner.state.policies["c"].enabled.is_some());
+        }
+        assert_eq!(tracked, [true, false, true]);
     }
 
     #[cfg(feature = "auth")]

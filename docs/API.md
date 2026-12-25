@@ -17638,12 +17638,13 @@ Both durations are at least `1h`. A dataset sends no repository refresh event wi
 ```
 
 The server refreshes what it knows of a repository when it starts, when the backup
-configuration is reloaded, after each backup into the repository whether it succeeds or
-fails, after a deletion or a GC, and when `GET /$/repositories/{repo}` reads it. It does
+configuration is reloaded, after each backup task into the repository whether it succeeds
+or fails, after a deletion or a GC, and when `GET /$/repositories/{repo}` reads it. It does
 not refresh on a timer, and a policy run over several datasets refreshes after each of
 them, so the count is of refreshes and not of policy runs. A refresh fails when the repository cannot be opened or its
 totals or last GC cannot be read. The count starts at zero after a success and after a
-restart. The event is sent for each dataset, so a value in the settings file's
+restart. Failures during the start are reported once the server is ready. The event is
+sent for each dataset, so a value in the settings file's
 `defaults` sends one per dataset that the repository backs up.
 
 The server checks the memory review and budget

@@ -221,6 +221,9 @@ static musl, macOS and Windows.
 A whole-server backup [omits branches other than `main`](specs/F09-branches-and-merges.md#branch-aware-backups).
 Back those up [separately](operations/README.md#test-a-restore). Live data files are not
 encrypted by Sparkles and need host storage encryption.
+[Notifications](operations/README.md#settings-and-notifications) report failed and
+overdue backups, and each dataset can set after how many failed reads its backup
+repository is reported.
 
 The [engine comparison](COMPARISON.md) covers migration choices, and the
 [benchmark reports](BENCHMARKS.md) cover measured tradeoffs.

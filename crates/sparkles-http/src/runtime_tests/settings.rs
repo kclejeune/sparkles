@@ -847,6 +847,32 @@ async fn the_refresh_threshold_is_a_dataset_setting() {
         let (s, v, _) = send(&app, patch("wiki", bad.clone())).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
+    // an array of the members in order is not the object of the schema
+    for method in ["PATCH", "PUT"] {
+        for bad in [json!([3]), json!([]), json!(3)] {
+            let body = json!({ "refresh": bad });
+            let (s, v, _) = send(
+                &app,
+                req(method, "/$/settings/wiki/backup", Some(body.clone())),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{method} {body}: {v}");
+        }
+    }
+    let (_, v, _) = send(&app, req("GET", "/$/settings/wiki/backup", None)).await;
+    assert_eq!(v["effective"]["refresh"]["notifyAfterFailures"], 2, "{v}");
+    for declared in [
+        json!({"defaults": {"backup": {"refresh": [3]}}}),
+        json!({"datasets": {"wiki": {"backup": {"refresh": [3]}}}}),
+    ] {
+        let e = sparkles_runtime::settings::Declared::parse(
+            &declared.to_string(),
+            sparkles_runtime::settings::Providers::Unchecked,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(e.to_string().contains("refresh: an object"), "{e}");
+    }
     let (s, v, _) = send(&app, patch("fixed", json!(2))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }

@@ -99,7 +99,8 @@ skipped for a full task queue is reported.
 
 - The enabled time is set when the policy is created enabled, when it is enabled again,
   and when its schedule or time zone changes. A disabled policy has none and is never
-  overdue. A policy that the server sees for the first time, such as one from the backup
+  overdue. A reload of the backup configuration records the change when it takes effect.
+  A policy that the server sees for the first time, such as one from the backup
   config file or from a release that did not record the time, counts from that moment.
 - The enabled time is kept with the scheduler's state in `policy-state.json`, so a
   restart does not start the count again.
@@ -108,16 +109,19 @@ skipped for a full task queue is reported.
 
 **`repository.refresh.failed`.** The server reads each backup repository's marker, totals
 and last GC in the background, at the start, after a reload of the backup configuration,
-after each backup into the repository whether it succeeds or fails, after the other
-operations that change the repository and when its page is read. One such read
-is a refresh.
+after each backup task into the repository whether it succeeds or fails, after the other
+operations that change the repository and when its page is read. One such read is a
+refresh. A backup request that is refused before its task starts refreshes nothing.
 
 - A refresh fails when the repository cannot be opened or when its totals or its last GC
-  cannot be read. A refresh that a change of the repository's configuration overtakes, or
-  that is cancelled, counts neither as a failure nor as a success. Refreshes may overlap,
-  and one that started before another whose result is already counted is ignored.
+  cannot be read. A refresh that a change of the repository's configuration overtakes, even
+  after its last read, or that is cancelled, counts neither as a failure nor as a
+  success. Refreshes may overlap, and one that started before another whose result is
+  already counted is ignored.
 - The failures of a repository are counted in the process. A success sets the count to
-  zero, and a restart does too.
+  zero, and so do a restart and a repository at another location that takes the name.
+- The refreshes at the start run while the datasets still open. Their failures count, and
+  the event they lead to is raised once the server is ready.
 - A repository concerns a dataset when an enabled backup policy selects the dataset and
   names the repository. At each failed refresh the event is raised for every such dataset
   whose `backup.refresh.notifyAfterFailures` (§5.4) is at most the count. A dataset
@@ -740,7 +744,8 @@ These points differ from the design or settle what it left open.
   release that does not know it drops it, and the count then starts again.
 - `repository.refresh.failed` is raised by `backup/refresh.rs` in the runtime crate (item
   785). Each refresh takes a ticket when it starts, and an outcome counts only when no
-  later refresh has counted. The event names the error of the last refresh, and for an
+  later refresh has counted and the registry entry it read is still the current one. The
+  event names the error of the last refresh, and for an
   encrypted repository only the fixed text that its status shows. The server has no
   periodic refresh, so the event depends on the refreshes that §3.1 lists.
 - The threshold is the dataset settings kind `backup` of §5.4, kept in `backup.json` at

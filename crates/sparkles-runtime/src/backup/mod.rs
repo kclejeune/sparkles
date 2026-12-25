@@ -66,6 +66,8 @@ pub struct BackupState {
     pub outbound: RwLock<OutboundPolicy>,
     /// backup tasks admitted and not finished (running or waiting for a slot)
     admitted: Mutex<usize>,
+    // Serialize a reload with the policy state it leads to.
+    reloading: Mutex<()>,
     // Serialize registry changes with their storage requirement files.
     registration: Mutex<()>,
     /// `serve --backup-config`
@@ -128,6 +130,7 @@ impl BackupState {
             forbid,
             outbound: RwLock::new(OutboundPolicy::default()),
             admitted: Mutex::new(0),
+            reloading: Mutex::new(()),
             registration: Mutex::new(()),
             config_path,
             max_tasks,
@@ -507,23 +510,29 @@ impl BackupState {
     /// consecutive ones raise `repository.refresh.failed` (spec C21).
     pub async fn refresh(self: &Arc<Self>, name: &str) {
         let ticket = self.refreshes.start();
-        let outcome = self.read_status(name).await;
+        let Some(generation) = self.generation(name) else {
+            return;
+        };
+        let outcome = self.read_status(name, generation).await;
         let (b, name) = (self.clone(), name.to_string());
         // raising an event writes the notifier's state
         let _ = tokio::task::spawn_blocking(move || {
             b.refreshes
-                .finish(&b, &name, ticket, outcome, b.policies.now());
+                .finish(&b, &name, (generation, ticket), outcome, b.policies.now());
         })
         .await;
     }
 
-    /// One refresh of the registry entry `name`, and how it ended.
+    /// The generation of the registry entry `name`, if it is registered.
     #[doc(hidden)]
-    pub async fn read_status(&self, name: &str) -> refresh::Outcome {
+    pub fn generation(&self, name: &str) -> Option<u64> {
+        self.registry.repos.read().get(name).map(|e| e.generation())
+    }
+
+    /// One refresh of the registry entry `generation` of `name`, and how it ended.
+    #[doc(hidden)]
+    pub async fn read_status(&self, name: &str, generation: u64) -> refresh::Outcome {
         use refresh::Outcome;
-        let Some(generation) = self.registry.repos.read().get(name).map(|e| e.generation()) else {
-            return Outcome::Void;
-        };
         let repo = match self.open_repo(name).await {
             Ok(repo) => repo,
             Err(e) if e.code() == Code::Cancelled || !self.current_generation(name, generation) => {
@@ -599,7 +608,9 @@ impl BackupState {
     /// everything as it was.
     pub fn reload(&self) -> anyhow::Result<()> {
         if let Some(file) = self.prepare_reload()? {
+            let _reloading = self.reloading.lock();
             self.registry.replace_configured(&file)?;
+            self.policies.reconcile(&self.registry);
         }
         Ok(())
     }
