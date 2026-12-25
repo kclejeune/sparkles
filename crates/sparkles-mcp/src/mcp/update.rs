@@ -460,7 +460,7 @@ impl Tools<'_> {
                 plan,
                 dry_run,
                 // The branch that was read is gone, and a new one would not be that branch.
-                expected.filter(|e| e.id.is_some()).map(&moved),
+                expected.filter(|e| e.id.is_some()).map(moved),
                 &|e| ctx.engine(e),
             )?,
             None => QueueTarget::direct(main_ds.clone()),
