@@ -117,15 +117,14 @@ const COPY_CHUNK: usize = 64 << 10;
 /// Copy `bytes` into a new shared buffer in 64 KiB chunks. `check` runs with the number of
 /// bytes copied so far, before the allocation, before each chunk and after the last one.
 ///
-/// The buffer is zeroed before the first chunk, so that no uninitialized memory is
-/// involved. That is one extra pass over it, which `check` cannot interrupt.
+/// Between two checks it initializes at most one chunk. Zeroing the buffer first would
+/// need no `unsafe`, but it would be a pass over the whole value that no check interrupts.
 pub(crate) fn shared_copy(
     bytes: &[u8],
     mut check: impl FnMut(usize) -> Result<()>,
 ) -> Result<Arc<[u8]>> {
     check(0)?;
-    // `RepeatN` has an exact length, so this makes the one allocation of the `Arc`
-    let mut owned: Arc<[u8]> = std::iter::repeat_n(0, bytes.len()).collect();
+    let mut owned = Arc::<[u8]>::new_uninit_slice(bytes.len());
     let output = Arc::get_mut(&mut owned).expect("a new buffer is uniquely owned");
     for (index, (target, source)) in output
         .chunks_mut(COPY_CHUNK)
@@ -133,10 +132,15 @@ pub(crate) fn shared_copy(
         .enumerate()
     {
         check(index * COPY_CHUNK)?;
-        target.copy_from_slice(source);
+        for (slot, byte) in target.iter_mut().zip(source) {
+            slot.write(*byte);
+        }
     }
     check(bytes.len())?;
-    Ok(owned)
+    // SAFETY: the Arc stayed uniquely owned, and the safe loop initialized every byte of
+    // its exact-length slice. No reference to uninitialized contents escaped, and an
+    // earlier error drops the `MaybeUninit` storage directly.
+    Ok(unsafe { owned.assume_init() })
 }
 
 /// A mutable accounting carrier for cold, commit, index, link, and history metadata
@@ -1030,8 +1034,38 @@ impl<const N: u64> Stride<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn shared_copy_checks_before_every_chunk_and_stops_at_each() {
+        for len in [0, 1, COPY_CHUNK, COPY_CHUNK + 1, 3 * COPY_CHUNK + 7] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut seen = Vec::new();
+            let copy = shared_copy(&bytes, |at| {
+                seen.push(at);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(&copy[..], &bytes[..]);
+            let mut want = vec![0];
+            want.extend((0..len).step_by(COPY_CHUNK));
+            want.push(len);
+            assert_eq!(seen, want);
+            for stop in 0..want.len() {
+                let mut calls = 0;
+                let result = shared_copy(&bytes, |_| {
+                    calls += 1;
+                    if calls > stop {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert_eq!(calls, stop + 1);
+            }
+        }
+    }
 
     /// The two forms of a cold budget's control agree: the carrier itself and the
     /// `ReadLimit` it lends, for the cap, for what it has charged and for cancellation.
