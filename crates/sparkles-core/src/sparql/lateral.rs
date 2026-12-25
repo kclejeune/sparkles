@@ -74,10 +74,13 @@ pub struct LateralSpec {
 const PARALLEL_GROUPS: usize = 256;
 
 #[cfg(test)]
+type BatchHook = Box<dyn FnMut(usize)>;
+
+#[cfg(test)]
 thread_local! {
     /// Tests: called on the query's thread after each parallel batch is merged, with the
     /// rows merged so far.
-    static BATCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+    static BATCH_HOOK: std::cell::RefCell<Option<BatchHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
