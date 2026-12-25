@@ -1,5 +1,6 @@
 use super::*;
-use crate::replication::v2::{Body, EventV2, SettingsUpdate};
+use crate::budgeted::Unlimited;
+use crate::replication::v2::{Body, DataCommit, EventV2, IdentityMap, SettingsUpdate, TermStart};
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -15,13 +16,96 @@ fn prepared(n: u8) -> Prepared {
     }
 }
 
-fn found(p: Prepared, stamp: RecordStamp) -> Found {
-    Found {
+/// The public IDs of main and two branches.
+const MEMBERS: [u128; 3] = [0xd1, 0xb1, 0xb2];
+
+/// The empty cut of a family with two branches.
+fn family() -> StreamCut {
+    let mut cut = genesis();
+    cut.heads = MEMBERS.map(|m| (Uuid::from_u128(m), 0)).into();
+    cut
+}
+
+fn found(p: Prepared, stamp: RecordStamp, member: usize, seq: u64) -> Found {
+    Found::Commit {
         stamp,
-        tag: p.tag,
+        branch_id: Uuid::from_u128(MEMBERS[member]),
+        seq,
         payload_digest: p.payload_digest,
-        term: None,
     }
+}
+
+fn recover(cut: &StreamCut, sources: &[Vec<Found>], required: u64) -> Result<Recovered> {
+    recover_with(cut, sources, required, &Unlimited)
+}
+
+fn read_journal(path: &Path) -> Result<JournalImage> {
+    read_journal_with(path, &Unlimited)
+}
+
+fn parse_journal(bytes: &[u8], path: &Path) -> Result<JournalImage> {
+    scan(&mut { bytes }, bytes.len() as u64, path, &Unlimited)
+}
+
+/// A term start after `cut` that promotes main to `new_id` in the given term.
+fn term_after(cut: &StreamCut, new_id: u128, incarnation: u128, epoch: u64) -> EnvelopeV2 {
+    let before = match &cut.term {
+        Some(t) => t.identities.clone(),
+        None => IdentityMap::genesis(cut.dataset_id),
+    };
+    let head = cut.heads[&cut.dataset_id];
+    let new_id = Uuid::from_u128(new_id);
+    let identities = before.promoted(new_id, head, cut.stream_pos).unwrap();
+    let mut header = cut.next_header().unwrap();
+    header.dataset_id = new_id;
+    header.lineage = identities.digest().unwrap();
+    header.cluster_incarnation = Uuid::from_u128(incarnation);
+    header.fencing_epoch = epoch;
+    let term = TermStart {
+        previous_dataset_id: cut.dataset_id,
+        fork_pos: cut.stream_pos,
+        fork_hash: cut.record_hash,
+        decision: TermStart::local_decision(
+            cut.stream_id,
+            cut.dataset_id,
+            cut.stream_pos,
+            cut.record_hash,
+            header.lineage,
+        ),
+        identities,
+    };
+    EnvelopeV2::new(header, EventV2::TermStart(term), Body::None).unwrap()
+}
+
+/// A valid bulk commit after `cut`, whose generation travels beside it.
+fn bulk_after(cut: &StreamCut) -> EnvelopeV2 {
+    let commit = crate::commit::CommitInfo {
+        seq: cut.heads[&cut.dataset_id] + 1,
+        timestamp_ms: 1,
+        kind: crate::commit::CommitKind::Update,
+        inserted: 0,
+        deleted: 0,
+        quads: 0,
+        generation: 1,
+        bulk: true,
+        exact: true,
+        reconstructed: false,
+        default_graph: true,
+        unvalidated: false,
+    };
+    let event = EventV2::DataCommit(DataCommit {
+        branch_id: cut.dataset_id,
+        commit,
+        next_bnode: 0,
+        message: None,
+        digest: None,
+        merged_from: None,
+        bnode_map: None,
+        configuration: None,
+        control: None,
+        changes: crate::replication::compute_changes_hash(&[]),
+    });
+    EnvelopeV2::new(cut.next_header().unwrap(), event, Body::Copy).unwrap()
 }
 
 fn settings_after(cut: &StreamCut, tag: &str) -> EnvelopeV2 {
@@ -161,7 +245,7 @@ fn positions_do_not_wrap() {
     assert!(FamilySequencer::new(&cut).is_err());
 }
 
-/// Every schedule of two members and one journal event, with a crash after every step and
+/// Every schedule of three members, one of which commits a batch of two, with a crash after every step and
 /// every choice of the unsynchronized records that reached the disk.
 ///
 /// The reference is a plain vector of positions. The model checks that nothing visible is
@@ -188,7 +272,7 @@ fn family_prefix_bfs() {
             continue;
         }
         // Rebuild the records with the production claim.
-        let order = FamilySequencer::new(&genesis()).unwrap();
+        let order = FamilySequencer::new(&family()).unwrap();
         let mut logs: [Vec<Found>; 3] = Default::default();
         let mut reference = Vec::new();
         let mut fences = Vec::new();
@@ -198,7 +282,8 @@ fn family_prefix_bfs() {
                 .collect();
             let fence = order.reserve(&batch).unwrap();
             for (p, stamp) in batch.iter().zip(fence.stamps()) {
-                logs[s].push(found(*p, *stamp));
+                let seq = logs[s].len() as u64 + 1;
+                logs[s].push(found(*p, *stamp, s, seq));
                 reference.push((s, stamp.record_hash));
             }
             fences.push((s, fence));
@@ -247,7 +332,7 @@ fn family_prefix_bfs() {
                     ok
                 })
                 .count() as u64;
-            let r = recover(&genesis(), &disk, visible).unwrap();
+            let r = recover(&family(), &disk, visible).unwrap();
             assert_eq!(r.stream_pos, expected);
             assert!(expected >= visible, "a visible commit was lost");
             assert_eq!(
@@ -264,10 +349,10 @@ fn family_prefix_bfs() {
                 .zip(&r.keep)
                 .map(|(d, k)| d[..*k].to_vec())
                 .collect();
-            assert_eq!(recover(&genesis(), &repaired, visible).unwrap(), r);
+            assert_eq!(recover(&family(), &repaired, visible).unwrap(), r);
             // The same hole below a visible position is damage.
             if (expected as usize) < reference.len() {
-                assert!(recover(&genesis(), &disk, expected + 1).is_err());
+                assert!(recover(&family(), &disk, expected + 1).is_err());
             }
         });
 
@@ -300,26 +385,49 @@ fn recovery_refuses_forks_and_foreign_records() {
     let all: Vec<_> = batch
         .iter()
         .zip(fence.stamps())
-        .map(|(p, s)| found(*p, *s))
+        .zip(1..)
+        .map(|((p, s), seq)| found(*p, *s, 0, seq))
         .collect();
-    let ok = recover(&genesis(), &[vec![all[0], all[2]], vec![all[1]]], 3).unwrap();
+    let of = |picked: &[usize]| picked.iter().map(|&i| all[i].clone()).collect::<Vec<_>>();
+    let ok = recover(&genesis(), &[of(&[0, 2]), of(&[1])], 3).unwrap();
     assert_eq!((ok.stream_pos, ok.keep), (3, vec![2, 1]));
 
-    let fork = recover(&genesis(), &[all.clone(), vec![all[1]]], 0);
-    assert!(matches!(fork, Err(Error::Corrupt(_))));
-    let backwards = recover(&genesis(), &[vec![all[1], all[0]]], 0);
-    assert!(matches!(backwards, Err(Error::Corrupt(_))));
+    for sources in [
+        vec![of(&[0, 1, 2]), of(&[1])],
+        vec![of(&[1, 0])],
+        // position 1 is lost, and two records claim a position after the hole
+        vec![of(&[1]), of(&[1])],
+        vec![of(&[0, 2]), of(&[2])],
+        vec![of(&[1, 2]), vec![], of(&[2])],
+    ] {
+        let refused = recover(&genesis(), &sources, 0);
+        assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
+    }
+    // the same hole without the second claim is an interrupted write
+    let short = recover(&genesis(), &[of(&[0, 2])], 0).unwrap();
+    assert_eq!((short.stream_pos, short.keep), (1, vec![1]));
+    type Edit = fn(&mut RecordStamp, &mut Uuid, &mut u64, &mut Hash);
     for edit in [
-        (|f: &mut Found| f.payload_digest[0] ^= 1) as fn(&mut Found),
-        |f| f.tag = 2,
-        |f| f.stamp.record_hash[0] ^= 1,
-        |f| {
-            f.stamp.fencing_epoch = 1;
-            f.stamp.cluster_incarnation = Uuid::from_u128(1);
+        (|_, _, _, digest| digest[0] ^= 1) as Edit,
+        |stamp, _, _, _| stamp.record_hash[0] ^= 1,
+        |stamp, _, _, _| {
+            stamp.fencing_epoch = 1;
+            stamp.cluster_incarnation = Uuid::from_u128(1);
         },
+        |_, branch, _, _| *branch = Uuid::from_u128(MEMBERS[1]),
+        |_, _, seq, _| *seq += 1,
     ] {
         let mut bad = all.clone();
-        edit(&mut bad[1]);
+        let Found::Commit {
+            stamp,
+            branch_id,
+            seq,
+            payload_digest,
+        } = &mut bad[1]
+        else {
+            unreachable!()
+        };
+        edit(stamp, branch_id, seq, payload_digest);
         assert!(matches!(
             recover(&genesis(), &[bad], 0),
             Err(Error::Corrupt(_))
@@ -346,7 +454,7 @@ fn journal_round_trips_rotates_and_repairs_its_tail() {
     let image = read_journal(&path).unwrap();
     assert_eq!(image.valid_len, image.file_len);
     assert_eq!(
-        image.events.iter().map(|(e, _)| e).collect::<Vec<_>>(),
+        image.events.iter().map(|(e, _)| &**e).collect::<Vec<_>>(),
         events.iter().collect::<Vec<_>>()
     );
     // the header, byte for byte
@@ -374,7 +482,9 @@ fn journal_round_trips_rotates_and_repairs_its_tail() {
         assert_eq!(std::fs::read(&path).unwrap(), whole);
     }
 
-    // Recovery may keep fewer events than the file holds.
+    // Recovery may keep fewer events than the file holds, and never more.
+    assert!(FamilyLog::open(&path, &read_journal(&path).unwrap(), 4).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
     FamilyLog::open(&path, &read_journal(&path).unwrap(), 0).unwrap();
     assert_eq!(read_journal(&path).unwrap().events.len(), 0);
 
@@ -434,4 +544,151 @@ fn journal_refuses_damage_and_unknown_versions() {
     assert!(parse_journal(&whole[..HEADER], &path).is_err());
     // a declared length past the limit allocates nothing and is no frame
     assert!(sealed_body(&u32::MAX.to_le_bytes()).is_none());
+}
+
+/// A term start that rolls the term back is a correctly hashed record, so only the rules of
+/// a follower find it. Recovery applies the same ones.
+#[test]
+fn recovery_refuses_what_a_follower_refuses() {
+    let start = genesis();
+    let settings = settings_after(&start, "a");
+    let cut = start.follow(&settings).unwrap();
+    let first = term_after(&cut, 0xd2, 0xaa, 5);
+    let fenced = cut.follow(&first).unwrap();
+    let journal = |events: &[&EnvelopeV2]| {
+        vec![
+            events
+                .iter()
+                .map(|e| Found::Event(Arc::new((*e).clone())))
+                .collect::<Vec<_>>(),
+        ]
+    };
+
+    let good = term_after(&fenced, 0xd3, 0xaa, 6);
+    let r = recover(&start, &journal(&[&settings, &first, &good]), 3).unwrap();
+    assert_eq!((r.stream_pos, r.record_hash), (3, good.record_hash));
+    for (incarnation, epoch) in [(0xaa, 4), (0xaa, 5), (0xab, 6), (0, 0)] {
+        let bad = term_after(&fenced, 0xd3, incarnation, epoch);
+        bad.verify().unwrap();
+        assert!(fenced.follow(&bad).is_err());
+        let refused = recover(&start, &journal(&[&settings, &first, &bad]), 0);
+        assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
+    }
+    // settings that replace another version chain by hash and still do not follow
+    let stale = {
+        let EventV2::SettingsUpdate(mut s) = settings_after(&cut, "b").event else {
+            unreachable!()
+        };
+        s.previous_tag = "z".into();
+        EnvelopeV2::new(
+            cut.next_header().unwrap(),
+            EventV2::SettingsUpdate(s),
+            Body::None,
+        )
+        .unwrap()
+    };
+    let refused = recover(&start, &journal(&[&settings, &stale]), 0);
+    assert!(matches!(refused, Err(Error::Corrupt(_))));
+}
+
+/// Nothing reaches the file that a reader would refuse.
+#[test]
+fn the_journal_writes_only_what_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FAMILY_LOG_FILE);
+    let start = genesis();
+    let a = settings_after(&start, "a");
+    let cut = start.follow(&a).unwrap();
+    let mut log = FamilyLog::install(&path, &start, [&a]).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+
+    let mut wrong_hash = settings_after(&cut, "b");
+    wrong_hash.record_hash[0] ^= 1;
+    let mut with_body = settings_after(&cut, "b");
+    with_body.body = Body::Changes(Vec::new());
+    // it follows the position and not the record there
+    let mut other = cut.clone();
+    other.record_hash[0] ^= 1;
+    let fork = settings_after(&other, "b");
+    for bad in [bulk_after(&cut), wrong_hash, with_body, fork] {
+        assert!(log.append(&bad).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        assert!(FamilyLog::install(&path, &start, [&a, &bad]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        assert!(!path.with_extension("tmp").exists());
+    }
+    // a refusal does not stop the writer
+    let b = settings_after(&cut, "b");
+    log.append(&b).unwrap();
+    assert_eq!(read_journal(&path).unwrap().events.len(), 2);
+
+    // the installed file keeps the limit that the reader enforces
+    let len = std::fs::metadata(&path).unwrap().len();
+    let both = std::fs::read(&path).unwrap();
+    let refused = FamilyLog::install_within(&path, &start, [&a, &b], len - 1);
+    assert!(matches!(refused.err(), Some(Error::Conflict(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), both);
+    FamilyLog::install_within(&path, &start, [&a, &b], len).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), both);
+    let mut empty = &[][..];
+    assert!(scan(&mut empty, MAX_LOG + 1, &path, &Unlimited).is_err());
+}
+
+/// The bytes that one append can leave behind are bounded, so a longer tail is damage. It
+/// is refused before any of it is read.
+#[test]
+fn a_tail_longer_than_one_append_is_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FAMILY_LOG_FILE);
+    let len = {
+        FamilyLog::install(&path, &genesis(), &[]).unwrap();
+        std::fs::metadata(&path).unwrap().len()
+    };
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(len + MAX_FRAME + 1).unwrap();
+    assert!(matches!(read_journal(&path), Err(Error::Corrupt(_))));
+}
+
+/// Recovery stops when it is cancelled, and a read admits its memory before it takes it.
+#[test]
+fn recovery_is_bounded_and_cancellable() {
+    use crate::task::Control as Task;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FAMILY_LOG_FILE);
+    let start = genesis();
+    let EventV2::SettingsUpdate(mut s) = settings_after(&start, "a").event else {
+        unreachable!()
+    };
+    s.files = BTreeMap::from([("queries.json".into(), Some(vec![7; 4 << 20]))]);
+    let big = EnvelopeV2::new(
+        start.next_header().unwrap(),
+        EventV2::SettingsUpdate(s),
+        Body::None,
+    )
+    .unwrap();
+    FamilyLog::install(&path, &start, [&big]).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+
+    let enough = Preparation::new(Task::none(), 32 << 20).unwrap();
+    let image = super::read_journal(&path, &enough).unwrap();
+    let small = Preparation::new(Task::none(), 1 << 20).unwrap();
+    let refused = super::read_journal(&path, &small);
+    assert!(
+        matches!(refused, Err(Error::BudgetExceeded(_))),
+        "{refused:?}"
+    );
+
+    let task = Task::none();
+    let stopped = Preparation::new(task.clone(), 32 << 20).unwrap();
+    task.cancel.cancel();
+    assert!(super::read_journal(&path, &stopped).is_err());
+    let sources = [vec![Found::Event(image.events[0].0.clone())]];
+    assert!(super::recover(&start, &sources, 0, &stopped).is_err());
+    assert_eq!(
+        super::recover(&start, &sources, 1, &enough)
+            .unwrap()
+            .stream_pos,
+        1
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
 }

@@ -16,12 +16,14 @@
 //! lifecycle, control and term events, each a complete record. An event is one append and
 //! one sync, and nothing else commits its position.
 
+use crate::access::Preparation;
+use crate::budgeted::Control;
 use crate::error::{Error, Result};
-use crate::replication::v2::{Dec, EnvelopeV2, RecordHeader, RecordStamp, StreamCut};
+use crate::replication::v2::{EnvelopeV2, RecordHeader, RecordStamp, StreamCut};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -43,7 +45,10 @@ const EVENT: u8 = 1;
 /// The largest frame body, version and kind included.
 const MAX_BODY: usize = 64 << 20;
 
-/// The largest journal that a reader loads. Rotation keeps it far below.
+/// The largest frame. An append writes one, so no more bytes than this can be torn.
+const MAX_FRAME: u64 = MAX_BODY as u64 + 8;
+
+/// The largest journal, for its writer and its reader. Rotation keeps it far below.
 const MAX_LOG: u64 = 1 << 30;
 
 type Hash = [u8; 32];
@@ -326,14 +331,27 @@ impl Drop for ReservedFence {
 
 // ------------------------------------------------------------ recovery ------
 
-/// One durable record found on disk, of a member's log or of the journal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Found {
-    pub stamp: RecordStamp,
-    pub tag: u8,
-    pub payload_digest: Hash,
-    /// The header of a term start, which changes the identity of the records after it.
-    pub term: Option<RecordHeader>,
+/// One durable record found on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A stamped transaction of the log of `branch_id`, which committed `seq`.
+    Commit {
+        stamp: RecordStamp,
+        branch_id: Uuid,
+        seq: u64,
+        payload_digest: Hash,
+    },
+    /// An event of the journal.
+    Event(Arc<EnvelopeV2>),
+}
+
+impl Found {
+    fn pos(&self) -> u64 {
+        match self {
+            Found::Commit { stamp, .. } => stamp.stream_pos,
+            Found::Event(e) => e.header.stream_pos,
+        }
+    }
 }
 
 /// The order that survived a crash.
@@ -346,6 +364,9 @@ pub struct Recovered {
     pub keep: Vec<usize>,
 }
 
+/// How many records are read between two checks for cancellation.
+const POLL: usize = 1 << 12;
+
 /// Merge the records of `sources`, each in its own file's order, after `cut`, and keep the
 /// longest prefix without a hole.
 ///
@@ -353,67 +374,100 @@ pub struct Recovered {
 /// evidence shows its position durable. `required` is the highest position that such
 /// evidence names: a published catalog entry, an applied cut, a selected base, or a later
 /// record written after a completed fence. A hole at or below it, two records at one
-/// position, a source out of order, another term, or a hash that does not chain is
-/// corruption, and nothing is repaired.
-pub fn recover(cut: &StreamCut, sources: &[Vec<Found>], required: u64) -> Result<Recovered> {
+/// position on either side of the hole, a source out of order, and a record that a
+/// follower at the same cut would refuse are corruption, and nothing is repaired. An
+/// event that this release does not apply is unsupported.
+///
+/// `control` cancels the merge, which holds a few words for each source beside the records.
+pub fn recover(
+    cut: &StreamCut,
+    sources: &[Vec<Found>],
+    required: u64,
+    control: &Preparation,
+) -> Result<Recovered> {
+    recover_with(cut, sources, required, control)
+}
+
+pub(crate) fn recover_with<C: Control>(
+    cut: &StreamCut,
+    sources: &[Vec<Found>],
+    required: u64,
+    control: &C,
+) -> Result<Recovered> {
     let damage = |what: String| Error::Corrupt(format!("the family's commit order: {what}"));
+    let mut steps = 0usize;
+    let mut poll = || {
+        steps += 1;
+        if steps % POLL == 1 {
+            control.check(0)?;
+        }
+        Ok::<_, Error>(())
+    };
+    control.check((2 * size_of_val(sources)) as u64)?;
+    cut.check()?;
     for s in sources {
-        if s.windows(2)
-            .any(|w| w[0].stamp.stream_pos >= w[1].stamp.stream_pos)
-        {
-            return Err(damage("a log's positions go backwards".into()));
+        for w in s.windows(2) {
+            poll()?;
+            if w[0].pos() >= w[1].pos() {
+                return Err(damage("a log's positions go backwards".into()));
+            }
         }
     }
-    let mut next = cut.next_header()?;
-    let mut keep = vec![0; sources.len()];
+    let mut next = cut.clone();
     // Records at or before the cut are already part of it. The caller has checked the cut.
-    for (k, s) in keep.iter_mut().zip(sources) {
-        *k = s.partition_point(|f| f.stamp.stream_pos <= cut.stream_pos);
-    }
-    loop {
-        let at = next.stream_pos;
-        let mut holders = (0..sources.len()).filter(|&i| {
-            sources[i]
-                .get(keep[i])
-                .is_some_and(|f| f.stamp.stream_pos == at)
-        });
+    let mut keep: Vec<usize> = sources
+        .iter()
+        .map(|s| s.partition_point(|f| f.pos() <= cut.stream_pos))
+        .collect();
+    while let Some(at) = next.stream_pos.checked_add(1) {
+        poll()?;
+        let mut holders =
+            (0..sources.len()).filter(|&i| sources[i].get(keep[i]).is_some_and(|f| f.pos() == at));
         let Some(i) = holders.next() else { break };
         if holders.next().is_some() {
             return Err(damage(format!("two records claim position {at}")));
         }
-        let found = &sources[i][keep[i]];
-        if let Some(term) = &found.term {
-            next.dataset_id = term.dataset_id;
-            next.lineage = term.lineage;
-            next.cluster_incarnation = term.cluster_incarnation;
-            next.fencing_epoch = term.fencing_epoch;
-        }
-        if (found.stamp.fencing_epoch, found.stamp.cluster_incarnation)
-            != (next.fencing_epoch, next.cluster_incarnation)
-        {
-            return Err(damage(format!("position {at} belongs to another term")));
-        }
-        if next.record_hash(found.tag, &found.payload_digest) != found.stamp.record_hash {
-            return Err(damage(format!(
-                "position {at} does not chain to its parent"
-            )));
-        }
+        // The rules of a follower decide here too, so recovery keeps no record that the
+        // stream would refuse.
+        let followed = match &sources[i][keep[i]] {
+            Found::Commit {
+                stamp,
+                branch_id,
+                seq,
+                payload_digest,
+            } => next.follow_stamp(stamp, *branch_id, *seq, payload_digest),
+            Found::Event(e) => next.follow(e).map(|cut| next = cut),
+        };
+        followed.map_err(|e| match e {
+            Error::Unsupported(_) => e,
+            e => damage(e.to_string()),
+        })?;
         keep[i] += 1;
-        next.parent_record_hash = found.stamp.record_hash;
-        next.stream_pos = at
-            .checked_add(1)
-            .ok_or_else(|| damage("no position is left".into()))?;
     }
-    let last = next.stream_pos - 1;
-    if last < required {
+    // Positions after the hole were allocated once too. Two records at one of them are a
+    // fork that the hole would otherwise hide.
+    let mut after = keep.clone();
+    let mut before = None;
+    while let Some((at, i)) = (0..sources.len())
+        .filter_map(|i| sources[i].get(after[i]).map(|f| (f.pos(), i)))
+        .min()
+    {
+        poll()?;
+        if before == Some(at) {
+            return Err(damage(format!("two records claim position {at}")));
+        }
+        before = Some(at);
+        after[i] += 1;
+    }
+    if next.stream_pos < required {
         return Err(damage(format!(
             "position {} is missing, and position {required} was already durable",
-            last + 1
+            next.stream_pos + 1
         )));
     }
     Ok(Recovered {
-        stream_pos: last,
-        record_hash: next.parent_record_hash,
+        stream_pos: next.stream_pos,
+        record_hash: next.record_hash,
         keep,
     })
 }
@@ -425,7 +479,7 @@ pub fn recover(cut: &StreamCut, sources: &[Vec<Found>], required: u64) -> Result
 pub struct JournalImage {
     pub checkpoint: StreamCut,
     /// The events after the checkpoint, with the file length that ends each.
-    pub events: Vec<(EnvelopeV2, u64)>,
+    pub events: Vec<(Arc<EnvelopeV2>, u64)>,
     /// The length of the header and the checkpoint.
     pub base_len: u64,
     /// The length of the complete frames. Bytes after it are an interrupted append.
@@ -470,15 +524,96 @@ fn sealed_body(bytes: &[u8]) -> Option<&[u8]> {
     (crate::commit::crc32_of(&[&bytes[..4 + len]]) == crc).then(|| &bytes[4..4 + len])
 }
 
-/// Decode the bytes of a journal. An append is synchronized before the next one starts, so
-/// only the last frame can be incomplete. A damaged frame with a complete frame of the same
-/// stream anywhere after it is therefore corruption, not an interrupted append.
-pub fn parse_journal(bytes: &[u8], path: &Path) -> Result<JournalImage> {
+/// The end of a journal's order, which the next event follows.
+#[derive(Clone, Copy)]
+struct End {
+    stream: Uuid,
+    pos: u64,
+    hash: Hash,
+}
+
+impl End {
+    fn of(cut: &StreamCut) -> End {
+        End {
+            stream: cut.stream_id,
+            pos: cut.stream_pos,
+            hash: cut.record_hash,
+        }
+    }
+
+    /// The end after `event`. Commits in the members' logs may take positions between two
+    /// events, and an event right after another one chains to it.
+    fn after(self, event: &EnvelopeV2) -> Result<End> {
+        let h = &event.header;
+        if h.stream_id != self.stream
+            || h.stream_pos <= self.pos
+            || (h.stream_pos - 1 == self.pos && h.parent_record_hash != self.hash)
+        {
+            return Err(Error::Invalid(format!(
+                "the family event at position {} does not follow position {}",
+                h.stream_pos, self.pos
+            )));
+        }
+        Ok(End {
+            stream: self.stream,
+            pos: h.stream_pos,
+            hash: event.record_hash,
+        })
+    }
+}
+
+/// How many bytes are read between two checks for cancellation.
+const CHUNK: u64 = 1 << 20;
+
+/// Append `n` bytes of `r` to `buf`. `held` is what the caller already holds beside `buf`.
+fn fill<C: Control>(
+    r: &mut impl Read,
+    buf: &mut Vec<u8>,
+    n: u64,
+    control: &C,
+    held: u64,
+) -> Result<()> {
+    control.check(held + buf.len() as u64 + n)?;
+    buf.try_reserve_exact(n as usize)
+        .map_err(|_| Error::Invalid("cannot allocate a family journal frame".into()))?;
+    let mut left = n;
+    while left > 0 {
+        control.check(0)?;
+        let got = Read::by_ref(r).take(left.min(CHUNK)).read_to_end(buf)? as u64;
+        if got == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        left -= got;
+    }
+    Ok(())
+}
+
+/// Decode a journal of `file_len` bytes frame by frame, holding one frame besides the
+/// events. An append is synchronized before the next one starts, so only the last frame can
+/// be incomplete. A damaged frame with a complete frame of the same stream anywhere after
+/// it, or with more bytes after it than one append writes, is therefore corruption and not
+/// an interrupted append.
+///
+/// `control` cancels the read, and it admits the frame and an estimate of the decoded
+/// events before they grow. The caller accounts for the image that it keeps.
+fn scan<C: Control>(
+    r: &mut impl Read,
+    file_len: u64,
+    path: &Path,
+    control: &C,
+) -> Result<JournalImage> {
     let damage = |what: &str| Error::Corrupt(format!("{}: {what}", path.display()));
-    if bytes.len() < 12 || bytes[..8] != MAGIC {
+    if file_len > MAX_LOG {
+        return Err(damage(&format!(
+            "{file_len} bytes exceed the limit of {MAX_LOG}"
+        )));
+    }
+    let mut buf = Vec::new();
+    fill(r, &mut buf, file_len.min(HEADER as u64), control, 0)?;
+    if buf.len() < 12 || buf[..8] != MAGIC {
         return Err(damage("damaged header"));
     }
-    let version = Dec(&bytes[8..12]).u32()?;
+    let version = u32::from_le_bytes(buf[8..12].try_into().expect("four bytes"));
     if version != FAMILY_LOG_VERSION {
         return Err(Error::Unsupported(format!(
             "{} has version {version}; Sparkles {} reads version {FAMILY_LOG_VERSION}",
@@ -486,19 +621,48 @@ pub fn parse_journal(bytes: &[u8], path: &Path) -> Result<JournalImage> {
             crate::formats::SPARKLES_VERSION
         )));
     }
-    if bytes.len() < HEADER {
+    if buf.len() < HEADER {
         return Err(damage("damaged header"));
     }
-    let stream = Uuid::from_slice(&bytes[12..28]).expect("sixteen bytes");
-    if bytes[..HEADER] != header_bytes(stream) {
+    let stream = Uuid::from_slice(&buf[12..28]).expect("sixteen bytes");
+    if buf[..] != header_bytes(stream) {
         return Err(damage("damaged header"));
     }
-    let mut at = HEADER;
-    let mut checkpoint: Option<StreamCut> = None;
+    let mut at = HEADER as u64;
+    let mut held = 0;
+    let mut checkpoint: Option<(StreamCut, End)> = None;
     let mut base_len = 0;
-    let mut events = Vec::new();
-    while at < bytes.len() {
-        let Some(body) = sealed_body(&bytes[at..]) else {
+    let mut events: Vec<(Arc<EnvelopeV2>, u64)> = Vec::new();
+    while at < file_len {
+        let left = file_len - at;
+        buf.clear();
+        fill(r, &mut buf, left.min(4), control, held)?;
+        let body = buf[..]
+            .try_into()
+            .ok()
+            .map(|len| u64::from(u32::from_le_bytes(len)))
+            .filter(|len| (2..=MAX_BODY as u64).contains(len) && len + 8 <= left);
+        if let Some(len) = body {
+            fill(r, &mut buf, len + 4, control, held)?;
+        }
+        let Some(body) = sealed_body(&buf) else {
+            if left > MAX_FRAME {
+                return Err(damage("more bytes than one append follow a damaged frame"));
+            }
+            let rest = left - buf.len() as u64;
+            fill(r, &mut buf, rest, control, held)?;
+            for i in 1..buf.len() {
+                if (i as u64).is_multiple_of(CHUNK) {
+                    control.check(0)?;
+                }
+                // a body starts with its version and kind, the record format and the stream
+                if buf.get(i + 10..i + 26) == Some(stream.as_bytes()) {
+                    control.check(0)?;
+                    if sealed_body(&buf[i..]).is_some() {
+                        return Err(damage("a damaged frame lies before a complete one"));
+                    }
+                }
+            }
             break;
         };
         if body[0] != FRAME_VERSION || body[1] > EVENT {
@@ -510,101 +674,138 @@ pub fn parse_journal(bytes: &[u8], path: &Path) -> Result<JournalImage> {
                 crate::formats::SPARKLES_VERSION
             )));
         }
-        at += body.len() + 8;
-        match (body[1], &checkpoint) {
+        let frame_len = body.len() as u64 + 8;
+        // the decoded copy, while the frame is still held
+        control.check(held + 2 * frame_len)?;
+        match (body[1], &mut checkpoint) {
             (CHECKPOINT, None) => {
                 let cut = StreamCut::decode(&body[2..])?;
                 if cut.stream_id != stream {
                     return Err(damage("the checkpoint belongs to another stream"));
                 }
-                checkpoint = Some(cut);
-                base_len = at as u64;
+                held += 2 * frame_len;
+                let end = End::of(&cut);
+                checkpoint = Some((cut, end));
+                base_len = at + frame_len;
             }
-            (EVENT, Some(cut)) => {
+            (EVENT, Some((_, end))) => {
                 let event = EnvelopeV2::decode_event(&body[2..])?;
-                let after = events
-                    .last()
-                    .map_or(cut.stream_pos, |(e, _): &(EnvelopeV2, u64)| {
-                        e.header.stream_pos
-                    });
-                if event.header.stream_id != stream || event.header.stream_pos <= after {
-                    return Err(damage("an event is out of order or of another stream"));
-                }
-                events.push((event, at as u64));
+                *end = end.after(&event).map_err(|e| damage(&e.to_string()))?;
+                held += event.event_memory(frame_len);
+                control.check(held + frame_len)?;
+                events.push((Arc::new(event), at + frame_len));
             }
             _ => return Err(damage("the first frame, and only it, is a checkpoint")),
         }
+        at += frame_len;
     }
-    let checkpoint = checkpoint.ok_or_else(|| damage("no checkpoint"))?;
-    if (at + 1..bytes.len()).any(|i| {
-        // a body starts with its version and kind, the record format and the stream
-        bytes.get(i + 10..i + 26) == Some(stream.as_bytes()) && sealed_body(&bytes[i..]).is_some()
-    }) {
-        return Err(damage("a damaged frame lies before a complete one"));
-    }
+    let (checkpoint, _) = checkpoint.ok_or_else(|| damage("no checkpoint"))?;
     Ok(JournalImage {
         checkpoint,
         events,
         base_len,
-        valid_len: at as u64,
-        file_len: bytes.len() as u64,
+        valid_len: at,
+        file_len,
     })
 }
 
-/// Read a journal without changing it.
-pub fn read_journal(path: &Path) -> Result<JournalImage> {
-    let mut file = File::open(path)?;
+/// Read a journal without changing it. `control` cancels the read and bounds the memory of
+/// the frame being read and the events decoded so far.
+pub fn read_journal(path: &Path, control: &Preparation) -> Result<JournalImage> {
+    read_journal_with(path, control)
+}
+
+pub(crate) fn read_journal_with<C: Control>(path: &Path, control: &C) -> Result<JournalImage> {
+    let file = File::open(path)?;
     let len = file.metadata()?.len();
-    if len > MAX_LOG {
-        return Err(Error::Corrupt(format!(
-            "{}: {len} bytes exceed the limit of {MAX_LOG}",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_LOG)
-        .read_to_end(&mut bytes)?;
-    parse_journal(&bytes, path)
+    scan(&mut BufReader::new(file), len, path, control)
 }
 
 /// The writer of `family.log`.
 pub struct FamilyLog {
     path: PathBuf,
     file: File,
-    stream: Uuid,
-    last: u64,
+    end: End,
     len: u64,
     failed: bool,
 }
 
 impl FamilyLog {
     /// Install a journal that starts at `checkpoint` and holds `events`, replacing the file
-    /// at once. This creates a journal and rotates one.
-    pub fn install(
+    /// at once. This creates a journal and rotates one. Every event is checked and encoded
+    /// before the file is replaced, one at a time, and a refusal leaves the old file.
+    pub fn install<'a>(
         path: &Path,
         checkpoint: &StreamCut,
-        events: &[EnvelopeV2],
+        events: impl IntoIterator<Item = &'a EnvelopeV2>,
     ) -> Result<FamilyLog> {
-        let mut bytes = header_bytes(checkpoint.stream_id).to_vec();
-        bytes.extend(frame(CHECKPOINT, &checkpoint.encode()?)?);
-        for e in events {
-            bytes.extend(frame(EVENT, &e.encode_event()?)?);
+        Self::install_within(path, checkpoint, events, MAX_LOG)
+    }
+
+    fn install_within<'a>(
+        path: &Path,
+        checkpoint: &StreamCut,
+        events: impl IntoIterator<Item = &'a EnvelopeV2>,
+        max: u64,
+    ) -> Result<FamilyLog> {
+        let mut end = End::of(checkpoint);
+        let mut len = 0;
+        let mut refused = None;
+        let written = crate::fsutil::write_atomic_with(path, |file| {
+            let mut put = |bytes: Vec<u8>| {
+                len += bytes.len() as u64;
+                if len > max {
+                    return Err(Error::Conflict(format!(
+                        "{} would exceed its limit of {max} bytes",
+                        path.display()
+                    )));
+                }
+                Ok(file.write_all(&bytes)?)
+            };
+            let all = || {
+                put(header_bytes(checkpoint.stream_id).to_vec())?;
+                put(frame(CHECKPOINT, &checkpoint.encode()?)?)?;
+                for e in events {
+                    end = end.after(e)?;
+                    put(frame(EVENT, &e.encode_event()?)?)?;
+                }
+                Ok::<_, Error>(())
+            };
+            all().map_err(|e| {
+                refused = Some(e);
+                std::io::Error::other("the family journal was not written")
+            })
+        });
+        if let Some(e) = refused {
+            return Err(e);
         }
-        // Nothing is replaced by bytes that would not read back.
-        let image = parse_journal(&bytes, path)?;
-        crate::store::write_atomic(path, &bytes)?;
-        Self::writer(path, &image)
+        written?;
+        Self::writer(path, end, len)
     }
 
     /// Open the journal for appending after its first `keep` events. The rest of the file,
     /// events that recovery left out and an interrupted append, is removed and the removal
     /// synchronized before the writer is returned.
     pub fn open(path: &Path, image: &JournalImage, keep: usize) -> Result<FamilyLog> {
-        let mut image = image.clone();
-        image.events.truncate(keep);
-        image.valid_len = image.events.last().map_or(image.base_len, |(_, end)| *end);
-        let log = Self::writer(path, &image)?;
+        let (end, len) = match keep.checked_sub(1) {
+            None => (End::of(&image.checkpoint), image.base_len),
+            Some(last) => {
+                let (event, len) = image.events.get(last).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{} holds {} events, fewer than {keep}",
+                        path.display(),
+                        image.events.len()
+                    ))
+                })?;
+                let end = End {
+                    stream: image.checkpoint.stream_id,
+                    pos: event.header.stream_pos,
+                    hash: event.record_hash,
+                };
+                (end, *len)
+            }
+        };
+        let log = Self::writer(path, end, len)?;
         if log.file.metadata()?.len() != log.len {
             log.file.set_len(log.len)?;
         }
@@ -613,34 +814,24 @@ impl FamilyLog {
         Ok(log)
     }
 
-    fn writer(path: &Path, image: &JournalImage) -> Result<FamilyLog> {
+    fn writer(path: &Path, end: End, len: u64) -> Result<FamilyLog> {
         Ok(FamilyLog {
             path: path.to_path_buf(),
             file: OpenOptions::new().append(true).open(path)?,
-            stream: image.checkpoint.stream_id,
-            last: image
-                .events
-                .last()
-                .map_or(image.checkpoint.stream_pos, |(e, _)| e.header.stream_pos),
-            len: image.valid_len,
+            end,
+            len,
             failed: false,
         })
     }
 
-    /// Append one event and synchronize it. A failure leaves the file's end unknown, so the
+    /// Append one event and synchronize it. An event that would not read back is refused
+    /// before a byte is written. A failed write leaves the file's end unknown, so the
     /// writer refuses every later append.
     pub fn append(&mut self, event: &EnvelopeV2) -> Result<()> {
         if self.failed {
             return Err(poisoned("an append to the family journal failed"));
         }
-        if event.header.stream_id != self.stream || event.header.stream_pos <= self.last {
-            return Err(Error::Invalid(format!(
-                "position {} does not follow {} in {}",
-                event.header.stream_pos,
-                self.last,
-                self.path.display()
-            )));
-        }
+        let end = self.end.after(event)?;
         let bytes = frame(EVENT, &event.encode_event()?)?;
         if self.len + bytes.len() as u64 > MAX_LOG {
             return Err(Error::Conflict(format!(
@@ -652,7 +843,7 @@ impl FamilyLog {
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
         self.failed = false;
-        self.last = event.header.stream_pos;
+        self.end = end;
         self.len += bytes.len() as u64;
         Ok(())
     }

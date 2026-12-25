@@ -3333,15 +3333,16 @@ is ever committed by two independent writes.
 #### Recovery of the order
 
 An open merges the stamped transactions and the journal by position after the last pinned
-checkpoint. Each record must chain to its parent and belong to the current term. The open
-keeps the longest prefix without a hole, removes the rest of each file and synchronizes the
+checkpoint. Each record must pass the checks of a follower at that position, so a term start
+that does not advance the term is refused here as well. The open keeps the longest prefix without a hole, removes the rest of each file and synchronizes the
 removals before it allocates a new position.
 
 Only bytes that no sync covered can disappear in a crash. A hole is therefore legitimate
 only when no evidence shows that its position was durable. A published catalog entry, an
 applied cut, a selected base and a record written after a completed fence are such
-evidence. A hole at or below a proven position, two records at one position, and a record
-that does not chain are corruption, and the open refuses them without a repair.
+evidence. A hole at or below a proven position, two records at one position before or after
+the hole, and a record that does not follow its parent are corruption, and the open refuses
+them without a repair. The merge can be cancelled.
 
 #### Format 2 records
 
@@ -3418,7 +3419,10 @@ tag and the evidence of the last term.
 | `replication.json` | 3 | The ordered cursor and lineage beside the existing role, holds and intents. |
 
 An append to `family.log` is synchronized before the next one starts, so only its last frame
-can be torn. A damaged frame before a complete one is corruption.
+can be torn. A damaged frame before a complete one is corruption, and so is a damaged frame
+with more bytes after it than one append writes. The file is at most 1 GiB, which the writer
+enforces when it installs the file and when it appends. A data commit is never journaled. A
+reader decodes one frame at a time within a memory limit, and it can be cancelled.
 
 Ordering is enabled by an explicit operation on a quiescent primary, and it cannot be
 undone. A legacy chain must be verified up to its head first, and its last hash becomes the

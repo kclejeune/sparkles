@@ -16,6 +16,7 @@
 
 use oxrdf::{GraphName, NamedNode, Quad};
 use sha2::{Digest, Sha256};
+use sparkles_core::access::Preparation;
 use sparkles_core::error::Error;
 use sparkles_core::history::At;
 use sparkles_core::patch::PatchWriter;
@@ -30,8 +31,10 @@ use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
 use sparkles_core::store::family_log::{FAMILY_LOG_FILE, FamilyLog, Found, read_journal, recover};
 use sparkles_core::store::{DiffOp, DiffOptions, Store, StoreOptions};
+use sparkles_core::task::Control;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -241,23 +244,29 @@ impl Stream {
 
     /// Rebuild the order from the journal and the stamped commits, as an open would.
     fn check_recovery(&self) {
-        let digest = |e: &EnvelopeV2| Sha256::digest(e.event.payload().unwrap()).into();
-        let found = |e: &EnvelopeV2| Found {
-            stamp: e.stamp(),
-            tag: e.event.tag(),
-            payload_digest: digest(e),
-            term: matches!(e.event, EventV2::TermStart(_)).then_some(e.header),
+        let commit = |e: &EnvelopeV2| match &e.event {
+            EventV2::DataCommit(c) => Some(Found::Commit {
+                stamp: e.stamp(),
+                branch_id: c.branch_id,
+                seq: c.commit.seq,
+                payload_digest: Sha256::digest(e.event.payload().unwrap()).into(),
+            }),
+            _ => None,
         };
-        let image = read_journal(&self.journal_path).unwrap();
+        let control = Preparation::new(Control::none(), 64 << 20).unwrap();
+        let recover = |from: &StreamCut, sources: &[Vec<Found>], required| {
+            recover(from, sources, required, &control)
+        };
+        let image = read_journal(&self.journal_path, &control).unwrap();
         assert_eq!(image.valid_len, image.file_len);
         let from = &image.checkpoint;
         let sources = [
-            self.v2
+            self.v2.iter().filter_map(commit).collect::<Vec<_>>(),
+            image
+                .events
                 .iter()
-                .filter(|e| matches!(e.event, EventV2::DataCommit(_)))
-                .map(found)
-                .collect::<Vec<_>>(),
-            image.events.iter().map(|(e, _)| found(e)).collect(),
+                .map(|(e, _)| Found::Event(Arc::clone(e)))
+                .collect(),
         ];
         let last = self.cuts.last().unwrap();
         let r = recover(from, &sources, last.stream_pos).unwrap();

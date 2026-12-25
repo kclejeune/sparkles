@@ -51,6 +51,9 @@ fn check_items(len: usize) -> Result<()> {
     Ok(())
 }
 
+/// The tag of a data commit.
+const DATA_COMMIT: u8 = 1;
+
 const RECORD_DOMAIN: &[u8] = b"sparkles-replication-record-v2\0";
 const IDENTITY_DOMAIN: &[u8] = b"sparkles-public-identity-map-v2\0";
 const PROMOTION_DOMAIN: &[u8] = b"sparkles-local-promotion-v2\0";
@@ -585,7 +588,7 @@ impl EventV2 {
     /// The tag that the record hash covers.
     pub fn tag(&self) -> u8 {
         match self {
-            Self::DataCommit(_) => 1,
+            Self::DataCommit(_) => DATA_COMMIT,
             Self::SettingsUpdate(_) => 2,
             Self::BranchLifecycle(_) => 3,
             Self::ControlOnly(_) => 4,
@@ -1088,13 +1091,41 @@ impl EnvelopeV2 {
     }
 
     /// The header, tag and payload, which is what the family journal stores for an event.
+    /// It refuses a record that would not read back: one that does not match its hash, and a
+    /// data commit, whose quads and position belong to its member's log.
     pub(crate) fn encode_event(&self) -> Result<Vec<u8>> {
+        if matches!(self.event, EventV2::DataCommit(_)) {
+            return Err(Error::Invalid(format!(
+                "the data commit at streamPos {} does not belong in a family journal",
+                self.header.stream_pos
+            )));
+        }
+        self.verify()?;
         let mut e = Enc::default();
         self.header.encode(&mut e, &self.header.parent_record_hash);
         e.u8(self.event.tag());
         e.bytes(&self.event.payload()?);
         e.raw(&self.record_hash);
         Ok(e.0)
+    }
+
+    /// An estimate of the memory that a decoded journal event holds, from the length of its
+    /// frame and the entries of its maps.
+    pub(crate) fn event_memory(&self, frame: u64) -> u64 {
+        const ENTRY: u64 = 128;
+        let entries = match &self.event {
+            EventV2::DataCommit(c) => c.bnode_map.as_ref().map_or(0, BTreeMap::len),
+            EventV2::SettingsUpdate(s) => s.files.len() + s.prefixes.len(),
+            EventV2::BranchLifecycle(b) => b.policy.as_ref().map_or(0, BTreeMap::len),
+            EventV2::ControlOnly(_) => 0,
+            EventV2::TermStart(t) => t
+                .identities
+                .members
+                .iter()
+                .map(|m| 1 + m.former.len())
+                .sum(),
+        };
+        size_of::<EnvelopeV2>() as u64 + frame + ENTRY * entries as u64
     }
 
     pub(crate) fn decode_event(bytes: &[u8]) -> Result<EnvelopeV2> {
@@ -1386,6 +1417,43 @@ impl StreamCut {
             )));
         }
         *head = seq;
+        Ok(())
+    }
+
+    /// Move past the data commit that `stamp` places, known only by its log transaction.
+    /// It checks what [`follow`](Self::follow) checks of a commit's place in the stream.
+    pub(crate) fn follow_stamp(
+        &mut self,
+        stamp: &RecordStamp,
+        branch_id: Uuid,
+        seq: u64,
+        payload_digest: &Hash,
+    ) -> Result<()> {
+        let h = self.next_header()?;
+        if stamp.stream_pos != h.stream_pos {
+            return Err(Error::Conflict(format!(
+                "streamPos {} does not follow {}",
+                stamp.stream_pos, self.stream_pos
+            )));
+        }
+        if (stamp.fencing_epoch, stamp.cluster_incarnation)
+            != (h.fencing_epoch, h.cluster_incarnation)
+        {
+            return Err(Error::Diverged(format!(
+                "streamPos {} belongs to another term",
+                h.stream_pos
+            )));
+        }
+        if h.record_hash(DATA_COMMIT, payload_digest) != stamp.record_hash {
+            return Err(Error::Diverged(format!(
+                "streamPos {} does not chain to its parent",
+                h.stream_pos
+            )));
+        }
+        self.move_head(h.stream_pos, branch_id, seq)?;
+        self.stream_pos = h.stream_pos;
+        self.record_hash = stamp.record_hash;
+        self.anchor = AnchorKind::Chain;
         Ok(())
     }
 
