@@ -398,12 +398,14 @@ jobs:
           key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store
+      # to the saved store. The action saves no cache of its own on a runner whose store is
+      # an empty volume.
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
           version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
@@ -579,12 +581,14 @@ jobs:
           key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store
+      # to the saved store. The action saves no cache of its own on a runner whose store is
+      # an empty volume.
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
           version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - name: Disk space before doctests
         run: *free-disk-wait
       - name: Doctests
@@ -776,12 +780,14 @@ jobs:
           key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
-      # to the saved store
+      # to the saved store. The action saves no cache of its own on a runner whose store is
+      # an empty volume.
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
           version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       # the script runs the tests under nextest when it is installed, which stops a test
       # that hangs
       - uses: taiki-e/install-action@v2
