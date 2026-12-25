@@ -336,12 +336,13 @@ fn spilled_bytes_and_memory_belong_to_the_operator_that_used_them() {
     assert_eq!(drain(&mut execution).unwrap(), 60_000);
     let s = progress.snapshot();
     agrees(&s);
-    let sort = node(&s, "Sort");
+    let sort = node(&s, "OrderBy");
     let spilled = sort.spilled_bytes.unwrap();
     assert!(spilled > 0, "{:#?}", s.nodes);
     assert_eq!(s.spilled_bytes, Some(spilled));
     let peak = sort.memory_peak_bytes.unwrap();
-    assert!(peak > 1 << 20, "{sort:#?}");
+    // the rows that it gathers for a run, two ids each, as its input hands them over
+    assert!(peak > 1 << 18, "{sort:#?}");
     for other in s.nodes.iter().filter(|n| n.id != sort.id) {
         assert_eq!(other.spilled_bytes.unwrap_or(0), 0, "{other:#?}");
         assert!(other.memory_peak_bytes.unwrap_or(0) < peak, "{other:#?}");
