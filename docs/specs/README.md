@@ -81,7 +81,7 @@ guides.
 | `A` | Application data profiles, source mappings and acceptance contracts built over shared evidence and temporal resources without new native engine semantics. |
 | `CI` | Durable commit identity: the commit sequence, dataset IDs, receipts, change digests and change feed that later features build on. |
 | `C` | Server, governance and agent capabilities: observability, schema discovery, GraphQL, tabular imports, cloning, inference freshness, access control, write-time validation, MCP, compaction, previews, stored queries, agent memory, natural-language workflows, settings, prefixes, notifications, GraphRAG, triggers, JSON query languages, evidence, durable jobs, valid time, resource catalogs and audit. |
-| `F` | Larger storage, query and reasoning features: Cypher, full-text and vector search, path search, local and remote embeddings, backup repositories, history and point-in-time reads, branches and merges, replication, encryption at rest, incremental views, graph algorithms, large-scale and query-time reasoning, explanations, mappings and virtual graphs, local-first WASM, ontology API, analysis lifecycles and ML integration. |
+| `F` | Larger storage, query and reasoning features: Cypher, the Bolt protocol, full-text and vector search, path search, local and remote embeddings, backup repositories, history and point-in-time reads, branches and merges, replication, encryption at rest, incremental views, graph algorithms, large-scale and query-time reasoning, explanations, mappings and virtual graphs, local-first WASM, ontology API, analysis lifecycles and ML integration. |
 | `G` | Apache Jena compatibility gaps beyond the first release: GeoSPARQL, ShEx, SHACL Compact Syntax, command-line tools, ARQ extensions, Fuseki configuration import and the SERVICE enhancer. |
 | `P` | Language bindings, clients and embedding APIs: Python, Rust HTTP client, query extensions, JVM (Apache Jena), Node.js and TypeScript, and the shared library administration API. |
 | `X` | Internal engine and engineering architecture: compression codecs, formatter, linter, OpenAPI and completions, streaming execution, benchmark coverage, cold reads, disk spill and memory pools, group commit, reusable plans, index compression, release engineering, unified execution, join planning, storage consolidation, tiered segments, fragment composition, charged buffers and formal verification. |
@@ -168,6 +168,7 @@ every later extension or compatibility goal is built.
 | [F26](F26-temporal-paths/README.md) | Time-respecting paths and temporal projections over valid time, custody-chain checks and time-slice algorithm results with change-point detection. | specified |
 | [F27](F27-impact-and-identity-primitives/README.md) | Generic entity-resolution primitives, tier and concentration metrics, decaying weighted reachability, recommendation explanations and survivorship rules. | specified |
 | [F28](F28-ml-and-probabilistic-integration/README.md) | Integration with ML pipelines, model registries and probabilistic engines via Croissant, Parquet, MLflow, Hugging Face Hub, ONNX, KServe, Triton, Feast, OpenLineage, PSL and ProbLog. | specified |
+| [F29](F29-bolt-protocol/README.md) | Read-only Bolt v5 listener for Neo4j drivers, `cypher-shell` and Neo4j Browser over the F01 compiler, with pinned read transactions, commit bookmarks, streaming results and routing. | specified |
 | [G01](G01-geosparql/README.md) | OGC GeoSPARQL 1.1 functions, Jena spatial extensions, a spatial index, spatial joins and map views in the web UI. | implemented in part (Phases 1–2, part of Phase 3) |
 | [G02](G02-shex/README.md) | ShEx validation in ShExC, ShExJ and ShExR, shape maps, `POST /{ds}/shex`, write-time ShEx guards and dataset ShExR graphs. | implemented in part (Phases 1–2, most of Phase 3) |
 | [G03](G03-shaclc.md) | SHACL Compact Syntax (`text/shaclc`) read and write support across shape endpoints and SHACL 1.2 list constraints. | implemented in part (Phase 1 and follow-ups) |
@@ -218,15 +219,16 @@ every later extension or compatibility goal is built.
 ### Interop and query surfaces
 
 Roadmap item 465 groups remaining interoperability and query-surface work. It has no
-separate spec because each item extends the spec that owns its surface, recorded under
-Roadmap follow-ups in each spec's Outcome.
+separate spec because most of its work extends the spec that owns the surface, recorded
+under Roadmap follow-ups in that spec's Outcome. The Bolt bridge has its own spec and item.
 
 | Surface | Spec |
 |---|---|
 | GraphQL aggregates, edge annotations, mutations, response assembly and keyset cursors | [C03](C03-graphql/OUTCOME.md#interop-and-query-surfaces-workstream) |
 | Interactive multi-request transactions and blank-node-aware graph sync | [C15](C15-write-previews.md#interop-and-query-surfaces-workstream) |
 | A SQL surface over shape-derived tables | [C24](C24-json-query-languages.md#interop-and-query-surfaces-workstream) |
-| GQL, SQL/PGQ and the Bolt protocol | [F01](F01-cypher.md#interop-and-query-surfaces-workstream) |
+| GQL and SQL/PGQ | [F01](F01-cypher.md#interop-and-query-surfaces-workstream) |
+| The Bolt v5 protocol bridge (item 1791) | [F29](F29-bolt-protocol/README.md) |
 | Arrow and Parquet results, DuckDB, CSV in virtual graphs, ontology rewriting and reconciliation | [F19](F19-mappings-and-virtual-graphs/OUTCOME.md#interop-and-query-surfaces-workstream) |
 | Geometry validity and GIS file import | [G01](G01-geosparql/OUTCOME.md#interop-and-query-surfaces-workstream) |
 | The remaining ShEx conformance cases | [G02](G02-shex/OUTCOME.md#interop-and-query-surfaces-workstream) |
@@ -243,7 +245,8 @@ Two surfaces stay out of scope:
   Solid Protocol, WebID or WAC and ACP documents. The Graph Store protocol and the access
   model of C09 and C12 cover the same data without a second resource model.
 * **Gremlin server and traversal API.** Sparkles does not serve Gremlin traversals.
-  openCypher (item 20) and GQL after it are the property-graph query languages it adopts.
+  openCypher (item 20), served over HTTP and Bolt (item 1791), and GQL after it are the
+  property-graph query languages it adopts.
 
 ### Extension decision records
 

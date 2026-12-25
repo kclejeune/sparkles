@@ -4,12 +4,15 @@
 >
 > **Phases:** None shipped. Phase 1 is the parser, the compiler, `/{ds}/cypher`, the CLI
 > and the TCK harness. Phase 2 adds list values in the engine, path enumeration, the MCP
-> tool and the UI. Phase 3 adds a Neo4j Query API route and stored Cypher queries.
+> tool and the UI. Phase 3 adds a Neo4j Query API route and stored Cypher queries. The
+> Bolt v5 bridge of [F29](F29-bolt-protocol/README.md) ships between Phases 1 and 2, as the
+> [delivery sequence](#delivery-sequence) records.
 >
 > **User docs:** none, because nothing is built.
 >
-> This is the design as written before implementation. The [Outcome](#outcome) section at
-> the end will record how it lands.
+> This is the design as written before implementation, with the maintainer's decisions on
+> its open questions recorded in [§16](#16-open-questions). The [Outcome](#outcome) section
+> at the end will record how it lands.
 
 This design was written from the openCypher 9 language reference and
 its Technology Compatibility Kit (TCK), public summaries of ISO/IEC 39075:2024 (GQL), the
@@ -65,11 +68,12 @@ and maps.
 9. A published subset of the openCypher TCK that passes (§12).
 
 **Non-goals.** Writes (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`,
-`FOREACH`, `LOAD CSV`). The Bolt protocol and Neo4j driver compatibility are outside the
-design of this spec, and [ROADMAP](../ROADMAP.md) item 465 plans them in this spec's
-Roadmap follow-ups, after item 20. Procedures and user-defined functions, apart from
-three schema procedures in Phase 2. Shortest-path functions, which wait for the path
-search of F07. Spatial and full temporal support. Schema constraints and indexes. A stored property-graph copy of the data.
+`FOREACH`, `LOAD CSV`), which need a separate follow-up spec. The Bolt protocol and
+Neo4j driver compatibility are outside the design of this spec and are specified in
+[F29](F29-bolt-protocol/README.md) under roadmap item 1791. Procedures and user-defined
+functions, apart from three schema procedures in Phase 2. Shortest-path functions, which
+wait for the path search of F07. Spatial and full temporal support. Schema constraints
+and indexes. A stored property-graph copy of the data.
 
 ## 2. The property-graph view of RDF
 
@@ -143,13 +147,12 @@ relationship gets its own reifier.
 
 A reifier whose triple is not asserted is not a relationship. RDF 1.2 states that
 reification does not assert the triple, and a relationship that the data does not claim
-would be a surprise in `MATCH`. Whether to offer such reifications as relationships is
-open question 1.
+would be a surprise in `MATCH`. Question 1 of §16 records this as decided.
 
 A reifier is also a resource. It is the subject of `rdf:reifies` and of its annotation
 triples, so it is a node with properties, usually without labels or relationships. The
 view does not hide it, because doing so would cost an anti-join on every unconstrained
-node pattern. Open question 2 asks whether it should.
+node pattern. Question 2 of §16 records this as decided.
 
 ### 2.5 Relationship properties
 
@@ -313,8 +316,8 @@ each.
   comparable types, it emits plain `=`, which keeps key-level filter evaluation.
 - **Language tags.** `'Berlin' = n.name` is false when the value is `"Berlin"@en`,
   because the RDF terms differ. Neptune treats language-tagged literals the same way.
-  `toString(n.name) = 'Berlin'` compares the lexical form. Open question 4 asks whether
-  equality with a plain string should ignore the tag.
+  `toString(n.name) = 'Berlin'` compares the lexical form. Question 4 of §16 records strict
+  term equality as decided.
 - **Nulls in `ORDER BY`.** Cypher sorts null last in ascending order and first in
   descending order. SPARQL sorts unbound first. `ORDER BY x` compiles to
   `ORDER BY (!BOUND(?x)) ?x`, and `ORDER BY x DESC` to `ORDER BY DESC(!BOUND(?x)) DESC(?x)`.
@@ -355,7 +358,7 @@ results change from run to run. Sparkles defines the value instead.
 
 Phase 2 adds `multi-valued=list`, under which `n.p` is a list wherever a node has more
 than one value, as neosemantics does with its `ARRAY` option. That needs lists in the
-engine (§4.7). Whether it should become the default is open question 3.
+engine (§4.7). `first` stays the default, as question 3 of §16 records.
 
 The plan depends on the data, while the meaning does not. When the statistics of the
 caller's view show that a predicate has as many triples as distinct subjects, no subject
@@ -440,7 +443,7 @@ slicing, and `multi-valued=list`.
 | `UNWIND` | 1 | Of a list literal, a list parameter, `range()` with constant bounds, a list of maps from a parameter, or null. `UNWIND` of a computed list is Phase 2. |
 | `UNION`, `UNION ALL` | 1 | The parts must return the same column names. |
 | `EXPLAIN`, `PROFILE` | 1 | Prefixes that return the plan without running the query, or the plan with actual counts (§7.3). |
-| `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` | 2 | Answered from the statistics of the view, with names as in §3.3. |
+| `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` | 2, delivered early with F29 | Answered from the statistics of the view, with names as in §3.3. |
 | `EXISTS { … }`, `COUNT { … }` | 2 | Subquery expressions of Neo4j 5 and GQL. |
 | Quantified path patterns, `((a)-[:R]->(b)){1,3}` | 2 | The GQL form of variable-length patterns. |
 | `shortestPath`, `allShortestPaths`, `ANY SHORTEST` | 3 | Through the path search of F07. These are Neo4j and GQL extensions, not part of openCypher 9. |
@@ -801,9 +804,10 @@ message and a position.
 
 The Neo4j drivers, Neo4j Browser, Bloom and `cypher-shell` speak the Bolt protocol, and
 none of them can use this endpoint. Bolt needs sessions, transactions, bookmarks and
-PackStream encoding, and it makes sense only together with writes. It is outside the
-design of this spec, and [ROADMAP](../ROADMAP.md) item 465 plans it in this spec's Roadmap
-follow-ups, after item 20.
+PackStream encoding, which are outside the design of this spec.
+[F29](F29-bolt-protocol/README.md) specifies a read-only Bolt v5 listener for the drivers,
+`cypher-shell` and Neo4j Browser, under roadmap item 1791. It runs queries through this
+compiler and follows Phase 1.
 
 Clients that can use Cypher on Sparkles in Phase 1 are HTTP clients that send a query and
 read JSON. These include `curl`, scripts and notebooks, the Sparkles UI, the CLI, the MCP
@@ -875,9 +879,9 @@ Phase 2 adds Cypher to the query page.
 A Cypher query runs as the caller, exactly as a SPARQL query on `/{ds}/sparql` does.
 
 - `/{ds}/cypher` and the MCP tool count as the `query` endpoint of
-  [C12](C12-graph-access-control.md). They read nothing that a SPARQL query cannot, so a
-  separate endpoint name would add configuration without adding protection. Open
-  question 9 asks whether operators want one anyway.
+  [C12](C12-graph-access-control.md), and so do queries over Bolt. They read nothing that a
+  SPARQL query cannot, so a separate endpoint name would add configuration without adding
+  protection. Question 9 of §16 records this as decided.
 - The compiled query runs on the caller's graph view, through `QueryOptions::graphs`.
 - The statistics behind §6.4 and the name candidates of §3.2 come from the caller's
   view. A principal limited to some graphs never sees a class or predicate that occurs
@@ -1006,7 +1010,8 @@ will record the counts.
 - A path enumeration operator for unbounded and undirected variable-length patterns,
   with trail semantics, under the budgets.
 - Quantified path patterns, `EXISTS { … }` and `COUNT { … }`.
-- `CALL db.labels()`, `db.relationshipTypes()` and `db.propertyKeys()`.
+- `CALL db.labels()`, `db.relationshipTypes()` and `db.propertyKeys()`, which F29 needs and
+  delivers ahead of the rest of this phase.
 - Temporal constructors and arithmetic, and `percentileCont` and `percentileDisc`.
 - The MCP tool and the UI.
 
@@ -1017,8 +1022,9 @@ will record the counts.
 - `shortestPath`, `allShortestPaths` and GQL's `ANY SHORTEST` through F07's path search,
   once it exists.
 
-Writes, Bolt and a stored property-graph representation are separate specs if they are
-ever wanted.
+Bolt is a separate spec, [F29](F29-bolt-protocol/README.md), which follows Phase 1. Cypher
+writes need a follow-up spec of their own. A stored property-graph representation is a
+separate spec if it is ever wanted.
 
 ## 14. Acceptance examples
 
@@ -1140,24 +1146,34 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
   the data explicitly does not assert visible as facts.
 - **Case-insensitive names, or converting `KNOWS` to `knows`.** Either makes the meaning
   of a query depend on which other names the data happens to contain.
-- **Bolt in the first phase.** It needs sessions and transactions, which make sense only
-  with writes, and drivers need more than a working handshake.
+- **Bolt in the first phase.** Drivers need sessions, transactions, routing and more than a
+  working handshake, so the bridge is a slice of its own after Phase 1
+  ([F29](F29-bolt-protocol/README.md)).
 - **ANTLR or a parser generator.** The openCypher ANTLR grammar would need a Rust ANTLR
   runtime, and generated parsers give poor error messages. The vendored spargebra parser
   is hand-written for the same reasons.
 
 ## 16. Open questions
 
+The maintainer decided questions 1 to 4 and 9 before implementation, and each records its
+resolution. The other questions remain open.
+
 1. **Unasserted reifications.** Should a reifier whose triple is not asserted be offered
    as a relationship, perhaps behind a setting, for data that records claims without
-   asserting them?
+   asserting them? The decision is no. Only asserted triples are relationships, and there is no
+   setting.
 2. **Reifiers as nodes.** Should reifiers be hidden from node patterns? Hiding them costs
    an anti-join on every unconstrained node pattern in datasets that have reifiers.
+   The decision is no. An unconstrained `(n)` returns reifiers like any other node.
 3. **Default multi-valued policy.** Once `multi-valued=list` exists, should it become the
    default, which is faithful to RDF but gives a property two possible types?
+   The decision keeps `first` as the default, with the least value in SPARQL order and the
+   `multi-valued-property` notification. Phase 2 adds `list` as an option.
 4. **Strings and language tags.** Should `n.name = 'Berlin'` match `"Berlin"@en`?
    Matching would be friendlier for RDF data with tagged labels and would break the rule
-   that equality compares RDF terms.
+   that equality compares RDF terms. The decision is no. Equality compares RDF terms strictly,
+   as Neptune does, so `'Berlin' = "Berlin"@en` is false. `languages=` chooses among tagged
+   values, and `toString()` compares without the tag.
 5. **Path multiplicity default.** Is reachability with a notification the right default
    for unbounded patterns, or should the default be strict until Phase 2's path operator
    exists?
@@ -1165,9 +1181,13 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
    route and response shape, so that notebook tooling written for Neptune works?
 7. **GQL syntax.** How soon should GQL's `MATCH` forms, path modes and selectors be
    accepted next to openCypher's?
-8. **Error codes.** Should errors also carry GQL's GQLSTATUS codes?
+8. **Error codes.** Should HTTP errors also carry GQL's GQLSTATUS codes? Bolt 5.8 requires
+   them, and [F29 §9](F29-bolt-protocol/SPEC.md#9-error-and-status-mapping) defines the
+   mapping that an HTTP field would reuse.
 9. **Endpoint name.** Should C12 gain a separate `cypher` endpoint name, so that an
-   operator can allow SPARQL and not Cypher, or the reverse?
+   operator can allow SPARQL and not Cypher, or the reverse? The decision is no. Cypher and
+   Bolt reads stay in the `query` endpoint class, with the same graph view and budgets as
+   `/{ds}/sparql`.
 10. **Editor support.** Should the UI's Cypher mode be written in-house or adopted from
     a permissively licensed package after a license review?
 11. **Reifier index.** What measured cost should trigger the derived index of §11?
@@ -1270,7 +1290,39 @@ Nothing is built.
 
 ### Scope changes
 
-**Bolt protocol.** The non-goal in §1 excluded the Bolt protocol and Neo4j driver compatibility. Bolt is now planned under [ROADMAP](../ROADMAP.md) item 465 in this spec's Roadmap follow-ups, after item 20.
+**Bolt protocol.** The non-goal in §1 excluded the Bolt protocol and Neo4j driver
+compatibility, and §15 rejected Bolt without writes. The maintainer approved a read-only
+Bolt v5 bridge, because drivers, `cypher-shell` and Neo4j Browser are useful for reads
+alone. [F29](F29-bolt-protocol/README.md) specifies it under roadmap item 1791.
+
+**Schema procedures.** `CALL db.labels()`, `db.relationshipTypes()` and `db.propertyKeys()`
+move from Phase 2 to the Bolt slice, since client tools call them when they connect.
+
+### Approved decisions
+
+The maintainer approved these decisions before implementation.
+
+| Decision | Section |
+|---|---|
+| Read-only Cypher and read-only Bolt ship first. Write clauses fail with a clean unsupported or access-mode error, and Cypher writes get a separate follow-up spec. | §5.6, [F29 §6.4](F29-bolt-protocol/SPEC.md#64-access-mode-and-writes) |
+| `multi-valued=first` is the default in Phase 1, Phase 2 adds `multi-valued=list`, and equality compares RDF terms strictly, including language tags. | §4.3, §4.4 |
+| Only asserted triples are relationships, and reifiers are visible to unconstrained node patterns. | §2.4 |
+| Cypher and Bolt reads use C12's existing `query` endpoint class. | §9 |
+
+### Delivery sequence
+
+The work ships in three slices, and each one is usable without the next.
+
+| Slice | Roadmap item | Contents |
+|---|---|---|
+| 1 | 20 | Phase 1 of this spec. The `sparkles-cypher` crate with its hand-written parser, analyser, name resolver, `spargebra` compiler and result shaper, the `spk:collect`, `spk:list` and `spk:cypher*` engine additions, `POST /{ds}/cypher`, `sparkles cypher` and the openCypher TCK harness. |
+| 2 | 1791 | The Bolt v5 bridge of [F29](F29-bolt-protocol/README.md) in the `sparkles-bolt` crate, with integration tests against the official Neo4j drivers, and the three schema procedures. |
+| 3 | 20 | Phases 2 and 3 of this spec. Engine lists, unbounded path enumeration, the MCP `cypher_query` tool, the UI's Cypher tab, `POST /db/{ds}/query/v2`, stored Cypher queries and `shortestPath` through F07. |
+
+Slice 2 builds on Slice 1, so Phase 1 keeps the interfaces that
+[F29 §10](F29-bolt-protocol/SPEC.md#10-implementation-shape) names. The compiler accepts a
+caller-supplied snapshot, the shaper yields typed values before serialization, a query opens
+as a cursor, and errors keep structured codes and positions.
 
 ### Roadmap follow-ups (2026-10-12)
 
@@ -1299,7 +1351,7 @@ Nothing is built.
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 465, the interop and query surfaces workstream. Each phase gets its own numbered item when it is ready to start.
 
-**Bolt protocol.** Speak Bolt so Neo4j drivers, Browser and cypher-shell connect. Neo4j tooling cannot use the openCypher endpoint. It depends on item 20.
+**Bolt protocol.** Item 1791 holds this phase, and [F29](F29-bolt-protocol/README.md) is its spec. It depends on item 20.
 
 **ISO GQL frontend.** Add a GQL frontend sharing item 20's property-graph lowering. F01 and F07 borrow only GQL path modes. It depends on item 20.
 

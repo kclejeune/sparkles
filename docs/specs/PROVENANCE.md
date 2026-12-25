@@ -182,6 +182,10 @@ Read the [provenance record](F10-replication.md#provenance).
 
 Read the [provenance record](F01-cypher.md#provenance).
 
+## Bolt v5 protocol bridge
+
+Read the [design provenance](F29-bolt-protocol/SPEC.md#provenance).
+
 ## Encryption at rest and encrypted backups
 
 Read the [provenance record](F11-encryption-at-rest.md#provenance).
