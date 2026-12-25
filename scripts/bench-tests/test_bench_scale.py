@@ -1,12 +1,15 @@
 """Offline unit tests for the massive-scale benchmark harnesses (scripts/bench-scale/)."""
 
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -1030,6 +1033,88 @@ class BenchScaleTests(unittest.TestCase):
                 self.assertIn("Alice", nt_text)
                 self.assertIn("pers2", nt_text)
                 self.assertIn("Bob", nt_text)
+
+
+@unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+class LdbcRowCap(unittest.TestCase):
+    """--max-rows-per-table caps a table over all of its part files, and a converted file
+    serves only runs with the cap that made it."""
+
+    PARTS = (
+        ("dynamic/Person/part-0.csv", "id|firstName\n1|Alice\n2|Bob\n"),
+        ("dynamic/Person_knows_Person/part-0.csv", "person1Id|person2Id\n2|3\n"),
+        ("dynamic/Person/part-1.csv", "id|firstName\n3|Carol\n4|Dan\n"),
+        ("static/Tag/part-0.csv", "id|name\n7|First\n"),
+        ("static/Tag/part-1.csv", "id|name\n8|Second\n"),
+    )
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.out = self.root / "data" / "ldbc.nt.zst"
+        self.params = self.root / "data" / "params.json"
+        self.archive(self.PARTS)
+
+    def archive(self, parts):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, text in parts:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(text.encode())
+                tf.addfile(ti, io.BytesIO(text.encode()))
+        subprocess.run(["zstd", "-qf", "-o", str(self.root / "a.tar.zst")], input=buf.getvalue(), check=True)
+
+    def convert(self, cap):
+        ldbc_snb.convert_ldbc_tar_zst_to_nt(self.root / "a.tar.zst", self.out, self.params, cap, dry_run=False)
+        text = subprocess.run(["zstd", "-dc", str(self.out)], capture_output=True, text=True, check=True).stdout
+        return re.findall(r"pers(\d+)> <\S+type>", text), json.loads(self.params.read_text())
+
+    def test_the_cap_counts_a_table_over_its_part_files(self):
+        self.assertEqual(self.convert(1)[0], ["1"])
+        self.assertEqual(self.convert(3)[0], ["1", "2", "3"])
+        self.assertEqual(self.convert(0)[0], ["1", "2", "3", "4"])
+
+    def test_samples_come_from_the_first_rows_of_a_table(self):
+        _, params = self.convert(0)
+        self.assertEqual((params["personId"], params["firstName"], params["tag"]), ("1", "Alice", "First"))
+        self.assertEqual((params["person1Id"], params["person2Id"]), ("2", "3"))
+
+    def test_a_person_table_after_the_knows_table_keeps_the_pair(self):
+        self.archive((self.PARTS[1], self.PARTS[0]))
+        _, params = self.convert(0)
+        self.assertEqual((params["personId"], params["person1Id"], params["person2Id"]), ("1", "2", "3"))
+
+    def test_only_the_same_cap_reuses_the_file(self):
+        self.convert(1)
+        before = self.out.stat().st_mtime_ns
+        self.convert(1)
+        self.assertEqual(self.out.stat().st_mtime_ns, before)
+        self.assertEqual(len(self.convert(0)[0]), 4)
+        ldbc_snb.conversion_manifest(self.out).unlink()
+        self.assertIn("is missing", ldbc_snb.conversion_difference(self.out, self.params, 0))
+        before = self.out.stat().st_mtime_ns
+        self.convert(0)
+        self.assertNotEqual(self.out.stat().st_mtime_ns, before)
+        self.assertIsNone(ldbc_snb.conversion_difference(self.out, self.params, 0))
+
+    def test_run_refuses_another_cap_and_records_its_own(self):
+        self.out = self.root / "data" / "ldbc-sf1.nt.zst"
+        self.params = self.root / "data" / "ldbc-sf1.sample-params.json"
+        self.convert(5)
+        specs = []
+        run = ["run", "--sf", "1", "--workload", "bi", "--workdir", str(self.root)]
+        with (
+            mock.patch.object(common, "run_benchmark_suite", lambda spec, *_: specs.append(spec)),
+            mock.patch.object(common, "finalize_workdir"),
+        ):
+            with self.assertRaises(SystemExit):
+                ldbc_snb.main(run)
+            self.assertEqual(specs, [])
+            ldbc_snb.main([*run, "--max-rows-per-table", "5"])
+            self.convert(0)
+            ldbc_snb.main(run)
+        self.assertEqual([s.data_params for s in specs], ["sf=1 workload=bi max_rows_per_table=5", "sf=1 workload=bi"])
 
 
 if __name__ == "__main__":
