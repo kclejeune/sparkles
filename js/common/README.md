@@ -36,6 +36,10 @@ or `maxTriples` limit. `QueryAdministration` describes the shared
 Each setting has `get()`, `set(value)` and `reset()` methods that return
 the effective setting.
 
+The embedded engine also accepts a synchronous function as `describe`, or as `handler`
+beside the other options. It receives one RDF/JS term and returns the text of a CONSTRUCT
+that reads the term as `?resource`. The remote client refuses it with `UnsupportedError`.
+
 Unsupported controls raise `UnsupportedError`. Malformed values raise
 `InvalidInputError`. A retained SELECT row remains readable after close.
 `row.detach()` resolves its bound terms and returns an independent `Bindings`.

@@ -279,9 +279,10 @@
 ### DESCRIBE callbacks and parallel LATERAL
 
 - Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,
-  and Rust has `CallbackHandler`. The callback returns a CONSTRUCT for each resource, which
-  runs under the query's access rules, budgets and cancellation. A failure, a panic or a
-  nested operation on the same dataset fails the query.
+  Node.js queries take a function, and Rust has `CallbackHandler`. The callback returns a
+  CONSTRUCT for each resource, which runs under the query's access rules, budgets and
+  cancellation. A failure or a panic fails the query, and so does a nested operation on the
+  same dataset in Python and Rust.
 - A request can select a stored handler with `describe=query:NAME`, over HTTP, in the CLI
   and in Python. DESCRIBE queries from Python no longer fail when the dataset's
   setting names one.
@@ -290,6 +291,17 @@
 - Fixed a possible stack overflow in parallel `LATERAL` over a deeply nested group. Its
   workers now follow the caller's remote tier policy, and the grouping of the outer rows
   counts against the query's memory limit.
+- Fixed a deadlock when a DESCRIBE callback in a write transaction waited for another thread
+  that needed the writer lock. Such an operation is now refused with a retryable
+  `WriterBusy`, and a historical read uses the latest published commit.
+- Fixed in-memory replay states that stayed readable after their fence was released during a
+  DESCRIBE callback, until the next commit. They are now settled when the transaction ends.
+- Concurrent geometry index rebuilds that are refused no longer overwrite each other's
+  `geo.json`, and a rebuild that waits behind a callback reports `building`.
+- A DESCRIBE callback's text is charged for what the parser can build from it before it is
+  parsed, so a short text can no longer allocate far more than the query's memory limit.
+- DESCRIBE with several variables keeps the same resources under a triple limit whether it
+  runs eagerly or streams.
 
 ### Reasoner memory
 

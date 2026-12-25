@@ -4538,11 +4538,12 @@ they apply to the rest of the query.
 **Library callbacks.** An embedded library can supply the CONSTRUCT from code. The callback
 receives one resource and returns the query's text, which reads the resource as
 `?resource` and follows the rules of a stored handler. Python takes a callable as the
-`describe` argument of a query, or as `handler` in a dict with the other options. Rust
-takes a `CallbackHandler` in `QueryOptions::describe_handler`, with the handler's `mode()`
-as the DESCRIBE mode. On the JVM, handlers in Jena's `DescribeHandlerRegistry` add their
-statements to the native description, as they do in Jena. Node.js and HTTP requests accept
-no callback.
+`describe` argument of a query, or as `handler` in a dict with the other options. Node.js
+takes a synchronous function as the `describe` option, or as `handler` in an object with the
+other options. Rust takes a `CallbackHandler` in `QueryOptions::describe_handler`, with the
+handler's `mode()` as the DESCRIBE mode. On the JVM, handlers in Jena's
+`DescribeHandlerRegistry` add their statements to the native description, as they do in Jena.
+HTTP requests accept no callback.
 
 ```python
 def links(resource):
@@ -4551,14 +4552,32 @@ def links(resource):
 ds.construct("DESCRIBE <http://example.org/a>", describe={"handler": links, "max_triples": 100})
 ```
 
-Sparkles calls a Rust or Python callback once for each resource, under the query's budgets.
-An error, a panic or an exception fails the query, and so does any operation on the dataset
-that the query reads, also when the callback catches the refusal. The query it returns
+```js
+const links = (resource) =>
+  'CONSTRUCT { ?resource ?p ?o } WHERE { ?resource ?p ?o FILTER(isIRI(?o)) }';
+
+await ds.describe('DESCRIBE <http://example.org/a>', {
+  describe: { handler: links, maxTriples: 100 },
+});
+```
+
+Sparkles calls a Rust, Python or Node.js callback once for each resource, under the query's
+budgets. An error, a panic or an exception fails the query. So does any operation of a Rust
+or Python callback on the dataset that the query reads, also when the callback catches the
+refusal. An asynchronous operation that a Node.js callback starts runs apart from the query,
+and the callback cannot wait for it. The query that a callback returns
 cannot call a [registered extension](specs/P03-query-extensions.md). Inside a transaction any
 of these failures also aborts the transaction, and so does a returned query that fails while it
 runs, such as one that exceeds a budget. A Python callback cannot use a transaction. The
-message names the type of a Python exception and leaves out its text. Cancellation and the
-timeout take effect when the callback returns.
+message names the type of a Python or JavaScript exception and leaves out its text.
+Cancellation and the timeout take effect when a Rust or Python callback returns. A Node.js
+query stops waiting for its callback when either occurs.
+
+While a query of a write transaction waits for a callback, other operations that need the
+store's writer lock are refused with `WriterBusy`, which the Python and Node.js libraries
+raise as `ConflictError` and its subclass `BusyError`. Those operations can be retried. A callback must not wait for a
+full-text index build or a managed-graph change on another thread, since these still wait
+for the transaction.
 
 ### Blank nodes
 

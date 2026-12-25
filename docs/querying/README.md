@@ -77,7 +77,7 @@ ARQ extensions are enabled by default and checked against Apache Jena 6.2.0:
 | Syntax | `LATERAL`, counted walks, `CONSTRUCT GRAPH`, `LET`, `SEMIJOIN`/`ANTIJOIN`, `EXISTS { … }` elements, `distinct(…)`/`multi(…)`/`shortest(…)`, `:p^:q` | [API.md](../API.md#arq-syntax-extensions) |
 | Composite types | `cdt:List` and `cdt:Map` equality, ordering, 16 functions, `FOLD`, `UNFOLD` | [spec](../specs/G06-arq-query-extensions.md) |
 | Property functions | List, container, and `rdfs:member` access; string, IRI, assign, bnode, and version helpers | [API.md](../API.md#arqs-property-functions) |
-| `DESCRIBE` | W3C CBD, `scbd`, and `outgoing` with caps, stored queries, and Rust, Python, or Jena callbacks; Node.js takes stored handlers via dataset settings | [API.md](../API.md#describe) |
+| `DESCRIBE` | W3C CBD, `scbd`, and `outgoing` with caps, stored queries, and Rust, Python, Node.js, or Jena callbacks | [API.md](../API.md#describe) |
 
 ### Federated queries
 

@@ -75,9 +75,10 @@ including large predicates and short WatDiv `F`/`C` queries).
 ### Wave F. Bindings parity, web UI and operational completion
 
 Remaining Wave F work closes narrow F1 and F2 follow-ups (MCP and web UI
-analysis workflows, sorted batch probe timing, Phase 1 mapping gaps, Node.js
-`DESCRIBE` callbacks and parallel `LATERAL` measurements), verifies hosted package and server publications including the
-`windows-storage` CI job (58, 59), completes post-publication compatibility
+analysis workflows, sorted batch probe timing, Phase 1 mapping gaps,
+writers that wait behind `DESCRIBE` callbacks and parallel `LATERAL` measurements),
+verifies hosted package and server publications including the `windows-storage` CI job
+(58, 59), completes post-publication compatibility
 checks (60), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
 installed releases (F8), runs quiet Intel startup and ontology preview checks
 (657, 707, 736, Cell 12) and refreshes published benchmark tables after final

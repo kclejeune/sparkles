@@ -273,7 +273,7 @@ The options of every query method are these.
 | `timeout` | A time limit in milliseconds. |
 | `signal` | An `AbortSignal` that cancels the query (§5.3). |
 | `maxRows`, `maxMemoryBytes`, `maxRowsProduced` | The budgets of `QueryOptions`. |
-| `describe` | A DESCRIBE mode, or an object of DESCRIBE options. |
+| `describe` | A DESCRIBE mode, a [callback](G06-arq-query-extensions.md#describe-callbacks), or an object of DESCRIBE options, whose `handler` can be a callback. |
 | `factory` | An RDF/JS data factory for the result terms (§6.3). |
 | `batchSize` | Rows per batch decoded off the JavaScript thread (§6.2). |
 

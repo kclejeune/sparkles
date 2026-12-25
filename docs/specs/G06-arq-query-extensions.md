@@ -1019,6 +1019,9 @@ read and never supplies triples of its own.
   the memory charge of its query.
 - Python queries, cursors and transactions take a callable as `describe`, or as the
   `handler` of the options.
+- Node.js queries, prepared queries, streams and transactions take a function as
+  `describe`, or as the `handler` of the options. It receives an RDF/JS term and answers
+  synchronously.
 - On the JVM, handlers in Jena's `DescribeHandlerRegistry` run on Sparkles datasets beside
   the native description, whether they were registered before or after Sparkles. Those
   registered earlier used to be skipped.
@@ -1038,15 +1041,40 @@ precedence over the callback's own error. The engine cannot interrupt a callback
 running. A Python exception is reported by its type alone, since its text can hold data
 that the caller may not see.
 
-**Memory.** The text of a query is limited to the P03 batch size. The parse is charged by
-the length of the text, and the algebra stays charged while its query runs. The names of
+A Node.js query runs on a native thread and posts each resource to the JavaScript thread.
+It checks its deadline and cancellation while it waits, so a busy or ended environment does
+not hold it past them. An answer that arrives later is dropped. A promise, a value that is
+no string and a text above 1 MiB fail the query, and an exception is reported by its name
+alone. The remote client, stored settings and operations that have no cancellation token
+refuse a function.
+
+**Writers.** A callback in a write transaction can wait for another thread that needs the
+store's writer lock, which the transaction holds. While a query of the transaction waits for
+a callback, a fallible operation that needs the lock is therefore refused with `WriterBusy`,
+also when its wait began before the callback. This covers updates, index rebuilds and
+replication role changes, including those from unrelated threads, which can retry. A
+historical read that needs the lock only to learn the head takes the latest published commit
+instead. A geometry index that was built and waits to publish behind a callback reports
+`building`. A replay fence that is released during the callback is settled when the
+transaction ends, by commit or rollback.
+
+Some operations still wait for the lock and can deadlock with a callback that waits for
+them. They are infallible Rust calls such as `Store::write`, a full-text index build that is
+already running, the commits of the embedding worker and changes to the managed-graph
+registry.
+
+**Order.** The resources of a DESCRIBE are taken row by row, and within a row in the order of
+the variables. The eager and streaming executors therefore keep the same resources under
+`max_triples`.
+
+**Memory.** The text of a query is limited to the P03 batch size. Before the parser starts,
+the query is charged for an estimate of the algebra that the text can produce. The estimate
+covers the subjects that object lists repeat, the namespaces of prefixed names, the variable
+lists of nested sub-selects and the copy of the prefixes. The algebra stays charged while its
+query runs, and it is freed without recursion when its patterns nest deeply. The names of
 the query's variables stay charged until the DESCRIBE ends, and a resource whose term
 exceeds the P03 batch size fails the query. A handler that
 returns one shared query for every resource pays for the check and the charge once.
-
-**Not built.** Node.js has no DESCRIBE callback. It would need a call from the query's
-worker thread to the JavaScript thread that can neither deadlock a synchronous query nor
-outlive a cancelled one.
 
 ### Parallel `LATERAL`
 
@@ -1105,9 +1133,10 @@ evaluation of `shortest(…)`, which §1, §12.1 and §12.7 had left out.
 **Parallel LATERAL, user DESCRIBE handlers, client options, builder methods and
 `shortest(…)`** (item 51, Tier 5, [ROADMAP](../ROADMAP.md)).
 
-* **What remains.** Node.js has no DESCRIBE callback, and the speedup of parallel
-  `LATERAL` is not measured. The rest of this item has landed, and the points below keep
-  the original sketch.
+* **What remains.** The speedup of parallel `LATERAL` is not measured, and neither is the
+  cost of the writer-lock checks for callbacks. The operations listed under
+  [Writers](#describe-callbacks) still wait behind a callback. The rest of this item has
+  landed, and the points below keep the original sketch.
 * **What was missing on 2026-10-12.** `sparql/lateral.rs` ran a `LATERAL` group per left
   row, one after another, with no parallelism. DESCRIBE had three built-in modes and no way
   to register another. The Rust client sent only `default-graph-uri`,
