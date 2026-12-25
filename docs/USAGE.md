@@ -4804,7 +4804,8 @@ directions along which the index's vectors vary most, and the line above the map
 much of the variance those two directions explain. It runs in the request for an index of up
 to a million vectors. **Neighbours** starts from the PCA positions and lays out the index's
 own neighbour graph with a force layout, which pulls alike entities together and separates
-clusters better. It runs as a task, and the map shows a progress bar with **Cancel** while
+clusters better. An index configured without an HNSW graph offers **PCA** alone. The
+neighbour layout runs as a task, and the map shows a progress bar with **Cancel** while
 the last projection stays dimmed beneath it. An entity with several vectors sits at the mean
 of their positions.
 

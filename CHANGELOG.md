@@ -67,6 +67,8 @@
 - Added `GET /$/vector-projections/{ds}`, which lists the vector indexes a caller can project.
   A caller limited to some graphs or triples sees the indexes that hold a vector it can read,
   so the embedding map offers them instead of asking for a name, and Explore links to the map.
+  An index configured without an HNSW graph is listed with the PCA alone.
+- Dropping a vector index on a linked branch no longer deletes the index file of its base.
 - At a phone's width Explore's facets open in a full-screen tab beside **Graph** and **Map**.
 - A lasso over 20,000 of 50,000 points on the embedding map takes a median of 51 to 69 ms where
   it took 175 ms, on a laptop under other load. `mise run ui:perf:gpu` measures it on a GPU.

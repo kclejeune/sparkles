@@ -769,11 +769,12 @@ policy, so a configuration that changes meanwhile gives another key. The cost is
 one computation per distinct view instead of one per index, and the views share the four kept
 projections with everyone else. `GET /$/vector/{ds}` still answers `403`, because its counts
 cover every vector. `GET /$/vector-projections/{ds}` lists the indexes a caller can project
-instead, with the methods open to it. For a restricted caller it names an index only when the
-view reads a row that the projection would count, so the listing and the `404` of the
-projection agree, and an index that is hidden, being built or failed is left out in the same
+instead, with the methods open to it, which include the neighbour layout only for an index with
+an HNSW graph. For a restricted caller it names an index only when the view reads a vector that
+the projection would hold. One function decides for both whether an inserted value is a vector
+of the index's dimension, so the listing and the `404` of the projection agree, and an index that is hidden, being built or failed is left out in the same
 way. It binds the view under the same `Preparation`, on the request's own grant, and gives no
-counts. It stops at the first readable row of each index, so an index whose rows are all hidden
+counts. It stops at the first readable vector of each index, so an index whose rows are all hidden
 is read through on every request, which item 1795 follows up.
 
 **Projections on disk.** Open question 2 is decided for writing them. A projection of the whole
@@ -788,9 +789,15 @@ further, and it checks the file's length against the header's counts before it a
 unusable file is left in place, `sparkles check` reports it as a warning, and the next
 projection replaces it. The file is written to a temporary name, synced and renamed. A write
 that fails is logged and does not fail the request, since the projection is already in memory.
-A `GET` that finds no kept projection reads the file, whose bytes take a grant of the pool
-first, and keeps the result as a computed one is kept. Dropping the index or replacing it with a
-rebuild removes the file, and compaction removes it with its generation. Restricted callers,
+A `GET` that finds no kept projection opens the file once. It compares the header with the head
+and the index, then takes a grant of the pool for the header's counts, and then reads the
+columns from the same descriptor, so a file renamed over the path meanwhile is not read under
+that grant. The request's cancellation and deadline are checked between pieces of 8,192 values
+and before the result is kept, and they end the request without counting as damage.
+`sparkles check --full` applies the same rules to the columns in pieces and keeps none. Dropping the index or replacing it with a
+rebuild removes the file, and compaction removes it with its generation. A branch neither
+writes, reads nor removes one, before or after a compaction unlinks it from its base, and
+dropping a vector index on a linked branch leaves the base's index file. Restricted callers,
 branches, linked datasets and in-memory stores write none, and backups and replicas do not
 carry it. A stale projection is not served from disk after a restart, and a restricted caller
 is never answered from a file.

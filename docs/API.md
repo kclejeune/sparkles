@@ -9779,7 +9779,8 @@ A persistent dataset also writes each projection of the whole dataset beside the
 `gen-NNNN/vectors/<index>.<method>.spkp`. After a restart, `GET` reads the file back into
 memory under the limits above, so a file that the pool cannot hold answers `503` or `507`.
 The file is used only while the head is the commit it was computed at and the index has the
-same configuration. After a later commit a restarted server answers `404` until the next
+same configuration. The read ends with the request's cancellation and its timeout, which
+answers `408` and leaves the file for the next `GET`. After a later commit a restarted server answers `404` until the next
 `POST`. A file that is damaged or has a format version the server does not know is left in
 place and not used, and the next projection of the index by that method replaces it. A
 write that fails is logged, and the projection stays in memory. Branches, datasets in memory
@@ -9799,10 +9800,12 @@ from an unrestricted one in these points.
 * An index without a vector the caller reads answers the same `404` as a missing index.
 
 `GET /$/vector-projections/{ds}` lists the indexes a caller can project, with the `methods`
-open to it. The status route `/$/vector/{ds}` counts every vector, so it answers `403` to a
+open to it. An index configured with `"hnsw": false` has no neighbour graph, so its `methods`
+are `["pca"]`. The status route `/$/vector/{ds}` counts every vector, so it answers `403` to a
 restricted caller, who finds its indexes here. For that caller `limited` is `true`, `methods`
 is `["pca"]`, and the list leaves out every index without a vector the caller reads, whether
-the index is hidden, still being built or failed. The listing looks for the first such vector
+the index is hidden, still being built or failed. An ordinary literal under the predicate and
+a vector of another dimension are no vectors of the index. The listing looks for the first such vector
 of each index, so an index whose vectors are all hidden is read through once per request,
 within the server's query timeout.
 
