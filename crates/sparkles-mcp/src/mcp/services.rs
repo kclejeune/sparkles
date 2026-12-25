@@ -351,7 +351,7 @@ impl Tools<'_> {
                     }
                     if !st
                         .settings
-                        .write_query_reasoning(&ds, a.setting)
+                        .write_query_reasoning(&self.server.state, &ds, a.setting, &p.id())
                         .map_err(error)?
                     {
                         return Err(ToolError::new(

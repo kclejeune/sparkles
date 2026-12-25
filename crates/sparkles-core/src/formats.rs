@@ -1087,6 +1087,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("assistant.json", 1),
     ds("memory.json", 5),
     ds("ingest.json", 1),
+    // the first line, whose format is that of the lines after it
+    ds("settings-log.jsonl", 1),
     ds("asks.json", 3),
     ds("query-suggestions.json", 1),
     ds("maintenance.json", 1),

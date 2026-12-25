@@ -214,6 +214,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // layered dataset settings (C19 §6)
     ("/$/settings", &["GET"]),
     ("/$/settings/{ds}", &["GET"]),
+    ("/$/settings/{ds}/history", &["GET"]),
     (
         "/$/settings/{ds}/{kind}",
         &["GET", "PUT", "PATCH", "DELETE"],
@@ -635,6 +636,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // the settings file and the model configuration are the operator's
         "/$/settings" => Server(ServerPerm::ServerAdmin),
         "/$/settings/{ds}" => Dataset(Read),
+        // who changed what, evidence settings included
+        "/$/settings/{ds}/history" => Dataset(Admin),
         "/$/settings/{ds}/{kind}"
             if get
                 && !uri.path().rsplit('/').next().is_some_and(|kind| {

@@ -3854,6 +3854,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/settings/{ds}/history": {
+        parameters: EmptyParameters;
+        /**
+         * List the settings changes
+         * @description The recorded changes of the dataset's runtime layers, newest first, each with its time, its author and the old and new value of every field it changed. Values named as secrets are redacted. The newest 1,000 changes are kept. Changes made through the settings file are not listed. Needs `admin` on the whole dataset.
+         */
+        get: operations["getSettingsHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/settings/{ds}/{kind}": {
         parameters: EmptyParameters;
         /**
@@ -15334,6 +15349,35 @@ export interface components {
             diskEntries: number;
             setting: components["schemas"]["ServiceCacheSetting"];
             ttlSeconds: number;
+        };
+        /** @description The recorded changes of a dataset's runtime settings, newest first. */
+        SettingsHistory: {
+            /** @description The lines of the log that could not be read. */
+            damaged: number;
+            dataset: string;
+            entries: {
+                /** @description The caller that made the change. */
+                author: string;
+                changes: {
+                    /** @description The field, as `DELETE` takes it in `field`. */
+                    key: string;
+                    /** @description The value after the change, absent when the layer no longer sets the field. */
+                    new?: unknown;
+                    /** @description The value before the change, absent when the layer did not set the field. */
+                    old?: unknown;
+                    /** @description A value was left out for its size. */
+                    omitted?: boolean;
+                }[];
+                kind: string;
+                /** @enum {string} */
+                layer: "runtime";
+                /** @description The fields changed beyond the 256 that one entry lists. */
+                moreChanges?: number;
+                /** @description RFC 3339. */
+                time: string;
+            }[];
+            /** @description Older changes are left out by `limit`. */
+            truncated: boolean;
         };
         /** @description One settings kind of a dataset with its layers and sources. */
         SettingsKind: {
@@ -31568,6 +31612,39 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getSettingsHistory: {
+        parameters: {
+            query?: {
+                /** @description Only the changes of this settings kind. */
+                kind?: string;
+                /** @description The most changes listed. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The changes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsHistory"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             default: components["responses"]["Error"];
         };
     };

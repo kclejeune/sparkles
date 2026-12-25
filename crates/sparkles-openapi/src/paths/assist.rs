@@ -679,6 +679,13 @@ pub(super) fn assist(p: &mut Paths) {
             .ok("The kinds.", "DatasetSettings")
             .errors(&[503]);
 
+        GET "/$/settings/{ds}/history" => "getSettingsHistory", "List the settings changes"
+            .doc("The recorded changes of the dataset's runtime layers, newest first, each with its time, its author and the old and new value of every field it changed. Values named as secrets are redacted. The newest 1,000 changes are kept. Changes made through the settings file are not listed. Needs `admin` on the whole dataset.")
+            .q_str("kind", "Only the changes of this settings kind.")
+            .query("limit", int_range(1, 1000).default_val(100), "The most changes listed.")
+            .ok("The changes.", "SettingsHistory")
+            .errors(&[400, 403, 404]);
+
         GET "/$/settings/{ds}/{kind}" => "getSettings", "Get a settings kind"
             .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
             .ok("The kind.", "SettingsKind")

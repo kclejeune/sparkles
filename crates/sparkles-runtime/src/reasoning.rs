@@ -262,7 +262,8 @@ pub fn configure_query(st: &AppState, spec: &str) -> anyhow::Result<()> {
         .validate()
         .with_context(|| format!("--query-reasoning {spec}"))?;
     anyhow::ensure!(
-        st.settings.write_query_reasoning(&ds, Some(setting))?,
+        st.settings
+            .write_query_reasoning(st, &ds, Some(setting), "serve --query-reasoning")?,
         "--query-reasoning: the settings file locks queryReasoning for /{name}"
     );
     Ok(())

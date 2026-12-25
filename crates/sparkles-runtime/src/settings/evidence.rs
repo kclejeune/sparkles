@@ -499,6 +499,7 @@ pub fn write_c19(
     ds: &Dataset,
     op: Op,
     if_match: Option<&str>,
+    author: &str,
 ) -> ApiResult<EvidenceState> {
     let main = main_of(ds);
     let ds = main.as_deref().unwrap_or(ds);
@@ -532,6 +533,7 @@ pub fn write_c19(
     let settings = parse_value(&resolved.effective)?;
     let declared_kind = has_declared(&declared, &ds.name);
     let layer = declared_kind.then(|| sparse_patch(resolved.runtime.clone()));
+    super::log::check(ds)?;
     let recorded = sparkles::evidence::configure_layered(
         &ds.dataset,
         &settings,
@@ -549,6 +551,7 @@ pub fn write_c19(
             Providers::Unchecked,
         );
     }
+    super::log::record(st, ds, NAME, &cur.runtime, &resolved.runtime, author);
     let drift = declared_kind && compute_drift(&resolved, &recorded)?;
     Ok(EvidenceState {
         resolved,

@@ -1164,6 +1164,24 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
         *"dataset": string(),
         *"kinds": map_of(sref("SettingsKind")),
     }};
+    put_obj! { put, "SettingsHistory", "The recorded changes of a dataset's runtime settings, newest first.", "settings" => {
+        *"dataset": string(),
+        *"entries": array(obj_schema! {
+            *"time": string() => "RFC 3339.",
+            *"author": string() => "The caller that made the change.",
+            *"layer": string_enum(&["runtime"]),
+            *"kind": string(),
+            *"changes": array(obj_schema! {
+                *"key": string() => "The field, as `DELETE` takes it in `field`.",
+                "old": any() => "The value before the change, absent when the layer did not set the field.",
+                "new": any() => "The value after the change, absent when the layer no longer sets the field.",
+                "omitted": boolean() => "A value was left out for its size.",
+            }),
+            "moreChanges": int() => "The fields changed beyond the 256 that one entry lists.",
+        }),
+        *"truncated": boolean() => "Older changes are left out by `limit`.",
+        *"damaged": int() => "The lines of the log that could not be read.",
+    }};
     let file_props = props! {
         "path": or_null(string()),
         "readAt": or_null(string()),

@@ -1152,3 +1152,161 @@ async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
     );
     assert!(ds.dataset.query_reasoning().is_none());
 }
+
+/// Item 52: each runtime change is recorded with its author, fields and values, newest
+/// first, across a restart, and an unchanged value records nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_changes_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    {
+        let st = state(&data, None);
+        st.create("slurp", DbType::Persistent).unwrap();
+        let app = crate::router(st);
+        let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+        assert_eq!((s, &v["entries"]), (StatusCode::OK, &json!([])), "{v}");
+        for (method, uri, body) in [
+            (
+                "PATCH",
+                "/$/settings/slurp/assistant",
+                json!({"historyDays": 7}),
+            ),
+            (
+                "PATCH",
+                "/$/settings/slurp/assistant",
+                json!({"historyDays": 7}),
+            ),
+            (
+                "PATCH",
+                "/$/settings/slurp/assistant",
+                json!({"historyDays": 9, "send": "rows"}),
+            ),
+            (
+                "PUT",
+                "/$/reason/slurp/query",
+                json!({"default": "demand", "profile": "rdfs-simple"}),
+            ),
+        ] {
+            let (s, v, _) = send(&app, req(method, uri, Some(body))).await;
+            assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        }
+        let (s, _, _) = send(
+            &app,
+            req(
+                "POST",
+                "/slurp/prefixes?prefix=ex&uri=http%3A%2F%2Fe%2F",
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // a refused change is not one
+        let (s, _, _) = send(
+            &app,
+            req(
+                "PATCH",
+                "/$/settings/slurp/assistant",
+                Some(json!({"send": "everything"})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let st = state(&data, None);
+    let app = crate::router(st.clone());
+    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    let entries = v["entries"].as_array().unwrap();
+    let kinds: Vec<_> = entries
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["prefixes", "queryReasoning", "assistant", "assistant"],
+        "{v}"
+    );
+    assert_eq!(
+        entries[0]["changes"],
+        json!([{"key": "ex", "new": "http://e/"}])
+    );
+    assert_eq!(
+        entries[2]["changes"],
+        json!([
+            {"key": "historyDays", "old": 7, "new": 9},
+            {"key": "send", "new": "rows"},
+        ])
+    );
+    assert_eq!(
+        entries[3]["changes"],
+        json!([{"key": "historyDays", "new": 7}])
+    );
+    for e in entries {
+        assert_eq!(e["layer"], "runtime");
+        assert!(e["author"].is_string() && e["time"].is_string(), "{e}");
+    }
+    let (_, v, _) = send(
+        &app,
+        req(
+            "GET",
+            "/$/settings/slurp/history?kind=assistant&limit=1",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(v["entries"], json!([entries[2]]));
+    assert_eq!(v["truncated"], true);
+    for bad in ["limit=0", "limit=1001", "kind=nope", "other=1"] {
+        let (s, _, _) = send(
+            &app,
+            req("GET", &format!("/$/settings/slurp/history?{bad}"), None),
+        )
+        .await;
+        assert!(s.is_client_error(), "{bad}: {s}");
+    }
+
+    // a log of a newer release is refused, and so is the change it would have to record
+    let ds = st.get("slurp").unwrap();
+    let file = ds.store.root().unwrap().join("settings-log.jsonl");
+    std::fs::write(&file, "{\"format\":2}\n").unwrap();
+    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    assert!(s.is_server_error(), "{s} {v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("newer release"),
+        "{v}"
+    );
+    let (s, v, _) = send(
+        &app,
+        req(
+            "PATCH",
+            "/$/settings/slurp/assistant",
+            Some(json!({"historyDays": 1})),
+        ),
+    )
+    .await;
+    assert!(!s.is_success(), "{v}");
+    let (_, v, _) = send(&app, req("GET", "/$/settings/slurp/assistant", None)).await;
+    assert_eq!(v["effective"]["historyDays"], 9);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"format\":2}\n");
+}
+
+/// An in-memory dataset keeps its settings history in memory, and a new dataset under
+/// its name starts an empty one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_memory_dataset_has_a_settings_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path(), None);
+    st.create("m", DbType::Mem).unwrap();
+    let app = crate::router(st.clone());
+    let (s, v, _) = send(
+        &app,
+        req(
+            "PATCH",
+            "/$/settings/m/assistant",
+            Some(json!({"historyDays": 3})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v, _) = send(&app, req("GET", "/$/settings/m/history", None)).await;
+    assert_eq!(v["entries"][0]["changes"][0]["new"], 3, "{v}");
+}

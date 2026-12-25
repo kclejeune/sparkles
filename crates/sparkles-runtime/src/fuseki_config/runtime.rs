@@ -327,8 +327,8 @@ impl Prepared {
         !self.sources.is_empty() || self.reasoning.as_ref().is_some_and(|(r, _)| !r.demand_only)
     }
 
-    /// Write the settings of the new dataset that its creation does not take.
-    pub fn configure(&mut self, st: &AppState, ds: &Dataset) -> sparkles::Result<()> {
+    /// Write the settings of the new dataset that its creation does not take, for `author`.
+    pub fn configure(&mut self, st: &AppState, ds: &Dataset, author: &str) -> sparkles::Result<()> {
         if let Some(schema) = self.rdfs.take() {
             ds.dataset
                 .reasoning()
@@ -340,7 +340,7 @@ impl Prepared {
         }
         #[cfg(feature = "reasoning")]
         if let Some((r, rules)) = &self.reasoning
-            && !super::set_query_default(st, ds, r, rules.as_deref())?
+            && !super::set_query_default(st, ds, r, rules.as_deref(), author)?
         {
             return Err(Error::Conflict(format!(
                 "the settings file locks queryReasoning for /{}",
@@ -348,7 +348,7 @@ impl Prepared {
             )));
         }
         #[cfg(not(feature = "reasoning"))]
-        let _ = st;
+        let _ = (st, author);
         Ok(())
     }
 

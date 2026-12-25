@@ -33718,6 +33718,93 @@
         ],
         "type": "object"
       },
+      "SettingsHistory": {
+        "description": "The recorded changes of a dataset's runtime settings, newest first.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#settings"
+        },
+        "properties": {
+          "damaged": {
+            "description": "The lines of the log that could not be read.",
+            "type": "integer"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "properties": {
+                "author": {
+                  "description": "The caller that made the change.",
+                  "type": "string"
+                },
+                "changes": {
+                  "items": {
+                    "properties": {
+                      "key": {
+                        "description": "The field, as `DELETE` takes it in `field`.",
+                        "type": "string"
+                      },
+                      "new": {
+                        "description": "The value after the change, absent when the layer no longer sets the field."
+                      },
+                      "old": {
+                        "description": "The value before the change, absent when the layer did not set the field."
+                      },
+                      "omitted": {
+                        "description": "A value was left out for its size.",
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "layer": {
+                  "enum": [
+                    "runtime"
+                  ],
+                  "type": "string"
+                },
+                "moreChanges": {
+                  "description": "The fields changed beyond the 256 that one entry lists.",
+                  "type": "integer"
+                },
+                "time": {
+                  "description": "RFC 3339.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "time",
+                "author",
+                "layer",
+                "kind",
+                "changes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "Older changes are left out by `limit`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset",
+          "entries",
+          "truncated",
+          "damaged"
+        ],
+        "type": "object"
+      },
       "SettingsKind": {
         "description": "One settings kind of a dataset with its layers and sources.",
         "externalDocs": {
@@ -73422,6 +73509,71 @@
           "Datasets"
         ],
         "x-sparkles-permission": "read"
+      }
+    },
+    "/$/settings/{ds}/history": {
+      "get": {
+        "description": "The recorded changes of the dataset's runtime layers, newest first, each with its time, its author and the old and new value of every field it changed. Values named as secrets are redacted. The newest 1,000 changes are kept. Changes made through the settings file are not listed. Needs `admin` on the whole dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#settings"
+        },
+        "operationId": "getSettingsHistory",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Only the changes of this settings kind.",
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most changes listed.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsHistory"
+                }
+              }
+            },
+            "description": "The changes."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the settings changes",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
       }
     },
     "/$/settings/{ds}/{kind}": {

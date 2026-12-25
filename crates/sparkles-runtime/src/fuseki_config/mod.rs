@@ -419,6 +419,7 @@ fn set_query_default(
     ds: &crate::state::Dataset,
     r: &convert::Reasoning,
     rules: Option<&str>,
+    author: &str,
 ) -> sparkles::Result<bool> {
     let current = ds.dataset.query_reasoning();
     let Some(mode) = r.query_default else {
@@ -430,7 +431,9 @@ fn set_query_default(
     let mut setting = current.unwrap_or_default();
     setting.default = Some(mode.to_string());
     query_profile(&mut setting, r, rules);
-    let written = st.settings.write_query_reasoning(ds, Some(setting))?;
+    let written = st
+        .settings
+        .write_query_reasoning(st, ds, Some(setting), author)?;
     if written {
         tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{} answers queries with reasoning={mode}", ds.name);
     }
@@ -549,7 +552,7 @@ pub fn start(
             .map(|p| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display())))
             .transpose()?;
         anyhow::ensure!(
-            set_query_default(st, &ds, r, rules.as_deref())
+            set_query_default(st, &ds, r, rules.as_deref(), "serve --fuseki-config")
                 .with_context(|| format!("--fuseki-config: the query-time reasoning of /{name}"))?,
             "--fuseki-config: the settings file locks queryReasoning for /{name}"
         );

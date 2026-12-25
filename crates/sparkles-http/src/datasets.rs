@@ -474,7 +474,7 @@ async fn create_dataset_inner(
                 #[cfg(not(feature = "text"))]
                 let _ = text;
                 if let Some(d) = &mut description {
-                    d.configure(&st2, &ds)?;
+                    d.configure(&st2, &ds, actor.principal())?;
                 }
                 Ok(())
             })();
@@ -1002,12 +1002,14 @@ pub(super) async fn prefixes(State(st): St, Path(name): Path<String>) -> ApiResu
 pub(super) async fn dataset_prefixes(
     State(st): St,
     Path(name): Path<String>,
+    principal: Option<Extension<Principal>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
+    let author = sparkles_runtime::settings::http::who(principal);
     let mut params = Params::from_query(&uri);
     match content_type(&headers).as_str() {
         "application/x-www-form-urlencoded" => params.extend_form(&body),
@@ -1058,6 +1060,7 @@ pub(super) async fn dataset_prefixes(
                 st.clone(),
                 ds.clone(),
                 FusekiWrite::Set(p.clone(), u.clone()),
+                author,
             )
             .await?;
             Ok(Json(json!({ "prefix": p, "uri": u })).into_response())
@@ -1065,7 +1068,14 @@ pub(super) async fn dataset_prefixes(
         Method::DELETE => {
             let p = prefix.ok_or_else(|| missing("prefix"))?;
             use sparkles_runtime::settings::prefixes::{FusekiWrite, fuseki_write};
-            if fuseki_write(st.clone(), ds.clone(), FusekiWrite::Remove(p.clone())).await? {
+            if fuseki_write(
+                st.clone(),
+                ds.clone(),
+                FusekiWrite::Remove(p.clone()),
+                author,
+            )
+            .await?
+            {
                 Ok(StatusCode::NO_CONTENT.into_response())
             } else {
                 Err(err(StatusCode::NOT_FOUND, format!("no prefix '{p}'")))

@@ -839,6 +839,7 @@ async fn install(
             &crate::settings::prefixes::PREFIXES,
             crate::settings::http::Write::Patch(bytes.into()),
             &h,
+            p.id(),
         )
         .await
         {

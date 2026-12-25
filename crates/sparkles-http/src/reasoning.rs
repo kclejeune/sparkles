@@ -411,9 +411,13 @@ fn write_query_setting(
     st: &AppState,
     ds: &Dataset,
     setting: Option<sparkles::reasoning::QuerySetting>,
+    p: &Principal,
 ) -> ApiResult<()> {
     use sparkles_runtime::settings::{QUERY_REASONING, http::locked_error_of};
-    if !st.settings.write_query_reasoning(ds, setting)? {
+    if !st
+        .settings
+        .write_query_reasoning(st, ds, setting, &p.id())?
+    {
         return Err(locked_error_of(
             QUERY_REASONING,
             &[String::new()],
@@ -444,7 +448,7 @@ pub(super) async fn reason_query_set(
         .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-setting", e.to_string()))?;
     let st2 = st.clone();
     blocking(move || {
-        write_query_setting(&st2, &ds, Some(setting))?;
+        write_query_setting(&st2, &ds, Some(setting), &p)?;
         Ok(Json(query_setting_json(Some(&*st2), &ds, &p)))
     })
     .await
@@ -474,7 +478,7 @@ pub(super) async fn reason_query_clear(
     }
     let ds = dataset(&st, &name)?;
     blocking(move || {
-        write_query_setting(&st, &ds, None)?;
+        write_query_setting(&st, &ds, None, &p)?;
         Ok(Json(query_setting_json(None, &ds, &p)))
     })
     .await

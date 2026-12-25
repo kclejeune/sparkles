@@ -324,6 +324,7 @@ pub async fn fuseki_write(
     st: Arc<AppState>,
     ds: Arc<Dataset>,
     w: FusekiWrite,
+    author: String,
 ) -> crate::http::ApiResult<bool> {
     use super::http::{Write, write};
     let declared = st.settings.declared();
@@ -355,6 +356,7 @@ pub async fn fuseki_write(
                     &PREFIXES,
                     Write::Delete(Some(field)),
                     &Default::default(),
+                    author,
                 )
                 .await?;
                 return Ok(true);
@@ -370,6 +372,7 @@ pub async fn fuseki_write(
         &PREFIXES,
         Write::Patch(bytes.into()),
         &Default::default(),
+        author,
     )
     .await?;
     Ok(true)

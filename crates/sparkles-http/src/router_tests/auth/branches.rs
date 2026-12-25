@@ -979,6 +979,63 @@ async fn index_settings_require_whole_dataset_admin() {
     assert_eq!(r.json()["effective"]["patterns"], false);
 }
 
+/// Item 52: the settings history names authors and covers every kind, so a reader and an
+/// administrator of some branches or graphs are refused.
+#[tokio::test]
+async fn settings_history_requires_whole_dataset_admin() {
+    use axum::Extension;
+    use sparkles_runtime::auth::{Access, Grants, Kind, Level, Principal, Restricted, Scheme};
+
+    let s = build(Fixture::default());
+    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let app = |grants: Grants| {
+        let p = Principal::new(Kind::User, "test", Scheme::Basic, Access::of(grants));
+        sparkles_runtime::settings::http::routes()
+            .with_state(s.state.clone())
+            .layer(Extension(p))
+    };
+    let on = |level| Grants {
+        datasets: vec![("br".into(), level)],
+        ..Default::default()
+    };
+    let limited = |branches, graphs| Grants {
+        restricted: vec![Restricted {
+            dataset: "br".into(),
+            level: Level::Admin,
+            branches,
+            graphs,
+            endpoints: None,
+            lifts: vec![],
+            server_models: false,
+            views: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let headers = [("content-type", "application/json")];
+    let admin = app(on(Level::Admin));
+    let r = call(
+        &admin,
+        "PATCH",
+        "/$/settings/br/assistant",
+        &headers,
+        r#"{"historyDays":3}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(&admin, "GET", "/$/settings/br/history", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["entries"][0]["author"], "user:test");
+    for grants in [
+        on(Level::Read),
+        on(Level::Write),
+        limited(Some(vec!["work".into()]), None),
+        limited(None, Some(vec!["http://example.org/allowed".into()])),
+    ] {
+        let r = call(&app(grants), "GET", "/$/settings/br/history", &[], "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+}
+
 /// C31 (item 1136): a protected branch that requires a gate suite refuses a failing
 /// merge with each failed check, only an administrator requires suites or overrides the
 /// gate, the override is bound to both heads, and the run record keeps who overrode.

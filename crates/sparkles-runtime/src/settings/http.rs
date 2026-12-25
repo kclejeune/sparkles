@@ -5,6 +5,8 @@
 //! - `GET /$/settings/{ds}` answers every kind of a dataset, and
 //!   `GET /$/settings/{ds}/{kind}` one kind with its layers, sources and locks and an
 //!   `ETag` of its runtime layer (`read`).
+//! - `GET /$/settings/{ds}/history` lists the recorded changes of the runtime layers
+//!   (`admin`), newest first ([`super::log`]).
 //! - `PATCH`, `PUT` and `DELETE /$/settings/{ds}/{kind}` change the runtime layer
 //!   (`admin`). They take `If-Match`, and writes to one kind of one dataset are
 //!   serialized.
@@ -40,6 +42,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/$/settings", get(status))
         .route("/$/settings/{ds}", get(get_all))
+        .route("/$/settings/{ds}/history", get(get_history))
         .route(
             "/$/settings/{ds}/{kind}",
             get(get_kind)
@@ -299,13 +302,14 @@ fn kind_of(name: &str) -> ApiResult<&'static Kind> {
 
 /// Apply `w` to the runtime layer of `kind` for `ds` (§6): check `If-Match`, the locks
 /// and the effective object after the change, then store the layer. The answer is the
-/// kind after the change.
+/// kind after the change. `author` is who makes it, for the settings history.
 pub async fn write(
     st: Arc<AppState>,
     ds: Arc<Dataset>,
     kind: &'static Kind,
     w: Write,
     headers: &HeaderMap,
+    author: String,
 ) -> ApiResult<Resolved> {
     refuse_read_only(&st)?;
     let if_match = if_match(headers);
@@ -361,12 +365,14 @@ pub async fn write(
         }
         if r.runtime != cur.runtime {
             let owner_dataset = owner_dataset.as_deref().unwrap_or(&ds);
+            super::log::check(owner_dataset)?;
             store_runtime(&st, owner_dataset, kind, &r.runtime).map_err(|e| {
                 match e.downcast_ref::<sparkles::Error>() {
                     Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
                     _ => internal(e),
                 }
             })?;
+            super::log::record(&st, owner_dataset, kind.name, &cur.runtime, &r.runtime, &author);
         }
         Ok(r)
     })
@@ -480,13 +486,14 @@ async fn write_kind(
         refuse_read_only(&st)?;
         let if_match = if_match(headers);
         let op = op_of(w, kind)?;
+        let author = principal.id();
         return blocking(move || {
-            let state = super::evidence::write_c19(&st, &ds, op, if_match.as_deref())?;
+            let state = super::evidence::write_c19(&st, &ds, op, if_match.as_deref(), &author)?;
             evidence_response(state, &ds.name)
         })
         .await;
     }
-    let r = write(st, ds.clone(), kind, w, headers).await?;
+    let r = write(st, ds.clone(), kind, w, headers, principal.id()).await?;
     Ok(with_etag(&r, &ds.name))
 }
 
@@ -565,6 +572,73 @@ async fn get_kind(
             super::index::current_codec(kind, &ds),
         );
         Ok(with_etag(&r, &ds.name))
+    })
+    .await
+}
+
+/// The changes `GET /$/settings/{ds}/history` lists without `limit`.
+const HISTORY_LIMIT: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryParams {
+    /// only the changes of this kind
+    kind: Option<String>,
+    limit: Option<usize>,
+    /// `?branch=` is read by the branch layer
+    #[allow(dead_code)]
+    branch: Option<String>,
+}
+
+/// `GET /$/settings/{ds}/history`: the recorded changes, newest first. They name the
+/// authors and cover every kind, so they are for an administrator of the whole dataset.
+async fn get_history(
+    State(st): St,
+    Path(name): Path<String>,
+    p: Option<Extension<Principal>>,
+    Query(q): Query<HistoryParams>,
+) -> ApiResult<Json<Value>> {
+    let ds = dataset(&st, &name)?;
+    if p.is_some_and(|Extension(p)| !p.admin_everywhere(&ds.name)) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "the settings history requires admin on the whole dataset",
+        ));
+    }
+    if let Some(k) = &q.kind
+        && k != super::QUERY_REASONING
+    {
+        kind_of(k)?;
+    }
+    let max = super::log::MAX_ENTRIES;
+    let limit = q.limit.unwrap_or(HISTORY_LIMIT);
+    if limit == 0 || limit > max {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("limit must be between 1 and {max}"),
+        ));
+    }
+    blocking(move || {
+        let log =
+            super::log::read(&st, &ds).map_err(|e| match e.downcast::<sparkles::Error>() {
+                Ok(e) => e.into(),
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+            })?;
+        let mut entries: Vec<_> = log
+            .entries
+            .into_iter()
+            .rev()
+            .filter(|e| q.kind.as_ref().is_none_or(|k| *k == e.kind))
+            .take(limit + 1)
+            .collect();
+        let truncated = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(Json(json!({
+            "dataset": ds.main().map_or_else(|| ds.name.clone(), |m| m.name.clone()),
+            "entries": entries,
+            "truncated": truncated,
+            "damaged": log.damaged,
+        })))
     })
     .await
 }

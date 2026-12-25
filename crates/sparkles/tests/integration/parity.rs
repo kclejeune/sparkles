@@ -1400,6 +1400,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getSettingsStatus", Process),
         server_only!("getDatasetSettings", Process),
         server_only!("getSettings", Process),
+        server_only!("getSettingsHistory", Process),
         server_only!("patchSettings", Process),
         server_only!("putSettings", Process),
         server_only!("resetSettings", Process),

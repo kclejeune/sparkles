@@ -23,6 +23,7 @@ pub mod forms;
 pub mod gate;
 pub mod http;
 pub mod index;
+pub mod log;
 pub mod merge;
 pub mod paths;
 pub mod prefixes;
@@ -968,6 +969,9 @@ impl TapWarnings for Value {
 /// A dataset (`None` for a server-wide kind) and a kind.
 type LockKey = (Option<String>, &'static str);
 
+/// The lock of a dataset's settings history, in the place of a kind.
+const LOG_LOCK: &str = "settings-log";
+
 #[derive(Default)]
 struct FileStatus {
     read_at: Option<String>,
@@ -1053,10 +1057,14 @@ impl Settings {
 
     /// Return false only when a lock refuses a policy change. An identical
     /// locked policy is a successful no-op, even across a restart (C19 §4.1).
+    ///
+    /// `author` is who changes it, for the dataset's settings history ([`log`]).
     pub fn write_query_reasoning(
         &self,
+        st: &AppState,
         ds: &Dataset,
         setting: Option<sparkles::reasoning::QuerySetting>,
+        author: &str,
     ) -> sparkles::Result<bool> {
         use sparkles::reasoning::QuerySetting;
         // A reload cannot install a lock between this check and the write.
@@ -1077,7 +1085,19 @@ impl Settings {
                 .map(QuerySetting::without_format)
                 == setting.map(QuerySetting::without_format));
         }
+        log::check(ds)?;
+        // Two changes at once must each record what it replaced.
+        let lock = self.lock_of(Some(ds.name.clone()), QUERY_REASONING);
+        let _write = lock.lock();
+        let layer = |s: Option<QuerySetting>| {
+            s.map(QuerySetting::without_format)
+                .and_then(|s| serde_json::to_value(s).ok())
+                .unwrap_or_else(|| json!({}))
+        };
+        let old = layer(ds.dataset.query_reasoning());
         ds.dataset.set_query_reasoning(setting)?;
+        let new = layer(ds.dataset.query_reasoning());
+        log::record(st, ds, QUERY_REASONING, &old, &new, author);
         Ok(true)
     }
 
@@ -1154,11 +1174,11 @@ impl Settings {
     /// server-wide kind.
     pub fn write_lock(&self, dataset: &str, kind: &'static Kind) -> Arc<Mutex<()>> {
         let scope = (kind.scope == Scope::Dataset).then(|| dataset.to_string());
-        self.locks
-            .lock()
-            .entry((scope, kind.name))
-            .or_default()
-            .clone()
+        self.lock_of(scope, kind.name)
+    }
+
+    fn lock_of(&self, scope: Option<String>, name: &'static str) -> Arc<Mutex<()>> {
+        self.locks.lock().entry((scope, name)).or_default().clone()
     }
 
     /// `GET /$/settings`.
