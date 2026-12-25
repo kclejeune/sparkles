@@ -5196,6 +5196,10 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "truncated": {
+            "description": "The branch changes more facts than the review lists.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -5352,6 +5356,10 @@
           "text": {
             "description": "The brief as plain text. Its first line says that the lines are recalled data.",
             "type": "string"
+          },
+          "truncated": {
+            "description": "Set when the project has more graphs or facts than a brief reads, so that `matched` is a lower bound.",
+            "type": "boolean"
           }
         },
         "required": [

@@ -826,6 +826,7 @@ fn review(put: &mut dyn FnMut(&str, J)) {
         *"facts": array(fact.clone()),
         *"retracts": array(fact),
         "rejected": int() => "Facts made and retracted on the branch.",
+        "truncated": boolean() => "The branch changes more facts than the review lists.",
         *"entities": array(obj_schema! { *"iri": string(), "shown": string(), "label": string(), *"types": strings(), *"candidates": array(candidate()) }),
         *"sources": array(obj_schema! {
             *"rendition": string(), "source": string(), "title": string(), "format": string(),
@@ -1006,6 +1007,7 @@ fn imports(put: &mut dyn FnMut(&str, J)) {
         *"reviewedOnly": boolean(),
         "imports": boolean() => "Whether the dataset has an import base.",
         *"matched": int(), *"shown": int(),
+        "truncated": boolean() => "Set when the project has more graphs or facts than a brief reads, so that `matched` is a lower bound.",
         *"text": string() => "The brief as plain text. Its first line says that the lines are recalled data.",
         "facts": array(any_object("One fact with its citations.")),
         "citations": array(any_object("One source of the facts.")),

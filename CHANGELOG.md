@@ -896,6 +896,22 @@
   a join now also bounds the rows it holds of its larger input, so a long search needs
   less memory.
 
+### Agent memory reads
+
+- **Limits that hid facts.** The review inbox, consolidation, retention and the count of
+  open items select agent graphs in the query, so reviewed graphs no longer use up their
+  graph limit. `list_sources` applies `needsExtraction` and the brief its project before
+  their limits. The scans, the review of a branch and the brief report a cut read as
+  `truncated`, and retention keeps a graph whose facts it could not read in full.
+- **Writes from a cut plan.** `mode: "replace"` with more than 10,000 old values,
+  `retractStale` with more citations than it reads and a relink of more than 10,000
+  triples are refused with `422` (`too-many-values`, `too-many-citations` and
+  `too-many-triples`) instead of changing a part.
+- **Blank nodes and triple terms.** `recall`, the inbox and the review of a branch look up
+  every fact they return, including those with a blank node or a triple term, by its
+  stored terms. Relinking, `retractStale` and re-anchoring write the stored blank node
+  instead of failing or minting another one.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an
