@@ -20,7 +20,8 @@ pub const MAX_NESTING: usize = 256;
 
 /// The deepest algebra the parser builds: the nesting of brackets plus, at each level, one
 /// level per operator of an expression chain (`||`, `&&`, `+`, `-`, `*`, `/`), per step or
-/// operator of a property path, and per element of a group graph pattern (a nested group,
+/// operator of a property path, per step for each further object of a property path, and
+/// per element of a group graph pattern (a nested group,
 /// OPTIONAL, MINUS, UNION, FILTER, BIND, VALUES, a triple with a property path) and per
 /// IRI after `DESCRIBE`.
 pub const MAX_DEPTH: usize = 1024;
@@ -78,6 +79,37 @@ struct Level {
     data: bool,
     /// the index of the group (`Top` or `Brace`) whose chain this level's triples join
     group: usize,
+    /// where the scan is in the level's triples
+    place: Place,
+    /// parentheses in the predicate of a triple: a path and not an expression, a list of
+    /// arguments or a collection
+    in_path: bool,
+    /// the predicate being read, or the part of it inside these parentheses
+    predicate: Predicate,
+}
+
+/// Where the scan is in the triples of a level. It tells the operators of a predicate from
+/// those of an expression, and a path in parentheses from a collection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// outside a triple: at the top, in an expression, or after a keyword up to the
+    /// brackets that end its clause
+    Other,
+    Subject,
+    /// before an element of a predicate
+    Path,
+    /// after an element of a predicate, which may go on
+    Predicate,
+    Object,
+}
+
+/// What a predicate has held so far.
+#[derive(Clone, Copy, Default)]
+struct Predicate {
+    /// something that a triple pattern cannot express, so the parser makes path patterns
+    path: bool,
+    /// the `/` and `^` between its steps
+    steps: usize,
 }
 
 struct Scanner<'a> {
@@ -119,6 +151,9 @@ impl<'a> Scanner<'a> {
                 inner: 0,
                 data: false,
                 group: 0,
+                place: Place::Other,
+                in_path: false,
+                predicate: Predicate::default(),
             }],
             nesting: 0,
             open_depth: 0,
@@ -166,6 +201,7 @@ impl<'a> Scanner<'a> {
             b'"' | b'\'' => {
                 self.string(c);
                 self.operand();
+                self.term();
             }
             b'<' if self.starts_with(b"<<(") => self.open(Kind::Triples, 3)?,
             b'<' if self.starts_with(b"<<") => self.open(Kind::Triples, 2)?,
@@ -173,6 +209,7 @@ impl<'a> Scanner<'a> {
                 Some(end) => {
                     self.i = end;
                     self.callee();
+                    self.term();
                     self.describe_item()?;
                 }
                 None => {
@@ -197,7 +234,10 @@ impl<'a> Scanner<'a> {
             b'|' if self.starts_with(b"|}") => self.close(2)?,
             b'|' if self.starts_with(b"||") => self.operator(2, true, false)?,
             // an alternative in a property path
-            b'|' => self.operator(1, true, true)?,
+            b'|' => {
+                self.path_operator(Place::Path);
+                self.operator(1, true, true)?;
+            }
             b'&' if self.starts_with(b"&&") => self.operator(2, true, false)?,
             b'!' if self.starts_with(b"!=") => {
                 self.i += 2;
@@ -205,23 +245,31 @@ impl<'a> Scanner<'a> {
             }
             b'!' if self.top().kind == Kind::Paren => {
                 // `!e`: the parser recurses once per `!`, around the operand
+                self.path_operator(Place::Path);
                 self.i += 1;
                 self.bangs += 1;
                 self.check_nesting(self.nesting + self.bangs)?;
                 self.check_depth(self.open_depth + self.bangs)?;
             }
             // a negated property set, in a path
-            b'!' => self.operator(1, false, true)?,
+            b'!' => {
+                self.path_operator(Place::Path);
+                self.operator(1, false, true)?;
+            }
             b'^' if self.starts_with(b"^^") => {
                 self.i += 2;
                 self.operand();
             }
             // an inverse path, whose steps the parser nests inside parentheses too (a lone
             // `^` cannot be an operator of an expression)
-            b'^' => self.operator(1, true, true)?,
+            b'^' => self.step()?,
             // in an expression an operator (a sign too: `?a -1` is a subtraction); in a
             // triple a step or modifier of a property path
-            b'+' | b'*' | b'/' => self.operator(1, true, true)?,
+            b'/' => self.step()?,
+            b'+' | b'*' => {
+                self.path_operator(Place::Predicate);
+                self.operator(1, true, true)?;
+            }
             b'-' => self.operator(1, true, false)?,
             b'?' | b'$' if self.is_name_char(self.at(self.i + 1)) => {
                 self.i += 1;
@@ -231,10 +279,14 @@ impl<'a> Scanner<'a> {
                 // a variable between VALUES and its `{`
                 let values_at = self.values_at;
                 self.operand();
+                self.term();
                 self.values_at = values_at;
             }
             // the `?` modifier of a property path
-            b'?' => self.operator(1, false, true)?,
+            b'?' => {
+                self.path_operator(Place::Predicate);
+                self.operator(1, false, true)?;
+            }
             b'@' => {
                 self.i += 1;
                 while self.at(self.i).is_ascii_alphanumeric() || self.at(self.i) == b'-' {
@@ -245,10 +297,12 @@ impl<'a> Scanner<'a> {
             b'0'..=b'9' => {
                 self.number();
                 self.operand();
+                self.term();
             }
             b'.' if self.at(self.i + 1).is_ascii_digit() => {
                 self.number();
                 self.operand();
+                self.term();
             }
             b'_' if self.at(self.i + 1) == b':' => {
                 self.i += 2;
@@ -258,6 +312,7 @@ impl<'a> Scanner<'a> {
                 }
                 self.trailing_dots();
                 self.operand();
+                self.term();
             }
             b':' | b'_' => self.name()?,
             c if c.is_ascii_alphabetic() || c >= 0x80 => self.name()?,
@@ -267,8 +322,23 @@ impl<'a> Scanner<'a> {
                 self.operand();
                 self.end_operation()?;
             }
+            b',' => {
+                self.i += 1;
+                self.operand();
+                self.object()?;
+            }
+            b'.' => {
+                self.i += 1;
+                self.operand();
+                self.go_to(Place::Subject);
+            }
+            b';' => {
+                self.i += 1;
+                self.operand();
+                self.go_to(Place::Path);
+            }
             _ => {
-                // `,`, `.`, `;`, `=`, `~`, `$`, `\` and characters no token starts with
+                // `=`, `~`, `$`, `\` and characters no token starts with
                 self.i += 1;
                 self.operand();
             }
@@ -297,6 +367,7 @@ impl<'a> Scanner<'a> {
             self.callee();
             let text = self.text;
             let word = &text[start..j];
+            self.word(word);
             if word.eq_ignore_ascii_case("DATA") {
                 self.data_next = true;
             } else if word.eq_ignore_ascii_case("VALUES") {
@@ -322,7 +393,100 @@ impl<'a> Scanner<'a> {
         }
         self.trailing_dots();
         self.callee();
+        self.term();
         self.describe_item()
+    }
+
+    /// The innermost level, if it holds triples or is a part of a predicate.
+    fn triples(&mut self) -> Option<&mut Level> {
+        let top = self.levels.last_mut().expect("the top level is never closed");
+        let holds = match top.kind {
+            Kind::Top => false,
+            Kind::Brace | Kind::Triples => !top.data,
+            Kind::Paren => top.in_path,
+        };
+        holds.then_some(top)
+    }
+
+    /// The start of a triple, of the next predicate of a subject or of a clause.
+    fn go_to(&mut self, place: Place) {
+        if let Some(top) = self.triples() {
+            top.place = place;
+            top.predicate = Predicate::default();
+        }
+    }
+
+    /// A term, or brackets that are one: a subject, an element of a predicate or an object.
+    fn term(&mut self) {
+        if let Some(top) = self.triples() {
+            top.place = match top.place {
+                Place::Subject => Place::Path,
+                Place::Path => Place::Predicate,
+                Place::Predicate => Place::Object,
+                place => place,
+            };
+        }
+    }
+
+    /// A word that is not a prefixed name.
+    fn word(&mut self, word: &str) {
+        let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+        if word == "a" || is(&["true", "false"]) {
+            self.term();
+        } else if is(&["DISTINCT", "MULTI", "SHORTEST"])
+            && self.triples().is_some_and(|top| top.place == Place::Path)
+        {
+            // ARQ's `distinct(path)`, whose parentheses are the element
+            self.path_operator(Place::Path);
+        } else {
+            self.go_to(Place::Other);
+        }
+    }
+
+    /// An operator that makes a predicate a path, which goes on at `next`.
+    fn path_operator(&mut self, next: Place) {
+        let in_predicate = |top: &&mut Level| matches!(top.place, Place::Path | Place::Predicate);
+        if let Some(top) = self.triples().filter(in_predicate) {
+            top.place = next;
+            top.predicate.path = true;
+        }
+    }
+
+    /// `/` or `^`. Between two elements of a predicate it is a step, and each step is a
+    /// pattern of its own, in parentheses too, so it joins the chain of the group.
+    fn step(&mut self) -> Result<(), TooDeep> {
+        let after_element = |top: &&mut Level| top.place == Place::Predicate;
+        if let Some(top) = self.triples().filter(after_element) {
+            top.place = Place::Path;
+            top.predicate.steps += 1;
+            if top.kind == Kind::Paren {
+                let group = top.group;
+                self.i += 1;
+                self.operand();
+                return self.lengthen(group, 1);
+            }
+        }
+        self.operator(1, true, true)
+    }
+
+    /// A `,`: the parser repeats the predicate for the object that follows. A path makes up
+    /// to one pattern per step, each an element of the group's chain, while the triples of
+    /// a plain predicate stay in one basic graph pattern.
+    fn object(&mut self) -> Result<(), TooDeep> {
+        match self.triples() {
+            Some(top) if top.kind != Kind::Paren && top.predicate.path => {
+                let (group, patterns) = (top.group, 1 + top.predicate.steps);
+                self.lengthen(group, patterns)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Add `elements` to the chain of the level at `owner`.
+    fn lengthen(&mut self, owner: usize, elements: usize) -> Result<(), TooDeep> {
+        self.levels[owner].chain += elements;
+        self.open_depth += elements;
+        self.check_depth(self.open_depth)
     }
 
     /// An IRI after `DESCRIBE`: the parser joins one `Extend` per IRI, so each is an
@@ -455,7 +619,7 @@ impl<'a> Scanner<'a> {
                 offset: self.i,
                 message: format!(
                     "nested deeper than {} levels, counting each operator of an expression, \
-                     step of a property path, element of a group and IRI after DESCRIBE as a level",
+                     step or object of a property path, element of a group and IRI after DESCRIBE as a level",
                     self.max_depth
                 ),
             });
@@ -501,9 +665,7 @@ impl<'a> Scanner<'a> {
             _ if path => top.group,
             _ => return Ok(()),
         };
-        self.levels[owner].chain += 1;
-        self.open_depth += 1;
-        self.check_depth(self.open_depth)
+        self.lengthen(owner, 1)
     }
 
     fn open(&mut self, kind: Kind, len: usize) -> Result<(), TooDeep> {
@@ -524,6 +686,16 @@ impl<'a> Scanner<'a> {
             at
         } else {
             parent.group
+        };
+        let in_path = kind == Kind::Paren && parent.place == Place::Path && !parent.data;
+        let place = match kind {
+            Kind::Top => Place::Other,
+            Kind::Brace => Place::Subject,
+            Kind::Paren if in_path => Place::Path,
+            Kind::Paren => Place::Other,
+            // `<<` and `<<(` start with a subject, `[` and `{|` with a predicate
+            Kind::Triples if self.b[self.i] == b'<' => Place::Subject,
+            Kind::Triples => Place::Path,
         };
         if element {
             let owner = parent.group;
@@ -547,6 +719,9 @@ impl<'a> Scanner<'a> {
             inner: 0,
             data,
             group,
+            place,
+            in_path,
+            predicate: Predicate::default(),
         });
         self.i += len;
         Ok(())
@@ -571,6 +746,17 @@ impl<'a> Scanner<'a> {
         self.check_depth(self.open_depth + depth)?;
         let parent = self.levels.last_mut().expect("the top level is never closed");
         parent.inner = parent.inner.max(depth);
+        if level.in_path {
+            parent.predicate.path |= level.predicate.path;
+            parent.predicate.steps += level.predicate.steps;
+        }
+        match (level.kind, parent.place) {
+            // the range of ARQ's `path{n,m}`
+            (Kind::Brace, Place::Predicate) => self.path_operator(Place::Predicate),
+            // a group, or the arguments of a FILTER, a BIND or another clause
+            (Kind::Brace, _) | (Kind::Paren, Place::Other) => self.go_to(Place::Subject),
+            _ => self.term(),
+        }
         Ok(())
     }
 

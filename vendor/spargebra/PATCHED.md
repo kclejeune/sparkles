@@ -150,7 +150,10 @@ these patches.
   The chains it builds in loops (`a || b || …`, the OPTIONALs of a group, the steps of a
   path, the IRIs after `DESCRIBE`) nest in the algebra, and walking or dropping a chain
   tens of thousands long overflows the stack too. The scan counts the `^` steps of a path
-  inside parentheses as well, because the parser nests `a^b^c` once per step. A stack
+  inside parentheses as well, because the parser nests `a^b^c` once per step. It follows
+  the position in a triple, so that each further object of a property path
+  (`?s <p>* 1, 2, 3`) counts once per step of the path, as `build_bgp` joins one path
+  pattern for each, and the objects of a plain predicate count nothing. A stack
   overflow aborts the process, and every caller in Sparkles, the formatter included,
   parses untrusted text. This is not a fix for upstream but a guard Sparkles needs: when
   this copy is dropped, the check must move to the callers.

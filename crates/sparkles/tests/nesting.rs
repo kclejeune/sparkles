@@ -314,6 +314,115 @@ fn inverse_steps_in_parentheses_are_refused_not_overflowed() {
         .unwrap();
 }
 
+/// Each object of a property path is a path pattern of its own, joined to the others, so
+/// an object list nests the algebra although the path is written once.
+#[test]
+fn objects_of_a_property_path_are_refused_not_overflowed() {
+    let objects = |predicate: &str, object: &str, k: usize| {
+        format!(
+            "ASK {{ ?s {predicate} {object}{} }}",
+            rep(&format!(",{object}"), k - 1)
+        )
+    };
+    on_small_stack(move || {
+        let ds = dataset();
+        let paths = [
+            "<urn:p>*",
+            "<urn:p>+",
+            "<urn:p>?",
+            "(<urn:p>*)",
+            "^<urn:p>*",
+            "<urn:p>|<urn:q>",
+            "!<urn:p>",
+            "!(<urn:p>|^a)",
+            "a*",
+            "<urn:p>{2}",
+            "<urn:p> {1,2}",
+            "distinct(<urn:p>)",
+            "MULTI (<urn:p>)",
+            "<urn:p>/<urn:q>*",
+            "(<urn:q>*/(<urn:p>))",
+        ];
+        for p in paths {
+            for object in ["1", "?o", "<urn:o>", "\"a\"@en", "[]", "(1)", "-1"] {
+                refused(ds.query(&objects(p, object, 100_000)), p, MAX_DEPTH);
+            }
+            assert!(measure(&objects(p, "1", 300)).depth <= MAX_DEPTH, "{p}");
+        }
+        refused(
+            ds.query(&objects("<urn:p>*", "1", 500_000)),
+            "500,000",
+            MAX_DEPTH,
+        );
+        // two path patterns per object
+        refused(
+            ds.query(&objects("<urn:p>*/<urn:q>*", "1", 600)),
+            "steps",
+            MAX_DEPTH,
+        );
+        // wherever the object list is: `@` is a triple with one and `$` the list itself
+        for (what, q) in [
+            ("after a filter", "ASK { FILTER(?s = 1) @ }"),
+            ("after a function filter", "ASK { FILTER <urn:f>(?s) @ }"),
+            ("after a triple", "ASK { ?a ?b (1 2), 3 . @ }"),
+            (
+                "after a predicate",
+                "ASK { ?a ?b ?c ; <urn:q> 1, 2 ; <urn:p>* $ }",
+            ),
+            ("after a group", "ASK { { ?a ?b ?c } @ }"),
+            ("after VALUES", "ASK { VALUES (?a ?b) { (1 2) } @ }"),
+            ("after BIND", "ASK { BIND(1 AS ?x) @ }"),
+            ("in OPTIONAL", "ASK { ?a ?b ?c OPTIONAL { @ } }"),
+            ("in GRAPH", "ASK { GRAPH ?g { @ } }"),
+            ("in a subquery", "ASK { { SELECT (1 AS ?x) ?s { @ } } }"),
+            ("in a blank node", "ASK { ?a ?b [ <urn:p>* $ ] }"),
+            ("in a collection", "ASK { ?a ?b (1 [ <urn:p>* $ ]) }"),
+            ("with a blank node subject", "ASK { [ ?a ?b ] <urn:p>* $ }"),
+            ("with a collection subject", "ASK { (1 2) <urn:p>* $ }"),
+            ("with a comment", "ASK { ?s <urn:p># , . ;\n* $ }"),
+        ] {
+            let list = format!("1{}", rep(" , 1", 100_000));
+            let q = q.replace('@', "?s <urn:p>* $").replace('$', &list);
+            refused(ds.query(&q), what, MAX_DEPTH);
+        }
+        // parenthesized sequences add up over the property list
+        let steps = format!("; (<urn:p>*{}) ?o ", rep("/<urn:p>*", 9));
+        refused(
+            ds.query(&format!("ASK {{ ?s ?p ?o {} }}", rep(&steps, 200))),
+            "sequences",
+            MAX_DEPTH,
+        );
+        assert!(ds.query(&objects("<urn:p>*", "<urn:o>", 20)).is_ok());
+    });
+}
+
+/// The objects of a plain predicate stay in one basic graph pattern and add no level.
+#[test]
+fn objects_of_a_predicate_are_not_counted_as_nesting() {
+    for predicate in ["<urn:p>", "?p", "a", "<urn:p>/<urn:q>", "^<urn:p>"] {
+        let q = |k| {
+            format!(
+                "ASK {{ ?s {predicate} 1{} . ?s <urn:p>* ?o }}",
+                rep(", 1", k)
+            )
+        };
+        assert_eq!(measure(&q(5000)), measure(&q(1)), "{predicate}");
+    }
+    // a path elsewhere does not make later objects count
+    let q = |k| format!("ASK {{ ?s <urn:p>* 1 ; <urn:q> 1{} }}", rep(", 1", k));
+    assert_eq!(measure(&q(5000)), measure(&q(1)));
+    // nor do operators in a filter or in the data of an update
+    let q = |k| {
+        format!(
+            "ASK {{ FILTER(?a * ?b > 1) ?s <urn:q> 1{} }}",
+            rep(", 1", k)
+        )
+    };
+    assert_eq!(measure(&q(5000)), measure(&q(1)));
+    let u = format!("INSERT DATA {{ <urn:s> <urn:p> +1{} }}", rep(", +1", 5000));
+    assert!(measure(&u).depth < 10);
+}
+
 #[test]
 fn describe_iris_are_refused_not_overflowed() {
     on_small_stack(|| {
