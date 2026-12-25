@@ -38,7 +38,6 @@
 //! mapping stays valid whatever later builds or compactions do.
 
 use crate::error::Result;
-use bytemuck::Pod;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,6 +60,28 @@ const ALIGN: usize = 64;
 
 /// Files are read in place only on little-endian targets.
 pub(crate) const SUPPORTED: bool = cfg!(target_endian = "little");
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for f32 {}
+    impl Sealed for [u64; 3] {}
+    impl Sealed for [f64; 3] {}
+}
+
+/// Plain values a section can hold. `bytemuck::Pod` supplies the checked casts to and from
+/// bytes, and the sealed list keeps the types to those that a file can contain.
+pub trait Pod: sealed::Sealed + bytemuck::Pod + Copy + Send + Sync + 'static {}
+impl Pod for u8 {}
+impl Pod for u16 {}
+impl Pod for u32 {}
+impl Pod for u64 {}
+impl Pod for f32 {}
+impl Pod for [u64; 3] {}
+impl Pod for [f64; 3] {}
 
 /// An immutable view into shared storage. Only `Mapped::slice` can create
 /// file-backed views, after validating bounds, alignment and endianness.
@@ -659,6 +680,25 @@ pub fn remove(dir: &Path, name: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Callers may name the trait and rely on what it implies.
+    #[test]
+    fn section_values_are_plain_and_shareable() {
+        fn shareable<T: Send + Sync + 'static>() {}
+        fn plain<T: Copy>() {}
+        fn section<T: Pod>() {
+            plain::<T>();
+            shareable::<T>();
+            shareable::<Slice<T>>();
+        }
+        section::<u8>();
+        section::<u16>();
+        section::<u32>();
+        section::<u64>();
+        section::<f32>();
+        section::<[u64; 3]>();
+        section::<[f64; 3]>();
+    }
 
     #[test]
     fn round_trip_and_damage() {
