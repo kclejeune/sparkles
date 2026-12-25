@@ -1148,7 +1148,9 @@ async fn a_refused_preview_keeps_a_report_larger_than_a_diagnostic() {
             req.param("dryRun", "true");
         }
         let response = response.body(report.to_string()).unwrap();
-        status_error(&req, response.into(), None).await.unwrap()
+        status_error(&req, response.into(), None, false)
+            .await
+            .unwrap()
     };
     let kept = failure(true, "true", &["rejected"]).await;
     assert!(!kept.truncated);
