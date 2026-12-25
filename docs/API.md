@@ -3810,7 +3810,9 @@ holds only triple patterns, paths that cannot match a zero-length path, `GRAPH` 
 FILTERs whose variables the group always binds. Otherwise EXPLAIN shows a `Lateral`
 operator, which groups the outer rows by the values the group uses and plans and runs
 the group once per distinct combination. Its counters report `lateralGroups` and
-`lateralSolutions`.
+`lateralSolutions`. With at least 1,024 outer rows the groups can run in parallel in
+batches of 256, with the same rows in the same order. The results of a batch count against the query's memory limit
+together, so a parallel run can need more memory than a run on one thread.
 
 **Path ranges** repeat a path element a number of times. ARQ evaluates them differently
 from `*`, `+` and `?`. Those three give each pair of connected nodes once, while a range
@@ -4148,7 +4150,8 @@ send `{"mode":"query:links"}` to `PUT /$/describe/{ds}`. The dataset-visible sto
 query `links` must declare one `resource` parameter of type `term` or `iri` and
 contain a deterministic local CONSTRUCT without FROM. Each resource binds
 `?resource` under the caller's graph permissions. The merged graph shares one
-`maxTriples` limit. A request can still select a built-in mode.
+`maxTriples` limit. A request can still select a built-in mode, or another stored
+handler with `describe=query:NAME`.
 
 | Mode | What a description holds |
 |---|---|
@@ -4196,13 +4199,35 @@ sparkles describe-settings --loc db --set mode=scbd --set maxDepth=4
 sparkles query --loc db --describe outgoing --describe-labels 'DESCRIBE <http://example.org/a>'
 ```
 
-A query request may set `describe=cbd|scbd|outgoing`, `describe-labels=true|false` and
+A query request may set `describe=cbd|scbd|outgoing|query:NAME`, `describe-labels=true|false` and
 `describe-reifiers=true|false` over the dataset's setting. `describe-max-triples` and
 `describe-max-depth` take positive whole numbers. They can lower the dataset's limits
 but not raise them. A malformed value is a `400`. The
 [service description](#service-description) lists the setting, and the MCP tools and
 stored queries use it too. The `rows` budget and the timeout apply to a description as
 they apply to the rest of the query.
+
+**Library callbacks.** An embedded library can supply the CONSTRUCT from code. The callback
+receives one resource and returns the query's text, which reads the resource as
+`?resource` and follows the rules of a stored handler. Python takes a callable as the
+`describe` argument of a query, or as `handler` in a dict with the other options. Rust
+takes a `CallbackHandler` in `QueryOptions::describe_handler`, with the handler's `mode()`
+as the DESCRIBE mode. On the JVM, handlers in Jena's `DescribeHandlerRegistry` add their
+statements to the native description, as they do in Jena. Node.js and HTTP requests accept
+no callback.
+
+```python
+def links(resource):
+    return "CONSTRUCT { ?resource ?p ?o } WHERE { ?resource ?p ?o FILTER(isIRI(?o)) }"
+
+ds.construct("DESCRIBE <http://example.org/a>", describe={"handler": links, "max_triples": 100})
+```
+
+Sparkles calls a Rust or Python callback once for each resource, under the query's budgets.
+An error, a panic or an exception fails the query, and so does any operation on the dataset
+that the query reads. Inside a transaction the failure also aborts the transaction. The
+message names the type of a Python exception and leaves out its text. Cancellation and the
+timeout take effect when the callback returns.
 
 ### Blank nodes
 

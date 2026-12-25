@@ -828,8 +828,8 @@ to refuse evaluation of `shortest`.
 - A SERVICE inside a `LATERAL` that runs per row is sent as written, without the outer
   values. [G10](G10-service-enhancer.md) fixed this on 2026-10-03: the SERVICE pattern is
   now sent with the row's values, respecting the scope of sub-selects.
-- The `Lateral` operator evaluates its groups one after another. Running them in
-  parallel was left for later.
+- The first `Lateral` operator evaluated its groups one after another. Parallel groups
+  came later, as [Parallel `LATERAL`](#parallel-lateral) records.
 
 **Tests.** `crates/sparkles-core/tests/integration/arq_syntax.rs` ports ARQ's `Syntax-Lateral` (13
 cases), `Lateral` (7) and `syntax-quad-construct-*` (13) tests, the range cases of
@@ -852,8 +852,8 @@ that other builds kept at a load of about 55:
 **Not built in Phase 1.** ARQ's other path forms (`:p^:q`, `distinct(…)`, `shortest(…)`,
 `multi(…)`), `SEMIJOIN`, `ANTIJOIN`, `LET`, `UNFOLD` and the `JSON` query form (§1
 non-goals), and parallel evaluation of `LATERAL` groups. Phase 3 later built the path
-forms, `SEMIJOIN`, `ANTIJOIN`, `LET` and `UNFOLD`. The `JSON` query form and parallel
-`LATERAL` are still not built.
+forms, `SEMIJOIN`, `ANTIJOIN`, `LET` and `UNFOLD`, and parallel `LATERAL` followed. The
+`JSON` query form is not built.
 
 **Phase 2, delivered.** Configurable DESCRIBE landed on 2026-10-02 as §11 designs it:
 - `sparql/describe.rs` with `DescribeMode` (`cbd`, `scbd`, `outgoing`) and
@@ -914,8 +914,9 @@ filter them, so no extra scans are made. Reifier lookups run only when the store
 `rdf:reifies` or `rdf:subject` triples, and they cost a dictionary lookup and a prefix
 scan per described triple. `scbd` adds one object-prefix scan per node.
 
-**Phase 2, not built.** Handlers registered by users, the inverse functional form of the
-submission, and DESCRIBE options in the remote client. DESCRIBE options in Python and in
+**Phase 2, not built.** The inverse functional form of the submission. Handlers registered
+by users came later, as [DESCRIBE callbacks](#describe-callbacks) records, and so did the
+DESCRIBE options of the remote client. DESCRIBE options in Python and in
 Python transactions came later, as the `describe` argument of queries, and so did the UI
 control, the dataset page's DESCRIBE panel. The local `sparkles query` takes
 `--describe` too.
@@ -1006,14 +1007,77 @@ a container in the store.
 locale collation, the `JSON` query form, ARQ's `EXISTS { … }` element, and Phase 3
 methods in the query builder.
 
+### DESCRIBE callbacks
+
+A library can describe resources with a callback, which receives one resource and
+returns the text of a CONSTRUCT over `?resource`. The engine checks, plans and runs that
+query under the caller's snapshot, graph access and budgets, so a callback decides what to
+read and never supplies triples of its own.
+
+- Rust has `CallbackHandler`, which makes a `DescribeHandler` of a closure. The trait also
+  gained `construct_in`, whose `ScalarContext` gives a handler the cancellation check and
+  the memory charge of its query.
+- Python queries, cursors and transactions take a callable as `describe`, or as the
+  `handler` of the options.
+- On the JVM, handlers in Jena's `DescribeHandlerRegistry` run on Sparkles datasets beside
+  the native description, whether they were registered before or after Sparkles. Those
+  registered earlier used to be skipped.
+- A request names a stored handler with `describe=query:NAME`, over HTTP, in the CLI's
+  `--describe` and in the Python bindings. Before this only the dataset's setting could,
+  and DESCRIBE queries from Python failed on a dataset with such a setting.
+
+**Failures.** A callback runs inside the boundary of [P03](P03-query-extensions.md). A
+panic, an error or an operation on the dataset that the query reads fails the query, also
+when the callback catches the refusal. Inside a write transaction such a failure aborts the
+transaction. Cancellation and the deadline are checked before and after each call and take
+precedence over the callback's own error. The engine cannot interrupt a callback that is
+running. A Python exception is reported by its type alone, since its text can hold data
+that the caller may not see.
+
+**Memory.** The text of a query is limited to the P03 batch size. The parse is charged by
+the length of the text, and the algebra stays charged while its query runs. A handler that
+returns one shared query for every resource pays for the check and the charge once.
+
+**Not built.** Node.js has no DESCRIBE callback. It would need a call from the query's
+worker thread to the JavaScript thread that can neither deadlock a synchronous query nor
+outlive a cancelled one.
+
+### Parallel `LATERAL`
+
+The eager executor runs the groups of a large left side on the rayon pool in batches of
+256 and appends each batch in the order in which its keys first appeared. The rows and
+their order are those of a sequential run. A review of the operator found and fixed three
+defects:
+
+- a deeply nested right side ran on a worker's ordinary stack, which could overflow, and
+  now runs on a stack sized for the pattern;
+- workers did not inherit the caller's policy against reading remote tiers;
+- the index that groups the left rows was not charged to the query's memory.
+
+**Tradeoffs.** A batch holds the results of its groups until they are merged, so it needs
+their memory together, where a sequential run needs one group at a time. A query that
+exceeds its memory limit in a batch fails and is not retried sequentially, because the
+retry would count the produced rows twice. When several groups of a batch fail, which of
+their errors is reported is not fixed.
+
+**Tests.** `lateral_parallel_tests.rs` compares one thread with four, and with the cursor,
+over right sides with nested `LATERAL`, `OPTIONAL`, `FILTER`, sub-selects and unbound or
+repeated keys. It also covers cancellation and deadlines between batches, a sweep of memory
+limits that checks the returned credit, a failing group and a deep right side.
+`describe_callback_tests.rs` and the binding tests cover the callbacks. The parallel
+speedup has not been measured.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Parallel LATERAL, user DESCRIBE handlers, client options, builder methods and
 `shortest(…)`** (item 51, Tier 5, [ROADMAP](../ROADMAP.md)).
 
-* **What is missing today.** `sparql/lateral.rs` runs a `LATERAL` group per left row,
-  one after another, with no parallelism. DESCRIBE has three built-in modes and no way
-  to register another. The Rust client sends only `default-graph-uri`,
+* **What remains.** Node.js has no DESCRIBE callback, and the speedup of parallel
+  `LATERAL` is not measured. The planner refuses `shortest(…)`, as ARQ does. The rest of
+  this item has landed, and the points below keep the original sketch.
+* **What was missing on 2026-10-12.** `sparql/lateral.rs` ran a `LATERAL` group per left
+  row, one after another, with no parallelism. DESCRIBE had three built-in modes and no way
+  to register another. The Rust client sent only `default-graph-uri`,
   `named-graph-uri`, `timeout`, `reasoning` and `at` with a query
   (`crates/sparkles-client/src/routes.rs`, `QUERY_PARAMS`), so it cannot pass the
   `describe` options, `max-rows`, `max-rows-produced`, `memory-mb` or `nocache`, which

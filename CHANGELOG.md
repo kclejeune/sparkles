@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### DESCRIBE callbacks and parallel LATERAL
+
+- Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,
+  and Rust has `CallbackHandler`. The callback returns a CONSTRUCT for each resource, which
+  runs under the query's access rules, budgets and cancellation. A failure, a panic or a
+  nested operation on the same dataset fails the query.
+- A request can select a stored handler with `describe=query:NAME`, over HTTP, in the CLI
+  and in Python. DESCRIBE queries from Python no longer fail when the dataset's
+  setting names one.
+- Handlers that an application added to Jena's `DescribeHandlerRegistry` before Sparkles
+  started now run on Sparkles datasets too.
+- Fixed a possible stack overflow in parallel `LATERAL` over a deeply nested group. Its
+  workers now follow the caller's remote tier policy, and the grouping of the outer rows
+  counts against the query's memory limit.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

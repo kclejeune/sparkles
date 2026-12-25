@@ -75,8 +75,8 @@ including large predicates and short WatDiv `F`/`C` queries).
 
 Remaining Wave F work closes narrow `F1` and `F2` follow-ups (worker and CLI
 analysis handles, CLI and C gate controls, sorted batch probe timing, streaming `SERVICE` and mapping gaps, cross-server clone
-cancellation and qualification, ARQ foreign `DESCRIBE` callbacks and parallel `LATERAL`
-qualification, remaining write previews and in-memory clone validation and
+cancellation and qualification, Node.js `DESCRIBE` callbacks and parallel `LATERAL`
+measurements, remaining write previews and in-memory clone validation and
 stored queries), verifies hosted package and server publications including the
 `windows-storage` CI job (`58`, `59`), completes post-publication compatibility
 checks (`60`), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
