@@ -61,7 +61,7 @@ const SCOPE: [&str; 22] = [
 const SCENARIOS: usize = 1560;
 
 /// Every reason an exclusion can have, with the one kind of failure that it explains.
-const REASONS: [(&str, Kind, &str); 11] = [
+const REASONS: [(&str, Kind, &str); 12] = [
     (
         "division-by-zero",
         Kind::Wrong,
@@ -87,6 +87,11 @@ const REASONS: [(&str, Kind, &str); 11] = [
         "numeric-distinct",
         Kind::Wrong,
         "DISTINCT and grouping keep the datatype",
+    ),
+    (
+        "parameter-value",
+        Kind::Early,
+        "a parameter's value is checked while the query compiles",
     ),
     (
         "path-multiplicity",
@@ -143,6 +148,8 @@ enum Kind {
     Unsupported,
     /// the query is refused for another cause than the scenario expects
     Refused,
+    /// the expected error, raised at compile time in place of run time
+    Early,
     /// the answer is not the expected one, or stands in place of an error
     Wrong,
     /// a panic, an engine error or a fault of the harness, which nothing excuses
@@ -324,7 +331,8 @@ fn refused(answer: Option<Result<J, (CypherError, bool)>>, step: &str) -> Result
             let CypherError::Query(d) = &e else {
                 unreachable!("the engine's errors are above");
             };
-            if (d.kind, d.detail) != (kind, detail) && detail != "*" {
+            // a wildcard leaves the detail open and not the type
+            if d.kind != kind || (detail != "*" && d.detail != detail) {
                 return Err(failure(
                     kind_of(&e),
                     format!(
@@ -333,13 +341,18 @@ fn refused(answer: Option<Result<J, (CypherError, bool)>>, step: &str) -> Result
                     ),
                 ));
             }
-            if phase == "compile time" && !compiling {
-                return Err(failure(
+            match (phase, compiling) {
+                ("compile time", true) | ("runtime", false) | ("any time", _) => Ok(()),
+                ("compile time", false) => Err(failure(
                     Kind::Refused,
                     format!("{detail} was raised at run time"),
-                ));
+                )),
+                ("runtime", true) => Err(failure(
+                    Kind::Early,
+                    format!("{detail} was raised at compile time"),
+                )),
+                _ => Err(broken(format!("the harness has no phase '{phase}'"))),
             }
-            Ok(())
         }
     }
 }
@@ -525,6 +538,7 @@ fn an_exclusion_excuses_one_kind_of_failure() {
         Kind::Writes,
         Kind::Unsupported,
         Kind::Refused,
+        Kind::Early,
         Kind::Wrong,
         Kind::Broken,
     ];
@@ -630,6 +644,54 @@ Feature: Demo - Demo
         kind_of(&CypherError::Engine(sparkles_core::Error::Timeout)),
         Kind::Broken
     );
+}
+
+/// An error counts only with its type and in its phase.
+#[test]
+fn an_error_matches_its_type_and_phase() {
+    let feature = |step: &str| {
+        format!(
+            "Feature: Demo\n\n  Scenario: [1] An error\n    When executing query:\n      \"\"\"\n      RETURN x\n      \"\"\"\n    Then a {step}\n"
+        )
+    };
+    let kind = |step: &str| {
+        let scenarios = gherkin::scenarios("Demo3", &feature(step));
+        run(&scenarios[0]).err().map(|f| f.kind)
+    };
+    for (step, want) in [
+        (
+            "SyntaxError should be raised at compile time: UndefinedVariable",
+            None,
+        ),
+        ("SyntaxError should be raised at compile time: *", None),
+        ("SyntaxError should be raised at any time: *", None),
+        (
+            "TypeError should be raised at compile time: *",
+            Some(Kind::Refused),
+        ),
+        (
+            "TypeError should be raised at any time: *",
+            Some(Kind::Refused),
+        ),
+        (
+            "SyntaxError should be raised at compile time: InvalidArgumentType",
+            Some(Kind::Refused),
+        ),
+        (
+            "SyntaxError should be raised at runtime: UndefinedVariable",
+            Some(Kind::Early),
+        ),
+        (
+            "SyntaxError should be raised at runtime: *",
+            Some(Kind::Early),
+        ),
+        (
+            "SyntaxError should be raised at dinner: *",
+            Some(Kind::Broken),
+        ),
+    ] {
+        assert_eq!(kind(step), want, "{step}");
+    }
 }
 
 #[test]

@@ -630,7 +630,9 @@ OWL 1 way or use anonymous individuals in a profile whose grammar has none.
 `mise run test:tck` runs the read scenarios of the openCypher TCK from a checkout that
 `scripts/fetch-test-suites.sh` fetches and `SPARKLES_TCK_DIR` names. The harness builds each
 scenario's graph as RDF, runs the query through `sparkles-cypher` and compares the rows or
-the error. `crates/sparkles-cypher/tests/tck-exclusions.txt` lists the scenarios that
+the error. An expected error must have the type that the scenario names and occur in the
+phase that it names, compile time or run time.
+`crates/sparkles-cypher/tests/tck-exclusions.txt` lists the scenarios that
 Sparkles does not pass, each with a reason that `tests/tck.rs` knows. A reason excuses only
 the kind of failure that it explains, so a panic, an engine error or a gap in the harness
 fails the run even for an excluded scenario. An excluded scenario that passes also fails

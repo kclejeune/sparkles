@@ -153,3 +153,10 @@ Pattern2[8] later-phase a pattern comprehension
 Pattern2[9] later-phase a pattern comprehension
 Pattern2[10] later-phase a pattern comprehension
 Pattern2[11] later-phase a pattern comprehension
+
+ReturnSkipLimit1[6] parameter-value expects the error at run time
+ReturnSkipLimit1[8] parameter-value expects the error at run time
+ReturnSkipLimit2[10] parameter-value expects the error at run time
+ReturnSkipLimit2[11] parameter-value expects the error at run time
+ReturnSkipLimit2[14] parameter-value expects the error at run time
+ReturnSkipLimit2[15] parameter-value expects the error at run time
