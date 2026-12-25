@@ -1662,20 +1662,17 @@ fn recorded_configuration_reader(dir: &std::path::Path) -> Option<u32> {
 
 /// Refuse the generations of the store in `dir` that hold a log or `commit.json`
 /// version that its recorded reader does not admit (see
-/// [`admit_configuration_version`]). Open and reidentification check this before
-/// they read or change a generation. Reading the version takes a log's first
-/// record and a generation's small `commit.json`, as open reads them.
+/// [`admit_configuration_version`]), and any version that this build does not read.
+/// Open and reidentification check this before they read or change a generation. Reading
+/// the version takes a log's first record and a generation's small `commit.json`, as open
+/// reads them.
 pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> {
     use std::io::Read;
     let readers = crate::commit::dataset_reader_requirements(dir)?;
     check_origin_version(dir, readers.as_ref().map(|readers| readers.configuration))?;
-    let Some(readers) = readers else {
-        return Ok(());
-    };
-    let reader = readers.configuration;
-    if reader >= crate::store::managed_history::READER {
-        return Ok(());
-    }
+    // An activated dataset admits every version that this build reads. A directory without
+    // a dataset file, such as an older branch, records no reader to compare with.
+    let admits = readers.filter(|r| r.configuration < crate::store::managed_history::READER);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1713,14 +1710,18 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                 }
                 if read == header.len() && header[..8] == crate::store::wal::MAGIC {
                     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-                    if version == WAL_CONTROL_VERSION {
-                        admit_control_version(
-                            readers.minimum,
-                            &wal.display().to_string(),
-                            version,
-                        )?;
-                    } else if version > crate::store::wal::PLAIN_VERSION {
-                        admit_configuration_version(reader, &wal.display().to_string(), version)?;
+                    if version > crate::store::wal::PLAIN_VERSION {
+                        let what = wal.display().to_string();
+                        WAL.check(&what, version, None)?;
+                        match &admits {
+                            Some(r) if version == WAL_CONTROL_VERSION => {
+                                admit_control_version(r.minimum, &what, version)?;
+                            }
+                            Some(r) => {
+                                admit_configuration_version(r.configuration, &what, version)?;
+                            }
+                            None => {}
+                        }
                     }
                 }
             }
@@ -1735,11 +1736,12 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                     .and_then(|value| value.get("format").and_then(serde_json::Value::as_u64))
                     && format >= 2
                 {
-                    admit_configuration_version(
-                        reader,
-                        &commit.display().to_string(),
-                        u32::try_from(format).unwrap_or(u32::MAX),
-                    )?;
+                    let version = u32::try_from(format).unwrap_or(u32::MAX);
+                    let what = commit.display().to_string();
+                    GENERATION_COMMIT.check(&what, version, None)?;
+                    if let Some(r) = &admits {
+                        admit_configuration_version(r.configuration, &what, version)?;
+                    }
                 }
             }
             // its own reader reports a missing, oversized or unreadable file

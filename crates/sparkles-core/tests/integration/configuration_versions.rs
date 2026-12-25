@@ -432,39 +432,55 @@ fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// A dataset or a log of an ordered family belongs to a later release. Opening it is
-/// refused before any file is created, repaired or removed.
+/// refused before any file is created, repaired or removed, whether or not the dataset
+/// records configuration history.
 #[test]
 fn family_preflight_is_read_only() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().join("db");
-    drop(ordinary(&root));
-    let wal = current(&root).join("wal.log");
-    let original = std::fs::read(&wal).unwrap();
-    let mut log = original.clone();
-    log[8..12].copy_from_slice(&sparkles_core::formats::WAL_FAMILY_VERSION.to_le_bytes());
-    let dataset = root.join("dataset.json");
-    let mut newer = json(&dataset);
-    newer["minimumReader"] = sparkles_core::formats::FAMILY_READER.into();
-    let newer = serde_json::to_vec(&newer).unwrap();
-    let ordinary = std::fs::read(&dataset).unwrap();
+    for activated in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("db");
+        drop(ordinary(&root));
+        if activated {
+            activate(&root);
+            drop(Store::open(&root, StoreOptions::default()).unwrap());
+        }
+        // an interrupted copy, which an open that goes ahead removes
+        let seed = root.join(".seed-interrupted");
+        std::fs::create_dir(&seed).unwrap();
+        std::fs::write(seed.join("part"), b"part").unwrap();
 
-    for (log, dataset_file) in [(&log, &ordinary), (&original, &newer), (&log, &newer)] {
-        std::fs::write(&wal, log).unwrap();
-        std::fs::write(&dataset, dataset_file).unwrap();
-        let before = tree(&root);
-        let refused = Store::open(&root, StoreOptions::default()).err();
-        assert!(
-            matches!(refused, Some(sparkles_core::Error::Unsupported(_))),
-            "{refused:?}"
-        );
-        let after = tree(&root);
-        assert_eq!(
-            before.keys().collect::<Vec<_>>(),
-            after.keys().collect::<Vec<_>>()
-        );
-        assert!(before == after, "a refused open changed a file");
+        let wal = current(&root).join("wal.log");
+        let commit = current(&root).join("commit.json");
+        let dataset = root.join("dataset.json");
+        let mut log = std::fs::read(&wal).unwrap();
+        log[8..12].copy_from_slice(&sparkles_core::formats::WAL_FAMILY_VERSION.to_le_bytes());
+        let mut base = json(&commit);
+        base["format"] = 3.into();
+        let mut newer = json(&dataset);
+        newer["minimumReader"] = sparkles_core::formats::FAMILY_READER.into();
+        for (path, bytes) in [
+            (&wal, log),
+            (&commit, serde_json::to_vec(&base).unwrap()),
+            (&dataset, serde_json::to_vec(&newer).unwrap()),
+        ] {
+            let original = std::fs::read(path).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let before = tree(&root);
+            let refused = Store::open(&root, StoreOptions::default()).err();
+            assert!(
+                matches!(refused, Some(sparkles_core::Error::Unsupported(_))),
+                "activated {activated}, {}: {refused:?}",
+                path.display()
+            );
+            let after = tree(&root);
+            assert_eq!(
+                before.keys().collect::<Vec<_>>(),
+                after.keys().collect::<Vec<_>>()
+            );
+            assert!(before == after, "a refused open changed a file");
+            std::fs::write(path, original).unwrap();
+        }
+        Store::open(&root, StoreOptions::default()).unwrap();
+        assert!(!seed.exists());
     }
-    std::fs::write(&wal, &original).unwrap();
-    std::fs::write(&dataset, &ordinary).unwrap();
-    Store::open(&root, StoreOptions::default()).unwrap();
 }
