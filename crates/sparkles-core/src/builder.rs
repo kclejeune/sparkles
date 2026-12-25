@@ -160,15 +160,15 @@ impl BuildOptions {
 #[non_exhaustive]
 pub enum IndexFormat {
     /// One file per permutation column set and one vocabulary.
-    #[default]
     Format5,
     /// Partitioned vocabularies and permutation ranges (spec X16 Phase 7).
+    #[default]
     Format6,
 }
 
 impl IndexFormat {
     /// The format of `SPARKLES_INDEX_FORMAT` (`5` or `6`), read once per process, else
-    /// Format 5. Any other value is reported and ignored.
+    /// Format 6. Any other value is reported and ignored.
     pub fn process_default() -> Self {
         static DEFAULT: std::sync::LazyLock<IndexFormat> =
             std::sync::LazyLock::new(|| match std::env::var_os("SPARKLES_INDEX_FORMAT") {
@@ -177,7 +177,7 @@ impl IndexFormat {
                     tracing::warn!(
                         target: "sparkles::builder",
                         ?value,
-                        "SPARKLES_INDEX_FORMAT must be 5 or 6, using Format 5"
+                        "SPARKLES_INDEX_FORMAT must be 5 or 6, using Format 6"
                     );
                     IndexFormat::default()
                 }),
@@ -464,7 +464,8 @@ impl IndexMeta {
 
 /// The flat index format (spec X16 Phase 1), which [`Builder::finish`] writes. It holds
 /// the empty first generation of every dataset, in-memory datasets, and datasets that
-/// do not select [`IndexFormat::Format6`].
+/// select [`IndexFormat::Format5`]. New persistent datasets otherwise build Format 6
+/// ([`IndexFormat`]).
 /// Each column is one frame per segment with a `.seg` directory (spec X07 §6.5), the
 /// `features` of [`IndexMeta`] are always listed, and the sparse vocabulary index
 /// `vocab.idx` is required. The pre-release formats 2 to 4 are refused with the

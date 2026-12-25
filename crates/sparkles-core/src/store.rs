@@ -89,6 +89,8 @@ pub(crate) use index_settings::{INDEX_SETTINGS_TEMP_FILE, read as read_index_set
 mod holds;
 #[cfg(test)]
 mod holds_tests;
+#[cfg(test)]
+mod index_format_tests;
 pub mod keyset;
 #[doc(hidden)]
 pub mod lifecycle;
