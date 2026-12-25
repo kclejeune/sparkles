@@ -5858,7 +5858,7 @@ mod tests {
             (4usize, "base-to-delta inline_dvb"),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let store = open_diff_store(&dir.path().join("db"));
+            let store = open_flat_diff_store(&dir.path().join("db"));
 
             // Seed Generation 1 with base-vocab terms that will later move to target's
             // delta vocabulary, interleaved lexically with regular base-to-base terms.
@@ -6039,7 +6039,7 @@ mod tests {
     #[test]
     fn streaming_diff_matches_selective_delta_to_base_delta_to_delta_and_mixed() {
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // Generation 1 base.
         crate::sparql::update::update(
@@ -6634,7 +6634,7 @@ mod tests {
         // streaming) with an absent `only_terms` filter must succeed with an empty diff
         // instead of failing `BudgetKind::Rows`.
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         let mut init_nq = String::with_capacity(4_200 * 64);
         for i in 0..4_100usize {
@@ -6733,7 +6733,7 @@ mod tests {
         // delta-to-base rows spill to O(1)-staging membership probes and match selective
         // diff with bounded memory admission (both empty net diff and small net diff).
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         let dense_n = EXCEPTIONAL_STAGE_CAP + 904; // 5,000 rows
         let mut init_nq = String::new();
@@ -6870,7 +6870,7 @@ mod tests {
         // (b) skipped rows in prepass and main scan must poll cancellation, and
         // (c) `sort_keys_checked` must poll cancellation on large slices.
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // Gen 1: base quad + 1 delta term (`<urn:lock:d0>`).
         crate::sparql::update::update(
@@ -6944,7 +6944,7 @@ mod tests {
         //      poll reaches Row 5,002, admits `<urn:zz_after_skip>`, and inserts a 2nd entry
         //      into `skip_net.map`, deterministically failing both assertions below.
         let skip_dir = tempfile::tempdir().unwrap();
-        let skip_store = open_diff_store(&skip_dir.path().join("db"));
+        let skip_store = open_flat_diff_store(&skip_dir.path().join("db"));
         let skip_first_s = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:a_first"));
         let skip_p = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:skip:p"));
         let skip_delta_o =
@@ -7038,7 +7038,7 @@ mod tests {
         //      unmappable base quad in named graph `<urn:ms:z_graph>`). Removing main-scan
         //      skipped-row polling reaches Row 5,002 and inserts a 2nd entry into `net.map`.
         let ms_dir = tempfile::tempdir().unwrap();
-        let ms_store = open_diff_store(&ms_dir.path().join("db"));
+        let ms_store = open_flat_diff_store(&ms_dir.path().join("db"));
         let trigger_obj = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
             "urn:ms:unmappable_trigger_13",
         ));
@@ -7534,7 +7534,7 @@ mod tests {
         // Finding 6b: 32,768-row block boundary, language-tagged literals, RDF 1.2 triple
         // terms, and empty endpoints.
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // 1. Empty endpoint `a` (Gen 1 empty) vs non-empty `b` (Gen 2 with > BLOCK_ROWS quads,
         //    language-tagged literals, and RDF 1.2 triple terms).
@@ -8022,7 +8022,7 @@ mod tests {
         //     64-key growth), switch to controlled probes instead of aborting with a false
         //     memory refusal.
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // Seed 200 rows using `<urn:mq:p_b2d>` (will move base->delta) + anchor.
         let mut init_nq = String::new();
@@ -8131,7 +8131,7 @@ mod tests {
         //      vs 64-key growth (2,048 bytes): delta-to-delta matching rows across generations
         //      fall back to controlled probes and succeed instead of aborting!
         let d2d_dir = tempfile::tempdir().unwrap();
-        let d2d_store = open_diff_store(&d2d_dir.path().join("db"));
+        let d2d_store = open_flat_diff_store(&d2d_dir.path().join("db"));
         crate::sparql::update::update(
             &d2d_store,
             "INSERT DATA { <urn:o:base> <urn:o:bp> 0 . }",
@@ -8225,7 +8225,7 @@ mod tests {
         //      so refusing the 64->128 growth on row 65 drains via controlled probes and
         //      succeeds instead of aborting with a false memory refusal.
         let d2b_dir = tempfile::tempdir().unwrap();
-        let d2b_store = open_diff_store(&d2b_dir.path().join("db"));
+        let d2b_store = open_flat_diff_store(&d2b_dir.path().join("db"));
         crate::sparql::update::update(
             &d2b_store,
             "INSERT DATA { <urn:g:a> <urn:g:ap> 0 . }",
@@ -8306,7 +8306,7 @@ mod tests {
         //      delta-to-delta rows (`a_to_b_delta` -> `u2_probe_mode`): refuses 64->128 growth
         //      on row 65, drains via controlled probes, and succeeds with exact empty diff.
         let d80_dir = tempfile::tempdir().unwrap();
-        let d80_store = open_diff_store(&d80_dir.path().join("db"));
+        let d80_store = open_flat_diff_store(&d80_dir.path().join("db"));
         crate::sparql::update::update(
             &d80_store,
             "INSERT DATA { <urn:h:a> <urn:h:p> 0 . }",
@@ -8377,7 +8377,7 @@ mod tests {
         //      The one-time exact-tail stage admission fits the row and merges cleanly against
         //      `b_cursor` without entering `probe_contains` or failing with a memory refusal.
         let pb_dir = tempfile::tempdir().unwrap();
-        let pb_store = open_diff_store(&pb_dir.path().join("db"));
+        let pb_store = open_flat_diff_store(&pb_dir.path().join("db"));
         crate::sparql::update::update(
             &pb_store,
             "INSERT DATA { <urn:pb:a> <urn:pb:ap> 0 . }",
@@ -8442,7 +8442,7 @@ mod tests {
         //      BEFORE probing so the small physical-base SPO decode fits without extra charge,
         //      while refusing repeated 1-row growth past row 65.
         let p66_dir = tempfile::tempdir().unwrap();
-        let p66_store = open_diff_store(&p66_dir.path().join("db"));
+        let p66_store = open_flat_diff_store(&p66_dir.path().join("db"));
         crate::sparql::update::update(
             &p66_store,
             "INSERT DATA { <urn:p66:a> <urn:p66:ap> 0 . }",
@@ -8536,7 +8536,7 @@ mod tests {
         //      target and objects 0..=97 (98 rows) in the overlay. Stripping overlay matches
         //      first releases full stage credit before the first cold physical-base SPO probe.
         let p130_dir = tempfile::tempdir().unwrap();
-        let p130_store = open_diff_store(&p130_dir.path().join("db"));
+        let p130_store = open_flat_diff_store(&p130_dir.path().join("db"));
         crate::sparql::update::update(
             &p130_store,
             "INSERT DATA { <urn:p130:a> <urn:p130:ap> 0 . }",
@@ -8622,7 +8622,7 @@ mod tests {
         //      to `u2_delta_probe_mode` must NOT set `u2_base_probe_mode` or force the later
         //      base-reachable target addition through a 256-byte physical source SPO Preparation.
         let u2t_dir = tempfile::tempdir().unwrap();
-        let u2t_store = open_diff_store(&u2t_dir.path().join("db"));
+        let u2t_store = open_flat_diff_store(&u2t_dir.path().join("db"));
         crate::sparql::update::update(
             &u2t_store,
             "INSERT DATA { \
@@ -8788,7 +8788,7 @@ mod tests {
         //      membership path instead of restarting staging or consuming 32 bytes for a 1-key
         //      exact tail that would starve the mandatory removal.
         let u2o_dir = tempfile::tempdir().unwrap();
-        let u2o_store = open_diff_store(&u2o_dir.path().join("db"));
+        let u2o_store = open_flat_diff_store(&u2o_dir.path().join("db"));
         crate::sparql::update::update(
             &u2o_store,
             "INSERT DATA { \
@@ -8925,7 +8925,7 @@ mod tests {
         //      ~774-byte removal allowance and is REFUSED, triggering the full-stage drop (freeing
         //      all 8,224 >= 7,572 bytes), chunk retry, and 56-row prefix replay that emits Row 0!
         let r258_dir = tempfile::tempdir().unwrap();
-        let r258_store = open_diff_store(&r258_dir.path().join("db"));
+        let r258_store = open_flat_diff_store(&r258_dir.path().join("db"));
         crate::sparql::update::update(
             &r258_store,
             "INSERT DATA { <urn:r:a> <urn:r:ap> 0 . }",
@@ -9050,7 +9050,7 @@ mod tests {
         //      bytes) before `u2_delta_probe_mode` begins, so an empty diff succeeds under a
         //      tight opaque cap with exactly 32 bytes remaining at the first 64-key request.
         let r7_dir = tempfile::tempdir().unwrap();
-        let r7_store = open_diff_store(&r7_dir.path().join("db"));
+        let r7_store = open_flat_diff_store(&r7_dir.path().join("db"));
         let long_pred = "urn:r7:long_predicate_iri_strictly_over_thirty_two_bytes";
         assert!(
             crate::id::iri_key(long_pred).len() > size_of::<Key>(),
@@ -9153,7 +9153,7 @@ mod tests {
         //      admitted 32-byte stage slot is reused for row 2 so the empty diff succeeds with
         //      zero SPO `Preparation` and only 1 exact-tail attempt.
         let r8_dir = tempfile::tempdir().unwrap();
-        let r8_store = open_diff_store(&r8_dir.path().join("db"));
+        let r8_store = open_flat_diff_store(&r8_dir.path().join("db"));
         let mut r8_init = String::with_capacity(4_100 * 64);
         for i in 0..4_095usize {
             r8_init.push_str(&format!(
@@ -9276,7 +9276,7 @@ mod tests {
         //      eviction admits the 65th row in 32 bytes and merge-matches all 65 rows without
         //      evicting the 64 overlay rows into >32-byte reverse translation scratch.
         let r9_dir = tempfile::tempdir().unwrap();
-        let r9_store = open_diff_store(&r9_dir.path().join("db"));
+        let r9_store = open_flat_diff_store(&r9_dir.path().join("db"));
         let r9_pred = "urn:r9:long_shared_predicate_iri_over_thirty_two_bytes";
         assert!(crate::id::iri_key(r9_pred).len() > size_of::<Key>());
         let mut r9_init = String::with_capacity(4_100 * 64);
