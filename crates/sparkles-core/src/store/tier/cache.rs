@@ -1,9 +1,10 @@
 //! The cache stays exclusively locked until the last store,
 //! snapshot or in-flight fill releases this backend.
 use super::{
-    flight::{Checked, Flight, Outcome, TIERS, Waiter},
+    flight::{Checked, Flight, Outcome, POLL, TIERS, Waiter},
     *,
 };
+use parking_lot::Condvar;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,6 +27,9 @@ pub struct SegmentTier {
     _legacy_lock: File,
     capacity: u64,
     cache: Mutex<Cache>,
+    /// Downloads in progress, at most [`MAX_FILLS`] and those a backend call started.
+    active: Mutex<usize>,
+    freed: Condvar,
     deferred: AtomicBool,
     fills: AtomicU64,
     cancelled: AtomicU64,
@@ -62,6 +66,20 @@ pub struct CacheStatus {
     /// Downloads that stopped because every reader had left.
     pub cancelled: u64,
     pub failed: u64,
+}
+
+/// Downloads at a time, each of which has a thread of its own. A reader waits for its turn
+/// before it starts one.
+const MAX_FILLS: usize = 16;
+
+/// The turn of one download.
+struct Turn(Arc<SegmentTier>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.active.lock() -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 /// Room held for one download.
@@ -200,6 +218,8 @@ impl SegmentTier {
             _legacy_lock: legacy_lock,
             capacity,
             cache: Mutex::default(),
+            active: Mutex::new(0),
+            freed: Condvar::new(),
             deferred: AtomicBool::new(false),
             fills: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
@@ -346,6 +366,7 @@ impl SegmentTier {
         };
         let busy = || Error::invalid("cold range fill in progress during local-only operation");
         let waiter = Waiter::current();
+        let mut turn = None;
         loop {
             // A backend can probe writer admission from inside get(). Its
             // no-wait pins must never queue behind the very fill it is serving.
@@ -366,6 +387,7 @@ impl SegmentTier {
                     return Err(busy());
                 }
                 drop(gate);
+                turn = None;
                 if let Some(seat) = flight.join() {
                     seat.wait(waiter.as_deref())?;
                     return use_file(&path);
@@ -380,6 +402,7 @@ impl SegmentTier {
                         return Err(bad("non-file segment cache entry"));
                     }
                     if md.len() == dat.bytes && Descriptor::read(&path, || Ok(()))? == *dat {
+                        drop(turn.take());
                         return use_file(&path);
                     }
                     unlink_mapped(&path)?;
@@ -394,12 +417,51 @@ impl SegmentTier {
             if let Some(w) = &waiter {
                 w.check()?;
             }
+            allow_remote()?;
+            let Some(turn) = turn.take().or_else(|| self.try_turn()) else {
+                drop(gate);
+                if no_wait {
+                    return Err(Error::WriterBusy);
+                }
+                turn = self.wait_turn(&entry, waiter.as_deref())?;
+                continue;
+            };
             let (flight, seat) = Flight::start();
-            self.fill(receipt, path.clone(), entry.clone(), flight.clone())?;
+            self.fill(receipt, path.clone(), entry.clone(), flight.clone(), turn)?;
             *gate = Some(flight);
             drop(gate);
             seat.wait(waiter.as_deref())?;
             return use_file(&path);
+        }
+    }
+
+    /// Take a turn if one is free. A read from inside a backend call always gets one, since
+    /// the download that it serves may hold the last.
+    fn try_turn(self: &Arc<Self>) -> Option<Turn> {
+        let mut active = self.active.lock();
+        (*active < MAX_FILLS || IN_BACKEND.get()).then(|| {
+            *active += 1;
+            Turn(self.clone())
+        })
+    }
+
+    /// Wait for a turn under the reader's own controls, or return without one when another
+    /// reader has started the download of `entry`.
+    fn wait_turn(self: &Arc<Self>, entry: &Entry, waiter: Option<&Waiter>) -> Result<Option<Turn>> {
+        loop {
+            if let Some(w) = waiter {
+                w.check()?;
+            }
+            if entry.0.try_lock().is_some_and(|flight| flight.is_some()) {
+                return Ok(None);
+            }
+            if let Some(turn) = self.try_turn() {
+                return Ok(Some(turn));
+            }
+            let mut active = self.active.lock();
+            if *active >= MAX_FILLS {
+                self.freed.wait_for(&mut active, POLL);
+            }
         }
     }
 
@@ -410,12 +472,12 @@ impl SegmentTier {
         path: PathBuf,
         entry: Arc<Entry>,
         flight: Arc<Flight>,
+        turn: Turn,
     ) -> Result<()> {
         let dat = receipt.dat.clone();
         let version = receipt.version.clone();
         {
             let mut cache = self.cache.lock();
-            allow_remote()?;
             self.make_room(&cache, dat.bytes)?;
             cache.reserved += dat.bytes;
         }
@@ -452,7 +514,7 @@ impl SegmentTier {
                 }
                 // A reader that sees the outcome may evict the file, or drop the cache
                 // and open its directory again.
-                drop((entry, tier));
+                drop((entry, tier, turn));
                 flight.finish(outcome);
             })?;
         Ok(())
@@ -518,10 +580,14 @@ mod tests {
     }
 
     fn receipt(id: Uuid) -> Receipt {
+        receipt_of(id, DATA, "pinned")
+    }
+
+    fn receipt_of(id: Uuid, data: &[u8], version: &str) -> Receipt {
         use sha2::{Digest, Sha256};
         let dat = Descriptor {
-            bytes: DATA.len() as u64,
-            sha256: format6::key_hex(&Sha256::digest(DATA)),
+            bytes: data.len() as u64,
+            sha256: format6::key_hex(&Sha256::digest(data)),
         };
         Receipt {
             format: 1,
@@ -536,11 +602,12 @@ mod tests {
             dat: dat.clone(),
             meta: dat.clone(),
             seg: dat,
-            version: "pinned".to_string(),
+            version: version.to_string(),
         }
     }
 
-    /// Serves the bytes once `open` is set, and stops when the download is cancelled.
+    /// Serves the version's own name as its bytes, or `DATA` for the usual version, once
+    /// `open` is set, and stops when the download is cancelled.
     struct Held {
         id: Uuid,
         open: Arc<AtomicBool>,
@@ -550,7 +617,7 @@ mod tests {
     struct HeldBody {
         open: Arc<AtomicBool>,
         cancel: Cancellation,
-        data: &'static [u8],
+        data: std::io::Cursor<Vec<u8>>,
     }
 
     impl Read for HeldBody {
@@ -578,14 +645,18 @@ mod tests {
         fn get_cancellable(
             &self,
             _: &str,
-            _: &str,
+            version: &str,
             cancel: &Cancellation,
         ) -> Result<Box<dyn Read + Send>> {
             self.gets.fetch_add(1, SeqCst);
+            let data = match version {
+                "pinned" => DATA,
+                other => other.as_bytes(),
+            };
             Ok(Box::new(HeldBody {
                 open: self.open.clone(),
                 cancel: cancel.clone(),
-                data: DATA,
+                data: std::io::Cursor::new(data.to_vec()),
             }))
         }
     }
@@ -709,6 +780,75 @@ mod tests {
         assert_eq!(read_as(&cache, &proof, Waiter::default()).unwrap(), DATA);
         assert_eq!(backend.gets.load(SeqCst), 2);
         assert_eq!(cache.status().unwrap().failed, 0);
+    }
+
+    #[test]
+    fn downloads_past_the_limit_wait_without_a_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = held();
+        let cache = SegmentTier::open(root.path(), backend.clone(), 1 << 20).unwrap();
+        let proofs: Vec<_> = (0..MAX_FILLS + 2)
+            .map(|i| {
+                let version = format!("version {i}");
+                receipt_of(backend.id, version.as_bytes(), &version)
+            })
+            .collect();
+        let read = |i: usize, waiter| read_as(&cache, &proofs[i], waiter);
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (0..MAX_FILLS)
+                .map(|i| scope.spawn(move || read(i, Waiter::default())))
+                .collect();
+            until("every turn", || backend.gets.load(SeqCst) == MAX_FILLS);
+            // One more reader waits for a turn, and its own deadline ends the wait.
+            let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let late = read(
+                MAX_FILLS,
+                Waiter {
+                    deadline: Some(soon),
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(late, Err(Error::Timeout)), "{late:?}");
+            let leave = Arc::new(AtomicBool::new(false));
+            let leaving = {
+                let cancel = Some(leave.clone());
+                scope.spawn(move || {
+                    read(
+                        MAX_FILLS,
+                        Waiter {
+                            cancel,
+                            ..Default::default()
+                        },
+                    )
+                })
+            };
+            leave.store(true, SeqCst);
+            assert!(matches!(leaving.join().unwrap(), Err(Error::Cancelled)));
+            let no_wait = cache.with_file(&proofs[MAX_FILLS], true, |_| Ok(()));
+            assert!(matches!(no_wait, Err(Error::WriterBusy)));
+            assert_eq!(*cache.active.lock(), MAX_FILLS);
+            assert_eq!(cache.status().unwrap().fills, MAX_FILLS as u64);
+            // A read that a download itself makes does not wait for that download's turn.
+            {
+                let _call = BackendCall::enter();
+                assert_eq!(cache.try_turn().map(drop), Some(()));
+            }
+            // Two readers of one more file share its download once a turn is free.
+            let last: Vec<_> = (0..2)
+                .map(|_| scope.spawn(move || read(MAX_FILLS + 1, Waiter::default())))
+                .collect();
+            backend.open.store(true, SeqCst);
+            for (i, reader) in running.into_iter().enumerate() {
+                let version = format!("version {i}");
+                assert_eq!(reader.join().unwrap().unwrap(), version.as_bytes());
+            }
+            for reader in last {
+                let version = format!("version {}", MAX_FILLS + 1);
+                assert_eq!(reader.join().unwrap().unwrap(), version.as_bytes());
+            }
+        });
+        assert_eq!(*cache.active.lock(), 0);
+        assert_eq!(backend.gets.load(SeqCst), MAX_FILLS + 1);
     }
 
     #[test]
