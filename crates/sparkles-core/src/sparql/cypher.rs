@@ -9,13 +9,16 @@
 use super::aggext::{Arq, StatAcc};
 use super::ctx::{Charge, Ctx};
 use super::expr::{ChargedVal, Val, finish_charged_string};
-use super::value::{EvalResult, Num, NumOp, TypeError, Value, arith, equals, order_cmp};
+use super::value::{
+    EvalResult, Num, NumOp, TypeError, Value, arith, compare, equals, order_cmp, order_value_cmp,
+};
 use crate::error::Result;
 use crate::id::Id;
 use oxrdf::Term;
 use oxsdatatypes::Double;
 use std::cmp::Ordering;
 use std::fmt::Write;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// The IRI of the aggregate that `collect()` compiles to.
@@ -74,48 +77,170 @@ type Arg<'c> = (Value, Option<Charge<'c>>);
 /// The elements of a list's lexical form, each as the text of one term or `null`, or
 /// `None` when the text is no list.
 pub fn list_items(lex: &str) -> Option<Vec<&str>> {
-    let body = lex.strip_prefix('[')?.strip_suffix(']')?;
-    let bytes = body.as_bytes();
-    let mut out = Vec::new();
-    let (mut start, mut i, mut depth) = (0, 0, 0u32);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'<' if bytes[i..].starts_with(b"<<(") => {
-                depth += 1;
-                i += 2;
-            }
-            b'<' => {
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-            }
-            b')' if bytes[i..].starts_with(b")>>") => {
-                depth = depth.checked_sub(1)?;
-                i += 2;
-            }
-            b' ' if depth == 0 => {
-                if i > start {
-                    out.push(body.get(start..i)?);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
+    Items::new(lex)?.collect()
+}
+
+/// The elements of a list one at a time. An element is `None` where the text is no list,
+/// which ends the list.
+struct Items<'a> {
+    body: &'a str,
+    at: usize,
+}
+
+impl<'a> Items<'a> {
+    fn new(lex: &'a str) -> Option<Items<'a>> {
+        let body = lex.strip_prefix('[')?.strip_suffix(']')?;
+        Some(Items { body, at: 0 })
     }
-    if depth != 0 || i > bytes.len() {
+
+    /// The end of the element that starts at the cursor.
+    fn end(&self) -> Option<usize> {
+        let bytes = self.body.as_bytes();
+        let (mut i, mut depth) = (self.at, 0u32);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'<' if bytes[i..].starts_with(b"<<(") => {
+                    depth += 1;
+                    i += 2;
+                }
+                b'<' => {
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                }
+                b')' if bytes[i..].starts_with(b")>>") => {
+                    depth = depth.checked_sub(1)?;
+                    i += 2;
+                }
+                b' ' if depth == 0 => return Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        // an open quote, IRI or triple term runs past the end
+        (depth == 0 && i == bytes.len()).then_some(i)
+    }
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = Option<&'a str>;
+
+    fn next(&mut self) -> Option<Option<&'a str>> {
+        while self.body.as_bytes().get(self.at) == Some(&b' ') {
+            self.at += 1;
+        }
+        if self.at >= self.body.len() {
+            return None;
+        }
+        let end = self.end();
+        let item = end.and_then(|end| self.body.get(self.at..end));
+        self.at = match item {
+            Some(_) => end.unwrap_or(self.body.len()),
+            None => self.body.len(),
+        };
+        Some(item)
+    }
+}
+
+/// The value of an element, or `None` for null and for text that is no term.
+fn item_value(item: &str) -> Option<Value> {
+    if item == "null" {
         return None;
     }
-    if start < bytes.len() {
-        out.push(body.get(start..)?);
+    Term::from_str(item).ok().map(|t| Value::from_term(&t))
+}
+
+/// Cypher's `=` of two lists: false when their lengths or two of their elements differ,
+/// and otherwise null when an element is compared with null.
+fn equal_lists(a: &str, b: &str) -> Option<bool> {
+    let (Some(mut x), Some(mut y)) = (Items::new(a), Items::new(b)) else {
+        return Some(a == b);
+    };
+    let mut null = false;
+    loop {
+        let (p, q) = match (x.next(), y.next()) {
+            (None, None) => return (!null).then_some(true),
+            (Some(Some(p)), Some(Some(q))) => (p, q),
+            (None, _) | (_, None) => return Some(false),
+            _ => return Some(a == b),
+        };
+        // the text of an IRI or a blank node is its identity
+        if p == q && (p.starts_with("_:") || p.starts_with('<') && !p.starts_with("<<(")) {
+            continue;
+        }
+        match (item_value(p), item_value(q)) {
+            (Some(v), Some(w)) => match cypher_equals(&v, &w) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => null = true,
+            },
+            _ => null = true,
+        }
     }
-    Some(out)
+}
+
+/// Cypher's `<` and `>` of two lists: the first elements that differ decide, and a list
+/// comes after its own beginning. `None` is null, for elements that do not compare.
+pub(super) fn compare_lists(a: &str, b: &str) -> Option<Ordering> {
+    let (mut x, mut y) = (Items::new(a)?, Items::new(b)?);
+    loop {
+        let (p, q) = match (x.next(), y.next()) {
+            (None, None) => return Some(Ordering::Equal),
+            (None, Some(_)) => return Some(Ordering::Less),
+            (Some(_), None) => return Some(Ordering::Greater),
+            (Some(p), Some(q)) => (item_value(p?)?, item_value(q?)?),
+        };
+        if cypher_equals(&p, &q)? {
+            continue;
+        }
+        return compare(&p, &q).ok().flatten();
+    }
+}
+
+pub(super) fn is_list(v: &Value) -> bool {
+    list_lex(v).is_some()
+}
+
+/// The order of two literals of which one or both are lists: a list comes last.
+pub(super) fn order_values(a: &Value, b: &Value) -> Ordering {
+    match (list_lex(a), list_lex(b)) {
+        (Some(x), Some(y)) => order_lists(x, y),
+        (x, y) => x.is_some().cmp(&y.is_some()),
+    }
+}
+
+/// The order of two lists in `ORDER BY`, `min()` and `max()`, which is total up to equal
+/// elements. The elements compare by the rank of their types and then by value, null
+/// comes after every value, and a list comes after its own beginning.
+fn order_lists(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = match (Items::new(a), Items::new(b)) {
+        (Some(x), Some(y)) => (x, y),
+        // text that is no list comes last
+        (x, y) => return x.is_none().cmp(&y.is_none()).then_with(|| a.cmp(b)),
+    };
+    loop {
+        let (p, q) = match (x.next(), y.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(p), Some(q)) => (p.and_then(item_value), q.and_then(item_value)),
+        };
+        let order = match (&p, &q) {
+            (Some(v), Some(w)) => rank(v)
+                .cmp(&rank(w))
+                .then_with(|| order_value_cmp(Some(v), Some(w))),
+            _ => p.is_none().cmp(&q.is_none()),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 /// The list literal of `items` (`None` for null).
@@ -197,11 +322,27 @@ fn small_integer(v: &Value) -> EvalResult<i64> {
 }
 
 /// Cypher equality of two values that are not null: SPARQL's `=`, and false where the
-/// types cannot be compared.
-pub(super) fn cypher_equals(a: &Value, b: &Value) -> bool {
+/// types cannot be compared. `None` is null, which only lists that hold a null give.
+fn cypher_equals(a: &Value, b: &Value) -> Option<bool> {
     match (a, b) {
-        (Value::Other { lex: x, dt: d }, Value::Other { lex: y, dt: e }) => d == e && x == y,
-        _ => equals(a, b).unwrap_or(false),
+        (Value::Other { lex: x, dt: d }, Value::Other { lex: y, dt: e }) => {
+            if d == e && &**d == LIST {
+                equal_lists(x, y)
+            } else {
+                Some(d == e && x == y)
+            }
+        }
+        _ => Some(equals(a, b).unwrap_or(false)),
+    }
+}
+
+/// The memory for the elements that a comparison of two lists decodes, if both are lists.
+fn list_charge<'c>(ctx: &'c Ctx, a: &Value, b: &Value) -> EvalResult<Option<Charge<'c>>> {
+    match (list_lex(a), list_lex(b)) {
+        (Some(x), Some(y)) => {
+            charged(ctx, x.len().saturating_add(y.len()).saturating_mul(4)).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -338,7 +479,8 @@ pub(super) fn call<'c>(
         "cypherEq" => {
             let (a, _a) = arg(0)?;
             let (b, _b) = arg(1)?;
-            boolean(cypher_equals(&a, &b))
+            let _items = list_charge(ctx, &a, &b)?;
+            boolean(cypher_equals(&a, &b).ok_or(TypeError)?)
         }
         // `x IN [a, b, …]`: true when one is equal, null when none is and one is null
         "cypherIn" => {
@@ -346,8 +488,14 @@ pub(super) fn call<'c>(
             let mut null = false;
             for i in 1..n {
                 match arg(i) {
-                    Ok((v, _v)) if cypher_equals(&x, &v) => return boolean(true),
-                    Ok(_) => {}
+                    Ok((v, _v)) => {
+                        let _items = list_charge(ctx, &x, &v)?;
+                        match cypher_equals(&x, &v) {
+                            Some(true) => return boolean(true),
+                            Some(false) => {}
+                            None => null = true,
+                        }
+                    }
                     Err(_) => null = true,
                 }
             }
@@ -1031,7 +1179,112 @@ mod tests {
                 "_:b1"
             ]
         );
+        assert_eq!(list_items("[  <urn:a>  1 ]").unwrap(), ["<urn:a>", "1"]);
+        assert!(list_items("[<urn:open]").is_none());
         assert!(list_items("nope").is_none());
         assert!(list_items("[\"open]").is_none());
+    }
+
+    fn list(items: &str) -> Value {
+        Value::Other {
+            lex: format!("[{items}]").into(),
+            dt: LIST.into(),
+        }
+    }
+
+    /// An integer, a decimal and a double as elements of a list.
+    fn number(lex: &str, t: &str) -> String {
+        format!("\"{lex}\"^^<http://www.w3.org/2001/XMLSchema#{t}>")
+    }
+
+    #[test]
+    fn lists_are_equal_by_their_elements() {
+        let (one, exact) = (number("1", "integer"), number("1.0", "decimal"));
+        let eq = |a: &str, b: &str| cypher_equals(&list(a), &list(b));
+        assert_eq!(eq("", ""), Some(true));
+        assert_eq!(eq(&one, &exact), Some(true));
+        assert_eq!(eq(&one, "\"1\""), Some(false));
+        assert_eq!(eq(&one, &format!("{one} {one}")), Some(false));
+        assert_eq!(eq(&one, "null"), None);
+        assert_eq!(eq("null", "null"), None);
+        // a difference decides, whatever the nulls are
+        assert_eq!(eq("null \"a\"", "null \"b\""), Some(false));
+        assert_eq!(eq("null", "null null"), Some(false));
+        assert_eq!(eq("<urn:a> _:b", "<urn:a> _:b"), Some(true));
+        assert_eq!(cypher_equals(&list(&one), &Value::Bool(true)), Some(false));
+        // a list inside a list
+        let nest = |items: &str| list(items).to_term().to_string();
+        assert_eq!(eq(&nest(&one), &nest(&exact)), Some(true));
+        assert_eq!(eq(&nest(&one), &nest("null")), None);
+
+        let t = |b: bool| Some(format!("\"{b}\"{BOOL}"));
+        let (a, b) = ("spk:cypherList(1, 1/0)", "spk:cypherList(1, 2)");
+        assert_eq!(cell(&format!("spk:cypherEq({a}, {b})")), None);
+        assert_eq!(cell(&format!("spk:cypherIn({b}, {a})")), None);
+        assert_eq!(cell(&format!("spk:cypherIn({b}, {a}, {b})")), t(true));
+        assert_eq!(
+            cell(&format!("spk:cypherIn({b}, spk:cypherList(3), 1)")),
+            t(false)
+        );
+    }
+
+    #[test]
+    fn lists_compare_by_the_first_difference() {
+        let (one, two) = (number("1", "integer"), number("2", "integer"));
+        let cmp = |a: &str, b: &str| compare(&list(a), &list(b)).ok().flatten();
+        assert_eq!(cmp(&one, &two), Some(Ordering::Less));
+        assert_eq!(cmp(&two, &one), Some(Ordering::Greater));
+        assert_eq!(cmp(&one, &one), Some(Ordering::Equal));
+        assert_eq!(cmp(&one, &format!("{one} null")), Some(Ordering::Less));
+        assert_eq!(
+            cmp(&format!("{one} null"), &format!("{two} null")),
+            Some(Ordering::Less)
+        );
+        assert_eq!(cmp(&format!("{one} {two}"), &format!("{one} null")), None);
+        assert_eq!(cmp(&one, "\"a\""), None);
+        assert_eq!(compare(&list(&one), &Value::Bool(true)), Err(TypeError));
+    }
+
+    /// Cypher sorts strings before booleans before numbers before null inside a list.
+    #[test]
+    fn lists_sort_by_their_elements() {
+        let n = |lex: &str| number(lex, "integer");
+        let sorted = [
+            list(""),
+            list("\"a\""),
+            list(&format!("\"a\" {}", n("1"))),
+            list("\"a\" null"),
+            list("\"b\""),
+            list(&format!("{} \"a\"", n("2"))),
+            list(&n("10")),
+            list("null"),
+            list("null \"a\""),
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(order_cmp(Some(a), Some(b)), i.cmp(&j), "{a:?} and {b:?}");
+                let key = |v: &Value| super::super::sortkey::SortKey::new(Some(v.clone()));
+                assert_eq!(key(a).cmp(&key(b)), i.cmp(&j), "{a:?} and {b:?}");
+            }
+        }
+        // literals of other unknown types stay apart from the lists
+        let other = |lex: &str| Value::Other {
+            lex: lex.into(),
+            dt: "urn:other".into(),
+        };
+        let directed = Value::from_term(
+            &oxrdf::Literal::new_directional_language_tagged_literal_unchecked(
+                "[z]",
+                "en",
+                oxrdf::BaseDirection::Ltr,
+            )
+            .into(),
+        );
+        for v in [other("0"), other("[z]"), directed] {
+            for l in &sorted {
+                assert_eq!(order_cmp(Some(&v), Some(l)), Ordering::Less);
+                assert_eq!(order_cmp(Some(l), Some(&v)), Ordering::Greater);
+            }
+        }
     }
 }

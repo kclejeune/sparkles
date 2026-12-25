@@ -1025,6 +1025,12 @@ pub fn compare(a: &Value, b: &Value) -> EvalResult<Option<Ordering>> {
         {
             Some(super::cdt::compare_cdt(l1, l2, d1, false)?)
         }
+        // the lists of the Cypher view, whose comparison can be null
+        (Other { lex: l1, dt: d1 }, Other { lex: l2, dt: d2 })
+            if d1 == d2 && &**d1 == super::cypher::LIST =>
+        {
+            Some(super::cypher::compare_lists(l1, l2).ok_or(TypeError)?)
+        }
         _ if a.is_numeric() && b.is_numeric() => num_cmp(Num::of(a)?, Num::of(b)?),
         (Str(x), Str(y)) => Some(x.cmp(y)),
         (Lang(x, lx), Lang(y, ly)) if lx.eq_ignore_ascii_case(ly) => Some(x.cmp(y)),
@@ -1400,6 +1406,10 @@ pub(crate) fn order_value_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering 
             if d1 == d2 && super::cdt::is_cdt(d1) =>
         {
             super::cdt::compare_cdt_value(l1, l2, d1)
+        }
+        // the lists of the Cypher view, after the other literals of this rank
+        _ if super::cypher::is_list(a) || super::cypher::is_list(b) => {
+            super::cypher::order_values(a, b)
         }
         _ if a.is_numeric() && b.is_numeric() => {
             if let (Ok(na), Ok(nb)) = (Num::of(a), Num::of(b)) {
