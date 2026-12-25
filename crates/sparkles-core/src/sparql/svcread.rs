@@ -2505,7 +2505,12 @@ mod tests {
         let limit = 512 << 10;
         let ctx = cursor_ctx(limit);
         let (rows, _) = late_rows(&ctx, body(vec![row(1 << 10); 2_000]), &["s"]).unwrap();
-        assert_eq!(rows.map(|r| r.unwrap()).count(), 2_000);
+        let mut count = 0;
+        for row in rows {
+            row.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 2_000);
         let (mut rows, _) =
             late_rows(&ctx, body(vec![row(1), row(limit as usize)]), &["s"]).unwrap();
         assert!(rows.next().unwrap().is_ok());
