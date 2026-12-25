@@ -315,6 +315,69 @@ fn property_function_plans() {
     assert!(plain.contains("\"OptionalJoin\""), "{plain}");
 }
 
+/// `q` on its own thread, so that a planner that never returns fails the test instead of
+/// hanging it.
+fn rows_or_error(s: &Store, q: &str) -> Result<usize, String> {
+    let (snapshot, text) = (s.snapshot(), format!("{PREFIXES}{q}"));
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = query(snapshot, &text, &QueryOptions::default())
+            .map(|r| r.rows().unwrap().iter().count())
+            .map_err(|e| e.to_string());
+        let _ = done.send(r);
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+/// A list argument whose cells refer to themselves or to each other ends in OPTIONAL,
+/// where the planner looks for the variables the call reads.
+#[test]
+fn cyclic_list_arguments_in_optional_end() {
+    let s = ttl("@prefix : <http://example/> . :s :p \"a\" .");
+    // without an rdf:first the object is no list, and the store holds no cell that matches
+    // the patterns left over, so only the left row remains
+    for cells in [
+        "_:a rdf:rest _:a",
+        "_:a rdf:rest _:b . _:b rdf:rest _:a",
+        "_:a rdf:rest _:a , _:b . _:b rdf:rest _:a , _:b",
+    ] {
+        for call in ["concat", "str"] {
+            let optional = format!("?s :p ?o OPTIONAL {{ ?x apf:{call} _:a . {cells} }}");
+            for q in [
+                format!("SELECT * {{ {optional} }}"),
+                format!("SELECT ?s (COUNT(*) AS ?n) {{ {optional} }} GROUP BY ?s"),
+            ] {
+                assert_eq!(rows_or_error(&s, &q), Ok(1), "{q}");
+            }
+        }
+    }
+    // with one the call has a malformed list
+    for cells in [
+        "_:a rdf:first ?o ; rdf:rest _:a",
+        "_:a rdf:first _:a ; rdf:rest _:a",
+        "_:a rdf:first ?o ; rdf:rest _:b . _:b rdf:first ?o ; rdf:rest _:a",
+    ] {
+        let q = format!("SELECT * {{ ?s :p ?o OPTIONAL {{ ?x apf:concat _:a . {cells} }} }}");
+        let e = rows_or_error(&s, &q).unwrap_err();
+        assert!(e.contains("malformed argument list"), "{q}: {e}");
+    }
+    // cells shared by two paths are read once each, not once per path
+    let cells: String = (0..40)
+        .map(|i| format!("_:c{i} rdf:first _:c{0} ; rdf:rest _:c{0} . ", i + 1))
+        .collect();
+    let q = format!("SELECT * {{ ?s :p ?o OPTIONAL {{ ?x apf:concat _:c0 . {cells} }} }}");
+    let e = rows_or_error(&s, &q).unwrap_err();
+    assert!(e.contains("malformed argument list"), "{e}");
+    // a well-formed list still reads the left side, repeated elements included
+    check(
+        &s,
+        "SELECT ?x { ?s :p ?o OPTIONAL { ?x apf:concat (?o \"-\" ?o) } }",
+        "a-a",
+    );
+}
+
 const CONTAINER_DATA: &str = "PREFIX : <http://example/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>

@@ -370,18 +370,20 @@ pub fn read_vars(gp: &GraphPattern, out: &mut Vec<String>) {
                     out.push(v.as_str().to_string());
                 }
                 if o {
-                    // the object or the elements of its list
-                    let mut stack = vec![t.object.clone()];
+                    // the object or the elements of its list, each cell once: a query may
+                    // write cells that refer to themselves or share their tails
+                    let mut stack = vec![&t.object];
+                    let mut seen = FxHashSet::default();
                     while let Some(x) = stack.pop() {
                         match x {
                             TermPattern::Variable(v) => out.push(v.as_str().to_string()),
-                            TermPattern::BlankNode(b) => {
+                            TermPattern::BlankNode(b) if seen.insert(b) => {
                                 for c in patterns {
-                                    if matches!(&c.subject, TermPattern::BlankNode(x) if *x == b)
+                                    if matches!(&c.subject, TermPattern::BlankNode(x) if x == b)
                                         && matches!(&c.predicate, NamedNodePattern::NamedNode(p)
                                             if *p == rdf::FIRST || *p == rdf::REST)
                                     {
-                                        stack.push(c.object.clone());
+                                        stack.push(&c.object);
                                     }
                                 }
                             }
