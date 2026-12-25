@@ -448,8 +448,16 @@ fn prepare_physical(
     binding: super::triples::controlled::Binding,
 ) -> Result<(PreparedView, Resolved, Uuid)> {
     preparation.check()?;
-    let out =
-        main.prepare_physical_read_with_metadata(logical, at, policy, preparation, true, binding)?;
+    // Evidence and temporal proofs read retained states only.
+    let out = main.prepare_physical_read_with_metadata(
+        logical,
+        at,
+        policy,
+        preparation,
+        true,
+        false,
+        binding,
+    )?;
     preparation.check()?;
     Ok(out)
 }

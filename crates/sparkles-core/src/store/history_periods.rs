@@ -7,15 +7,16 @@
 //! an unknown bound, since the quad may have been removed, or removed and added again,
 //! in it.
 
-use super::changelog::{LogFilter, Unrecorded, UnrecordedReason};
-use super::diff::{Keys, QuadKey, key_id, key_quad, visible_key};
+use super::changelog::{
+    BudgetGuard, LogFilter, MemoryBudget, Unrecorded, UnrecordedReason, arc_slice_bytes, quad_bytes,
+};
+use super::diff::{Keys, QuadKey, key_id, key_quad, sort_checked_with, visible_key};
 use super::history_query::check_history_access;
 use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::hash_map::Entry;
 
-/// What an entry of the event table takes besides the terms of its quad.
-const QUAD_BYTES: u64 = 96;
+/// What the terms read from the state may take before they are dropped and read again.
+const STATE_TERMS_BYTES: u64 = 8 << 20;
 
 /// Constants looked up as index prefixes. A query that names more pairs of terms scans
 /// by one of them and filters by the other.
@@ -83,8 +84,16 @@ impl Holes {
 }
 
 /// Fold the recorded changes of one quad (`true` for an addition), in commit order, into
-/// its periods. `present` is whether the state at `head` has the quad.
-fn fold(events: &[(u64, bool)], holes: &Holes, present: bool, head: u64, out: &mut Vec<Span>) {
+/// its periods, giving each to `out` until it returns `false`. `present` is whether the
+/// state at `head` has the quad. Returns whether `out` took every period.
+fn fold(
+    events: &[(u64, bool)],
+    holes: &Holes,
+    present: bool,
+    head: u64,
+    check: &dyn Fn() -> Result<()>,
+    out: &mut dyn FnMut(Span) -> Result<bool>,
+) -> Result<bool> {
     let end = head.saturating_add(1);
     // the commit that added the quad, while a period is open
     let mut open: Option<u64> = None;
@@ -115,40 +124,42 @@ fn fold(events: &[(u64, bool)], holes: &Holes, present: bool, head: u64, out: &m
         earliest: f,
         latest: before - 1,
     };
-    for &(n, added) in events {
-        match (open, added) {
-            (None, true) => open = Some(n),
+    for (i, &(n, added)) in events.iter().enumerate() {
+        if i & 0x3FF == 0x3FF {
+            check()?;
+        }
+        let more = match (open, added) {
+            (None, true) => {
+                open = Some(n);
+                true
+            }
             (Some(f), true) => {
                 // it was removed in between, in a commit that is not recorded
-                out.push(lost(f, holes.between(f, n).map_or(n - 1, |h| h.1)));
                 open = Some(n);
+                out(lost(f, holes.between(f, n).map_or(n - 1, |h| h.1)))?
             }
             (Some(f), false) => {
-                match holes.between(f, n) {
-                    None => out.push(whole(f, n, Some(n - 1))),
-                    Some((_, last)) => {
-                        out.push(lost(f, last));
-                        out.push(found(f, n, Some(n - 1)));
-                    }
-                }
                 open = None;
+                match holes.between(f, n) {
+                    None => out(whole(f, n, Some(n - 1)))?,
+                    Some((_, last)) => out(lost(f, last))? && out(found(f, n, Some(n - 1)))?,
+                }
             }
-            (None, false) => out.push(found(known, n, Some(n - 1))),
+            (None, false) => out(found(known, n, Some(n - 1)))?,
+        };
+        if !more {
+            return Ok(false);
         }
         known = n;
     }
     match (open, present) {
         (Some(f), present) => match holes.between(f, end) {
-            None if present => out.push(whole(f, end, None)),
-            hole => {
-                out.push(lost(f, hole.map_or(head, |h| h.1)));
-                if present {
-                    out.push(found(f, end, None));
-                }
-            }
+            None if present => out(whole(f, end, None)),
+            hole => Ok(out(lost(f, hole.map_or(head, |h| h.1)))?
+                && (!present || out(found(f, end, None))?)),
         },
-        (None, true) => out.push(found(known, end, None)),
-        (None, false) => {}
+        (None, true) => out(found(known, end, None)),
+        (None, false) => Ok(true),
     }
 }
 
@@ -238,20 +249,87 @@ fn state_quads(
     Ok(())
 }
 
+/// The memory a query for periods holds, by what holds it. Everything is charged before
+/// it is allocated.
+struct Charges<'a> {
+    /// the recorded changes by quad: the table, the keys and their lists
+    events: BudgetGuard<'a>,
+    /// the graphs the caller may read, as looked up
+    memo: BudgetGuard<'a>,
+    /// the unrecorded ranges and the order of the quads
+    lists: BudgetGuard<'a>,
+    /// the periods listed
+    result: BudgetGuard<'a>,
+}
+
+/// Whether the caller may see a change of `k`, charging what the answer remembers.
+fn visible(
+    access: Option<&Arc<crate::access::GraphAccess>>,
+    readable: &mut FxHashMap<Arc<[u8]>, bool>,
+    memo: &mut BudgetGuard<'_>,
+    k: &QuadKey,
+) -> Result<bool> {
+    let Some(a) = access else { return Ok(true) };
+    if !a.read.is_all() && !readable.contains_key(&k[0]) {
+        memo.reserve_entry(readable)?;
+        memo.grow(arc_slice_bytes(k[0].len()))?;
+    }
+    Ok(visible_key(a, readable, k))
+}
+
+/// The periods found so far.
+struct Listing<'a> {
+    from: u64,
+    to: u64,
+    limit: usize,
+    periods: Vec<HistoryPeriod>,
+    truncated: bool,
+    charge: BudgetGuard<'a>,
+}
+
+impl Listing<'_> {
+    /// List a period of `k` when it may cover a commit of the range. `false` past the
+    /// limit.
+    fn add(&mut self, k: &QuadKey, s: Span) -> Result<bool> {
+        if s.earliest > self.to || s.latest < self.from {
+            return Ok(true);
+        }
+        if self.limit > 0 && self.periods.len() >= self.limit {
+            self.truncated = true;
+            return Ok(false);
+        }
+        self.charge.grow(quad_bytes(k))?;
+        let Some(quad) = key_quad(k) else {
+            return Ok(true);
+        };
+        self.charge.push(
+            &mut self.periods,
+            HistoryPeriod {
+                quad,
+                from: s.from,
+                to: s.to,
+                from_unknown: s.from_unknown,
+                to_unknown: s.to_unknown,
+            },
+        )?;
+        Ok(true)
+    }
+}
+
 impl ChangeLog {
     /// The periods of the quads that match `q`, up to the state of `snap`. Bounds given
     /// as [`HistoryBound::At`] must already be resolved.
     ///
-    /// A query keeps the matching changes of the whole log in memory until it ends.
-    /// `admit` is given the bytes they and the listed periods take, whenever that grows,
-    /// and refuses the query with an error. The quads that the log mentions come first,
-    /// in the order of their terms, and then those that it does not, which are read from
-    /// the state as they are listed.
+    /// A query keeps the matching changes of the whole log in memory until it ends. What
+    /// it holds must fit the capacity of the store's history cache, and `admit`, such as
+    /// a query's own budget, is told each new total before it is held and can refuse it.
+    /// The quads that the log mentions come first, in the order of their terms, and then
+    /// those that it does not, which are read from the state as they are listed.
     pub(crate) fn periods(
         &self,
         q: &HistoryQuery,
         snap: &Arc<Snapshot>,
-        admit: &mut dyn FnMut(u64) -> Result<()>,
+        admit: Option<&dyn Fn(u64) -> Result<()>>,
     ) -> Result<HistoryPeriods> {
         if q.op.is_some() || q.descending {
             return Err(Error::invalid(
@@ -260,44 +338,48 @@ impl ChangeLog {
         }
         let head = snap.commit;
         let check = || q.check();
-        let upto = self.prepare(q, head, Some(&check))?;
-        let (from, to) = self.bounds(q, head, &check, None)?;
+        let controls = q.controls();
+        let budget = MemoryBudget::new(self.history_cache_bytes()).admitted_by(admit);
+        let upto = self.prepare_unflushed(q, head, Some(&check))?;
+        self.flush_with(false, &controls, Some(&budget))?;
+        let (from, to) = self.bounds(q, head, &check, Some(&budget))?;
         let filter = q.filter();
         let access = q.access.as_ref().filter(|a| !a.reads_everything());
+        let mut held = Charges {
+            events: budget.guard(),
+            memo: budget.guard(),
+            lists: budget.guard(),
+            result: budget.guard(),
+        };
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
         let mut events: FxHashMap<QuadKey, Vec<(u64, bool)>> = FxHashMap::default();
-        let mut bytes = 0u64;
-        let mut unrecorded = self.scan(
+        let mut unrecorded = self.scan_with_control(
             1,
             upto,
             &filter,
             false,
             true,
             false,
-            None,
+            Some(&controls),
+            Some(&budget),
             &mut || q.check(),
             None,
             &mut |c, added, k: &QuadKey| {
-                if access.is_some_and(|a| !visible_key(a, &mut readable, k)) {
+                if !visible(access, &mut readable, &mut held.memo, k)? {
                     return Ok(true);
                 }
-                let list = match events.entry(k.clone()) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        bytes = bytes
-                            .saturating_add(QUAD_BYTES)
-                            .saturating_add(super::changelog::quad_bytes(k));
-                        e.insert(Vec::new())
-                    }
-                };
-                let held = list.capacity();
-                list.push((c.seq, added));
-                bytes = bytes
-                    .saturating_add(((list.capacity() - held) * size_of::<(u64, bool)>()) as u64);
-                admit(bytes)?;
+                if !events.contains_key(k) {
+                    held.events.reserve_entry(&mut events)?;
+                    held.events.grow(quad_bytes(k))?;
+                }
+                let list = events.entry(k.clone()).or_default();
+                held.events.push(list, (c.seq, added))?;
                 Ok(true)
             },
         )?;
+        let ranges = size_of::<Unrecorded>() + size_of::<(u64, u64)>();
+        held.lists
+            .grow((unrecorded.capacity() as u64 + 1).saturating_mul(ranges as u64))?;
         if upto < head {
             // a read-only log that ends before the state
             unrecorded.push(Unrecorded {
@@ -319,34 +401,24 @@ impl ChangeLog {
             return Ok(result);
         }
         let state = snap.asserted();
-        let mut spans = Vec::new();
-        // List what a quad's periods have in the range; `false` past the limit.
-        let mut list = |k: &QuadKey, spans: &mut Vec<Span>, bytes: &mut u64| -> Result<bool> {
-            for s in spans.drain(..) {
-                if s.earliest > to || s.latest < from {
-                    continue;
-                }
-                if q.limit > 0 && result.periods.len() >= q.limit {
-                    result.truncated = true;
-                    return Ok(false);
-                }
-                let Some(quad) = key_quad(k) else { continue };
-                *bytes = bytes
-                    .saturating_add(super::changelog::quad_bytes(k))
-                    .saturating_add(size_of::<HistoryPeriod>() as u64);
-                admit(*bytes)?;
-                result.periods.push(HistoryPeriod {
-                    quad,
-                    from: s.from,
-                    to: s.to,
-                    from_unknown: s.from_unknown,
-                    to_unknown: s.to_unknown,
-                });
-            }
-            Ok(true)
+        let mut listing = Listing {
+            from,
+            to,
+            limit: q.limit,
+            periods: Vec::new(),
+            truncated: false,
+            charge: held.result,
         };
-        let mut logged: Vec<&QuadKey> = events.keys().collect();
-        logged.sort_unstable();
+        let mut logged: Vec<&QuadKey> = Vec::new();
+        held.lists.reserve(&mut logged, events.len())?;
+        for (i, k) in events.keys().enumerate() {
+            if i & 0x3FF == 0 {
+                q.check()?;
+            }
+            logged.push(k);
+        }
+        sort_checked_with(&mut logged, check)?;
+        let mut more = true;
         for (i, k) in logged.into_iter().enumerate() {
             if i & 0xFF == 0 {
                 q.check()?;
@@ -356,22 +428,39 @@ impl ChangeLog {
                 [Some(s), Some(p), Some(o), Some(g)] => state.contains(&[s, p, o, g])?,
                 _ => false,
             };
-            fold(&events[k], &holes, present, head, &mut spans);
-            if !list(k, &mut spans, &mut bytes)? {
-                return Ok(result);
+            more = fold(&events[k], &holes, present, head, &check, &mut |s| {
+                listing.add(k, s)
+            })?;
+            if !more {
+                break;
             }
         }
-        let mut keys = Keys::new(&state.generation);
-        state_quads(&state, &filter, &check, &mut |ids| {
-            let k = keys.quad(&ids)?;
-            if events.contains_key(&k) || access.is_some_and(|a| !visible_key(a, &mut readable, &k))
-            {
-                return Ok(true);
-            }
-            spans.clear();
-            fold(&[], &holes, true, head, &mut spans);
-            list(&k, &mut spans, &mut bytes)
-        })?;
+        if more {
+            let terms = std::cell::RefCell::new(budget.guard());
+            let admit = |bytes: u64| terms.borrow_mut().grow(bytes);
+            let mut keys = Keys::with_admission(&state.generation, Some(&admit));
+            state_quads(&state, &filter, &check, &mut |ids| {
+                if terms.borrow().held() > STATE_TERMS_BYTES {
+                    keys = Keys::with_admission(&state.generation, Some(&admit));
+                    terms.borrow_mut().resize(0)?;
+                }
+                let k = match keys.quad(&ids) {
+                    // the terms of the quads before this one need not stay cached
+                    Err(Error::BudgetExceeded(_)) => {
+                        keys = Keys::with_admission(&state.generation, Some(&admit));
+                        terms.borrow_mut().resize(0)?;
+                        keys.quad(&ids)?
+                    }
+                    k => k?,
+                };
+                if events.contains_key(&k) || !visible(access, &mut readable, &mut held.memo, &k)? {
+                    return Ok(true);
+                }
+                fold(&[], &holes, true, head, &check, &mut |s| listing.add(&k, s))
+            })?;
+        }
+        result.periods = listing.periods;
+        result.truncated = listing.truncated;
         Ok(result)
     }
 }
@@ -384,10 +473,12 @@ impl Store {
     /// refuses are refused.
     ///
     /// The matching changes of the whole log are held in memory while the query runs,
-    /// up to [`Store::history_cache_capacity`].
+    /// up to [`Store::history_cache_capacity`]. The query's cancellation and deadline
+    /// also end its waits for a writer and for the log.
     pub fn history_periods(&self, q: &HistoryQuery) -> Result<HistoryPeriods> {
         // The head is bound before the evidence admission, as for the changes.
-        let head = self.head_commit();
+        let controls = q.controls();
+        let head = self.head_commit_until(&controls)?;
         let snap = self.snapshot();
         self.admit_history(q.access.as_deref())?;
         check_history_access(q.access.as_ref())?;
@@ -396,18 +487,7 @@ impl Store {
                 "this store has no change log".into(),
             ));
         };
-        let q = self.resolve_bounds(q, head)?;
-        let limit = self.history_cache_capacity();
-        log.periods(&q, &snap, &mut |requested| {
-            if requested > limit {
-                return Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Memory,
-                    limit,
-                    requested,
-                }));
-            }
-            Ok(())
-        })
+        log.periods(&self.resolve_bounds(q, head, &controls)?, &snap, None)
     }
 }
 
@@ -423,7 +503,11 @@ mod tests {
 
     fn folded(events: &[(u64, bool)], h: &[(u64, u64)], present: bool, head: u64) -> Vec<Bounds> {
         let mut out = Vec::new();
-        fold(events, &holes(h), present, head, &mut out);
+        let more = fold(events, &holes(h), present, head, &|| Ok(()), &mut |s| {
+            out.push(s);
+            Ok(true)
+        });
+        assert!(more.unwrap());
         out.into_iter()
             .map(|s| (s.from, s.to, s.from_unknown, s.to_unknown))
             .collect()
@@ -485,9 +569,46 @@ mod tests {
     }
 
     #[test]
+    fn the_fold_of_one_quad_stops_when_it_is_cancelled() {
+        let events: Vec<_> = (1..=100_000).map(|n| (n, n % 2 == 1)).collect();
+        let checks = std::cell::Cell::new(0);
+        let mut listed = 0;
+        let cancelled = fold(
+            &events,
+            &holes(&[]),
+            false,
+            100_000,
+            &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() > 2 {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            },
+            &mut |_| {
+                listed += 1;
+                Ok(true)
+            },
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert!(listed > 0 && listed < 2_000, "{listed}");
+    }
+
+    #[test]
     fn unknown_periods_keep_the_commits_they_may_cover() {
         let mut out = Vec::new();
-        fold(&[(2, true)], &holes(&[(4, 5)]), true, 9, &mut out);
+        fold(
+            &[(2, true)],
+            &holes(&[(4, 5)]),
+            true,
+            9,
+            &|| Ok(()),
+            &mut |s| {
+                out.push(s);
+                Ok(true)
+            },
+        )
+        .unwrap();
         assert_eq!((out[0].earliest, out[0].latest), (2, 4));
         assert_eq!((out[1].earliest, out[1].latest), (4, 9));
     }

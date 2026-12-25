@@ -314,7 +314,9 @@ impl super::Store {
         self.prepare_read_at(&At::Head, policy, preparation)
     }
 
-    /// Prepare an ordinary retained state, including legacy/unbound RDF history.
+    /// Prepare an ordinary past state, including legacy/unbound RDF history. A commit
+    /// that no generation retains is reconstructed from the change log, as by
+    /// [`Store::snapshot_at`](super::Store::snapshot_at).
     /// A selector inherited from another branch needs the actual owning main
     /// Store through `prepare_read_with_branch`, as with ordinary history reads.
     pub fn prepare_read_at(
@@ -360,11 +362,15 @@ impl super::Store {
             policy,
             preparation,
             inherited,
+            true,
             Binding::ReadWrite,
         )
         .map(|(view, _, _)| view)
     }
 
+    /// `from_log` allows a state that no generation retains to be reconstructed from the
+    /// change log. The operations that prove or compare retained states leave it off.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_physical_read_with_metadata(
         &self,
         logical: &super::Store,
@@ -372,6 +378,7 @@ impl super::Store {
         policy: Arc<GraphAccess>,
         preparation: &Preparation,
         inherited: bool,
+        from_log: bool,
         binding: Binding,
     ) -> Result<(PreparedView, crate::history::Resolved, uuid::Uuid)> {
         let selection = preparation.selection_scope();
@@ -381,11 +388,15 @@ impl super::Store {
         // grant can take the free granules first, so a refused estimate retries
         // once with the room the grant already covers.
         let (allowance, mut held) = selection.reserve_available()?;
+        let control = crate::history::LogStates {
+            inner: &selection,
+            from_log,
+        };
         let (snapshot, resolved, serving_branch, charge) = if inherited {
-            self.snapshot_at_prepared(logical, at, &selection, allowance)?
+            self.snapshot_at_prepared(logical, at, &control, allowance)?
         } else {
             let (snapshot, resolved, charge) =
-                logical.snapshot_at_inner(at, &selection, Some(allowance))?;
+                logical.snapshot_at_inner(at, &control, Some(allowance))?;
             (snapshot, resolved, logical.branch_id(), charge)
         };
         if snapshot.mask.is_some() {
@@ -400,7 +411,13 @@ impl super::Store {
         };
         let retained = charge
             .delta_bytes
-            .checked_add(snapshot.generation.retained_bytes_with(&limit)?)
+            .checked_add(
+                snapshot
+                    .generation
+                    .retained_bytes_with(&limit)?
+                    // a reconstructed state also keeps the generation it was undone from
+                    .max(charge.generation_bytes),
+            )
             .and_then(|bytes| bytes.checked_add(crate::history::READ_METADATA_BYTES))
             .ok_or_else(|| selection.exhausted())?;
         if retained > allowance {

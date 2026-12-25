@@ -124,9 +124,9 @@ impl ChangeLog {
         // finished, and every later one sees the pin.
         let upto = self.prepare(&q, upto, check)?;
         after_prepare()?;
-        let hold = {
+        let (hold, resets) = {
             let _inner = self.inner.lock();
-            self.pin(0)
+            (self.pin(0), self.resets.load(Ordering::Acquire))
         };
         // The log is on while the pin is held: turning it off swaps the switch with
         // `pins` locked, so it either finished before the pin and is seen here, or sees
@@ -157,6 +157,7 @@ impl ChangeLog {
             done: from > to,
             ro: RoCursor::default(),
             pin,
+            resets,
         })
     }
 }
@@ -173,6 +174,8 @@ pub(crate) struct HistoryPages {
     /// where a read-only log's next page starts
     ro: RoCursor,
     pin: Option<LogPin>,
+    /// the log's count of resets when the range was pinned
+    resets: u64,
 }
 
 /// One page: the matching changes of whole commits, in the order of the query.
@@ -434,6 +437,16 @@ impl HistoryPages {
                     Error::Conflict("a pinned history segment was deleted during the read, possibly by branch or dataset deletion".into()),
                 other => other,
             })?;
+            // A reset discards the records that the pin holds, as when a replica adopts
+            // another state of its head. It runs under the log's lock, so a scan that
+            // still sees the old count read all of its page before it.
+            if self.log.resets.load(Ordering::Acquire) != self.resets {
+                return Err(Error::Conflict(
+                    "the change log was replaced while this query was reading it; run the \
+                     query again"
+                        .into(),
+                ));
+            }
             false
         };
         drop(visit);

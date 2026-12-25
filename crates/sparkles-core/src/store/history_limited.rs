@@ -426,7 +426,7 @@ impl Store {
         &self,
         logical: &Store,
         at: &At,
-        preparation: &crate::access::Preparation,
+        preparation: &dyn ReadControl,
         memory: u64,
     ) -> Result<(Arc<Snapshot>, Resolved, uuid::Uuid, SnapshotCharge)> {
         if self.is_branch()

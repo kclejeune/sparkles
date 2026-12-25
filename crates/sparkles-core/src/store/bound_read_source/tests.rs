@@ -718,3 +718,53 @@ fn selection_sizing_follows_whole_granule_growth() {
     assert_eq!(grant.granted(), 4 << 20);
     drop(view);
 }
+
+/// Ordinary controlled reads take a state that no generation holds from the change log.
+/// A bounded view, which proofs are made from, takes retained states only.
+#[test]
+fn ordinary_reads_reconstruct_expired_commits_and_bounded_views_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = super::super::Store::open(dir.path(), Default::default()).unwrap();
+    let long = "x".repeat(256 << 10);
+    update(
+        &store,
+        &format!("INSERT DATA {{ <urn:first> <urn:p> \"{long}\" }}"),
+    );
+    let first = At::Commit(store.head_commit().seq);
+    update(
+        &store,
+        "DELETE { ?s ?p ?o } INSERT { <urn:second> <urn:p> 2 } WHERE { ?s ?p ?o }",
+    );
+    store.compact().unwrap();
+    assert!(!store.history().reconstructable.iter().any(|r| r.0 <= 1));
+    let policy = Arc::new(GraphAccess::all());
+    let prep = preparation();
+    let read = |view: PreparedView| {
+        rows(
+            view.read_source(),
+            &store,
+            policy.clone(),
+            "SELECT ?s WHERE { ?s <urn:p> ?o }",
+        )
+    };
+    // the reconstruction is charged to the preparation, whose refusal caches nothing
+    let small = Preparation::new(Control::none(), 384 << 10).unwrap();
+    assert!(matches!(
+        store.prepare_read_at(&first, policy.clone(), &small),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(store.history().cache_entries, 0);
+    let view = store
+        .prepare_read_at(&first, policy.clone(), &prep)
+        .unwrap();
+    assert_eq!(read(view), ["<urn:first>"]);
+    let view = store
+        .prepare_read_with_branch(&store, &first, policy.clone(), &prep)
+        .unwrap();
+    assert_eq!(read(view), ["<urn:first>"]);
+    // also when the history cache already holds the reconstructed state
+    assert!(matches!(
+        crate::access::prepare_bounded_view(&store, &store, &first, policy.clone(), &prep),
+        Err(Error::HistoryGone(_))
+    ));
+}

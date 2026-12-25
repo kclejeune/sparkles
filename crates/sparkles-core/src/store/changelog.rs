@@ -121,17 +121,37 @@ pub(super) fn memory_budget(limit: u64, requested: u64) -> Error {
 /// Tracks live bytes across overlapping allocations in a bounded history scan:
 /// accumulated results, access memo, unrecorded holes, cold index buffers,
 /// candidate cursor scratch, and the record currently being read or decoded.
-pub(crate) struct MemoryBudget {
+pub(crate) struct MemoryBudget<'h> {
     limit: u64,
     used: std::cell::Cell<u64>,
+    /// Told the total before it grows, and refuses it with an error. A second budget
+    /// that must admit the same bytes, such as a query's, is charged through it.
+    admit: Option<&'h dyn Fn(u64) -> Result<()>>,
+    /// Whether the log may keep a segment index that this scan decoded in its cache, as
+    /// an unbudgeted scan does. The charge then covers the decoding only.
+    shares_indexes: bool,
 }
 
-impl MemoryBudget {
+impl<'h> MemoryBudget<'h> {
     pub(super) fn new(limit: u64) -> Self {
         Self {
             limit,
             used: std::cell::Cell::new(0),
+            admit: None,
+            shares_indexes: false,
         }
+    }
+
+    /// A budget whose growth `admit` must accept as well.
+    pub(super) fn admitted_by(mut self, admit: Option<&'h dyn Fn(u64) -> Result<()>>) -> Self {
+        self.admit = admit;
+        self
+    }
+
+    /// A budget whose scans keep the segment indexes they decode in the log's cache.
+    pub(super) fn sharing_indexes(mut self) -> Self {
+        self.shares_indexes = true;
+        self
     }
 
     pub(super) fn limit(&self) -> u64 {
@@ -154,6 +174,9 @@ impl MemoryBudget {
         if next > self.limit {
             return Err(memory_budget(self.limit, next));
         }
+        if let Some(admit) = self.admit {
+            admit(next)?;
+        }
         self.used.set(next);
         Ok(())
     }
@@ -172,11 +195,67 @@ impl MemoryBudget {
 }
 
 pub(super) struct BudgetGuard<'a> {
-    budget: &'a MemoryBudget,
+    budget: &'a MemoryBudget<'a>,
     bytes: u64,
 }
 
 impl BudgetGuard<'_> {
+    /// The bytes held.
+    pub(super) fn held(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Hold `bytes` more.
+    pub(super) fn grow(&mut self, bytes: u64) -> Result<()> {
+        self.resize(self.bytes.saturating_add(bytes))
+    }
+
+    /// Append `value`. When `v` must grow, its new allocation is charged beside the old
+    /// one before it is made.
+    pub(super) fn push<T>(&mut self, v: &mut Vec<T>, value: T) -> Result<()> {
+        if v.len() == v.capacity() {
+            self.reserve(v, v.capacity().max(4))?;
+        }
+        v.push(value);
+        Ok(())
+    }
+
+    /// Make room for `more` values in `v`, charged as [`BudgetGuard::push`] does.
+    pub(super) fn reserve<T>(&mut self, v: &mut Vec<T>, more: usize) -> Result<()> {
+        let size = std::mem::size_of::<T>() as u64;
+        let old = (v.capacity() as u64).saturating_mul(size);
+        let new = (v.len().saturating_add(more) as u64).saturating_mul(size);
+        if new <= old {
+            return Ok(());
+        }
+        self.grow(new)?;
+        let rest = self.bytes.saturating_sub(old).saturating_sub(new);
+        v.try_reserve_exact(more)
+            .map_err(|_| Error::HistoryUnsupported("a history allocation was refused".into()))?;
+        self.resize(rest.saturating_add((v.capacity() as u64).saturating_mul(size)))
+    }
+
+    /// Make room for one more entry in `map`, charging the grown table beside the old one
+    /// before it is made.
+    pub(super) fn reserve_entry<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut FxHashMap<K, V>,
+    ) -> Result<()> {
+        if map.len() < map.capacity() {
+            return Ok(());
+        }
+        let entry = std::mem::size_of::<(K, V)>();
+        let old = table_bytes(map.capacity(), entry);
+        self.grow(table_bytes(map.capacity() + 1, entry))?;
+        let rest = self
+            .bytes
+            .saturating_sub(old)
+            .saturating_sub(table_bytes(map.capacity() + 1, entry));
+        map.try_reserve(1)
+            .map_err(|_| Error::HistoryUnsupported("a history allocation was refused".into()))?;
+        self.resize(rest.saturating_add(table_bytes(map.capacity(), entry)))
+    }
+
     pub(super) fn resize(&mut self, new_bytes: u64) -> Result<()> {
         if new_bytes > self.bytes {
             self.budget.charge(new_bytes - self.bytes)?;
@@ -215,6 +294,11 @@ pub(super) fn quad_bytes(k: &QuadKey) -> u64 {
 /// `capacity` entries: its buckets of entries and their control bytes, as the standard
 /// map sizes them.
 pub(super) fn memo_table_bytes(capacity: usize) -> u64 {
+    table_bytes(capacity, std::mem::size_of::<(Arc<[u8]>, bool)>())
+}
+
+/// The bytes of a hash map's table for `capacity` entries of `entry` bytes each.
+fn table_bytes(capacity: usize, entry: usize) -> u64 {
     if capacity == 0 {
         return 0;
     }
@@ -223,7 +307,7 @@ pub(super) fn memo_table_bytes(capacity: usize) -> u64 {
         4..8 => 8,
         n => (n.saturating_mul(8) / 7).next_power_of_two(),
     } as u64;
-    buckets * (std::mem::size_of::<(Arc<[u8]>, bool)>() as u64 + 1) + 16
+    buckets.saturating_mul(entry as u64 + 1).saturating_add(16)
 }
 
 /// The directory of a persistent store's change log.
@@ -1994,6 +2078,9 @@ pub(crate) struct LogLimits {
     pub default_max_bytes: u64,
     pub default_on: bool,
     pub bulk_max_quads: u64,
+    /// the capacity of the store's history cache, which also bounds what a query for
+    /// periods holds
+    pub history_cache_bytes: u64,
 }
 
 struct Inner {
@@ -2049,6 +2136,10 @@ pub struct ChangeLog {
     /// counted after the drop, so readers can tell without a lock that commits it held
     /// may be gone
     drops: AtomicU64,
+    /// How many times the log discarded all of its records and started again, counted
+    /// under `inner`. Pins do not hold a reset back, so a paged reader compares the count
+    /// and refuses to go on rather than read an empty log as the end of its range.
+    resets: AtomicU64,
     me: Weak<ChangeLog>,
 }
 
@@ -2076,6 +2167,11 @@ pub struct ChangeLogStatus {
 pub type CommitChangeMeta = (Option<Arc<str>>, Option<Arc<str>>);
 
 impl ChangeLog {
+    /// The capacity of the store's history cache.
+    pub(super) fn history_cache_bytes(&self) -> u64 {
+        self.limits.history_cache_bytes
+    }
+
     pub(super) fn read_only_through(&self) -> Option<u64> {
         self.readonly.as_ref().map(|reader| reader.through)
     }
@@ -2121,6 +2217,7 @@ impl ChangeLog {
             unrecorded_segments_inspected: AtomicU64::new(0),
             segment_headers_visited: AtomicU64::new(0),
             drops: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
             me: me.clone(),
         })
     }
@@ -2417,16 +2514,28 @@ impl ChangeLog {
     /// Like [`flush`](Self::flush), bounding log and pending-queue lock waits and
     /// backlog work to `o`'s deadline, cancellation, and `no_wait` controls.
     pub(crate) fn flush_until(&self, sync: bool, o: &crate::guard::WriteOptions) -> Result<()> {
+        self.flush_with(sync, o, None)
+    }
+
+    /// [`flush_until`](Self::flush_until) under any control. `budget` admits what a
+    /// record takes while it is built. A commit whose record the control or the budget
+    /// refuses stays queued for the next flush, and the log goes on recording.
+    pub(crate) fn flush_with<C: Control>(
+        &self,
+        sync: bool,
+        o: &C,
+        budget: Option<&MemoryBudget>,
+    ) -> Result<()> {
         if self.readonly.is_some() {
             // This mode cannot queue a record or own a writable file.
             return Ok(());
         }
-        o.check()?;
-        let mut inner = crate::budgeted::Control::lock(o, &self.inner)?;
+        o.check(0)?;
+        let mut inner = o.lock(&self.inner)?;
         loop {
-            o.check()?;
+            o.check(0)?;
             let next = {
-                let mut pending = crate::budgeted::Control::lock(o, &self.pending)?;
+                let mut pending = o.lock(&self.pending)?;
                 let item = pending.pop_front();
                 if item.is_none() {
                     self.scheduled.store(false, Ordering::Release);
@@ -2439,15 +2548,30 @@ impl ChangeLog {
             if inner.failed.is_some() {
                 continue;
             }
-            if let Err(e) = self.append_pending(&mut inner, p) {
-                tracing::warn!(target: "sparkles::store::changelog", error = %e, "the change log stopped recording");
-                inner.failed = Some(e.to_string());
-            }
+            let _held = match Self::prepare_pending(p, o, budget) {
+                Ok((rec, held)) => {
+                    if let Err(e) = self.append(&mut inner, rec) {
+                        tracing::warn!(target: "sparkles::store::changelog", error = %e, "the change log stopped recording");
+                        inner.failed = Some(e.to_string());
+                    }
+                    held
+                }
+                Err((p, e @ (Error::BudgetExceeded(_) | Error::Cancelled | Error::Timeout))) => {
+                    // `inner` is held, so no later commit has been recorded meanwhile
+                    self.pending.lock().push_front(p);
+                    return Err(e);
+                }
+                Err((_, e)) => {
+                    tracing::warn!(target: "sparkles::store::changelog", error = %e, "the change log stopped recording");
+                    inner.failed = Some(e.to_string());
+                    None
+                }
+            };
         }
         if sync {
             self.sync_locked(&mut inner)?;
         } else if inner.last_sync.elapsed() >= SYNC_EVERY {
-            o.check()?;
+            o.check(0)?;
             self.sync_locked(&mut inner)?;
         }
         Ok(())
@@ -2524,39 +2648,126 @@ impl ChangeLog {
 
     /// Turn a queued commit into a record and append it.
     fn append_pending(&self, inner: &mut Inner, p: Pending) -> Result<()> {
-        let commit = Arc::new(p.commit);
-        let rec = match p.body {
+        let (rec, _) = Self::prepare_pending(p, &Unlimited, None).map_err(|(_, e)| e)?;
+        self.append(inner, rec)
+    }
+
+    /// The record of a queued commit, with the charge of what it and its encoded form
+    /// take. An error gives the commit back.
+    #[allow(clippy::result_large_err)]
+    fn prepare_pending<'a, C: Control>(
+        p: Pending,
+        control: &C,
+        budget: Option<&'a MemoryBudget>,
+    ) -> std::result::Result<(Record, Option<BudgetGuard<'a>>), (Pending, Error)> {
+        let guard = std::cell::RefCell::new(budget.map(MemoryBudget::guard));
+        let admit = |bytes: u64| match guard.borrow_mut().as_mut() {
+            Some(guard) => guard.grow(bytes),
+            None => Ok(()),
+        };
+        let sort = |v: &mut Vec<(bool, QuadKey)>| {
+            if C::CHECKS {
+                super::diff::sort_checked_with(v, || control.check(0))
+            } else {
+                v.sort_unstable();
+                Ok(())
+            }
+        };
+        let Pending { commit, body } = p;
+        let rec = match body {
             PendingBody::Log {
                 generation,
                 changes,
             } => {
-                // net changes: a quad changed twice in one transaction cancels out
-                let mut net: FxHashMap<[Id; 4], bool> = FxHashMap::default();
-                for (op, q) in &changes {
-                    match net.entry(*q) {
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            e.remove();
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(*op == WAL_INSERT);
-                        }
+                let net = Self::net_changes(&generation, &changes, control, &admit, budget)
+                    .and_then(|mut net| sort(&mut net).map(|()| net));
+                match net {
+                    Ok(net) => Record::Changes(Arc::new(commit), net),
+                    Err(e) => {
+                        let body = PendingBody::Log {
+                            generation,
+                            changes,
+                        };
+                        return Err((Pending { commit, body }, e));
                     }
                 }
-                let mut keys = Keys::new(&generation);
-                let mut out = Vec::with_capacity(net.len());
-                for (q, add) in net {
-                    out.push((keys.quad(&q)?, add));
-                }
-                Record::Changes(commit, sorted(out))
             }
-            PendingBody::Keys(k) => Record::Changes(commit, sorted(k)),
-            PendingBody::Summary => Record::Summary(commit),
+            PendingBody::Keys(keys) => {
+                // the encoded record holds each distinct term once more
+                let bytes = |keys: &[(QuadKey, bool)]| -> u64 {
+                    keys.iter()
+                        .map(|(k, _)| k.iter().map(|t| t.len() as u64).sum::<u64>() + 32)
+                        .sum()
+                };
+                if budget.is_some()
+                    && let Err(e) = admit(bytes(&keys))
+                {
+                    let body = PendingBody::Keys(keys);
+                    return Err((Pending { commit, body }, e));
+                }
+                let mut net: Vec<_> = keys.into_iter().map(|(k, add)| (add, k)).collect();
+                if let Err(e) = sort(&mut net) {
+                    let keys = net.into_iter().map(|(add, k)| (k, add)).collect();
+                    let body = PendingBody::Keys(keys);
+                    return Err((Pending { commit, body }, e));
+                }
+                Record::Changes(Arc::new(commit), net)
+            }
+            PendingBody::Summary => Record::Summary(Arc::new(commit)),
             PendingBody::Gap { from } => Record::Gap {
                 from,
                 through: commit.seq,
             },
         };
-        self.append(inner, rec)
+        Ok((rec, guard.into_inner()))
+    }
+
+    /// The net changes of a write-ahead log commit, as keys in no order. With a budget,
+    /// `admit` is told what each step takes before it is taken.
+    fn net_changes<C: Control>(
+        generation: &Generation,
+        changes: &[(u8, [Id; 4])],
+        control: &C,
+        admit: &dyn Fn(u64) -> Result<()>,
+        budget: Option<&MemoryBudget>,
+    ) -> Result<Vec<(bool, QuadKey)>> {
+        let step = |i: usize| {
+            if C::CHECKS && i.is_multiple_of(CHECK_STRIDE) {
+                control.check(0)
+            } else {
+                Ok(())
+            }
+        };
+        if budget.is_some() {
+            // a table that grows holds the old one beside it
+            admit(table_bytes(changes.len(), size_of::<([Id; 4], bool)>()).saturating_mul(2))?;
+        }
+        // a quad changed twice in one transaction cancels out
+        let mut net: FxHashMap<[Id; 4], bool> = FxHashMap::default();
+        for (i, (op, q)) in changes.iter().enumerate() {
+            step(i)?;
+            match net.entry(*q) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    e.remove();
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(*op == WAL_INSERT);
+                }
+            }
+        }
+        let mut keys = if budget.is_some() {
+            // the list, and the flags and term references of the encoded record
+            admit(net.len() as u64 * (size_of::<(bool, QuadKey)>() as u64 + 32))?;
+            Keys::with_admission(generation, Some(admit))
+        } else {
+            Keys::new(generation)
+        };
+        let mut out = Vec::with_capacity(net.len());
+        for (i, (q, add)) in net.into_iter().enumerate() {
+            step(i)?;
+            out.push((add, keys.quad(&q)?));
+        }
+        Ok(out)
     }
 
     fn append(&self, inner: &mut Inner, rec: Record) -> Result<()> {
@@ -2756,7 +2967,7 @@ impl ChangeLog {
         drop(b);
         drop(raw_guard);
         let ix = Arc::new(ix);
-        if budget.is_none() {
+        if budget.is_none_or(|b| b.shares_indexes) {
             inner.cache.push_front((first, ix.clone()));
             inner.cache.truncate(INDEX_CACHE);
         }
@@ -2989,6 +3200,7 @@ impl ChangeLog {
         self.withdraw_padding();
         *inner = Inner::empty();
         self.drops.fetch_add(1, Ordering::Release);
+        self.resets.fetch_add(1, Ordering::Release);
         if let Some(dir) = &self.dir {
             let removed = std::fs::remove_dir_all(dir);
             if let Some(quota) = &self.quota {
@@ -3094,10 +3306,10 @@ impl ChangeLog {
         budget: Option<&MemoryBudget>,
     ) -> Result<Option<u64>> {
         if let Some(reader) = &self.readonly {
-            return reader.commit_at_time(ms, check);
+            return reader.commit_at_time(ms, budget, check);
         }
         check()?;
-        let mut inner = self.inner.lock();
+        let mut inner = FnMutControl::new(check).lock(&self.inner)?;
         let mut best = None;
         for i in 0..inner.segs.len() {
             check()?;
@@ -3189,7 +3401,7 @@ impl ChangeLog {
         visit: &mut Visit<'_>,
     ) -> Result<Vec<Unrecorded>> {
         if let Some(reader) = &self.readonly {
-            return reader.scan(from, to, filter, descending, check, visit);
+            return reader.scan(from, to, filter, descending, budget, check, visit);
         }
         let checked = no_wait || lock_control.is_some() || paged.is_some() || budget.is_some();
         if let Some(wo) = lock_control {
@@ -3202,6 +3414,8 @@ impl ChangeLog {
             self.inner.try_lock().ok_or(Error::WriterBusy)?
         } else if let Some(wo) = lock_control {
             crate::budgeted::Control::lock(wo, &self.inner)?
+        } else if budget.is_some() {
+            FnMutControl::new(check).lock(&self.inner)?
         } else {
             self.inner.lock()
         };
@@ -3593,7 +3807,7 @@ impl ChangeLog {
         self.unrecorded_in_checked(from, to, &mut || Ok(()))
     }
 
-    /// Like [`Self::unrecorded_in`], polling `check` before acquiring the log lock,
+    /// Like [`Self::unrecorded_in`], polling `check` while it waits for the log lock,
     /// before loading each overlapping segment index, and periodically within the scan.
     pub(crate) fn unrecorded_in_checked(
         &self,
@@ -3601,29 +3815,42 @@ impl ChangeLog {
         to: u64,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Unrecorded>> {
-        check()?;
+        self.unrecorded_in_with(from, to, &FnMutControl::new(check), None)
+    }
+
+    /// [`Self::unrecorded_in_checked`] under any control, with the indexes and the ranges
+    /// charged to `budget`.
+    pub(crate) fn unrecorded_in_with<C: Control>(
+        &self,
+        from: u64,
+        to: u64,
+        control: &C,
+        budget: Option<&MemoryBudget>,
+    ) -> Result<Vec<Unrecorded>> {
+        control.check(0)?;
         if let Some(reader) = &self.readonly {
             return reader.scan(
                 from,
                 to,
                 &LogFilter::default(),
                 false,
-                check,
+                budget,
+                &mut || control.check(0),
                 &mut |_, _, _| Ok(false),
             );
         }
         if from > to {
             return Ok(Vec::new());
         }
-        let mut inner = self.inner.lock();
-        let mut holes: Vec<Unrecorded> = Vec::new();
+        let mut inner = control.lock(&self.inner)?;
+        let mut holes = HoleCollector::new(budget, false);
         let Some(newest) = inner.last else {
             holes.push(Unrecorded {
                 from,
                 to,
                 reason: UnrecordedReason::BeforeLog,
-            });
-            return Ok(holes);
+            })?;
+            return holes.finish_with(control);
         };
         let oldest = inner
             .segs
@@ -3634,18 +3861,11 @@ impl ChangeLog {
                 from,
                 to: to.min(oldest - 1),
                 reason: UnrecordedReason::BeforeLog,
-            });
-        }
-        if to > newest {
-            holes.push(Unrecorded {
-                from: from.max(newest + 1),
-                to,
-                reason: UnrecordedReason::Gap,
-            });
+            })?;
         }
         let start = inner.segs.partition_point(|s| s.last < from);
         for i in start..inner.segs.len() {
-            check()?;
+            control.check(0)?;
             self.segment_headers_visited.fetch_add(1, Ordering::Relaxed);
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             // Check intersegment gaps before skipping a following segment so a query
@@ -3653,14 +3873,18 @@ impl ChangeLog {
             if i > 0
                 && let Some(gap) = segment_gap(inner.segs[i - 1].last, sf, from, to)
             {
-                holes.push(gap);
+                holes.push(gap)?;
             }
             if sf > to {
                 break;
             }
             self.unrecorded_segments_inspected
                 .fetch_add(1, Ordering::Relaxed);
-            let ix = self.index(&mut inner, i)?;
+            // the index drops before its charge
+            let (_ix_guard, ix) = {
+                let (ix, guard) = self.index_with(&mut inner, i, control, budget)?;
+                (guard, ix)
+            };
             let lo = ix.recs.partition_point(|r| r.seq < from);
             let hi = ix.recs.partition_point(|r| r.seq <= to);
             let hole_hi = hi
@@ -3670,31 +3894,29 @@ impl ChangeLog {
                         .is_some_and(|record| record.hole.is_some_and(|(first, _)| first <= to)),
                 );
             for (idx, r) in ix.recs[lo..hole_hi].iter().enumerate() {
-                if idx & 0x3FF == 0 {
-                    check()?;
+                if idx.is_multiple_of(CHECK_STRIDE) {
+                    control.check(0)?;
                 }
                 if let Some((f, reason)) = r.hole {
                     holes.push(Unrecorded {
                         from: f.max(from),
                         to: r.seq.min(to),
                         reason,
-                    });
+                    })?;
                 }
             }
             if sl >= to {
                 break;
             }
         }
-        holes.sort_by_key(|h| h.from);
-        holes.dedup_by(|b, a| {
-            if a.reason == b.reason && b.from <= a.to + 1 {
-                a.to = a.to.max(b.to);
-                true
-            } else {
-                false
-            }
-        });
-        Ok(holes)
+        if to > newest {
+            holes.push(Unrecorded {
+                from: from.max(newest + 1),
+                to,
+                reason: UnrecordedReason::Gap,
+            })?;
+        }
+        holes.finish_with(control)
     }
 
     /// Read the records of commits `from` through `to` in commit order, calling `visit`
@@ -3879,11 +4101,6 @@ impl Inner {
 
 /// Order net changes as records hold them: removals first, then additions, each by
 /// graph, subject, predicate and object.
-fn sorted(mut v: Vec<(QuadKey, bool)>) -> Vec<(bool, QuadKey)> {
-    v.sort_unstable_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    v.into_iter().map(|(k, add)| (add, k)).collect()
-}
-
 fn decode_record_meta_prefix(prefix: &[u8], expected_seq: u64) -> Option<ChangeCommit> {
     let mut c = Cur { b: prefix, i: 0 };
     let ty = c.u8()?;
@@ -4163,6 +4380,12 @@ impl Store {
             default_max_bytes: opts.change_log_max_bytes,
             default_on: opts.change_log,
             bulk_max_quads: opts.change_log_bulk_max_quads,
+            history_cache_bytes: opts
+                .shared
+                .as_ref()
+                .map_or(opts.history_cache_bytes, |scope| {
+                    scope.caches.history().capacity()
+                }),
         }
     }
 

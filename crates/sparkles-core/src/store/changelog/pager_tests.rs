@@ -1570,3 +1570,24 @@ fn check_pinned_deletion(deleted: impl FnOnce(&Path, &ChangeLog) -> PathBuf) {
     assert!(matches!(pages.next(4096, usize::MAX, &mut |_| Ok(())),
         Err(Error::Conflict(message)) if message.contains("deleted")));
 }
+
+/// A same-head adoption on a replica empties the log. A reader that has read some of the
+/// old history must not end as if the rest of its range had no changes.
+#[test]
+fn replacing_the_log_between_two_pulls_ends_the_read_with_an_error() {
+    let store = Store::in_memory(options());
+    fill(&store);
+    let log = store.change_log().unwrap();
+    let mut pages = log.pages(HistoryQuery::default(), 36).unwrap();
+    let first = pages.next(1, usize::MAX, &mut |_| Ok(())).unwrap();
+    assert!(!first.changes.is_empty() && !pages.done());
+    log.remove_all().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(pages.next(1, usize::MAX, &mut |_| Ok(())),
+            Err(Error::Conflict(message)) if message.contains("replaced")));
+    }
+    // a read that starts after it reports the commits as unrecorded
+    let r = store.history_changes(&HistoryQuery::default()).unwrap();
+    assert!(r.changes.is_empty());
+    assert_eq!((r.unrecorded[0].from, r.unrecorded[0].to), (1, 36));
+}

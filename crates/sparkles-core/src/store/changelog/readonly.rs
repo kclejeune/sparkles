@@ -150,6 +150,32 @@ impl CapturedSegment {
         )
     }
 
+    /// [`CapturedSegment::body_at`], with the body and the term table that its decoding
+    /// makes charged to `held` before each is allocated.
+    fn body_charged<C: Control>(
+        &self,
+        offset: u64,
+        control: &C,
+        held: Option<&mut BudgetGuard<'_>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(held) = held else {
+            return self.body_at(offset, control);
+        };
+        let Some(body) = self.body_at_admitted(offset, control, &mut |b| held.resize(b))? else {
+            return Ok(None);
+        };
+        let Some(f) = footprint_with(&body, control)? else {
+            return Ok(None);
+        };
+        // a term table that grows holds the old one beside it
+        held.resize(
+            (body.capacity() as u64)
+                .saturating_add(f.meta)
+                .saturating_add(f.terms.saturating_mul(2)),
+        )?;
+        Ok(Some(body))
+    }
+
     /// [`CapturedSegment::body_at`], telling `admit` the body's length before the body
     /// is allocated (item 829).
     fn body_at_admitted<C: Control>(
@@ -425,6 +451,7 @@ impl ReadOnlyLog {
             control,
             |body, c| decode_view_with(body, c, false),
             visit,
+            None,
         )
     }
 
@@ -434,13 +461,19 @@ impl ReadOnlyLog {
         control: &C,
         decode: impl for<'a> Fn(&'a [u8], &C) -> Result<Option<RecordView<'a, Terms>>>,
         visit: &mut RecordVisitor<'_, Terms>,
+        budget: Option<&MemoryBudget>,
     ) -> Result<()> {
         control.check(0)?;
         for (index, segment) in self.segments.iter().enumerate() {
             control.check(0)?;
             let mut offset = SEG_HEADER as u64;
             let mut previous = None;
-            while let Some(body) = segment.body_at(offset, control)? {
+            loop {
+                // the record drops before its charge
+                let mut held = budget.map(MemoryBudget::guard);
+                let Some(body) = segment.body_charged(offset, control, held.as_mut())? else {
+                    break;
+                };
                 let Some(record) = decode(&body, control)? else {
                     break;
                 };
@@ -468,6 +501,7 @@ impl ReadOnlyLog {
     pub(super) fn commit_at_time(
         &self,
         ms: i64,
+        budget: Option<&MemoryBudget>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<u64>> {
         let control = FnMutControl::new(check);
@@ -486,13 +520,23 @@ impl ReadOnlyLog {
                 }
                 Ok(true)
             },
+            budget,
         )?;
         Ok(best)
     }
 }
 
-fn push_with<C: Control, T>(values: &mut Vec<T>, value: T, control: &C) -> Result<()> {
+fn push_with<C: Control, T>(
+    values: &mut Vec<T>,
+    value: T,
+    control: &C,
+    guard: &mut Option<BudgetGuard<'_>>,
+) -> Result<()> {
     control.check(0)?;
+    if let Some(guard) = guard {
+        guard.push(values, value)?;
+        return control.check(0);
+    }
     if values.len() == values.capacity() {
         values.try_reserve(1).map_err(|_| {
             Error::HistoryUnsupported("history-query metadata allocation was refused".into())
@@ -509,12 +553,14 @@ struct RecordOffset {
 }
 
 impl ReadOnlyLog {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan(
         &self,
         from: u64,
         to: u64,
         filter: &LogFilter,
         descending: bool,
+        budget: Option<&MemoryBudget>,
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut Visit<'_>,
     ) -> Result<Vec<Unrecorded>> {
@@ -525,43 +571,56 @@ impl ReadOnlyLog {
             return Ok(Vec::new());
         }
         // These are query-execution temporaries, never retained on the view.
+        let mut held = budget.map(MemoryBudget::guard);
         let mut bounds = Vec::new();
         for _ in &self.segments {
-            push_with(&mut bounds, None, &control)?;
+            push_with(&mut bounds, None, &control, &mut held)?;
         }
         let mut local_holes = Vec::new();
         let mut reverse = Vec::new();
         let mut stopped = false;
-        self.walk(self.through, &control, &mut |segment, offset, record| {
-            bounds[segment] = Some(record.last());
-            if record.last() < from || record.first() > to {
-                return Ok(true);
-            }
-            let reason = match record {
-                RecordView::Summary(_) => Some(UnrecordedReason::Bulk),
-                RecordView::Gap { .. } => Some(UnrecordedReason::Gap),
-                RecordView::Changes { .. } => None,
-            };
-            if let Some(reason) = reason {
-                push_with(
-                    &mut local_holes,
-                    (
-                        segment,
-                        Unrecorded {
-                            from: from.max(record.first()),
-                            to: to.min(record.last()),
-                            reason,
-                        },
-                    ),
-                    &control,
-                )?;
-            } else if descending {
-                push_with(&mut reverse, RecordOffset { segment, offset }, &control)?;
-            } else if !stopped && !record.emit(filter, &control, visit)? {
-                stopped = true;
-            }
-            Ok(true)
-        })?;
+        self.walk_with(
+            self.through,
+            &control,
+            |body, c| decode_view_with(body, c, false),
+            &mut |segment, offset, record| {
+                bounds[segment] = Some(record.last());
+                if record.last() < from || record.first() > to {
+                    return Ok(true);
+                }
+                let reason = match record {
+                    RecordView::Summary(_) => Some(UnrecordedReason::Bulk),
+                    RecordView::Gap { .. } => Some(UnrecordedReason::Gap),
+                    RecordView::Changes { .. } => None,
+                };
+                if let Some(reason) = reason {
+                    push_with(
+                        &mut local_holes,
+                        (
+                            segment,
+                            Unrecorded {
+                                from: from.max(record.first()),
+                                to: to.min(record.last()),
+                                reason,
+                            },
+                        ),
+                        &control,
+                        &mut held,
+                    )?;
+                } else if descending {
+                    push_with(
+                        &mut reverse,
+                        RecordOffset { segment, offset },
+                        &control,
+                        &mut held,
+                    )?;
+                } else if !stopped && !record.emit(filter, &control, visit)? {
+                    stopped = true;
+                }
+                Ok(true)
+            },
+            budget,
+        )?;
         let mut holes = Vec::new();
         let (mut first, mut last) = (None, None);
         for (index, bound) in bounds.iter().enumerate() {
@@ -582,6 +641,7 @@ impl ReadOnlyLog {
                     reason: UnrecordedReason::BeforeLog,
                 },
                 &control,
+                &mut held,
             )?;
             return Ok(holes);
         };
@@ -596,6 +656,7 @@ impl ReadOnlyLog {
                     reason: UnrecordedReason::BeforeLog,
                 },
                 &control,
+                &mut held,
             )?;
         }
         if to > newest {
@@ -607,6 +668,7 @@ impl ReadOnlyLog {
                     reason: UnrecordedReason::Gap,
                 },
                 &control,
+                &mut held,
             )?;
         }
         let mut previous: Option<u64> = None;
@@ -619,7 +681,7 @@ impl ReadOnlyLog {
             if let Some(prev) = previous
                 && let Some(gap) = segment_gap(prev, start, from, to)
             {
-                push_with(&mut local_holes, (index, gap), &control)?;
+                push_with(&mut local_holes, (index, gap), &control, &mut held)?;
             }
             previous = Some(*end);
         }
@@ -627,8 +689,9 @@ impl ReadOnlyLog {
         if descending {
             for item in reverse.iter().rev() {
                 control.check(0)?;
+                let mut record_held = budget.map(MemoryBudget::guard);
                 let body = self.segments[item.segment]
-                    .body_at(item.offset, &control)?
+                    .body_charged(item.offset, &control, record_held.as_mut())?
                     .ok_or_else(|| {
                         Error::Corrupt("captured history record is no longer valid".into())
                     })?;
@@ -646,7 +709,7 @@ impl ReadOnlyLog {
             // Ordinary descending scans stop before collecting older segments'
             // holes once their visitor stops; global boundary holes stay visible.
             if stop_segment.is_none_or(|stop| segment >= stop) {
-                push_with(&mut holes, hole, &control)?;
+                push_with(&mut holes, hole, &control, &mut held)?;
             }
         }
         sort_holes_with::<true, _, _>(&mut holes, &control, |h| h.from)?;

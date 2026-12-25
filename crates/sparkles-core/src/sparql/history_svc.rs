@@ -684,7 +684,7 @@ fn lookup(ctx: &Ctx, spec: &HistorySpec, vars: &[VarId]) -> Result<Table> {
 }
 
 /// One lookup of `hist:periods`. The matching changes stay in memory until the periods
-/// are folded, charged to the query.
+/// are folded, charged to the query and held to the history cache's capacity.
 fn lookup_periods(
     ctx: &Ctx,
     spec: &HistorySpec,
@@ -693,15 +693,17 @@ fn lookup_periods(
     vars: &[VarId],
 ) -> Result<Table> {
     let credit = ctx.charge(0)?;
-    let mut held = 0u64;
-    let found = log.periods(q, &ctx.snap, &mut |bytes| {
+    let held = std::cell::Cell::new(0u64);
+    let admit = |bytes: u64| {
         // the charge grows in steps, since every change adds to it
-        if bytes > held {
-            held = bytes.saturating_add(64 << 10);
-            credit.resize(held)?;
+        if bytes > held.get() {
+            let next = bytes.saturating_add(64 << 10);
+            credit.resize(next)?;
+            held.set(next);
         }
         Ok(())
-    })?;
+    };
+    let found = log.periods(q, &ctx.snap, Some(&admit))?;
     ctx.check_rows(found.periods.len())?;
     let mut t = Table::new(vars.to_vec());
     let rows = RowMaker::new(spec, vars);

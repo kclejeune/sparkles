@@ -663,6 +663,10 @@ fn cold_lost_generation_returns_known_gone_metadata_without_substitution() {
     assert_ne!(old, family.current());
     assert!(old.is_dir());
     std::fs::remove_dir_all(old).unwrap();
+    // The branch's change log still brings back the exact state, from the retained state
+    // after it.
+    family.assert_exact(&main, &child);
+    std::fs::remove_dir_all(family.parent_root().join("changes")).unwrap();
     let before = durable_bytes(family.dir.path());
     let result = main.snapshot_at_with_branch_limited(
         &child,

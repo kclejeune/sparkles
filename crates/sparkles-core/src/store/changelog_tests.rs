@@ -628,6 +628,7 @@ fn change_log_quota_charges_records_even_when_they_fit_in_an_open_segment() {
             default_max_bytes: 0,
             default_on: true,
             bulk_max_quads: 0,
+            history_cache_bytes: 1 << 20,
         },
         quota.clone(),
     )
@@ -680,6 +681,7 @@ fn unrecorded_in_reports_intersegment_gap_across_enclosed_overlapping_and_adjace
             default_max_bytes: 0,
             default_on: true,
             bulk_max_quads: 100,
+            history_cache_bytes: 1 << 20,
         },
     );
     let mk_seg = |first: u64, last: u64| {

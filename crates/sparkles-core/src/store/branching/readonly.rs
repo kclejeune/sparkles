@@ -653,14 +653,21 @@ pub(in crate::store) enum OriginRead {
 impl Store {
     /// The caller chose an explicit absent resident UUID. This method rechecks
     /// that choice under opening serialization and never catches another error as
-    /// permission to search a different branch or recover a Store.
+    /// permission to search a different branch or recover a Store. A commit that no
+    /// generation of the branch retains is reconstructed from its captured change log
+    /// when `limit` allows it.
     pub(in crate::store) fn readonly_branch_snapshot_limited(
         &self,
         id: uuid::Uuid,
         at: &At,
         limit: &crate::history::ReadLimit<'_>,
     ) -> Result<OriginRead> {
-        self.readonly_branch_read_limited(id, at, Purpose::Snapshot, limit)
+        match self.readonly_branch_read_limited(id, at, Purpose::Snapshot, limit) {
+            Err(error) if limit.options.reconstructs_from_log() => {
+                self.cold_state_from_log(id, at, error, limit)
+            }
+            read => read,
+        }
     }
 
     pub(in crate::store) fn readonly_branch_read_limited(

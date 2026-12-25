@@ -6300,7 +6300,7 @@ impl Store {
         let (mut snap, resolved, charge, owner) = match (own, main) {
             (Err(e), Some(main)) if crate::branch::inherited_commit(&e).is_some() => {
                 let (snap, resolved, _, charge) =
-                    main.snapshot_at_prepared(self, at, preparation, allowance)?;
+                    main.snapshot_at_prepared(self, at, &control, allowance)?;
                 (snap, resolved, charge, main)
             }
             (own, _) => {

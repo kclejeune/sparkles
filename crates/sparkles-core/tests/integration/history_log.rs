@@ -2634,3 +2634,293 @@ fn commit_latency_with_and_without_the_change_log() {
         percentile(&mut v, 0.9)
     );
 }
+
+fn budget_exceeded<T>(r: sparkles_core::Result<T>) -> bool {
+    matches!(r, Err(Error::BudgetExceeded(_)))
+}
+
+#[test]
+fn periods_charge_what_they_hold_before_it_grows() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let reopen = |bytes: u64| {
+        Store::open(
+            &root,
+            StoreOptions {
+                history_cache_bytes: bytes,
+                // one segment, whose index a scan has to hold
+                change_log_segment_bytes: 64 << 20,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let s = reopen(64 << 20);
+    for i in 0..4 {
+        let body: String = (0..2000)
+            .map(|j| {
+                format!("GRAPH <urn:secret{j}> {{ <urn:s{i}x{j}> <urn:p> \"value {i} {j}\" }} ")
+            })
+            .collect();
+        upd(&s, &format!("INSERT DATA {{ {body} }}"));
+    }
+    s.compact().unwrap();
+    let all = s.history_periods(&HistoryQuery::default()).unwrap();
+    assert_eq!(all.periods.len(), 8000);
+    drop(all);
+    // none of the changes are visible, but each hidden graph is remembered
+    let hidden = HistoryQuery {
+        access: Some(Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(["urn:open"], &[])),
+            Graphs::none(),
+        ))),
+        ..Default::default()
+    };
+    assert!(s.history_periods(&hidden).unwrap().periods.is_empty());
+    // a query that lists nothing in its range holds the changes all the same
+    let nothing = HistoryQuery {
+        predicates: vec![NamedNode::new("urn:p").unwrap()],
+        limit: 1,
+        ..Default::default()
+    };
+    // through SPARQL the query's own budget holds as well as the history cache's size
+    let sparql = |s: &Store, bytes: u64| {
+        sparkles_core::sparql::query(
+            s.snapshot(),
+            &format!(
+                "{HIST} SELECT ?s {{ SERVICE hist:periods {{ << ?s ?p ?o >> hist:limit 1 }} }}"
+            ),
+            &QueryOptions {
+                max_memory_bytes: Some(bytes),
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .map(|r| r.len())
+    };
+    assert_eq!(sparql(&s, 64 << 20).unwrap(), 1);
+    assert!(budget_exceeded(sparql(&s, 1 << 20)));
+    drop(s);
+    let s = reopen(1 << 20);
+    assert!(budget_exceeded(s.history_periods(&HistoryQuery::default())));
+    assert!(budget_exceeded(s.history_periods(&nothing)));
+    assert!(budget_exceeded(sparql(&s, 64 << 20)));
+    drop(s);
+    let s = reopen(256 << 10);
+    assert!(budget_exceeded(s.history_periods(&hidden)));
+}
+
+#[test]
+fn a_history_query_waits_for_a_writer_under_its_controls() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let s = Store::in_memory(opts());
+    upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
+    let writer = s.write();
+    let run = |q: HistoryQuery| {
+        let started = Instant::now();
+        let r = std::thread::scope(|t| t.spawn(|| s.history_periods(&q)).join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        r.map(|r| r.periods.len())
+    };
+    let late = run(HistoryQuery {
+        deadline: Some(Instant::now() + Duration::from_millis(100)),
+        ..Default::default()
+    });
+    assert!(matches!(late, Err(Error::Timeout)), "{late:?}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        run(HistoryQuery {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        })
+    });
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    drop(writer);
+    assert_eq!(run(HistoryQuery::default()).unwrap(), 1);
+}
+
+/// A commit whose changes pass the page's limit keeps the exact counts of the graph that
+/// was asked for, also where the change log has only a summary of it.
+#[test]
+fn a_graph_feed_counts_a_large_bulk_commit_exactly() {
+    use sparkles_core::store::ChangesOptions;
+    for change_log in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                change_log,
+                bulk_threshold: 1,
+                change_log_bulk_max_quads: 10,
+                history_max_generations: 1000,
+                ..opts()
+            },
+        )
+        .unwrap();
+        s.set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(10_000),
+            ..Default::default()
+        })
+        .unwrap();
+        upd(&s, "INSERT DATA { <urn:x> <urn:p> 0 }");
+        let body: String = (0..500)
+            .map(|i| {
+                let g = if i % 5 == 0 { "g" } else { "h" };
+                format!("<urn:s{i}> <urn:p> \"{i}\" <urn:{g}> .\n")
+            })
+            .collect();
+        s.load(&[Source::from_bytes(
+            body.into_bytes(),
+            RdfFormat::NQuads,
+            None,
+        )])
+        .unwrap();
+        let graph = |g: &str| GraphName::from(NamedNode::new(g).unwrap());
+        let feed = |s: &Store, g: &str, max_quads| {
+            let o = ChangesOptions {
+                max_quads,
+                ..Default::default()
+            };
+            let p = s.graph_changes(1, &graph(g), &o).unwrap();
+            p.commits
+                .iter()
+                .map(|c| {
+                    (
+                        c.commit.seq,
+                        c.added,
+                        c.removed,
+                        c.complete(),
+                        c.iter().count(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (g, n) in [("urn:g", 100), ("urn:h", 400)] {
+            assert_eq!(feed(&s, g, 99), [(2, n, 0, false, 0)], "log {change_log}");
+        }
+        // the limit counts the changes of the graph, not those of the commit
+        assert_eq!(feed(&s, "urn:g", 100), [(2, 100, 0, true, 100)]);
+        assert!(feed(&s, "urn:absent", 99).is_empty());
+        // a comparison that the caller stops is stopped, not reported as a summary
+        let stop = ChangesOptions {
+            cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            ..Default::default()
+        };
+        assert!(matches!(
+            s.graph_changes(1, &graph("urn:g"), &stop),
+            Err(Error::Cancelled)
+        ));
+    }
+}
+
+/// A term larger than what is left of the budget is refused before the state holds it.
+#[test]
+fn reconstruction_charges_large_terms_before_it_holds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let s = Store::open(&root, opts()).unwrap();
+    let long = "x".repeat(3 << 20);
+    upd(&s, &format!("INSERT DATA {{ <urn:a> <urn:p> \"{long}\" }}"));
+    upd(&s, "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }");
+    upd(&s, "INSERT DATA { <urn:b> <urn:p> 1 }");
+    s.compact().unwrap();
+    let at = At::Commit(1);
+    let options = HistoryOptions::default();
+    assert!(budget_exceeded(s.snapshot_at_limited(
+        &at,
+        &options,
+        4 << 20
+    )));
+    let (snap, _, bytes) = s
+        .snapshot_at_limited_bytes(&at, &options, 64 << 20)
+        .unwrap();
+    assert_eq!(snap.len(), 1);
+    assert!(bytes >= 3 << 20, "{bytes}");
+    drop((snap, s));
+    // an ordinary read has the size of the history cache as its limit
+    let small = |bytes| StoreOptions {
+        history_cache_bytes: bytes,
+        ..opts()
+    };
+    let s = Store::open(&root, small(4 << 20)).unwrap();
+    assert!(budget_exceeded(state_at(&s, 1)));
+    assert_eq!(state_at(&s, 2).unwrap().len(), 0);
+    drop(s);
+    let s = Store::open(&root, small(64 << 20)).unwrap();
+    assert_eq!(state_at(&s, 1).unwrap().len(), 1);
+}
+
+/// The unopened store of a branch reads its expired commits from its own change log.
+#[test]
+fn a_cold_branch_reconstructs_its_expired_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), opts()).unwrap();
+    upd(&store, "INSERT DATA { <urn:main> <urn:p> 0 }");
+    let id = store.create_branch("cold", &Default::default()).unwrap().id;
+    let branch = store.branch("cold").unwrap();
+    let mut states = BTreeMap::new();
+    for i in 0..30 {
+        upd(
+            &branch,
+            &format!("INSERT DATA {{ <urn:s{i}> <urn:p> \"value {i}\" }}"),
+        );
+        if i % 3 == 2 {
+            upd(
+                &branch,
+                &format!(
+                    "DELETE DATA {{ <urn:s{}> <urn:p> \"value {}\" }}",
+                    i - 1,
+                    i - 1
+                ),
+            );
+        }
+        states.insert(branch.head_commit().seq, live(&branch));
+    }
+    branch.compact().unwrap();
+    let expired: Vec<u64> = states
+        .keys()
+        .copied()
+        .filter(|&n| !kept(&branch, n))
+        .collect();
+    assert!(expired.len() > 20, "{expired:?}");
+    drop(branch);
+    drop(store);
+
+    let store = Store::open(dir.path(), opts()).unwrap();
+    let options = HistoryOptions::default();
+    for seq in &expired {
+        let (snap, r, origin) = store
+            .snapshot_of_branch_limited(id, &At::Commit(*seq), &options, 64 << 20)
+            .unwrap_or_else(|e| panic!("commit {seq}: {e}"));
+        assert_eq!((r.commit.seq, snap.commit, origin), (*seq, *seq, id));
+        assert_eq!(&lines(&snap), &states[seq], "commit {seq}");
+    }
+    assert!(
+        store
+            .try_resident_branch(id, &Default::default())
+            .unwrap()
+            .is_none(),
+        "the branch stays unopened"
+    );
+    let first = At::Commit(expired[0]);
+    assert!(budget_exceeded(store.snapshot_of_branch_limited(
+        id,
+        &first,
+        &options,
+        64 << 10
+    )));
+    let cancelled = HistoryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.snapshot_of_branch_limited(id, &first, &cancelled, 64 << 20),
+        Err(Error::Cancelled)
+    ));
+}

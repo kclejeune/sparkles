@@ -4,7 +4,8 @@
 //! changes, newest first. The result is an ordinary delta over the later state's index,
 //! with a private dictionary for the terms that state no longer has.
 
-use super::changelog::{LogFilter, MemoryBudget, Unrecorded, UnrecordedReason};
+use super::branching::readonly::{OriginRead, Purpose};
+use super::changelog::{BudgetGuard, LogFilter, MemoryBudget, Unrecorded, UnrecordedReason};
 use super::diff::QuadKey;
 use super::history_limited::{self, SnapshotCharge};
 use super::*;
@@ -13,9 +14,6 @@ use crate::history::{At, LOG_GENERATION, Resolved};
 /// Commits undone per scan of the change log. The log's lock is released between scans,
 /// so a long reconstruction does not hold back the commits being recorded.
 const COMMITS_PER_SCAN: u64 = 256;
-
-/// Changes undone between two checks of the state's size.
-const CHANGES_PER_CHECK: u64 = 64;
 
 /// An estimate of what a dictionary entry takes besides its key, which the entry's list
 /// and map share.
@@ -69,12 +67,171 @@ impl Why {
 
 /// The state being taken back: a delta over a private generation.
 struct Undo<'a> {
-    generation: &'a Generation,
+    generation: Arc<Generation>,
     cache: &'a BlockCache,
     delta: Delta,
     /// the estimated size of the private dictionary
     vocab_bytes: u64,
-    changes: u64,
+    /// The state's part of the budget that it shares with the records being decoded.
+    held: BudgetGuard<'a>,
+}
+
+/// The state at a commit, taken back from a later one.
+struct Undone {
+    generation: Arc<Generation>,
+    delta: Delta,
+    vocab_bytes: u64,
+    /// the size of the state for a history cache
+    bytes: u64,
+}
+
+impl Undone {
+    /// What a reader that keeps the state holds, beside what `from` holds.
+    fn charge<C: HistoryRead>(&self, from: SnapshotCharge) -> SnapshotCharge {
+        if !C::ACCOUNTS {
+            return SnapshotCharge::default();
+        }
+        SnapshotCharge {
+            delta_bytes: history_limited::preparation_delta_bytes(&self.delta)
+                .max(history_limited::SHARED_SNAPSHOT_BYTES),
+            generation_bytes: from.generation_bytes.saturating_add(self.vocab_bytes),
+        }
+    }
+}
+
+/// What undoing the change log came to.
+enum Undoing {
+    Done(Box<Undone>),
+    Gone(Why),
+}
+
+/// The most that a reconstruction under `limit` may hold: what the read may still take,
+/// and never more than a history cache of `capacity` bytes, which the state must fit.
+fn ceiling<C: HistoryRead>(limit: &C, capacity: u64) -> u64 {
+    if C::ACCOUNTS {
+        limit.remaining().min(capacity)
+    } else {
+        capacity
+    }
+}
+
+/// A budget of that ceiling. A capped read has `admit` ask its own controls as well, and
+/// keeps the segment indexes it decodes to itself. Any other read leaves them in the
+/// log's cache, so that the next batch of commits finds them.
+fn budget<'a, C: HistoryRead>(
+    ceiling: u64,
+    admit: &'a dyn Fn(u64) -> Result<()>,
+) -> MemoryBudget<'a> {
+    let budget = MemoryBudget::new(ceiling);
+    if C::ACCOUNTS {
+        budget.admitted_by(Some(admit))
+    } else {
+        budget.sharing_indexes()
+    }
+}
+
+/// Take `from` back to commit `seq` by undoing the changes that `log` records after it.
+/// The decoded records and the growing state share one budget, and each is charged
+/// before it is made.
+fn undo_log<C: HistoryRead>(
+    log: &ChangeLog,
+    from: &Snapshot,
+    seq: u64,
+    limit: &C,
+    capacity: u64,
+    cache: &BlockCache,
+) -> Result<Undoing> {
+    // Only a delta can name delta terms, so a state without one needs none of them.
+    let terms = if from.delta.is_empty() {
+        0
+    } else {
+        from.dvocab_len
+    };
+    let vocab_bytes = if terms == 0 {
+        0
+    } else {
+        from.generation.dvocab.with(|v| v.fork_bytes(terms))
+    };
+    let admit = |bytes: u64| limit.check(bytes);
+    let budget = budget::<C>(ceiling(limit, capacity), &admit);
+    // the private copies are admitted before they are made
+    let mut held = budget.guard();
+    held.resize(state_bytes::<C>(&from.delta).saturating_add(vocab_bytes))?;
+    let mut undo = Undo {
+        generation: Arc::new(Generation::memory_branch(&from.generation, terms)),
+        cache,
+        delta: from.delta.clone(),
+        vocab_bytes,
+        held,
+    };
+    // Each scan of a captured log walks it from its start and holds no lock, so all of
+    // its commits are undone in one.
+    let batch = match log.read_only_through() {
+        Some(_) => u64::MAX,
+        None => COMMITS_PER_SCAN,
+    };
+    let mut high = from.commit;
+    while high > seq {
+        let low = high.saturating_sub(batch - 1).max(seq + 1);
+        let mut mismatch = None;
+        let holes = log.scan(
+            low,
+            high,
+            &LogFilter::default(),
+            true,
+            true,
+            false,
+            Some(&budget),
+            &mut || limit.check(0),
+            None,
+            &mut |c, added, k| {
+                if !undo.take_back(added, k, limit)? {
+                    mismatch = Some(c.seq);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        if let Some(at) = mismatch {
+            tracing::warn!(
+                target: "sparkles::store",
+                commit = seq,
+                record = at,
+                "the change log does not match the retained state it is undone from"
+            );
+            return Ok(Undoing::Gone(Why::Mismatch(at)));
+        }
+        // retention dropped records since the caller looked at the log's coverage
+        if let Some(hole) = holes.iter().max_by_key(|h| h.to) {
+            return Ok(Undoing::Gone(Why::Unrecorded(*hole)));
+        }
+        high = low - 1;
+    }
+    undo.admit::<C>(0)?;
+    limit.check(0)?;
+    let bytes = delta_bytes(&undo.delta).saturating_add(undo.vocab_bytes);
+    let Undo {
+        generation,
+        delta,
+        vocab_bytes,
+        ..
+    } = undo;
+    Ok(Undoing::Done(Box::new(Undone {
+        generation,
+        delta,
+        vocab_bytes,
+        bytes,
+    })))
+}
+
+/// The bytes of a delta, as the read counts them: a capped read counts what the
+/// allocations of its next change can take.
+fn state_bytes<C: HistoryRead>(delta: &Delta) -> u64 {
+    if C::ACCOUNTS {
+        history_limited::preparation_mutation_bytes(delta)
+    } else {
+        delta_bytes(delta)
+    }
 }
 
 impl Undo<'_> {
@@ -105,9 +262,9 @@ impl Undo<'_> {
         if !add {
             return Ok(None);
         }
-        self.vocab_bytes = self
-            .vocab_bytes
-            .saturating_add(TERM_BYTES.saturating_add(key.len() as u64));
+        let bytes = TERM_BYTES.saturating_add(key.len() as u64);
+        self.held.grow(bytes)?;
+        self.vocab_bytes = self.vocab_bytes.saturating_add(bytes);
         self.generation.intern_base_miss(key).map(Some)
     }
 
@@ -132,8 +289,9 @@ impl Undo<'_> {
         if present != added {
             return Ok(false);
         }
+        self.admit::<C>(DELTA_QUAD_BYTES + 2 * DELTA_REIFIER_KEY_BYTES)?;
         apply_with(
-            self.generation,
+            &self.generation,
             &mut self.delta,
             &q,
             !added,
@@ -141,29 +299,16 @@ impl Undo<'_> {
             limit,
             self.vocab_bytes,
         )?;
-        self.changes += 1;
         Ok(true)
     }
 
-    fn bytes(&self) -> u64 {
-        delta_bytes(&self.delta).saturating_add(self.vocab_bytes)
-    }
-
-    fn check<C: HistoryRead>(&self, limit: &C, capacity: u64) -> Result<()> {
-        limit.check(if C::ACCOUNTS {
-            history_limited::preparation_mutation_bytes(&self.delta)
+    /// Hold what the state takes now and `more`.
+    fn admit<C: HistoryRead>(&mut self, more: u64) -> Result<()> {
+        self.held.resize(
+            state_bytes::<C>(&self.delta)
                 .saturating_add(self.vocab_bytes)
-        } else {
-            0
-        })?;
-        if self.bytes() > capacity {
-            return Err(Error::BudgetExceeded(crate::Budget {
-                kind: crate::BudgetKind::Memory,
-                limit: capacity,
-                requested: self.bytes(),
-            }));
-        }
-        Ok(())
+                .saturating_add(more),
+        )
     }
 }
 
@@ -194,15 +339,18 @@ impl Store {
                 "controlled view preparation would wait (no_wait)",
             ));
         }
-        log.flush(false)?;
+        let capacity = self.history_cache_capacity();
+        let admit = |bytes: u64| limit.check(bytes);
+        let lookup = budget::<C>(ceiling(&limit, capacity), &admit);
+        log.flush_with(false, &limit, Some(&lookup))?;
         limit.check(0)?;
         let next = self
-            .retained_ranges(live.commit)
+            .retained_ranges(live.commit, &limit)?
             .into_iter()
             .map(|(from, _)| from)
             .find(|&from| from > seq)
             .unwrap_or(live.commit);
-        let holes = log.unrecorded_in_checked(seq + 1, next, &mut || limit.check(0))?;
+        let holes = log.unrecorded_in_with(seq + 1, next, &limit, Some(&lookup))?;
         if let Some(hole) = holes.last() {
             return Ok(LogState::Gone(Why::Unrecorded(*hole)));
         }
@@ -245,95 +393,17 @@ impl Store {
         self.failpoint("history-reconstruct");
         let limit = limit.holding(held.total())?;
         let t0 = std::time::Instant::now();
-        // Only a delta can name delta terms, so a state without one needs none of them.
-        let terms = if from.delta.is_empty() {
-            0
-        } else {
-            from.dvocab_len
+        let undone = match undo_log(log, &from, seq, &limit, capacity, &self.cache)? {
+            Undoing::Done(undone) => *undone,
+            Undoing::Gone(why) => return Ok(LogState::Gone(why)),
         };
-        let vocab_bytes = if terms == 0 {
-            0
-        } else {
-            from.generation.dvocab.with(|v| v.fork_bytes(terms))
-        };
-        limit.check(vocab_bytes)?;
-        let generation = Arc::new(Generation::memory_branch(&from.generation, terms));
-        let capacity = self.history_cache_capacity();
-        let mut undo = Undo {
-            generation: &generation,
-            cache: &self.cache,
-            delta: from.delta.clone(),
-            vocab_bytes,
-            changes: 0,
-        };
-        undo.check(&limit, capacity)?;
-        let mut high = next;
-        while high > seq {
-            let low = high.saturating_sub(COMMITS_PER_SCAN - 1).max(seq + 1);
-            // A capped read bounds the records it decodes by what it may still hold.
-            let budget = C::ACCOUNTS.then(|| {
-                MemoryBudget::new(
-                    limit.remaining().saturating_sub(
-                        history_limited::preparation_mutation_bytes(&undo.delta)
-                            .saturating_add(undo.vocab_bytes),
-                    ),
-                )
-            });
-            let mut mismatch = None;
-            let holes = log.scan(
-                low,
-                high,
-                &LogFilter::default(),
-                true,
-                true,
-                false,
-                budget.as_ref(),
-                &mut || limit.check(0),
-                None,
-                &mut |c, added, k| {
-                    if !undo.take_back(added, k, &limit)? {
-                        mismatch = Some(c.seq);
-                        return Ok(false);
-                    }
-                    if undo.changes.is_multiple_of(CHANGES_PER_CHECK) {
-                        undo.check(&limit, capacity)?;
-                    }
-                    Ok(true)
-                },
-            )?;
-            if let Some(at) = mismatch {
-                tracing::warn!(
-                    target: "sparkles::store",
-                    commit = seq,
-                    record = at,
-                    "the change log does not match the retained state it is undone from"
-                );
-                return Ok(LogState::Gone(Why::Mismatch(at)));
-            }
-            // retention dropped records since the check above
-            if let Some(hole) = holes.iter().max_by_key(|h| h.to) {
-                return Ok(LogState::Gone(Why::Unrecorded(*hole)));
-            }
-            high = low - 1;
-        }
-        undo.check(&limit, capacity)?;
-        let bytes = undo.bytes();
-        let Undo {
-            delta, vocab_bytes, ..
-        } = undo;
-        let charge = SnapshotCharge {
-            delta_bytes: if C::ACCOUNTS {
-                history_limited::preparation_delta_bytes(&delta)
-                    .max(history_limited::SHARED_SNAPSHOT_BYTES)
-            } else {
-                0
-            },
-            generation_bytes: if C::ACCOUNTS {
-                held.generation_bytes.saturating_add(vocab_bytes)
-            } else {
-                0
-            },
-        };
+        let charge = undone.charge::<C>(held);
+        let Undone {
+            generation,
+            delta,
+            bytes,
+            ..
+        } = undone;
         let len = generation.dvocab.len_with(&limit)?;
         let snap = SnapshotBuilder::of_generation_with_len(self.shared(), generation, seq, len)
             .delta(delta)
@@ -376,15 +446,105 @@ impl Store {
     }
 
     /// The commits whose states this store keeps, as ascending disjoint ranges.
-    fn retained_ranges(&self, head: u64) -> Vec<(u64, u64)> {
+    fn retained_ranges<C: crate::budgeted::Control>(
+        &self,
+        head: u64,
+        control: &C,
+    ) -> Result<Vec<(u64, u64)>> {
         if let Some(hist) = &self.history {
             let current = commit::generation_number(&self.snapshot().generation.name);
-            return hist.lock().reconstructable(current, head);
+            return Ok(control.lock(hist)?.reconstructable(current, head));
         }
-        match &self.mem_history {
-            Some(mem) => mem.lock().reconstructable(head),
+        Ok(match &self.mem_history {
+            Some(mem) => control.lock(mem)?.reconstructable(head),
             None => vec![(head, head)],
+        })
+    }
+
+    /// The state of the cold branch `id` that `error` says no generation retains, from
+    /// the branch's own change log and its next retained state. The branch is read
+    /// without opening its store, and the state is not cached. Any other error, and one
+    /// that the log cannot help with, is returned.
+    pub(super) fn cold_state_from_log(
+        &self,
+        id: uuid::Uuid,
+        at: &At,
+        error: Error,
+        limit: &crate::history::ReadLimit<'_>,
+    ) -> Result<OriginRead> {
+        let Error::HistoryGone(gone) = &error else {
+            return Err(error);
+        };
+        let Some(metadata) = gone.metadata else {
+            return Err(error);
+        };
+        let (seq, head) = (metadata.seq, gone.head);
+        let Some(next) = gone
+            .reconstructable
+            .iter()
+            .map(|range| range.0)
+            .find(|&from| from > seq)
+        else {
+            return Err(error);
+        };
+        if limit.options.no_wait() {
+            return Err(error);
         }
+        let later =
+            self.readonly_branch_read_limited(id, &At::Commit(next), Purpose::Snapshot, limit);
+        let (from, held) = match later {
+            Ok(OriginRead::View(from, _, held)) => (from, held),
+            // opened meanwhile, so the caller reads the open store
+            Ok(OriginRead::Resident(store)) => return Ok(OriginRead::Resident(store)),
+            // collected meanwhile
+            Ok(_) | Err(Error::HistoryGone(_)) => return Err(error),
+            Err(other) => return Err(other),
+        };
+        let limit = limit.holding(held.total())?;
+        let Some(log) = from.change_log.as_ref().filter(|log| log.is_enabled()) else {
+            return Err(error);
+        };
+        let capacity = self.history_cache_capacity();
+        let admit = |bytes: u64| limit.check(bytes);
+        let lookup = MemoryBudget::new(ceiling(&limit, capacity)).admitted_by(Some(&admit));
+        let holes = log.unrecorded_in_with(seq + 1, next, &limit, Some(&lookup))?;
+        if let Some(hole) = holes.last() {
+            return Err(Why::Unrecorded(*hole).explain(error));
+        }
+        let undone = match undo_log(log, &from, seq, &limit, capacity, &self.cache)? {
+            Undoing::Done(undone) => *undone,
+            Undoing::Gone(why) => return Err(why.explain(error)),
+        };
+        let charge = undone.charge::<crate::history::ReadLimit<'_>>(held);
+        let len = undone.generation.dvocab.len_with(&limit)?;
+        let shared = Shared {
+            dataset_id: from.dataset_id,
+            branch_id: from.branch_id,
+            cache: &from.cache,
+            results: &from.results,
+            union_default_graph: from.union_default_graph,
+            aggregate_errors: from.aggregate_errors,
+            geo_op_vertices: from.geo_op_vertices,
+            change_log: from.change_log.clone(),
+            managed: from.managed.clone(),
+            history_origin: from.history_origin.clone(),
+        };
+        let snapshot = SnapshotBuilder::of_generation_with_len(shared, undone.generation, seq, len)
+            .delta(undone.delta)
+            .index_failures(from.index_failures.clone())
+            .geo(from.geo.clone())
+            .historical(true)
+            .build();
+        Ok(OriginRead::View(
+            Arc::new(snapshot),
+            Resolved {
+                at: at.clone(),
+                commit: metadata,
+                head,
+                historical: true,
+            },
+            charge,
+        ))
     }
 
     /// The commits that no retained state holds and that a read can reconstruct from the
@@ -407,7 +567,7 @@ impl Store {
             next = next.max(ident.from.seq + 1);
         }
         let mut ranges = Vec::new();
-        for (from, to) in self.retained_ranges(head) {
+        for (from, to) in self.retained_ranges(head, &crate::budgeted::Unlimited)? {
             if next < from {
                 let holes = log.unrecorded_in(next + 1, from)?;
                 let start = holes.iter().map(|h| h.to).fold(next, u64::max);

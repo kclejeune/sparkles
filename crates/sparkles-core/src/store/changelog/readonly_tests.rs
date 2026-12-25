@@ -166,6 +166,7 @@ fn readonly_scans_match_ordinary_gap_summary_filters_limits_and_time_bounds() {
                                 to,
                                 &filter,
                                 descending,
+                                None,
                                 &mut || Ok(()),
                                 &mut |meta, add, quad| {
                                     actual.push((
@@ -204,7 +205,7 @@ fn readonly_scans_match_ordinary_gap_summary_filters_limits_and_time_bounds() {
             i64::MAX,
         ] {
             assert_eq!(
-                reader.commit_at_time(ms, &mut || Ok(())).unwrap(),
+                reader.commit_at_time(ms, None, &mut || Ok(())).unwrap(),
                 normal
                     .commit_at_time_checked(ms, &mut || Ok(()), None)
                     .unwrap(),
@@ -584,7 +585,10 @@ fn timestamp_only_lookup_matches_owned_walk_without_building_term_owners() {
         .unwrap();
         assert_eq!(owned.replace(0), 12);
         assert_eq!(previous, Some(expected));
-        assert_eq!(log.commit_at_time(ms, &mut || Ok(())).unwrap(), previous);
+        assert_eq!(
+            log.commit_at_time(ms, None, &mut || Ok(())).unwrap(),
+            previous
+        );
         assert_eq!(owned.get(), 0);
     }
 }
@@ -608,7 +612,7 @@ fn timestamp_only_lookup_rejects_malformed_crc_valid_suffixes() {
         head: 7,
     };
     assert_eq!(
-        log(&good).commit_at_time(60, &mut || Ok(())).unwrap(),
+        log(&good).commit_at_time(60, None, &mut || Ok(())).unwrap(),
         Some(6)
     );
 
@@ -656,17 +660,17 @@ fn timestamp_only_lookup_rejects_malformed_crc_valid_suffixes() {
         assert_eq!(frame(&wire, 0).unwrap().0, body.as_slice(), "{damage}");
         let log = log(&wire);
         assert_eq!(
-            log.commit_at_time(39, &mut || Ok(())).unwrap(),
+            log.commit_at_time(39, None, &mut || Ok(())).unwrap(),
             None,
             "{damage}"
         );
         assert_eq!(
-            log.commit_at_time(60, &mut || Ok(())).unwrap(),
+            log.commit_at_time(60, None, &mut || Ok(())).unwrap(),
             Some(4),
             "{damage}"
         );
         assert_eq!(
-            log.commit_at_time(70, &mut || Ok(())).unwrap(),
+            log.commit_at_time(70, None, &mut || Ok(())).unwrap(),
             Some(7),
             "{damage}"
         );
@@ -679,6 +683,7 @@ fn timestamp_only_lookup_rejects_malformed_crc_valid_suffixes() {
                 keys: [None, None, None, None],
             },
             false,
+            None,
             &mut || Ok(()),
             &mut |meta, _, _| {
                 rows.push(meta.seq);
@@ -700,7 +705,7 @@ fn timestamp_only_lookup_rejects_malformed_crc_valid_suffixes() {
                 }
             });
             assert!(matches!(
-                log.commit_at_time(70, &mut || control.check()),
+                log.commit_at_time(70, None, &mut || control.check()),
                 Err(Error::Cancelled)
             ));
             assert_eq!(refs.get(), 1, "the bad reference followed the stop");
@@ -939,6 +944,7 @@ fn readonly_status_reports_refused_frame_allocation_instead_of_aborting() {
             default_max_bytes: 256 << 20,
             default_on: true,
             bulk_max_quads: 100_000,
+            history_cache_bytes: 1 << 20,
         },
         ChangeLogSettings {
             enabled: Some(true),
@@ -1015,6 +1021,7 @@ fn readonly_scan_preserves_from_only_hole_sort_on_same_start_overlap() {
                 keys: [None, None, None, None],
             },
             false,
+            None,
             &mut || Ok(()),
             &mut |_, _, _| Ok(true),
         )

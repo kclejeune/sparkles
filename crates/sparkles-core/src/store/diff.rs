@@ -172,6 +172,7 @@ impl Diff {
                 map,
                 opts: &selected,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             compared = compared.saturating_add(compare_states(from.0, to.0, &mut net)?);
             map = net.map;
@@ -442,6 +443,26 @@ struct Net<'o> {
     opts: &'o DiffOptions,
     /// whether each graph (by key) is readable, under `opts.graphs`
     readable: FxHashMap<Arc<[u8]>, bool>,
+    /// counts the changes of one state comparison
+    tally: Option<Tally>,
+}
+
+/// The exact number of changes between two states, kept beside the changes themselves
+/// while there are at most `keep` of them. A comparison finds each change once, so a
+/// change past that is counted and dropped.
+struct Tally {
+    added: u64,
+    removed: u64,
+    /// 0: no limit
+    keep: u64,
+}
+
+/// What changed in one commit, as counted by [`Store::count_commit_changes`].
+pub(super) struct Counted {
+    pub(super) added: u64,
+    pub(super) removed: u64,
+    /// `None` when there are more than the caller lists
+    pub(super) changes: Option<FxHashMap<QuadKey, bool>>,
 }
 
 /// Whether the graph of a quad key may be read under `access`, remembered per graph in
@@ -546,6 +567,21 @@ impl Net<'_> {
             && !t.contains(&*k[3])
         {
             return Ok(());
+        }
+        if let Some(t) = &mut self.tally {
+            if added {
+                t.added += 1;
+            } else {
+                t.removed += 1;
+            }
+            let total = t.added + t.removed;
+            if total & 0xFFF == 0 {
+                self.opts.check()?;
+            }
+            if t.keep > 0 && total > t.keep {
+                self.map = FxHashMap::default();
+                return Ok(());
+            }
         }
         if self.admission.is_some() && !self.map.contains_key(&k) {
             self.grow(256 + k.iter().map(|key| key.len()).sum::<usize>())?;
@@ -1294,6 +1330,14 @@ fn sort_keys_checked(keys: &mut [Key], opts: &DiffOptions) -> Result<()> {
 
 pub(super) fn sort_keys_checked_with(
     keys: &mut [Key],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    sort_checked_with(keys, check)
+}
+
+/// Sort in place, calling `check` periodically.
+pub(super) fn sort_checked_with<T: Ord>(
+    keys: &mut [T],
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     check()?;
@@ -1304,27 +1348,26 @@ pub(super) fn sort_keys_checked_with(
         return Ok(());
     }
     let mut ops = 0u64;
-    let mut sift_down =
-        |arr: &mut [Key], mut root: usize, end: usize, ops: &mut u64| -> Result<()> {
-            loop {
-                let mut child = root * 2 + 1;
-                if child >= end {
-                    return Ok(());
-                }
-                if child + 1 < end && arr[child] < arr[child + 1] {
-                    child += 1;
-                }
-                if arr[root] >= arr[child] {
-                    return Ok(());
-                }
-                arr.swap(root, child);
-                root = child;
-                *ops += 1;
-                if *ops & 0xFF == 0 {
-                    check()?;
-                }
+    let mut sift_down = |arr: &mut [T], mut root: usize, end: usize, ops: &mut u64| -> Result<()> {
+        loop {
+            let mut child = root * 2 + 1;
+            if child >= end {
+                return Ok(());
             }
-        };
+            if child + 1 < end && arr[child] < arr[child + 1] {
+                child += 1;
+            }
+            if arr[root] >= arr[child] {
+                return Ok(());
+            }
+            arr.swap(root, child);
+            root = child;
+            *ops += 1;
+            if *ops & 0xFF == 0 {
+                check()?;
+            }
+        }
+    };
     for start in (0..n / 2).rev() {
         sift_down(keys, start, n, &mut ops)?;
     }
@@ -2996,6 +3039,7 @@ pub(super) fn compare_change_keys(
         map: FxHashMap::default(),
         opts: o,
         readable: FxHashMap::default(),
+        tally: None,
     };
     compare_states(a, b, &mut net)?;
     o.over(net.map.len() as u64)?;
@@ -3139,6 +3183,7 @@ impl Store {
             map: FxHashMap::default(),
             opts: o,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let compared = compare_deltas(&from, to, &mut net)?;
         o.over(net.map.len() as u64)?;
@@ -3218,6 +3263,7 @@ impl Store {
             map: FxHashMap::default(),
             opts: o,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let (mut log_changes, mut compared) = (0u64, 0u64);
         let mut method = DiffMethod::Same;
@@ -4545,6 +4591,38 @@ impl Store {
         Ok(changes)
     }
 
+    /// The changes of commit `seq` under `o`, found by comparing its state with the one
+    /// before it. The counts are exact however many there are, and the changes are kept
+    /// while there are at most `keep` (0: no limit). `o` has no limit of its own.
+    pub(super) fn count_commit_changes(
+        &self,
+        seq: u64,
+        keep: u64,
+        o: &DiffOptions,
+    ) -> Result<Counted> {
+        debug_assert_eq!(o.max_quads, 0);
+        let mut net = Net {
+            admission: None,
+            map: FxHashMap::default(),
+            opts: o,
+            readable: FxHashMap::default(),
+            tally: Some(Tally {
+                added: 0,
+                removed: 0,
+                keep,
+            }),
+        };
+        self.diff_compare(seq - 1, seq, o, None, &mut net)?;
+        o.check()?;
+        let Net { map, tally, .. } = net;
+        let Tally { added, removed, .. } = tally.expect("set above");
+        Ok(Counted {
+            added,
+            removed,
+            changes: (keep == 0 || added + removed <= keep).then_some(map),
+        })
+    }
+
     fn diff_compare(
         &self,
         a: u64,
@@ -4575,6 +4653,7 @@ mod tests {
             map: Default::default(),
             opts: &DiffOptions::default(),
             readable: Default::default(),
+            tally: None,
         };
         let mut staging = LogStaging::default();
         for i in 1..=100u8 {
@@ -5717,6 +5796,7 @@ mod tests {
             map: FxHashMap::default(),
             opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let read = if streaming {
             compare_states_streaming(a, b, &prefix_a, &prefix_b, &mut net)?
@@ -6244,6 +6324,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &DiffOptions::default(),
             readable: FxHashMap::default(),
+            tally: None,
         };
         let compared = compare_states(&sb_head, &sb_next, &mut net).unwrap();
         assert_eq!(net.map.len(), 1);
@@ -6435,6 +6516,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &cancel_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let mid_cancel = compare_states_streaming(&sa, &sb, &[], &[], &mut cancel_net);
         assert!(
@@ -6539,6 +6621,7 @@ mod tests {
                 map: FxHashMap::default(),
                 opts: &opts,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             if streaming {
                 compare_states_streaming(&sa, target, &[], &[], &mut net).unwrap();
@@ -6589,6 +6672,7 @@ mod tests {
                 map: FxHashMap::default(),
                 opts: &opts,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             compare_states_streaming(&sa, &sb, &[], &[], &mut net)?;
             Ok((net.map.len(), used.get()))
@@ -6692,6 +6776,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &probe_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let base_map = build_base_vocab_map(&sa, &sb, &probe_net).unwrap();
         let reachable_target_delta_rows = Delta::range(&sb.delta.ins[Perm::Gspo.index()], &[])
@@ -6790,6 +6875,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa, &sb_identical, &[], &[], &mut net_fwd)
             .expect("dense 5,000 base-to-delta with 0 net diff must succeed under max_quads=10");
@@ -6800,6 +6886,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sb_identical, &sa, &[], &[], &mut net_rev)
             .expect("dense 5,000 delta-to-base with 0 net diff must succeed under max_quads=10");
@@ -6818,6 +6905,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &unbounded,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa, &sb_identical, &[], &[], &mut metered_net).unwrap();
         assert!(metered_net.map.is_empty());
@@ -6920,6 +7008,7 @@ mod tests {
                 map: FxHashMap::default(),
                 opts: &opts,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             let _ = res_tx.send(compare_states_streaming(&sa_c, &sb_c, &[], &[], &mut net));
         });
@@ -7009,6 +7098,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &skip_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let skip_res = compare_states_streaming(&sa_skip, &sb_skip, &[], &[], &mut skip_net);
         assert!(
@@ -7108,6 +7198,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &ms_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let ms_res = compare_states_streaming(&sa_ms, &sb_ms, &[], &[], &mut ms_net);
         assert!(
@@ -7188,6 +7279,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
 
         let mut map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
@@ -7250,6 +7342,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let mut tight_map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
         let err = tight_map
@@ -7289,6 +7382,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let mut keys = Vec::new();
         let mut admitted_cap = 0usize;
@@ -7347,6 +7441,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let mut opaque_keys = Vec::new();
         let mut opaque_admitted = 0usize;
@@ -7786,6 +7881,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &probe_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&cold_sb_1, &cold_sa_1, &[], &[], &mut net_d2b)
             .expect("cold u1_delta_probe_mode must succeed");
@@ -7816,6 +7912,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &probe_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&cold_sa_2, &cold_sb_2, &[], &[], &mut net_b2d)
             .expect("cold u2_probe_mode must succeed");
@@ -7861,6 +7958,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &probe_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let err_1 =
             compare_states_streaming(&cold_sb_ref_1, &cold_sa_ref_1, &[], &[], &mut net_ref_1)
@@ -7909,6 +8007,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &probe_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let err_2 =
             compare_states_streaming(&cold_sa_ref_2, &cold_sb_ref_2, &[], &[], &mut net_ref_2)
@@ -7960,6 +8059,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts_c1,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let res_c1 = compare_states_streaming(&cold_sb_c1, &cold_sa_c1, &[], &[], &mut net_c1);
         assert!(
@@ -7997,6 +8097,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &opts_c2,
             readable: FxHashMap::default(),
+            tally: None,
         };
         let res_c2 = compare_states_streaming(&cold_sa_c2, &cold_sb_c2, &[], &[], &mut net_c2);
         assert!(
@@ -8082,6 +8183,7 @@ mod tests {
                 map: FxHashMap::default(),
                 opts: &cap_16_opts,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             compare_states_streaming(lhs, rhs, &[], &[], &mut net)
                 .unwrap_or_else(|e| panic!("{label} failed: {e:?}"));
@@ -8199,6 +8301,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_d2d, &sb_d2d, &[], &[], &mut opaque_net).expect(
             "tight opaque cap refusing 64-key staging must fall back to probes and succeed",
@@ -8295,6 +8398,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_g, &sb_g, &[], &[], &mut net_g)
             .expect("u1_delta 64->128 opaque refusal with 1 Key credit must fall back to probes");
@@ -8364,6 +8468,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_80, &sb_80, &[], &[], &mut net_80)
             .expect("u2 64->128 opaque staging refusal with 1 Key credit must fall back to probes");
@@ -8430,6 +8535,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_pb, &sb_pb, &[], &[], &mut net_pb)
             .expect("1-key opaque cap must fit physical-base delta-to-base row via exact tail");
@@ -8514,6 +8620,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_p66, &sb_p66, &[], &[], &mut net_p66)
             .expect("65-key stage spill must release drained credit before physical-base probe");
@@ -8605,6 +8712,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_p130, &sb_p130, &[], &[], &mut net_p130).expect(
             "129-key large stage spill must make full stage credit available before cold SPO probe",
@@ -8700,6 +8808,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_u2t, &sb_u2t, &[], &[], &mut net_u2t_measure).unwrap();
         assert!(u2t_measure_refused_64.get());
@@ -8746,6 +8855,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_u2t_cold, &sb_u2t, &[], &[], &mut net_u2t).expect(
             "u2 overlay-only fallback must emit tombstoned-predicate addition with 32-byte spare cap and zero SPO prep",
@@ -8868,6 +8978,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_u2o, &sb_u2o, &[], &[], &mut net_u2o_measure).unwrap();
         assert!(u2o_measure_refused_64.get());
@@ -8904,6 +9015,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_u2o, &sb_u2o, &[], &[], &mut net_u2o).expect(
             "base-ID overlay match after u2_delta_probe_mode must not spend removal credit",
@@ -8972,6 +9084,7 @@ mod tests {
                 map: FxHashMap::default(),
                 opts: &base_opts,
                 readable: FxHashMap::default(),
+                tally: None,
             };
             let row0_q = [
                 sb_r258.lookup_iri("urn:r:s").unwrap(),
@@ -9029,6 +9142,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_r258, &sb_r258, &[], &[], &mut net_r258).expect(
             "257-key large spill must refuse chunk-1 probe, drop stage, retry, and replay Row 0",
@@ -9138,6 +9252,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_r7, &sb_r7, &[], &[], &mut net_r7).expect(
             "single base-ID overlay row with >32-byte target delta key must fit in 32-byte exact tail",
@@ -9244,6 +9359,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_r8, &sb_r8, &[], &[], &mut net_r8).expect(
             "overlay-then-physical U2 rows must evict overlay row and reuse 32-byte slot under 128-byte cap",
@@ -9362,6 +9478,7 @@ mod tests {
             map: FxHashMap::default(),
             opts: &base_opts,
             readable: FxHashMap::default(),
+            tally: None,
         };
         compare_states_streaming(&sa_r9, &sb_r9, &[], &[], &mut net_r9).expect(
             "64 overlay + 1 physical row sharing >32-byte predicate must use 32-byte exact tail before eviction",

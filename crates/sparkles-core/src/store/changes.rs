@@ -128,6 +128,20 @@ impl CommitChanges {
         }
     }
 
+    /// A commit's changes in one graph, whose counts are exact however many there are.
+    fn from_counted(commit: CommitInfo, c: super::diff::Counted) -> CommitChanges {
+        match c.changes {
+            Some(net) => CommitChanges::from_net(commit, net),
+            None => CommitChanges {
+                commit,
+                added: c.added,
+                removed: c.removed,
+                changes: None,
+                whole: false,
+            },
+        }
+    }
+
     /// A commit listed with its counts only.
     fn counts_only(commit: CommitInfo) -> CommitChanges {
         CommitChanges {
@@ -732,16 +746,11 @@ impl Store {
                 }
                 OpenedStep::Compare { a, b } => {
                     // a single bulk commit (b == a + 1): compare its two states
-                    let max = o.max_quads;
-                    let c = match self.diff(
-                        &At::Commit(a),
-                        &At::Commit(b),
-                        &o.diff_options_in(max, graph),
-                    ) {
-                        Ok(d) => CommitChanges::from_diff(d),
+                    let c = match self.bulk_commit_changes(meta(b)?, o, graph) {
                         Err(Error::BudgetExceeded(_)) => CommitChanges::counts_only(meta(b)?),
-                        Err(e) => return Err(e),
+                        c => c?,
                     };
+                    debug_assert_eq!(a + 1, b);
                     if !page.push(c) {
                         break;
                     }
@@ -752,6 +761,30 @@ impl Store {
             }
         }
         Ok(ChangePage::new(after, head, page.commits))
+    }
+
+    /// The changes of a commit that no log records, from the states before and after it.
+    /// The changes of one graph are counted exactly when they pass the page's limit, and
+    /// those of a whole commit, whose counts the commit itself holds, end in
+    /// [`Error::BudgetExceeded`].
+    fn bulk_commit_changes(
+        &self,
+        commit: CommitInfo,
+        o: &ChangesOptions,
+        graph: Option<&GraphName>,
+    ) -> Result<CommitChanges> {
+        let seq = commit.seq;
+        if graph.is_some() {
+            let counted =
+                self.count_commit_changes(seq, o.max_quads, &o.diff_options_in(0, graph))?;
+            return Ok(CommitChanges::from_counted(commit, counted));
+        }
+        self.diff(
+            &At::Commit(seq - 1),
+            &At::Commit(seq),
+            &o.diff_options(o.max_quads),
+        )
+        .map(CommitChanges::from_diff)
     }
 
     /// Read a replay page strictly from retained generations (or in-memory history),
@@ -1045,14 +1078,8 @@ impl Store {
             let Some(c) = summary else {
                 break;
             };
-            let max = o.max_quads;
-            let d = self.diff(
-                &At::Commit(c.seq - 1),
-                &At::Commit(c.seq),
-                &o.diff_options_in(max, graph),
-            );
-            let cc = match d {
-                Ok(d) => CommitChanges::from_diff(d),
+            let cc = match self.bulk_commit_changes(meta(&c)?, o, graph) {
+                Ok(c) => c,
                 Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                 Err(_) => CommitChanges::counts_only(meta(&c)?),
             };

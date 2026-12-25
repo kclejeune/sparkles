@@ -2267,3 +2267,75 @@ fn commit_next_bnodes_reports_history_gone_after_collection_removes_an_open_log(
         );
     }
 }
+
+/// Adopting a different history at the same head drops the change log. A history cursor
+/// open across the adoption fails instead of ending early.
+#[test]
+fn same_head_adoption_between_two_pulls_fails_the_open_history_cursor() {
+    use sparkles_core::sparql::update::update;
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, QueryOptions, select_cursor};
+    let dir = TempDir::new().unwrap();
+    let (r_dir, stage_dir) = (dir.path().join("replica"), dir.path().join("stage"));
+    let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    let mut hash = [0u8; 32];
+    // the first commit fills a page of the cursor, which reads the others later
+    const FIRST: usize = 5_000;
+    let insert = |store: &Store, n: u64, o: &str| {
+        let count = if n == 1 { FIRST } else { 1 };
+        let body: String = (0..count)
+            .map(|i| format!("<urn:s{n}x{i}> <urn:p> \"{o}\" . "))
+            .collect();
+        update(
+            store,
+            &format!("INSERT DATA {{ {body} }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    };
+    for n in 1..=8 {
+        insert(&primary, n, "primary");
+        hash = build_envelope_from_primary(&primary, n, hash).record_hash;
+        insert(&replica, n, "divergent");
+    }
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+    let q = "PREFIX hist: <urn:x-sparkles:history#> \
+             SELECT ?s ?c { SERVICE hist:changes { << ?s ?p ?o >> hist:commit ?c } }";
+    let mut cursor = select_cursor(
+        replica.snapshot(),
+        q,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+        &CursorOptions {
+            batch_rows: 1,
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 1);
+    materialize_capture(&primary, &stage_dir);
+    replica
+        .adopt_generation_with_cut(&stage_dir, Some(8), Some(hash))
+        .unwrap();
+    let mut seen = 1;
+    let error = loop {
+        match cursor.next_batch() {
+            Ok(Some(b)) => seen += b.len(),
+            Ok(None) => panic!("the cursor ended after {seen} of {} changes", FIRST + 7),
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(&error, Error::Conflict(m) if m.contains("replaced")),
+        "{error}"
+    );
+    assert!(seen <= FIRST, "{seen}");
+}

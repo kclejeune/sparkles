@@ -169,6 +169,16 @@ impl HistoryQuery {
         }
     }
 
+    /// The query's cancellation and deadline as the options of a controlled lock wait.
+    pub(super) fn controls(&self) -> crate::guard::WriteOptions {
+        crate::guard::WriteOptions {
+            cancel: self.cancel.clone(),
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         if self
             .cancel
@@ -221,6 +231,20 @@ impl ChangeLog {
         upto: u64,
         check: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<u64> {
+        let upto = self.prepare_unflushed(q, upto, check)?;
+        // Write what the commits up to now queued.
+        self.flush(false)?;
+        Ok(upto)
+    }
+
+    /// The checks of [`ChangeLog::prepare`] without its flush, for a caller that flushes
+    /// under controls of its own.
+    pub(super) fn prepare_unflushed(
+        &self,
+        q: &HistoryQuery,
+        upto: u64,
+        check: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<u64> {
         let through = self.read_only_through();
         let upto = through.map_or(upto, |through| upto.min(through));
         if through.is_some() {
@@ -242,8 +266,6 @@ impl ChangeLog {
         {
             check()?;
         }
-        // Write what the commits up to now queued.
-        self.flush(false)?;
         Ok(upto)
     }
 
@@ -470,7 +492,10 @@ impl Store {
                 "this store has no change log".into(),
             ));
         };
-        log.query(&self.resolve_bounds(q, head)?, head.seq)
+        log.query(
+            &self.resolve_bounds(q, head, &crate::budgeted::Unlimited)?,
+            head.seq,
+        )
     }
 
     /// Refuse a caller whose view evidence settings decide: what it could see of a past
@@ -486,17 +511,19 @@ impl Store {
         Ok(())
     }
 
-    /// The query with the selectors of its bounds resolved.
-    pub(super) fn resolve_bounds(
+    /// The query with the selectors of its bounds resolved, waiting for locks under
+    /// `control`.
+    pub(super) fn resolve_bounds<C: crate::budgeted::Control>(
         &self,
         q: &HistoryQuery,
         head: CommitInfo,
+        control: &C,
     ) -> Result<HistoryQuery> {
         let resolve = |b: &Option<HistoryBound>| -> Result<Option<HistoryBound>> {
             Ok(match b {
                 Some(HistoryBound::At(a)) => Some(match a {
                     crate::history::At::Time(ms) => HistoryBound::Time(*ms),
-                    a => HistoryBound::Commit(self.resolve_seq(a, head)?),
+                    a => HistoryBound::Commit(self.resolve_seq(a, head, control)?),
                 }),
                 b => b.clone(),
             })
@@ -548,13 +575,21 @@ impl Store {
     }
 
     /// The commit a selector names, without asking that its state be readable.
-    fn resolve_seq(&self, a: &crate::history::At, head: CommitInfo) -> Result<u64> {
+    fn resolve_seq<C: crate::budgeted::Control>(
+        &self,
+        a: &crate::history::At,
+        head: CommitInfo,
+        control: &C,
+    ) -> Result<u64> {
         use crate::history::At;
         match a {
             At::Head => Ok(head.seq),
             At::Commit(n) => Ok(*n),
-            At::Time(ms) => Ok(self.catalog.lock().at_time(*ms).map_or(0, |c| c.seq)),
-            At::Snapshot(_) => Ok(self.resolve_with(a, head)?.commit.seq),
+            At::Time(ms) => Ok(control
+                .lock(&self.catalog)?
+                .at_time(*ms)
+                .map_or(0, |c| c.seq)),
+            At::Snapshot(_) => Ok(self.resolve_in(a, head, control)?.commit.seq),
         }
     }
 }
