@@ -4981,8 +4981,9 @@ branch is replaced or renamed, even when it is later renamed back. A run keeps t
 branch and the grants it was accepted with, and checks both when it starts and again when
 it publishes. A branch that was renamed or deleted since stops the run with `412`. A
 reload of the access policy, or an expired or revoked credential, stops it with `503` and
-code `authority-changed`. Neither writes anything, and the run can be sent again. Previews and anonymous callers that read only some graphs wait for
-the result on the connection.
+code `authority-changed`. Neither writes anything, and the run can be sent again.
+Previews and anonymous callers that read only some graphs wait for the result on the
+connection.
 
 ```sh
 curl -X PUT localhost:3030/$/mappings/ds/people -H 'Content-Type: application/yaml' \

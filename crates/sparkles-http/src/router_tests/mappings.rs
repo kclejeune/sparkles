@@ -831,24 +831,36 @@ async fn cancelling_a_mapping_run_stops_the_templates_running_query() {
         &s.app,
         multipart("/ds/mappings/pairs/run?lookup=true", &parts),
     );
-    let cancel = async {
-        let id = loop {
+    tokio::pin!(run);
+    let running = async {
+        loop {
             let running =
                 s.state.tasks.lock().iter().find_map(|t| {
                     (t.kind == "mapping" && t.state == "running").then(|| t.id.clone())
                 });
             match running {
-                Some(id) => break id,
+                Some(id) => {
+                    // one row is one batch, so after this the run is in the query
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    break id;
+                }
                 None => tokio::time::sleep(Duration::from_millis(5)).await,
             }
-        };
-        // one row is one batch, so by now the run is in the query
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), None, "")).await;
-        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
-        (id, Instant::now())
+        }
     };
-    let (r, (id, cancelled)) = tokio::join!(run, cancel);
+    let limit = Duration::from_secs(30);
+    let id = tokio::select! {
+        r = &mut run => panic!("the run ended before its cancellation: {} {}", r.status, r.text()),
+        id = tokio::time::timeout(limit, running) => id.unwrap_or_else(|_| {
+            panic!("no running mapping task: {:?}", s.state.tasks.lock())
+        }),
+    };
+    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), None, "")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let cancelled = Instant::now();
+    let r = tokio::time::timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| panic!("the cancelled run did not end: {:?}", s.state.tasks.lock()));
     let took = cancelled.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(!r.status.is_success(), "{}", r.text());
@@ -856,4 +868,42 @@ async fn cancelling_a_mapping_run_stops_the_templates_running_query() {
     assert_eq!(task.state, "cancelled");
     let q = "SELECT * { <urn:result> ?p ?o }";
     assert_eq!(select_rows(&s.app, q).await, 0);
+}
+
+#[tokio::test]
+async fn deleting_the_branch_during_a_conversion_refuses_the_run() {
+    let s = super::server_with_type(sparkles_runtime::state::DbType::Persistent);
+    for (name, kind, text) in [
+        ("people", "application/yaml", ONE_TABLE),
+        ("link", "application/sparql-query", LINK_COUNTRY),
+    ] {
+        let url = format!("/$/mappings/ds/{name}");
+        let r = send(&s.app, req("PUT", &url, Some(kind), text)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    let ds = s.state.get("ds").unwrap();
+    for (run, file, body) in [
+        ("people/run?branch=dev", "people.csv", PEOPLE),
+        ("people/run?branch=dev&mode=replace", "people.csv", PEOPLE),
+        ("people/run?branch=dev&dryRun=true", "people.csv", PEOPLE),
+        ("link/run?branch=dev&lookup=true", "a.csv", "id,code\n1,A\n"),
+    ] {
+        ds.store.create_branch("dev", &Default::default()).unwrap();
+        let store = ds.clone();
+        // the run has passed its first check of the branch when this deletes it
+        crate::mappings::CONVERTED.lock().push((
+            ds.store.dataset_id(),
+            Box::new(move || store.store.delete_branch("dev", true).unwrap()),
+        ));
+        let parts = [("file", Some(file), body)];
+        let r = send(&s.app, multipart(&format!("/ds/mappings/{run}"), &parts)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{run}: {}",
+            r.text()
+        );
+        assert_eq!(r.json()["code"], "precondition-failed", "{run}");
+        assert!(ds.store.branch_id_of("dev").is_err(), "{run}");
+    }
 }

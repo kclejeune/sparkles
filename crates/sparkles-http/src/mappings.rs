@@ -369,6 +369,23 @@ async fn spool_files(
     Ok(files)
 }
 
+/// Actions of tests, each run once when a run on its dataset has converted its sources.
+#[cfg(test)]
+pub(super) static CONVERTED: parking_lot::Mutex<Vec<(uuid::Uuid, Box<dyn FnOnce() + Send>)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn converted_hook(dataset: uuid::Uuid) {
+    let hook = {
+        let mut hooks = CONVERTED.lock();
+        let at = hooks.iter().position(|(id, _)| *id == dataset);
+        at.map(|i| hooks.remove(i).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 thread_local! {
     /// The authority guard of the mapping commit that this thread is making.
     static AUTHORITY: std::cell::RefCell<Option<AuthorityHold>> =
@@ -434,6 +451,20 @@ impl Accepted {
         Err(Error::PreconditionFailed(
             "the branch of the mapping run was renamed or deleted; nothing was written".into(),
         ))
+    }
+
+    /// The error `e` of the run's commit. The writer of a deleted branch refuses the
+    /// commit before the publish hooks run, which is the same refusal as theirs.
+    fn refusal(&self, e: Error) -> Error {
+        let closed = match &e {
+            Error::Branch(b) => b.code == "no-such-branch",
+            Error::Poisoned => true,
+            _ => false,
+        };
+        match self.check_branch() {
+            Err(changed) if closed => changed,
+            _ => e,
+        }
     }
 
     /// Whether the branch, the grants and the caller's credential are those the run was
@@ -715,6 +746,8 @@ pub(super) async fn run(
             h.progress(0.6, "loading mapped quads");
         }
         wopts.check()?;
+        #[cfg(test)]
+        converted_hook(ds.store.owner_dataset_id());
         let kind_commit = sparkles::commit::CommitKind::Load;
         let result = match &targets {
             _ if cx.lookup.is_some() && kind == MappingKind::Template => {
@@ -737,7 +770,7 @@ pub(super) async fn run(
                 accepted.check()?;
                 return Ok(d.respond(&ds, &p));
             }
-            (r, _) => r.map_err(|e| write_error(e, restricted))?,
+            (r, _) => r.map_err(|e| write_error(accepted.refusal(e), restricted))?,
         };
         drop(tmp);
         let commit = receipt.committed.then_some(receipt.commit.seq);
