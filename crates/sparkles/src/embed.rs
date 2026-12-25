@@ -621,11 +621,15 @@ impl TxnWorker {
     /// [`submit`](Self::submit). It saves the two thread hand-offs of a request, so it
     /// suits a small write that takes microseconds and never waits for a device.
     ///
-    /// A panic in `f` ends the transaction without committing it, as in `run`.
+    /// A panic in `f` ends the transaction without committing it, as in `run`. A query
+    /// callback of the dataset is refused, also as in `run`.
     pub fn try_here<R, F>(&self, f: F) -> std::result::Result<Result<R>, F>
     where
         F: for<'a, 'b> FnOnce(&'a mut Transaction<'b>) -> Result<R>,
     {
+        if let Err(error) = sparkles_core::sparql::extensions::check_dispatch(self.dataset) {
+            return Ok(Err(error));
+        }
         let mut lent = match self.lending.lent.try_lock() {
             Ok(lent) => lent,
             Err(std::sync::TryLockError::WouldBlock) => return Err(f),
@@ -672,7 +676,12 @@ impl TxnWorker {
     }
 
     /// Commit and wait for the receipt. The writer lock is released when this returns.
+    ///
+    /// A query callback of the dataset is refused, since the worker may be running its
+    /// query. The transaction then rolls back once the worker is free.
     pub fn commit(mut self) -> Result<Receipt> {
+        // A refusal drops `self`, which closes the channel without a commit request.
+        sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
         let (tx, rx) = channel();
         let sent = self
             .jobs
@@ -685,10 +694,14 @@ impl TxnWorker {
         r?
     }
 
-    /// Abort, and wait until the writer lock is released.
+    /// Abort, and wait until the writer lock is released. In a query callback of the
+    /// dataset, which the worker may be running, it does not wait, and the query fails.
     pub fn abort(mut self) {
+        let refused = sparkles_core::sparql::extensions::check_dispatch(self.dataset).is_err();
         self.jobs = None;
-        self.join();
+        if !refused {
+            self.join();
+        }
     }
 
     fn join(&mut self) {
@@ -1171,6 +1184,73 @@ mod tests {
         drop(worker);
         // The lock is free again for a caller that is not in a callback.
         TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
+    }
+
+    /// A callback of a submitted job can own the worker that runs it. Ending the
+    /// transaction there must neither wait for the job nor commit.
+    #[test]
+    fn a_query_callback_cannot_end_the_transaction_that_runs_it() {
+        use crate::sparql::QueryOptions;
+        use crate::sparql::extensions::{ExtensionRegistry, ScalarContext, ScalarDescriptor};
+        use oxrdf::Term;
+
+        for commit in [true, false] {
+            let ds = data();
+            let before = ds.snapshot().commit;
+            let slot: Arc<parking_lot::Mutex<Option<TxnWorker>>> = Default::default();
+            let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut registry = ExtensionRegistry::builder();
+            let (open, landed) = (slot.clone(), committed.clone());
+            registry
+                .register_scalar(
+                    ScalarDescriptor::new(
+                        "urn:test:end",
+                        1..=1,
+                        move |_: &ScalarContext<'_>, args: &[Term]| {
+                            let worker = open.lock().take().expect("the worker of this job");
+                            if commit {
+                                landed.store(worker.commit().is_ok(), AtomicOrdering::Relaxed);
+                            } else {
+                                worker.abort();
+                            }
+                            Ok(args[0].clone())
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let opts = QueryOptions {
+                extensions: Some(registry.build()),
+                ..ds.query_options()
+            };
+            let worker = TxnWorker::begin(&ds, None).unwrap().unwrap();
+            let (go, ready) = channel::<()>();
+            let (replied, reply) = channel();
+            worker
+                .submit(
+                    move |tx| {
+                        ready.recv().unwrap();
+                        tx.update_with("INSERT DATA { <urn:a> <urn:b> 1 }", &Default::default())?;
+                        Ok(tx
+                            .query_with("SELECT (<urn:test:end>(1) AS ?y) {}", &opts)
+                            .is_err())
+                    },
+                    move |failed| {
+                        let _ = replied.send(failed);
+                    },
+                )
+                .unwrap();
+            *slot.lock() = Some(worker);
+            go.send(()).unwrap();
+            let failed = reply
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the callback does not wait for its own job");
+            assert!(failed.unwrap(), "commit: {commit}");
+            assert!(!committed.load(AtomicOrdering::Relaxed));
+            // The lock comes free once the job ends, and nothing was committed.
+            TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
+            assert_eq!(ds.snapshot().commit, before, "commit: {commit}");
+        }
     }
 
     #[test]

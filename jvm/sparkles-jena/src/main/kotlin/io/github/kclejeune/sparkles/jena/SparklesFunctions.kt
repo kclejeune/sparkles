@@ -13,8 +13,8 @@ import java.util.function.Supplier
 
 /**
  * A scalar function in Java that Sparkles' engine calls (see [SparklesFunctions]). It may
- * be called from several threads at once, and must not use the dataset that the query reads
- * or a transaction of the thread that runs the query. Either ends the query.
+ * be called from several threads at once, and must not use or close the dataset that the
+ * query reads or use a transaction of the thread that runs the query. Either ends the query.
  */
 @JvmSuppressWildcards // Java implements it with List<Node>
 public fun interface SparklesFunction {
@@ -84,6 +84,7 @@ public interface SparklesPureFunction
  * solution reaches the call, and single solutions elsewhere, such as in an arm of `IF`. A
  * query calls a function as `<iri>(…)` and an aggregate as `AGG <iri>(…)`, in ARQ syntax. ARQ
  * does not know these functions, so a query that needs ARQ and calls one is refused.
+ * The values of one crossing may take at most 1 MiB together, and more ends the query.
  *
  * The native library holds the functions as long as this object or a query that uses it is
  * reachable. A function that refers back to this object, or to a dataset whose options

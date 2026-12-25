@@ -205,6 +205,13 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Refuse a call from a function of a query on this dataset. The query's thread may
+    /// hold the lock, or be the thread, that the call would wait for.
+    fn check_callback(&self) -> FfiResult<()> {
+        let dataset = self.ds.store().owner_dataset_id();
+        Ok(sparkles::sparql::extensions::check_dispatch(dataset)?)
+    }
+
     pub(crate) fn labels(&self) -> Labels {
         Labels {
             dataset: self.labels.clone(),
@@ -324,6 +331,12 @@ impl FfiDataset {
     }
     pub fn owner_dataset_id(&self) -> String {
         self.inner.ds.store().owner_dataset_id().to_string()
+    }
+    /// Refuse an operation that one of this dataset's own query functions starts, which
+    /// also fails the query. Java asks before it takes locks of its own that the engine
+    /// cannot see. Anywhere else it does nothing.
+    pub fn check_callback(&self) -> FfiResult<()> {
+        self.inner.check_callback()
     }
     /// The native store's directory, for sharing ownership across path and catalog opens.
     pub fn directory(&self) -> Option<String> {
@@ -723,6 +736,8 @@ impl FfiWriteTxn {
         change: bool,
         f: impl FnOnce(&mut sparkles::Transaction<'_>) -> sparkles::Result<R> + Send + 'static,
     ) -> FfiResult<R> {
+        // Before the lock, which a running update's caller holds until the update ends.
+        self.ds.check_callback()?;
         self.check_open()?;
         let w = self.worker.lock();
         let w = w.as_ref().ok_or_else(ended)?;
@@ -1074,6 +1089,7 @@ impl FfiWriteTxn {
 
     /// Commit. The labels the transaction's writes used enter the dataset's table.
     pub fn commit(&self) -> FfiResult<Receipt> {
+        self.ds.check_callback()?;
         let worker = self.worker.lock().take().ok_or_else(ended)?;
         *self.view.lock() = None;
         if let Some(why) = self.aborted.lock().clone() {
@@ -1097,8 +1113,14 @@ impl FfiWriteTxn {
         Ok((&receipt).into())
     }
 
-    /// Discard the transaction's changes and release the writer lock.
+    /// Discard the transaction's changes and release the writer lock. A function of a
+    /// query on the dataset cannot wait for that, so its call only makes sure that the
+    /// transaction never commits.
     pub fn abort(&self) {
+        if let Err(refused) = self.ds.check_callback() {
+            *self.aborted.lock() = Some(refused.to_string());
+            return;
+        }
         *self.view.lock() = None;
         if let Some(w) = self.worker.lock().take() {
             w.abort();
@@ -1107,7 +1129,9 @@ impl FfiWriteTxn {
 
     /// Whether the transaction can still commit.
     pub fn is_open(&self) -> bool {
-        self.aborted.lock().is_none() && self.worker.lock().as_ref().is_some_and(|w| w.is_open())
+        self.ds.check_callback().is_ok()
+            && self.aborted.lock().is_none()
+            && self.worker.lock().as_ref().is_some_and(|w| w.is_open())
     }
 }
 

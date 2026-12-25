@@ -342,6 +342,42 @@ fn a_failed_update_ends_its_transaction() {
     assert_eq!(ds.count(pattern(G::Any, None, Some(&d), None)).unwrap(), 0);
 }
 
+/// The thread that sent the update holds the transaction's lock until the update ends.
+#[test]
+fn a_function_of_an_update_cannot_end_its_transaction() {
+    let ds = numbers(2);
+    let w = ds.begin_write(None, true).unwrap().unwrap();
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let (target, open, seen) = (ds.clone(), w.clone(), refused.clone());
+    let f = Scalar::new(move |rows| {
+        seen.lock().extend([
+            target.check_callback().is_err(),
+            open.commit().is_err(),
+            !open.is_open(),
+        ]);
+        open.abort();
+        Ok(vec![NONE; rows.len()])
+    });
+    let options = with(functions(&f, &Last::default()));
+    let (done, ended) = std::sync::mpsc::channel();
+    let update = w.clone();
+    let caller = std::thread::spawn(move || {
+        let text =
+            "INSERT { ?s <urn:d> ?y } WHERE { ?s <urn:v> ?x BIND(<urn:test:double>(?x) AS ?y) }";
+        let _ = done.send(update.update(text.into(), options).is_err());
+    });
+    let failed = ended
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the function does not wait for its own update");
+    caller.join().unwrap();
+    assert!(failed);
+    assert_eq!(*refused.lock(), [true; 3]);
+    assert!(w.commit().is_err());
+    // Outside a function the check refuses nothing, and the writer lock is free.
+    ds.check_callback().unwrap();
+    ds.begin_write(None, true).unwrap().unwrap().abort();
+}
+
 #[test]
 fn registration_is_checked_at_once() {
     let e = functions(&double(), &Last::default());

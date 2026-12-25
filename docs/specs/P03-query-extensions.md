@@ -393,13 +393,15 @@ needs ARQ and calls one is refused.
 
 A write transaction of the bindings runs on a thread of its own, where the callback
 guard is not installed. `TxnWorker` therefore checks the calling thread before it hands
-work over. Without that check, a function that began a write on its own dataset inside a
-write transaction would wait for the lock that its query holds. A JVM query inside a
-write transaction reads a snapshot of it and can call functions on the thread that has the
-transaction, whose writes Java buffers. The binding therefore refuses a function the
-transactions that were open before it was called, and the query fails. Because the query
-reads a snapshot, its failure does not abort the transaction, as with any other failed
-query in the JVM binding.
+work over, commits or aborts. A refused commit or abort leaves the transaction to roll
+back once its worker is free. Without that check, a function that began a write on its
+own dataset inside a write transaction would wait for the lock that its query holds. A
+JVM query inside a write transaction reads a snapshot of it and can call functions on
+the thread that has the transaction, whose writes Java buffers. The binding therefore
+refuses a function the transactions that were open before it was called, and the query
+fails. It also refuses a function that closes the dataset of its query, before it takes
+a lock of its own. Because the query reads a snapshot, its failure does not abort the
+transaction, as with any other failed query in the JVM binding.
 
 Tests cover batch boundaries and row order, short-circuit positions, argument and callback
 errors, the byte ceiling, small memory budgets, cancellation, blank-node identity,

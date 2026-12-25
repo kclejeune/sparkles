@@ -8789,12 +8789,14 @@ receives its group's solutions through `add` and gives the value in `result`, an
 once when the group ends. A function or aggregate can take 0 to 128 arguments. Functions are volatile
 unless they are registered with another `SparklesVolatility`.
 
-Returning `null` or throwing Jena's `ExprEvalException` is a SPARQL expression error. Any
-other exception ends the query with an error that names the exception's class. The full
-exception goes to the debug log. Functions can run on several of the engine's threads at
-once. They must not use the dataset that the query reads or a transaction that the
-query's thread has open, and the query fails if one does. Cancellation takes effect between batches and does not interrupt a function that
-is running.
+Returning `null` or throwing Jena's `ExprEvalException` is a SPARQL expression error.
+Any other exception ends the query with an error that names the exception's class. The
+full exception goes to the debug log. Functions can run on several of the engine's
+threads at once. They must not use or close the dataset that the query reads, or use a
+transaction that the query's thread has open, and the query fails if one does. The
+values that a function returns for one batch may take at most 1 MiB in total, and the
+query fails above that. Cancellation takes effect between batches and does not interrupt
+a function that is running.
 
 A function in Jena's `FunctionRegistry` normally sends its query to ARQ. When the
 function's class or its factory implements the marker interface `SparklesPureFunction`, the

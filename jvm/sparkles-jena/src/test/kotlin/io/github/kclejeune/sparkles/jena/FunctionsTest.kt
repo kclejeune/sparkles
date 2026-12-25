@@ -313,6 +313,35 @@ class FunctionsTest {
         }
     }
 
+    @Test fun a_function_cannot_close_its_own_dataset() {
+        var close: () -> Unit = {}
+        val f = SparklesFunctions.builder().function(double, 1) {
+            // Another dataset is the function's own business.
+            SparklesDatasets.memory().close()
+            runCatching { close() }
+            it[0]
+        }.build()
+        SparklesCatalog.memory(SparklesOptions.builder().functions(f).build()).use { catalog ->
+            val ds = catalog.create("a")
+            fill(ds, 2)
+            val query = "SELECT ?y { ?s <urn:v> ?x BIND(<$double>(?x) AS ?y) }"
+            val update = "INSERT { ?s <urn:d> ?y } WHERE { ?s <urn:v> ?x BIND(<$double>(?x) AS ?y) }"
+            for (target in listOf<() -> Unit>({ ds.close() }, { catalog.close() })) {
+                close = target
+                for (run in listOf<() -> Unit>({ rows(ds, query, "y") }, { UpdateAction.parseExecute(update, ds) })) {
+                    // The update runs on a thread that has no transaction in Java.
+                    val outcome = java.util.concurrent.CompletableFuture.supplyAsync { runCatching(run) }.get(30, TimeUnit.SECONDS)
+                    assertTrue(outcome.isFailure)
+                    assertFalse(ds.isClosed())
+                    assertEquals(1, catalog.list().size)
+                }
+            }
+            close = {}
+            assertEquals(2, rows(ds, query, "y").size)
+            assertEquals(0, rows(ds, "SELECT ?s { ?s <urn:d> ?y }", "s").size)
+        }
+    }
+
     @Test fun a_function_cannot_write_into_its_callers_transaction() {
         val iri = NodeFactory.createURI("urn:x")
         var target: DatasetGraphSparkles? = null

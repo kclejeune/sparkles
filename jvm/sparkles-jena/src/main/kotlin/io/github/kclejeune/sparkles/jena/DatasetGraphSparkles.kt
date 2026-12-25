@@ -858,10 +858,12 @@ public class DatasetGraphSparkles internal constructor(
 
     /**
      * Release this handle. The native dataset closes, and its directory lock is released,
-     * when the last handle on it in this JVM is closed.
+     * when the last handle on it in this JVM is closed. A function of a query on the dataset
+     * cannot close it, and the query fails.
      */
     override fun close() {
         if (closed) return
+        checkCallback()
         handle.closeSinksFor(this)
         if (pinned != null) txns.get()?.let { finish(it) }
         pinned?.close()
@@ -870,6 +872,16 @@ public class DatasetGraphSparkles internal constructor(
             liveQueries.toList().forEach { it.close() }
         }
         Registry.release(handle)
+    }
+
+    /**
+     * Refuse to end this dataset from a function that one of its own queries or updates
+     * calls. Closing waits for transactions to end, and an update that waits for the function
+     * would never end. The engine knows which dataset called the function, also on its own
+     * threads, and a function may still close a dataset that has nothing to do with its query.
+     */
+    internal fun checkCallback() {
+        if (CallbackScope.depth() > 0 && !handle.closed) ffi { handle.ffi.checkCallback() }
     }
 
     public fun isClosed(): Boolean = closed

@@ -14,7 +14,8 @@ private fun io.github.kclejeune.sparkles.jena.internal.ffi.DatasetInfo.toInfo():
 
 /** A registry of dataset aliases. Every returned dataset belongs to this catalog's lifecycle. */
 public class SparklesCatalog private constructor(private val native: FfiCatalog, private val options: SparklesOptions, private val memory: Boolean) : AutoCloseable {
-    private val datasets = LinkedHashSet<DatasetGraphSparkles>()
+    // Concurrent, because close reads it before it takes the catalog's lock.
+    private val datasets = java.util.concurrent.ConcurrentHashMap.newKeySet<DatasetGraphSparkles>()
     @Volatile private var closed = false
     public companion object {
         @JvmStatic @JvmOverloads public fun open(path: Path, options: SparklesOptions = SparklesOptions.builder().build()): SparklesCatalog =
@@ -56,7 +57,9 @@ public class SparklesCatalog private constructor(private val native: FfiCatalog,
     public fun runPolicy(config: JsonObject): JsonObject = SparklesOperation().use { runPolicy(config, it) }
     public fun runPolicy(config: JsonObject, operation: SparklesOperation): JsonObject { checkOpen(); list().forEach { Registry.checkNoTransactionsForDataset(it.id) }; return document(ffi { native.runPolicy(config.bytes(), operation.native) }).asObject }
     @JvmOverloads public fun applyRetention(config: JsonObject, dryRun: Boolean = true): JsonObject { checkOpen(); return document(ffi { native.applyRetention(config.bytes(), dryRun) }).asObject }
-    @Synchronized override fun close() { if (!closed) { closed = true; datasets.toList().forEach { it.close() }; datasets.clear(); native.close() } }
+    /** Close every dataset it returned. A function of a query on one of them cannot, and the query fails. */
+    override fun close() { if (!closed) { datasets.forEach { it.checkCallback() }; closeAll() } }
+    @Synchronized private fun closeAll() { if (!closed) { closed = true; datasets.toList().forEach { it.close() }; datasets.clear(); native.close() } }
 }
 
 public enum class ReservationKind { CLONE, RESTORE }
