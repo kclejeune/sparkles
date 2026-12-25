@@ -2546,19 +2546,33 @@ impl Store {
     }
 
     fn settle_mem_replay_holds(&self) {
-        let Some(mem) = &self.mem_history else {
+        if self.mem_history.is_none() {
             return;
-        };
+        }
         self.failpoint("replay-settle-before-lock");
         // Acquire the writer lock in the standard writer -> mem_history -> catalog order
         // so settlement never races with in-flight commit publication or reads a stale
         // head or fence floor.
-        // While the transaction waits for application code, which may be waiting for this
-        // thread, settlement is left to the next commit.
-        let Ok(w) = self.admitted_writer() else {
+        // A transaction that waits for application code may be waiting for this thread, and
+        // refuses it the lock. The mark is set first, so the refusal proves that the
+        // transaction is still open and settles when it ends (see `WriterGuard`).
+        self.replay_settlement_due.store(true, Ordering::SeqCst);
+        if let Ok(w) = self.admitted_writer() {
+            self.settle_due_replay_holds(w.head.seq);
+        }
+    }
+
+    /// Drop what `mem_history` keeps for replay fences that are gone, if that is due
+    /// (writer lock held, with `head` its head).
+    pub(super) fn settle_due_replay_holds(&self, head: u64) {
+        if !self.replay_settlement_due.load(Ordering::SeqCst)
+            || !self.replay_settlement_due.swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(mem) = &self.mem_history else {
             return;
         };
-        let head = w.head.seq;
         let now = self.now_ms();
         let mut m = mem.lock();
         let cat = self.catalog.lock();
@@ -3131,6 +3145,53 @@ mod tests {
             ),
             Err(Error::HistoryGone(_))
         ));
+    }
+
+    /// A fence that is released while a transaction waits for a callback is settled when
+    /// the transaction ends, also when it rolls back and nothing is written after it.
+    #[test]
+    fn a_fence_released_during_a_callback_settles_when_the_transaction_ends() {
+        for commits in [false, true] {
+            let store = Store::in_memory(StoreOptions {
+                change_log: false,
+                ..Default::default()
+            });
+            write_one(&store, "m1"); // commit 1
+            let fence = uuid::Uuid::new_v4();
+            store
+                .pin_replay_fence(
+                    fence,
+                    ReplayDomain::History,
+                    "mem:callback",
+                    1,
+                    None,
+                    Some(60_000),
+                )
+                .unwrap();
+            write_one(&store, "m2"); // commit 2 keeps the state of commit 1
+            let held = || {
+                let mem = store.mem_history.as_ref().unwrap().lock();
+                mem.replay_held.contains_key(&1)
+            };
+            assert!(held());
+
+            let txn = store.write_with(commit::CommitKind::Update, Default::default());
+            store.writer_callbacks.fetch_add(1, Ordering::SeqCst);
+            assert!(store.release_replay_fence(fence));
+            store.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
+            // the transaction may commit, so its writer lock still covers the history
+            assert!(held());
+            if commits {
+                txn.commit().unwrap(); // an empty commit
+            } else {
+                drop(txn);
+            }
+            assert!(!held());
+            assert!(matches!(
+                store.snapshot_at(&At::Commit(1), &Default::default()),
+                Err(Error::HistoryGone(_))
+            ));
+        }
     }
 
     /// Round 2 P2 #4: Cooperative cancellation stops WAL control-frame scans mid-scan

@@ -87,7 +87,10 @@ impl Store {
         } else {
             match self.read_writer(limit)? {
                 Some(w) => w.head.seq,
-                None => self.snapshot().commit,
+                None => {
+                    limit.check(0)?;
+                    self.snapshot().commit
+                }
             }
         };
         let current = commit::generation_number(&self.snapshot().generation.name);
@@ -217,7 +220,7 @@ impl Store {
     fn head_under<C: crate::budgeted::Control>(&self, limit: &C) -> Result<CommitInfo> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
         let Some(mut w) = self.read_writer(limit)? else {
-            return self.published_head().ok_or(Error::WriterBusy);
+            return self.published_head_under(limit)?.ok_or(Error::WriterBusy);
         };
         if let Err(e) = self.finish_group(&mut w, |group| group.await_led_under(self, limit)) {
             limit.check(0)?;
@@ -993,6 +996,48 @@ mod tests {
         ));
         store.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
         drop(held);
+    }
+
+    /// The wait for the catalog that tells the published head keeps the read's controls.
+    #[test]
+    fn the_published_head_is_read_under_the_controls_of_the_read() {
+        for capped in [true, false] {
+            for by_deadline in [true, false] {
+                let store = Arc::new(Store::in_memory(StoreOptions::default()));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let options = HistoryOptions {
+                    cancel: Some(cancel.clone()),
+                    deadline: by_deadline.then(|| Instant::now() + Duration::from_millis(200)),
+                };
+                let held = store.writer.lock();
+                store.writer_callbacks.fetch_add(1, Ordering::SeqCst);
+                let catalog = store.catalog.lock();
+                let read = store.clone();
+                let (send, receive) = std::sync::mpsc::channel();
+                let task = std::thread::spawn(move || {
+                    let result = if capped {
+                        read.snapshot_at_limited(&At::Head, &options, 1 << 20)
+                            .map(drop)
+                    } else {
+                        read.snapshot_at(&At::Head, &options).map(drop)
+                    };
+                    send.send(result).unwrap();
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                if !by_deadline {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let result = receive.recv_timeout(Duration::from_secs(5));
+                drop(catalog);
+                store.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
+                drop(held);
+                task.join().unwrap();
+                assert!(matches!(
+                    (by_deadline, result),
+                    (true, Ok(Err(Error::Timeout))) | (false, Ok(Err(Error::Cancelled)))
+                ));
+            }
+        }
     }
 
     #[test]

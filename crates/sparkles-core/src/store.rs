@@ -4080,6 +4080,8 @@ pub struct Store {
     writers_waiting: AtomicUsize,
     /// calls into application code that this store's write transaction waits for
     writer_callbacks: Arc<AtomicUsize>,
+    /// a replay fence is gone and `mem_history` still holds what it kept
+    replay_settlement_due: AtomicBool,
     reasoning_writer_ns: AtomicU64,
     /// Latest successful proof publication, including runs with no retained proofs.
     pub(crate) proof_publication: AtomicU64,
@@ -4907,6 +4909,7 @@ impl Store {
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             writer_callbacks: Default::default(),
+            replay_settlement_due: Default::default(),
             wal_end: AtomicU64::new(0),
             terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -5724,6 +5727,7 @@ impl Store {
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             writer_callbacks: Default::default(),
+            replay_settlement_due: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -7637,6 +7641,19 @@ impl Store {
         self.catalog.lock().get(published)
     }
 
+    /// [`published_head`](Self::published_head) under the controls of `limit`, which it
+    /// checks again after the wait for the writer lock and for the catalog.
+    fn published_head_under<C: crate::budgeted::Control>(
+        &self,
+        limit: &C,
+    ) -> Result<Option<CommitInfo>> {
+        limit.check(0)?;
+        let published = self.current.load().commit;
+        let head = limit.lock(&self.catalog)?.get(published);
+        limit.check(0)?;
+        Ok(head)
+    }
+
     /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
     /// is cancelled or past its deadline (see
     /// [`WriteOptions::check`](crate::guard::WriteOptions::check)).
@@ -7651,7 +7668,7 @@ impl Store {
                 break w;
             }
             if self.check_writer_callbacks().is_err()
-                && let Some(head) = self.published_head()
+                && let Some(head) = self.published_head_under(o)?
             {
                 return Ok(head);
             }
@@ -13354,6 +13371,15 @@ struct WriterGuard<'a> {
     range_pins: Vec<Arc<memmap2::Mmap>>,
     timing: Option<ReasonWriterTime<'a>>,
     family: Arc<family::FamilyPermit>,
+}
+
+/// A settlement that a transaction's callback kept from the writer lock runs when the
+/// transaction ends, whether it commits or not (see `Store::settle_mem_replay_holds`).
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        let store = self.guard.store;
+        store.settle_due_replay_holds(self.guard.head.seq);
+    }
 }
 
 impl std::ops::Deref for WriterGuard<'_> {
