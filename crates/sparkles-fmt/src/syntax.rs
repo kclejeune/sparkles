@@ -180,6 +180,9 @@ pub enum NodeKind {
     SemiJoin,
     /// `ANTIJOIN { … }`
     AntiJoin,
+    /// `EXISTS { … }` or `NOT EXISTS { … }` as a group element; holds the `Exists` or
+    /// `NotExists` node
+    ExistsElement,
     /// `distinct(path)`, `multi(path)` or `shortest(path)`
     PathFunction,
 

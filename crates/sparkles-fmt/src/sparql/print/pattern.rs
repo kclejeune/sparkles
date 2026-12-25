@@ -47,6 +47,11 @@ pub fn anti_join(cx: &mut Ctx<'_, '_>, n: NodeId) -> DocId {
     spaced(cx, n)
 }
 
+/// `ExistsElement`: `EXISTS {` or `NOT EXISTS {`.
+pub fn exists_element(cx: &mut Ctx<'_, '_>, n: NodeId) -> DocId {
+    spaced(cx, n)
+}
+
 /// `Minus`: `MINUS {`.
 pub fn minus(cx: &mut Ctx<'_, '_>, n: NodeId) -> DocId {
     spaced(cx, n)

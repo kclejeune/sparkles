@@ -25,6 +25,15 @@
   shorter delay trades page faults for memory.
 - The effects on time and resident memory are not measured yet.
 
+### SPARQL and ARQ completeness
+
+- Added ARQ's `EXISTS { … }` and `NOT EXISTS { … }` group elements to the query parser,
+  the formatter and the linter. An element filters the solutions of the elements before
+  it, where a `FILTER` tests the whole group.
+- Fixed the query text that Sparkles writes for a filter followed by other elements, such
+  as in a request to a `SERVICE` endpoint. The text let the filter read variables that
+  the later elements bind.
+
 ### DESCRIBE callbacks and parallel LATERAL
 
 - Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,

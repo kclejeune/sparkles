@@ -484,6 +484,7 @@ pub fn node(cx: &mut Ctx<'_, '_>, n: NodeId) -> DocId {
             K::Let => pattern::assign(cx, n),
             K::SemiJoin => pattern::semi_join(cx, n),
             K::AntiJoin => pattern::anti_join(cx, n),
+            K::ExistsElement => pattern::exists_element(cx, n),
             K::Unfold => pattern::unfold(cx, n),
             K::InlineValues => values::inline_values(cx, n),
             K::ValuesRow => values::values_row(cx, n),
@@ -603,6 +604,7 @@ impl CommentRules for SparqlRules {
                 | K::Unfold
                 | K::SemiJoin
                 | K::AntiJoin
+                | K::ExistsElement
                 | K::InlineValues
                 | K::SubSelect
                 | K::QuadsGraph

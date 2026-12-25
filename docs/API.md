@@ -3863,8 +3863,8 @@ and when the delta touches more than one subject per 32 quads.
 
 Fuseki parses queries with Jena ARQ's syntax, a superset of SPARQL, and so does Sparkles.
 Besides ARQ's aggregates above, it accepts `LATERAL`, `LET`, `SEMIJOIN`, `ANTIJOIN`,
-property path ranges and the path forms `distinct(…)`, `multi(…)` and `:p^:q`,
-CONSTRUCT templates with `GRAPH`, and Jena's composite datatypes with `FOLD` and
+`EXISTS { … }` and `NOT EXISTS { … }` as group elements, property path ranges and the
+path forms `distinct(…)`, `multi(…)` and `:p^:q`, CONSTRUCT templates with `GRAPH`, and Jena's composite datatypes with `FOLD` and
 `UNFOLD`, with ARQ's results. None of them changes the meaning of a SPARQL query. The
 Rust parser rejects them with `SparqlParser::with_arq_syntax(false)`, and
 `sparkles qparse --syntax sparql` checks a query as strict SPARQL without
@@ -3979,6 +3979,21 @@ variables.
 SELECT ?p WHERE { ?p a ex:Person SEMIJOIN { ?p ex:authorOf ?doc } }
 ```
 
+**`EXISTS { … }` and `NOT EXISTS { … }` as group elements** keep the solutions of the
+elements before them for which the group has a solution, or has none. `FILTER EXISTS`
+tests the solutions of the whole group instead, so the two differ when a later element
+binds a variable that the tested group names. An element that ends its group is the same
+as a `FILTER`, and at the end of an `OPTIONAL` group it is part of the `OPTIONAL`'s
+condition. The first element of a group tests the empty solution.
+
+```sparql
+SELECT ?p ?doc WHERE {
+  ?p a ex:Person
+  NOT EXISTS { ?p ex:retracted ?doc }   # no retracted document at all
+  ?p ex:authorOf ?doc
+}
+```
+
 **More path forms.** `distinct(path)` gives each pair of nodes the path connects once.
 `multi(path)` counts the ways through the graph, with each `*`, `+` and `?` in it
 evaluated as the range `{*}`, `{+}` and `{0,1}`. `:p^:q`, an `^` between two path
@@ -4040,8 +4055,7 @@ and CONSTRUCT with `GRAPH`, and the formatter and the editor know the other form
 The builder has `lateral(|w| …)`, and its path syntax accepts ranges
 (`"foaf:knows{1,3}"`).
 
-ARQ's `JSON` query form and its `EXISTS { … }` and `NOT EXISTS { … }` group elements are
-not supported.
+ARQ's `JSON` query form is not supported.
 
 ### Service cache
 

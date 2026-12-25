@@ -748,7 +748,7 @@ impl<'t, 's> Reader<'t, 's> {
             }
         };
         match t.kind(n) {
-            K::Filter | K::Minus | K::SemiJoin | K::AntiJoin => {}
+            K::Filter | K::Minus | K::SemiJoin | K::AntiJoin | K::ExistsElement => {}
             // the variables after the last `AS`, since the expression may hold a subquery
             K::Bind | K::Unfold => {
                 let toks = self.tokens(n);
@@ -1123,6 +1123,7 @@ impl<'t, 's> Reader<'t, 's> {
                     K::Unfold => "UNFOLD",
                     K::SemiJoin => "SEMIJOIN",
                     K::AntiJoin => "ANTIJOIN",
+                    K::ExistsElement => "EXISTS",
                     K::SubSelect => "subquery",
                     _ => "other",
                 };

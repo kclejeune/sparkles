@@ -1,6 +1,6 @@
 //! Group graph patterns and their elements: triples statements, `OPTIONAL`, `MINUS`,
 //! `UNION`, `GRAPH`, `SERVICE`, `FILTER`, `BIND`, `VALUES`, subqueries and Jena ARQ's
-//! `LATERAL`, `LET`, `UNFOLD`, `SEMIJOIN` and `ANTIJOIN`.
+//! `LATERAL`, `LET`, `UNFOLD`, `SEMIJOIN`, `ANTIJOIN` and `EXISTS`.
 //!
 //! The shapes: a `GroupGraphPattern` holds `{`, then either a `SubSelect` or its
 //! elements, then `}`. A nested group, alone or in a `UNION` chain, is a `Union` of
@@ -51,6 +51,7 @@ fn group_graph_pattern_sub(p: &mut Parser<'_>) {
 /// Whether the current token starts a `GraphPatternNotTriples`.
 fn at_pattern_not_triples(p: &Parser<'_>) -> bool {
     p.at(TokenKind::LBrace)
+        || at_exists(p)
         || matches!(
             p.current_kw(),
             Some(
@@ -84,6 +85,12 @@ fn graph_pattern_not_triples(p: &mut Parser<'_>) {
             group_graph_pattern(p);
             b.complete(p);
         }
+        m.complete(p);
+        return;
+    }
+    if at_exists(p) {
+        let m = p.start(NodeKind::ExistsElement);
+        expr::builtin_or_call(p);
         m.complete(p);
         return;
     }
@@ -187,8 +194,9 @@ pub fn call(p: &mut Parser<'_>) {
     }
 }
 
-/// Whether the current tokens start `EXISTS {` or `NOT EXISTS {`. These built-in calls
-/// take a group, not arguments, and go through [`expr::expression`], which knows them.
+/// Whether the current tokens start `EXISTS {` or `NOT EXISTS {`. As built-in calls
+/// they take a group, not arguments, and go through [`expr::expression`], which knows
+/// them. As elements of a group they are an `ExistsElement`.
 fn at_exists(p: &Parser<'_>) -> bool {
     p.at_kw(Kw::Exists) || (p.at_kw(Kw::Not) && p.nth_at_kw(1, Kw::Exists))
 }

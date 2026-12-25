@@ -185,7 +185,8 @@ impl SparqlParser {
     }
 
     /// Whether Jena ARQ's extensions of the SPARQL syntax are accepted (the default) or
-    /// are syntax errors: `LATERAL`, `LET`, `UNFOLD`, `SEMIJOIN`, `ANTIJOIN`, path ranges (`p{2}`,
+    /// are syntax errors: `LATERAL`, `LET`, `UNFOLD`, `SEMIJOIN`, `ANTIJOIN`, `EXISTS { … }`
+    /// and `NOT EXISTS { … }` as group elements, path ranges (`p{2}`,
     /// `p{1,3}`, `p{2,}`, `p{,3}`, `p{*}`, `p{+}`) and `distinct(…)`, `multi(…)` and
     /// `shortest(…)` paths, `GRAPH` blocks in CONSTRUCT
     /// templates and ARQ's aggregates (`MEDIAN`, `MODE`, `STDEV`, …, `FOLD`,
@@ -700,6 +701,8 @@ enum PartialGraphPattern {
     /// ARQ's `SEMIJOIN { … }` and `ANTIJOIN { … }`
     SemiJoin(GraphPattern),
     AntiJoin(GraphPattern),
+    /// ARQ's `EXISTS { … }` and `NOT EXISTS { … }` elements, as the test they make
+    Exists(Expression),
     Bind(Expression, Variable),
     /// ARQ's `LET (?v := expr)`
     Assign(Expression, Variable),
@@ -707,6 +710,14 @@ enum PartialGraphPattern {
     Unfold(Expression, Variable, Option<Variable>),
     Filter(Expression),
     Other(GraphPattern),
+}
+
+/// `left && right`, or `right` alone.
+fn and(left: Option<Expression>, right: Expression) -> Expression {
+    match left {
+        Some(left) => Expression::And(Box::new(left), Box::new(right)),
+        None => right,
+    }
 }
 
 fn new_join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
@@ -2800,6 +2811,10 @@ parser! {
 
         rule GroupGraphPatternSub(seed: bool) -> (GraphPattern, Option<Expression>) = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
             let mut filter: Option<Expression> = None;
+            // ARQ's EXISTS elements since the last element that is neither one nor a FILTER.
+            // They test the solutions of the elements before them. Those that end the group
+            // join its FILTERs, as ARQ merges them, so an OPTIONAL reads them as its condition.
+            let mut tests: Option<Expression> = None;
             // the leading `VALUES` blocks come before the group's first triples, as when
             // they are written first
             let mut g = a.map_or_else(GraphPattern::default, build_bgp);
@@ -2807,6 +2822,11 @@ parser! {
                 g = after_leading_values(state, g);
             }
             for e in b.into_iter().flatten() {
+                if !matches!(e, PartialGraphPattern::Filter(_) | PartialGraphPattern::Exists(_)) {
+                    if let Some(expr) = tests.take() {
+                        g = GraphPattern::Filter { expr, inner: Box::new(g) };
+                    }
+                }
                 match e {
                     PartialGraphPattern::Optional(p, f) => {
                         g = GraphPattern::LeftJoin { left: Box::new(g), right: Box::new(p), expression: f }
@@ -2864,16 +2884,16 @@ parser! {
                         }
                         g = GraphPattern::Unfold { inner: Box::new(g), expression, variable, second }
                     }
-                    PartialGraphPattern::Filter(expr) => filter = Some(if let Some(f) = filter {
-                        Expression::And(Box::new(f), Box::new(expr))
-                    } else {
-                        expr
-                    }),
+                    PartialGraphPattern::Filter(expr) => filter = Some(and(filter, expr)),
+                    PartialGraphPattern::Exists(expr) => tests = Some(and(tests, expr)),
                     PartialGraphPattern::Other(e) => g = new_join(g, e),
                 }
             }
 
-            Ok((g, filter))
+            Ok((g, match (tests, filter) {
+                (tests, Some(f)) => Some(and(tests, f)),
+                (tests, None) => tests,
+            }))
         }
         rule GroupGraphPatternSub_item() -> Vec<PartialGraphPattern> = a:GraphPatternNotTriples() _ ("." _)? b:TriplesBlock()? _ {
             let mut result = vec![a];
@@ -2910,7 +2930,12 @@ parser! {
             Ok(patterns)
         }
 
-        rule GraphPatternNotTriples() -> PartialGraphPattern = GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() / GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData() / Assignment() / Unfold() / SemiJoinGraphPattern() / AntiJoinGraphPattern()
+        rule GraphPatternNotTriples() -> PartialGraphPattern = GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() / GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData() / Assignment() / Unfold() / SemiJoinGraphPattern() / AntiJoinGraphPattern() / ExistsElement()
+
+        // ARQ's `EXISTS { … }` and `NOT EXISTS { … }` as elements of a group
+        rule ExistsElement() -> PartialGraphPattern = &(i("EXISTS") / i("NOT")) arq() e:(ExistsFunc() / NotExistsFunc()) {
+            PartialGraphPattern::Exists(e)
+        }
 
         // ARQ's `SEMIJOIN { … }` and `ANTIJOIN { … }`
         rule SemiJoinGraphPattern() -> PartialGraphPattern = i("SEMIJOIN") _ arq() p:GroupGraphPattern() {
@@ -4836,5 +4861,120 @@ mod tests {
         let (res, state) = parse_with_state(dup_select_err);
         assert!(res.is_err());
         assert_eq!(state.synthetic_calls.nodes.len(), 0);
+    }
+
+    fn parsed(group: &str) -> crate::Query {
+        SparqlParser::new()
+            .parse_query(&format!("SELECT * WHERE {{ {group} }}"))
+            .unwrap_or_else(|e| panic!("{group}: {e}"))
+    }
+
+    #[test]
+    fn exists_elements_test_the_elements_before_them() {
+        for (element, written_out) in [
+            // an element that ends the group is a FILTER
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z }",
+                "?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z }",
+            ),
+            (
+                "?s <urn:p> ?o . not exists { ?s <urn:q> ?z } . FILTER(?o > 1)",
+                "?s <urn:p> ?o FILTER(NOT EXISTS { ?s <urn:q> ?z } && ?o > 1)",
+            ),
+            // before other elements, it filters only what comes before it
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } ?s <urn:r> ?z",
+                "{ ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z } } ?s <urn:r> ?z",
+            ),
+            (
+                "?s <urn:p> ?o NOT EXISTS { ?s <urn:q> ?z } BIND(1 AS ?z)",
+                "{ ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?z } } BIND(1 AS ?z)",
+            ),
+            (
+                "EXISTS { ?s <urn:q> ?z } ?s <urn:p> ?o",
+                "{ FILTER EXISTS { ?s <urn:q> ?z } } ?s <urn:p> ?o",
+            ),
+            // neighbours share one filter, and a FILTER between them tests the group
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> 1 } FILTER(?z > 1) EXISTS { ?s <urn:q> 2 } ?s <urn:r> ?z",
+                "{ ?s <urn:p> ?o FILTER(EXISTS { ?s <urn:q> 1 } && EXISTS { ?s <urn:q> 2 }) } ?s <urn:r> ?z FILTER(?z > 1)",
+            ),
+            // one that ends an OPTIONAL is its condition, as a FILTER there is
+            (
+                "?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?z EXISTS { ?s <urn:r> ?z } }",
+                "?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?z FILTER EXISTS { ?s <urn:r> ?z } }",
+            ),
+        ] {
+            assert_eq!(parsed(element), parsed(written_out), "{element}");
+        }
+    }
+
+    #[test]
+    fn exists_elements_are_an_arq_extension() {
+        for q in [
+            "SELECT * WHERE { ?s ?p ?o EXISTS { ?s ?p 1 } }",
+            "SELECT * WHERE { NOT EXISTS { ?s ?p 1 } ?s ?p ?o }",
+        ] {
+            assert!(SparqlParser::new().parse_query(q).is_ok(), "{q}");
+            assert!(
+                SparqlParser::new()
+                    .with_arq_syntax(false)
+                    .parse_query(q)
+                    .is_err(),
+                "{q}"
+            );
+        }
+        // prefixes with the keywords' names
+        let q = "PREFIX exists: <urn:e/> PREFIX not: <urn:n/> \
+                 SELECT * WHERE { exists:a not:p exists:b . not:a exists:p ?o }";
+        assert!(SparqlParser::new().parse_query(q).is_ok());
+        for q in [
+            "SELECT * WHERE { ?s ?p ?o EXISTS }",
+            "SELECT * WHERE { ?s ?p ?o NOT { ?s ?p 1 } }",
+            "SELECT * WHERE { ?s ?p ?o EXISTS (1) }",
+        ] {
+            assert!(SparqlParser::new().parse_query(q).is_err(), "{q}");
+        }
+    }
+
+    #[test]
+    fn filters_before_other_elements_print_in_their_own_group() {
+        let reparsed = |group: &str| {
+            let text = parsed(group).to_string();
+            SparqlParser::new()
+                .parse_query(&text)
+                .unwrap_or_else(|e| panic!("{text}: {e}"))
+        };
+        for group in [
+            "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } ?s <urn:r> ?z",
+            "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } BIND(1 AS ?z)",
+            "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } LET(?z := 1)",
+            "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } OPTIONAL { ?s <urn:r> ?z }",
+            "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } { ?s <urn:r> ?z } UNION { ?s <urn:t> ?z }",
+            "{ ?s <urn:p> ?o FILTER(!BOUND(?z)) } ?s <urn:r> ?z",
+        ] {
+            assert_eq!(reparsed(group), parsed(group), "{group}");
+        }
+        // a filter moves over an element that cannot change its test, and no further
+        for (group, printed) in [
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } BIND(1 AS ?y) BIND(2 AS ?z)",
+                "{ ?s <urn:p> ?o BIND(1 AS ?y) FILTER EXISTS { ?s <urn:q> ?z } } BIND(2 AS ?z)",
+            ),
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } BIND(1 AS ?y) ?s <urn:r> ?z",
+                "{ ?s <urn:p> ?o BIND(1 AS ?y) FILTER EXISTS { ?s <urn:q> ?z } } ?s <urn:r> ?z",
+            ),
+            (
+                "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } MINUS { ?o <urn:q> 1 } ?s <urn:r> ?z",
+                "{ ?s <urn:p> ?o MINUS { ?o <urn:q> 1 } FILTER EXISTS { ?s <urn:q> ?z } } ?s <urn:r> ?z",
+            ),
+            (
+                "?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?z EXISTS { ?s <urn:r> ?z } BIND(1 AS ?y) }",
+                "?s <urn:p> ?o OPTIONAL { { ?o <urn:q> ?z BIND(1 AS ?y) FILTER EXISTS { ?s <urn:r> ?z } } }",
+            ),
+        ] {
+            assert_eq!(reparsed(group), parsed(printed), "{group}");
+        }
     }
 }

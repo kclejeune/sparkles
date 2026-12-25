@@ -30,7 +30,8 @@ pub enum PropertyPathExpression {
     /// Jena ARQ's `multi(path)`: the path with every `*`, `+` and `?` inside it counting
     /// the ways through the graph, as the ranges `{*}`, `{+}` and `{0,1}` do.
     Multi(Box<Self>),
-    /// Jena ARQ's `shortest(path)`, which ARQ parses but does not evaluate.
+    /// Jena ARQ's `shortest(path)`, which ARQ parses but does not
+    /// evaluate. Sparkles returns each pair of nodes that the path connects once.
     Shortest(Box<Self>),
 }
 
@@ -785,6 +786,70 @@ pub enum GraphPattern {
     },
 }
 
+/// Whether `pattern` prints a FILTER directly in the group it is printed in, one whose
+/// test `reads` accepts. Such a FILTER tests the solutions of that whole group.
+fn filters_group<'a>(
+    mut pattern: &'a GraphPattern,
+    mut reads: impl FnMut(&'a Expression) -> bool,
+) -> bool {
+    loop {
+        pattern = match pattern {
+            GraphPattern::Filter { expr, inner } => {
+                if reads(expr) {
+                    return true;
+                }
+                inner
+            }
+            GraphPattern::Extend { inner, .. }
+            | GraphPattern::Assign { inner, .. }
+            | GraphPattern::Unfold { inner, .. } => inner,
+            GraphPattern::Minus { left, .. }
+            | GraphPattern::SemiJoin { left, .. }
+            | GraphPattern::AntiJoin { left, .. } => left,
+            _ => return false,
+        }
+    }
+}
+
+/// The pattern before another element of a group. It gets a group of its own when one of
+/// its filters could read a variable that the next element binds.
+struct Before<'a> {
+    pattern: &'a GraphPattern,
+    grouped: bool,
+}
+
+impl<'a> Before<'a> {
+    /// Before an element that may bind any variable.
+    fn join(pattern: &'a GraphPattern) -> Self {
+        Self {
+            pattern,
+            grouped: filters_group(pattern, |_| true),
+        }
+    }
+
+    /// Before an element that binds only `variable` and `second`.
+    fn assign(pattern: &'a GraphPattern, variable: &Variable, second: Option<&Variable>) -> Self {
+        let grouped = filters_group(pattern, |expr| {
+            let mut found = false;
+            expr.lookup_used_variable(&mut |v| {
+                found |= v == variable || second.is_some_and(|second| v == second);
+            });
+            found
+        });
+        Self { pattern, grouped }
+    }
+}
+
+impl fmt::Display for Before<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.grouped {
+            write!(f, "{{ {} }}", self.pattern)
+        } else {
+            self.pattern.fmt(f)
+        }
+    }
+}
+
 impl fmt::Display for GraphPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -810,13 +875,13 @@ impl fmt::Display for GraphPattern {
                     | Self::AntiJoin { .. }
                     | Self::Filter { .. } => {
                         // The second block might be considered as a modification of the first one.
-                        write!(f, "{left} {{ {right} }}")
+                        write!(f, "{} {{ {right} }}", Before::join(left))
                     }
                     #[cfg(feature = "sep-0006")]
                     Self::Lateral { .. } => {
-                        write!(f, "{left} {{ {right} }}")
+                        write!(f, "{} {{ {right} }}", Before::join(left))
                     }
-                    _ => write!(f, "{left} {right}"),
+                    _ => write!(f, "{} {right}", Before::join(left)),
                 }
             }
             Self::LeftJoin {
@@ -824,10 +889,11 @@ impl fmt::Display for GraphPattern {
                 right,
                 expression,
             } => {
-                // A Filter on the right-hand side gets its own group: written directly in
+                // A filter on the right-hand side gets its own group: written directly in
                 // the OPTIONAL group it would parse back as the LeftJoin expression
                 // (SPARQL 1.1 §18.2.2.6), which has a different scope.
-                if matches!(right.as_ref(), Self::Filter { .. }) {
+                let left = Before::join(left);
+                if filters_group(right, |_| true) {
                     if let Some(expr) = expression {
                         write!(f, "{left} OPTIONAL {{ {{ {right} }} FILTER({expr}) }}")
                     } else {
@@ -841,7 +907,7 @@ impl fmt::Display for GraphPattern {
             }
             #[cfg(feature = "sep-0006")]
             Self::Lateral { left, right } => {
-                write!(f, "{left} LATERAL {{ {right} }}")
+                write!(f, "{} LATERAL {{ {right} }}", Before::join(left))
             }
             Self::Filter { expr, inner } => {
                 write!(f, "{inner} FILTER({expr})")
@@ -854,21 +920,34 @@ impl fmt::Display for GraphPattern {
                 inner,
                 variable,
                 expression,
-            } => write!(f, "{inner} BIND({expression} AS {variable})"),
+            } => write!(
+                f,
+                "{} BIND({expression} AS {variable})",
+                Before::assign(inner, variable, None)
+            ),
             Self::Assign {
                 inner,
                 variable,
                 expression,
-            } => write!(f, "{inner} LET({variable} := {expression})"),
+            } => write!(
+                f,
+                "{} LET({variable} := {expression})",
+                Before::assign(inner, variable, None)
+            ),
             Self::Unfold {
                 inner,
                 expression,
                 variable,
                 second,
-            } => match second {
-                Some(second) => write!(f, "{inner} UNFOLD({expression} AS {variable}, {second})"),
-                None => write!(f, "{inner} UNFOLD({expression} AS {variable})"),
-            },
+            } => {
+                let inner = Before::assign(inner, variable, second.as_ref());
+                match second {
+                    Some(second) => {
+                        write!(f, "{inner} UNFOLD({expression} AS {variable}, {second})")
+                    }
+                    None => write!(f, "{inner} UNFOLD({expression} AS {variable})"),
+                }
+            }
             Self::Minus { left, right } => write!(f, "{left} MINUS {{ {right} }}"),
             Self::SemiJoin { left, right } => write!(f, "{left} SEMIJOIN {{ {right} }}"),
             Self::AntiJoin { left, right } => write!(f, "{left} ANTIJOIN {{ {right} }}"),

@@ -1,0 +1,6 @@
+PREFIX ex: <http://example.org/>
+select * {
+  exists{?a ex:p ?b} ?s ex:p ?o not
+  exists { ?s ex:q ?z }. ?o ex:r ?t
+  optional { ?t ex:s ?u EXISTS{?u ex:p ?s} }
+}

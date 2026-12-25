@@ -141,6 +141,22 @@ these patches.
   are behind the `arq()` guard, and the SSE forms are Jena's `(semijoin …)`,
   `(antijoin …)`, `(distinct …)`, `(multi …)` and `(shortest …)`.
 
+- **`EXISTS { … }` and `NOT EXISTS { … }` as group elements.** ARQ's `ExistsElt` and
+  `NotExistsElt` are parsed behind the `arq()` guard into a `GraphPattern::Filter` whose
+  expression is the `EXISTS` test and whose inner pattern is the group's elements before
+  it, so the test does not see variables that later elements bind. Neighbouring elements
+  share one filter. Those that end the group join the group's FILTER expression, which
+  in an OPTIONAL is the condition of the `LeftJoin`, as in ARQ.
+
+- **Braces around a filter before other elements** (`src/algebra.rs`). A FILTER written
+  directly in a group tests the whole group, so `Display` for `GraphPattern` now writes a
+  filter that comes before another element as `{ P FILTER(e) } Q`. Upstream writes
+  `P FILTER(e) Q`, which parses back as a filter over both patterns. A filter before
+  `BIND`, `LET` or `UNFOLD` gets the braces only when it reads the variable that the
+  element assigns, and a filter in the left spine of an OPTIONAL's pattern gets them so
+  that it does not become the condition of the OPTIONAL. The text sent to a `SERVICE`
+  endpoint is written this way.
+
 - **A nesting limit.** `SparqlParser::parse_query` and `parse_update` first scan the text
   once, without recursion (`src/nesting.rs`, called from `too_deep`). They refuse a text
   whose brackets nest deeper than `nesting::MAX_NESTING` (256) or whose algebra could

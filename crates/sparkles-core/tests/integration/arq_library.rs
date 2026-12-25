@@ -1,7 +1,7 @@
 //! The rest of Jena ARQ's query language (spec G06, Phase 3): `LET`, the composite
 //! datatypes with `FOLD` and `UNFOLD`, the property function library, `SEMIJOIN` and
 //! `ANTIJOIN`, and the path forms `distinct(…)`, `multi(…)` and `:p^:q`, against ARQ's
-//! tests and Jena 6.2.0's answers.
+//! tests and Jena 6.2.0's answers, and the `EXISTS { … }` group elements.
 //!
 //! The cases cite their source: the tests of Jena's `jena-arq/testing/ARQ`
 //! (`Syntax-ARQ`) and the output of Jena 6.2.0's `arq` command for the same data and
@@ -13,7 +13,7 @@
 
 use oxrdf::Term;
 use sparkles_core::io::{RdfFormat, Source};
-use sparkles_core::sparql::{QueryOptions, query};
+use sparkles_core::sparql::{CursorOptions, QueryOptions, query, select_cursor};
 use sparkles_core::store::{Store, StoreOptions};
 
 const PREFIXES: &str = "PREFIX : <http://example/>
@@ -511,6 +511,156 @@ fn semijoin_and_antijoin_match_arq() {
     ));
     let plan = explain(&s, "SELECT * { ?s :p ?o SEMIJOIN { ?s :q ?z } }");
     assert!(plan.contains("\"SemiJoin\""), "{plan}");
+}
+
+/// `check`, on an eager run and on a cursor with one row per batch.
+fn check_streamed(s: &Store, q: &str, want: &str) {
+    check(s, q, want);
+    let one = CursorOptions {
+        batch_rows: 1,
+        ..Default::default()
+    };
+    let text = format!("{PREFIXES}{q}");
+    let mut cursor = select_cursor(s.snapshot(), &text, &QueryOptions::default(), &one)
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    let mut got = Vec::new();
+    while let Some(b) = cursor.next_batch().unwrap_or_else(|e| panic!("{q}: {e}")) {
+        for r in 0..b.len() {
+            let row = b.row(r).unwrap();
+            got.push(row.values().iter().map(short).collect::<Vec<_>>().join(" "));
+        }
+    }
+    got.sort();
+    assert_eq!(got, rows(s, q), "{q}");
+}
+
+/// ARQ's `EXISTS { … }` and `NOT EXISTS { … }` elements filter the solutions of the
+/// elements before them, where a FILTER tests the solutions of the whole group.
+#[test]
+fn exists_elements_filter_the_solutions_before_them() {
+    let s = ttl(JOIN_DATA);
+    // at the end of a group, an element is a FILTER
+    for (not, want) in [("", ":a 1 \n :c 4"), ("NOT ", ":b 3")] {
+        for filter in ["", "FILTER "] {
+            check_streamed(
+                &s,
+                &format!("SELECT * {{ ?s :p ?o {filter}{not}EXISTS {{ ?s :q ?z }} }}"),
+                want,
+            );
+        }
+    }
+    // a variable that a later triple pattern binds is free in the element
+    for (filter, want) in [("", ":a 2 \n :c 5"), ("FILTER ", ":c 5")] {
+        check_streamed(
+            &s,
+            &format!("SELECT ?s ?z {{ ?s :p ?o {filter}EXISTS {{ ?x :r ?z }} ?s :q ?z }}"),
+            want,
+        );
+    }
+    // and so is one that a later BIND assigns
+    for (filter, want) in [("", ":a 2 \n :c 2"), ("FILTER ", ":a 2")] {
+        check_streamed(
+            &s,
+            &format!("SELECT ?s ?z {{ ?s :p ?o {filter}EXISTS {{ ?s :q ?z }} BIND(2 AS ?z) }}"),
+            want,
+        );
+    }
+    // the first element of a group tests the empty solution
+    check_streamed(
+        &s,
+        "SELECT ?s { EXISTS { ?s :r ?z } ?s :p ?o }",
+        ":a \n :b \n :c",
+    );
+    check_streamed(&s, "SELECT ?s { NOT EXISTS { ?s :r ?z } ?s :p ?o }", "");
+    check_streamed(
+        &s,
+        "SELECT ?s { FILTER NOT EXISTS { ?s :r ?z } ?s :p ?o }",
+        ":a \n :b",
+    );
+    // several elements, and a variable that an OPTIONAL left unbound
+    check_streamed(
+        &s,
+        "SELECT ?s { ?s :p ?o EXISTS { ?s :q ?z } . NOT EXISTS { ?s :r ?z } }",
+        ":a",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s ?m { ?s :p ?o OPTIONAL { ?s :r ?r } EXISTS { ?s :q ?r } ?s :n ?m }",
+        ":a :b \n :a :c \n :c :d",
+    );
+}
+
+/// The elements inside the other group forms. At the end of an OPTIONAL group, the test
+/// is part of the OPTIONAL's condition and reads the variables of its left side.
+#[test]
+fn exists_elements_in_nested_groups() {
+    let s = ttl(JOIN_DATA);
+    check_streamed(
+        &s,
+        "SELECT ?s ?z { ?s :p ?o OPTIONAL { ?s :q ?z EXISTS { ?s :r ?z } } }",
+        ":a - \n :b - \n :c 5",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s ?z { ?s :p ?o OPTIONAL { ?t :q ?z EXISTS { ?s :r ?z } } }",
+        ":a - \n :b - \n :c 5",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s { { ?s :p ?o EXISTS { ?s :r ?x } } UNION { ?s :m ?o NOT EXISTS { ?s :p ?x } } }",
+        ":c \n :d",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s ?o { ?s :p ?x LATERAL { ?s :n ?o EXISTS { ?o :p ?v } ?o :n ?w } }",
+        ":a :b \n :a :c",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s ?m { { SELECT ?s { ?s :p ?o EXISTS { ?s :q ?z } } } ?s :n ?m }",
+        ":a :b \n :a :c \n :c :d",
+    );
+    check_streamed(
+        &s,
+        "SELECT ?s { ?s :p ?o EXISTS { ?s :n ?m NOT EXISTS { ?m :n ?k } } }",
+        ":b \n :c",
+    );
+    let quads = load(
+        "PREFIX : <http://example/>
+:g1 { :a :p 1 ; :q 2 ; :r 3 . }
+:g2 { :a :p 1 ; :r 3 . :b :q 1 . }",
+        RdfFormat::TriG,
+    );
+    check_streamed(
+        &quads,
+        "SELECT ?g ?s { GRAPH ?g { ?s :p ?o EXISTS { ?s :q ?z } ?s :r ?z } }",
+        ":g1 :a",
+    );
+    check_streamed(
+        &quads,
+        "SELECT ?g ?s { GRAPH ?g { ?s :p ?o NOT EXISTS { ?s :q ?z } ?s :r ?z } }",
+        ":g2 :a",
+    );
+}
+
+/// Updates and the strict parser.
+#[test]
+fn exists_elements_in_updates_and_strict_syntax() {
+    let s = ttl(JOIN_DATA);
+    let text = format!(
+        "{PREFIXES} INSERT {{ ?s :seen ?z }} WHERE {{ ?s :p ?o EXISTS {{ ?x :r ?z }} ?s :q ?z }}"
+    );
+    sparkles_core::sparql::update::update(&s, &text, &QueryOptions::default()).unwrap();
+    check(&s, "SELECT ?s ?z { ?s :seen ?z }", ":a 2 \n :c 5");
+    for q in [
+        "SELECT * { ?s :p ?o EXISTS { ?s :q ?z } }",
+        "SELECT * { NOT EXISTS { ?s :q ?z } ?s :p ?o }",
+    ] {
+        assert!(!parses_strict(q), "{q}");
+    }
+    assert!(parses_strict(
+        "PREFIX exists: <http://e/> PREFIX not: <http://n/> SELECT * { not:x exists:p ?o }"
+    ));
 }
 
 /// arq 6.2.0 on `JOIN_DATA`: `distinct(…)` gives each pair once, `multi(…)` counts the
