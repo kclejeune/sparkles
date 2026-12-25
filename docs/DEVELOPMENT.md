@@ -658,11 +658,14 @@ Without the `ontology` feature, the ontology HTTP routes remain registered and a
 reasoning and authorization with ontology and MCP disabled, including cached reasoning
 and stored-answer visibility.
 
-`mise run lint:doc-paths` runs both `scripts/check-doc-paths.py --code` (verifying every
+`mise run lint:doc-paths` runs `scripts/check-doc-paths.py --code` (verifying every
 `crates/sparkles…` path cited in the README, `docs/**/*.md`, crate READMEs and Rust source
-comments, expanding `{a,b}` groups and skipping planned paths in its `PLANNED` set) and
+comments, expanding `{a,b}` groups and skipping planned paths in its `PLANNED` set),
 `scripts/check-doc-links.py` (verifying local links, anchors and images on the public
-documentation entry pages).
+documentation entry pages) and `scripts/check-doc-style.py` (checking the pages in its
+`CONFORMING` list against the [style guide](contributing/style-guide.md)). Run
+`python3 scripts/check-doc-style.py --changed` to check the lines a branch adds or edits on
+any other public page.
 
 ### Jena client tests
 

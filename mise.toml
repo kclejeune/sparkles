@@ -517,10 +517,43 @@ description = "Check formatting and ShellCheck for tracked shell scripts outside
 run = "bash scripts/check-shell.sh"
 
 [tasks."lint:doc-paths"]
-sources = ["@group:rust", "@group:docs", "scripts/check-doc-paths.py", "scripts/check-doc-links.py"]
+# The link check resolves anchors in the guides, and the style check reads the section
+# landing pages, so the subdirectories of docs/ count too. docs/plans is left out.
+sources = [
+  "@group:rust",
+  "@group:docs",
+  "docs/ai/**/*.md",
+  "docs/benchmarks/*.md",
+  "docs/benchmarks/*/*.md",
+  "docs/compare/**/*.md",
+  "docs/contributing/**/*.md",
+  "docs/deploy/**/*.md",
+  "docs/examples/**/*.md",
+  "docs/get-started/**/*.md",
+  "docs/guides/**/*.md",
+  "docs/integrations/**/*.md",
+  "docs/learn/**/*.md",
+  "docs/operations/**/*.md",
+  "docs/querying/**/*.md",
+  "docs/reasoning/**/*.md",
+  "docs/reference/**/*.md",
+  "docs/search/**/*.md",
+  "docs/server/**/*.md",
+  "docs/storage/**/*.md",
+  "docs/use-cases/**/*.md",
+  "docs/visualization/**/*.md",
+  "CONTRIBUTING.md",
+  "scripts/check-doc-paths.py",
+  "scripts/check-doc-links.py",
+  "scripts/check-doc-style.py",
+]
 outputs = []
-description = "Check cited source paths and public documentation entry-page links"
-run = ["python3 scripts/check-doc-paths.py --code", "python3 scripts/check-doc-links.py"]
+description = "Check cited source paths, public documentation links and the style of the pages that meet the style guide"
+run = [
+  "python3 scripts/check-doc-paths.py --code",
+  "python3 scripts/check-doc-links.py",
+  "python3 scripts/check-doc-style.py",
+]
 
 [tasks."test:quickstart"]
 description = "Exercise subprocess harnesses and build the server for the README quick start"
