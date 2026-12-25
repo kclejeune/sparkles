@@ -91,6 +91,9 @@ const summaries = new Map([
   ["Filtered HNSW index", "BM25 text, entity typeahead, filtered HNSW vector, hybrid RRF, path search, graph algorithms, and GeoSPARQL execute over one authorized snapshot."],
   ["participant M as Model provider", "Grounded Ask pins a snapshot, retrieves context, drafts SPARQL through the model provider, checks and repairs empty or failing queries, and saves History."],
   ["Child-process convert", "Document ingestion converts and redacts files, proposes span-verified claims, builds accepted projections and Leiden community reports, and feeds cited Ask answers."],
+  ["Reifier _:r", "An RDF 1.2 annotation expands to an asserted triple plus a reifier node linked via rdf:reifies to the triple term, allowing independent provenance records without re-asserting retired facts."],
+  ["Snapshot: before-migration", "A named snapshot preserves the pre-migration graph so audits still see the old dependency, while an atomic DELETE and INSERT commit updates live state and retains the old reifier as history."],
+  ["Missing: ops:refund-worker ops:runbook", "Under open-world reasoning, a missing runbook triple means unknown and raises no error. Under closed-world SHACL or ShEx validation, it fails the contract with a focus node and path."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

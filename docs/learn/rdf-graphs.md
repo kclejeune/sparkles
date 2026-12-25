@@ -1,16 +1,16 @@
 ---
-description: Build semantic graphs from scratch with RDF 1.2 triples, global IRIs, prefix shorthand, literals, blank nodes, triple terms, named graphs, common predicates, and the vocabulary stack.
+description: Build semantic graphs from scratch with RDF 1.2 triples, global IRIs, prefix shorthand, literals, blank nodes, triple terms, named graphs, and the vocabulary stack.
 ---
 
 # RDF graphs
 
-Operational data rarely lives in one system. A service catalog lists owners, an architecture
-record tracks database access, and live telemetry streams aliases and incidents. Merging
-those feeds in SQL or JSON means reconciling local numeric IDs and migrating schemas
-whenever new facts arrive.
+Operational data rarely lives in one system. A service catalog tracks owners, an
+architecture record tracks database access, and telemetry streams aliases and incidents.
+Merging those feeds in SQL or JSON means reconciling local numeric IDs and migrating
+schemas whenever new attributes arrive.
 
-**RDF** (Resource Description Framework) breaks knowledge into uniform three-part statements
-that connect automatically whenever they name the same global entity.
+**RDF** (Resource Description Framework) breaks knowledge into uniform three-part
+statements that connect automatically whenever they name the same global entity.
 
 ## Triples and graph edges
 
@@ -22,8 +22,7 @@ flowchart TD
     subj["Subject (Source Node)"] -->|"Predicate (Directed Edge Label)"| obj["Object (Target Node or Literal)"]
 ```
 
-Written without shorthand, three facts about the operations catalog take three period-ended
-lines:
+Written without shorthand, three operations facts take three period-ended lines:
 
 ```turtle
 <https://ops.example/checkout> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ops.example/Service> .
@@ -31,43 +30,32 @@ lines:
 <https://ops.example/billing-api> <https://ops.example/dependsOn> <https://ops.example/ledger-db> .
 ```
 
-Because the second triple's object and the third triple's subject use the exact same
-identifier `<https://ops.example/billing-api>`, the two edges join into one connected path
-without foreign keys or a join table.
+Because `<https://ops.example/billing-api>` appears verbatim as object and subject, the
+two edges join into one path with no foreign keys or join table.
 
 ### Global identifiers (IRIs)
 
-Every angle-bracketed name above is an **IRI** (Internationalized Resource Identifier), a
-Unicode generalization of a URL. Anchoring names to a domain or URN gives independent teams
-and tools collision-free global identity with no central registry.
+Each angle-bracketed name is an **IRI** (Internationalized Resource Identifier), a Unicode
+generalization of a URL. Anchoring names to a domain or URN gives independent teams
+collision-free identity without a central registry.
 
 - **No HTTP fetch required:** Sparkles treats `<https://ops.example/billing-api>` as an
-  opaque global identifier, not a web page to download.
-- **Predicates are IRIs too:** edge labels like `<https://ops.example/dependsOn>` are
-  first-class nodes, so the graph can attach labels, documentation, and logical rules
-  directly to a relationship.
+  opaque identifier, not a web page to download.
+- **First-class predicates:** edge labels like `<https://ops.example/dependsOn>` are IRIs
+  too, so labels, documentation, and logical axioms attach directly to relationships.
 
 ### Turtle and prefix shorthand
 
-**Turtle** is the standard human-readable RDF format. A `PREFIX` declaration binds a short
-prefix to a base IRI, and the parser concatenates the prefix with the local name (so
-`ops:checkout` expands to `<https://ops.example/checkout>`):
+**Turtle** is the standard human-readable RDF syntax. `PREFIX` binds a short alias to a
+base IRI so `ops:checkout` expands to `<https://ops.example/checkout>`. Older files write
+`@prefix ops: <https://ops.example/> .` with the same meaning.
 
-```turtle
-PREFIX ops:  <https://ops.example/>
-PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-```
+Four punctuation shortcuts remove repetition without changing the triples:
 
-Older Turtle files write `@prefix ops: <https://ops.example/> .` with the same meaning.
-Four punctuation shortcuts keep blocks compact without changing the underlying triples:
-
-- **`a`:** built-in shorthand for `rdf:type`, declaring class membership.
-- **Semicolon `;`:** separates predicate-object pairs sharing one subject.
-- **Comma `,`:** separates multiple objects sharing one subject and predicate.
-- **Period `.`:** ends the current subject block.
-
-With prefixes and shortcuts, seven triples fit into a short block:
+- **`a`:** shorthand for `rdf:type`.
+- **Semicolon (`;`):** separates predicates sharing one subject.
+- **Comma (`,`):** separates objects sharing one subject and predicate.
+- **Period (`.`):** ends a subject block.
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -83,8 +71,8 @@ ops:billing-api a ops:Service ;
 ops:ledger-db a ops:PiiStore .
 ```
 
-Repeating `ops:billing-api` and `ops:ledger-db` links those statements into one connected
-graph (labels omitted):
+Repeating `ops:billing-api` and `ops:ledger-db` links those blocks into one graph (labels
+omitted):
 
 ```mermaid
 flowchart TD
@@ -97,54 +85,30 @@ flowchart TD
 
 ## RDF 1.2 term kinds
 
-Every triple `(subject, predicate, object)` draws from four disjoint term kinds. Subjects
-must be IRIs or blank nodes, predicates must be IRIs, and objects may be any of the four.
+Subjects must be IRIs or blank nodes, predicates must be IRIs, and objects may be any of
+four disjoint term kinds:
 
-### IRIs
-
-An **IRI** (`ops:checkout`, `<https://runbooks.example/checkout>`) names a resource globally
-across files and stores. Use an IRI for any entity, class, or predicate that another dataset
-or query may reference.
-
-### Literals
-
-A **literal** holds a scalar value such as text, a number, a boolean, or a date, paired with
-a datatype IRI (commonly from XML Schema `xsd:`):
-
-- **Language-tagged strings:** append a BCP 47 tag after `@`, as in `"Checkout API"@en`
-  (`rdf:langString`, or `rdf:dirLangString` in RDF 1.2 when a text direction is set).
-- **Explicit typed literals:** attach a datatype IRI after `^^`, as in
-  `"2026-09-15"^^xsd:date`.
-- **Scalar shorthand:** bare tokens expand to typed literals (`30` for integer, `99.95` for
-  decimal, `true` for boolean, `"Sunday"` for string).
-
-Typed literals compare by value where datatypes define equality, so `99.9` and `99.90` match
-as equal decimals.
-
-### Blank nodes
-
-A **blank node** represents an unnamed entity without a global IRI, acting like an
-existentially quantified variable. Turtle writes blank nodes inline with square brackets or
-with a local `_:name` label:
+- **IRIs:** global names (`ops:checkout`) for entities, classes, and predicates that cross
+  datasets.
+- **Literals:** scalar values paired with a datatype IRI, such as `"Checkout API"@en`
+  for language-tagged text, `"2026-09-15"^^xsd:date` for dates, or bare numbers and
+  booleans. Typed literals compare by value, so `99.9` equals `99.90`.
+- **Blank nodes:** unnamed local entities written inline with `[ ... ]` or `_:name`, for
+  small composite values that external datasets never reference by name. Labels like
+  `_:b0` are scoped to one file, though one dataset can share a blank node across named
+  graphs.
+- **Triple terms:** written `<<( s p o )>>`, placing an entire triple in object position
+  so a graph can describe its own statements.
 
 ```turtle
 ops:checkout ops:maintenanceWindow [ ops:weekday "Sunday" ; ops:durationMinutes 30 ] .
 ```
 
-A serialized label such as `_:b0` is scoped to one document, so identical labels in separate
-files denote distinct nodes. Within one dataset, the same blank node can appear in multiple
-named graphs. Use blank nodes for small composite structures that external datasets do not
-link to by name.
-
-### Triple terms
-
-A **triple term**, written `<<( s p o )>>`, places an entire triple in object position so a
-graph can describe its own statements with provenance, verification dates, or confidence.
-
 ## Statements about statements
 
-Operational facts go stale without a source and verification date. RDF 1.2 attaches
-per-statement metadata with `{| ... |}` right after the object:
+Operational facts go stale without a source and verification date. Splitting every edge
+attribute into a join table breaks readability and scatters history. RDF 1.2 attaches
+per-statement metadata directly after the object using `{| ... |}`:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -157,7 +121,16 @@ ops:billing-api ops:dependsOn ops:ledger-db
 ```
 
 That annotation expands to four ordinary triples anchored on a **reifier** node `_:r` and
-`rdf:reifies`:
+`rdf:reifies` (older docs refer to this model as RDF-star):
+
+```mermaid
+flowchart TD
+    edge["Asserted: billing-api dependsOn ledger-db"]
+    reifier["Reifier _:r"] -->|"rdf:reifies"| term["<<( billing-api dependsOn ledger-db )>>"]
+    reifier -->|"prov:wasDerivedFrom"| doc["ops:arch-doc-42"]
+    reifier -->|"ops:verifiedOn"| dt["2026-09-15 (xsd:date)"]
+    edge -.->|"annotated by"| reifier
+```
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -171,26 +144,25 @@ _:r rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Two properties govern how reifiers behave in a store (older documentation refers to this
-model as RDF-star):
+Two rules make reifiers safe for provenance and agent memory:
 
-- **Multiple reifiers per triple:** independent auditors or tools attach separate provenance
-  blocks to the same edge without overwriting each other.
+- **Multiple reifiers per triple:** independent auditors attach separate metadata blocks
+  to the same edge without overwriting each other.
 - **Reification does not assert truth:** writing only the `rdf:reifies` triples records
   metadata about a disputed or retired claim without asserting the claim itself.
 
 ## Named graphs and the operations dataset
 
-Reifiers annotate individual edges. When an entire feed or review pipeline arrives as one
-batch, RDF isolates it in a **named graph**, turning each triple into a four-tuple
+Reifiers annotate individual edges. When an entire feed, ticket, or review batch arrives
+together, RDF isolates it in a **named graph**, turning each triple into a four-tuple
 `(graph, subject, predicate, object)` called a **quad**. Every dataset has one unnamed
 **default graph** plus zero or more named graphs identified by an IRI or blank node.
 
-Keeping the curated catalog separate from live telemetry splits the alias link across a
+Keeping the curated catalog separate from live telemetry splits an alias link across a
 graph boundary:
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph defaultGraph["Default graph (platform catalog)"]
         rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
         co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]
@@ -202,15 +174,14 @@ flowchart LR
     end
 ```
 
-In the default graph, `ops:refund-worker` stops at `ops:payments-gateway`, while the alias
-linking it to `ops:billing-api` lives only inside `ops:telemetry-feed`. Separately, the
-catalog omits a runbook for that service.
+In the default graph, the refund worker stops at the payments gateway and has no
+runbook. The `owl:sameAs` link to `ops:billing-api` lives only inside
+`ops:telemetry-feed`. Both facts drive the queries and policy checks that follow.
 
-**TriG** extends Turtle with `GRAPH` blocks so one file can populate both default and named
-graphs. Create `ops-memory.trig` and load it into a fresh local Sparkles store:
+**TriG** extends Turtle with `GRAPH` blocks so one document carries default and named
+graphs (39 quads total):
 
-```sh
-cat > ops-memory.trig <<'TRIG'
+```trig
 PREFIX ops:  <https://ops.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
@@ -258,90 +229,54 @@ GRAPH ops:telemetry-feed {
         rdfs:label "Ledger connection timeout"@en ;
         ops:affects ops:billing-api .
 }
-TRIG
-sparkles load --create --loc ./ops-memory ops-memory.trig
 ```
 
-Sparkles loads 39 quads into `./ops-memory`. Both the cross-graph alias and the missing
-runbook drive the queries and reasoning checks on the next two pages.
+To explore a live dataset in the browser, start the server:
 
-## Common predicates
+```sh
+sparkles serve
+```
 
-Shared W3C predicates let tools, search indexes, and reasoners interpret common
-relationships without custom glue.
+Open
+[http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
+for the built-in service operations and agent-memory preset with starter queries (a larger
+71-quad dataset with its own IRIs). To run the exact lesson examples below in `/ui/query`,
+save the TriG block above as `ops-memory.trig`, create a dataset on `/ui/datasets`, and
+load it through **Upload data**.
 
-### Classification and schema predicates
+## Standard vocabularies
 
-- **`rdf:type`:** declares class membership (Turtle shorthand `a`), as in
-  `ops:checkout a ops:Service`.
-- **`rdfs:label`:** attaches a human-readable name to any resource or predicate, often with
-  a language tag such as `"Checkout API"@en`.
-- **`rdfs:subClassOf`:** states that every member of one class belongs to a broader class,
-  such as `ops:PiiStore` inside `ops:SensitiveStore`.
-- **`rdfs:domain` and `rdfs:range`:** declare the expected subject and object classes of a
-  predicate for lightweight type inference.
+Shared W3C vocabularies let tools, search indexes, and reasoners interpret common terms
+without custom glue. Every layer sits in the same triple model, so a workload adopts only
+what it needs.
 
-### Taxonomy and search predicates
+| Layer | Key terms | Purpose |
+|---|---|---|
+| **RDF** | `rdf:type`, `rdf:reifies` | Graph model, class membership, and statement annotations. |
+| **RDFS** | `rdfs:label`, `rdfs:subClassOf`, `rdfs:domain`, `rdfs:range` | Human labels, lightweight inheritance, and property typing. |
+| **SKOS** | `skos:prefLabel`, `skos:altLabel`, `skos:broader` | Editorial taxonomies, synonyms, and search facets. |
+| **OWL** | `owl:sameAs`, `owl:TransitiveProperty`, `owl:disjointWith` | Logical axioms for inference and contradiction checks. |
+| **PROV-O** | `prov:wasDerivedFrom`, `prov:invalidatedAtTime` | Source tracking and claim supersession chains. |
 
-- **`skos:prefLabel` and `skos:altLabel`:** assign one preferred display term per language
-  alongside synonyms or legacy aliases for search and interfaces.
-- **`skos:broader`:** links a taxonomy concept to a more general concept without asserting a
-  strict logical subset.
-
-### Identity and provenance predicates
-
-- **`owl:sameAs`:** declares that two IRIs refer to the same entity, so facts about
-  `ops:billing-api` also apply to `ops:payments-gateway`.
-- **`prov:wasDerivedFrom`:** links a resource or reified statement back to the document,
-  feed, or artifact that produced it.
-
-## Semantic Web vocabulary stack
-
-RDF, RDFS, SKOS, OWL, and upper ontologies are concentric layers stored in the same triple
-model. Adopt only the layers a workload needs.
-
-### RDF
-
-RDF provides the graph representation itself: triples, IRIs, literals, blank nodes, triple
-terms, and named graphs. Every layer above is encoded as RDF triples.
-
-### RDFS
-
-RDFS adds class and property hierarchies (`rdfs:subClassOf`, `rdfs:subPropertyOf`), domains,
-ranges, and labels. It fits workloads needing basic inheritance and self-describing terms.
-
-### SKOS
-
-SKOS models editorial taxonomies, subject headings, and synonym lists (`skos:Concept`,
-`skos:prefLabel`, `skos:altLabel`, `skos:broader`) for search facets and tagging.
-
-### OWL
-
-OWL adds description-logic axioms such as transitive properties, `owl:sameAs`, property
-restrictions, and disjoint classes so a reasoner can derive edges and detect contradictions.
-
-### Upper ontologies and BFO
-
-An upper ontology defines domain-independent top-level categories shared across domain
-ontologies. **BFO** (Basic Formal Ontology), common in biomedicine and engineering, divides
-enduring entities such as servers (*continuants*) from time-bounded processes such as
-deployments (*occurrents*). Upper ontologies pay off when multiple organizations align
-separate domain models.
+An **upper ontology** defines domain-independent top-level categories when separate
+organizations align models. **BFO** (Basic Formal Ontology), common in biomedicine and
+engineering, separates enduring entities such as servers (*continuants*) from time-bounded
+processes such as deployments (*occurrents*).
 
 ## Comparison with tables and property graphs
 
-- **Global identity:** relational rows and property-graph nodes rely on database-local keys,
-  while RDF IRIs merge across independent stores without key rewriting.
-- **Schema evolution:** new relationship kinds require migrations in SQL or new schema labels
-  in property graphs, while RDF adds triples directly.
-- **Edge metadata:** SQL pushes edge attributes into join tables and property graphs attach
-  key-value pairs to edges, while RDF 1.2 attaches arbitrary provenance graphs via reifiers.
-- **Co-located definitions:** RDF stores schemas, vocabularies, and axioms as triples beside
-  the data so the same query inspects them and the same commit versions them.
+- **Global identity:** relational rows and property-graph nodes rely on database-local
+  keys, while RDF IRIs merge across independent stores without key rewriting.
+- **Schema evolution:** new relationship kinds require SQL migrations or new graph labels,
+  while RDF adds triples directly.
+- **Edge metadata:** SQL uses join tables and property graphs attach flat key-value pairs,
+  while RDF 1.2 attaches arbitrary provenance graphs via reifiers.
+- **Co-located definitions:** RDF stores schemas and axioms as triples beside the data, so
+  the same query inspects them and the same commit versions them.
 
-Relational tables remain suited to uniform records under one stable schema, and property
-graphs fit single-application data. RDF fits knowledge that crosses system boundaries,
-accumulates provenance, or relies on checked definitions.
+Relational tables stay well suited to uniform records under one stable schema, and
+property graphs fit single-application models. RDF fits knowledge that crosses system
+boundaries, tracks provenance, or relies on checked definitions.
 
 ## Further reading
 
@@ -349,11 +284,11 @@ accumulates provenance, or relies on checked definitions.
   lists the serialization formats Sparkles reads and writes.
 - [Loading data](../storage/README.md#loading-data) covers bulk loading and declarative
   mappings from CSV, JSON, Parquet, and SQLite.
-- [Versioning and history](../storage/versioning.md) explains commits, snapshots, diffs, and
-  [branches](../storage/versioning.md#branches-and-merges) across a dataset.
-- [Terms and indexes](../CONCEPTS.md#terms-and-indexes) explains how Sparkles encodes IRIs,
-  literals, and triple terms into compact sorted 64-bit IDs on disk.
+- [Versioning and history](../storage/versioning.md) covers commits, snapshots, diffs, and
+  [branches](../storage/versioning.md#branches-and-merges).
+- [Terms and indexes](../CONCEPTS.md#terms-and-indexes) explains how Sparkles encodes RDF
+  terms into compact sorted 64-bit IDs on disk.
 - [Explore](../visualization/explore-and-query.md#explore) visualizes a resource and its
-  connected neighborhood in the browser.
+  neighborhood in the browser.
 
 Next, [query and update the graph with SPARQL](sparql.md).
