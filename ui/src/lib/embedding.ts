@@ -180,8 +180,23 @@ export function boxed(points: Points, a: Pt, b: Pt): number[] {
 
 /** The position of each entity of `points`, by term key. */
 export function positions(points: Points, into = new Map<string, Pt>()): Map<string, Pt> {
-  points.entities.forEach((e, i) => into.set(keyOf(e), { x: points.x[i], y: points.y[i] }));
+  pointKeys(points).forEach((k, i) => into.set(k, { x: points.x[i], y: points.y[i] }));
   return into;
+}
+
+const keysOf = new WeakMap<Points, string[]>();
+
+/**
+ * The term key of each entity of `points`, made once. A lasso looks up every point drawn,
+ * and a string that is kept is also hashed once only.
+ */
+export function pointKeys(points: Points): string[] {
+  let keys = keysOf.get(points);
+  if (!keys) {
+    keys = points.entities.map(keyOf);
+    keysOf.set(points, keys);
+  }
+  return keys;
 }
 
 /** Drop the positions of entities that `ids` does not hold. */

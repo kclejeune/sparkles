@@ -9,8 +9,8 @@
   // the shared selection, which Use in query writes as a VALUES block and Open as graph
   // draws in Explore. The URL keeps the dataset, the index, the method and the colouring
   // (`?ds=&index=&method=&colour=`, or `by=leiden` with the run's settings). A caller whose
-  // access covers part of the dataset cannot list its indexes, so it names one, and the
-  // server maps the vectors that caller reads.
+  // access covers part of the dataset is offered the indexes with a vector it reads, and the
+  // server maps those vectors alone.
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
@@ -31,6 +31,7 @@
     NONE,
     numericBuckets,
     OUTSIDE_KEY,
+    pointKeys,
     positions,
     VALUES_CAP,
     valuesQuery,
@@ -71,7 +72,7 @@
   const prefixes = $derived(app.prefixes(family));
 
   // --- the dataset's indexes -----------------------------------------------------------
-  let vstatus = $state<api.VectorStatus | null>(null);
+  let listed = $state<{ limited: boolean; indexes: api.ProjectableIndex[] } | null>(null);
   let statusError = $state<{ title: string; hint?: string; forbidden?: boolean } | null>(null);
   const statusRuns = new LatestRun();
   let indexName = $state(params.get('index') ?? '');
@@ -84,30 +85,22 @@
   );
   const leiden = new CommunityState();
   leiden.restore(params);
-  /** The caller reads part of the dataset: it names the index, and only the PCA is offered. */
-  let byName = $state(false);
-  let typedIndex = $state(params.get('index') ?? '');
 
   async function loadStatus(name: string) {
     const owns = statusRuns.claim('status');
     try {
-      const s = await api.vectorStatus(name);
+      const s = await api.vectorProjections(name);
       if (!owns()) return;
-      vstatus = s;
+      listed = s;
       statusError = null;
-      byName = false;
       if (!s.indexes.some((i) => i.name === indexName)) indexName = s.indexes[0]?.name ?? '';
+      // a link to the neighbour layout, opened by a caller who may not have it
+      if (chosen && !chosen.methods.includes(method)) method = 'pca';
     } catch (e) {
       if (!owns()) return;
       const none = e instanceof api.ApiError && (e.status === 404 || e.status === 501);
-      vstatus = none
-        ? { budgetBytes: 0, usedBytes: 0, generation: '', indexes: [], predicates: [] }
-        : null;
-      // the status counts every vector, so a caller limited to some graphs or triples is
-      // refused it, while its map holds only what it reads
-      byName = e instanceof api.ApiError && e.status === 403;
-      if (byName) method = 'pca';
-      statusError = none || byName ? null : failure(e);
+      listed = none ? { limited: false, indexes: [] } : null;
+      statusError = none ? null : failure(e);
     }
   }
 
@@ -127,18 +120,18 @@
         error = null;
         bounds = null;
         indexName = '';
-        typedIndex = '';
         proj = null;
       }
-      byName = false;
       void leiden.open(name);
       lastDs = name;
-      vstatus = null;
+      listed = null;
       void loadStatus(name);
     });
   });
 
-  const indexes = $derived(vstatus?.indexes ?? []);
+  const indexes = $derived(listed?.indexes ?? []);
+  /** The caller reads part of the dataset, so its map holds that part and is a PCA. */
+  const limited = $derived(!!listed?.limited);
   const chosen = $derived(indexes.find((i) => i.name === indexName));
 
   // --- the projection ------------------------------------------------------------------
@@ -450,8 +443,8 @@
     if (!proj || !selection.active) return null;
     const out = new Set<number>();
     const ids = selection.ids;
-    proj.points.entities.forEach((e, i) => {
-      if (ids.has(keyOf(e))) out.add(i);
+    pointKeys(proj.points).forEach((k, i) => {
+      if (ids.has(k)) out.add(i);
     });
     return out;
   });
@@ -482,13 +475,16 @@
    * Change the shared selection. A selection above its cap keeps the entities nearest the
    * centre of what was drawn, so the selection keeps its core.
    */
-  function applySelection(keys: string[], how: 'set' | 'add' | 'remove', from: Points) {
-    const at = positions(from);
+  function applySelection(found: number[], how: 'set' | 'add' | 'remove', from: Points) {
+    const all = pointKeys(from);
+    const keys = found.map((i) => all[i]);
+    const at = new Map<string, Pt>();
     if (how === 'set') selectedAt.clear();
-    for (const k of keys) {
-      const p = at.get(k);
-      if (how === 'remove') selectedAt.delete(k);
-      else if (p) selectedAt.set(k, p);
+    for (const i of found) {
+      const p = { x: from.x[i], y: from.y[i] };
+      at.set(all[i], p);
+      if (how === 'remove') selectedAt.delete(all[i]);
+      else selectedAt.set(all[i], p);
     }
     const list = keys.length > SELECTION_CAP ? byDistance(keys, at).ordered : keys;
     if (how === 'add') selection.add(list, SOURCE);
@@ -507,11 +503,7 @@
     const run = ++selectRun;
     checkingRegion = null;
     regionNote = null;
-    applySelection(
-      found.map((i) => keyOf(p.points.entities[i])),
-      how,
-      p.points,
-    );
+    applySelection(found, how, p.points);
     if (!p.head.region.sampled || !ds || !indexName) return;
     const mine = selection.ids;
     checkingRegion = mine;
@@ -547,16 +539,15 @@
         shape.kind === 'lasso'
           ? lassoed(full.points, shape.poly)
           : boxed(full.points, shape.a, shape.b);
-      const keys = inside.map((i) => keyOf(full.points.entities[i]));
-      applySelection(keys, how, full.points);
+      applySelection(inside, how, full.points);
       regionNote = {
         ids: selection.ids,
-        text: `Region · ${full.head.region.shown} of ${full.head.region.total} checked · ${keys.length} inside${full.head.region.sampled ? ' · sampled' : ''}`,
+        text: `Region · ${full.head.region.shown} of ${full.head.region.total} checked · ${inside.length} inside${full.head.region.sampled ? ' · sampled' : ''}`,
       };
       if (full.head.region.sampled)
         toasts.push(
           'info',
-          `Selected ${fmtInt(keys.length)} of the region's ${fmtInt(full.head.region.total)} entities`,
+          `Selected ${fmtInt(inside.length)} of the region's ${fmtInt(full.head.region.total)} entities`,
           'Zoom in to select every entity of a dense region.',
         );
     } catch (e) {
@@ -629,7 +620,6 @@
       try {
         const [l, r] = await Promise.all([
           ex.labels(name, [entity], { at: revision }),
-          // the index's predicate is unknown to a caller that named the index
           ix
             ? vectorSearch(
                 name,
@@ -809,7 +799,11 @@
       <strong>{statusError.title}</strong>
       {#if statusError.hint}<p>{statusError.hint}</p>{/if}
     </div>
-  {:else if vstatus && !indexes.length}
+  {:else if limited && !indexes.length}
+    <div class="empty" data-state="no-index">
+      This dataset has no vector index with vectors you can read.
+    </div>
+  {:else if listed && !indexes.length}
     <div class="empty" data-state="no-index">
       This dataset has no vector index to map. <a href={datasetHref}
         >Create one on the dataset page.</a
@@ -819,27 +813,17 @@
     <div class="toolbar" role="toolbar" aria-label="Embedding map">
       <label class="field">
         Index
-        {#if byName}
-          <input
-            class="input"
-            aria-label="Index name"
-            placeholder="The name of a vector index"
-            bind:value={typedIndex}
-            onchange={() => (indexName = typedIndex.trim())}
-          />
-        {:else}
-          <select class="select" bind:value={indexName} aria-label="Index">
-            {#each indexes as i (i.name)}
-              <option value={i.name}>{i.name} ({i.dimension} dims)</option>
-            {/each}
-          </select>
-        {/if}
+        <select class="select" bind:value={indexName} aria-label="Index">
+          {#each indexes as i (i.name)}
+            <option value={i.name}>{i.name} ({i.dimension} dims)</option>
+          {/each}
+        </select>
       </label>
       <label class="field">
         Layout
         <select class="select" bind:value={method} aria-label="Layout">
           <option value="pca">PCA</option>
-          {#if !byName}<option value="neighbours">Neighbours</option>{/if}
+          {#if !limited}<option value="neighbours">Neighbours</option>{/if}
         </select>
       </label>
       <label class="field">
@@ -886,7 +870,7 @@
         >List</button
       >
     </div>
-    {#if byName}
+    {#if limited}
       <p class="note faint" data-testid="partial">
         Your access covers part of this dataset, so the map holds only the vectors you can read and
         is computed from those alone.

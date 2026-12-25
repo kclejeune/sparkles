@@ -71,6 +71,8 @@
   let sizeObserver: ResizeObserver | undefined;
   /** the path of the lasso or the corners of the box being drawn, in viewport pixels */
   let drawing: Pt[] | null = null;
+  /** `selected` for the reducer, which reads it once for every point of a redraw */
+  let picked: ReadonlySet<number> | null = null;
 
   function cssVar(name: string) {
     return getComputedStyle(host).getPropertyValue(name).trim() || '#888';
@@ -246,6 +248,7 @@
     ]);
     if (!host || destroyed) return;
     readColors();
+    picked = selected;
     graph = new GraphCtor({ type: 'undirected', multi: false, allowSelfLoops: false });
     fill();
     try {
@@ -255,14 +258,13 @@
         enableEdgeEvents: false,
         zIndex: true,
         nodeReducer: (key, data) => {
-          const res = { ...data };
-          const sel = selected;
-          if (sel && !sel.has(Number(key))) {
+          // sigma passes a copy of the node's attributes, so it is changed in place
+          if (picked && !picked.has(Number(key))) {
             // the point's own colour, faded, so the map keeps its shape around a selection
-            res.color = data.faded as string;
-            res.zIndex = 0;
-          } else if (sel) res.zIndex = 1;
-          return res;
+            data.color = data.faded as string;
+            data.zIndex = 0;
+          } else if (picked) data.zIndex = 1;
+          return data;
         },
       });
     } catch (e) {
@@ -363,7 +365,7 @@
   });
 
   $effect(() => {
-    void selected;
+    picked = selected;
     void density;
     untrack(() => {
       renderer?.refresh({ skipIndexation: true });

@@ -3,7 +3,8 @@
 // one class each, and checks that the PCA projection keeps each class in its own region and
 // that the map colours them by class. A8 gives a caller a grant on one graph of a dataset
 // with an index, and checks that the projection routes and the map answer it with what it
-// reads, that the neighbour layout is refused and that the facets work.
+// reads, that the listing leaves out an index it reads nothing of, that the neighbour layout
+// is refused and that the facets work.
 
 import type { APIRequestContext } from '@playwright/test';
 import { anonymous, expect, open, server } from './fixtures';
@@ -121,32 +122,67 @@ anonymous(
     const NAME = 'embedding-limited';
     const admin = { Authorization: `Bearer ${server.token}` };
     await makeIndexed(request, NAME, 300, admin);
+    // a graph outside the grant: 60 entities of the same index, and an index of its own
+    const hidden = Array.from({ length: 60 }, (_, i) => {
+      const v = `"[${vector(i % 3, i * 7).join(',')}]"^^<urn:x-sparkles:vector>`;
+      return `ex:hidden${i} ex:vec ${v} ; ex:secret ${v} .`;
+    });
+    const up = await request.post(`/${NAME}/data?graph=${encodeURIComponent(EX + 'hidden')}`, {
+      headers: { ...admin, 'Content-Type': 'text/turtle' },
+      data: `@prefix ex: <${EX}> .\n${hidden.join('\n')}`,
+    });
+    expect(up.ok(), await up.text()).toBe(true);
+    const put = await request.put(`/$/vector/${NAME}/secret`, {
+      headers: admin,
+      data: { predicate: `${EX}secret`, dimension: DIM, metric: 'cosine' },
+    });
+    expect(put.ok(), await put.text()).toBe(true);
+    // the index follows the commit in the background
+    await expect
+      .poll(async () => {
+        const path = `/$/vector/${NAME}/vec/projection`;
+        const made = await request.post(path, { headers: admin, data: {} });
+        return made.ok() ? (await made.json()).entities : await made.text();
+      })
+      .toBe(360);
+
     const ctx = await browser.newContext({
       baseURL: server.url,
       extraHTTPHeaders: { Authorization: `Bearer ${server.limitedToken}` },
     });
     try {
       const page = await ctx.newPage();
-      const route = `/$/vector/${NAME}/vec/projection`;
+      // the administrator's projection is not served to this caller
       expect((await page.request.get(`/$/vector/${NAME}`)).status()).toBe(403);
-      const refused = await page.request.post(`${route}?method=neighbours`, { data: {} });
-      expect(refused.status()).toBe(403);
-      const made = await page.request.post(route, { data: {} });
-      expect(made.ok(), await made.text()).toBe(true);
-      expect((await made.json()).entities).toBe(300);
-      // the facets read under the caller's view and still answer
+      const path = `/$/vector/${NAME}/vec/projection`;
+      expect((await page.request.get(path)).status()).toBe(404);
+      const made = await page.request.post(path, { data: {} });
+      expect(made.status(), await made.text()).toBe(200);
+      const seen = await page.request.get(path);
+      const text = await seen.text();
+      expect(seen.status(), text).toBe(200);
+      expect(JSON.parse(text).points).toHaveLength(300);
+      expect(text).not.toContain('hidden');
+      // the neighbour layout needs every vector, and an index without a visible one is not named
+      const layout = await page.request.post(`${path}?method=neighbours`, { data: {} });
+      expect(layout.status()).toBe(403);
+      const secret = await page.request.post(`/$/vector/${NAME}/secret/projection`, { data: {} });
+      expect(secret.status()).toBe(404);
+      const list = await page.request.get(`/$/vector-projections/${NAME}`);
+      expect((await list.json()).indexes.map((i: { name: string }) => i.name)).toEqual(['vec']);
+      // the facets read under the caller's view as well
       const f = await page.request.post(`/$/graph/${NAME}/facets`, {
         data: { within: { class: `${EX}Alpha` }, facets: [{ property: `${EX}rank` }] },
       });
       expect(f.ok(), await f.text()).toBe(true);
       expect((await f.json()).size).toBe(100);
-      // Explore cannot name the index, and the page maps the one the address names
+      // Explore links to the map, and the map says what it holds
       await page.goto(exploreUrl(NAME, `${EX}e0`));
       await expect(page.getByText(/\d+ nodes, \d+ edges/)).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByRole('link', { name: 'Embedding map' })).toHaveCount(0);
-      await page.goto(`/ui/similar/map?ds=${NAME}&index=vec`);
-      await expect(page.getByTestId('partial')).toBeVisible();
-      await expect(page.getByTestId('facts')).toContainText('300 entities');
+      await expect(page.getByRole('link', { name: 'Embedding map' })).toBeVisible();
+      await openEmbeddingMap(page, NAME, 'vec', { timeout: 30_000 });
+      await expect(page.locator('.emap')).toHaveAttribute('data-points', '300');
+      await expect(page.getByTestId('partial')).toContainText('only the vectors you can read');
     } finally {
       await ctx.close();
     }

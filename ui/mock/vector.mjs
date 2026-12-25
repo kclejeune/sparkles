@@ -346,6 +346,24 @@ async function readJson(req, ctx) {
  * state and helpers (datasets, tasks, nextTaskId, send, readBody).
  */
 export async function handleVector(req, res, url, seg, ctx) {
+  // the indexes a caller can project; the mock's caller reads every dataset whole
+  if (seg[0] === '$' && seg[1] === 'vector-projections' && seg.length === 3) {
+    const ds = ctx.datasets.get(seg[2]);
+    if (!ds) return (ctx.send(res, 404, { error: `No such dataset: ${seg[2]}` }), true);
+    ctx.send(res, 200, {
+      limited: false,
+      indexes: [...indexes(ds)]
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([name, e]) => ({
+          name,
+          predicate: e.config.predicate,
+          dimension: e.config.dimension,
+          metric: e.config.metric,
+          methods: ['pca', 'neighbours'],
+        })),
+    });
+    return true;
+  }
   if (seg[0] !== '$' || seg[1] !== 'vector') return false;
   const fail = (status, error) => (ctx.send(res, status, { error }), true);
   const [, , dsName, name, extra] = seg;

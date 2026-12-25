@@ -16,6 +16,7 @@ import {
   OTHER_KEY,
   OUTSIDE_KEY,
   parsePoints,
+  pointKeys,
   pointsOf,
   positions,
   valuesQuery,
@@ -169,6 +170,18 @@ describe('byDistance', () => {
     expect(byDistance(ids, at).ordered[0]).toBe('<http://ex/core>');
     // without the fetched position the core falls behind the drawn points
     expect(byDistance(ids, drawn).ordered.at(-1)).toBe('<http://ex/core>');
+  });
+
+  it('makes the keys of a projection once, in the order of its points', () => {
+    const p = pointsOf(
+      [
+        { entity: 'http://ex/a', x: 0, y: 0 },
+        { entity: '_:b1', x: 1, y: 1 },
+      ],
+      false,
+    );
+    expect(pointKeys(p)).toEqual(['<http://ex/a>', '_:b1']);
+    expect(pointKeys(p)).toBe(pointKeys(p));
   });
 
   it('keeps only the positions of selected entities', () => {

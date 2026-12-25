@@ -222,22 +222,54 @@ test('A dataset without a vector index links to the dataset page', async ({ page
   ).toHaveAttribute('href', /\/ui\/datasets\/scratch/);
 });
 
-test('A caller limited to some graphs names the index and gets a map of what it reads', async ({
-  page,
-}) => {
-  await page.route('**/$/vector/foaf', (r) =>
+/** The listing that a caller whose access covers part of `foaf` gets. */
+async function limitedListing(page: Page, names: string[]) {
+  await page.route('**/$/vector-projections/foaf', (r) =>
     r.fulfill({
-      status: 403,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: '/$/vector/foaf covers every graph of /foaf' }),
+      json: {
+        limited: true,
+        indexes: names.map((name) => ({
+          name,
+          predicate: 'http://example.org/ontology/embedding',
+          dimension: 8,
+          metric: 'cosine',
+          methods: ['pca'],
+        })),
+      },
     }),
   );
-  await page.goto('/ui/similar/map?ds=foaf');
+  // the status counts every vector, so the server refuses it to this caller
+  await page.route('**/$/vector/foaf', (r) =>
+    r.fulfill({ status: 403, json: { error: '/$/vector/foaf covers every graph of /foaf' } }),
+  );
+}
+
+test('A caller limited to some graphs picks an index and gets a map of what it reads', async ({
+  page,
+}) => {
+  await limitedListing(page, ['embedding']);
+  // the link asks for the layout that this caller may not have
+  await page.goto('/ui/similar/map?ds=foaf&method=neighbours');
   await expect(page.getByTestId('partial')).toContainText('only the vectors you can read');
+  await expect(page.getByLabel('Index', { exact: true })).toHaveValue('embedding');
   await expect(page.getByLabel('Layout').locator('option')).toHaveText(['PCA']);
-  await page.getByLabel('Index name').fill('embedding');
-  await page.getByLabel('Index name').press('Enter');
   await expect(page.getByTestId('facts')).toContainText('57 entities');
+  // Explore links to the map as well
+  await page.goto(
+    `/ui/explore?ds=foaf&iri=${encodeURIComponent('http://example.org/resource/Frances_Allen')}`,
+  );
+  await expect(page.getByRole('link', { name: 'Embedding map' })).toHaveAttribute(
+    'href',
+    /\/ui\/similar\/map\?ds=foaf&index=embedding/,
+  );
+});
+
+test('A caller limited to some graphs that hold no vector is told so', async ({ page }) => {
+  await limitedListing(page, []);
+  await page.goto('/ui/similar/map?ds=foaf');
+  await expect(page.locator('[data-state="no-index"]')).toContainText(
+    'no vector index with vectors you can read',
+  );
 });
 
 test('Shift+M colours the points by Leiden communities, and the address keeps it', async ({

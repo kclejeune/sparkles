@@ -3350,6 +3350,25 @@ const vectorPath = (ds: string, name?: string) =>
 export const vectorStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
   json<VectorStatus>(vectorPath(ds), { signal, retry, cache: 'no-store' });
 
+/** A vector index the caller can project, with the layouts open to it. */
+export type ProjectableIndex = {
+  name: string;
+  predicate: string;
+  dimension: number;
+  metric: VectorMetric;
+  methods: ('pca' | 'neighbours')[];
+};
+
+/**
+ * The vector indexes the caller can map. `limited` says that the caller reads part of the
+ * dataset, so its maps hold the vectors it may read and use PCA alone.
+ */
+export const vectorProjections = (ds: string, signal?: AbortSignal) =>
+  json<{ limited: boolean; indexes: ProjectableIndex[] }>(`/$/vector-projections/${enc(ds)}`, {
+    signal,
+    cache: 'no-store',
+  });
+
 /** Create or replace an index. Its build is the returned task, and `409` means another index has the predicate. */
 export const putVectorIndex = (ds: string, name: string, config: VectorIndexConfig) =>
   json<{ index: VectorIndexStatus; task: Task }>(vectorPath(ds, name), {
