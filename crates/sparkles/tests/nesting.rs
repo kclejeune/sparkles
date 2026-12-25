@@ -2,7 +2,7 @@
 //! overflow (which aborts the process). Everything runs on a thread with a 2 MiB stack,
 //! what a spawned thread, a tokio thread and a rayon thread get by default.
 
-use spargebra::nesting::{MAX_DEPTH, MAX_NESTING, measure};
+use spargebra::nesting::{MAX_DEPTH, MAX_NESTING, measure, scan};
 use sparkles::Dataset;
 use sparkles::io::RdfFormat;
 use sparkles::sparql::depth::{
@@ -393,6 +393,36 @@ fn objects_of_a_property_path_are_refused_not_overflowed() {
         );
         assert!(ds.query(&objects("<urn:p>*", "<urn:o>", 20)).is_ok());
     });
+}
+
+/// The scan counts the tokens that the parser copies for lists and reifiers.
+#[test]
+fn repeated_parts_of_triples_are_counted() {
+    for (triples, repeated) in [
+        ("?s <p> 1 . ?s <q> 2", 0),
+        // two further objects repeat the subject and a predicate of one or three tokens
+        ("?s <p> 1, 2, 3", 4),
+        ("?s ?p 1, 2, 3", 4),
+        ("?s <p>|<q> 1, 2, 3", 8),
+        ("?s (<p>|<q>)+ 1, 2", 7),
+        ("?s <p>/^<q> 1, 2", 5),
+        // a further predicate repeats the subject
+        ("?s <p> 1 ; <q> 2, 3", 3),
+        // `[` and `(` stand for one node, and a triple term is copied whole
+        ("[ <p> 1, 2 ] <q> 3, 4", 4),
+        ("(1 2 3) <q> 3, 4", 2),
+        ("<<( <s> <p> <o> )>> <q> 1, 2", 6),
+        // a reifier copies its triple
+        ("?s <p> 1 ~ <r> ~ <t>", 6),
+        ("?s <p> 1, 2 {| <q> 3 |}", 5),
+        // the arguments of a function are no objects
+        ("?s <p> ?o FILTER(?o IN (1, 2, 3))", 0),
+        ("VALUES (?a ?b) { (1 2) (3 4) }", 0),
+    ] {
+        let q = format!("SELECT * {{ {triples} }}");
+        assert_eq!(scan(&q).unwrap().repeated, repeated, "{triples}");
+    }
+    assert!(scan(&rep("{", MAX_NESTING + 1)).is_err());
 }
 
 /// The objects of a plain predicate stay in one basic graph pattern and add no level.

@@ -173,7 +173,10 @@ these patches.
   pattern for each, and the objects of a plain predicate count nothing. A stack
   overflow aborts the process, and every caller in Sparkles, the formatter included,
   parses untrusted text. This is not a fix for upstream but a guard Sparkles needs: when
-  this copy is dropped, the check must move to the callers.
+  this copy is dropped, the check must move to the callers. `nesting::scan` runs the same
+  bounded scan for a caller that needs the depth before it parses. It also counts the
+  tokens that the parser copies for object lists, predicate lists and reifiers, so that a
+  caller can charge a path or a triple term that is repeated whole.
 
 - **Parentheses around arithmetic operands** (`src/algebra.rs`). `Display` for `Expression`
   puts an operand of `+`, `-`, `*`, `/`, a unary sign or `!` in parentheses when its

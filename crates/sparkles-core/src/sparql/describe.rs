@@ -250,12 +250,17 @@ impl DescribeHandler for CallbackHandler {
                 "the DESCRIBE callback returned a query longer than {MAX_BATCH_BYTES} bytes"
             )));
         }
-        // The text and what the parser may allocate for it. The caller charges the
-        // algebra it keeps.
-        let bound = ParseBound::of(&text, &self.prefixes);
-        let _parsing = context
-            .charge((text.capacity() as u64).saturating_add(bound.bytes))
+        // The text and the levels that a scan of it keeps.
+        let _text = context
+            .charge((text.capacity() as u64).saturating_add(spargebra::nesting::SCAN_BYTES as u64))
             .map_err(|e| e.engine())?;
+        let Ok(scan) = spargebra::nesting::scan(&text) else {
+            // The parser refuses the text before it builds anything.
+            return super::parse_query(&text, None, &[]).map(Arc::new);
+        };
+        // What the parser may allocate. The caller charges the algebra it keeps.
+        let bound = ParseBound::of(&text, scan, &self.prefixes);
+        let _parsing = context.charge(bound.bytes).map_err(|e| e.engine())?;
         super::depth::with_parser_stack(&text, || {
             super::parse_query_with_max_resolved_iri_bytes(
                 &text,
@@ -278,7 +283,7 @@ struct ParseBound {
 }
 
 impl ParseBound {
-    fn of(text: &str, prefixes: &[(String, String)]) -> Self {
+    fn of(text: &str, scan: spargebra::nesting::Scan, prefixes: &[(String, String)]) -> Self {
         /// The nodes a token adds: a list item adds two triples, and the names the
         /// parser supplies, such as `rdf:first`, are short.
         const TOKEN: usize = std::mem::size_of::<spargebra::term::TriplePattern>()
@@ -326,12 +331,13 @@ impl ParseBound {
         let namespace = prefixes.iter().map(|(_, iri)| iri.len()).max().unwrap_or(0);
         let term = resolved.saturating_add(namespace);
         // A predicate or an object repeats the terms before it, so a token gives up to
-        // three. CONSTRUCT WHERE copies its pattern, and each level of nested
+        // three. The scan counts the further tokens of a path or a triple term that is
+        // repeated whole. CONSTRUCT WHERE copies its pattern, and each level of nested
         // sub-selects its variables.
         let selects = word(b"select");
         let levels = match selects {
             0 => 0,
-            n => n.min(spargebra::nesting::measure(text).depth),
+            n => n.min(scan.nesting.depth),
         };
         let copies = levels.saturating_add(1).saturating_mul(2);
         // The parser takes a copy of every prefix, whether the text uses it or not, into
@@ -345,6 +351,7 @@ impl ParseBound {
         Self {
             bytes: tokens
                 .saturating_mul(3)
+                .saturating_add(scan.repeated)
                 .saturating_mul(term.saturating_add(TOKEN))
                 .saturating_mul(copies)
                 .saturating_add(given) as u64,

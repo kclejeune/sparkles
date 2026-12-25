@@ -986,9 +986,8 @@ impl ParsedQuery {
         let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
             0
         } else {
-            spargebra::nesting::measure(q)
-                .depth
-                .min(depth::MAX_ALGEBRA_DEPTH)
+            // The parser refuses a text that the scan refuses, without recursion.
+            spargebra::nesting::scan(q).map_or(0, |scan| scan.nesting.depth)
         };
         let (query, depth) = depth::with_stack(parser_depth, || {
             parse_query_inner_with_depth(q, base, prefixes, None, list_values(lists)?)

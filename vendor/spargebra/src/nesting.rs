@@ -35,6 +35,20 @@ pub struct Nesting {
     pub depth: usize,
 }
 
+/// What one scan of a text within the limits of [`check`] finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub nesting: Nesting,
+    /// The tokens that the parser copies beyond those of the text. It repeats the subject
+    /// and the whole predicate, which can be a long path, for each further object of a
+    /// list, the subject for each further predicate, and the triple for each reifier.
+    pub repeated: usize,
+}
+
+/// The most bytes that [`scan`] and [`check`] allocate for the levels they keep, with the
+/// smaller buffer that is live while the larger one is filled.
+pub const SCAN_BYTES: usize = 4 * MAX_NESTING * std::mem::size_of::<Level>();
+
 /// Where and how a text nests too deeply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TooDeep {
@@ -45,14 +59,21 @@ pub struct TooDeep {
 
 /// Refuse a query or update that nests deeper than [`MAX_NESTING`] or [`MAX_DEPTH`].
 pub fn check(text: &str) -> Result<(), TooDeep> {
-    Scanner::new(text, MAX_NESTING, MAX_DEPTH).run().map(|_| ())
+    scan(text).map(|_| ())
 }
 
-/// How deeply `text` nests, with no limit.
+/// Measure `text`, or refuse it as [`check`] does. The parser refuses the same texts before
+/// it builds anything.
+pub fn scan(text: &str) -> Result<Scan, TooDeep> {
+    Scanner::new(text, MAX_NESTING, MAX_DEPTH).run()
+}
+
+/// How deeply `text` nests, with no limit on the memory that a deep text takes.
 pub fn measure(text: &str) -> Nesting {
     Scanner::new(text, usize::MAX, usize::MAX)
         .run()
         .unwrap_or_default()
+        .nesting
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +107,35 @@ struct Level {
     in_path: bool,
     /// the predicate being read, or the part of it inside these parentheses
     predicate: Predicate,
+    /// the lengths of the parts of the triple being read
+    parts: Parts,
+}
+
+/// The tokens of the parts of a triple, which the parser copies for lists and reifiers.
+#[derive(Clone, Copy, Default)]
+struct Parts {
+    /// the tokens of the text before the part that is being read
+    start: usize,
+    subject: usize,
+    verb: usize,
+    /// the tokens of the text before the object
+    before_object: usize,
+    /// the tokens of the object, once its first reifier ended it
+    object: usize,
+}
+
+impl Parts {
+    /// The predicate as read so far ends after `tokens` tokens of the text, where the first
+    /// object starts unless the predicate goes on.
+    fn verb_ends(&mut self, tokens: usize) {
+        self.verb = tokens - self.start;
+        self.object_starts(tokens);
+    }
+
+    fn object_starts(&mut self, tokens: usize) {
+        self.before_object = tokens;
+        self.object = 0;
+    }
 }
 
 /// Where the scan is in the triples of a level. It tells the operators of a predicate from
@@ -134,6 +184,10 @@ struct Scanner<'a> {
     /// at the top level between `DESCRIBE` and its `WHERE`, `FROM` or `{`: each IRI is one
     /// more element of a chain, since the parser makes a join of one for each of them
     describe: bool,
+    /// the tokens read, with the one at `i`
+    tokens: usize,
+    /// see [`Scan::repeated`]
+    repeated: usize,
     found: Nesting,
 }
 
@@ -155,6 +209,7 @@ impl<'a> Scanner<'a> {
                 place: Place::Other,
                 in_path: false,
                 predicate: Predicate::default(),
+                parts: Parts::default(),
             }],
             nesting: 0,
             open_depth: 0,
@@ -162,11 +217,13 @@ impl<'a> Scanner<'a> {
             data_next: false,
             values_at: None,
             describe: false,
+            tokens: 0,
+            repeated: 0,
             found: Nesting::default(),
         }
     }
 
-    fn run(mut self) -> Result<Nesting, TooDeep> {
+    fn run(mut self) -> Result<Scan, TooDeep> {
         while self.i < self.b.len() {
             self.token()?;
         }
@@ -175,7 +232,10 @@ impl<'a> Scanner<'a> {
         }
         self.release_bangs();
         self.end_operation()?;
-        Ok(self.found)
+        Ok(Scan {
+            nesting: self.found,
+            repeated: self.repeated,
+        })
     }
 
     fn at(&self, j: usize) -> u8 {
@@ -192,6 +252,9 @@ impl<'a> Scanner<'a> {
 
     fn token(&mut self) -> Result<(), TooDeep> {
         let c = self.b[self.i];
+        if !matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'#') {
+            self.tokens += 1;
+        }
         match c {
             b' ' | b'\t' | b'\r' | b'\n' => self.i += 1,
             b'#' => {
@@ -229,7 +292,15 @@ impl<'a> Scanner<'a> {
             b')' => self.close(1)?,
             b'[' => self.open(Kind::Triples, 1)?,
             b']' => self.close(1)?,
-            b'{' if self.starts_with(b"{|") => self.open(Kind::Triples, 2)?,
+            b'{' if self.starts_with(b"{|") => {
+                self.reifier();
+                self.open(Kind::Triples, 2)?;
+            }
+            b'~' => {
+                self.reifier();
+                self.i += 1;
+                self.operand();
+            }
             b'{' => self.open(Kind::Brace, 1)?,
             b'}' => self.close(1)?,
             b'|' if self.starts_with(b"|}") => self.close(2)?,
@@ -341,10 +412,12 @@ impl<'a> Scanner<'a> {
             b';' => {
                 self.i += 1;
                 self.operand();
+                // the parser repeats the subject for the predicate that follows
+                self.repeated += self.triples().map_or(0, |top| top.parts.subject);
                 self.go_to(Place::Path);
             }
             _ => {
-                // `=`, `~`, `$`, `\` and characters no token starts with
+                // `=`, `$`, `\` and characters no token starts with
                 self.i += 1;
                 self.operand();
             }
@@ -416,15 +489,26 @@ impl<'a> Scanner<'a> {
 
     /// The start of a triple, of the next predicate of a subject or of a clause.
     fn go_to(&mut self, place: Place) {
+        let tokens = self.tokens;
         if let Some(top) = self.triples() {
             top.place = place;
             top.predicate = Predicate::default();
+            top.parts.start = tokens;
         }
     }
 
     /// A term, or brackets that are one: a subject, an element of a predicate or an object.
     fn term(&mut self) {
+        let tokens = self.tokens;
         if let Some(top) = self.triples() {
+            match top.place {
+                Place::Subject => {
+                    top.parts.subject = tokens - top.parts.start;
+                    top.parts.start = tokens;
+                }
+                Place::Path => top.parts.verb_ends(tokens),
+                _ => {}
+            }
             top.place = match top.place {
                 Place::Subject => Place::Path,
                 Place::Path => Place::Predicate,
@@ -436,8 +520,12 @@ impl<'a> Scanner<'a> {
 
     /// A variable. As a predicate it is all of it, since a path has none.
     fn variable(&mut self) {
+        let tokens = self.tokens;
         match self.triples() {
-            Some(top) if top.place == Place::Path && !top.in_path => top.place = Place::Object,
+            Some(top) if top.place == Place::Path && !top.in_path => {
+                top.parts.verb_ends(tokens);
+                top.place = Place::Object;
+            }
             _ => self.term(),
         }
     }
@@ -459,10 +547,14 @@ impl<'a> Scanner<'a> {
 
     /// An operator that makes a predicate a path, which goes on at `next`.
     fn path_operator(&mut self, next: Place) {
+        let tokens = self.tokens;
         let in_predicate = |top: &&mut Level| matches!(top.place, Place::Path | Place::Predicate);
         if let Some(top) = self.triples().filter(in_predicate) {
             top.place = next;
             top.predicate.path = true;
+            if next == Place::Predicate {
+                top.parts.verb_ends(tokens);
+            }
         }
     }
 
@@ -487,12 +579,31 @@ impl<'a> Scanner<'a> {
     /// to one pattern per step, each an element of the group's chain, while the triples of
     /// a plain predicate stay in one basic graph pattern.
     fn object(&mut self) -> Result<(), TooDeep> {
+        let tokens = self.tokens;
+        if let Some(top) = self.triples().filter(|top| top.kind != Kind::Paren) {
+            let copied = top.parts.subject + top.parts.verb;
+            top.parts.object_starts(tokens);
+            self.repeated += copied;
+        }
         match self.triples() {
             Some(top) if top.kind != Kind::Paren && top.predicate.path => {
                 let (group, patterns) = (top.group, 1 + top.predicate.steps);
                 self.lengthen(group, patterns)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// A `~` or `{|` after an object: the parser copies the triple for the reifier.
+    fn reifier(&mut self) {
+        let before = self.tokens - 1;
+        if let Some(top) = self.triples() {
+            let parts = &mut top.parts;
+            if parts.object == 0 {
+                parts.object = before - parts.before_object.min(before);
+            }
+            let copied = parts.subject + parts.verb + parts.object;
+            self.repeated += copied;
         }
     }
 
@@ -736,6 +847,12 @@ impl<'a> Scanner<'a> {
             place,
             in_path,
             predicate: Predicate::default(),
+            parts: Parts {
+                start: self.tokens,
+                // the blank node or the reifier that `[` and `{|` stand for
+                subject: usize::from(kind == Kind::Triples && place == Place::Path),
+                ..Parts::default()
+            },
         });
         self.i += len;
         Ok(())
@@ -764,12 +881,21 @@ impl<'a> Scanner<'a> {
             parent.predicate.path |= level.predicate.path;
             parent.predicate.steps += level.predicate.steps;
         }
-        match (level.kind, parent.place) {
+        let place = parent.place;
+        match (level.kind, place) {
             // the range of ARQ's `path{n,m}`
             (Kind::Brace, Place::Predicate) => self.path_operator(Place::Predicate),
             // a group, or the arguments of a FILTER, a BIND or another clause
             (Kind::Brace, _) | (Kind::Paren, Place::Other) => self.go_to(Place::Subject),
-            _ => self.term(),
+            _ => {
+                self.term();
+                // Only a triple term, which `)>>` ends, is repeated whole. The other
+                // brackets stand for a blank node or a reifier.
+                let node = place == Place::Subject && len != 3;
+                if let Some(top) = self.triples().filter(|_| node) {
+                    top.parts.subject = 1;
+                }
+            }
         }
         Ok(())
     }

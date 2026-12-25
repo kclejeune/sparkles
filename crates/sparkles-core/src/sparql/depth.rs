@@ -412,9 +412,8 @@ pub(super) fn with_parser_stack<R>(query: &str, run: impl FnOnce() -> R) -> R {
     let depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
         0
     } else {
-        spargebra::nesting::measure(query)
-            .depth
-            .min(MAX_ALGEBRA_DEPTH)
+        // The parser refuses a text that the scan refuses, without recursion.
+        spargebra::nesting::scan(query).map_or(0, |scan| scan.nesting.depth)
     };
     with_stack(depth, run)
 }
