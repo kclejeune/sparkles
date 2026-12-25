@@ -38,7 +38,7 @@
 //!   `SERVICE` request so full `OutboundPolicy` (DNS/IP) checks and `SERVICE SILENT`
 //!   unit-solution semantics match ordinary `SERVICE` execution.
 //! - **Cursor & work accounting parity:** Streaming cursor execution preserves
-//!   `cursor/service.rs` late-head JSON replay, `svcread` byte metering, and
+//!   `cursor/service.rs` late-head JSON reading, `svcread` byte metering, and
 //!   `LocalEndpoints` `call_cursor` memory-parent accounting. Staged remote rows are
 //!   charged by actual column capacity and counted once in `ctx.rows_produced`.
 
@@ -1221,7 +1221,7 @@ pub(super) fn execute(
 }
 
 /// Fetch one remote or local `SERVICE` query on the streaming cursor path, preserving
-/// `cursor/service.rs`'s late-head JSON replay, `svcread` metering, and
+/// `cursor/service.rs`'s late-head JSON reading, `svcread` metering, and
 /// `LocalEndpoints` `call_cursor` memory-parent accounting.
 fn fetch_cursor_table(
     ctx: &Arc<Ctx>,
@@ -1298,7 +1298,7 @@ fn fetch_cursor_table(
             return Ok(());
         }
 
-        let mut answer = RemoteAnswer::open(ctx, &spec.endpoint, query)?;
+        let mut answer = RemoteAnswer::open(ctx, &spec.endpoint, query, &service_var_names)?;
         let _entered = answer.span.clone().entered();
         while let Some(solution) = answer.next_solution() {
             let solution = solution?;
@@ -1331,7 +1331,7 @@ fn fetch_cursor_table(
 }
 
 /// Execute a [`BoundServiceSpec`] from the streaming cursor (`cursor/whole.rs`), preserving
-/// strict cursor `SERVICE` safeguards (`RemoteAnswer` metering and late-head replay and
+/// strict cursor `SERVICE` safeguards (`RemoteAnswer` metering and late-head reading and
 /// `LocalEndpoints` `call_cursor` memory-parent accounting).
 pub(super) fn execute_cursor(
     ctx: &Arc<Ctx>,

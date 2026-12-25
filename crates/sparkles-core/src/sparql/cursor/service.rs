@@ -33,8 +33,10 @@
 //! the time a consumer keeps the cursor waiting, so a slow consumer can expire a remote
 //! transfer that an eager run would finish.
 //!
-//! Both cursor policies charge late-head JSON through replay. The reader validates
-//! the complete response and puts the head first so the parser can stream solutions.
+//! A JSON response whose results come before its head streams too, under both cursor
+//! policies. Its solutions hold the variables of the operator, and the head and the end of
+//! the response are checked when they arrive, so a head that does not declare a bound
+//! variable, or a response cut short, fails the cursor after the rows it emitted.
 use super::{Buffer, CursorOptions, FallbackPolicy, PendingBuffer, QueryCursor, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
@@ -58,11 +60,6 @@ use std::sync::atomic::Ordering;
 pub(super) fn eligible(node: &Node) -> bool {
     matches!(node.kind, Kind::Service { .. }) && node.children.is_empty()
 }
-
-/// Fixed runtime plan explanation when a SERVICE reader discovers a JSON
-/// response whose results precede its head variables.
-pub(super) const BUFFERED_REASON: &str =
-    "SERVICE JSON results precede head variables and are buffered before output";
 
 /// Plan explanation for a `SILENT` SERVICE cursor, which buffers its answer under the
 /// memory budget before emitting rows so mid-stream endpoint errors become one empty
@@ -117,9 +114,6 @@ pub(super) struct Service<'a> {
     /// kept through LIMIT rather than dropped early to avoid waiting on the response tail
     drain_to_eof: bool,
     opened: bool,
-    /// whether the opened remote answer had to buffer its solution sequence before
-    /// yielding its first row; retained after the source is released
-    buffered_before_output: bool,
     source: Option<Source>,
     /// Charged answer buffered for `SILENT` SERVICE (either the complete drained rows or
     /// the single empty solution produced when a suppressible endpoint error occurred).
@@ -305,7 +299,6 @@ impl Service<'static> {
             fallback,
             drain_to_eof: false,
             opened: false,
-            buffered_before_output: false,
             source: None,
             buffered: PendingBuffer::default(),
             bnodes: FxHashMap::default(),
@@ -360,7 +353,6 @@ impl<'a> Service<'a> {
             fallback,
             drain_to_eof: true,
             opened: false,
-            buffered_before_output: false,
             source: None,
             buffered: PendingBuffer::default(),
             bnodes: FxHashMap::default(),
@@ -451,11 +443,10 @@ impl<'a> Service<'a> {
         Ok(EagerServiceOutput::Fast(table, credit))
     }
 
-    /// Whether this reader buffers its full answer before emitting its first row
-    /// (`SILENT` SERVICE, or any non-`SILENT` reader whose remote JSON response
-    /// placed results before head variables).
+    /// Whether this reader buffers its full answer before emitting its first row, as
+    /// `SILENT` SERVICE does.
     pub(super) fn full_input_before_output(&self) -> bool {
-        self.silent || self.buffered_before_output
+        self.silent
     }
 
     /// Close the answer, its response, buffered rows, copy, entry or in-process call,
@@ -563,9 +554,8 @@ impl<'a> Service<'a> {
         let answer = if self.drain_to_eof {
             RemoteAnswer::open_within(ctx, &url, &self.query, None, None)?
         } else {
-            RemoteAnswer::open(ctx, &url, &self.query)?
+            RemoteAnswer::open(ctx, &url, &self.query, &self.names)?
         };
-        self.buffered_before_output = answer.buffered_before_output();
         self.source = Some(Source::Remote {
             answer: Box::new(answer),
             tee,
@@ -705,8 +695,10 @@ impl<'a> Service<'a> {
                     let Some(solution) = next else {
                         ctx.check()?;
                         // a response with more solutions than its LIMIT is not the
-                        // answer the request asked for
+                        // answer the request asked for, and one that bound a variable
+                        // this operator does not read was not copied whole
                         if let Some(tee) = tee.take()
+                            && !answer.left_out_names()
                             && tee.slice.limit.is_none_or(|l| tee.rows.rows.len() <= l)
                         {
                             ctx.snap.results.service.put(
@@ -921,7 +913,6 @@ mod tests {
             fallback: FallbackPolicy::RejectMaterialization,
             drain_to_eof: false,
             opened: true,
-            buffered_before_output: false,
             source: Some(source),
             buffered: PendingBuffer::default(),
             bnodes: FxHashMap::default(),
@@ -1236,7 +1227,6 @@ mod tests {
             fallback: FallbackPolicy::RejectMaterialization,
             drain_to_eof: false,
             opened: true,
-            buffered_before_output: false,
             source: None,
             buffered,
             bnodes: FxHashMap::default(),
@@ -1639,7 +1629,6 @@ mod tests {
             fallback: FallbackPolicy::AllowMaterialization,
             drain_to_eof: true,
             opened: true,
-            buffered_before_output: false,
             source: None,
             buffered,
             bnodes: FxHashMap::default(),

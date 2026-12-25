@@ -17575,29 +17575,30 @@ pub(super) struct RemoteAnswer {
     solutions: Option<sparesults::ReaderSolutionsParser<Box<dyn std::io::Read + Send>>>,
     /// what the reader under the parser charges by, for a streamed answer
     window: Option<std::sync::Arc<super::svcread::Window>>,
-    /// whether the metered JSON route had to buffer the solution sequence before output
-    buffered_before_output: bool,
 }
 
 impl RemoteAnswer {
     /// Send `query` to `url` through the outbound policy and read the head of its
     /// response. The transfer's timeout is the outbound policy's, cut to the query's
-    /// deadline as it stands now, and it counts from the start of the request.
+    /// deadline as it stands now, and it counts from the start of the request. `names`
+    /// are the variables the caller reads. A JSON response whose results come before its
+    /// head gives solutions of those variables before the head has arrived.
     pub(super) fn open(
         ctx: &std::sync::Arc<Ctx>,
         url: &oxrdf::NamedNode,
         query: &str,
+        names: &[String],
     ) -> Result<Self> {
-        Self::open_within(ctx, url, query, Some(ctx), None)
+        Self::open_within(ctx, url, query, Some((ctx, names)), None)
     }
 
-    /// [`RemoteAnswer::open`] drawing on `share` in place of the request's outbound
-    /// budget.
+    /// [`RemoteAnswer::open`] for a cursor's context and names, or for an eager caller
+    /// without them, drawing on `share` in place of the request's outbound budget.
     pub(super) fn open_within(
         ctx: &Ctx,
         url: &oxrdf::NamedNode,
         query: &str,
-        cursor: Option<&std::sync::Arc<Ctx>>,
+        cursor: Option<(&std::sync::Arc<Ctx>, &[String])>,
         share: Option<&std::sync::Arc<crate::outbound::RequestBudget>>,
     ) -> Result<Self> {
         // the host of the endpoint (no user info, no port)
@@ -17668,11 +17669,11 @@ impl RemoteAnswer {
             &format!("<{}>", url.as_str()),
             Error::Service,
         );
-        // A streamed answer reads the start of a JSON response first to see whether
-        // sparesults would buffer it, and charges what the parser holds as it reads.
-        // Late-head JSON responses are validated to EOF before sparesults reads them so
-        // trailing truncation or garbage after `"vars"` cannot look like clean EOF.
-        let mut buffered_before_output = false;
+        // The start of a JSON response is read first to see whether sparesults would
+        // buffer it, and what the parser holds is charged as it reads. An eager caller
+        // validates a response whose head comes last to its end and replays it. A cursor
+        // reads its rows as they arrive, and the reader checks the head and the end of
+        // the response before it lets the answer end.
         let (body, window): (Box<dyn std::io::Read + Send>, _) = match cursor {
             None => {
                 if syntax == crate::nesting::Syntax::Json {
@@ -17737,7 +17738,7 @@ impl RemoteAnswer {
                     )
                 }
             }
-            Some(ctx) => {
+            Some((ctx, names)) => {
                 let mut body = body;
                 let charge = super::svcread::charge(ctx)?;
                 let window = std::sync::Arc::new(super::svcread::Window::default());
@@ -17746,16 +17747,24 @@ impl RemoteAnswer {
                         let mut staging = super::svcread::StagingCharge::from_cursor(charge);
                         let start = super::svcread::json_start(&mut body, &mut staging, ctx)
                             .map_err(|e| Self::failed(url.as_str(), e.into()))?;
-                        buffered_before_output = start.late;
                         if start.late {
-                            // The validator already moves the head ahead of the bindings
-                            // in the charged buffer for both cursor policies.
-                            let bytes =
-                                super::svcread::read_late_json(start, &mut body, &mut staging, ctx)
-                                    .map_err(|e| Self::failed(url.as_str(), e.into()))?;
-                            Box::new(super::svcread::Metered::precharged(
-                                std::io::Cursor::new(bytes),
-                                staging.into_cursor(),
+                            let rows = super::svcread::LateRows::new(
+                                start,
+                                body,
+                                staging,
+                                ctx.clone(),
+                                names,
+                                window.clone(),
+                            )
+                            .map_err(|e| Self::failed(url.as_str(), e.into()))?;
+                            let base = rows.head_bytes();
+                            Box::new(super::svcread::Metered::new(
+                                rows,
+                                super::svcread::StagingCharge::from_cursor(super::svcread::charge(
+                                    ctx,
+                                )?),
+                                base,
+                                false,
                                 window.clone(),
                             ))
                         } else {
@@ -17797,14 +17806,13 @@ impl RemoteAnswer {
             url: url.as_str().to_string(),
             solutions,
             window,
-            buffered_before_output,
         })
     }
 
-    /// Whether the metered parser route buffers the solution sequence before yielding
-    /// its first solution (for example, JSON results preceding head variables).
-    pub(super) fn buffered_before_output(&self) -> bool {
-        self.buffered_before_output
+    /// Whether the solutions read so far left out a variable the response bound and the
+    /// caller did not name, so that they are not the whole response.
+    pub(super) fn left_out_names(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.left_out_names())
     }
 
     /// Construct a `RemoteAnswer` directly over an arbitrary reader for unit tests of
@@ -17828,7 +17836,6 @@ impl RemoteAnswer {
             url: url.to_string(),
             solutions,
             window: None,
-            buffered_before_output: false,
         })
     }
 

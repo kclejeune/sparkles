@@ -5,9 +5,14 @@
 //! it has read the head, and only then yields the first solution. Jena and Fuseki write
 //! the head first. The start of a JSON response is therefore read here first, up to its
 //! top-level `results` or `boolean` member, to tell the two orders apart before
-//! sparesults sees a byte. When results arrive first, keep the charged raw
-//! bindings until the head is known and replay with the head first. This lets
-//! sparesults decode one solution at a time for both cursor policies.
+//! sparesults sees a byte.
+//!
+//! A cursor reads a response whose results come first through [`LateRows`], which puts a
+//! head of the variables the query reads in front and hands sparesults each binding once
+//! it is complete, so rows leave before the head has arrived. The head and the end of the
+//! response are checked when they arrive, and only then does the answer end. An eager
+//! caller needs the whole answer anyway. It keeps the charged raw response until its end
+//! and replays it with the head first ([`read_late_json`]).
 //!
 //! The charge comes from byte counts alone, reserved in [`Metered::read`] before the
 //! parser has the bytes, so it is in place before the parser builds anything from them.
@@ -19,8 +24,11 @@ use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::query_memory::QueryMemoryLease;
 use json_event_parser::{JsonEvent, LowLevelJsonParser};
 use oxrdf::{Term, Variable};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -56,11 +64,6 @@ impl StagingCharge {
             lease,
             limit,
         }
-    }
-
-    pub(super) fn into_cursor(self) -> OwnedCharge {
-        assert!(self.cursor, "cursor staging charge expected");
-        OwnedCharge::from_parts(self.ctx.expect("cursor staging context"), self.lease)
     }
 
     fn is_cursor(&self) -> bool {
@@ -152,6 +155,72 @@ fn vec_growth_peak(cur_cap: usize, next_len: usize) -> u64 {
     } else {
         let next_cap = next_len.checked_next_power_of_two().unwrap_or(next_len);
         (cur_cap as u64).saturating_add(next_cap as u64)
+    }
+}
+
+/// Admit what `LowLevelJsonParser::parse_next` may allocate for the next token of
+/// `bytes[at..]`, beside the buffer and `retained` bytes the caller keeps.
+fn admit_step(
+    bytes: &Vec<u8>,
+    at: usize,
+    ending: bool,
+    grammar: &ParserGrammar,
+    charge: &mut StagingCharge,
+    retained: u64,
+) -> io::Result<()> {
+    if at < bytes.len() || ending {
+        let step_peak = parser_step_peak(&bytes[at..], ending, grammar);
+        if step_peak > 0 {
+            let parse_peak = (bytes.capacity() as u64)
+                .saturating_add(step_peak)
+                .saturating_add(retained);
+            if parse_peak > charge.bytes() {
+                charge.resize(parse_peak).map_err(io::Error::other)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read on from `body` until the token of `bytes[at..]` that the parser found incomplete
+/// may be complete, and return whether the response has ended. A long token is not
+/// scanned again on each read, and no read follows the one that closes it, so a caller
+/// never waits for bytes it does not need. Each read polls `ctx` and admits the buffer's
+/// growth first, as `reserve` sizes it from the buffer's next length and its peak.
+fn read_token(
+    body: &mut dyn Read,
+    bytes: &mut Vec<u8>,
+    at: usize,
+    grammar: &ParserGrammar,
+    charge: &mut StagingCharge,
+    ctx: &Ctx,
+    reserve: impl Fn(u64, u64) -> u64,
+) -> io::Result<bool> {
+    let mut incomplete = IncompleteToken::from_slice(&bytes[at..], grammar.lexer_at_start);
+    loop {
+        ctx.check().map_err(io::Error::other)?;
+        let start = bytes.len();
+        let next_len = start
+            .checked_add(READ_STEP)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "JSON head too large"))?;
+        let peak =
+            vec_growth_peak(bytes.capacity(), next_len).saturating_add(grammar.live_stack_bytes());
+        let target = reserve(next_len as u64, peak);
+        if target > charge.bytes() {
+            charge.resize(target).map_err(io::Error::other)?;
+        }
+        bytes.resize(next_len, 0);
+        let n = body.read(&mut bytes[start..])?;
+        bytes.truncate(start + n);
+        if n == 0 {
+            return Ok(true);
+        }
+        let Some(token) = incomplete.as_mut() else {
+            return Ok(false);
+        };
+        if token.advance_slice(&bytes[start..]) {
+            return Ok(false);
+        }
     }
 }
 
@@ -1075,15 +1144,7 @@ fn json_start_inner(
             }
         }
         let prev_at = at;
-        if at < bytes.len() || ending {
-            let step_peak = parser_step_peak(&bytes[at..], ending, &grammar);
-            if step_peak > 0 {
-                let parse_peak = (bytes.capacity() as u64).saturating_add(step_peak);
-                if parse_peak > charge.bytes() {
-                    charge.resize(parse_peak).map_err(io::Error::other)?;
-                }
-            }
-        }
+        admit_step(&bytes, at, ending, &grammar, charge, 0)?;
         let result = parser.parse_next(&bytes[at..], ending);
         grammar.note_lexer_call(bytes.len() - prev_at, ending);
         at += result.consumed_bytes;
@@ -1171,44 +1232,30 @@ fn json_start_inner(
         if at < bytes.len() {
             incomplete_retries += 1;
         }
-        let mut incomplete = IncompleteToken::from_slice(&bytes[at..], grammar.lexer_at_start);
-        loop {
-            ctx.check().map_err(io::Error::other)?;
-            let start = bytes.len();
-            let next_len = start
-                .checked_add(READ_STEP)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "JSON head too large"))?;
-            let peak = vec_growth_peak(bytes.capacity(), next_len)
-                .saturating_add(grammar.live_stack_bytes());
-            let target = if charge.is_cursor() {
-                (next_len as u64)
-                    .saturating_mul(head_factor())
-                    .max(peak)
-                    .saturating_add(SLACK)
-            } else {
-                peak
-            };
-            if target > charge.bytes() {
-                charge.resize(target).map_err(io::Error::other)?;
-            }
-            bytes.resize(next_len, 0);
-            let n = body.read(&mut bytes[start..])?;
-            bytes.truncate(start + n);
-            ending = n == 0;
-            if ending {
-                break;
-            }
-            let Some(token) = incomplete.as_mut() else {
-                break;
-            };
-            if token.advance_slice(&bytes[start..]) {
-                break;
-            }
-        }
+        let cursor = charge.is_cursor();
+        ending = read_token(
+            body,
+            &mut bytes,
+            at,
+            &grammar,
+            charge,
+            ctx,
+            |next_len, peak| {
+                if cursor {
+                    next_len
+                        .saturating_mul(head_factor())
+                        .max(peak)
+                        .saturating_add(SLACK)
+                } else {
+                    peak
+                }
+            },
+        )?;
     }
 }
 
-/// Drain and validate a late-head JSON response to EOF before handing it to sparesults.
+/// Drain and validate a late-head JSON response to EOF before handing it to sparesults,
+/// for an eager caller.
 ///
 /// sparesults 0.3.5 switches to an iterator over its buffered bindings as soon as the
 /// late `"vars"` array closes and stops reading the underlying stream, so a response
@@ -1253,15 +1300,7 @@ fn read_late_json_inner(
     let mut incomplete_retries = 0usize;
     loop {
         let prev_at = at;
-        if at < bytes.len() || ending {
-            let step_peak = parser_step_peak(&bytes[at..], ending, &grammar);
-            if step_peak > 0 {
-                let parse_peak = (bytes.capacity() as u64).saturating_add(step_peak);
-                if parse_peak > charge.bytes() {
-                    charge.resize(parse_peak).map_err(io::Error::other)?;
-                }
-            }
-        }
+        admit_step(&bytes, at, ending, &grammar, charge, 0)?;
         let result = parser.parse_next(&bytes[at..], ending);
         grammar.note_lexer_call(bytes.len() - prev_at, ending);
         at += result.consumed_bytes;
@@ -1422,12 +1461,535 @@ fn read_late_json_inner(
     }
 }
 
+/// Bytes charged for a name in [`LateRows`]'s maps beside its text: the string and its
+/// flag, at twice their size for the map's spare room and again while it grows.
+const NAME_BYTES: u64 = 4 * (size_of::<(String, bool)>() as u64 + 1);
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn undeclared(name: &str) -> io::Error {
+    invalid(format!(
+        "The variable {name} has not been defined in the header"
+    ))
+}
+
+/// The JSON results document `json`, read to its end by sparesults, and its variables.
+fn check_results(json: &[u8]) -> io::Result<Vec<Variable>> {
+    let parser = sparesults::QueryResultsParser::from_format(sparesults::QueryResultsFormat::Json);
+    match parser.for_reader(json).map_err(io::Error::from)? {
+        sparesults::ReaderQueryResultsParserOutput::Solutions(solutions) => {
+            let variables = solutions.variables().to_vec();
+            for solution in solutions {
+                solution.map_err(io::Error::from)?;
+            }
+            Ok(variables)
+        }
+        sparesults::ReaderQueryResultsParserOutput::Boolean(_) => {
+            Err(invalid("expected SPARQL JSON solutions"))
+        }
+    }
+}
+
+/// Where [`LateRows`] is in the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatePhase {
+    /// after the root's `results` key
+    BeforeResults,
+    /// in the results object, before its `bindings`
+    InResults,
+    BeforeBindings,
+    /// in the bindings array, between solutions
+    Bindings,
+    /// in a solution object
+    Solution,
+    /// after the bindings array, in the results object
+    AfterBindings,
+    /// after the results object, in the root object
+    Root,
+    /// after the root's `head` key
+    BeforeHead,
+    Head,
+    /// after the root object
+    End,
+}
+
+/// What a parsed event asks [`LateRows`] to do once the event is no longer borrowed.
+enum LateStep {
+    Next,
+    /// the parser needs more bytes
+    Read,
+    /// a solution's variable: whether the query reads it
+    Key(bool),
+    /// the value of a solution's variable has ended
+    Value,
+    /// a solution has ended
+    Solution,
+    /// the head has ended
+    Head,
+    /// the response has ended
+    End,
+}
+
+/// A reader over a JSON response whose `results` come before its `head`, which gives
+/// sparesults the same solutions with a head in front.
+///
+/// The head in front declares the variables the query reads, which are known before the
+/// response is. Each solution is handed on once it is complete, so the reader never waits
+/// for a later one, and it holds the raw bytes of one solution, or of the head, under
+/// `charge`. A variable that the query does not read is checked as sparesults would check
+/// it and blanked out of its solution, since the head in front cannot declare it.
+///
+/// The document sparesults reads is closed only once the whole response has been read: it
+/// ends as JSON, its one head declares every variable that a solution bound, and nothing
+/// follows its bindings but the head. Until then the end of the solutions is an error of
+/// this reader, so a response cut short or a head that does not fit never looks like a
+/// complete answer.
+pub(super) struct LateRows<R> {
+    body: R,
+    bytes: Vec<u8>,
+    /// the end of the parsed part of `bytes`
+    at: usize,
+    ending: bool,
+    parser: LowLevelJsonParser,
+    grammar: ParserGrammar,
+    charge: StagingCharge,
+    ctx: Arc<Ctx>,
+    window: Arc<Window>,
+    phase: LatePhase,
+    /// bytes handed on before `ready`: the head in front, a comma or the closing brackets
+    lead: Cow<'static, [u8]>,
+    lead_at: usize,
+    head_bytes: u64,
+    /// the part of `bytes` with a complete solution not yet handed on
+    ready: Range<usize>,
+    /// the start of the solution or head being read
+    start: usize,
+    /// the end of the last event of the solution being read
+    last_end: usize,
+    /// the variable being read: the end of the event before it, and its key's string
+    member: usize,
+    key: Range<usize>,
+    /// whether the query reads that variable
+    read: bool,
+    /// whether a variable of the solution being read has been kept
+    kept: bool,
+    /// whether a solution has been handed on
+    any: bool,
+    /// the variables the query reads, and whether a solution bound them
+    names: HashMap<String, bool>,
+    /// the other variables that solutions bound
+    others: HashSet<String>,
+    /// what `names` and `others` are charged
+    retained: u64,
+    /// whether the late head has variables
+    head_vars: bool,
+    /// whether the whole response has been read and checked
+    done: bool,
+}
+
+impl<R: Read> LateRows<R> {
+    /// Read on after `start`, the start of a response with [`Start::late`], for a query
+    /// that reads the variables `names`.
+    pub(super) fn new(
+        start: Start,
+        body: R,
+        mut charge: StagingCharge,
+        ctx: Arc<Ctx>,
+        names: &[String],
+        window: Arc<Window>,
+    ) -> io::Result<Self> {
+        let Start {
+            bytes,
+            decided,
+            parser,
+            ending,
+            grammar,
+            seen_head,
+            ..
+        } = start;
+        if seen_head {
+            // No later member can make this response valid, so no row of it is read.
+            return Err(invalid(
+                "the SPARQL JSON head before the results has no variables, and another would be a duplicate SPARQL JSON head",
+            ));
+        }
+        let text: u64 = names.iter().map(|n| n.len() as u64).sum();
+        let retained = text
+            .saturating_mul(2)
+            .saturating_add((names.len() as u64).saturating_mul(NAME_BYTES + 3))
+            .saturating_add(64);
+        charge
+            .resize(
+                (bytes.capacity() as u64)
+                    .saturating_add(grammar.live_stack_bytes())
+                    .saturating_add(retained),
+            )
+            .map_err(io::Error::other)?;
+        // A name that is no SPARQL variable cannot be bound by a response.
+        let mut bound = HashMap::with_capacity(names.len());
+        let mut lead = String::with_capacity(retained as usize);
+        lead.push_str(r#"{"head":{"vars":["#);
+        for name in names.iter().filter(|n| Variable::new(n.as_str()).is_ok()) {
+            // a variable's name holds no character that JSON escapes
+            lead.push_str(if bound.is_empty() { "\"" } else { ",\"" });
+            lead.push_str(name);
+            lead.push('"');
+            bound.insert(name.clone(), false);
+        }
+        lead.push_str(r#"]},"results":{"bindings":["#);
+        Ok(Self {
+            body,
+            bytes,
+            at: decided,
+            ending,
+            parser,
+            grammar,
+            charge,
+            ctx,
+            window,
+            phase: LatePhase::BeforeResults,
+            head_bytes: lead.len() as u64,
+            lead: Cow::Owned(lead.into_bytes()),
+            lead_at: 0,
+            ready: 0..0,
+            start: 0,
+            last_end: 0,
+            member: 0,
+            key: 0..0,
+            read: false,
+            kept: false,
+            any: false,
+            names: bound,
+            others: HashSet::new(),
+            retained,
+            head_vars: false,
+            done: false,
+        })
+    }
+
+    /// What the parser above keeps for the head in front.
+    pub(super) fn head_bytes(&self) -> u64 {
+        self.head_bytes.saturating_mul(head_factor())
+    }
+
+    /// Parse one event, or read more of the response.
+    fn step(&mut self) -> io::Result<()> {
+        let from = self.at;
+        admit_step(
+            &self.bytes,
+            from,
+            self.ending,
+            &self.grammar,
+            &mut self.charge,
+            self.retained,
+        )?;
+        match self.event()? {
+            LateStep::Next => {}
+            LateStep::Read => return self.read_more(),
+            LateStep::Key(read) => {
+                let before = self.last_end;
+                let quote = self.bytes[before..self.at]
+                    .iter()
+                    .position(|b| *b == b'"')
+                    .ok_or_else(|| invalid("expected a SPARQL JSON variable"))?;
+                self.member = before;
+                self.key = before + quote..self.at;
+                self.read = read;
+                if read && !self.kept {
+                    // the variables before it, if any, were blanked out
+                    if let Some(comma) = self.bytes[before..before + quote]
+                        .iter()
+                        .position(|b| *b == b',')
+                    {
+                        self.bytes[before + comma] = b' ';
+                    }
+                    self.kept = true;
+                }
+            }
+            LateStep::Value => {
+                if !self.read {
+                    self.check_left_out()?;
+                    self.bytes[self.member..self.at].fill(b' ');
+                }
+            }
+            LateStep::Solution => {
+                self.ready = self.start..self.at;
+                self.lead = Cow::Borrowed(if self.any { b",".as_slice() } else { &[] });
+                self.lead_at = 0;
+                self.any = true;
+            }
+            LateStep::Head => self.check_head()?,
+            LateStep::End => {
+                self.lead = Cow::Borrowed(b"]}}".as_slice());
+                self.lead_at = 0;
+                self.done = true;
+            }
+        }
+        self.last_end = self.at;
+        Ok(())
+    }
+
+    /// Parse the next event and move on by it.
+    fn event(&mut self) -> io::Result<LateStep> {
+        let from = self.at;
+        let result = self.parser.parse_next(&self.bytes[from..], self.ending);
+        self.grammar
+            .note_lexer_call(self.bytes.len() - from, self.ending);
+        self.at += result.consumed_bytes;
+        let event = match result.event {
+            None if self.ending => return Err(invalid("unexpected end of JSON response")),
+            None => {
+                self.grammar.on_incomplete(&self.bytes[from..self.at]);
+                return Ok(LateStep::Read);
+            }
+            Some(Err(e)) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+            Some(Ok(event)) => event,
+        };
+        // the depth the event was read at: 1 in the root object, 2 in the results or the
+        // head, 3 in the bindings and 4 in a solution
+        let depth = self.grammar.depth();
+        self.grammar.on_event(&event);
+        match self.phase {
+            LatePhase::BeforeResults => {
+                if event != JsonEvent::StartObject {
+                    return Err(invalid("SPARQL JSON results result must be an object"));
+                }
+                self.phase = LatePhase::InResults;
+            }
+            LatePhase::InResults if depth == 2 => match event {
+                JsonEvent::ObjectKey(key) if key == "bindings" => {
+                    self.phase = LatePhase::BeforeBindings;
+                }
+                JsonEvent::EndObject => {
+                    return Err(invalid("The results object must contain a 'bindings' key"));
+                }
+                _ => {}
+            },
+            LatePhase::InResults => {}
+            LatePhase::BeforeBindings => {
+                if event != JsonEvent::StartArray {
+                    return Err(invalid("SPARQL JSON results bindings must be an array"));
+                }
+                self.phase = LatePhase::Bindings;
+            }
+            LatePhase::Bindings => match event {
+                JsonEvent::StartObject => {
+                    self.phase = LatePhase::Solution;
+                    // the event ends with its brace
+                    self.start = self.at - 1;
+                    self.kept = false;
+                }
+                JsonEvent::EndArray => self.phase = LatePhase::AfterBindings,
+                _ => return Err(invalid("Expecting a new solution object")),
+            },
+            LatePhase::Solution => match event {
+                JsonEvent::ObjectKey(key) if depth == 4 => {
+                    if let Some(bound) = self.names.get_mut(&*key) {
+                        *bound = true;
+                        return Ok(LateStep::Key(true));
+                    }
+                    if !self.others.contains(&*key) {
+                        self.retained = self
+                            .retained
+                            .saturating_add(NAME_BYTES)
+                            .saturating_add(key.len() as u64);
+                        let target = (self.bytes.capacity() as u64)
+                            .saturating_add(self.grammar.live_stack_bytes())
+                            .saturating_add(self.retained)
+                            .saturating_add(key.len() as u64);
+                        if target > self.charge.bytes() {
+                            self.charge.resize(target).map_err(io::Error::other)?;
+                        }
+                        self.others.insert(key.into_owned());
+                        self.window.left_out.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(LateStep::Key(false));
+                }
+                JsonEvent::EndObject if depth == 4 => {
+                    self.phase = LatePhase::Bindings;
+                    return Ok(LateStep::Solution);
+                }
+                _ if self.grammar.depth() == 4 => return Ok(LateStep::Value),
+                _ => {}
+            },
+            LatePhase::AfterBindings => {
+                if event != JsonEvent::EndObject {
+                    return Err(invalid(
+                        "Unexpected JSON after the end of the bindings array",
+                    ));
+                }
+                self.phase = LatePhase::Root;
+            }
+            LatePhase::Root => match event {
+                JsonEvent::ObjectKey(key) if key == "head" => {
+                    if self.head_vars {
+                        return Err(invalid("duplicate SPARQL JSON head"));
+                    }
+                    self.phase = LatePhase::BeforeHead;
+                }
+                JsonEvent::ObjectKey(key) if key == "results" => {
+                    return Err(invalid("duplicate SPARQL JSON results"));
+                }
+                JsonEvent::EndObject if self.head_vars => self.phase = LatePhase::End,
+                JsonEvent::EndObject => {
+                    return Err(invalid("expected a SPARQL JSON head with variables"));
+                }
+                _ => {
+                    return Err(invalid(
+                        "Unexpected JSON after the end of the bindings array",
+                    ));
+                }
+            },
+            LatePhase::BeforeHead => {
+                if event != JsonEvent::StartObject {
+                    return Err(invalid("SPARQL JSON results head must be an object"));
+                }
+                self.phase = LatePhase::Head;
+                self.start = self.at - 1;
+            }
+            LatePhase::Head if depth == 2 => match event {
+                JsonEvent::ObjectKey(key) if key == "vars" => self.head_vars = true,
+                JsonEvent::EndObject => {
+                    self.phase = LatePhase::Root;
+                    return Ok(LateStep::Head);
+                }
+                _ => {}
+            },
+            LatePhase::Head => {}
+            LatePhase::End => return Ok(LateStep::End),
+        }
+        Ok(LateStep::Next)
+    }
+
+    /// Drop what has been handed on or needs no second look, and read on.
+    fn read_more(&mut self) -> io::Result<()> {
+        let keep = match self.phase {
+            LatePhase::Solution | LatePhase::Head => self.start,
+            _ => self.at,
+        };
+        if keep > 0 {
+            self.bytes.drain(..keep);
+            self.at -= keep;
+            for mark in [
+                &mut self.start,
+                &mut self.last_end,
+                &mut self.member,
+                &mut self.key.start,
+                &mut self.key.end,
+            ] {
+                *mark = mark.saturating_sub(keep);
+            }
+            self.ready = 0..0;
+        }
+        let retained = self.retained;
+        self.ending = read_token(
+            &mut self.body,
+            &mut self.bytes,
+            self.at,
+            &self.grammar,
+            &mut self.charge,
+            &self.ctx,
+            |_, peak| peak.saturating_add(retained),
+        )?;
+        Ok(())
+    }
+
+    /// Admit a small document made of `bytes` of the response and what sparesults holds
+    /// while it reads it.
+    fn admit_check(&mut self, bytes: usize, factor: u64) -> io::Result<()> {
+        let target = (self.bytes.capacity() as u64)
+            .saturating_add(self.grammar.live_stack_bytes())
+            .saturating_add(self.retained)
+            .saturating_add((bytes as u64).saturating_mul(factor))
+            .saturating_add(SLACK);
+        if target > self.charge.bytes() {
+            self.charge.resize(target).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    /// Read the term of a variable that the query does not read, whose text must be as
+    /// valid as every other term's.
+    fn check_left_out(&mut self) -> io::Result<()> {
+        self.admit_check(self.at - self.key.start, WINDOW_FACTOR + head_factor())?;
+        let json = [
+            br#"{"head":{"vars":["#.as_slice(),
+            &self.bytes[self.key.clone()],
+            br#"]},"results":{"bindings":[{"#,
+            &self.bytes[self.key.start..self.at],
+            b"}]}}",
+        ]
+        .concat();
+        check_results(&json).map(drop)
+    }
+
+    /// Check the head as sparesults does, and that it declares every variable that a
+    /// solution bound.
+    fn check_head(&mut self) -> io::Result<()> {
+        if !self.head_vars {
+            return Err(invalid("expected a SPARQL JSON head with variables"));
+        }
+        self.admit_check(self.at - self.start, 2 * head_factor())?;
+        let json = [
+            br#"{"head":"#.as_slice(),
+            &self.bytes[self.start..self.at],
+            br#","results":{"bindings":[]}}"#,
+        ]
+        .concat();
+        let variables = check_results(&json)?;
+        let declared: HashSet<&str> = variables.iter().map(Variable::as_str).collect();
+        let bound = self
+            .names
+            .iter()
+            .filter_map(|(name, bound)| bound.then_some(name))
+            .chain(&self.others);
+        for name in bound {
+            if !declared.contains(name.as_str()) {
+                return Err(undeclared(name));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for LateRows<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let lead = &self.lead[self.lead_at..];
+            if !lead.is_empty() {
+                let n = lead.len().min(buf.len());
+                buf[..n].copy_from_slice(&lead[..n]);
+                self.lead_at += n;
+                return Ok(n);
+            }
+            if !self.ready.is_empty() {
+                let n = self.ready.len().min(buf.len());
+                let end = self.ready.start + n;
+                buf[..n].copy_from_slice(&self.bytes[self.ready.start..end]);
+                self.ready.start = end;
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            self.step()?;
+        }
+    }
+}
+
 /// What a streamed answer shares with the reader under its parser: the bytes read since
-/// the parser last yielded a solution, and whether it has yielded one.
+/// the parser last yielded a solution, whether it has yielded one, and whether
+/// [`LateRows`] left a variable out of one.
 #[derive(Default)]
 pub(super) struct Window {
     since: AtomicU64,
     yielded: AtomicBool,
+    left_out: AtomicBool,
 }
 
 impl Window {
@@ -1435,6 +1997,11 @@ impl Window {
     pub(super) fn solution(&self) {
         self.since.store(0, Ordering::Relaxed);
         self.yielded.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a binding read so far held a variable the query does not read.
+    pub(super) fn left_out_names(&self) -> bool {
+        self.left_out.load(Ordering::Relaxed)
     }
 }
 
@@ -1448,9 +2015,6 @@ pub(super) struct Metered<R> {
     /// Whether the parser buffers the answer before its first solution, so that each of
     /// those bytes is charged [`buffered_factor`] times.
     late: bool,
-    /// Whether `charge` already covers the entire in-memory buffer and parsed solutions
-    /// (for a pre-validated late-head response).
-    precharged: bool,
     window: Arc<Window>,
     /// the most bytes read between two solutions
     high: u64,
@@ -1469,23 +2033,6 @@ impl<R: Read> Metered<R> {
             charge,
             base,
             late,
-            precharged: false,
-            window,
-            high: 0,
-        }
-    }
-
-    /// Wrap an already validated and charged in-memory late-head JSON buffer, keeping
-    /// its [`OwnedCharge`] live until the parser drops without double-charging window
-    /// bytes.
-    pub(super) fn precharged(inner: R, charge: OwnedCharge, window: Arc<Window>) -> Self {
-        let base = charge.bytes();
-        Self {
-            inner,
-            charge: StagingCharge::from_cursor(charge),
-            base,
-            late: false,
-            precharged: true,
             window,
             high: 0,
         }
@@ -1496,9 +2043,6 @@ impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.charge.check().map_err(io::Error::other)?;
         let n = self.inner.read(buf)?;
-        if self.precharged {
-            return Ok(n);
-        }
         let since = self.window.since.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
         if self.late && !self.window.yielded.load(Ordering::Relaxed) {
             self.base = self
@@ -1629,6 +2173,301 @@ mod tests {
             )))
         );
         assert!(rows.next().unwrap().is_err());
+    }
+
+    /// A response in the given pieces, one to a read, which counts the reads.
+    struct Pieces {
+        pieces: VecDeque<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Pieces {
+        fn new(pieces: impl IntoIterator<Item = Vec<u8>>) -> (Self, Arc<AtomicUsize>) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let pieces = Self {
+                pieces: pieces.into_iter().collect(),
+                reads: reads.clone(),
+            };
+            (pieces, reads)
+        }
+    }
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let Some(mut piece) = self.pieces.pop_front() else {
+                return Ok(0);
+            };
+            let n = piece.len().min(buf.len());
+            buf[..n].copy_from_slice(&piece[..n]);
+            if n < piece.len() {
+                self.pieces.push_front(piece.split_off(n));
+            }
+            Ok(n)
+        }
+    }
+
+    fn cursor_ctx(limit: u64) -> Arc<Ctx> {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut raw = Ctx::new(store.snapshot());
+        raw.mem_limit = limit;
+        raw.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(raw);
+        ctx.attach_owner();
+        ctx
+    }
+
+    type LateSolutions = sparesults::ReaderSolutionsParser<Metered<LateRows<Pieces>>>;
+
+    /// Read a late-head response as a cursor that names `names` does.
+    fn late_rows(
+        ctx: &Arc<Ctx>,
+        mut body: Pieces,
+        names: &[&str],
+    ) -> io::Result<(LateSolutions, Arc<Window>)> {
+        let mut staging = StagingCharge::from_cursor(charge(ctx).unwrap());
+        let start = json_start(&mut body, &mut staging, ctx)?;
+        assert!(start.late);
+        let window = Arc::new(Window::default());
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let rows = LateRows::new(start, body, staging, ctx.clone(), &names, window.clone())?;
+        let base = rows.head_bytes();
+        let reader = Metered::new(
+            rows,
+            StagingCharge::from_cursor(charge(ctx).unwrap()),
+            base,
+            false,
+            window.clone(),
+        );
+        let parser =
+            sparesults::QueryResultsParser::from_format(sparesults::QueryResultsFormat::Json);
+        match parser.for_reader(reader).map_err(io::Error::from)? {
+            sparesults::ReaderQueryResultsParserOutput::Solutions(rows) => Ok((rows, window)),
+            sparesults::ReaderQueryResultsParserOutput::Boolean(_) => panic!("expected solutions"),
+        }
+    }
+
+    /// Each solution leaves the reader after the read that completes it, and the answer
+    /// ends only once the response has.
+    #[test]
+    fn late_rows_leave_before_the_next_read() {
+        let ctx = cursor_ctx(16 << 20);
+        let base = ctx.live_bytes();
+        let (body, reads) = Pieces::new([
+            br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:0"}}"#.to_vec(),
+            br#",{"s":{"type":"uri","val"#.to_vec(),
+            br#"ue":"urn:1"}}"#.to_vec(),
+            br#"]},"head":{"vars":["s"]"#.to_vec(),
+            b"}}".to_vec(),
+        ]);
+        let (mut rows, _) = late_rows(&ctx, body, &["s"]).unwrap();
+        for (i, after) in [(0, 1), (1, 3)] {
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(
+                row.get("s"),
+                Some(&Term::NamedNode(
+                    oxrdf::NamedNode::new(format!("urn:{i}")).unwrap()
+                ))
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), after, "row {i}");
+        }
+        assert!(rows.next().is_none());
+        // the two pieces of the head and the end of the response
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
+        drop(rows);
+        assert_eq!(ctx.live_bytes(), base);
+    }
+
+    /// However the response is cut into reads, the solutions are those of an eager run in
+    /// the variables the query reads, with the other variables left out wherever they
+    /// stand in a solution.
+    #[test]
+    fn late_rows_match_an_eager_run_at_every_read_size() {
+        let body = br#" { "ext" : [1,{"results":2}], "r\u0065sults" : { "ordered" : [true] , "bindings" : [
+            {"s":{"type":"uri","value":"urn:a"},"o":{"type":"literal","value":"x, \"}\" \u00e9","xml:lang":"en"}} ,
+            {"x":{"type":"literal","value":"1"},"s":{"type":"uri","value":"urn:b"}},
+            {"s":{"type":"uri","value":"urn:c"} , "x" : {"type":"bnode","value":"n"} , "o":{"type":"bnode","value":"n"}},
+            {"x":{"type":"literal","value":"1"},"y":{"type":"literal","value":"2"},"o":{"type":"literal","value":"3"},"x2":{"type":"uri","value":"urn:x"}},
+            {"x":{"type":"literal","value":"only"}}, { }
+            ] } , "h\u0065ad" : { "links" : [ "urn:l" ] , "vars" : [ "x","s","y","o","x2","unused" ] } } "#;
+        let ctx = cursor_ctx(16 << 20);
+        let names = ["o", "s", "absent"];
+        let read = |row: &sparesults::QuerySolution| names.map(|n| row.get(n).cloned());
+
+        let mut cur = io::Cursor::new(body.as_slice());
+        let mut staging = eager_charge(&ctx).unwrap();
+        let start = json_start(&mut cur, &mut staging, &ctx).unwrap();
+        let bytes = read_late_json(start, &mut cur, &mut staging, &ctx).unwrap();
+        let parser =
+            sparesults::QueryResultsParser::from_format(sparesults::QueryResultsFormat::Json);
+        let sparesults::ReaderQueryResultsParserOutput::Solutions(rows) =
+            parser.for_reader(bytes.as_slice()).unwrap()
+        else {
+            panic!("expected solutions")
+        };
+        let expected: Vec<_> = rows.map(|r| read(&r.unwrap())).collect();
+        assert_eq!(expected.len(), 6);
+
+        for size in [1, 2, 3, 7, 64, body.len()] {
+            let (pieces, _) = Pieces::new(body.chunks(size).map(<[u8]>::to_vec));
+            let (rows, window) = late_rows(&ctx, pieces, &names).unwrap();
+            let got: Vec<_> = rows.map(|r| read(&r.unwrap())).collect();
+            assert_eq!(got, expected, "{size} bytes a read");
+            assert!(window.left_out_names());
+        }
+    }
+
+    /// A response that is not a complete and valid answer ends in an error, after the
+    /// solutions that came before the fault, and never as a short answer.
+    #[test]
+    fn late_rows_never_end_early_on_a_bad_response() {
+        let ctx = cursor_ctx(16 << 20);
+        let row = r#"{"s":{"type":"uri","value":"urn:s"}}"#;
+        let head = r#""head":{"vars":["s"]}"#;
+        let cases = [
+            (
+                "cut in a solution",
+                format!(r#"{{"results":{{"bindings":[{row},{{"s""#),
+                1,
+            ),
+            (
+                "cut after the bindings",
+                format!(r#"{{"results":{{"bindings":[{row}]"#),
+                1,
+            ),
+            (
+                "cut in the head",
+                format!(r#"{{"results":{{"bindings":[{row}]}},"head":{{"vars":["s"]"#),
+                1,
+            ),
+            (
+                "cut after the head",
+                format!(r#"{{"results":{{"bindings":[{row}]}},{head}"#),
+                1,
+            ),
+            (
+                "text after the response",
+                format!(r#"{{"results":{{"bindings":[{row}]}},{head}}} x"#),
+                1,
+            ),
+            (
+                "no head",
+                format!(r#"{{"results":{{"bindings":[{row}]}}}}"#),
+                1,
+            ),
+            (
+                "a head without variables",
+                format!(r#"{{"results":{{"bindings":[{row}]}},"head":{{}}}}"#),
+                1,
+            ),
+            (
+                "an undeclared variable",
+                format!(r#"{{"results":{{"bindings":[{row}]}},"head":{{"vars":["o"]}}}}"#),
+                1,
+            ),
+            (
+                "an undeclared variable the query does not read",
+                format!(
+                    r#"{{"results":{{"bindings":[{{"x":{{"type":"uri","value":"urn:x"}}}}]}},{head}}}"#
+                ),
+                1,
+            ),
+            (
+                "a bad term the query does not read",
+                format!(
+                    r#"{{"results":{{"bindings":[{row},{{"x":{{"type":"bad","value":"x"}}}}]}},"head":{{"vars":["s","x"]}}}}"#
+                ),
+                1,
+            ),
+            (
+                "bad links",
+                format!(
+                    r#"{{"results":{{"bindings":[{row}]}},"head":{{"vars":["s"],"links":1}}}}"#
+                ),
+                1,
+            ),
+            (
+                "two heads",
+                format!(r#"{{"results":{{"bindings":[{row}]}},{head},{head}}}"#),
+                1,
+            ),
+            (
+                "two results",
+                format!(
+                    r#"{{"results":{{"bindings":[{row}]}},{head},"results":{{"bindings":[]}}}}"#
+                ),
+                1,
+            ),
+            (
+                "a member after the bindings",
+                format!(r#"{{"results":{{"bindings":[{row}],"x":1}},{head}}}"#),
+                1,
+            ),
+            (
+                "a solution that is no object",
+                format!(r#"{{"results":{{"bindings":[{row},1]}},{head}}}"#),
+                1,
+            ),
+            ("no bindings", format!(r#"{{"results":{{}},{head}}}"#), 0),
+        ];
+        for (label, body, good) in cases {
+            let (pieces, _) = Pieces::new([body.into_bytes()]);
+            let (mut rows, _) = late_rows(&ctx, pieces, &["s"]).unwrap();
+            for _ in 0..good {
+                assert!(matches!(rows.next(), Some(Ok(_))), "{label}");
+            }
+            assert!(matches!(rows.next(), Some(Err(_))), "{label}");
+        }
+    }
+
+    /// A cancelled query reads no further piece of a late-head response.
+    #[test]
+    fn late_rows_poll_cancellation_before_each_read() {
+        let ctx = cursor_ctx(16 << 20);
+        let (body, reads) = Pieces::new([
+            br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:0"}}"#.to_vec(),
+            br#",{"s":{"type":"uri","value":"urn:1"}}"#.to_vec(),
+        ]);
+        let (mut rows, _) = late_rows(&ctx, body, &["s"]).unwrap();
+        assert!(rows.next().unwrap().is_ok());
+        ctx.cancel.store(true, Ordering::SeqCst);
+        let err = rows.next().unwrap().unwrap_err();
+        assert!(matches!(
+            crate::codec::io_error(err.into()),
+            Error::Cancelled
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// The reader holds one solution at a time, so a budget far under the response reads
+    /// it, while a single solution past the budget is refused.
+    #[test]
+    fn late_rows_are_charged_by_the_solution() {
+        let row = |n: usize| {
+            format!(
+                r#"{{"s":{{"type":"literal","value":"{}"}}}}"#,
+                "v".repeat(n)
+            )
+        };
+        let body = |rows: Vec<String>| {
+            let text = format!(
+                r#"{{"results":{{"bindings":[{}]}},"head":{{"vars":["s"]}}}}"#,
+                rows.join(",")
+            );
+            Pieces::new(text.as_bytes().chunks(READ_STEP).map(<[u8]>::to_vec)).0
+        };
+        let limit = 512 << 10;
+        let ctx = cursor_ctx(limit);
+        let (rows, _) = late_rows(&ctx, body(vec![row(1 << 10); 2_000]), &["s"]).unwrap();
+        assert_eq!(rows.map(|r| r.unwrap()).count(), 2_000);
+        let (mut rows, _) =
+            late_rows(&ctx, body(vec![row(1), row(limit as usize)]), &["s"]).unwrap();
+        assert!(rows.next().unwrap().is_ok());
+        let err = rows.next().unwrap().unwrap_err();
+        assert!(matches!(
+            crate::codec::io_error(err.into()),
+            Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory
+        ));
     }
 
     #[test]

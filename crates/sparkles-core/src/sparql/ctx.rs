@@ -7490,9 +7490,6 @@ impl OwnedCharge {
     pub(super) fn into_parts(self) -> (Arc<Ctx>, QueryMemoryLease) {
         (self.ctx, self.lease)
     }
-    pub(super) fn from_parts(ctx: Arc<Ctx>, lease: QueryMemoryLease) -> Self {
-        Self { ctx, lease }
-    }
 }
 
 fn key_kind(k: &[u8]) -> TermKind {

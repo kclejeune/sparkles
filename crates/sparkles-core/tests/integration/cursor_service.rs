@@ -356,20 +356,6 @@ fn assert_service_streaming(plan: &CursorPlan, phase: &str) {
     );
 }
 
-fn assert_service_buffered(plan: &CursorPlan, phase: &str) {
-    let svc = service_node(plan);
-    assert!(
-        svc.full_input_before_output
-            && !svc.materializes
-            && svc.growing_state
-            && svc
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("buffered before output")),
-        "{phase}: expected buffered-before-output Service node with growingState and reason, got {svc:#?}"
-    );
-}
-
 /// The strict cursor hands out its first batch while the endpoint still holds the rest
 /// of the response back, and the drained answer is eager's, in eager's order, at every
 /// batch size, with no node of the plan materializing.
@@ -788,8 +774,8 @@ fn a_service_is_cached_only_when_drained() {
         expected
     );
     assert_eq!(ep.calls(), 4);
-    // An entry seeded by a permissive late-head run does not mark a later cache hit as
-    // full-input: reading the cached entry does not reparse or buffer the response.
+    // A response whose head comes last streams, and fills the cache once drained, as one
+    // whose head comes first does.
     let late = Endpoint::start(Arc::new(|| {
         (
             200,
@@ -813,7 +799,7 @@ fn a_service_is_cached_only_when_drained() {
     let (seeded, seed_plan) = streamed(&snap, &q_late, &cached, &allow).unwrap();
     assert_eq!(seeded.len(), 10);
     assert_eq!(late.calls(), 1);
-    assert_service_buffered(&seed_plan, "late-head cache seed");
+    assert_service_streaming(&seed_plan, "late-head cache seed");
     let mut hit_cursor = select_cursor(snap.clone(), &q_late, &cached, &strict(3)).unwrap();
     assert_service_streaming(hit_cursor.plan(), "late-head cache hit initial");
     let first = hit_cursor
@@ -1291,11 +1277,12 @@ fn strict_service_rejects_duplicate_heads_across_the_results_probe() {
     ));
 }
 
-/// Truncated or trailing-malformed late-head JSON responses never emit partial rows and
-/// never populate the service cache, under both `SILENT SERVICE` and permissive
-/// non-`SILENT SERVICE`.
+/// A late-head JSON response that is cut short, goes on after its end or has a head that
+/// does not declare a bound variable never fills the service cache. `SILENT SERVICE`
+/// gives its one empty solution and no partial rows, and without SILENT the cursor fails
+/// after the rows that came before the fault.
 #[test]
-fn malformed_late_head_responses_never_emit_partial_rows_or_cache() {
+fn malformed_late_head_responses_never_end_cleanly_or_fill_the_cache() {
     let s = store();
     let snap = s.snapshot();
     let cached = QueryOptions {
@@ -1306,7 +1293,7 @@ fn malformed_late_head_responses_never_emit_partial_rows_or_cache() {
         fallback: FallbackPolicy::AllowMaterialization,
         ..strict(2)
     };
-    let cases: [(&str, &[u8]); 2] = [
+    let cases: [(&str, &[u8]); 4] = [
         (
             "truncated after vars",
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]"#,
@@ -1314,6 +1301,14 @@ fn malformed_late_head_responses_never_emit_partial_rows_or_cache() {
         (
             "trailing garbage",
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]}} trailing"#,
+        ),
+        (
+            "undeclared variable",
+            br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["o"]}}"#,
+        ),
+        (
+            "no head",
+            br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]}}"#,
         ),
     ];
     for (label, body) in cases {
@@ -1361,6 +1356,14 @@ fn malformed_late_head_responses_never_emit_partial_rows_or_cache() {
             0,
             "{label}: failed permissive late-head must not populate cache"
         );
+        let mut cursor = select_cursor(snap.clone(), &non_silent_q, &cached, &strict(1)).unwrap();
+        assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 1, "{label}");
+        assert!(
+            matches!(cursor.next_batch(), Err(Error::Service(_))),
+            "{label}: the cursor must fail after the first row"
+        );
+        drop(cursor);
+        assert_eq!(s.result_cache().service.entries(), 0, "{label}");
     }
 }
 
@@ -1519,9 +1522,48 @@ fn auto(snap: &Arc<Snapshot>, q: &str, o: &QueryOptions) -> Vec<Vec<Option<Term>
     }
 }
 
-/// Both policies charge the raw answer until the late head arrives.
+/// A response that binds a variable the operator does not read gives an eager run's rows
+/// at either order of its members, and only an answer copied whole is cached.
 #[test]
-fn late_head_is_charged_and_decoded_in_batches() {
+fn a_late_head_with_unread_variables_is_not_cached() {
+    let s = store();
+    let snap = s.snapshot();
+    let cached = QueryOptions {
+        no_cache: false,
+        ..opts()
+    };
+    let ep = Endpoint::start(Arc::new(|| {
+        (
+            200,
+            vec![Part::Bytes(
+                br#"{"results":{"bindings":[
+                    {"x":{"type":"uri","value":"urn:x"},"s":{"type":"uri","value":"urn:s"}},
+                    {"s":{"type":"uri","value":"urn:t"},"x":{"type":"uri","value":"urn:x"}},
+                    {"x":{"type":"uri","value":"urn:x"}}
+                ]},"head":{"vars":["s","x"]}}"#
+                    .to_vec(),
+            )],
+        )
+    }));
+    let q = format!("SELECT ?s {{ SERVICE <cache:{}> {{ ?s ?p ?o }} }}", ep.url);
+    let expected = eager(&snap, &q, &opts()).unwrap();
+    assert_eq!(expected.len(), 3);
+    let service = &s.result_cache().service;
+    service.clear().unwrap();
+    for rows in [1, 2, 4096] {
+        assert_eq!(
+            streamed(&snap, &q, &cached, &strict(rows)).unwrap().0,
+            expected
+        );
+        assert_eq!(service.entries(), 0);
+    }
+}
+
+/// Both policies hand out the rows of a response whose results come before its head
+/// while the endpoint still holds the end of the bindings and the head back, and charge
+/// one solution of it at a time.
+#[test]
+fn a_late_head_streams_before_the_head_arrives() {
     let s = store();
     let snap = s.snapshot();
     let late = Endpoint::start(Arc::new(move || {
@@ -1538,12 +1580,16 @@ fn late_head_is_charged_and_decoded_in_batches() {
         fallback: FallbackPolicy::AllowMaterialization,
         ..strict(4)
     };
-    let expected = eager(&snap, &q, &opts()).unwrap();
-    assert_eq!(expected.len(), 10);
-    assert_eq!(
-        streamed(&snap, &q, &opts(), &strict(4)).unwrap().0,
-        expected
+    let mut held_cursor = select_cursor(snap.clone(), &q, &opts(), &strict(4)).unwrap();
+    let started = Instant::now();
+    let first = held_cursor.next_batch().unwrap().expect("strict batch");
+    assert_eq!(first.len(), 4);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the first batch waited for the head"
     );
+    drop(first);
+    held_cursor.close();
     // Drive the permissive ten-row cursor directly so we inspect the Service plan node
     // initially, immediately after the first batch, after the last rows, and after None.
     let mut cursor = select_cursor(snap.clone(), &q, &opts(), &allow).unwrap();
@@ -1555,7 +1601,7 @@ fn late_head_is_charged_and_decoded_in_batches() {
         answer.push(first.row(r).unwrap().values().to_vec());
     }
     drop(first);
-    assert_service_buffered(cursor.plan(), "late-head after first batch");
+    assert_service_streaming(cursor.plan(), "late-head after first batch");
     let second = cursor
         .next_batch()
         .unwrap()
@@ -1565,18 +1611,29 @@ fn late_head_is_charged_and_decoded_in_batches() {
         answer.push(second.row(r).unwrap().values().to_vec());
     }
     drop(second);
+    assert!(
+        !*gate.open.lock().unwrap() && started.elapsed() < Duration::from_secs(8),
+        "eight rows arrived while the endpoint held the head back"
+    );
+    gate.open();
     let third = cursor.next_batch().unwrap().expect("last late-head batch");
     assert_eq!(third.len(), 2);
     for r in 0..third.len() {
         answer.push(third.row(r).unwrap().values().to_vec());
     }
     drop(third);
-    assert_service_buffered(cursor.plan(), "late-head after last rows");
+    assert_service_streaming(cursor.plan(), "late-head after last rows");
     assert!(cursor.next_batch().unwrap().is_none());
-    assert_service_buffered(cursor.plan(), "late-head completed plan");
+    assert_service_streaming(cursor.plan(), "late-head completed plan");
+    let expected = eager(&snap, &q, &opts()).unwrap();
+    assert_eq!(expected.len(), 10);
     assert_eq!(answer, expected);
+    assert_eq!(
+        streamed(&snap, &q, &opts(), &strict(4)).unwrap().0,
+        expected
+    );
     // Batch capacity larger than the ten-row answer releases the source during the first
-    // pull; the runtime plan still retains the discovered buffering flag.
+    // pull.
     let allow_wide = CursorOptions {
         fallback: FallbackPolicy::AllowMaterialization,
         ..strict(64)
@@ -1586,11 +1643,10 @@ fn late_head_is_charged_and_decoded_in_batches() {
     let all = wide.next_batch().unwrap().expect("single wide batch");
     assert_eq!(all.len(), 10);
     drop(all);
-    assert_service_buffered(wide.plan(), "late-head wide after single batch");
+    assert_service_streaming(wide.plan(), "late-head wide after single batch");
     assert!(wide.next_batch().unwrap().is_none());
-    assert_service_buffered(wide.plan(), "late-head wide completed plan");
-    // Empty bindings array with late head: no nonempty batch is emitted, yet the
-    // completed plan still reports the buffering startup barrier.
+    assert_service_streaming(wide.plan(), "late-head wide completed plan");
+    // Empty bindings array with late head: no nonempty batch is emitted.
     let empty_late = Endpoint::start(Arc::new(|| {
         (
             200,
@@ -1606,9 +1662,8 @@ fn late_head_is_charged_and_decoded_in_batches() {
     let mut empty_cursor = select_cursor(snap.clone(), &q_empty, &opts(), &allow).unwrap();
     assert_service_streaming(empty_cursor.plan(), "late-head empty initial");
     assert!(empty_cursor.next_batch().unwrap().is_none());
-    assert_service_buffered(empty_cursor.plan(), "late-head empty completed plan");
-    // Outer LIMIT 1 releases the Service source via release_finished while preserving
-    // the discovered buffering flag on the child Service node.
+    assert_service_streaming(empty_cursor.plan(), "late-head empty completed plan");
+    // Outer LIMIT 1 releases the Service source via release_finished.
     let q_limit = format!(
         "SELECT ?s ?o {{ SERVICE <{}> {{ ?s ?p ?o }} }} LIMIT 1",
         late.url
@@ -1618,11 +1673,12 @@ fn late_head_is_charged_and_decoded_in_batches() {
     let one = limited.next_batch().unwrap().expect("limited batch");
     assert_eq!(one.len(), 1);
     drop(one);
-    assert_service_buffered(limited.plan(), "late-head limit after first batch");
+    assert_service_streaming(limited.plan(), "late-head limit after first batch");
     assert!(limited.next_batch().unwrap().is_none());
-    assert_service_buffered(limited.plan(), "late-head limit completed plan");
+    assert_service_streaming(limited.plan(), "late-head limit completed plan");
     // Empty bindings, which a buffered answer keeps at many times their bytes: the
-    // budget holds the bytes many times over, but not what sparesults keeps of them.
+    // budget holds the bytes many times over, but not what sparesults keeps of them, so
+    // it refuses an eager run and holds the one solution at a time of a cursor.
     let body = format!(
         r#"{{"results":{{"bindings":[{}]}},"head":{{"vars":["s","o"]}}}}"#,
         vec!["{}"; 70_000].join(",")
@@ -1641,13 +1697,16 @@ fn late_head_is_charged_and_decoded_in_batches() {
         ..opts()
     };
     assert!(
-        matches!(streamed(&snap, &q, &tight, &strict(4)), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+        matches!(eager(&snap, &q, &tight), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
     );
-    let r = streamed(&snap, &q, &tight, &allow).map(|(rows, _)| rows.len());
-    assert!(
-        matches!(&r, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
-        "{r:?}"
-    );
+    for policy in [&strict(4), &allow] {
+        let mut cursor = select_cursor(snap.clone(), &q, &tight, policy).unwrap();
+        let mut n = 0;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            n += batch.len();
+        }
+        assert_eq!(n, 70_000);
+    }
 }
 
 /// The head of a response is charged before the parser keeps it, so a head of many
