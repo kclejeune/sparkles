@@ -1275,14 +1275,20 @@ list, so a longer sequential read-ahead would read blocks it does not use. Each 
 segment instead asked for three frames, those of the predicate, subject and object, that
 lie apart in the file. In `pso` and `pos` nearly every block holds one predicate. The keys
 are sorted, so a block's first and last keys prove a column constant when they agree on it
-and on every column before it. The block cache now makes such a column from the key and
-never asks the kernel for its frame. All blocks and segments with the same value and length
-share one entry in a namespace. Blocks below half the full size, and logical index views,
-keep their own columns. `check` and compaction still read and verify every frame. A damaged
-predicate frame in such a block therefore no longer fails a query, but `check` reports it.
+and on every column before it. The block cache now makes such a column from the key instead
+of decoding its frame, and point and segment reads ask the kernel only for the other
+frames. The read-ahead of a longer pass still joins requests that lie at most 64 KiB apart,
+so it can read a constant frame that falls in such a gap. All blocks and segments with the
+same value and length share one entry in a namespace. Blocks below half the full size, and
+logical index views, keep their own columns.
+
+A damaged predicate frame in such a block no longer fails a query. A full `sparkles check`
+still reads and verifies every frame. Compaction verifies the data it rewrites, but partial
+compaction of a Format 6 generation reuses the ranges that no edit touches without reading
+their frames, so it is no substitute for the check.
 
 Neither change has been timed. Readers of one predicate now meet on the reference count and
-the cache shard of one column, which may cost warm throughput with many clients. Item 1771
+the cache shard of one column, which may cost warm throughput with many clients. Item 1779
 holds the measurements on Forge, and item 40 the memory.
 
 ### Not done

@@ -3109,6 +3109,8 @@ impl Vocab {
                 .map(|i| p.base + i)
                 .map_err(|i| p.base + i);
         }
+        #[cfg(test)]
+        FINDS.with(|n| n.set(n.get() + 1));
         // one check for a profile, rather than one in each step of the search
         if ioacct::profiling() {
             ioacct::vocab_find();
@@ -4377,8 +4379,16 @@ impl AppendVocab {
 
 #[cfg(test)]
 thread_local! {
+    /// the terms [`Vocab::find`] looked up on this thread
+    static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// the keys [`KeyPrefetch::add`] searched the sparse index for on this thread
     static KEY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The terms that this thread has looked up in any base vocabulary.
+#[cfg(test)]
+pub(crate) fn finds_on_this_thread() -> usize {
+    FINDS.with(|n| n.get())
 }
 
 /// The sparse-index groups of keys given one at a time, asked for at once by

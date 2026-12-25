@@ -1593,7 +1593,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         sparkles::threads::set_start_hook(cpus::thread_started);
     }
     alloc::start_clock();
-    alloc::limit_retention();
     alloc::start_idle_release(Duration::from_millis(1000));
     // at least a second, and small enough for an `Instant` deadline
     let prewarm_interval = match Duration::try_from_secs_f64(prewarm_interval) {

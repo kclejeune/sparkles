@@ -78,9 +78,10 @@ use std::process::ExitCode;
 ///
 /// When the `embed-local` feature is enabled, this function calls
 /// `sparkles_embed::confine_candle_threads()`, which mutates process environment variables
-/// (`CANDLE_NUM_THREADS` and, on Linux, `CANDLE_CPU_MASK`). Call it only during
-/// single-threaded process startup, before any other thread exists that could read or
-/// write the process environment.
+/// (`CANDLE_NUM_THREADS` and, on Linux, `CANDLE_CPU_MASK`). For `serve` it also sets an
+/// option of the allocator that allocating threads read. Call it only during
+/// single-threaded process startup, before any other thread exists that could allocate or
+/// read or write the process environment.
 pub unsafe fn main() -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts
@@ -99,10 +100,17 @@ pub unsafe fn main() -> Result<ExitCode> {
     unsafe {
         sparkles_embed::confine_candle_threads()
     };
-    run().map_err(rejected_exit)
+    // SAFETY: the caller guarantees single-threaded startup, and nothing above starts a
+    // thread
+    unsafe { run() }.map_err(rejected_exit)
 }
 
-fn run() -> Result<ExitCode> {
+/// Parse the command line and run the command.
+///
+/// # Safety
+///
+/// No other thread may exist, see [`main`].
+unsafe fn run() -> Result<ExitCode> {
     let mut command = cli::command();
     // Only retry a real clap version request. Nested commands such as
     // queries get have their own --version argument, which consumes a number.
@@ -146,6 +154,10 @@ fn run() -> Result<ExitCode> {
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| err.format(&mut command).exit());
     if let Some(m) = serve_matches {
+        // SAFETY: only the command line has been parsed since `run` was entered, and the
+        // caller guarantees that no other thread existed then. Telemetry, the query pool
+        // and the prefault threads all start later.
+        unsafe { alloc::limit_retention() };
         let plan = commands::serve::plan::compile(&mut cli, &m)?;
         if matches!(&cli.cmd, Cmd::Serve(args) if args.dry_run) {
             serde_json::to_writer_pretty(std::io::stdout().lock(), &plan)?;

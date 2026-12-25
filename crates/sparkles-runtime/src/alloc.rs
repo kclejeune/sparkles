@@ -51,11 +51,17 @@ const PURGE_DELAY_MS: u16 = 250;
 
 /// Shorten the time freed memory stays resident while requests run. An operator's
 /// `MIMALLOC_PURGE_DELAY` stays in force. Does nothing with the system allocator.
-pub fn limit_retention() {
+///
+/// # Safety
+///
+/// Call it during single-threaded process startup, before any other thread exists that
+/// could allocate. It writes an allocator option that other threads read without
+/// synchronization.
+pub unsafe fn limit_retention() {
     #[cfg(feature = "mimalloc")]
-    {
-        let ms = sparkles_alloc::set_purge_delay(PURGE_DELAY_MS);
-        tracing::debug!(target: "sparkles::alloc", "freed pages are purged after {ms} ms");
+    // SAFETY: the caller guarantees that no other thread exists.
+    unsafe {
+        sparkles_alloc::set_purge_delay(PURGE_DELAY_MS);
     }
 }
 

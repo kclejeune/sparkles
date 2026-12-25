@@ -9,7 +9,7 @@
   data on a cold server, and the count of each predicate's triples reads only the
   predicates' names.
 - Index blocks that hold one predicate share a single decoded predicate column in the block
-  cache, and readers no longer ask the drive for that column. Scattered probes of a large
+  cache, and point and segment reads no longer ask the drive for it. Scattered probes of a large
   predicate issue fewer cold reads, and the cache holds one column where it held one for
   each block.
 - `sparkles serve` returns freed pages to the system after about 250 ms while requests run,

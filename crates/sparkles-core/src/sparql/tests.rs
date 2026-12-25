@@ -2397,16 +2397,22 @@ fn planning_a_count_of_all_triples_looks_up_no_term() {
             .test_application_rows()
             .len()
     };
+    let finds = crate::vocab::finds_on_this_thread;
+    let before = finds();
     assert_eq!(run("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"), 1);
+    assert_eq!(finds(), before, "the count of all triples looked a term up");
     assert_eq!(
         run("SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p"),
         6
     );
+    assert_eq!(finds(), before, "the counts by predicate looked a term up");
     assert!(snap.generation.charsets.get().is_none());
     assert_eq!(snap.cache.misses(), misses, "a count decoded a block");
     // a constant predicate still finds the class predicate for its star items
     run("SELECT ?s WHERE { ?s <http://xmlns.com/foaf/0.1/name> ?n }");
     assert!(snap.generation.charsets.get().is_some());
+    // and the lookups of a plan are counted on this thread
+    assert!(finds() > before);
 }
 
 /// The counts that answer without reading the index follow commits, a compaction and a

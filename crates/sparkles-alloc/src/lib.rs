@@ -86,11 +86,16 @@ const PURGE_DELAY: sys::mi_option_t = 15;
 /// Have mimalloc return freed pages to the system about `ms` milliseconds after they are
 /// freed, unless `MIMALLOC_PURGE_DELAY` sets the delay. Returns the delay in force.
 /// mimalloc 3 waits a second by default, and purges only when later allocations run.
-pub fn set_purge_delay(ms: u16) -> std::ffi::c_long {
-    // SAFETY: the calls read and write one word of a static table, which has an entry at
-    // this position. Another thread that frees memory meanwhile uses the old delay or the
-    // new one. Reading first applies the environment, after which the default call leaves
-    // a set option alone.
+///
+/// # Safety
+///
+/// No other thread may use mimalloc or its options during the call, since the option table
+/// is plain memory that every allocating thread may read. Call it during single-threaded
+/// process startup.
+pub unsafe fn set_purge_delay(ms: u16) -> std::ffi::c_long {
+    // SAFETY: the table has an entry at this position, and the caller guarantees that no
+    // other thread reads or writes it. Reading first applies the environment, after which
+    // the default call leaves a set option alone.
     unsafe {
         sys::mi_option_get(PURGE_DELAY);
         sys::mi_option_set_default(PURGE_DELAY, ms.into());
@@ -119,10 +124,10 @@ mod tests {
     fn the_purge_delay_yields_to_the_environment() {
         const CHILD: &str = "SPARKLES_ALLOC_PURGE_CHILD";
         if let Ok(want) = std::env::var(CHILD) {
-            assert_eq!(
-                super::set_purge_delay(250),
-                want.parse::<std::ffi::c_long>().unwrap()
-            );
+            // SAFETY: this process runs this test alone, and its harness allocates from the
+            // system, so no other thread uses mimalloc.
+            let delay = unsafe { super::set_purge_delay(250) };
+            assert_eq!(delay, want.parse::<std::ffi::c_long>().unwrap());
             return;
         }
         for (set, want) in [(None, "250"), (Some("40"), "40")] {
