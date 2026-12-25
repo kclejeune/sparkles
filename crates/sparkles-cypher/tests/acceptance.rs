@@ -1132,3 +1132,43 @@ fn membership_in_the_keys_of_null_is_null() {
     assert_eq!(rows(&a), [json!([true])]);
     assert!(codes(&a).is_empty(), "{a}");
 }
+
+/// A row that waits in the cursor does not outlast the request.
+#[test]
+fn looking_ahead_stops_with_the_request() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let db = db("");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = QueryOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let mut cursor = db
+        .prepared("MATCH (p:Person) RETURN p", limits)
+        .unwrap()
+        .open()
+        .unwrap();
+    assert!(cursor.has_more().unwrap());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        cursor.has_more(),
+        Err(CypherError::Engine(Error::Cancelled))
+    ));
+    assert!(cursor.next_batch(1).is_err());
+
+    let limits = QueryOptions {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let mut cursor = db
+        .prepared("MATCH (p:Person) RETURN p", limits)
+        .unwrap()
+        .open()
+        .unwrap();
+    assert!(cursor.has_more().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(matches!(
+        cursor.has_more(),
+        Err(CypherError::Engine(Error::Timeout))
+    ));
+}

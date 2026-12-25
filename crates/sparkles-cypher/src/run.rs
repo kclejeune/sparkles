@@ -414,7 +414,10 @@ impl Cursor {
     /// Whether a row is left. This can read one row ahead, which the next batch returns.
     pub fn has_more(&mut self) -> Result<bool> {
         self.timed(|c| {
-            if c.ahead.is_none() {
+            if c.ahead.is_some() {
+                // the row is here, and the request may have ended since
+                c.budget().check()?;
+            } else {
                 c.ahead = c.lines(1)?.pop();
             }
             Ok(c.ahead.is_some())
