@@ -16,8 +16,8 @@
 //! refuses one that it does not know.
 
 use super::{
-    ReplicationEnvelope, compute_changes_hash, hash_commit_meta, hex_decode_32, hex_encode,
-    term_str, xsd_integer, xsd_string,
+    MetaSink, ReplicationEnvelope, compute_changes_hash, hash_commit_meta, hex_decode_32,
+    hex_encode, term_str, xsd_integer, xsd_string,
 };
 use crate::commit::{CommitInfo, CommitKind};
 use crate::error::{Error, Result};
@@ -25,6 +25,7 @@ use crate::patch::{PatchReader, PatchRow, PatchWriter};
 use crate::store::DiffOp;
 use oxrdf::{Quad, Term};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -50,6 +51,13 @@ fn check_items(len: usize) -> Result<()> {
     }
     Ok(())
 }
+
+/// The bytes of a journal event besides its payload: the record header, the tag, the length
+/// of the payload and the record hash.
+const EVENT_FIXED: usize = 132 + 1 + 8 + 32;
+
+/// The longest event that [`EnvelopeV2::encode_event`] returns.
+pub(crate) const MAX_EVENT: usize = MAX_PAYLOAD + EVENT_FIXED;
 
 /// The tag of a data commit.
 const DATA_COMMIT: u8 = 1;
@@ -94,21 +102,43 @@ fn check_term(incarnation: Uuid, epoch: u64) -> Result<()> {
 
 // ------------------------------------------------------------ canonical codec ------
 
-#[derive(Default)]
-pub(crate) struct Enc(pub(crate) Vec<u8>);
+impl MetaSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
 
-impl Enc {
-    pub(crate) fn u8(&mut self, v: u8) {
-        self.0.push(v);
+/// Counts the bytes of an encoding.
+struct Count(usize);
+
+impl MetaSink for Count {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
     }
-    pub(crate) fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+}
+
+/// The canonical encoder. It writes to a buffer, or straight into a hash or a count, so
+/// checking a record against its hash needs no copy of its payload.
+struct Enc<S>(S);
+
+impl Enc<Vec<u8>> {
+    fn with_capacity(n: usize) -> Self {
+        Enc(Vec::with_capacity(n))
     }
-    pub(crate) fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+}
+
+impl<S: MetaSink> Enc<S> {
+    fn u8(&mut self, v: u8) {
+        self.0.put(&[v]);
     }
-    pub(crate) fn raw(&mut self, v: &[u8]) {
-        self.0.extend_from_slice(v);
+    fn u32(&mut self, v: u32) {
+        self.0.put(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.put(&v.to_le_bytes());
+    }
+    fn raw(&mut self, v: &[u8]) {
+        self.0.put(v);
     }
     fn id(&mut self, v: Uuid) {
         self.raw(v.as_bytes());
@@ -125,35 +155,73 @@ impl Enc {
     }
 }
 
+/// Admits the memory that a decoder has taken in all, before it takes the last part of it.
+pub(crate) type Admit<'a> = &'a dyn Fn(u64) -> Result<()>;
+
+fn unlimited(_: u64) -> Result<()> {
+    Ok(())
+}
+
+/// The part of an allocation that the allocator keeps for itself.
+const BLOCK: usize = 16;
+
+/// A bound on the memory of a map of `n` entries. Its nodes hold eleven entries, and all but
+/// the root hold at least five.
+fn map_memory<K, V>(n: usize) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let entry = (size_of::<K>() + size_of::<V>()) as u64;
+    n as u64 * (3 * entry + 16) + 12 * entry + 128
+}
+
 /// A bounded reader of canonical bytes. Every length is checked against the bytes that
-/// remain before anything is allocated for it.
-pub(crate) struct Dec<'a>(pub(crate) &'a [u8]);
+/// remain, and every allocation is admitted, before it is made.
+struct Dec<'a> {
+    rest: &'a [u8],
+    /// Everything allocated so far. Buffers that a list outgrew stay counted, so this is
+    /// never less than what the decoder holds.
+    taken: u64,
+    admit: Admit<'a>,
+}
 
 impl<'a> Dec<'a> {
-    pub(crate) fn raw(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn new(rest: &'a [u8], admit: Admit<'a>) -> Self {
+        Dec {
+            rest,
+            taken: 0,
+            admit,
+        }
+    }
+    /// Admit `n` more bytes, which the caller allocates next.
+    fn take(&mut self, n: u64) -> Result<()> {
+        self.taken = self.taken.saturating_add(n);
+        (self.admit)(self.taken)
+    }
+    fn raw(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, rest) = self
-            .0
+            .rest
             .split_at_checked(n)
             .ok_or_else(|| corrupt("the encoding ends early"))?;
-        self.0 = rest;
+        self.rest = rest;
         Ok(head)
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.raw(N)?.try_into().expect("a slice of N bytes"))
     }
-    pub(crate) fn u8(&mut self) -> Result<u8> {
+    fn u8(&mut self) -> Result<u8> {
         Ok(self.array::<1>()?[0])
     }
-    pub(crate) fn u32(&mut self) -> Result<u32> {
+    fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.array()?))
     }
-    pub(crate) fn u64(&mut self) -> Result<u64> {
+    fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.array()?))
     }
-    pub(crate) fn hash(&mut self) -> Result<Hash> {
+    fn hash(&mut self) -> Result<Hash> {
         self.array()
     }
-    pub(crate) fn id(&mut self) -> Result<Uuid> {
+    fn id(&mut self) -> Result<Uuid> {
         Ok(Uuid::from_bytes(self.array()?))
     }
     fn bool(&mut self) -> Result<bool> {
@@ -163,60 +231,79 @@ impl<'a> Dec<'a> {
             v => Err(corrupt(format!("{v} is no boolean or option marker"))),
         }
     }
-    fn bytes(&mut self) -> Result<Vec<u8>> {
+    /// A byte string, borrowed from the input.
+    fn slice(&mut self) -> Result<&'a [u8]> {
         let n = self.u64()?;
         let n = usize::try_from(n).map_err(|_| corrupt("a length is out of range"))?;
-        Ok(self.raw(n)?.to_vec())
+        self.raw(n)
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let b = self.slice()?;
+        self.take((b.len() + BLOCK) as u64)?;
+        Ok(b.to_vec())
+    }
+    /// A string, borrowed from the input.
+    fn str(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.slice()?).map_err(|_| corrupt("a string is not UTF-8"))
     }
     fn string(&mut self) -> Result<String> {
-        String::from_utf8(self.bytes()?).map_err(|_| corrupt("a string is not UTF-8"))
+        let s = self.str()?;
+        self.take((s.len() + BLOCK) as u64)?;
+        Ok(s.to_owned())
     }
     fn option<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
         self.bool()?.then(|| f(self)).transpose()
     }
-    /// A list whose every entry takes at least one byte.
-    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+    /// The length of a list or map whose every entry takes at least one byte.
+    fn count(&mut self) -> Result<usize> {
         let n = self.u64()?;
-        if n > MAX_ITEMS || n > self.0.len() as u64 {
+        if n > MAX_ITEMS || n > self.rest.len() as u64 {
             return Err(corrupt("a list is longer than its encoding allows"));
         }
+        Ok(n as usize)
+    }
+    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.count()?;
         let mut out = Vec::new();
         for _ in 0..n {
+            if out.len() == out.capacity() {
+                let room = (2 * out.len()).clamp(n.min(4), n);
+                self.take((room * size_of::<T>() + BLOCK) as u64)?;
+                out.reserve_exact(room - out.len());
+            }
             out.push(f(self)?);
         }
         Ok(out)
     }
-    /// A list whose keys strictly increase, the canonical form of a map or a set.
-    fn sorted<K: Ord, T>(
+    /// A map, whose canonical form has strictly increasing keys.
+    fn map<K: Ord, V>(
         &mut self,
-        f: impl FnMut(&mut Self) -> Result<T>,
-        key: impl Fn(&T) -> &K,
-    ) -> Result<Vec<T>> {
-        let out = self.list(f)?;
-        if out.windows(2).any(|w| key(&w[0]) >= key(&w[1])) {
-            return Err(corrupt("a map is not sorted by key or repeats one"));
+        key: impl Fn(&mut Self) -> Result<K>,
+        value: impl Fn(&mut Self) -> Result<V>,
+    ) -> Result<BTreeMap<K, V>> {
+        let n = self.count()?;
+        let mut out = BTreeMap::new();
+        for i in 0..n {
+            let k = key(self)?;
+            if out.last_key_value().is_some_and(|(last, _)| *last >= k) {
+                return Err(corrupt("a map is not sorted by key or repeats one"));
+            }
+            let v = value(self)?;
+            self.take(map_memory::<K, V>(i + 1) - map_memory::<K, V>(i))?;
+            out.insert(k, v);
         }
         Ok(out)
     }
-    pub(crate) fn end(self) -> Result<()> {
-        if self.0.is_empty() {
+    fn end(&self) -> Result<()> {
+        if self.rest.is_empty() {
             Ok(())
         } else {
             Err(corrupt(format!(
                 "{} bytes follow the encoding",
-                self.0.len()
+                self.rest.len()
             )))
         }
     }
-}
-
-fn sorted_map<T>(
-    d: &mut Dec,
-    value: impl Fn(&mut Dec) -> Result<T>,
-) -> Result<BTreeMap<String, T>> {
-    Ok(d.sorted(|d| Ok((d.string()?, value(d)?)), |e| &e.0)?
-        .into_iter()
-        .collect())
 }
 
 // ------------------------------------------------------------ identities ------
@@ -264,12 +351,7 @@ impl IdentityMap {
 
     /// The map after a main-only promotion at `fork_pos` gave main the identity `new_id`.
     pub fn promoted(&self, new_id: Uuid, main_seq: u64, fork_pos: u64) -> Result<IdentityMap> {
-        let [main] = self.members.as_slice() else {
-            return Err(Error::Unsupported(
-                "promoting an ordered family with branches".into(),
-            ));
-        };
-        let mut main = main.clone();
+        let mut main = self.main_alone()?.clone();
         main.former.push(FormerIdentity {
             id: main.id,
             end: main_seq,
@@ -284,6 +366,51 @@ impl IdentityMap {
         Ok(map)
     }
 
+    /// Whether this map is what [`promoted`](Self::promoted) makes of `before`, compared
+    /// without building another one.
+    fn is_promoted_from(
+        &self,
+        before: &IdentityMap,
+        new_id: Uuid,
+        main_seq: u64,
+        fork_pos: u64,
+    ) -> Result<bool> {
+        let (main, old) = (self.main_alone()?, before.main_alone()?);
+        let fork = FormerIdentity {
+            id: old.id,
+            end: main_seq,
+            end_stream_pos: fork_pos,
+        };
+        Ok(main.ordinal == old.ordinal
+            && main.id == new_id
+            && main.former.split_last() == Some((&fork, old.former.as_slice()))
+            && self.predecessor == before.digest()?)
+    }
+
+    /// Main, in a family without branches.
+    fn main_alone(&self) -> Result<&MemberIdentity> {
+        match self.members.as_slice() {
+            [main] => Ok(main),
+            _ => Err(Error::Unsupported(
+                "promoting an ordered family with branches".into(),
+            )),
+        }
+    }
+
+    /// A bound on the memory of a copy of this map together with [`Self::check_memory`].
+    fn memory(&self) -> u64 {
+        let former: usize = self.members.iter().map(|m| m.former.len()).sum();
+        (self.members.len() * (size_of::<MemberIdentity>() + BLOCK)
+            + former * size_of::<FormerIdentity>()) as u64
+            + self.check_memory()
+    }
+
+    /// A bound on the memory that a check of this map, and so its digest, takes while it
+    /// runs.
+    fn check_memory(&self) -> u64 {
+        map_memory::<Uuid, ()>(self.members.iter().map(|m| 1 + m.former.len()).sum())
+    }
+
     /// The public ID of main.
     pub fn dataset_id(&self) -> Uuid {
         self.members[0].id
@@ -292,13 +419,9 @@ impl IdentityMap {
     /// The SHA-256 of the canonical map.
     pub fn digest(&self) -> Result<Hash> {
         self.check()?;
-        let mut e = Enc::default();
+        let mut e = Enc(Sha256::new().chain_update(IDENTITY_DOMAIN));
         self.encode(&mut e);
-        Ok(Sha256::new()
-            .chain_update(IDENTITY_DOMAIN)
-            .chain_update(&e.0)
-            .finalize()
-            .into())
+        Ok(e.0.finalize().into())
     }
 
     fn check(&self) -> Result<()> {
@@ -336,7 +459,7 @@ impl IdentityMap {
         Ok(())
     }
 
-    fn encode(&self, e: &mut Enc) {
+    fn encode<S: MetaSink>(&self, e: &mut Enc<S>) {
         e.raw(&self.predecessor);
         e.u64(self.members.len() as u64);
         for m in &self.members {
@@ -368,6 +491,7 @@ impl IdentityMap {
                 })
             })?,
         };
+        d.take(map.check_memory())?;
         map.check()?;
         Ok(map)
     }
@@ -563,7 +687,7 @@ pub enum EventV2 {
     TermStart(TermStart),
 }
 
-fn encode_branch_commit(e: &mut Enc, c: BranchCommit) {
+fn encode_branch_commit<S: MetaSink>(e: &mut Enc<S>, c: BranchCommit) {
     e.id(c.branch_id);
     e.u64(c.seq);
 }
@@ -573,15 +697,6 @@ fn decode_branch_commit(d: &mut Dec) -> Result<BranchCommit> {
         branch_id: d.id()?,
         seq: d.u64()?,
     })
-}
-
-/// The bytes that the format 1 record hash covers for a commit's metadata, in its order.
-struct MetaBytes(Vec<u8>);
-
-impl super::MetaSink for MetaBytes {
-    fn put(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
-    }
 }
 
 impl EventV2 {
@@ -620,21 +735,46 @@ impl EventV2 {
 
     /// The canonical payload.
     pub fn payload(&self) -> Result<Vec<u8>> {
+        let mut e = Enc::with_capacity(self.payload_len()?);
+        self.encode(&mut e)?;
+        Ok(e.0)
+    }
+
+    /// The SHA-256 of the canonical payload, computed without building it.
+    pub fn payload_digest(&self) -> Result<[u8; 32]> {
+        self.payload_len()?;
+        let mut e = Enc(Sha256::new());
+        self.encode(&mut e)?;
+        Ok(e.0.finalize().into())
+    }
+
+    /// Check the event, and return the length of its payload when that is within the limit.
+    fn payload_len(&self) -> Result<usize> {
         self.check()?;
-        let mut e = Enc::default();
+        let mut e = Enc(Count(0));
+        self.encode(&mut e)?;
+        let Count(len) = e.0;
+        if len > MAX_PAYLOAD {
+            return Err(Error::Invalid(format!(
+                "a replication event of {len} bytes exceeds the limit of {MAX_PAYLOAD}"
+            )));
+        }
+        Ok(len)
+    }
+
+    /// Encode the canonical payload of a checked event.
+    fn encode<S: MetaSink>(&self, e: &mut Enc<S>) -> Result<()> {
         match self {
             Self::DataCommit(c) => {
                 e.id(c.branch_id);
                 e.u64(c.commit.seq - 1);
-                let mut meta = MetaBytes(Vec::new());
                 hash_commit_meta(
-                    &mut meta,
+                    &mut e.0,
                     &c.commit,
                     c.next_bnode,
                     c.message.as_deref(),
                     c.digest,
                 );
-                e.raw(&meta.0);
                 e.u8(u8::from(c.commit.default_graph));
                 e.option(c.merged_from.as_ref(), |e, m| {
                     e.bytes(m.branch.as_bytes());
@@ -704,32 +844,30 @@ impl EventV2 {
                 e.u64(t.fork_pos);
                 e.raw(&t.fork_hash);
                 e.raw(&t.decision);
-                t.identities.encode(&mut e);
+                t.identities.encode(e);
                 e.raw(&t.identities.digest()?);
             }
         }
-        if e.0.len() > MAX_PAYLOAD {
-            return Err(Error::Invalid(format!(
-                "a replication event of {} bytes exceeds the limit of {MAX_PAYLOAD}",
-                e.0.len()
-            )));
-        }
-        Ok(e.0)
+        Ok(())
     }
 
     /// Decode the canonical payload of an event with `tag`.
     pub fn from_payload(tag: u8, bytes: &[u8]) -> Result<EventV2> {
-        if bytes.len() > MAX_PAYLOAD {
+        Self::decode(tag, &mut Dec::new(bytes, &unlimited))
+    }
+
+    /// Decode the payload that is all of `d`.
+    fn decode(tag: u8, d: &mut Dec) -> Result<EventV2> {
+        if d.rest.len() > MAX_PAYLOAD {
             return Err(corrupt("the payload exceeds its limit"));
         }
-        let mut d = Dec(bytes);
         let event = match tag {
-            1 => Self::DataCommit(decode_data(&mut d)?),
+            1 => Self::DataCommit(decode_data(d)?),
             2 => Self::SettingsUpdate(SettingsUpdate {
                 previous_tag: d.string()?,
                 tag: d.string()?,
-                files: sorted_map(&mut d, |d| d.option(|d| d.bytes()))?,
-                prefixes: sorted_map(&mut d, |d| d.option(|d| d.string()))?,
+                files: d.map(Dec::string, |d| d.option(Dec::bytes))?,
+                prefixes: d.map(Dec::string, |d| d.option(Dec::string))?,
                 managed: d.option(Dec::hash)?,
                 evidence: d.option(Dec::hash)?,
             }),
@@ -746,7 +884,7 @@ impl EventV2 {
                 },
                 fork: d.option(decode_branch_commit)?,
                 upstream: d.option(decode_branch_commit)?,
-                policy: d.option(|d| sorted_map(d, |d| d.bytes()))?,
+                policy: d.option(|d| d.map(Dec::string, Dec::bytes))?,
             }),
             4 => Self::ControlOnly(ControlOnly {
                 control_seq: d.u64()?,
@@ -767,7 +905,7 @@ impl EventV2 {
                     fork_pos: d.u64()?,
                     fork_hash: d.hash()?,
                     decision: d.hash()?,
-                    identities: IdentityMap::decode(&mut d)?,
+                    identities: IdentityMap::decode(d)?,
                 };
                 if d.hash()? != t.identities.digest()? {
                     return Err(corrupt("a term start's identity digest does not match"));
@@ -866,7 +1004,11 @@ fn decode_data(d: &mut Dec) -> Result<DataCommit> {
         return Err(corrupt(format!("unknown commit flags {flags:#x}")));
     }
     let next_bnode = d.u64()?;
-    let message = d.option(Dec::string)?.map(Arc::from);
+    let message = d.option(|d| {
+        let text = d.str()?;
+        d.take((text.len() + 2 * BLOCK) as u64)?;
+        Ok(Arc::from(text))
+    })?;
     let digest = d.option(Dec::hash)?;
     let default_graph = d.bool()?;
     Ok(DataCommit {
@@ -897,9 +1039,7 @@ fn decode_data(d: &mut Dec) -> Result<DataCommit> {
                 flags: d.u8()?,
             })
         })?,
-        bnode_map: d
-            .option(|d| d.sorted(|d| Ok((d.u64()?, d.u64()?)), |e| &e.0))?
-            .map(|v| v.into_iter().collect()),
+        bnode_map: d.option(|d| d.map(Dec::u64, Dec::u64))?,
         configuration: d.option(|d| {
             Ok(ConfigurationRef {
                 kind: ConfigurationKind::from_code(d.u8()?)?,
@@ -943,7 +1083,7 @@ impl RecordHeader {
     }
 
     /// The header with `hash` where a record has its parent and a cut has itself.
-    fn encode(&self, e: &mut Enc, hash: &Hash) {
+    fn encode<S: MetaSink>(&self, e: &mut Enc<S>, hash: &Hash) {
         e.u32(RECORD_FORMAT_V2);
         e.id(self.stream_id);
         e.id(self.dataset_id);
@@ -973,15 +1113,11 @@ impl RecordHeader {
     /// The record hash of an event whose payload has `digest`. A writer that has already
     /// digested the payload needs nothing else to fix the record's place in the stream.
     pub(crate) fn record_hash(&self, tag: u8, digest: &Hash) -> Hash {
-        let mut e = Enc::default();
+        let mut e = Enc(Sha256::new().chain_update(RECORD_DOMAIN));
         self.encode(&mut e, &self.parent_record_hash);
         e.u8(tag);
         e.raw(digest);
-        Sha256::new()
-            .chain_update(RECORD_DOMAIN)
-            .chain_update(&e.0)
-            .finalize()
-            .into()
+        e.0.finalize().into()
     }
 }
 
@@ -990,11 +1126,6 @@ fn unknown_format(found: u64) -> Error {
         "replication-record format {found}; Sparkles {} reads formats 1 and {RECORD_FORMAT_V2}",
         crate::formats::SPARKLES_VERSION
     ))
-}
-
-/// The SHA-256 of a canonical payload.
-pub(crate) fn payload_digest(payload: &[u8]) -> Hash {
-    Sha256::digest(payload).into()
 }
 
 /// How the quads of a data commit reach the follower.
@@ -1020,7 +1151,7 @@ pub struct EnvelopeV2 {
 impl EnvelopeV2 {
     /// Build a record and compute its hash.
     pub fn new(header: RecordHeader, event: EventV2, body: Body) -> Result<EnvelopeV2> {
-        let record_hash = header.record_hash(event.tag(), &payload_digest(&event.payload()?));
+        let record_hash = header.record_hash(event.tag(), &event.payload_digest()?);
         let env = EnvelopeV2 {
             header,
             event,
@@ -1034,10 +1165,9 @@ impl EnvelopeV2 {
     /// Check the record against its own hash and its body against the digest it binds.
     pub fn verify(&self) -> Result<()> {
         self.header.check()?;
-        let payload = self.event.payload()?;
         let expected = self
             .header
-            .record_hash(self.event.tag(), &payload_digest(&payload));
+            .record_hash(self.event.tag(), &self.event.payload_digest()?);
         if expected != self.record_hash {
             return Err(Error::Diverged(format!(
                 "recordHash mismatch at streamPos {} (expected {}, got {})",
@@ -1101,38 +1231,35 @@ impl EnvelopeV2 {
             )));
         }
         self.verify()?;
-        let mut e = Enc::default();
+        let len = self.event.payload_len()?;
+        let mut e = Enc::with_capacity(EVENT_FIXED + len);
         self.header.encode(&mut e, &self.header.parent_record_hash);
         e.u8(self.event.tag());
-        e.bytes(&self.event.payload()?);
+        e.u64(len as u64);
+        self.event.encode(&mut e)?;
         e.raw(&self.record_hash);
         Ok(e.0)
     }
 
-    /// An estimate of the memory that a decoded journal event holds, from the length of its
-    /// frame and the entries of its maps.
-    pub(crate) fn event_memory(&self, frame: u64) -> u64 {
-        const ENTRY: u64 = 128;
-        let entries = match &self.event {
-            EventV2::DataCommit(c) => c.bnode_map.as_ref().map_or(0, BTreeMap::len),
-            EventV2::SettingsUpdate(s) => s.files.len() + s.prefixes.len(),
-            EventV2::BranchLifecycle(b) => b.policy.as_ref().map_or(0, BTreeMap::len),
-            EventV2::ControlOnly(_) => 0,
-            EventV2::TermStart(t) => t
-                .identities
-                .members
-                .iter()
-                .map(|m| 1 + m.former.len())
-                .sum(),
-        };
-        size_of::<EnvelopeV2>() as u64 + frame + ENTRY * entries as u64
+    /// A bound on the memory that [`StreamCut::advance`] takes for this record, besides what
+    /// the cut accounts for in [`StreamCut::memory`].
+    pub(crate) fn advance_memory(&self) -> u64 {
+        match &self.event {
+            EventV2::TermStart(t) => t.identities.memory() + map_memory::<Uuid, u64>(1),
+            EventV2::SettingsUpdate(s) => (s.tag.len() + BLOCK) as u64,
+            _ => 0,
+        }
     }
 
-    pub(crate) fn decode_event(bytes: &[u8]) -> Result<EnvelopeV2> {
-        let mut d = Dec(bytes);
+    /// Decode a journal event, and return a bound on the memory that it holds beside its own
+    /// size. `admit` sees that memory grow before each allocation. The payload is read in
+    /// place, so nothing else is held.
+    pub(crate) fn decode_event(bytes: &[u8], admit: Admit) -> Result<(EnvelopeV2, u64)> {
+        let mut d = Dec::new(bytes, admit);
         let header = RecordHeader::decode(&mut d)?;
         let tag = d.u8()?;
-        let event = EventV2::from_payload(tag, &d.bytes()?)?;
+        let mut payload = Dec::new(d.slice()?, admit);
+        let event = EventV2::decode(tag, &mut payload)?;
         let record_hash = d.hash()?;
         d.end()?;
         let env = EnvelopeV2 {
@@ -1142,7 +1269,7 @@ impl EnvelopeV2 {
             record_hash,
         };
         env.verify()?;
-        Ok(env)
+        Ok((env, payload.taken))
     }
 }
 
@@ -1281,6 +1408,23 @@ impl StreamCut {
     /// the record itself, its position, parent, identities and term, and the head it moves.
     /// It is a pure function, so a page is checked whole before anything changes.
     pub fn follow(&self, env: &EnvelopeV2) -> Result<StreamCut> {
+        let mut next = self.clone();
+        next.advance(env)?;
+        Ok(next)
+    }
+
+    /// A bound on the memory of a copy of this cut together with what a check of it takes
+    /// while it runs.
+    pub(crate) fn memory(&self) -> u64 {
+        size_of::<StreamCut>() as u64
+            + map_memory::<Uuid, u64>(self.heads.len())
+            + self.settings_tag.as_ref().map_or(0, |t| t.len() + BLOCK) as u64
+            + self.term.as_ref().map_or(0, |t| t.identities.memory())
+    }
+
+    /// Become the cut after `env`, as [`follow`](Self::follow) returns it, without a copy of
+    /// this one. A cut that refused a record is not used again.
+    pub(crate) fn advance(&mut self, env: &EnvelopeV2) -> Result<()> {
         self.check()?;
         env.verify()?;
         let h = &env.header;
@@ -1303,10 +1447,6 @@ impl StreamCut {
                 h.stream_pos
             )));
         }
-        let mut next = self.clone();
-        next.stream_pos = h.stream_pos;
-        next.record_hash = env.record_hash;
-        next.anchor = AnchorKind::Chain;
         if let EventV2::TermStart(t) = &env.event {
             let head = self.heads[&self.dataset_id];
             if self.heads.len() != 1 || t.identities.members.len() != 1 {
@@ -1317,10 +1457,12 @@ impl StreamCut {
             // The whole new map follows from the map before it, so no earlier identity or
             // fork can be rewritten under a valid predecessor digest.
             if t.previous_dataset_id != self.dataset_id
-                || t.identities
-                    != self
-                        .identities()?
-                        .promoted(h.dataset_id, head, self.stream_pos)?
+                || !t.identities.is_promoted_from(
+                    self.identities()?.as_ref(),
+                    h.dataset_id,
+                    head,
+                    self.stream_pos,
+                )?
             {
                 return Err(Error::Diverged(format!(
                     "the term start at streamPos {} replaces another history",
@@ -1338,18 +1480,18 @@ impl StreamCut {
                     h.stream_pos
                 )));
             }
-            next.dataset_id = h.dataset_id;
-            next.lineage = h.lineage;
-            next.cluster_incarnation = h.cluster_incarnation;
-            next.fencing_epoch = h.fencing_epoch;
-            next.marker_pos = h.stream_pos;
-            next.heads = BTreeMap::from([(h.dataset_id, head)]);
-            next.term = Some(TermEvidence {
+            self.dataset_id = h.dataset_id;
+            self.lineage = h.lineage;
+            self.cluster_incarnation = h.cluster_incarnation;
+            self.fencing_epoch = h.fencing_epoch;
+            self.marker_pos = h.stream_pos;
+            self.heads = BTreeMap::from([(h.dataset_id, head)]);
+            self.term = Some(TermEvidence {
                 decision: t.decision,
                 identities: t.identities.clone(),
             });
-            next.check()?;
-            return Ok(next);
+            self.place(h.stream_pos, env.record_hash);
+            return self.check();
         }
         if (
             h.dataset_id,
@@ -1368,7 +1510,7 @@ impl StreamCut {
             )));
         }
         match &env.event {
-            EventV2::DataCommit(c) => next.move_head(h.stream_pos, c.branch_id, c.commit.seq)?,
+            EventV2::DataCommit(c) => self.move_head(h.stream_pos, c.branch_id, c.commit.seq)?,
             EventV2::SettingsUpdate(s) => {
                 if self.settings_tag.as_deref().unwrap_or("") != s.previous_tag {
                     return Err(Error::Diverged(format!(
@@ -1376,7 +1518,7 @@ impl StreamCut {
                         h.stream_pos
                     )));
                 }
-                next.settings_tag = Some(s.tag.clone());
+                self.settings_tag = Some(s.tag.clone());
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -1385,15 +1527,22 @@ impl StreamCut {
                 )));
             }
         }
-        next.check()?;
-        Ok(next)
+        self.place(h.stream_pos, env.record_hash);
+        self.check()
+    }
+
+    /// Take the position and hash of the record that this cut just followed.
+    fn place(&mut self, pos: u64, hash: Hash) {
+        self.stream_pos = pos;
+        self.record_hash = hash;
+        self.anchor = AnchorKind::Chain;
     }
 
     /// The identities at this cut. Without a term start they are main's alone, which the
     /// lineage must confirm.
-    fn identities(&self) -> Result<IdentityMap> {
+    fn identities(&self) -> Result<Cow<'_, IdentityMap>> {
         if let Some(t) = &self.term {
-            return Ok(t.identities.clone());
+            return Ok(Cow::Borrowed(&t.identities));
         }
         let first = IdentityMap::genesis(self.dataset_id);
         if first.digest()? != self.lineage {
@@ -1401,7 +1550,7 @@ impl StreamCut {
                 "a term start after a cut that does not hold its own identities".into(),
             ));
         }
-        Ok(first)
+        Ok(Cow::Owned(first))
     }
 
     /// Move the head of `branch_id` to `seq`, the commit at position `at`.
@@ -1451,9 +1600,7 @@ impl StreamCut {
             )));
         }
         self.move_head(h.stream_pos, branch_id, seq)?;
-        self.stream_pos = h.stream_pos;
-        self.record_hash = stamp.record_hash;
-        self.anchor = AnchorKind::Chain;
+        self.place(h.stream_pos, stamp.record_hash);
         Ok(())
     }
 
@@ -1461,7 +1608,7 @@ impl StreamCut {
     pub fn follow_page(&self, page: &[EnvelopeV2]) -> Result<StreamCut> {
         let mut cut = self.clone();
         for env in page {
-            cut = cut.follow(env)?;
+            cut.advance(env)?;
         }
         Ok(cut)
     }
@@ -1470,7 +1617,7 @@ impl StreamCut {
     /// parent, then the fields of a checkpoint.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.check()?;
-        let mut e = Enc::default();
+        let mut e = Enc(Vec::new());
         RecordHeader {
             stream_id: self.stream_id,
             dataset_id: self.dataset_id,
@@ -1498,7 +1645,13 @@ impl StreamCut {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<StreamCut> {
-        let mut d = Dec(bytes);
+        Self::decode_within(bytes, &unlimited).map(|(cut, _)| cut)
+    }
+
+    /// [`decode`](Self::decode) with the memory of the cut beside its own size, which
+    /// `admit` sees grow before each allocation.
+    pub(crate) fn decode_within(bytes: &[u8], admit: Admit) -> Result<(StreamCut, u64)> {
+        let mut d = Dec::new(bytes, admit);
         let h = RecordHeader::decode(&mut d)?;
         let cut = StreamCut {
             stream_id: h.stream_id,
@@ -1516,10 +1669,7 @@ impl StreamCut {
                     .find(|a| a.code() == code)
                     .ok_or_else(|| corrupt(format!("unknown anchor kind {code}")))?
             },
-            heads: d
-                .sorted(|d| Ok((d.id()?, d.u64()?)), |e| &e.0)?
-                .into_iter()
-                .collect(),
+            heads: d.map(Dec::id, Dec::u64)?,
             control_seq: d.u64()?,
             settings_tag: d.option(Dec::string)?,
             term: d.option(|d| {
@@ -1531,7 +1681,7 @@ impl StreamCut {
         };
         d.end()?;
         cut.check()?;
-        Ok(cut)
+        Ok((cut, d.taken))
     }
 }
 

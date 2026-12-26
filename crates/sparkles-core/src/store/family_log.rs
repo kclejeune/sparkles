@@ -19,7 +19,7 @@
 use crate::access::Preparation;
 use crate::budgeted::Control;
 use crate::error::{Error, Result};
-use crate::replication::v2::{EnvelopeV2, RecordHeader, RecordStamp, StreamCut};
+use crate::replication::v2::{EnvelopeV2, MAX_EVENT, RecordHeader, RecordStamp, StreamCut};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -45,8 +45,14 @@ const EVENT: u8 = 1;
 /// The largest frame body, version and kind included.
 const MAX_BODY: usize = 64 << 20;
 
-/// The largest frame. An append writes one, so no more bytes than this can be torn.
-const MAX_FRAME: u64 = MAX_BODY as u64 + 8;
+/// The bytes of a frame besides its payload: the length, version, kind and checksum.
+const FRAME_FIXED: usize = 10;
+
+/// The largest frame of an event. An append writes one, so no more bytes than this can be
+/// torn. A checkpoint may be larger, and only the atomic installation writes one.
+const MAX_APPEND: u64 = (MAX_EVENT + FRAME_FIXED) as u64;
+
+const _: () = assert!(MAX_EVENT + 2 <= MAX_BODY);
 
 /// The largest journal, for its writer and its reader. Rotation keeps it far below.
 const MAX_LOG: u64 = 1 << 30;
@@ -378,7 +384,8 @@ const POLL: usize = 1 << 12;
 /// follower at the same cut would refuse are corruption, and nothing is repaired. An
 /// event that this release does not apply is unsupported.
 ///
-/// `control` cancels the merge, which holds a few words for each source beside the records.
+/// `control` cancels the merge and admits what it holds beside the sources: a few words for
+/// each source, one cut, and the identities and settings tag of the record being applied.
 pub fn recover(
     cut: &StreamCut,
     sources: &[Vec<Found>],
@@ -403,7 +410,8 @@ pub(crate) fn recover_with<C: Control>(
         }
         Ok::<_, Error>(())
     };
-    control.check((2 * size_of_val(sources)) as u64)?;
+    let held = 2 * size_of_val(sources) as u64;
+    control.check(held + cut.memory())?;
     cut.check()?;
     for s in sources {
         for w in s.windows(2) {
@@ -436,7 +444,10 @@ pub(crate) fn recover_with<C: Control>(
                 seq,
                 payload_digest,
             } => next.follow_stamp(stamp, *branch_id, *seq, payload_digest),
-            Found::Event(e) => next.follow(e).map(|cut| next = cut),
+            Found::Event(e) => {
+                control.check(held + next.memory() + e.advance_memory())?;
+                next.advance(e)
+            }
         };
         followed.map_err(|e| match e {
             Error::Unsupported(_) => e,
@@ -504,7 +515,7 @@ fn frame(kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
             "a family event of {len} bytes exceeds the limit of {MAX_BODY}"
         )));
     }
-    let mut out = Vec::with_capacity(len + 8);
+    let mut out = Vec::with_capacity(payload.len() + FRAME_FIXED);
     out.extend_from_slice(&(len as u32).to_le_bytes());
     out.extend_from_slice(&[FRAME_VERSION, kind]);
     out.extend_from_slice(payload);
@@ -562,6 +573,10 @@ impl End {
     }
 }
 
+/// The memory of a decoded event besides what its fields point to, with the counts of its
+/// [`Arc`] and the allocator's own part.
+const EVENT_SIZE: u64 = size_of::<EnvelopeV2>() as u64 + 32;
+
 /// How many bytes are read between two checks for cancellation.
 const CHUNK: u64 = 1 << 20;
 
@@ -573,7 +588,9 @@ fn fill<C: Control>(
     control: &C,
     held: u64,
 ) -> Result<()> {
-    control.check(held + buf.len() as u64 + n)?;
+    let (need, have) = (buf.len() as u64 + n, buf.capacity() as u64);
+    // a buffer that grows may be copied, so both exist for a moment
+    control.check(held + have + if need > have { need } else { 0 })?;
     buf.try_reserve_exact(n as usize)
         .map_err(|_| Error::Invalid("cannot allocate a family journal frame".into()))?;
     let mut left = n;
@@ -591,11 +608,11 @@ fn fill<C: Control>(
 /// Decode a journal of `file_len` bytes frame by frame, holding one frame besides the
 /// events. An append is synchronized before the next one starts, so only the last frame can
 /// be incomplete. A damaged frame with a complete frame of the same stream anywhere after
-/// it, or with more bytes after it than one append writes, is therefore corruption and not
-/// an interrupted append.
+/// it, or at the start of more bytes than one append writes, is therefore corruption and not
+/// an interrupted append. So is a damaged checkpoint, which no append writes.
 ///
-/// `control` cancels the read, and it admits the frame and an estimate of the decoded
-/// events before they grow. The caller accounts for the image that it keeps.
+/// `control` cancels the read, and it admits the frame and everything decoded so far before
+/// each allocation. The caller accounts for the image that it keeps.
 fn scan<C: Control>(
     r: &mut impl Read,
     file_len: u64,
@@ -608,12 +625,12 @@ fn scan<C: Control>(
             "{file_len} bytes exceed the limit of {MAX_LOG}"
         )));
     }
-    let mut buf = Vec::new();
-    fill(r, &mut buf, file_len.min(HEADER as u64), control, 0)?;
-    if buf.len() < 12 || buf[..8] != MAGIC {
+    let mut head = Vec::new();
+    fill(r, &mut head, file_len.min(HEADER as u64), control, 0)?;
+    if head.len() < 12 || head[..8] != MAGIC {
         return Err(damage("damaged header"));
     }
-    let version = u32::from_le_bytes(buf[8..12].try_into().expect("four bytes"));
+    let version = u32::from_le_bytes(head[8..12].try_into().expect("four bytes"));
     if version != FAMILY_LOG_VERSION {
         return Err(Error::Unsupported(format!(
             "{} has version {version}; Sparkles {} reads version {FAMILY_LOG_VERSION}",
@@ -621,21 +638,22 @@ fn scan<C: Control>(
             crate::formats::SPARKLES_VERSION
         )));
     }
-    if buf.len() < HEADER {
+    if head.len() < HEADER {
         return Err(damage("damaged header"));
     }
-    let stream = Uuid::from_slice(&buf[12..28]).expect("sixteen bytes");
-    if buf[..] != header_bytes(stream) {
+    let stream = Uuid::from_slice(&head[12..28]).expect("sixteen bytes");
+    if head[..] != header_bytes(stream) {
         return Err(damage("damaged header"));
     }
     let mut at = HEADER as u64;
-    let mut held = 0;
+    let mut held = head.capacity() as u64;
     let mut checkpoint: Option<(StreamCut, End)> = None;
     let mut base_len = 0;
     let mut events: Vec<(Arc<EnvelopeV2>, u64)> = Vec::new();
     while at < file_len {
         let left = file_len - at;
-        buf.clear();
+        // a buffer of its own, so a large frame is not held while later ones are decoded
+        let mut buf = Vec::new();
         fill(r, &mut buf, left.min(4), control, held)?;
         let body = buf[..]
             .try_into()
@@ -646,7 +664,10 @@ fn scan<C: Control>(
             fill(r, &mut buf, len + 4, control, held)?;
         }
         let Some(body) = sealed_body(&buf) else {
-            if left > MAX_FRAME {
+            if checkpoint.is_none() {
+                return Err(damage("the checkpoint is damaged"));
+            }
+            if left > MAX_APPEND {
                 return Err(damage("more bytes than one append follow a damaged frame"));
             }
             let rest = left - buf.len() as u64;
@@ -675,24 +696,34 @@ fn scan<C: Control>(
             )));
         }
         let frame_len = body.len() as u64 + 8;
-        // the decoded copy, while the frame is still held
-        control.check(held + 2 * frame_len)?;
+        let holding = held + buf.capacity() as u64;
         match (body[1], &mut checkpoint) {
             (CHECKPOINT, None) => {
-                let cut = StreamCut::decode(&body[2..])?;
+                let admit = |n: u64| control.check(holding + n);
+                let (cut, memory) = StreamCut::decode_within(&body[2..], &admit)?;
                 if cut.stream_id != stream {
                     return Err(damage("the checkpoint belongs to another stream"));
                 }
-                held += 2 * frame_len;
+                held += memory;
                 let end = End::of(&cut);
                 checkpoint = Some((cut, end));
                 base_len = at + frame_len;
             }
             (EVENT, Some((_, end))) => {
-                let event = EnvelopeV2::decode_event(&body[2..])?;
+                let slot = size_of::<(Arc<EnvelopeV2>, u64)>() as u64;
+                if events.len() == events.capacity() {
+                    // the list that grows is held until its items have moved
+                    let room = (2 * events.len()).max(4);
+                    control.check(holding + room as u64 * slot)?;
+                    held += (room - events.len()) as u64 * slot;
+                    events.reserve_exact(room - events.len());
+                }
+                let holding = held + EVENT_SIZE + buf.capacity() as u64;
+                control.check(holding)?;
+                let admit = |n: u64| control.check(holding + n);
+                let (event, memory) = EnvelopeV2::decode_event(&body[2..], &admit)?;
                 *end = end.after(&event).map_err(|e| damage(&e.to_string()))?;
-                held += event.event_memory(frame_len);
-                control.check(held + frame_len)?;
+                held += EVENT_SIZE + memory;
                 events.push((Arc::new(event), at + frame_len));
             }
             _ => return Err(damage("the first frame, and only it, is a checkpoint")),

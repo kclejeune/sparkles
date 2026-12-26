@@ -13,6 +13,7 @@ mod cursor_history_heap;
 #[cfg(feature = "text")]
 mod cursor_text_heap;
 mod evidence_preparation_allocations;
+mod family_journal_memory;
 #[cfg(feature = "geo")]
 mod geo_prepared_heap;
 mod history_cold_preparation;

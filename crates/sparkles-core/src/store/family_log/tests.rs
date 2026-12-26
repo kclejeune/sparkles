@@ -245,14 +245,25 @@ fn positions_do_not_wrap() {
     assert!(FamilySequencer::new(&cut).is_err());
 }
 
-/// Every schedule of three members, one of which commits a batch of two, with a crash after every step and
-/// every choice of the unsynchronized records that reached the disk.
+/// Two members and the journal, whose one event is a settings change.
+#[test]
+fn family_prefix_bfs() {
+    explore_family(true);
+}
+
+#[test]
+fn family_prefix_bfs_of_three_members() {
+    explore_family(false);
+}
+
+/// Every schedule of three sources, one of which commits a batch of two, with a crash after
+/// every step and every choice of the unsynchronized records that reached the disk. The
+/// third source is the `journal` or another member.
 ///
 /// The reference is a plain vector of positions. The model checks that nothing visible is
 /// ever lost, that nothing is invented, and that a hole is reported as damage exactly when
 /// a position after it had been visible.
-#[test]
-fn family_prefix_bfs() {
+fn explore_family(journal: bool) {
     #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
     struct World {
         /// each source's step: 0 idle, 1 claimed and written, 2 synchronized, 3 published
@@ -261,6 +272,8 @@ fn family_prefix_bfs() {
         claims: Vec<usize>,
     }
     const COUNT: [u64; 3] = [2, 1, 1];
+    // The payload does not depend on the position that the event takes.
+    let settings = settings_after(&family(), "a").event;
     let mut seen = std::collections::BTreeSet::new();
     let mut queue = vec![World {
         step: [0; 3],
@@ -274,16 +287,32 @@ fn family_prefix_bfs() {
         // Rebuild the records with the production claim.
         let order = FamilySequencer::new(&family()).unwrap();
         let mut logs: [Vec<Found>; 3] = Default::default();
-        let mut reference = Vec::new();
+        let mut reference: Vec<(usize, Hash)> = Vec::new();
         let mut fences = Vec::new();
         for &s in &w.claims {
+            let is_event = journal && s == 2;
             let batch: Vec<_> = (0..COUNT[s])
-                .map(|i| prepared((s as u8 + 1) * 10 + i as u8))
+                .map(|i| match is_event {
+                    true => Prepared {
+                        tag: settings.tag(),
+                        payload_digest: settings.payload_digest().unwrap(),
+                    },
+                    false => prepared((s as u8 + 1) * 10 + i as u8),
+                })
                 .collect();
             let fence = order.reserve(&batch).unwrap();
             for (p, stamp) in batch.iter().zip(fence.stamps()) {
                 let seq = logs[s].len() as u64 + 1;
-                logs[s].push(found(*p, *stamp, s, seq));
+                logs[s].push(if is_event {
+                    let mut header = family().next_header().unwrap();
+                    header.stream_pos = stamp.stream_pos;
+                    header.parent_record_hash = reference.last().map_or([0; 32], |(_, hash)| *hash);
+                    let event = EnvelopeV2::new(header, settings.clone(), Body::None).unwrap();
+                    assert_eq!(event.stamp(), *stamp);
+                    Found::Event(Arc::new(event))
+                } else {
+                    found(*p, *stamp, s, seq)
+                });
                 reference.push((s, stamp.record_hash));
             }
             fences.push((s, fence));
@@ -634,8 +663,8 @@ fn the_journal_writes_only_what_reads_back() {
     assert!(scan(&mut empty, MAX_LOG + 1, &path, &Unlimited).is_err());
 }
 
-/// The bytes that one append can leave behind are bounded, so a longer tail is damage. It
-/// is refused before any of it is read.
+/// The bytes that one append can leave behind are bounded by the largest event, so a longer
+/// tail is damage. It is refused before any of it is read.
 #[test]
 fn a_tail_longer_than_one_append_is_damage() {
     let dir = tempfile::tempdir().unwrap();
@@ -645,8 +674,37 @@ fn a_tail_longer_than_one_append_is_damage() {
         std::fs::metadata(&path).unwrap().len()
     };
     let file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(len + MAX_FRAME + 1).unwrap();
-    assert!(matches!(read_journal(&path), Err(Error::Corrupt(_))));
+    for tail in [MAX_APPEND + 1, 40 << 20, 64 << 20] {
+        file.set_len(len + tail).unwrap();
+        assert!(matches!(read_journal(&path), Err(Error::Corrupt(_))));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len + tail);
+    }
+    file.set_len(len + MAX_APPEND).unwrap();
+    let image = read_journal(&path).unwrap();
+    assert_eq!((image.valid_len, image.events.len()), (len, 0));
+
+    // The largest event takes exactly that many bytes, and it reads back.
+    let sized = |n: usize| {
+        let EventV2::SettingsUpdate(mut s) = settings_after(&genesis(), "a").event else {
+            unreachable!()
+        };
+        s.files = BTreeMap::from([("queries.json".into(), Some(vec![7; n]))]);
+        EnvelopeV2::new(
+            genesis().next_header().unwrap(),
+            EventV2::SettingsUpdate(s),
+            Body::None,
+        )
+    };
+    let fixed = sized(0).unwrap().event.payload().unwrap().len();
+    let most = sized(crate::replication::v2::MAX_PAYLOAD - fixed).unwrap();
+    FamilyLog::install(&path, &genesis(), [&most]).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len + MAX_APPEND);
+    assert!(*read_journal(&path).unwrap().events[0].0 == most);
+
+    // An installation is atomic, so a damaged checkpoint is never an interrupted append.
+    let whole = std::fs::read(&path).unwrap();
+    let torn = parse_journal(&whole[..len as usize - 1], &path);
+    assert!(matches!(torn, Err(Error::Corrupt(_))));
 }
 
 /// Recovery stops when it is cancelled, and a read admits its memory before it takes it.

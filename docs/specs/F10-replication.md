@@ -3334,15 +3334,17 @@ is ever committed by two independent writes.
 
 An open merges the stamped transactions and the journal by position after the last pinned
 checkpoint. Each record must pass the checks of a follower at that position, so a term start
-that does not advance the term is refused here as well. The open keeps the longest prefix without a hole, removes the rest of each file and synchronizes the
-removals before it allocates a new position.
+that does not advance the term is refused here as well. The open keeps the longest prefix
+without a hole, removes the rest of each file and synchronizes the removals before it
+allocates a new position.
 
 Only bytes that no sync covered can disappear in a crash. A hole is therefore legitimate
 only when no evidence shows that its position was durable. A published catalog entry, an
 applied cut, a selected base and a record written after a completed fence are such
 evidence. A hole at or below a proven position, two records at one position before or after
 the hole, and a record that does not follow its parent are corruption, and the open refuses
-them without a repair. The merge can be cancelled.
+them without a repair. The merge can be cancelled. It works on one cut in place, and it
+admits the memory of that cut and of each event's identities before it takes it.
 
 #### Format 2 records
 
@@ -3414,15 +3416,18 @@ tag and the evidence of the last term.
 |---|---|---|
 | `dataset.json` | Reader 22 | An ordered root also has the marker `familyOrdering: 1`, because a reader level alone enables nothing. |
 | `wal.log` | 4 | A version 3 transaction with two more records before the commit record. The first has tag 6, `streamPos`, `fencingEpoch` and `clusterIncarnation`. The second has tag 7 and the record hash. Commit flag `0x10` keeps the default-graph hint, and flags `0x60` hold the kind of the configuration reference. Tags 8 and 9 are reserved for a signature and a derived-tier reference and must be absent. The two records add 66 bytes to each transaction. |
-| `family.log` | 1 | A 32-byte header with the magic `89 53 50 4b 46 41 4d 0a`, the version, the stream ID and a checksum. Each frame is a `u32` body length, a frame version, a kind, a payload and a CRC-32 over all of them. The first frame is a checkpoint and the others are format 2 events. A body is at most 64 MiB. |
+| `family.log` | 1 | A 32-byte header with the magic `89 53 50 4b 46 41 4d 0a`, the version, the stream ID and a checksum. Each frame is a `u32` body length, a frame version, a kind, a payload and a CRC-32 over all of them. The first frame is a checkpoint and the others are format 2 events. A checkpoint's body is at most 64 MiB, and an event's frame is at most 32 MiB and 183 bytes. |
 | `gen-*/commit.json` | 3 | The family base: the stream, the originating IDs, the lineage, the position and hash, the anchor kind and the last term. |
 | `replication.json` | 3 | The ordered cursor and lineage beside the existing role, holds and intents. |
 
 An append to `family.log` is synchronized before the next one starts, so only its last frame
-can be torn. A damaged frame before a complete one is corruption, and so is a damaged frame
-with more bytes after it than one append writes. The file is at most 1 GiB, which the writer
-enforces when it installs the file and when it appends. A data commit is never journaled. A
-reader decodes one frame at a time within a memory limit, and it can be cancelled.
+can be torn. A damaged frame before a complete one is corruption. So is a damaged frame when
+it and the bytes after it are longer than the largest event frame, because no single append
+leaves such a tail. An installation replaces the file atomically, so a damaged checkpoint is
+corruption as well. The file is at most 1 GiB, which the writer enforces when it installs the
+file and when it appends. A data commit is never journaled. A reader holds one frame at a
+time and decodes it in place. It admits every allocation against its memory limit before it
+makes it, and it can be cancelled.
 
 Ordering is enabled by an explicit operation on a quiescent primary, and it cannot be
 undone. A legacy chain must be verified up to its head first, and its last hash becomes the
@@ -3482,8 +3487,8 @@ followed files.
 
 The format 2 codec, the page validation, the family sequencer, the `family.log` reader and
 writer, the version 4 transaction codec, the order's recovery and the file placements exist
-as library parts with tests. An exhaustive model covers two members and one journal event
-through every schedule and crash. A simulation runs 32 seeds over three real stores that
+as library parts with tests. An exhaustive model covers two members and one journal event, and
+then three members, through every schedule and crash. A simulation runs 32 seeds over three real stores that
 exchange format 1 records and mirrors them as format 2 records.
 
 No store selects the ordered formats. This release refuses reader 22 and `wal.log` version 4

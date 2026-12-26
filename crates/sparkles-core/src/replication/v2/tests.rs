@@ -1,6 +1,10 @@
 use super::*;
 use oxrdf::{GraphName, Literal, NamedNode};
 
+fn payload_digest(payload: &[u8]) -> Hash {
+    Sha256::digest(payload).into()
+}
+
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
@@ -193,6 +197,7 @@ fn v2_golden_events() {
     for ((env, payload), hash) in envs.iter().zip(payloads).zip(hashes) {
         let bytes = env.event.payload().unwrap();
         assert_eq!(hex_encode(&payload_digest(&bytes)), payload);
+        assert_eq!(env.event.payload_digest().unwrap(), payload_digest(&bytes));
         assert_eq!(hex_encode(&env.record_hash), hash);
         assert_eq!(
             EventV2::from_payload(env.event.tag(), &bytes).unwrap(),
@@ -200,7 +205,9 @@ fn v2_golden_events() {
         );
         if env.body == Body::None {
             let event = env.encode_event().unwrap();
-            assert_eq!(&EnvelopeV2::decode_event(&event).unwrap(), env);
+            assert_eq!(event.len(), EVENT_FIXED + bytes.len());
+            let (read, _) = EnvelopeV2::decode_event(&event, &unlimited).unwrap();
+            assert_eq!(&read, env);
         }
     }
     let bytes = cut.encode().unwrap();
@@ -405,7 +412,7 @@ fn payloads_have_one_encoding() {
         Err(Error::Unsupported(_))
     ));
     // a declared length far past the input allocates nothing
-    let mut huge = Enc::default();
+    let mut huge = Enc(Vec::new());
     huge.u64(u64::MAX);
     assert!(EventV2::from_payload(2, &huge.0).is_err());
 }
