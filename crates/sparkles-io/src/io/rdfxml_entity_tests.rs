@@ -272,17 +272,25 @@ fn documents_do_not_share_a_budget() {
 }
 
 #[test]
-fn references_inside_an_entity_value_are_charged() {
-    // `&#38;e;` in a declaration is the text `&e;`, which the document may refer to
+fn references_inside_an_entity_value_are_not_expanded_again() {
+    // `&#38;e;` in a declaration is the text `&e;`, which would pass the budget if it were
+    // expanded where the document refers to it
     let declarations = entity("e", &"x".repeat(MAX_ENTITY_BYTES))
         + &entity("again", &"&#38;e;".repeat(100))
         + &entity("amp2", "x&#38;y");
     let n = 2 * MAX_ENTITY_EXPANSION / MAX_ENTITY_BYTES / 100 + 1;
-    let body = node(&format!("<e:p e:q=\"{}\"/>", "&again;".repeat(n)));
-    if let Ok(quads) = parse(&document(&declarations, &body)) {
-        let bytes: usize = quads.iter().map(String::len).sum();
-        assert!(bytes < MAX_ENTITY_EXPANSION, "{bytes} bytes");
-    }
+    // the object has an IRI, because each path would label a blank node on its own
+    let body = node(&format!(
+        "<e:p rdf:resource=\"urn:o\" e:q=\"{}\"/>",
+        "&again;".repeat(n)
+    ));
+    assert_eq!(
+        parse(&document(&declarations, &body)).unwrap(),
+        [
+            format!("<urn:o> <urn:e:q> \"{}\"", "&e;".repeat(100 * n)),
+            "<urn:s> <urn:e:p> <urn:o>".to_owned(),
+        ]
+    );
     let body = node("<e:p>&amp2;</e:p>");
     assert_eq!(
         parse(&document(&declarations, &body)).unwrap(),
