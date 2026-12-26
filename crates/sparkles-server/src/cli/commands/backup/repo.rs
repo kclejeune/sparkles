@@ -75,7 +75,8 @@ pub struct ConfigArg {
     pub repository_key_command_timeout: u64,
     #[arg(long, global = true)]
     pub repository_single_key_ok: bool,
-    /// Exact slot label for a passphrase override (one source).
+    /// Exact slot label for a passphrase override (one source, not counting identity files
+    /// beside it).
     #[arg(long, global = true)]
     pub repository_key_label: Option<String>,
 }
@@ -176,7 +177,15 @@ impl NewKeyArgs {
             return Ok(None);
         }
         if let Some(label) = &self.key_label {
-            match (keys.as_mut_slice(), recipients.as_mut_slice()) {
+            // An identity needs no stored label, so beside another key the label is that
+            // key's.
+            let identity = |input: &KeyInput| matches!(input.key, KeySource::IdentityFile { .. });
+            let only_identities = keys.iter().all(identity);
+            let mut labelled: Vec<_> = keys
+                .iter_mut()
+                .filter(|input| only_identities || !identity(input))
+                .collect();
+            match (labelled.as_mut_slice(), recipients.as_mut_slice()) {
                 ([key], []) => key.label.clone_from(label),
                 ([], [recipient]) => recipient.label.clone_from(label),
                 _ => bail!("--key-label requires exactly one new key source"),

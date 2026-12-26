@@ -722,9 +722,21 @@ mod tests {
         let entries = file.configured_repositories().unwrap();
         assert!(entries[0].readonly);
         assert_eq!(serde_json::to_value(&entries[0]).unwrap()["readonly"], true);
+        // A key beside an identity parses, in either order. Only the repository shows
+        // whether it is write-only, so the engine refuses the pair for an ordinary one.
+        for both in [
+            format!("keys = [{identity}, {key}]"),
+            format!("keys = [{key}, {identity}]\n{recipient}"),
+            format!("write_only = true\nkeys = [{phrase}, {identity}]\n{recipient}"),
+        ] {
+            let file = ConfigFile::parse(&text(&both)).unwrap();
+            let settings = file.repositories["enc"].encryption.as_ref().unwrap();
+            assert!(!settings.recovery_only(), "{both}");
+            assert!(!file.configured_repositories().unwrap()[0].readonly);
+            assert_eq!(ConfigFile::parse(&file.to_text().unwrap()).unwrap(), file);
+        }
         for bad in [
             format!("keys = []\n{recipient}"),
-            format!("keys = [{identity}, {key}]"),
             format!("keys = [{identity}]\n{recipient}"),
             format!("policy = \"cnsa-2.0\"\nkeys = [{phrase}]"),
             format!("policy = \"cnsa-1.0\"\nkeys = [{key}]"),

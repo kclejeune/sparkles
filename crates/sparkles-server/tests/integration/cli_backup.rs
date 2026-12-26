@@ -687,6 +687,64 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
     restore("b1", &both, 0);
 }
 
+#[test]
+#[cfg(all(
+    feature = "backup-encryption",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let (key, phrase) = (h.join("writer-key"), h.join("phrase"));
+    private_key(&key, &[65; 32]);
+    private_key(&phrase, b"exact writer recovery");
+    let (identity, recipient) = (h.join("identity"), h.join("recipient"));
+    let repo = h.join("encrypted");
+    let run = |args: &[&[&str]], code: i32| expect(h, &args.concat(), code);
+    let files = [
+        "--identity-file",
+        s(&identity),
+        "--recipient-file",
+        s(&recipient),
+    ];
+    run(&[&["repo", "key", "generate"], &files], 0);
+    let add = ["repo", "add", "enc", "--path", s(&repo), "--encrypt"];
+    let keys = [
+        "--write-only",
+        "--key-file",
+        s(&key),
+        "--recipient-file",
+        s(&recipient),
+        "--single-key-ok",
+    ];
+    run(&[&add, &keys], 0);
+    let db = database(h);
+    let create = ["backup", "create", "--loc", &db, "--repo", "enc"];
+    run(&[&create, &["--name", "b1"]], 0);
+    let slot = ["--passphrase-file", s(&phrase), "--key-label", "offline"];
+    run(&[&["repo", "key", "add", "--repo", "enc"], &slot], 0);
+    std::fs::rename(&key, h.join("unavailable-key")).unwrap();
+
+    let restored = h.join("restored");
+    let restore = ["backup", "restore", "--repo", "enc", "b1", "--to"];
+    let phrase = ["--repository-passphrase-file", s(&phrase)];
+    let identity = ["--repository-identity-file", s(&identity)];
+    let label = ["--repository-key-label", "offline"];
+    // The label names the passphrase's slot, and never the identity.
+    run(&[&restore, &[s(&restored)], &phrase, &identity], 1);
+    run(&[&restore, &[s(&restored)], &phrase, &label], 1);
+    assert!(!restored.exists());
+    run(&[&restore, &[s(&restored)], &phrase, &identity, &label], 0);
+    assert_eq!(count(h, &restored), 2);
+    // With two other keys the label stays ambiguous.
+    let other = h.join("unavailable-key");
+    let both = ["--repository-key-file", s(&other)];
+    let verify = ["repo", "verify", "enc", "--level", "data"];
+    let refused = run(&[&verify, &phrase, &both, &identity, &label], 1);
+    assert!(stderr(&refused).contains("exactly one"));
+    run(&[&verify, &identity, &label], 0);
+}
+
 /// The binary with its home, config and cache directories inside `home`.
 #[test]
 #[cfg(all(

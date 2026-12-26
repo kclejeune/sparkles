@@ -843,6 +843,26 @@ mod tests {
         assert!(text.contains("write_only = true"), "{text}");
         assert_eq!(toml::from_str::<RepositoryEncryption>(&text).unwrap(), both);
         assert!(!toml::to_string(&writer).unwrap().contains("write_only"));
+        // The same references resolve for an ordinary repository, which refuses them.
+        let mut ordinary = both.clone();
+        ordinary.write_only = false;
+        let mixed = resolve(&ordinary, &context, &ctl).await.unwrap();
+        ordinary.keys.pop();
+        let single = resolve(&ordinary, &context, &ctl).await.unwrap();
+        let cfg = sparkles_backup::RepoConfig::from_url("test", "memory://").unwrap();
+        let env = sparkles_backup::OpenEnv {
+            store: Some(std::sync::Arc::new(
+                sparkles_backup::object_store::memory::InMemory::new(),
+            )),
+            ..Default::default()
+        };
+        sparkles_backup::Repository::open_encrypted(&cfg, &env, &single)
+            .await
+            .unwrap();
+        let refused = sparkles_backup::Repository::open_encrypted(&cfg, &env, &mixed).await;
+        let error = refused.err().unwrap();
+        assert_eq!(error.code(), sparkles_backup::Code::InvalidConfig);
+        assert!(error.to_string().contains("write-only"), "{error}");
         both.keys.remove(0);
         assert!(both.recovery_only() && both.validate().is_err());
 
