@@ -332,6 +332,39 @@ pub fn run<T: Send + 'static>(
     }
 }
 
+/// [`run`] for a request that only reads, such as a query or the opening of a cursor. An
+/// answer can arrive before [`wait`] next checks for signals, as when a query's callback
+/// raises a signal and returns at once. The handlers therefore run once more here, and the
+/// exception of one that raises takes the place of the answer. Python would otherwise run
+/// them after the call has returned, and CPython 3.14 does so only at a later call or
+/// loop when the request was called with keyword arguments, which can be outside the
+/// `try` or `with` block around the request.
+///
+/// A write or a cursor's pull uses [`run`], since dropping its answer would hide a commit
+/// or lose rows.
+pub fn run_read<T: Send + 'static>(
+    py: Python<'_>,
+    cancel: &AtomicBool,
+    f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
+) -> PyResult<T> {
+    let result = run(py, cancel, f);
+    settle_read(py, result)
+}
+
+/// Run the handlers of the signals that arrived during a read. When one raises, its
+/// exception replaces `result`, which is dropped without the GIL.
+pub fn settle_read<T: Send>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
+    match py.check_signals() {
+        Ok(()) => result,
+        Err(e) => {
+            if let Ok(answer) = result {
+                py.detach(move || drop(answer));
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Submit `f` to the helper thread, which answers on `tx`, with `None` when `f` panics.
 fn post<T: Send + 'static>(
     tx: &Sender<Reply>,
@@ -548,7 +581,7 @@ pub fn run_stream<T: Send + 'static>(
 
 /// Run a request that is safe to run again, such as a query, without the GIL. `f` gets
 /// the cancellation flag of each attempt. With a `token`, or where the signal wakeup
-/// descriptor is taken, this is [`run`] with the token's flag.
+/// descriptor is taken, this is [`run_read`] with the token's flag.
 ///
 /// On Python's main thread the request runs in place, which saves the hand-off to the
 /// helper thread. That hand-off cost 50 to 80 µs when the helper had gone to sleep,
@@ -566,7 +599,7 @@ pub fn run_again<T: Send + 'static>(
 ) -> PyResult<T> {
     if let Some(flag) = token {
         let cancel = flag.clone();
-        return run(py, &cancel, move || f(flag));
+        return run_read(py, &cancel, move || f(flag));
     }
     if !on_main_thread(py)? {
         return run_here(py, || f(Arc::new(AtomicBool::new(false))));
@@ -577,7 +610,7 @@ pub fn run_again<T: Send + 'static>(
     }
     let flag = Arc::new(AtomicBool::new(false));
     let cancel = flag.clone();
-    run(py, &cancel, move || f(flag))
+    run_read(py, &cancel, move || f(flag))
 }
 
 #[cfg(unix)]

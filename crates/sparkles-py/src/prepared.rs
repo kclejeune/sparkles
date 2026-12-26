@@ -326,7 +326,7 @@ impl PyPreparedQuery {
         opts.cancel = Some(cancel.clone());
         let query = self.query.clone();
         let cursor_opts = prepared::cursor_options(batch_rows, batch_bytes, allow_materialization);
-        let cursor = interrupt::run(py, &cancel, move || {
+        let cursor = interrupt::run_read(py, &cancel, move || {
             let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             prepared::select_cursor(&query, snapshot, &opts, &cursor_opts)
         })?;
@@ -382,7 +382,7 @@ impl PyPreparedQuery {
         opts.cancel = Some(cancel.clone());
         let query = self.query.clone();
         let cursor_opts = prepared::cursor_options(batch_rows, batch_bytes, allow_materialization);
-        let cursor = interrupt::run(py, &cancel, move || {
+        let cursor = interrupt::run_read(py, &cancel, move || {
             let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             prepared::graph_cursor(&query, snapshot, &opts, &cursor_opts)
         })?;

@@ -289,7 +289,8 @@ impl PyTransaction {
                 ds.select_describe_handler(&mut opts);
                 tx.query_with(&q, &opts)
             })
-        })?;
+        });
+        let result = interrupt::settle_read(py, result)?;
         result_to_py(py, result, want)
     }
 }

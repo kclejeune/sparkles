@@ -40,6 +40,13 @@
 - Views are evaluated again once after the upgrade, because the circuits' checkpoints
   changed.
 
+### Ctrl-C in Python queries
+
+- A Python query with a `CancelToken` or a DESCRIBE callable, a query in a transaction and
+  the opening of a cursor raise the `KeyboardInterrupt` of a signal that arrives just
+  before their answer. CPython 3.14 could raise it after the call had returned, outside
+  the `try` or `with` block around the query.
+
 ### Resident memory of the server
 
 - `sparkles serve` reads its machine code into the page cache at start and no longer maps

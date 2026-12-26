@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from types import FrameType
 
 import pytest
@@ -205,3 +206,35 @@ def test_ctrl_c_interrupts_a_prepared_cursor_pull(big: Dataset) -> None:
         with ctrl_c_after(0.2), pytest.raises(KeyboardInterrupt):
             next(rows)
     assert big.ask("ASK { ?s ?p ?o }")
+
+
+def test_a_read_raises_the_interrupt_that_arrived_before_its_answer(ds: Dataset) -> None:
+    """A quick answer must not leave Ctrl-C pending: CPython 3.14 delivers it after a
+    keyword call only at a later call or loop, outside the block around the request."""
+    select, construct = "SELECT * { ?s ?p ?o }", "CONSTRUCT WHERE { ?s ?p ?o }"
+    prepared = ds.prepare(select)
+    prepared_graph = ds.prepare(construct)
+    # this thread's open transaction refuses other reads of its own dataset
+    with Dataset().transaction() as tx:
+        tx.add(Triple(ex("s"), ex("p"), Literal(1)))
+        reads: dict[str, partial[object]] = {
+            "query": partial(ds.query, select),
+            "query with a token": partial(ds.query, select, cancel=CancelToken()),
+            "prepared query with a token": partial(prepared.query, cancel=CancelToken()),
+            "select cursor": partial(ds.select_cursor, select),
+            "graph cursor": partial(ds.graph_cursor, construct),
+            "prepared select cursor": partial(prepared.select_cursor),
+            "prepared graph cursor": partial(prepared_graph.graph_cursor),
+            "transaction query": partial(tx.query, select),
+        }
+        interrupt: partial[object] = partial(_thread.interrupt_main)
+        for name, read in reads.items():
+            read()
+            answers: list[object] = []
+            # `map` over C callables runs no bytecode between the signal, the request and
+            # `extend`, so only the request itself can raise before its answer is stored
+            with ctrl_c_after(0, lambda: None), pytest.raises(KeyboardInterrupt):
+                answers.extend(map(partial.__call__, [interrupt, read]))
+            assert answers == [None], f"{name} returned with the interrupt pending"
+        # the transaction goes on after an interrupted query
+        assert tx.query("ASK { ?s ?p ?o }") is True

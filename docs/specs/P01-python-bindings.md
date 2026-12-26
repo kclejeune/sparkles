@@ -1079,6 +1079,10 @@ store again. The small `VALUES` query, the star lookup and the plugin's `contain
   `CancelToken`, a call made while another wakeup descriptor is set, as asyncio does,
   and a call on a platform without Unix sockets keep the helper thread. Updates, loads
   and cursor batches also keep it.
+  A query or a cursor opening on the helper thread, and a query in a transaction, also
+  runs the signal handlers once more when its answer arrives, so an interrupt raised just
+  before the answer comes from that call. CPython 3.14 otherwise delivers it at a later
+  call or loop when the request had keyword arguments.
 * A solution indexed by a variable name looks the name up first. Before, it tried to
   read the key as an integer first and threw away the failed conversion, so a lookup by
   name took 350 to 380 ns. It now takes about 120 ns.

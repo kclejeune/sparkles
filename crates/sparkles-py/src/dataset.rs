@@ -1043,7 +1043,7 @@ impl PyDataset {
             batch_bytes,
             allow_materialization,
         );
-        let cursor = interrupt::run(py, &cancel, move || {
+        let cursor = interrupt::run_read(py, &cancel, move || {
             let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             sparkles::sparql::select_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
@@ -1106,7 +1106,7 @@ impl PyDataset {
             batch_bytes,
             allow_materialization,
         );
-        let cursor = interrupt::run(py, &cancel, move || {
+        let cursor = interrupt::run_read(py, &cancel, move || {
             let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             sparkles::sparql::graph_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
