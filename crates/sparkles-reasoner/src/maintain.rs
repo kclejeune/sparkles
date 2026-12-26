@@ -90,8 +90,22 @@ pub struct Cache {
     max_triples: AtomicUsize,
     max_bytes: AtomicUsize,
     retained_parent: Option<crate::ParentHandle>,
+    /// the state one run over an isolated overlay starts from (see [`Cache::for_overlay`])
+    seed: Option<Seed>,
     #[cfg(test)]
     on_take_detached: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The materialization that a run over an isolated overlay updates: the overlay's first
+/// state, which holds its inferred graph, and its generalized facts, which no graph holds.
+struct Seed {
+    base: Arc<Snapshot>,
+    digest: u64,
+    /// the input graphs, sorted
+    inputs: Vec<GraphRef>,
+    keys: Vec<Keys>,
+    /// the charge of `keys`, declared after them so that they drop first
+    _held: Held,
 }
 
 /// Default byte budget for retained closures in [`Cache`] (256 MiB).
@@ -186,9 +200,130 @@ impl Cache {
             max_triples: AtomicUsize::new(max_triples),
             max_bytes: AtomicUsize::new(DEFAULT_CACHE_BYTES),
             retained_parent: None,
+            seed: None,
             #[cfg(test)]
             on_take_detached: Mutex::new(None),
         }
+    }
+
+    /// A cache for one incremental run over an isolated overlay store, whose state `base`
+    /// holds the inferred graph of the materialization at `commit` of `store` and the
+    /// same quads in the graphs `inputs`. The run updates that materialization from the
+    /// changes since `base`, and the cache keeps nothing afterwards.
+    ///
+    /// The generalized facts come from the closure that `live` keeps for the commit, which
+    /// stays there and serves other readers, or else from what a persistent dataset saved
+    /// for it. `None` when neither has them for these rules. `max_memory` and `parent`
+    /// bound and charge the copy, and `check` stops it.
+    #[doc(hidden)]
+    pub fn for_overlay(
+        store: &Store,
+        commit: u64,
+        live: Option<&Cache>,
+        (profile, extras): (&crate::Profile, &crate::Extras),
+        (base, mut inputs): (Arc<Snapshot>, Vec<GraphRef>),
+        (max_memory, parent): (Option<usize>, Option<crate::ParentHandle>),
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Cache>> {
+        let digest = crate::maintenance_digest(profile, extras, false);
+        let budget = Budget::for_run(max_memory, parent);
+        let mut held = Held::new(&budget);
+        let kept = match live {
+            Some(live) => live.generalized_keys(store, commit, digest, &mut held, check)?,
+            None => None,
+        };
+        let keys = match (kept, store.root()) {
+            (Some(keys), _) => keys,
+            (None, None) => return Ok(None),
+            (None, Some(root)) => {
+                let Some(meta) = saved_meta(root, store.dataset_id(), commit) else {
+                    return Ok(None);
+                };
+                // the keys as read, and the table that applies the log to them
+                let bytes = meta.bytes.saturating_add(meta.log_bytes).saturating_mul(2);
+                held.try_grow(usize::try_from(bytes).unwrap_or(usize::MAX))?;
+                let facts = usize::try_from(meta.triples).unwrap_or(usize::MAX);
+                held.try_grow(table_bytes(table_capacity(facts), size_of::<Keys>()))?;
+                match read_saved(root, store.dataset_id(), commit, digest)? {
+                    Saved::Found(_, keys) => keys,
+                    Saved::OtherRules | Saved::Missing => return Ok(None),
+                }
+            }
+        };
+        check()?;
+        inputs.sort();
+        inputs.dedup();
+        let mut cache = Cache::new(0).with_max_bytes(0);
+        cache.seed = Some(Seed {
+            base,
+            digest,
+            inputs,
+            keys,
+            _held: held,
+        });
+        Ok(Some(cache))
+    }
+
+    /// The generalized facts of the closure kept for `commit` and the rules `digest`, as
+    /// term keys, without taking the closure. The slot's lock covers a copy of the fact
+    /// ids and of the terms local to the closure. The store's terms are read after it.
+    fn generalized_keys(
+        &self,
+        store: &Store,
+        commit: u64,
+        digest: u64,
+        held: &mut Held,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Vec<Keys>>> {
+        let mut local: FxHashMap<u64, Option<Vec<u8>>> = FxHashMap::default();
+        let (snap, facts) = {
+            let slot = self.kept.lock();
+            let Some(k) = slot.kept.as_ref().filter(|k| {
+                k.dataset_id == store.dataset_id()
+                    && k.branch_id == store.branch_id()
+                    && k.commit == commit
+                    && k.digest == digest
+            }) else {
+                return Ok(None);
+            };
+            held.try_grow(k.generalized.len().saturating_mul(size_of::<Triple>()))?;
+            let mut facts: Vec<Triple> = Vec::with_capacity(k.generalized.len());
+            for (i, fact) in k.generalized.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    check()?;
+                }
+                for &id in fact {
+                    if Id(id).tag() == sparkles_core::id::Tag::Local && !local.contains_key(&id) {
+                        let key = k.closure.terms.key_of(id);
+                        held.try_grow(96 + key.as_ref().map_or(0, Vec::len))?;
+                        local.insert(id, key);
+                    }
+                }
+                facts.push(*fact);
+            }
+            (k.snap.clone(), facts)
+        };
+        held.try_grow(facts.len().saturating_mul(size_of::<Keys>()))?;
+        let mut keys = Vec::with_capacity(facts.len());
+        for (i, fact) in facts.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                check()?;
+            }
+            let key = |id: u64| match Id(id).tag() {
+                sparkles_core::id::Tag::Local => local.get(&id).cloned().flatten(),
+                sparkles_core::id::Tag::Vocab | sparkles_core::id::Tag::Delta => {
+                    snap.key(Id(id)).map(|k| k.into_owned())
+                }
+                _ => snap.term(Id(id)).map(|t| sparkles_core::id::term_key(&t)),
+            };
+            // A fact with a term that has no key, such as a relation row, is internal to
+            // the closure, and the run derives it again as it does from saved facts.
+            if let (Some(s), Some(p), Some(o)) = (key(fact[0]), key(fact[1]), key(fact[2])) {
+                held.try_grow(s.capacity() + p.capacity() + o.capacity())?;
+                keys.push([s, p, o]);
+            }
+        }
+        Ok(Some(keys))
     }
 
     /// Set the retained byte ceiling for this cache (0 keeps none).
@@ -1233,6 +1368,13 @@ pub(crate) fn kept_changes(
                     .filter(|e| of(e.dataset_id, e.branch_id, e.commit, &e.snap))
                     .map(|e| e.snap.clone())
             })
+            .or_else(|| {
+                c.seed
+                    .as_ref()
+                    .map(|s| &s.base)
+                    .filter(|s| of(s.dataset_id, s.branch_id, s.commit, s))
+                    .cloned()
+            })
     });
     let Some(old) = old else {
         return Ok(None);
@@ -1434,25 +1576,43 @@ pub(crate) fn previous(
             prior_receipt: guard.receipt.take(),
         });
     }
-    let Some(root) = store.root() else {
-        return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
-            since,
-            detail: "no closure of the previous run is kept in memory".into(),
-        })
-        .into());
-    };
-    let (meta, keys) = match read_saved(root, dataset_id, since, digest)? {
-        Saved::Found(meta, _) if meta.input_graphs() != inputs => {
+    let seed = cache
+        .and_then(|c| c.seed.as_ref())
+        .filter(|s| s.base.dataset_id == dataset_id && s.base.commit == since);
+    let root = store.root();
+    let read;
+    let (meta, keys) = if let Some(seed) = seed {
+        if seed.digest != digest {
+            return Err(rules_changed().into());
+        }
+        if seed.inputs != inputs {
             return Err(inputs_changed().into());
         }
-        Saved::Found(meta, keys) => (meta, keys),
-        Saved::OtherRules => return Err(rules_changed().into()),
-        Saved::Missing => {
+        (None, &seed.keys)
+    } else {
+        let Some(root) = root else {
             return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
                 since,
-                detail: format!("no closure state is saved for commit {since}"),
+                detail: "no closure of the previous run is kept in memory".into(),
             })
             .into());
+        };
+        match read_saved(root, dataset_id, since, digest)? {
+            Saved::Found(meta, _) if meta.input_graphs() != inputs => {
+                return Err(inputs_changed().into());
+            }
+            Saved::Found(meta, keys) => {
+                read = keys;
+                (Some(meta), &read)
+            }
+            Saved::OtherRules => return Err(rules_changed().into()),
+            Saved::Missing => {
+                return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
+                    since,
+                    detail: format!("no closure state is saved for commit {since}"),
+                })
+                .into());
+            }
         }
     };
     let raw = raw
@@ -1465,7 +1625,7 @@ pub(crate) fn previous(
         table_bytes(table_capacity(keys.len()), size_of::<Triple>()),
     )?;
     let mut generalized = FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
-    for k in &keys {
+    for k in keys {
         // Literals that ids hold inline and blank nodes are not in the vocabulary, so
         // their keys are decoded. A local id in place of theirs would leave the fact out
         // of joins and deletions.
@@ -1477,7 +1637,7 @@ pub(crate) fn previous(
     }
     budget.check()?;
     let closure = reconstruct(snap, terms, &changes, &generalized, run_ids, budget)?;
-    let witnesses = witnesses.and_then(|max| {
+    let witnesses = witnesses.zip(root).and_then(|(max, root)| {
         crate::witness::persist::Scope {
             store,
             snap,
@@ -1501,7 +1661,7 @@ pub(crate) fn previous(
         generalized,
         changes,
         source: "store",
-        saved: Some(Arc::new(meta)),
+        saved: meta.map(Arc::new),
         generalized_held,
         _changes_held: changes_held,
         prior_receipt: None,

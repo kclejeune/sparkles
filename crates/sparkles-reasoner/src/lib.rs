@@ -2909,6 +2909,26 @@ fn incremental_rules(
     Ok((rules, blocker))
 }
 
+/// Why the materialization of a program is not a function of its input graphs that an
+/// incremental run can maintain, if it is not. A program without a reason derives the
+/// same triples in every run over the same quads: it creates no blank nodes, reads no
+/// clock and negates nothing. `snap` resolves the constants of the rules.
+#[doc(hidden)]
+pub fn maintenance_blocker(
+    profile: &Profile,
+    extras: &Extras,
+    snap: &Arc<Snapshot>,
+    max_memory: Option<usize>,
+    parent: Option<ParentHandle>,
+) -> anyhow::Result<Option<String>> {
+    if matches!(profile, Profile::ShaclAf(_)) {
+        return Ok(Some("SHACL rules have their own maintenance".into()));
+    }
+    let budget = Budget::for_run(max_memory, parent);
+    let digest = maintenance_digest(profile, extras, false);
+    Ok(incremental_rules(profile, extras, digest, snap, &budget, false)?.1)
+}
+
 /// A digest of everything that determines a materialization besides the data: the rule
 /// text of the profile and its vocabularies, and the switches of `extras`. An incremental
 /// run needs the previous run's digest to be the same.
