@@ -13,8 +13,8 @@
 //! taxonomy and its incomplete classes must equal the kept classifier's after every
 //! run. With `--batch N` each edit removes N such axioms at once and returns them
 //! together, `--no-coverage` leaves the coverage pass out, and `--kept-only` leaves the
-//! fresh classifiers out, and with them their checks. `--dump-edits DIR` writes the
-//! axioms of each edit to `DIR/edit-N.ofn`, for another reasoner to make the same edits.
+//! fresh classifiers out, so it does not combine with `--check`. `--dump-edits DIR`
+//! writes the axioms of each edit to `DIR/edit-N.ofn`, for another reasoner to make the same edits.
 //! The output is one JSON
 //! line: the cold run, the medians and the extremes of the kept and the full runs, how
 //! many kept runs kept contexts, the contexts they cleared, the median time of the
@@ -134,6 +134,10 @@ fn main() {
     }
     let input = input.expect(
         "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] [--batch N] [--no-coverage] [--kept-only] [--dump-edits DIR] [--] INPUT",
+    );
+    assert!(
+        !(check && kept_only),
+        "--check compares with the fresh runs that --kept-only leaves out"
     );
     let text = std::fs::read_to_string(&input).expect("the input file");
     let doc = ofn_read::parse(&text).expect("functional-style syntax");
