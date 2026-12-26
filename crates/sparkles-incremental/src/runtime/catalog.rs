@@ -99,10 +99,13 @@ impl Runtime {
         // working while a capture holds it. A definition that became a graph view
         // meanwhile starts again.
         loop {
-            let serial = (def.is_graph() || self.is_graph_view(name)).then(|| self.publish.lock());
-            if let Some(done) =
-                self.put_serialized(store, name, def.clone(), &authorize, serial.is_some())?
-            {
+            // no waiter of the pool is called back under `publish`, which it may wait for
+            let done = QueryPool::with_deferred_release_wakes(|| {
+                let serial =
+                    (def.is_graph() || self.is_graph_view(name)).then(|| self.publish.lock());
+                self.put_serialized(store, name, def.clone(), &authorize, serial.is_some())
+            })?;
+            if let Some(done) = done {
                 return Ok(done);
             }
         }

@@ -3,7 +3,7 @@
 
 use super::graphs;
 use super::runtime::{Host, OpenHost, Runtime, RuntimeOptions};
-use super::views::{ViewDef, ViewState};
+use super::views::{Maintenance, ViewDef, ViewState};
 use oxrdf::Term;
 use sparkles_core::access::GraphAccess;
 use sparkles_core::branch::BranchOptions;
@@ -886,4 +886,134 @@ fn only_timeouts_of_the_write_itself_suspend() {
     rt.round(&s);
     assert_eq!(triples(&s, OUT).len(), 5);
     rt.close(&s);
+}
+
+/// Memory that is returned while a graph view's lock is held, as by a commit that also
+/// maintains a table view, can call a waiter of the pool back on the same thread. A
+/// callback that changes a graph view runs once the lock is released, whether a round
+/// writes the graph, a removal drops it or a definition is installed.
+#[test]
+fn a_pool_waiter_can_change_a_view_when_a_graph_commit_returns_memory() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(20);
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Publication,
+        Removal,
+        Definition,
+    }
+    for case in [Case::Publication, Case::Removal, Case::Definition] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(open(dir.path()));
+        upd(&s, THREE);
+        let pool = QueryPool::new(128 << 20);
+        let rt = Runtime::open_with_pool(
+            Some(dir.path().to_path_buf()),
+            s.dataset_id(),
+            RuntimeOptions::default(),
+            Some(pool.clone()),
+        );
+        rt.set_host(Arc::new(OpenHost));
+        rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+        // maintained inside the commits that write the graph
+        let copy = ViewDef {
+            maintenance: Maintenance::Commit,
+            ..ViewDef::table(format!(
+                "SELECT ?a ?t WHERE {{ GRAPH <{OUT}> {{ ?a <urn:with> ?t }} }}"
+            ))
+        };
+        rt.put(&s, "copy", copy).unwrap();
+        rt.round(&s);
+        let copied = || {
+            let info = rt.get(&s, "copy").unwrap();
+            assert_eq!(info.state, ViewState::Current, "{case:?}");
+            info.rows
+        };
+        assert_eq!(copied(), 3, "{case:?}");
+        if case == Case::Publication {
+            upd(&s, "INSERT DATA { <urn:d> <urn:in> <urn:t2> }");
+        }
+
+        let failpoint = match case {
+            Case::Definition => "view-definition-writing",
+            _ => "before-publish-gate",
+        };
+        let (changed_tx, changed) = mpsc::channel();
+        let armed = AtomicBool::new(true);
+        let (store, runtime) = (s.clone(), rt.clone());
+        s.set_failpoint(
+            failpoint,
+            Some(Arc::new(move |_| {
+                if !armed.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                // a waiter for more than is free, which the return of the grant wakes
+                let need = 16u64 << 20;
+                let grant = pool.try_grant(2 * need).unwrap();
+                let filler = pool
+                    .try_grant(pool.capacity() - pool.granted() - need / 2)
+                    .unwrap();
+                let held = Arc::new(Mutex::new(None));
+                let (waiting, changed) = (held.clone(), changed_tx.clone());
+                let (store, runtime) = (store.clone(), runtime.clone());
+                let ticket = pool.enter(
+                    need,
+                    Some(Arc::new(move || {
+                        // it is called back once, and leaves the queue first
+                        let waiter = waiting.lock().unwrap().take();
+                        if waiter.is_none() {
+                            return;
+                        }
+                        drop(waiter);
+                        let done = match case {
+                            Case::Publication => runtime.rebuild("pairs"),
+                            _ => runtime.put(&store, "again", named("urn:again")).map(drop),
+                        };
+                        let _ = changed.send(done.map_err(|e| e.to_string()));
+                    })),
+                );
+                *held.lock().unwrap() = Some((ticket, filler));
+                drop(grant);
+            })),
+        );
+        // a callback that waits for its own thread never returns
+        let (ended_tx, ended) = mpsc::channel();
+        let worker = {
+            let (s, rt) = (s.clone(), rt.clone());
+            std::thread::spawn(move || {
+                match case {
+                    Case::Publication => assert!(rt.round(&s)),
+                    Case::Removal => rt.remove(&s, "pairs", true, |_| Ok(())).unwrap(),
+                    Case::Definition => {
+                        rt.put(&s, "other", named("urn:other")).unwrap();
+                    }
+                }
+                ended_tx.send(()).unwrap();
+            })
+        };
+        let done = changed.recv_timeout(WAIT);
+        assert_eq!(done, Ok(Ok(())), "{case:?}: the callback changes a view");
+        ended.recv_timeout(WAIT).expect("the operation returns");
+        worker.join().unwrap();
+        s.set_failpoint(failpoint, None);
+
+        rt.round(&s);
+        rt.round(&s);
+        let rows = match case {
+            Case::Publication => 4,
+            Case::Removal => 0,
+            Case::Definition => 3,
+        };
+        assert_eq!(triples(&s, OUT).len(), rows, "{case:?}");
+        assert_eq!(copied(), rows as u64, "{case:?}");
+        if case == Case::Publication {
+            let info = rt.get(&s, "pairs").unwrap();
+            assert_eq!(info.state, ViewState::Current, "{case:?}");
+        } else {
+            assert_eq!(triples(&s, "urn:again").len(), 3, "{case:?}");
+        }
+        rt.close(&s);
+    }
 }

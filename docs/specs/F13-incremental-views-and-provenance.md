@@ -1897,6 +1897,8 @@ Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
 - **Memory waiters.** A pass returns memory to the pool while the commit holds the writer
   lock. The calls to queries that wait for that memory are deferred until the lock is
   released, also after a refusal or a panic, since such a call may write to the dataset.
+  When the commit writes or drops the graph of a graph view, they are deferred until the
+  lock that orders changes of graph views is released too.
 - **Refusal at definition.** The compiler's plan is checked for `recompute` operators and
   the access for inference and data-dependent protections, and the definition fails with
   `400 commit-maintenance`. A later change of the dataset's inference suspends the view

@@ -14,6 +14,11 @@
 //!
 //! Locks are taken in the order `publish`, `reg`, `Cell::state`, and the store's writer
 //! is never awaited while `reg` or `Cell::state` is held.
+//!
+//! What runs under `publish` can return memory to the pool of the queries, as a commit
+//! does that maintains views, and the pool then calls a waiter back on the same thread.
+//! The callback may change a view and wait for `publish`, so every holder of the lock
+//! defers the callbacks until it has released it.
 
 use super::*;
 use rustc_hash::FxHashSet;
@@ -333,6 +338,10 @@ impl Runtime {
         {
             return;
         }
+        QueryPool::with_deferred_release_wakes(|| self.reconcile_serialized(store));
+    }
+
+    fn reconcile_serialized(&self, store: &Store) {
         let _operation = Operation::enter();
         let _serial = self.publish.lock();
         // the graph each view writes, `None` when its definition is not known
@@ -470,6 +479,11 @@ impl Runtime {
         if !any || store.check_writable_role().is_err() {
             return false;
         }
+        QueryPool::with_deferred_release_wakes(|| self.publish_serialized(store))
+    }
+
+    /// [`publish_outputs`](Self::publish_outputs) under `publish`.
+    fn publish_serialized(&self, store: &Store) -> bool {
         let _operation = Operation::enter();
         let _serial = self.publish.lock();
         for _ in 0..ATTEMPTS {
@@ -874,6 +888,19 @@ impl Runtime {
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<()> {
         self.main_only()?;
+        QueryPool::with_deferred_release_wakes(|| {
+            self.remove_serialized(store, name, drop_graph, authorize)
+        })
+    }
+
+    /// [`remove`](Self::remove), which takes `publish` for a graph view.
+    fn remove_serialized(
+        &self,
+        store: &Store,
+        name: &str,
+        drop_graph: bool,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<()> {
         let _operation = Operation::enter();
         loop {
             let table = {
@@ -983,6 +1010,10 @@ impl Runtime {
     /// mark it again. The caller has checked that an administrator asks, and records it.
     pub fn declassify_graph(&self, store: &Store, graph: &str) -> Result<bool> {
         self.main_only()?;
+        QueryPool::with_deferred_release_wakes(|| self.declassify_serialized(store, graph))
+    }
+
+    fn declassify_serialized(&self, store: &Store, graph: &str) -> Result<bool> {
         let _operation = Operation::enter();
         store.check_writable_role()?;
         let _serial = self.publish.lock();
