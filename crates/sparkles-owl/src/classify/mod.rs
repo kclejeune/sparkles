@@ -6194,36 +6194,13 @@ impl Classifier {
         let r = run(&mut self.sat, &held, changes, held_bytes);
         self.sat.incremental_intent = false;
         self.sat.distinct_axioms = false;
-        // An edit that is small beside the axioms copies its own, since the table is
-        // borrowed until the run's lists go, and a pass over every entry takes longer
-        // than the rest of a small edit's bookkeeping (roadmap item 1365).
-        let edit = added.len() + removed.len();
-        let copied: Option<Vec<AxiomKind>> = (edit <= self.axioms.len() / 16
-            && self.changed == edit
-            && self.axioms.len() == self.live + removed.len())
-        .then(|| added.iter().chain(&removed).map(|&a| a.clone()).collect());
         drop((added, removed, held));
         // the changes are applied whether the run ends or not
         self.held_bytes = held_bytes;
-        match copied {
-            // every entry whose count changed is in the edit
-            Some(copied) => {
-                for ax in &copied {
-                    match self.axioms.get_mut(ax) {
-                        Some(h) if h.count > 0 => h.ran = h.count,
-                        _ => {
-                            self.axioms.remove(ax);
-                        }
-                    }
-                }
-            }
-            None => {
-                self.axioms.retain(|_, h| {
-                    h.ran = h.count;
-                    h.count > 0
-                });
-            }
-        }
+        self.axioms.retain(|_, h| {
+            h.ran = h.count;
+            h.count > 0
+        });
         self.changed = 0;
         r
     }
@@ -25202,6 +25179,7 @@ impl Saturation {
         limits: &Limits,
     ) -> Result<Invalidated, Error> {
         let nodes = &self.interner.nodes;
+        let mut work = retract::Work::new(limits);
         let narrow = retract::supported(ix);
         let ax = &changed.axioms;
         // the bit sets are in the budget's start, and the lists ask it as they grow
@@ -25221,6 +25199,7 @@ impl Saturation {
             budget.push(&mut stack, e)?;
         }
         while let Some(e) = stack.pop() {
+            work.tick(1)?;
             if !parts.insert(e) {
                 continue;
             }
@@ -25241,14 +25220,16 @@ impl Saturation {
         let mut left: Vec<Ex> = Vec::new();
         let mut members = Marks::default();
         let mut member: Vec<Ex> = Vec::new();
+        let marked = usize::from(subs < ax.subs.len()) + usize::from(sets < ax.disjoint.len());
+        budget.grow(marked * Marks::bytes_for(nodes.len()))?;
         if subs < ax.subs.len() {
             lefts = Marks::new(nodes.len());
         }
         if sets < ax.disjoint.len() {
             members = Marks::new(nodes.len());
         }
-        budget.grow(lefts.bytes() + members.bytes())?;
         for &(a, b) in &ax.subs[subs..] {
+            work.tick(1)?;
             if a != b && !ix.told_of(ix.head(a)).contains(&b) {
                 budget.push(&mut removed, (a, b))?;
                 if lefts.insert(a) {
@@ -25259,6 +25240,7 @@ impl Saturation {
         removed.sort_unstable();
         removed.dedup();
         for &e in ax.disjoint[sets..].iter().flatten() {
+            work.tick(1)?;
             if members.insert(e) {
                 budget.push(&mut member, e)?;
             }
@@ -25268,14 +25250,14 @@ impl Saturation {
         let mut queue: Vec<Ex> = Vec::new();
         let mut lost: Vec<retract::Lost> = Vec::new();
         for (e, c) in self.ctx.iter_mut().enumerate() {
-            if e.is_multiple_of(POLL_INVALIDATE) {
-                poll(limits)?;
-            }
+            work.tick(1)?;
             let Some(c) = c.get_mut() else { continue };
             let st = c.st.get_mut();
             if !st.init {
                 continue;
             }
+            // each test below reads the subsumers once at most
+            work.tick(st.subs.len())?;
             let e = e as Ex;
             if !few.is_empty() && st.subs.meets(&few, |s| parts.has(s)) {
                 gone.insert(e);
@@ -25289,6 +25271,7 @@ impl Saturation {
                 let mut hold = |a: Ex| -> Result<(), Error> {
                     let from = removed.partition_point(|&(x, _)| x < a);
                     for &(_, b) in removed[from..].iter().take_while(|&&(x, _)| x == a) {
+                        work.tick(1)?;
                         if st.subs.contains(&b) {
                             budget.push(&mut lost, retract::Lost::sub(e, b))?;
                         }
@@ -25316,6 +25299,7 @@ impl Saturation {
             let st = c.st.lock();
             for (_, srcs) in &st.back {
                 for &s in &srcs.list {
+                    work.tick(1)?;
                     if gone.insert(s) {
                         budget.push(&mut queue, s)?;
                     }
@@ -25364,27 +25348,26 @@ impl Saturation {
         let any = gone.0.iter().any(|&w| w != 0);
         if !any && !renumbered {
             #[cfg(test)]
-            scratch_audit::record(budget, live, 0, 0);
+            scratch_audit::record(budget, narrow, live, 0, 0);
             return Ok(Invalidated::default());
         }
         // the kept contexts that number their sets again may need larger maps, and the
         // links sent to cleared contexts a list each, which the budget admits before
         // any of them is made
+        #[cfg(test)]
+        let _at = retract::probe::enter(retract::probe::At::Reseed);
         let mut maps = 0;
         let (mut links, mut targets) = (0usize, 0usize);
         for (e, c) in self.ctx.iter_mut().enumerate() {
+            work.tick(1)?;
             let Some(c) = c.get_mut() else { continue };
             let st = c.st.get_mut();
             if gone.has(e as Ex) {
-                let n: usize = st
-                    .back
-                    .iter()
-                    .map(|(_, srcs)| srcs.members().filter(|&s| !gone.has(s)).count())
-                    .sum();
+                let n = retract::kept_sources(st, &gone, &mut work)?;
                 links += n;
                 targets += usize::from(n > 0);
             } else if renumbered && st.init && !st.disj.is_empty() {
-                maps += st.disjoint_growth(ix);
+                maps += st.disjoint_growth_poll(ix, &mut |n| work.tick(n))?;
             }
         }
         budget.grow(maps + links * size_of::<saturate::Concl>() + targets * size_of::<Ex>())?;
@@ -25394,9 +25377,7 @@ impl Saturation {
         let mut cleared = 0;
         let (mut freed, mut kept_bytes) = (walked.bytes, 0);
         for (e, c) in self.ctx.iter_mut().enumerate() {
-            if e.is_multiple_of(POLL_INVALIDATE) {
-                poll(limits)?;
-            }
+            work.tick(1)?;
             let Some(c) = c.get_mut() else { continue };
             let st = c.st.get_mut();
             if gone.has(e as Ex) {
@@ -25407,53 +25388,59 @@ impl Saturation {
                     out.push_named(&self.interner, e as Ex);
                 }
                 if !walked.measured.has(e as Ex) {
-                    freed += st.bytes();
+                    freed += st.bytes_poll(&mut |n| work.tick(n))?;
                 }
                 let old = std::mem::take(st);
                 *c.started.get_mut() = false;
                 let todo = c.todo.get_mut();
                 debug_assert!(todo.is_empty(), "a kept context has nothing to do");
-                let kept =
-                    |srcs: &saturate::Small<Ex>| srcs.members().filter(|&s| !gone.has(s)).count();
-                let n: usize = old.back.iter().map(|(_, srcs)| kept(srcs)).sum();
+                let n = retract::kept_sources(&old, &gone, &mut work)?;
                 if n > 0 {
                     todo.reserve_exact(n);
                     for (r, srcs) in &old.back {
-                        todo.extend(
-                            srcs.members()
-                                .filter(|&s| !gone.has(s))
-                                .map(|s| saturate::Concl::Back(s, *r)),
-                        );
+                        for s in srcs.scan() {
+                            work.tick(1)?;
+                            if let Some(s) = s.filter(|&s| !gone.has(s)) {
+                                todo.push(saturate::Concl::Back(s, *r));
+                            }
+                        }
                     }
                     seeds.push(e as Ex);
                 }
             } else if st.init {
                 let renumber = renumbered && !st.disj.is_empty();
-                let drops = any
-                    && st
-                        .back
-                        .iter()
-                        .any(|(_, srcs)| srcs.list.iter().any(|&s| gone.has(s)));
+                let mut drops = false;
+                if any {
+                    'links: for (_, srcs) in &st.back {
+                        for &s in &srcs.list {
+                            work.tick(1)?;
+                            if gone.has(s) {
+                                drops = true;
+                                break 'links;
+                            }
+                        }
+                    }
+                }
                 if walked.measured.has(e as Ex) {
                     // it lost a link, and the source is cleared
                 } else if renumber || drops {
-                    freed += st.bytes();
+                    freed += st.bytes_poll(&mut |n| work.tick(n))?;
                 } else {
                     continue;
                 }
                 if drops {
-                    st.drop_links_where(|s| gone.has(s));
+                    st.drop_links_where_poll(|s| gone.has(s), &mut |n| work.tick(n))?;
                 }
                 if renumber {
                     #[cfg(any(test, debug_assertions))]
                     let had = st.disj.capacity();
-                    st.reindex_disjoint(ix);
+                    st.reindex_disjoint_poll(ix, &mut |n| work.tick(n))?;
                     #[cfg(any(test, debug_assertions))]
                     if st.disj.capacity() > had {
                         grown += saturate::table_bytes(st.disj.capacity(), 8);
                     }
                 }
-                kept_bytes += st.bytes();
+                kept_bytes += st.bytes_poll(&mut |n| work.tick(n))?;
             }
         }
         #[cfg(any(test, debug_assertions))]
@@ -25462,7 +25449,7 @@ impl Saturation {
             "the disjointness maps grew past what the budget admitted"
         );
         #[cfg(test)]
-        scratch_audit::record(budget, live, maps, grown);
+        scratch_audit::record(budget, narrow, live, maps, grown);
         Ok(Invalidated {
             cleared,
             grown: kept_bytes,
@@ -25700,13 +25687,21 @@ mod scratch_audit {
         pub grown: usize,
         /// the bytes of the normalized premises of the changed axioms
         pub premises: usize,
+        /// whether the invalidation followed derivations
+        pub narrow: bool,
     }
 
     thread_local! {
         static LAST: Cell<Option<Audit>> = const { Cell::new(None) };
     }
 
-    pub(super) fn record(b: &super::Scratch<'_>, live: usize, maps: usize, grown: usize) {
+    pub(super) fn record(
+        b: &super::Scratch<'_>,
+        narrow: bool,
+        live: usize,
+        maps: usize,
+        grown: usize,
+    ) {
         LAST.set(Some(Audit {
             held: b.held,
             peak: b.peak,
@@ -25715,6 +25710,7 @@ mod scratch_audit {
             maps,
             grown,
             premises: 0,
+            narrow,
         }));
     }
 
@@ -25763,8 +25759,8 @@ impl Premises {
 /// limit and pool before each list of ids grows.
 struct Scratch<'l> {
     limits: &'l Limits,
-    /// the estimated bytes held, which grow and are never given back before the run's
-    /// memory is reconciled
+    /// the estimated bytes held, which grow until the run's memory is reconciled, apart
+    /// from an old buffer of a role composition that a larger one replaced
     held: usize,
     /// the run's peak estimate, past which a growth is charged to the pool
     peak: usize,
@@ -25775,7 +25771,23 @@ struct Scratch<'l> {
 impl Scratch<'_> {
     /// Admits `bytes` more, or stops the run with [`Error::Memory`].
     fn grow(&mut self, bytes: usize) -> Result<(), Error> {
-        self.held += bytes;
+        #[cfg(test)]
+        if retract::probe::refuses() {
+            return Err(Error::Memory {
+                limit: self.held,
+                used: self.held.saturating_add(bytes),
+            });
+        }
+        // a size past the address space comes from a capacity that overflowed
+        self.held = match self.held.checked_add(bytes) {
+            Some(held) if bytes != usize::MAX => held,
+            _ => {
+                return Err(Error::Memory {
+                    limit: self.limits.max_memory.unwrap_or(usize::MAX),
+                    used: usize::MAX,
+                });
+            }
+        };
         let more = self.held.saturating_sub(self.peak);
         if self.limits.max_memory.is_some_and(|m| self.held > m)
             || more > 0 && self.limits.charge.as_deref().is_some_and(|f| !f(more))
@@ -25789,13 +25801,26 @@ impl Scratch<'_> {
         Ok(())
     }
 
+    /// Admits `bytes` more for a list.
+    fn grow_list(&mut self, bytes: usize) -> Result<(), Error> {
+        self.grow(bytes)?;
+        self.lists += bytes;
+        Ok(())
+    }
+
+    /// Gives back `bytes` that [`Scratch::grow_list`] admitted.
+    fn release_list(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.lists, "released more than was admitted");
+        let bytes = bytes.min(self.lists);
+        self.held -= bytes;
+        self.lists -= bytes;
+    }
+
     /// Pushes `e` onto `v`, admitting the list's growth before it allocates.
     fn push<T>(&mut self, v: &mut Vec<T>, e: T) -> Result<(), Error> {
         if v.len() == v.capacity() {
             let more = v.capacity().max(4);
-            let bytes = more * std::mem::size_of::<T>();
-            self.grow(bytes)?;
-            self.lists += bytes;
+            self.grow_list(more * std::mem::size_of::<T>())?;
             v.reserve_exact(more);
         }
         v.push(e);

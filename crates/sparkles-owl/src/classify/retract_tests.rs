@@ -415,3 +415,237 @@ fn random_batches_answer_as_fresh_runs() {
     }
     assert!(kept as u64 > seeds, "too few kept runs: {kept}");
 }
+
+fn kinds(axioms: &[Axiom]) -> Vec<&AxiomKind> {
+    axioms.iter().map(|a| &a.kind).collect()
+}
+
+/// The audit of the invalidation of a run that removes `edit` from `rest` and `edit`, and
+/// whether the walk covers the index it leaves. The answer must be a fresh run's.
+fn audited_removal(rest: &str, edit: &str) -> (Option<scratch_audit::Audit>, bool) {
+    let (rest, edit) = (axioms(rest), axioms(edit));
+    let mut all = rest.clone();
+    all.extend(edit.iter().cloned());
+    let mut sat = Saturation::new();
+    sat.classify(&kinds(&all), None, &limits(1)).unwrap();
+    scratch_audit::take();
+    let changes = Changes {
+        added: &[],
+        removed: &kinds(&edit),
+    };
+    let got = sat
+        .classify(&kinds(&rest), Some(changes), &limits(1))
+        .unwrap();
+    assert!(got.stats.incremental, "{:?}", got.stats);
+    let want = Saturation::new()
+        .classify(&kinds(&rest), None, &limits(1))
+        .unwrap();
+    assert_eq!(got.taxonomy, want.taxonomy);
+    let covered = retract::supported(sat.index.as_ref().expect("a completed run"));
+    (scratch_audit::take(), covered)
+}
+
+/// Data restrictions that stay on the lattice of the EL rules, without the datatype
+/// checker, keep the coarse invalidation, also when the edit names only classes.
+#[test]
+fn data_on_the_lattice_keeps_the_coarse_invalidation() {
+    let base = "SubClassOf(:A :B) SubClassOf(:B :C) SubClassOf(:D :C)
+        SubClassOf(:B ObjectSomeValuesFrom(:r :D))";
+    let edit = "SubClassOf(:A :E)";
+    let (audit, covered) = audited_removal(base, edit);
+    assert!(covered);
+    assert!(audit.expect("the run invalidates by its premises").narrow);
+    for data in [
+        "SubClassOf(:B DataSomeValuesFrom(:d xsd:integer))
+         SubClassOf(DataSomeValuesFrom(:d xsd:integer) :HasD)",
+        "SubClassOf(:B DataHasValue(:d \"1\"^^xsd:integer))",
+    ] {
+        let data = data.replace("xsd:integer", "<http://www.w3.org/2001/XMLSchema#integer>");
+        let (audit, covered) = audited_removal(&format!("{base}\n{data}"), edit);
+        assert!(!covered, "{data}");
+        assert!(
+            !audit.expect("the run invalidates by its premises").narrow,
+            "{data}"
+        );
+    }
+}
+
+/// More entries than the walk reads between two polls.
+const MANY: usize = POLL_INVALIDATE + 1000;
+
+/// Ontologies whose removal reads more than [`MANY`] entries at one place of the
+/// invalidation for a single context, with the removed axioms.
+fn wide(at: retract::probe::At) -> (String, &'static str) {
+    use retract::probe::At;
+    let each = |f: &dyn Fn(usize) -> String| -> String { (0..MANY).map(f).collect() };
+    match at {
+        // the root closure of `X`, over its told superclasses
+        At::Closure => (
+            each(&|i| format!("SubClassOf(:X :C{i})\n")),
+            "SubClassOf(:X :Gone)",
+        ),
+        // the links out of `M` that the lost link into it composes with, each by two
+        // rows, whose targets go through the composition's scratch
+        At::Walk | At::Compose => (
+            format!(
+                "SubObjectPropertyOf(:r :r1) SubObjectPropertyOf(:r :r2)
+                 SubObjectPropertyOf(ObjectPropertyChain(:r1 :s) :t1)
+                 SubObjectPropertyOf(ObjectPropertyChain(:r2 :s) :t2)
+                 SubClassOf(ObjectSomeValuesFrom(:t1 :N0) :Q1)
+                 SubClassOf(ObjectSomeValuesFrom(:t2 :N1) :Q2)
+                 {}",
+                each(&|i| format!("SubClassOf(:M ObjectSomeValuesFrom(:s :N{i}))\n"))
+            ),
+            "SubClassOf(:A ObjectSomeValuesFrom(:r :M))",
+        ),
+        // the sources that keep their links into the cleared `M`
+        At::Reseed => (
+            format!(
+                "SubClassOf(ObjectSomeValuesFrom(:r :C) :D)
+                 {}",
+                each(&|i| format!("SubClassOf(:A{i} ObjectSomeValuesFrom(:r :M))\n"))
+            ),
+            "SubClassOf(:M :Old)",
+        ),
+        At::Idle => unreachable!("no place of the invalidation"),
+    }
+}
+
+/// Classifies the ontology, runs its removal by `stopped`, which stops the run, and
+/// checks that the classifier then answers as a fresh one does, also after a later edit.
+fn recovers(at: retract::probe::At, stopped: impl FnOnce(&mut Classifier)) {
+    let (rest, edit) = wide(at);
+    let (rest, edit) = (axioms(&rest), axioms(edit));
+    let mut all = rest.clone();
+    all.extend(edit.iter().cloned());
+    let mut k = Classifier::of(&all);
+    k.classify(&limits(1)).unwrap();
+    k.remove(&edit);
+    stopped(&mut k);
+    let got = k.classify(&limits(1)).unwrap();
+    let fresh = Classifier::of(&rest).classify(&limits(1)).unwrap();
+    assert_eq!(got.taxonomy, fresh.taxonomy, "{at:?}: after the stop");
+    k.add(&edit);
+    let got = k.classify(&limits(1)).unwrap();
+    let fresh = Classifier::of(&all).classify(&limits(1)).unwrap();
+    assert_eq!(got.taxonomy, fresh.taxonomy, "{at:?}: after the return");
+}
+
+/// A long list of one context is read with polls, so that a cancellation inside it stops
+/// the run, and the next run starts again.
+#[test]
+fn a_cancellation_inside_the_walk_starts_the_next_run_again() {
+    use retract::probe::{At, at as place};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for at in [At::Closure, At::Walk, At::Reseed] {
+        recovers(at, |k| {
+            let hit = Arc::new(AtomicBool::new(false));
+            let seen = hit.clone();
+            let stop = Limits {
+                cancelled: Some(Arc::new(move || {
+                    // the walk of links polls inside their composition or beside it
+                    let here = place() == at || at == At::Walk && place() == At::Compose;
+                    if here {
+                        seen.store(true, Ordering::Relaxed);
+                    }
+                    here
+                })),
+                ..limits(1)
+            };
+            let r = k.classify(&stop);
+            assert!(hit.load(Ordering::Relaxed), "{at:?}: no poll there");
+            assert!(matches!(r, Err(Error::Cancelled)), "{at:?}");
+        });
+    }
+}
+
+/// An admission that the budget refuses at any place of the walk leaves no part of it in
+/// a later answer, whether this run starts again by itself or the next one does.
+#[test]
+fn a_refused_admission_inside_the_walk_starts_again() {
+    use retract::probe::{At, refuse, refused};
+    for at in [At::Walk, At::Closure, At::Compose, At::Reseed] {
+        recovers(at, |k| {
+            refuse(at);
+            let r = k.classify(&limits(1));
+            assert!(refused(), "{at:?}: no admission there");
+            match r {
+                Ok(out) => assert!(!out.stats.incremental, "{at:?}"),
+                Err(e) => assert!(matches!(e, Error::Memory { .. }), "{at:?}: {e:?}"),
+            }
+        });
+    }
+}
+
+fn scratch(limits: &Limits) -> Scratch<'_> {
+    Scratch {
+        limits,
+        held: 0,
+        peak: 0,
+        lists: 0,
+    }
+}
+
+/// A composition over several rows admits its scratch before it grows, counts it among
+/// the lists, and polls.
+#[test]
+fn a_composition_admits_its_scratch() {
+    use super::index::CompScratch;
+    let all = axioms(
+        "SubObjectPropertyOf(:r :r1) SubObjectPropertyOf(:r :r2)
+         SubObjectPropertyOf(ObjectPropertyChain(:r1 :s) :t1)
+         SubObjectPropertyOf(ObjectPropertyChain(:r2 :s) :t2)
+         SubClassOf(:A ObjectSomeValuesFrom(:r :M))
+         SubClassOf(:M ObjectSomeValuesFrom(:s :N))
+         SubClassOf(ObjectSomeValuesFrom(:t1 :N) :Q1)
+         SubClassOf(ObjectSomeValuesFrom(:t2 :N) :Q2)",
+    );
+    let mut sat = Saturation::new();
+    sat.classify(&kinds(&all), None, &limits(1)).unwrap();
+    let roles = &sat.index.as_ref().expect("a completed run").roles;
+    let free = limits(1);
+    let mut several = 0;
+    for r1 in 0..roles.sup.len() as index::Role {
+        for r2 in 0..roles.sup.len() as index::Role {
+            let mut budget = scratch(&free);
+            let mut comp = CompScratch::default();
+            let mut work = retract::Work::new(&free);
+            let n = retract::compose(roles, r1, r2, &mut comp, &mut budget, &mut work)
+                .unwrap()
+                .len();
+            assert_eq!(comp.bytes(), budget.lists);
+            assert_eq!(budget.held, budget.lists);
+            if budget.lists == 0 {
+                continue;
+            }
+            several += 1;
+            assert!(n > 1, "two rows with different targets");
+            // one byte short of the peak refuses, before the last buffer is made
+            let tight = Limits {
+                max_memory: Some(budget.peak - 1),
+                ..limits(1)
+            };
+            let mut budget = scratch(&tight);
+            let mut comp = CompScratch::default();
+            let mut work = retract::Work::new(&tight);
+            let r = retract::compose(roles, r1, r2, &mut comp, &mut budget, &mut work);
+            assert!(matches!(r, Err(Error::Memory { .. })));
+            assert!(comp.bytes() < budget.held);
+            // and a poll that falls due inside it stops
+            let stop = Limits {
+                cancelled: Some(std::sync::Arc::new(|| {
+                    retract::probe::at() == retract::probe::At::Compose
+                })),
+                ..limits(1)
+            };
+            let mut budget = scratch(&stop);
+            let mut comp = CompScratch::default();
+            let mut work = retract::Work::new(&stop);
+            work.tick(POLL_INVALIDATE - 1).unwrap();
+            let r = retract::compose(roles, r1, r2, &mut comp, &mut budget, &mut work);
+            assert!(matches!(r, Err(Error::Cancelled)));
+        }
+    }
+    assert!(several > 0, "no pair composes by several rows");
+}

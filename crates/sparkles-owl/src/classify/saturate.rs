@@ -287,7 +287,7 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
 
     /// Removes a member and says whether it was one. A member of the hash set stays in
     /// the list until [`Small::retain_poll`] drops it, so that removing many members of a
-    /// long list takes constant time for each, and until then only [`Small::members`]
+    /// long list takes constant time for each, and until then only [`Small::scan`]
     /// and [`Small::contains`] read the set.
     pub(super) fn forget(&mut self, x: T) -> bool {
         match &mut self.set {
@@ -302,13 +302,13 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
         }
     }
 
-    /// The members, without those that [`Small::forget`] removed.
-    pub(super) fn members(&self) -> impl Iterator<Item = T> + '_ {
+    /// The entries of the list, with `None` for each that [`Small::forget`] removed, so
+    /// that a reader can count those too.
+    pub(super) fn scan(&self) -> impl Iterator<Item = Option<T>> + '_ {
         let set = self.set.as_ref().filter(|set| set.len() != self.list.len());
         self.list
             .iter()
-            .copied()
-            .filter(move |x| set.is_none_or(|set| set.contains(x)))
+            .map(move |&x| set.is_none_or(|set| set.contains(&x)).then_some(x))
     }
 
     /// Cooperative polling removal that drops elements from the backing hash set inline
@@ -1044,13 +1044,8 @@ impl State {
         }
     }
 
-    /// Removes the backward links whose source `gone` answers true for.
-    pub fn drop_links_where(&mut self, gone: impl Fn(Ex) -> bool) {
-        let _ = self.drop_links_where_poll(gone, &mut |_| Ok::<(), ()>(()));
-    }
-
-    /// Cooperative polling variant of [`State::drop_links_where`]. On `Err`, the caller's
-    /// dirty flag discards the kept state.
+    /// Removes the backward links whose source `gone` answers true for, counting the
+    /// entries read with `tick`. On `Err`, the caller discards the kept state.
     pub fn drop_links_where_poll<E>(
         &mut self,
         gone: impl Fn(Ex) -> bool,
@@ -1222,15 +1217,9 @@ impl State {
     /// numbers the index of each run gives anew. An unsatisfiable context reads no
     /// membership again, so it keeps none: its subsumers hold `owl:Nothing` and the
     /// subsumer that gave it, whose memberships the saturation never recorded. The map
-    /// grows only past [`State::disjoint_growth`], which the caller admits first.
-    pub fn reindex_disjoint(&mut self, ix: &Index) {
-        let mut noop = |_| Ok(());
-        self.reindex_disjoint_poll(ix, &mut noop)
-            .expect("noop poll never fails");
-    }
-
-    /// Like [`State::reindex_disjoint`], polling `tick` across subsumers and disjointness
-    /// memberships so large maps remain cooperatively interruptible.
+    /// grows only past [`State::disjoint_growth_poll`], which the caller admits first.
+    /// Polls `tick` across subsumers and disjointness memberships so large maps remain
+    /// cooperatively interruptible.
     pub fn reindex_disjoint_poll(
         &mut self,
         ix: &Index,
@@ -1266,7 +1255,7 @@ impl State {
     }
 
     /// The memberships of the subsumers in the index's disjointness sets, a bound on the
-    /// entries of the map that [`State::reindex_disjoint`] builds, polling `tick` per
+    /// entries of the map that [`State::reindex_disjoint_poll`] builds, polling `tick` per
     /// subsumer.
     fn disjoint_members_poll(
         &self,
@@ -1281,16 +1270,9 @@ impl State {
         Ok(total)
     }
 
-    /// The bytes of the table that [`State::reindex_disjoint`] allocates over `ix`, none
-    /// when the map it has holds the memberships. A table reserved for `n` entries has
-    /// at most `2n + 8` of capacity.
-    pub fn disjoint_growth(&self, ix: &Index) -> usize {
-        let mut noop = |_| Ok(());
-        self.disjoint_growth_poll(ix, &mut noop)
-            .expect("noop poll never fails")
-    }
-
-    /// Like [`State::disjoint_growth`], polling `tick` across the subsumer scan.
+    /// The bytes of the table that [`State::reindex_disjoint_poll`] allocates over `ix`,
+    /// none when the map it has holds the memberships. A table reserved for `n` entries has
+    /// at most `2n + 8` of capacity. Polls `tick` across the subsumer scan.
     pub fn disjoint_growth_poll(
         &self,
         ix: &Index,

@@ -42,9 +42,12 @@
 //! conclusion with two premises is found from whichever of them goes first. This also
 //! bounds the walk by the derivations of the contexts it changes, without a table of the
 //! facts it has seen.
+//!
+//! One fact can have as many consequences as its context has links, so the walk counts
+//! each entry it reads ([`Work`]) and not each fact, and polls within the lists.
 
-use super::index::{BOTTOM, CompScratch, Ex, Index, NO_ROLE, Node, Role, TOP};
-use super::{Error, Marks, POLL_INVALIDATE, Scratch, poll, saturate};
+use super::index::{BOTTOM, CompScratch, Ex, Index, NO_ROLE, Node, Role, Roles, TOP};
+use super::{Error, Limits, Marks, POLL_INVALIDATE, Scratch, poll, saturate};
 
 /// A fact to take away: that `ctx` is subsumed by `to` when `role` is [`NO_ROLE`], and
 /// otherwise that `ctx` links to the context `to` by `role`. With [`CLEARED`] it is what
@@ -100,6 +103,85 @@ pub(super) fn supported(ix: &Index) -> bool {
         && ix.top_chain.is_none()
         && ix.universal.is_empty()
         && ix.keys.is_empty()
+        && !has_data(ix)
+}
+
+/// Whether an axiom of the index names a data range. Data restrictions that the datatype
+/// checker does not take stay on the lattice of the OWL 2 EL rules, which derive them
+/// from each other by their ranges, and the walk has no rule for that.
+fn has_data(ix: &Index) -> bool {
+    ix.dt.is_some()
+        || !ix.vals.is_empty()
+        || !ix.neg_data.is_empty()
+        || ix.roles.data_range.iter().any(Option::is_some)
+}
+
+/// The entries that the invalidation has read since it last polled the run's deadline
+/// and cancellation.
+pub(super) struct Work<'l> {
+    limits: &'l Limits,
+    since: usize,
+}
+
+impl<'l> Work<'l> {
+    pub(super) fn new(limits: &'l Limits) -> Work<'l> {
+        Work { limits, since: 0 }
+    }
+
+    /// Counts `units` more entries, and polls once enough are read.
+    #[inline]
+    pub(super) fn tick(&mut self, units: usize) -> Result<(), Error> {
+        self.since = self.since.saturating_add(units);
+        if self.since >= POLL_INVALIDATE {
+            self.since = 0;
+            poll(self.limits)?;
+        }
+        Ok(())
+    }
+}
+
+/// The roles that chains compose `(r1, r2)` into. What `comp` grows by is admitted on
+/// the budget first and counts among its lists.
+pub(super) fn compose<'a>(
+    roles: &'a Roles,
+    r1: Role,
+    r2: Role,
+    comp: &'a mut CompScratch,
+    budget: &mut Scratch<'_>,
+    work: &mut Work<'_>,
+) -> Result<&'a [Role], Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Compose);
+    roles.comp_with_fallible(
+        r1,
+        r2,
+        comp,
+        |bytes, grow| {
+            if grow {
+                budget.grow_list(bytes)
+            } else {
+                budget.release_list(bytes);
+                Ok(())
+            }
+        },
+        |units| work.tick(units),
+    )
+}
+
+/// The sources of the links into `st` that keep their state.
+pub(super) fn kept_sources(
+    st: &saturate::State,
+    gone: &Marks,
+    work: &mut Work<'_>,
+) -> Result<usize, Error> {
+    let mut n = 0;
+    for (_, srcs) in &st.back {
+        for s in srcs.scan() {
+            work.tick(1)?;
+            n += usize::from(s.is_some_and(|s| !gone.has(s)));
+        }
+    }
+    Ok(n)
 }
 
 /// Whether the index has the rule that derives `k`, an intersection from its operands or
@@ -149,8 +231,11 @@ impl Rooted {
         nodes: &[Node],
         ix: &Index,
         budget: &mut Scratch<'_>,
+        work: &mut Work<'_>,
     ) -> Result<bool, Error> {
         if self.spans[me as usize].1 == 0 {
+            #[cfg(test)]
+            let _at = probe::enter(probe::At::Closure);
             let from = self.held.len();
             for e in [me, TOP] {
                 if self.seen.insert(e) {
@@ -164,17 +249,16 @@ impl Rooted {
                     Node::Conj(a, b) => [a, b],
                     _ => [d, d],
                 };
-                let both = ix
-                    .conj_of(head)
-                    .iter()
-                    .filter(|&&(p, _)| self.seen.has(p))
-                    .map(|&(_, k)| k);
-                // collected through `held`, so that `seen` is not borrowed as it grows
+                // collected through `held`, so that `seen` is not read as it grows
                 let at = self.held.len();
-                for k in both {
-                    budget.push(&mut self.held, k)?;
+                for &(p, k) in ix.conj_of(head) {
+                    work.tick(1)?;
+                    if self.seen.has(p) {
+                        budget.push(&mut self.held, k)?;
+                    }
                 }
                 for &t in ix.told_of(head).iter().chain(&operands) {
+                    work.tick(1)?;
                     budget.push(&mut self.held, t)?;
                 }
                 let mut end = at;
@@ -189,6 +273,7 @@ impl Rooted {
                 self.held.truncate(end);
             }
             for &e in &self.held[from..] {
+                work.tick(1)?;
                 self.seen.remove(e);
             }
             self.held[from..].sort_unstable();
@@ -223,55 +308,45 @@ pub(super) fn retract(
     touched: &mut Marks,
     budget: &mut Scratch<'_>,
 ) -> Result<Retracted, Error> {
-    let limits = budget.limits;
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Walk);
+    let mut work = Work::new(budget.limits);
     let roles = &ix.roles;
     let mut comp = CompScratch::default();
     // the intersections among the subsumers of the context last read, since the facts of
     // one context mostly follow each other
     let mut conjs: Vec<(Ex, Ex, Ex)> = Vec::new();
     let mut conjs_of = Ex::MAX;
-    let mut steps = 0usize;
     // a table's capacity can fall as entries leave it, so a state is measured first
     budget.grow(Marks::bytes_for(ctx.len()))?;
     let mut measured = Marks::new(ctx.len());
     let mut bytes = 0usize;
     let mut rooted = Rooted::new(ctx.len(), nodes.len(), budget)?;
-    // the targets of one composition, copied out of the shared scratch
-    let compose = |r1: Role, r2: Role, comp: &mut CompScratch, out: &mut Vec<Role>| {
-        out.clear();
-        roles
-            .comp_with_fallible(
-                r1,
-                r2,
-                comp,
-                |_, _| Ok::<(), Error>(()),
-                |_| Ok::<(), Error>(()),
-            )
-            .map(|ts| out.extend_from_slice(ts))
-    };
-    let mut targets: Vec<Role> = Vec::new();
     while let Some(Lost { ctx: me, role, to }) = queue.pop() {
-        steps += 1;
-        if steps.is_multiple_of(POLL_INVALIDATE) {
-            poll(limits)?;
-        }
+        work.tick(1)?;
         if role == CLEARED {
             let Some(c) = ctx.get_mut(me as usize).and_then(|c| c.get_mut()) else {
                 continue;
             };
             let st = c.st.get_mut();
             for &(s, x) in &st.props {
+                work.tick(1)?;
                 if !indexed(x, nodes, ix) {
                     for (r, srcs) in &st.back {
+                        work.tick(1)?;
                         if roles.sub(*r, s) {
-                            for e in srcs.members() {
-                                budget.push(&mut queue, Lost::sub(e, x))?;
+                            for e in srcs.scan() {
+                                work.tick(1)?;
+                                if let Some(e) = e {
+                                    budget.push(&mut queue, Lost::sub(e, x))?;
+                                }
                             }
                         }
                     }
                 }
             }
             for &k in &st.subs {
+                work.tick(1)?;
                 if !indexed(k, nodes, ix) {
                     budget.push(&mut queue, Lost::sub(me, k))?;
                 }
@@ -290,13 +365,14 @@ pub(super) fn retract(
                 continue;
             }
             if measured.insert(to) {
-                bytes += st.bytes();
+                bytes += st.bytes_poll(&mut |n| work.tick(n))?;
             }
             st.back[at].1.forget(me);
             if touched.insert(me) {
                 budget.push(&mut queue, Lost::cleared(me))?;
             }
             for &(s, x) in &st.props {
+                work.tick(1)?;
                 if roles.sub(role, s) {
                     budget.push(&mut queue, Lost::sub(me, x))?;
                 }
@@ -306,8 +382,9 @@ pub(super) fn retract(
             }
             // the link as the first of a chain's two
             for &(r2, f) in &st.fwd.list {
-                compose(role, r2, &mut comp, &mut targets)?;
-                for &t in &targets {
+                work.tick(1)?;
+                for &t in compose(roles, role, r2, &mut comp, budget, &mut work)? {
+                    work.tick(1)?;
                     budget.push(&mut queue, Lost::link(me, t, f))?;
                     if roles.is_empty_role(t) {
                         budget.push(&mut queue, Lost::sub(me, BOTTOM))?;
@@ -321,9 +398,11 @@ pub(super) fn retract(
                 let st = source.st.get_mut();
                 if st.fwd.contains(&(role, to)) {
                     for (r1, srcs) in &st.back {
-                        compose(*r1, role, &mut comp, &mut targets)?;
-                        for &t in &targets {
-                            for e in srcs.members() {
+                        work.tick(1)?;
+                        for &t in compose(roles, *r1, role, &mut comp, budget, &mut work)? {
+                            for e in srcs.scan() {
+                                work.tick(1)?;
+                                let Some(e) = e else { continue };
                                 budget.push(&mut queue, Lost::link(e, t, to))?;
                                 if roles.is_empty_role(t) {
                                     budget.push(&mut queue, Lost::sub(e, BOTTOM))?;
@@ -344,11 +423,11 @@ pub(super) fn retract(
         }
         // An unsatisfiable context stops deriving, so it can lack the facts between its
         // root and this one, by which a later walk would find that this one is lost.
-        if !st.bottom && rooted.derives(me, to, nodes, ix, budget)? {
+        if !st.bottom && rooted.derives(me, to, nodes, ix, budget, &mut work)? {
             continue;
         }
         if measured.insert(me) {
-            bytes += st.bytes();
+            bytes += st.bytes_poll(&mut |n| work.tick(n))?;
         }
         st.subs.remove(to);
         if touched.insert(me) {
@@ -357,8 +436,11 @@ pub(super) fn retract(
         if to == BOTTOM {
             st.bottom = false;
             for (_, srcs) in &st.back {
-                for e in srcs.members() {
-                    budget.push(&mut queue, Lost::sub(e, BOTTOM))?;
+                for e in srcs.scan() {
+                    work.tick(1)?;
+                    if let Some(e) = e {
+                        budget.push(&mut queue, Lost::sub(e, BOTTOM))?;
+                    }
                 }
             }
             continue;
@@ -368,11 +450,16 @@ pub(super) fn retract(
         }
         // the restrictions its links' sources hold for it
         for &(s, x) in &st.props {
+            work.tick(1)?;
             if matches!(nodes[x as usize], Node::Exist(_, f) if f == to) {
                 for (r, srcs) in &st.back {
+                    work.tick(1)?;
                     if roles.sub(*r, s) {
-                        for e in srcs.members() {
-                            budget.push(&mut queue, Lost::sub(e, x))?;
+                        for e in srcs.scan() {
+                            work.tick(1)?;
+                            if let Some(e) = e {
+                                budget.push(&mut queue, Lost::sub(e, x))?;
+                            }
                         }
                     }
                 }
@@ -404,12 +491,14 @@ pub(super) fn retract(
             Node::SelfLoop(_) => {
                 // which loops the restriction gave, alone or in a chain, is not recorded
                 for &l in &st.loops {
+                    work.tick(1)?;
                     budget.push(&mut queue, Lost::link(me, l, me))?;
                     if let Some(c) = roles.range.get(l as usize).copied().flatten() {
                         budget.push(&mut queue, Lost::sub(me, c))?;
                     }
                 }
                 for &x in &st.subs {
+                    work.tick(1)?;
                     if matches!(nodes[x as usize], Node::SelfLoop(_)) {
                         budget.push(&mut queue, Lost::sub(me, x))?;
                     }
@@ -418,6 +507,7 @@ pub(super) fn retract(
             _ => {}
         }
         for &t in ix.told_of(ix.head(to)) {
+            work.tick(1)?;
             if st.subs.contains(&t) {
                 budget.push(&mut queue, Lost::sub(me, t))?;
             }
@@ -426,12 +516,14 @@ pub(super) fn retract(
             conjs_of = me;
             conjs.clear();
             for &k in &st.subs {
+                work.tick(1)?;
                 if let Node::Conj(a, b) = nodes[k as usize] {
                     budget.push(&mut conjs, (a, b, k))?;
                 }
             }
         }
         for &(a, b, k) in &conjs {
+            work.tick(1)?;
             if a == to || b == to {
                 budget.push(&mut queue, Lost::sub(me, k))?;
             }
@@ -440,8 +532,65 @@ pub(super) fn retract(
     Ok(Retracted {
         lists: rooted.bytes()
             + queue.capacity() * size_of::<Lost>()
-            + conjs.capacity() * size_of::<(Ex, Ex, Ex)>(),
+            + conjs.capacity() * size_of::<(Ex, Ex, Ex)>()
+            + comp.bytes(),
         measured,
         bytes,
     })
+}
+
+/// Where in the invalidation the thread is, so that a test can stop a run or refuse its
+/// memory at one place.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::classify) enum At {
+        Idle,
+        Walk,
+        Closure,
+        Compose,
+        Reseed,
+    }
+
+    thread_local! {
+        static AT: Cell<At> = const { Cell::new(At::Idle) };
+        static REFUSE: Cell<Option<At>> = const { Cell::new(None) };
+    }
+
+    /// Restores the place it was made at.
+    pub(in crate::classify) struct Guard(At);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            AT.set(self.0);
+        }
+    }
+
+    pub(in crate::classify) fn enter(at: At) -> Guard {
+        Guard(AT.replace(at))
+    }
+
+    pub(in crate::classify) fn at() -> At {
+        AT.get()
+    }
+
+    /// Makes the next admission at `at` fail.
+    pub(in crate::classify) fn refuse(at: At) {
+        REFUSE.set(Some(at));
+    }
+
+    /// Whether no refusal waits.
+    pub(in crate::classify) fn refused() -> bool {
+        REFUSE.get().is_none()
+    }
+
+    pub(in crate::classify) fn refuses() -> bool {
+        let now = REFUSE.get() == Some(AT.get());
+        if now {
+            REFUSE.set(None);
+        }
+        now
+    }
 }

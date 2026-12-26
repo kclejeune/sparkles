@@ -1442,18 +1442,31 @@ again and a later walk could not find what other contexts took from them. A kept
 with a link to a cleared one sends that link again, and the taxonomy patch treats a kept
 context that gains a subsumer as changed.
 
-The walk covers an index without individuals, keys, data, universal restrictions, the top
-chain, Horn rules or Tier D. Any other index keeps the earlier invalidation. Contexts that
-hold a part of an added left side are still cleared when an edit both adds and removes
-axioms. The walk admits on the run's memory budget one bit for each interned expression,
-one bit and eight bytes for each context, its queue and the root derivations of the
-contexts it visits. It releases them before the saturation and polls for cancellation. A
-walk that stops with an error leaves no kept contexts, and the next run starts again.
+The walk overestimates the loss. A fact that another derivation still gives is taken away
+unless the root derivations of its context give it, so a context can be cleared and derive
+the same facts again, and the taxonomy patch then finds its row unchanged.
 
-A kept run also reads less that the edit does not touch. An edit of at most a sixteenth of
-the held axioms updates only its own entries in the table of held axioms. The bytes of the
-contexts carry over from the last run and follow the contexts that the invalidation
-changes, where each run had measured every context several times.
+The walk covers an index without individuals, keys, data, universal restrictions, the top
+chain, Horn rules or Tier D. Any other index keeps the earlier invalidation. An index has
+data when it holds a data range, a data restriction or a range of a data property, also when
+no data property needs the datatype checker and the edit names only classes. Contexts that
+hold a part of an added left side are still cleared when an edit both adds and removes
+axioms.
+
+The run admits the scratch of the invalidation on its memory budget before it allocates it.
+Up to four sets take a bit for each interned expression, and two sets of contexts take a bit
+for each context. The walk also keeps eight bytes for each context. Its queue of lost facts,
+the root derivations of the contexts it visits and the scratch of role compositions have no
+fixed bound and grow with what the removal reaches. The run releases all of it before the
+saturation. The invalidation counts each entry it reads and polls for a deadline or a
+cancellation every 4,096 entries, also within the root derivation, the composition and the
+links of one context. An invalidation that stops with an error leaves no kept contexts, and
+the next run starts again.
+
+A kept run also measures its contexts less often. Their bytes carry over from the last run
+and follow the contexts that the invalidation changes, where each run had measured every
+context several times. The table of held axioms is brought up to date in one pass after the
+run instead of two.
 
 The coverage patch takes a shortcut when no trigger of an added axiom outside OWL 2 EL is
 in a module it keeps. That test read the clean entities and not the base signature, against
@@ -1462,7 +1475,11 @@ what the shortcut assumes, and it now reads both.
 `retract_tests.rs` removes and returns axioms that exercise each rule, and compares every
 run with a fresh one. Its seeded sequences mix removals, additions and batches of both over
 hierarchies, chains, ranges, disjointness and reflexive roles at one and four threads.
-Debug builds compare the carried context bytes with a measurement of every context.
+Debug builds compare the carried context bytes with a measurement of every context. Further
+tests cancel a run inside the root derivation, the walk and the reseeding of cleared
+contexts, refuse an admission at each of these and in the role composition, and compare the
+runs after each with fresh ones. One stops and refuses a composition alone. Another checks that data on the lattice of the EL rules keeps the earlier
+invalidation.
 Edits of keys, data properties, datatypes and anonymous individuals still normalize every
 axiom, and the interner's growth is still counted after an edit rather than admitted before
 it. Item 1365 keeps both.
