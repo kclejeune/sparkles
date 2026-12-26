@@ -445,7 +445,8 @@ impl Store {
         Ok(LogState::Read(snap, charge))
     }
 
-    /// The commits whose states this store keeps, as ascending disjoint ranges.
+    /// The commits whose states this store keeps, as ascending disjoint ranges. The ranges
+    /// are gathered and sorted under `control`.
     fn retained_ranges<C: crate::budgeted::Control>(
         &self,
         head: u64,
@@ -453,12 +454,14 @@ impl Store {
     ) -> Result<Vec<(u64, u64)>> {
         if let Some(hist) = &self.history {
             let current = commit::generation_number(&self.snapshot().generation.name);
-            return Ok(control.lock(hist)?.reconstructable(current, head));
+            return control
+                .lock(hist)?
+                .reconstructable_with(current, head, control);
         }
-        Ok(match &self.mem_history {
-            Some(mem) => control.lock(mem)?.reconstructable(head),
-            None => vec![(head, head)],
-        })
+        match &self.mem_history {
+            Some(mem) => control.lock(mem)?.reconstructable_with(head, control),
+            None => Ok(vec![(head, head)]),
+        }
     }
 
     /// The state of the cold branch `id` that `error` says no generation retains, from
@@ -578,5 +581,78 @@ impl Store {
             next = next.max(to.saturating_add(1));
         }
         Ok(ranges)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{HistoryOptions, ReadControl, ReadLimit};
+    use std::cell::Cell;
+
+    /// Cancels the read at its check number `at`.
+    struct CancelAt {
+        checks: Cell<usize>,
+        at: usize,
+    }
+
+    impl ReadControl for CancelAt {
+        fn check_read(&self) -> Result<()> {
+            self.checks.set(self.checks.get() + 1);
+            if self.checks.get() >= self.at {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        }
+
+        fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+            HistoryOptions::default().temporary(memory_bytes)
+        }
+    }
+
+    #[test]
+    fn the_retained_ranges_are_gathered_under_the_reads_control() {
+        let dir = tempfile::tempdir().unwrap();
+        for s in [
+            Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap(),
+            Store::in_memory(StoreOptions::default()),
+        ] {
+            for i in 0..3 {
+                crate::sparql::update::update(
+                    &s,
+                    &format!("INSERT DATA {{ <urn:s{i}> <urn:p> {i} }}"),
+                    &Default::default(),
+                )
+                .unwrap();
+            }
+            let head = s.snapshot().commit;
+            let options = HistoryOptions::default();
+            let within = |options: &dyn ReadControl, memory: u64| {
+                s.retained_ranges(
+                    head,
+                    &ReadLimit {
+                        options,
+                        memory: Some(memory),
+                        held: 0,
+                    },
+                )
+            };
+            assert_eq!(
+                within(&options, 1 << 20).unwrap(),
+                s.retained_ranges(head, &crate::budgeted::Unlimited)
+                    .unwrap()
+            );
+            // the ranges are charged to the read
+            assert!(matches!(
+                within(&options, 512),
+                Err(Error::BudgetExceeded(_))
+            ));
+            // the lock is taken in two checks, so the third is made with the lock held
+            let cancel = CancelAt {
+                checks: Cell::new(0),
+                at: 3,
+            };
+            assert!(matches!(within(&cancel, 1 << 20), Err(Error::Cancelled)));
+        }
     }
 }
