@@ -10,6 +10,8 @@
   deduplicates, lists, expires and collects backups and checks that their blobs exist.
   Restore, `data` verification and copying from the repository need an identity, and
   otherwise fail with `read-capability-required`, which is HTTP status 403.
+- Verification fails with `incompatible-format` when this build cannot read the format or
+  codec of a blob. It reported such a blob as corrupt.
 - `sparkles repo key rotate-master` gives later backups the configured recipients. For a
   write-only repository, `--repository-identity-file` can stand beside another key, which
   then authenticates the repository.

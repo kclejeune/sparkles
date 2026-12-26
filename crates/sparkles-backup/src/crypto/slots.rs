@@ -305,10 +305,7 @@ pub(super) fn check_distinct(recipients: &[Recipient]) -> Result<()> {
 
 /// The descriptor's list of recipients.
 pub(super) fn recipient_list(recipients: &[Recipient]) -> Vec<String> {
-    recipients
-        .iter()
-        .map(|key| crate::blob::hex(&key.digest()))
-        .collect()
+    recipients.iter().map(Recipient::fingerprint).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +938,12 @@ pub(crate) fn config(message: &str) -> BackupError {
 /// Repository key metadata that fails authentication or consistency checks.
 pub(crate) fn tampered(message: &str) -> BackupError {
     BackupError::invalid_backup("encryption", message)
+}
+pub(super) fn other_kind() -> BackupError {
+    config("a key slot does not belong to this kind of repository")
+}
+pub(super) fn missing_recipients() -> BackupError {
+    tampered("the recipients' key slots do not match the repository's recipients")
 }
 pub(crate) fn incompatible() -> BackupError {
     BackupError::new(

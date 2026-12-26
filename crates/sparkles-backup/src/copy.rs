@@ -160,7 +160,7 @@ impl Repository {
         let mut report = CopyReport::default();
         let source_security = self.security().await?;
         source_security.check_read()?;
-        let target_security = destination.security().await?;
+        let target_security = destination.sealing_security().await?;
         let gear = destination
             .marker
             .chunking
@@ -335,8 +335,9 @@ impl Repository {
                 )
             )
         });
-        // The writer of a write-only destination cannot read a stored blob back.
-        if !may_archive && security.check_read().is_ok() {
+        // The writer of a write-only destination cannot read a stored blob back, not even
+        // with the identity of an earlier epoch.
+        if !may_archive && security.reads_active_epoch() {
             match self
                 .fetch_blob(&blob.id, blob.size, path, ctl, security)
                 .await

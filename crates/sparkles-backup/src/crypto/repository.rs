@@ -45,9 +45,9 @@ impl Snapshot {
     }
     /// The recipients that a writer wraps data keys to.
     pub fn recipients(&self) -> Result<&[Recipient]> {
-        self.recipients.as_deref().ok_or_else(|| {
-            slots::tampered("the recipients' key slots do not match the repository's recipients")
-        })
+        self.recipients
+            .as_deref()
+            .ok_or_else(slots::missing_recipients)
     }
     /// Refuse a handle that cannot read the blobs of a write-only repository.
     pub fn check_read(&self) -> Result<()> {
@@ -57,6 +57,32 @@ impl Snapshot {
             ));
         }
         Ok(())
+    }
+    /// Whether this handle can read the blobs that the active epoch's recipients can. An
+    /// identity of an earlier epoch alone cannot.
+    pub fn reads_active_epoch(&self) -> bool {
+        !self.write_only()
+            || self
+                .identities
+                .iter()
+                .any(|identity| self.descriptor.recipients.contains(&identity.fingerprint()))
+    }
+    /// Whether the stored key slots still hold exactly the active epoch's recipients.
+    fn recipients_stored(&self, slots: &[Slot]) -> Result<bool> {
+        let active = self.active();
+        for slot in slots.iter().filter(|slot| slot.epoch == active.epoch) {
+            if !slot.write_only() {
+                return Err(slots::other_kind());
+            }
+            slot.check_tag(active)?;
+        }
+        Ok(active_recipients(&self.descriptor, slots)?.is_some())
+    }
+    #[cfg(test)]
+    pub fn refuse_key_memory(&self, refuse: bool) {
+        self.opened
+            .refuse_memory
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
     }
     /// A new data key for one writing operation.
     pub fn data_key(&self) -> Result<data::DataKey> {
@@ -224,9 +250,7 @@ pub(super) fn unlock(
             ));
         }
         if slot.write_only() != descriptor.write_only {
-            return Err(slots::config(
-                "a key slot does not belong to this kind of repository",
-            ));
+            return Err(slots::other_kind());
         }
         options.policy.check_slot(slot)?;
         if slot.is_passphrase() && !phrases.insert((slot.epoch, slot.label.as_str())) {
@@ -473,6 +497,33 @@ impl KeyState {
         let fresh = Arc::new(open_snapshot(store, id, &self.options, dir, &known).await?);
         self.warn_other_recipients(&fresh.descriptor);
         *cache = Some(fresh.clone());
+        Ok(fresh)
+    }
+    /// The snapshot for an operation that stores blobs. The cached snapshot does not show
+    /// that a key slot was deleted or replaced, because that leaves the descriptor as it
+    /// is. A write-only repository therefore reads its slots again and refuses the
+    /// operation unless every recipient still has its slot. The caller holds the
+    /// repository's lock, which excludes a rotation.
+    pub async fn sealing_snapshot(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        id: Uuid,
+        dir: Option<&std::path::Path>,
+    ) -> Result<Arc<Snapshot>> {
+        let snapshot = self.snapshot(store, id, dir).await?;
+        if !snapshot.write_only() {
+            return Ok(snapshot);
+        }
+        if !snapshot.recipients_stored(&read_slots(store).await?)? {
+            return Err(slots::missing_recipients());
+        }
+        if snapshot.recipients.is_some() {
+            return Ok(snapshot);
+        }
+        // The slots were incomplete when this handle read them, and are restored now.
+        let fresh = Arc::new(open_snapshot(store, id, &self.options, dir, &snapshot.keys).await?);
+        fresh.recipients()?;
+        *self.cache.lock().await = Some(fresh.clone());
         Ok(fresh)
     }
     /// Configured recipients take effect only with a new epoch, so say so when they are

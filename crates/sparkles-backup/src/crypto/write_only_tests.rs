@@ -312,6 +312,48 @@ async fn tampered_blobs_and_unknown_versions_are_refused() {
         .unwrap();
     assert_eq!(report.status, VerifyStatus::Error);
     assert_eq!(report.backups[0].corrupt, std::slice::from_ref(&blob.id));
+
+    // A data key format of a newer release is not corruption, for verification or restore.
+    let target = tmp.path().join("unread");
+    store.put(&key, PutPayload::from(newer)).await.unwrap();
+    for names in [vec![], vec!["b".to_string()]] {
+        for verify in [VerifyLevel::Data, VerifyLevel::Restore] {
+            let error = recovery
+                .verify(&names, &level(verify, tmp.path()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Code::IncompatibleFormat);
+            assert_eq!(error.body()["blob"], blob.id);
+        }
+    }
+    assert_eq!(
+        refused_restore(&recovery, "b", &target).await,
+        Code::IncompatibleFormat
+    );
+
+    // Neither is a host that has no protected memory left for the data key.
+    store.put(&key, PutPayload::from(valid)).await.unwrap();
+    let limited = open(store.clone(), None, &reader(&ops)).await;
+    let snapshot = limited.security().await.unwrap().sealed.unwrap();
+    snapshot.refuse_key_memory(true);
+    for verify in [VerifyLevel::Data, VerifyLevel::Restore] {
+        let error = limited
+            .verify(&[], &level(verify, tmp.path()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidConfig);
+        assert!(error.to_string().contains("memory"), "{error}");
+    }
+    assert_eq!(
+        refused_restore(&limited, "b", &target).await,
+        Code::InvalidConfig
+    );
+    snapshot.refuse_key_memory(false);
+    let report = limited
+        .verify(&[], &level(VerifyLevel::Data, tmp.path()))
+        .await
+        .unwrap();
+    assert_eq!(report.status, VerifyStatus::Ok);
 }
 
 #[tokio::test]
@@ -505,6 +547,82 @@ async fn the_marker_and_slots_cannot_change_the_readers() {
         }
     }
     open(store.clone(), None, &options(4)).await;
+}
+
+/// The blobs and manifests in the store.
+async fn contents(store: &InMemory) -> BTreeSet<String> {
+    let listed = store.list(None).map_ok(|meta| meta.location.to_string());
+    let mut keys: BTreeSet<String> = listed.try_collect().await.unwrap();
+    keys.retain(|key| key.starts_with("blobs/") || key.starts_with("backups/"));
+    keys
+}
+
+#[tokio::test]
+async fn a_long_lived_writer_needs_every_recipients_slot_for_each_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    fixture::make_db(&db);
+    let (ops, spare, stranger) = (mlkem("ops"), mlkem("spare"), mlkem("stranger"));
+    let ordinary = open(Arc::new(InMemory::new()), None, &options(18)).await;
+    backup(&ordinary, &db, "copied").await;
+    let store = Arc::new(InMemory::new());
+    let opts = writer(19, &[&ops, &spare]);
+    let repo = open(store.clone(), None, &opts).await;
+    backup(&repo, &db, "first").await;
+    let slots = repository::read_slots(&repo.store).await.unwrap();
+    let id = spare.recipient.kek_id();
+    let slot = slots.iter().find(|slot| slot.kek_id == id).unwrap();
+    let key = repository::slot_key(slot.id);
+    let before = contents(&store).await;
+
+    let refuses = async |repo: &Repository| {
+        let named = |name: &str| CreateOptions {
+            name: name.into(),
+            dataset_name: "d".into(),
+            ..Default::default()
+        };
+        let source = || Source::from_closed_dir(&db).unwrap();
+        let single = repo.create(source(), &named("single")).await;
+        let run = repo
+            .create_run(vec![(source(), named(""))], None, &named("run"))
+            .await;
+        let copy = ordinary.copy_to(repo, &CopyOptions::default()).await;
+        for error in [
+            single.err().unwrap(),
+            run.err().unwrap(),
+            copy.err().unwrap(),
+        ] {
+            assert_eq!(error.code(), Code::InvalidBackup);
+            assert!(error.to_string().contains("recipients"), "{error}");
+        }
+        assert_eq!(contents(&store).await, before);
+    };
+    store.delete(&key).await.unwrap();
+    refuses(&repo).await;
+    // Another recipient's slot does not stand in for the missing one, even if a holder of
+    // the writer key made it.
+    let snapshot = repo.security().await.unwrap().sealed.unwrap();
+    let other = Slot::recipient(snapshot.active(), &stranger.recipient, slot.format).unwrap();
+    repository::put_slot(&repo.store, &other).await.unwrap();
+    refuses(&repo).await;
+    store.delete(&repository::slot_key(other.id)).await.unwrap();
+    // The handle still reads what a writer reads, and an identity still restores.
+    assert!(repo.manifest("first").await.is_ok());
+    let full = open(store.clone(), None, &both(19, &ops)).await;
+    restores(&full, "first", &db, tmp.path()).await;
+
+    // Handles opened before and during the loss both work once the slot is back.
+    let late = open(store.clone(), None, &opts).await;
+    refuses(&late).await;
+    let body = serde_json::to_vec(slot).unwrap();
+    store.put(&key, PutPayload::from(body)).await.unwrap();
+    backup(&repo, &db, "restored").await;
+    backup(&late, &db, "late").await;
+
+    // A rotation through the same handle replaces a lost slot.
+    store.delete(&key).await.unwrap();
+    assert_eq!(repo.key_rotate(&Ctl::default()).await.unwrap(), 2);
+    backup(&repo, &db, "rotated").await;
 }
 
 #[tokio::test]
@@ -792,6 +910,44 @@ async fn copies_change_the_access_mode_and_need_the_source_identity() {
     let back = open(Arc::new(InMemory::new()), None, &options(13)).await;
     source.copy_to(&back, &copy).await.unwrap();
     restores(&back, "two", &db, tmp.path()).await;
+}
+
+#[tokio::test]
+async fn an_earlier_identity_does_not_stop_a_copy_from_reusing_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    fixture::make_db(&db);
+    let (old, new) = (mlkem("old"), mlkem("new"));
+    let ordinary = open(Arc::new(InMemory::new()), None, &options(20)).await;
+    backup(&ordinary, &db, "one").await;
+    let store = Arc::new(InMemory::new());
+    open(store.clone(), None, &writer(21, &[&old])).await;
+    let sealed = open(store.clone(), None, &writer(21, &[&new])).await;
+    assert_eq!(sealed.key_rotate(&Ctl::default()).await.unwrap(), 2);
+    let copy = CopyOptions::default();
+    ordinary.copy_to(&sealed, &copy).await.unwrap();
+    let copied = sealed.manifest("one").await.unwrap();
+
+    // Without its manifest the backup is copied again and finds all of its blobs.
+    let manifest = layout::manifest_key("one");
+    let again = async |opts: &EncryptionOptions| {
+        store.delete(&manifest).await.unwrap();
+        let destination = open(store.clone(), None, opts).await;
+        ordinary.copy_to(&destination, &copy).await
+    };
+    for opts in [writer(21, &[&new]), both(21, &old), both(21, &new)] {
+        let report = again(&opts).await.unwrap();
+        assert_eq!((report.copied.len(), report.uploaded_blobs), (1, 0));
+    }
+    // Only an identity of the active epoch reads the blobs back, and finds a damaged one.
+    let blob = &copied.files[0].blobs[0];
+    let mut bad = stored(&store, &blob.id).await;
+    *bad.last_mut().unwrap() ^= 1;
+    let key = layout::blob_key(&blob.id);
+    store.put(&key, PutPayload::from(bad)).await.unwrap();
+    again(&both(21, &old)).await.unwrap();
+    let error = again(&both(21, &new)).await.unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
 }
 
 #[tokio::test]

@@ -155,6 +155,10 @@ impl Recipient {
         kek_id(&self.digest())
     }
     /// The full fingerprint, of which [`Self::kek_id`] shows the first bytes.
+    /// The full fingerprint, which a write-only repository's descriptor lists.
+    pub(super) fn fingerprint(&self) -> String {
+        crate::blob::hex(&self.digest())
+    }
     pub(super) fn digest(&self) -> [u8; primitive::SHA384_BYTES] {
         digest(self.suite, &self.public)
     }
@@ -227,6 +231,10 @@ impl RecoveryIdentity {
     }
     pub fn kek_id(&self) -> String {
         kek_id(&self.digest())
+    }
+    /// The full fingerprint, which a write-only repository's descriptor lists.
+    pub(super) fn fingerprint(&self) -> String {
+        crate::blob::hex(&self.digest())
     }
     pub(super) fn digest(&self) -> [u8; primitive::SHA384_BYTES] {
         digest(self.suite, &self.public)

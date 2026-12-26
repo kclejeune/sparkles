@@ -41,7 +41,7 @@ impl Repository {
     ) -> Result<BackupSummary> {
         let started = Instant::now();
         let created = crate::now_rfc3339();
-        let security = self.security().await?;
+        let security = self.sealing_security().await?;
         let selection = sources
             .iter()
             .map(|(s, o)| (o.dataset_name.as_str(), s.dataset_id))

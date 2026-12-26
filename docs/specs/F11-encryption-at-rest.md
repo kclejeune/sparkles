@@ -743,7 +743,9 @@ the fields of format 3, and the recipient slot's `tag` covers it.
 A writer wraps data keys to the public keys in the active epoch's slots. It first checks
 their tags, and that they are exactly the recipients of the marker. If a slot is missing
 or was replaced, the writer refuses to seal a blob, so no backup silently leaves a
-recipient out or includes a stranger.
+recipient out or includes a stranger. Deleting a slot does not change the marker, so each
+backup, run or copy into the repository reads the slots again when it starts, also through
+a handle that stays open. That costs one listing and one read for each slot.
 
 A blob has byte 6 set to `3`, and its header has a variable length:
 
@@ -787,7 +789,9 @@ always has the recipients of its epoch. The cost is 1,633 bytes in each blob for
 
 Builds that predate this format refuse the marker and the slots. This build refuses an
 unknown data key format in byte 7 with `incompatible-format`, and a newer slot format by
-its number.
+its number. Verification and restore fail with that code instead of reporting the blob as
+corrupt. They also pass on `read-capability-required`, and `invalid-config` when the host
+has no protected memory left for a data key.
 
 ## 7. Encryption at rest (Phases 3 and 4)
 
@@ -1919,7 +1923,8 @@ These properties limit the mode:
   repository. It then has to open the active epoch itself, and otherwise the repository
   is refused with `wrong-repository-key`.
 * A writer reuses an existing blob by its name and size and does not check its content.
-  Only a holder of an identity can find damaged content.
+  Only a holder of an identity can find damaged content. A copy into the repository reads
+  reused blobs back only with an identity of the active epoch.
 * An identity that was removed in a rotation opens no later epoch, so reading the older
   backups with it also needs the writer key. Verification of every backup at the `data`
   level needs the identities of all epochs that still hold backups.

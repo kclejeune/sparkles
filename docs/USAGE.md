@@ -3439,7 +3439,8 @@ Other repository commands can override the configured references with
 `--repository-key-command-argv`. The configured key policy, recipients and write-only
 setting still apply.
 `--repository-key-command-timeout` sets the command's timeout. Passphrase recovery also needs the original
-slot label, because it identifies the stored Argon2 salt:
+slot label, because it identifies the stored Argon2 salt. An identity file can stand beside
+the passphrase for a write-only repository, and the label is still the passphrase's:
 
 ```sh
 sparkles backup restore --repo file:///srv/backups/secure b1 --to /srv/recovered \
@@ -3567,6 +3568,11 @@ repository need an identity. Without one, the CLI exits with 1 and the server an
 `403 read-capability-required`. The writer can still read manifests, which hold file
 names, sizes and commit metadata, and it can test whether content that it guesses is in
 the repository.
+
+Each backup or copy to the repository first checks that every recipient still has its key
+slot, also in a server that keeps the repository open. If a slot is missing or was
+replaced, the operation fails with `invalid-backup` and stores nothing. A key rotation
+writes the slots of the configured recipients again.
 
 To change the recipients, edit `recipients` in the configuration and run
 `sparkles repo key rotate-master --repo vault`. Until then Sparkles keeps using the

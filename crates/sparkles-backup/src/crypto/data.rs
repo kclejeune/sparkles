@@ -299,7 +299,12 @@ const OPENED: usize = 32;
 
 /// The data keys a snapshot has unwrapped, by the hash of their wraps.
 #[derive(Default)]
-pub(crate) struct Opened(Mutex<VecDeque<([u8; primitive::SHA384_BYTES], Arc<LockedKey>)>>);
+pub(crate) struct Opened {
+    keys: Mutex<VecDeque<([u8; primitive::SHA384_BYTES], Arc<LockedKey>)>>,
+    /// Fail as on a host without protected memory for another key.
+    #[cfg(test)]
+    pub refuse_memory: std::sync::atomic::AtomicBool,
+}
 
 impl Opened {
     /// The data key of a verified header.
@@ -318,11 +323,19 @@ impl Opened {
                 .find(|(known, _)| *known == hash)
                 .map(|(_, key)| key.clone())
         };
-        if let Some(key) = find(&self.0.lock().unwrap()) {
+        if let Some(key) = find(&self.keys.lock().unwrap()) {
             return Ok(key);
         }
-        let key = Arc::new(LockedKey::new(unwrap(header, repository, identities)?)?);
-        let mut opened = self.0.lock().unwrap();
+        let secret = unwrap(header, repository, identities)?;
+        #[cfg(test)]
+        if self
+            .refuse_memory
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(super::memory::unavailable());
+        }
+        let key = Arc::new(LockedKey::new(secret)?);
+        let mut opened = self.keys.lock().unwrap();
         // Another reader may have unwrapped the same key meanwhile.
         if let Some(key) = find(&opened) {
             return Ok(key);
@@ -349,7 +362,10 @@ fn unwrap(
         else {
             continue;
         };
-        let kek = identity.decapsulate(wrap.encapsulation)?;
+        // A bad encapsulation is a fault of the blob, not of this handle's keys.
+        let kek = identity
+            .decapsulate(wrap.encapsulation)
+            .map_err(|_| invalid("a wrapped data key has an invalid key encapsulation"))?;
         let opened = primitive::open(
             kek.as_ref(),
             [0; 12],
@@ -371,4 +387,27 @@ fn unwrap(
         read_capability_required("no configured recovery identity opens this backup's data key")
             .with("expectedKekIds", expected),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::generate_identity;
+
+    #[test]
+    fn an_invalid_encapsulation_is_a_fault_of_the_blob() {
+        let made = generate_identity(RecipientSuite::P384).unwrap();
+        let recipient = Recipient::parse("reader", made.recipient.as_bytes()).unwrap();
+        let identity = RecoveryIdentity::parse("reader", &made.identity).unwrap();
+        let repository = Uuid::new_v4();
+        let keys = EpochKeys::new(repository, 1, primitive::random_key().unwrap()).unwrap();
+        let mut data = DataKey::generate(repository, 1, &[recipient]).unwrap();
+        // A holder of the writer key authenticates a malformed P-384 point.
+        data.wraps[1 + KEY_HASH] = 0;
+        let sealed = keys.seal_data_blob(&data, b"plain").unwrap();
+        let header = Header::parse(&sealed.bytes).unwrap();
+        header.verify(&keys, &sealed.id).unwrap();
+        let opened = Opened::default().data_key(&header, repository, &[identity]);
+        assert_eq!(opened.err().unwrap().code(), Code::InvalidBackup);
+    }
 }

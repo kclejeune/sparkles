@@ -890,12 +890,7 @@ impl Repository {
             };
             match result {
                 Ok(plain) => return Ok(plain),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        Code::IncompatibleFormat | Code::ReadCapabilityRequired
-                    ) =>
-                {
+                Err(error) if error.code().leaves_blob_unjudged() => {
                     return Err(error.with("blob", id).with("path", path).into());
                 }
                 Err(why) if attempt < BLOB_RETRIES => {

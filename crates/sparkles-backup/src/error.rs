@@ -129,6 +129,17 @@ impl Code {
         Code::Internal,
     ];
 
+    /// Whether a failure to decode a stored blob comes from this build, handle or host
+    /// instead of from the blob: a format it cannot read, no identity for the blob, or no
+    /// protected memory for its key (`invalid-config`). Such a blob is not corrupt, and
+    /// fetching it again does not help.
+    pub(crate) fn leaves_blob_unjudged(self) -> bool {
+        matches!(
+            self,
+            Code::IncompatibleFormat | Code::ReadCapabilityRequired | Code::InvalidConfig
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Code::InvalidName => "invalid-name",

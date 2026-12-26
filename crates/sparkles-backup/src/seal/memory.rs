@@ -114,7 +114,7 @@ pub(crate) fn core_dumps_disabled() -> bool {
     limits.current == Some(0) && limits.maximum == Some(0)
 }
 
-fn unavailable() -> BackupError {
+pub(crate) fn unavailable() -> BackupError {
     BackupError::new(
         Code::InvalidConfig,
         "protected repository key memory is unavailable",

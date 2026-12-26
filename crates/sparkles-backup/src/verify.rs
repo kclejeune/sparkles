@@ -465,8 +465,7 @@ impl Repository {
         .map_err(|e| BackupError::internal(format!("a verify worker failed: {e}")))?;
         match decoded {
             Ok(()) => Ok(BlobState::Ok),
-            // An identity that this handle lacks says nothing about the blob.
-            Err(error) if error.code() == Code::ReadCapabilityRequired => Err(error),
+            Err(error) if error.code().leaves_blob_unjudged() => Err(error),
             Err(_) => Ok(BlobState::Corrupt),
         }
     }

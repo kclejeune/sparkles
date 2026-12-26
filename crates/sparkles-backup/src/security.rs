@@ -100,6 +100,14 @@ impl Security {
         }
         Ok(())
     }
+    /// Whether this handle can read back the blobs that it writes.
+    pub fn reads_active_epoch(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.sealed {
+            return keys.reads_active_epoch();
+        }
+        true
+    }
     #[cfg(feature = "encryption")]
     fn data_key(
         &self,
@@ -253,6 +261,20 @@ impl Repository {
     /// copies from it and content verification.
     pub async fn check_read_capability(&self) -> Result<()> {
         self.security().await?.check_read()
+    }
+    /// The snapshot of an operation that stores blobs, taken under the repository's lock.
+    /// A write-only repository is refused here when a recipient's key slot is missing.
+    pub(crate) async fn sealing_security(&self) -> Result<Security> {
+        #[cfg(feature = "encryption")]
+        if let KeyOptions::Local(keys) = &self.key_options {
+            let dir = self.cache.dir.as_deref();
+            let sealed = keys.sealing_snapshot(&self.store, self.marker.id, dir);
+            return Ok(Security {
+                sealed: Some(sealed.await?),
+                ..Security::default()
+            });
+        }
+        self.security().await
     }
     pub(crate) async fn security(&self) -> Result<Security> {
         let _ = &self.key_options;

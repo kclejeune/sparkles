@@ -253,7 +253,7 @@ impl Repository {
         let created = crate::now_rfc3339();
         let guard = lock::acquire(self, LockKind::Shared, LockOperation::Create, &o.ctl).await?;
         let r = async {
-            let security = self.security().await?;
+            let security = self.sealing_security().await?;
             let (m, _lease) = self
                 .prepare(src, o, started, created, &guard, &security)
                 .await?;
