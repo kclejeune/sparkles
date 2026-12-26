@@ -286,6 +286,13 @@ fn check_segment_reads(named: bool) {
     let gspo = snap.perm(Perm::Gspo);
     {
         let base = Base::new(snap.clone(), &[g]).unwrap();
+        // Counting the graph's facts can decode the graph column of a block that holds
+        // two graphs whole, so the probes are held to what they add to the cache.
+        let whole = |b: usize, c: usize| snap.cache.has_cols(gspo, b, 1 << c);
+        let before: Vec<[bool; 4]> = (0..gspo.blocks.len())
+            .map(|b| std::array::from_fn(|c| whole(b, c)))
+            .collect();
+        let misses = snap.cache.misses();
         let have: rustc_hash::FxHashSet<Triple> = all.iter().copied().collect();
         let mut probes: Vec<Triple> = Vec::new();
         for _ in 0..3 {
@@ -299,16 +306,15 @@ fn check_segment_reads(named: bool) {
         probes.dedup();
         let want: Vec<bool> = probes.iter().map(|t| have.contains(t)).collect();
         assert_eq!(base.contains_sorted(&probes).unwrap(), want);
-        assert!(snap.cache.misses() > 0, "the probes decoded nothing");
+        assert!(snap.cache.misses() > misses, "the probes decoded nothing");
         for (b, m) in gspo.blocks.iter().enumerate() {
-            // The cache makes a column from the block's keys when they prove that it holds
-            // one value, and reports it as held although nothing decoded it. The graph is
-            // such a column in a block of one graph, whether GSPO is stored or not. The
-            // subject varies in every block, so it and the columns after it are checked.
+            // The cache reports a column that the block's keys prove constant as held,
+            // although nothing decoded it. The graph is such a column in a large block of
+            // one graph. The subject, predicate and object are not, in any block.
             assert_ne!(m.first[..2], m.last[..2]);
-            for c in (0..4).filter(|&c| m.first[..=c] != m.last[..=c]) {
+            for (c, &held) in before[b].iter().enumerate() {
                 assert!(
-                    !snap.cache.has_cols(gspo, b, 1 << c),
+                    !whole(b, c) || (c == 0 && held),
                     "the probes decoded column {c} of block {b} whole"
                 );
             }
