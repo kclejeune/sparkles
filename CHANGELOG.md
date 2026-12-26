@@ -58,8 +58,8 @@
 
 ### Request overhead
 
-- A request no longer copies the whole middleware stack at every layer, which saves about
-  28,500 user-space instructions on a small SPARQL query.
+- The HTTP middleware layers now share the service below them, so a request no longer copies
+  the rest of the middleware stack at every layer.
 
 ### Read-only openCypher
 

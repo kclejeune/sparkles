@@ -75,7 +75,8 @@ patterns for every request and for the current one.
 | `star-lookup` | 2,439.0 thousand | **2,433.9 thousand** |
 
 *Instructions were counted on Atlas with both binaries built in the Nix development shell,
-before the result buffer of the next section (see [Run environment](#run-environment)).*
+before the [result buffer](#the-cost-of-result-serialization) (see
+[Run environment](#run-environment)).*
 
 In 16 pinned rounds of 200 SPARQL JSON requests on forge, `star-lookup` took 2.0% less
 client time without the references, 0.559 ms against 0.570 ms, and was faster in all 16
@@ -83,34 +84,6 @@ rounds. `values-star` took 0.6% less, and `count-all`, `path-plus` and `types-gr
 moved by 0.7% or less, which is within their noise at about 0.27 ms of client time. A
 request in the Sparkles format names its patterns and pays these instructions, since its
 answer shows them.
-
-### The cost of copying the middleware stack
-
-Axum's function middleware clones the service that it wraps on every call, and each layer
-of the router boxes the one below it. A request therefore copied the rest of the stack
-again at every layer, so the copies grew with the square of the number of layers. Each
-layer now holds the service below it behind a shared pointer
-(`crates/sparkles-http/src/shared_service.rs`), and the copies grow linearly. The first two
-columns give `instructions:u` per request of a TSV request at 10.5M over a new connection,
-in 8 rounds of A,B,B,A with 200 counted requests per query and process. The ratios give the
-client's median time with both servers running on one CPU and requests alternating between
-them, over 12 restarts of 1,300 request pairs, with 95% bootstrap intervals.
-
-| Query | Copied stack | Shared stack | Time ratio, open connection | Time ratio, new connection |
-|---|--:|--:|--:|--:|
-| `count-all` | 355.3 thousand | **327.0 thousand** | 0.979 (0.977 to 0.983) | 0.978 (0.974 to 0.982) |
-| `distinct-obj` | 352.9 thousand | **324.4 thousand** | 0.978 (0.976 to 0.982) | 0.980 (0.976 to 0.983) |
-| `path-plus` | 372.4 thousand | **343.8 thousand** | 0.977 (0.967 to 0.982) | 0.978 (0.970 to 0.982) |
-| `values-star` | 802.8 thousand | **774.2 thousand** | 0.980 (0.952 to 1.064) | 0.985 (0.959 to 1.053) |
-
-*Measured on Atlas between `e50990dc8` and the change, while other builds ran on the host.
-In a comparison of the first build against itself every median ratio was between 0.996 and
-1.008.*
-
-The saving is about 28,500 instructions per request, and 3 to 6 µs for the first three
-queries. The time of `values-star` is unresolved, since its intervals reach 1. The layers
-wrap every route, but only these four queries were measured. The published `curl` times of these queries include about 3.5 ms of client startup, which hides a change of this
-size.
 
 ### The cost of result serialization
 
