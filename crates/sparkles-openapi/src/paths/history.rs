@@ -319,7 +319,7 @@ pub(super) fn history(p: &mut Paths) {
             .query("wait", num().max(60), "Seconds to wait for a commit.")
             .q_str("graph", "Only the changes in this graph: a graph IRI, or `default`.")
             .q_bool("default", "Only the changes in the default graph.")
-            .param("format")
+            .params(&["timeout", "format"])
             .hdr_str("Last-Event-ID", "Resume an event stream after this commit.")
             .resp_h("200", "The commits.", Some(props! {
                 "application/json": props! { "schema": sref("ChangeFeed") },
@@ -329,7 +329,7 @@ pub(super) fn history(p: &mut Paths) {
             }), headers! {
                 "Sparkles-Changes-Next": hdr("The commit to ask after next.", int()),
             })
-            .errors(&[400, 410, 507])
+            .errors(&[400, 408, 410, 507])
             .paginated("seq", &["after", "limit"], "next");
 
         GET "/{ds}/history" => "historyChanges", "History query"
@@ -345,8 +345,9 @@ pub(super) fn history(p: &mut Paths) {
             .query("order", string_enum(&["asc", "desc"]).default_val("asc"), "Oldest or newest commits first.")
             .query("limit", int1().default_val(1000), "The most changes or periods listed, at most `--max-rows`.")
             .q_bool("periods", "List the periods of the quads. Not with `op` or `order`.")
+            .param("timeout")
             .ok("The changes, and the commits whose changes are not recorded.", "HistoryChanges")
-            .errors(&[400, 501, 507]);
+            .errors(&[400, 408, 501, 507]);
     }}
 }
 

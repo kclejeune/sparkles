@@ -81974,6 +81974,9 @@
             }
           },
           {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
             "$ref": "#/components/parameters/format"
           },
           {
@@ -82031,6 +82034,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
           },
           "410": {
             "$ref": "#/components/responses/Gone"
@@ -86255,6 +86261,9 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
           }
         ],
         "responses": {
@@ -86279,6 +86288,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
           },
           "501": {
             "$ref": "#/components/responses/NotImplemented"

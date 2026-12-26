@@ -35191,6 +35191,8 @@ export interface operations {
                 graph?: string;
                 /** @description Only the changes in the default graph. */
                 default?: boolean;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
             };
@@ -35224,6 +35226,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             410: components["responses"]["Gone"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
@@ -36943,6 +36946,8 @@ export interface operations {
                 limit?: number;
                 /** @description List the periods of the quads. Not with `op` or `order`. */
                 periods?: boolean;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
             };
             header?: never;
             path: {
@@ -36966,6 +36971,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             501: components["responses"]["NotImplemented"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
