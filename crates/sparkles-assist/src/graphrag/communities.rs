@@ -226,6 +226,11 @@ fn selected_for(
     // who owns the graph does not depend on what the caller may see
     let mut opts = r.timed()?;
     opts.graphs = None;
+    // The row limits are for the caller's own reads. A reports graph with more reports than
+    // that would otherwise read as one whose owner is unknown, which turns GraphRAG off. The
+    // deadline and the memory limit still hold.
+    opts.max_rows = None;
+    opts.max_rows_produced = None;
     Ok(selected_from(st, ds, |q| {
         Ok(r.execute(q, opts)?
             .rows()?

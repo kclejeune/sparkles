@@ -269,13 +269,15 @@ it. Dropping the graph frees it.
 
 The owner of a reports graph is checked in the same snapshot that the reports are read
 from. This holds for the routes, the review inbox, the Explore overview, Ask,
-`community_reports`, `recall` and the memory brief, and a reader of an evidence view asks
-that view. A review holds the write lock of the settings and checks the owner once more
-under the writer lock of the store, on the state that it is written to. It also looks for
-the report and its link from the community there. A direct write that mixes the graph or
+`community_reports`, `recall` and the memory brief, and a reader of an evidence view
+asks that view. That question is not under the row limits of the request, since a
+reports graph with more reports than the limit would otherwise read as disabled. A
+review holds the write lock of the settings and checks the owner once more under the
+writer lock of the store, on the state that it is written to. It also looks for the
+report and its link from the community there. A direct write that mixes the graph or
 drops the report right before it therefore refuses the review. Each commit of a build
-checks the owner under the same lock, and compares the levels, report links and statuses of
-the graph with those of its last check.
+checks the owner under the same lock, and compares the levels, report links and statuses
+of the graph with those of its last check.
 
 The Explore overview applies the same rules to a graph that a request names and to the
 graph in a group id, before it looks for a cached answer. A withheld graph is answered
