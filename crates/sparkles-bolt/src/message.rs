@@ -3,7 +3,7 @@
 use crate::frame::chunked;
 use crate::handshake::Version;
 use crate::packstream::{self, Structure, Value};
-use crate::status::{Failure, Filter, Minimum, Severity, Status};
+use crate::status::{Classes, Failure, Filter, Minimum, Severity, Status};
 use std::sync::Arc;
 
 /// The most bookmarks of one request, and the most bytes of one.
@@ -165,7 +165,7 @@ pub struct Extra {
     pub impersonate: bool,
     /// the changes to the filter of the connection
     pub minimum: Option<Minimum>,
-    pub disabled: Option<std::collections::BTreeSet<String>>,
+    pub disabled: Option<Classes>,
 }
 
 impl Extra {
@@ -173,10 +173,7 @@ impl Extra {
     pub fn filter(&self, base: &Filter) -> Filter {
         Filter {
             minimum: self.minimum.or(base.minimum),
-            disabled: self
-                .disabled
-                .clone()
-                .unwrap_or_else(|| base.disabled.clone()),
+            disabled: self.disabled.unwrap_or(base.disabled),
         }
     }
 }
@@ -318,18 +315,13 @@ impl Options {
         )
     }
 
-    fn disabled(
-        &mut self,
-        version: Version,
-    ) -> Result<Option<std::collections::BTreeSet<String>>, Refused> {
+    fn disabled(&mut self, version: Version) -> Result<Option<Classes>, Refused> {
         let key = if version < Version::V5_6 {
             "notifications_disabled_categories"
         } else {
             "notifications_disabled_classifications"
         };
-        Ok(self
-            .texts(key)?
-            .map(|l| l.into_iter().map(|s| s.to_string()).collect()))
+        Ok(self.texts(key)?.map(|l| l.iter().map(|s| &**s).collect()))
     }
 }
 

@@ -6,7 +6,7 @@ use super::{Target, plan, values};
 use sparkles::sparql::depth;
 use sparkles::sparql::pool::PoolGrant;
 use sparkles::{Budget, BudgetKind, Error};
-use sparkles_bolt::backend::{Deadline, End, Fetch, Fetched, Rows};
+use sparkles_bolt::backend::{Deadline, End, Fetch, Fetched, Unsent};
 use sparkles_bolt::message::Mode;
 use sparkles_bolt::status::{Note, Notice, Status};
 use sparkles_cypher::run::PAGE;
@@ -19,8 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tracing::Span;
 
-/// The most bytes of one row without a limit of the server.
+/// The most bytes of the message of one row, whatever the limit of the result.
 const MAX_ROW: u64 = 4 << 30;
+
+/// The bytes that the next row of a result may take, after `used` bytes of rows.
+fn room(limit: Option<u64>, used: u64) -> u64 {
+    limit.map_or(MAX_ROW, |l| l.saturating_sub(used).min(MAX_ROW))
+}
 
 pub(super) enum Answer {
     Rows { engine: Box<Engine>, profile: bool },
@@ -56,7 +61,7 @@ pub struct Cursor {
     pub(super) fields: Vec<Arc<str>>,
     /// the columns with a value that went as a string
     pub(super) inexact: Vec<bool>,
-    /// the most bytes of `RECORD` messages, and those sent
+    /// the most bytes of all `RECORD` messages with their framing, and those sent
     pub(super) limit: Option<u64>,
     pub(super) sent: u64,
     pub(super) _running: Registration,
@@ -138,6 +143,7 @@ impl Cursor {
         let closed = fetch.rows.is_none() && fetch.rows_out.is_none() && !profile;
         let mut out = fetch.rows_out;
         let mut rows = 0;
+        let before = *sent;
         while !closed && fetch.rows.is_none_or(|n| rows < n) {
             let left = fetch.rows.map_or(PAGE as u64, |n| n - rows);
             let page = usize::try_from(left).map_or(PAGE, |n| n.min(PAGE));
@@ -146,26 +152,30 @@ impl Cursor {
             };
             rows += batch.len() as u64;
             let Some(out) = &mut out else { continue };
-            let before = *sent;
             for row in batch.rows() {
-                let used = before + out.sent();
-                let room = limit.unwrap_or(MAX_ROW).saturating_sub(used).min(MAX_ROW);
-                if !values::fits(row, room) {
-                    return Err(request.engine(too_large(*limit, used)));
-                }
-                out.row(row.len(), |to| {
+                let room = room(*limit, before + out.encoded());
+                // nothing of a row that is refused has been sent
+                let written = out.row(row.len(), room, |to| {
                     for (v, inexact) in row.iter().zip(&mut *inexact) {
+                        if to.full() {
+                            break;
+                        }
                         values::write(to, v, inexact);
                     }
-                })
-                .map_err(|_| request.engine(Error::Cancelled))?;
+                });
+                if let Err(e) = written {
+                    *sent = before + out.sent();
+                    return Err(request.engine(match e {
+                        Unsent::Gone => Error::Cancelled,
+                        Unsent::TooLarge if room == MAX_ROW => too_large(MAX_ROW),
+                        Unsent::TooLarge => too_large(limit.unwrap_or(MAX_ROW)),
+                    }));
+                }
             }
-            out.flush().map_err(|_| request.engine(Error::Cancelled))?;
-            if limit.is_some_and(|l| before + out.sent() > l) {
-                return Err(request.engine(too_large(*limit, before + out.sent())));
-            }
+            let flushed = out.flush();
+            *sent = before + out.sent();
+            flushed.map_err(|_| request.engine(Error::Cancelled))?;
         }
-        *sent += out.as_ref().map_or(0, Rows::sent);
         if !closed && engine.has_more().map_err(|e| request.cypher(e))? {
             return Ok(Fetched { rows, end: None });
         }
@@ -257,11 +267,27 @@ pub(super) fn report(refusal: &Refusal) -> RequestReport {
     }
 }
 
-fn too_large(limit: Option<u64>, used: u64) -> Error {
-    let limit = limit.unwrap_or(MAX_ROW);
+fn too_large(limit: u64) -> Error {
     Error::BudgetExceeded(Budget {
         kind: BudgetKind::ResultBytes,
         limit,
-        requested: used.max(limit.saturating_add(1)),
+        requested: limit.saturating_add(1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ceiling of a row is not one of a result without a limit.
+    #[test]
+    fn the_room_of_a_row() {
+        assert_eq!(room(None, 0), MAX_ROW);
+        assert_eq!(room(None, 100 * MAX_ROW), MAX_ROW);
+        assert_eq!(room(Some(10), 4), 6);
+        assert_eq!(room(Some(10), 10), 0);
+        assert_eq!(room(Some(10), 11), 0);
+        assert_eq!(room(Some(3 * MAX_ROW), MAX_ROW), MAX_ROW);
+        assert_eq!(room(Some(3 * MAX_ROW), 3 * MAX_ROW - 5), 5);
+    }
 }

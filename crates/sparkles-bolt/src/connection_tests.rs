@@ -23,6 +23,8 @@ struct Fake {
     /// the grants of the user have changed
     changed: AtomicBool,
     produced: Arc<AtomicU64>,
+    /// the bytes that all accounts hold
+    input: Arc<AtomicU64>,
 }
 
 struct Held(Arc<AtomicI64>);
@@ -50,11 +52,26 @@ struct Cursor {
     _held: Held,
 }
 
-struct Unlimited;
+struct Metered {
+    held: u64,
+    total: Arc<AtomicU64>,
+}
 
-impl Account for Unlimited {
+impl Account for Metered {
     fn resize(&mut self, bytes: u64) -> bool {
-        bytes < 1 << 30
+        if bytes >= 1 << 30 {
+            return false;
+        }
+        self.total.fetch_add(bytes, Ordering::SeqCst);
+        self.total.fetch_sub(self.held, Ordering::SeqCst);
+        self.held = bytes;
+        true
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        self.resize(0);
     }
 }
 
@@ -63,10 +80,13 @@ impl Backend for Fake {
     type Login = bool;
     type Transaction = Arc<str>;
     type Cursor = Cursor;
-    type Account = Unlimited;
+    type Account = Metered;
 
-    fn account(&self) -> Unlimited {
-        Unlimited
+    fn account(&self) -> Metered {
+        Metered {
+            held: 0,
+            total: self.input.clone(),
+        }
     }
 
     fn upgrade(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -80,6 +100,9 @@ impl Backend for Fake {
         match credentials {
             Credentials::None => Ok(false),
             Credentials::Basic { password, .. } if &*password == "right" => Ok(true),
+            Credentials::Basic { password, .. } if &*password == "never" => {
+                std::future::pending().await
+            }
             _ => Err(Failure::new(Status::Unauthorized, "wrong")),
         }
     }
@@ -96,7 +119,13 @@ impl Backend for Fake {
     }
 
     async fn begin(&self, _: Call<'_, Fake>, extra: &Extra) -> Result<Begun<Arc<str>>, Failure> {
-        let database = self.route(&false, extra.database.as_deref(), &[])?;
+        let mut name = extra.database.as_deref();
+        if name == Some("slow") {
+            // a backend that does not look at the deadline
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            name = None;
+        }
+        let database = self.route(&false, name, &[])?;
         self.transactions.fetch_add(1, Ordering::SeqCst);
         Ok(Begun {
             transaction: database.clone(),
@@ -180,7 +209,7 @@ impl Backend for Fake {
                 }
                 if let Some(out) = &mut f.rows_out {
                     let n = c.left as i64;
-                    let sent = out.row(1, |to| {
+                    let sent = out.row(1, u64::MAX, |to| {
                         if c.wide {
                             for part in 0..64 {
                                 if part == 0 {
@@ -192,7 +221,7 @@ impl Backend for Fake {
                             integer(to, n);
                         }
                     });
-                    if sent.and_then(|()| out.flush()).is_err() {
+                    if sent.is_err() || out.flush().is_err() {
                         return Err(Failure::new(Status::Terminated, "gone"));
                     }
                 }
@@ -501,20 +530,24 @@ impl Client {
     /// Wait until the server has forgotten the connection.
     async fn gone(self) {
         drop(self.io);
-        let stats = self.stats;
-        timeout(Duration::from_secs(5), async {
-            while stats.connections.load(Ordering::Relaxed) > 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        ended(&self.stats).await;
     }
 
     fn released(&self) -> bool {
         self.fake.cursors.load(Ordering::SeqCst) == 0
             && self.fake.transactions.load(Ordering::SeqCst) == 0
     }
+}
+
+/// Wait until no connection is open.
+async fn ended(stats: &Stats) {
+    timeout(Duration::from_secs(5), async {
+        while stats.connections.load(Ordering::Relaxed) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn reset() -> Vec<u8> {
@@ -968,6 +1001,85 @@ async fn a_client_that_does_not_read_is_cut_off() {
     assert!(c.fake.produced.load(Ordering::SeqCst) < 3);
 }
 
+/// The end of the grace closes a connection whose write waits for the client, although no
+/// limit is on the write.
+#[tokio::test]
+async fn a_forced_stop_ends_a_blocked_write() {
+    let unlimited = Config {
+        write_timeout: None,
+        ..config()
+    };
+    let mut c = Client::with(unlimited, 4096);
+    c.negotiate(Version::V5_8).await;
+    c.send(&[hello(), logon("right")].concat()).await;
+    c.success().await;
+    c.success().await;
+    c.send(&[begin(&[]), run("wide 1000"), pull(-1)].concat())
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.phase.send_replace(Phase::Draining);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!c.released());
+    c.phase.send_replace(Phase::Stopped);
+    ended(&c.stats).await;
+    assert!(c.released());
+    assert!(c.fake.produced.load(Ordering::SeqCst) < 4);
+}
+
+/// The same holds for a logon that waits for an identity provider.
+#[tokio::test]
+async fn a_forced_stop_ends_a_logon() {
+    let mut c = Client::negotiated(config(), Version::V5_8).await;
+    c.send(&[hello(), logon("never")].concat()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.stats.connections.load(Ordering::Relaxed), 1);
+    c.phase.send_replace(Phase::Stopped);
+    ended(&c.stats).await;
+}
+
+/// What a request leaves behind stays charged as long as it exists.
+#[tokio::test]
+async fn open_work_keeps_its_input_charged() {
+    let mut c = Client::ready(config(), Version::V5_8).await;
+    let input = c.fake.input.clone();
+    let now = || input.load(Ordering::SeqCst);
+    // the credentials
+    let login = now();
+    assert!(login > 0);
+    let long = map(&[("text", text(&"x".repeat(10_000)))]);
+    let query = request(Kind::Run, vec![text("rows 2"), long, map(&[])]);
+    c.send(&[begin(&[]), query.clone(), query].concat()).await;
+    for _ in 0..3 {
+        c.success().await;
+    }
+    assert!(now() >= login + 20_000);
+    c.send(&pull(-1)).await;
+    c.expect(&[number(2), number(1)]).await;
+    c.success().await;
+    assert!((login + 10_000..login + 20_000).contains(&now()));
+    c.send(&reset()).await;
+    c.expect(&[EMPTY]).await;
+    assert_eq!(now(), login);
+    c.send(&simple(Kind::Logoff)).await;
+    c.expect(&[EMPTY]).await;
+    assert_eq!(now(), 0);
+}
+
+/// A transaction that opens too late is released and not reported as open.
+#[tokio::test]
+async fn a_deadline_covers_the_start_of_a_transaction() {
+    let mut c = Client::ready(config(), Version::V5_8).await;
+    let slow = |ms| begin(&[("db", text("slow")), ("tx_timeout", Value::Integer(ms))]);
+    c.send(&slow(100)).await;
+    c.expect(&[failure(Status::TimedOutByClient)]).await;
+    assert!(c.released());
+    c.send(&[reset(), slow(60_000), simple(Kind::Rollback)].concat())
+        .await;
+    c.expect(&[EMPTY]).await;
+    c.success().await;
+    c.expect(&[EMPTY]).await;
+}
+
 #[tokio::test]
 async fn a_disconnect_cancels() {
     for goodbye in [true, false] {
@@ -1002,6 +1114,18 @@ async fn changed_grants_end_what_is_open() {
     c.send(&[reset(), run("rows 1")].concat()).await;
     c.expect(&[EMPTY]).await;
     c.success().await;
+    // a COMMIT after the last row is checked too
+    let mut c = Client::ready(config(), Version::V5_8).await;
+    c.send(&[begin(&[]), run("rows 1"), pull(-1)].concat())
+        .await;
+    c.success().await;
+    c.success().await;
+    c.expect(&[number(1)]).await;
+    c.success().await;
+    c.fake.changed.store(true, Ordering::SeqCst);
+    c.send(&simple(Kind::Commit)).await;
+    c.expect(&[failure(Status::AuthorizationExpired)]).await;
+    assert!(c.released());
 }
 
 #[tokio::test]

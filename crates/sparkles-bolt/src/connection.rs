@@ -151,6 +151,27 @@ pub(crate) enum Phase {
     Stopped,
 }
 
+/// Wait until all connections close.
+async fn stopped(phase: &mut watch::Receiver<Phase>) {
+    let _ = phase.wait_for(|p| *p == Phase::Stopped).await;
+}
+
+/// Wait for a step that has no cancellation of its own, unless the server stops first.
+async fn until_stopped<T>(
+    phase: &watch::Receiver<Phase>,
+    step: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let mut phase = phase.clone();
+    tokio::select! {
+        biased;
+        done = step => done,
+        () = stopped(&mut phase) => Err(Failure::new(
+            Status::DatabaseUnavailable,
+            "the server is shutting down",
+        )),
+    }
+}
+
 /// What the listener hands to a connection.
 pub(crate) struct Admitted {
     pub accepted: Instant,
@@ -180,7 +201,7 @@ pub(crate) async fn serve<S, B>(
     let logon_by = accepted + LOGON_TIMEOUT;
     let (read, write) = tokio::io::split(stream);
     let mut source = Source::new(read);
-    let mut out = Out::new(write, config.write_timeout);
+    let mut out = Out::new(write, config.write_timeout, phase.clone());
     let agreed = tokio::select! {
         a = timeout_at(logon_by, shake(&mut source, &mut out, &*backend)) => a,
         _ = phase.wait_for(|p| *p != Phase::Open) => return,
@@ -221,6 +242,7 @@ pub(crate) async fn serve<S, B>(
             logon_by: Some(logon_by),
             last: Instant::now(),
             login: None,
+            login_input: None,
             filter: Filter::default(),
             address: None,
             transaction: None,
@@ -228,9 +250,7 @@ pub(crate) async fn serve<S, B>(
         };
         let mut executor = pin!(executor.run());
         let mut reader = pin!(read_messages(&mut source, &queue));
-        let mut stopped = pin!(async {
-            let _ = stop.wait_for(|p| *p == Phase::Stopped).await;
-        });
+        let mut stopped = pin!(stopped(&mut stop));
         let (mut reading, mut serving) = (true, true);
         loop {
             tokio::select! {
@@ -474,10 +494,12 @@ struct Out<W> {
     whole: bool,
     /// the last write
     last: Instant,
+    /// ends a write that waits for the peer
+    phase: watch::Receiver<Phase>,
 }
 
 impl<W: AsyncWrite + Unpin> Out<W> {
-    fn new(write: W, stall: Option<Duration>) -> Out<W> {
+    fn new(write: W, stall: Option<Duration>, phase: watch::Receiver<Phase>) -> Out<W> {
         Out {
             write,
             websocket: false,
@@ -486,26 +508,38 @@ impl<W: AsyncWrite + Unpin> Out<W> {
             broken: false,
             whole: true,
             last: Instant::now(),
+            phase,
         }
     }
 
-    /// Write bytes as they are. The stall limit is on each step of the write.
+    /// Write bytes as they are. The stall limit is on each step of the write. A write that
+    /// cannot go on when the server stops fails.
     async fn raw(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         if self.broken {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let stall = self.stall;
-        let wrote = async {
+        let Out {
+            write,
+            phase,
+            stall,
+            ..
+        } = self;
+        let stall = *stall;
+        let step = async {
             while !bytes.is_empty() {
-                let n = limited(stall, self.write.write(bytes)).await?;
+                let n = limited(stall, write.write(bytes)).await?;
                 if n == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 bytes = &bytes[n..];
             }
-            limited(stall, self.write.flush()).await
-        }
-        .await;
+            limited(stall, write.flush()).await
+        };
+        let wrote = tokio::select! {
+            biased;
+            w = step => w,
+            () = stopped(phase) => Err(io::ErrorKind::ConnectionAborted.into()),
+        };
         self.last = Instant::now();
         self.broken = wrote.is_err();
         wrote
@@ -531,6 +565,11 @@ impl<W: AsyncWrite + Unpin> Out<W> {
 
     async fn piece(&mut self, piece: Piece) -> io::Result<()> {
         self.whole = piece.whole;
+        if !piece.whole && *self.phase.borrow() == Phase::Stopped {
+            // a long row to a fast client does not hold the server either
+            self.broken = true;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         if self.buffer.is_empty() {
             self.buffer = piece.bytes;
             self.flush().await
@@ -640,16 +679,20 @@ where
 
 type Summary = Vec<(&'static str, Value)>;
 
-struct Transaction<'a, T> {
+struct Transaction<'a, T, A> {
     begun: Begun<T>,
+    /// charges the options of its BEGIN
+    input: Option<A>,
     extra: Extra,
     deadline: Deadline,
     _count: Counted<'a>,
 }
 
 /// An open result.
-struct Outcomes<C> {
+struct Outcomes<C, A> {
     rows: Origin<C>,
+    /// charges the text, the parameters and the options of its RUN
+    input: Option<A>,
     cancel: Cancel,
     deadline: Deadline,
     database: Arc<str>,
@@ -677,7 +720,7 @@ struct Executor<'a, B: Backend, W> {
     phase: watch::Receiver<Phase>,
     machine: Machine,
     version: Version,
-    /// charges the values of the message in hand
+    /// charges the values of the message in hand. What keeps them takes the account too.
     decoded: Option<B::Account>,
     anonymous: Option<OwnedSemaphorePermit>,
     /// when the connection ends without a user
@@ -685,11 +728,13 @@ struct Executor<'a, B: Backend, W> {
     /// when the last request ended
     last: Instant,
     login: Option<B::Login>,
+    /// charges the credentials of the user
+    login_input: Option<B::Account>,
     filter: Filter,
     /// the address that the client connected to
     address: Option<String>,
-    transaction: Option<Transaction<'a, B::Transaction>>,
-    results: BTreeMap<i64, Outcomes<B::Cursor>>,
+    transaction: Option<Transaction<'a, B::Transaction, B::Account>>,
+    results: BTreeMap<i64, Outcomes<B::Cursor, B::Account>>,
 }
 
 /// What ends the wait for a message.
@@ -817,17 +862,22 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
 
     /// Close the results and the transaction.
     async fn release(&mut self) {
-        let cursors: Vec<B::Cursor> = std::mem::take(&mut self.results)
-            .into_values()
-            .filter_map(|r| match r.rows {
-                Origin::Engine(c) => Some(c),
-                Origin::Fixed(_) => None,
-            })
-            .collect();
-        let transaction = self.transaction.take().map(|t| t.begun.transaction);
+        let (mut cursors, mut inputs) = (Vec::new(), Vec::new());
+        for r in std::mem::take(&mut self.results).into_values() {
+            inputs.extend(r.input);
+            if let Origin::Engine(c) = r.rows {
+                cursors.push(c);
+            }
+        }
+        let transaction = self.transaction.take().map(|t| {
+            inputs.extend(t.input);
+            t.begun.transaction
+        });
         if !cursors.is_empty() || transaction.is_some() {
             self.backend.release(cursors, transaction).await;
         }
+        // a cursor can hold values of its message until it is gone
+        drop(inputs);
     }
 
     fn answer(&mut self, r: &Response) {
@@ -847,16 +897,25 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
                 account.as_mut().is_none_or(|a| a.resize(total))
             })
         }
+        if self.decoded.is_none() {
+            self.decoded = Some(self.backend.account());
+        }
         if message.len() < LARGE_MESSAGE {
-            return accept(&mut self.machine, &mut self.decoded, &message);
+            let step = accept(&mut self.machine, &mut self.decoded, &message);
+            drop(message);
+            self.queue.decoded();
+            return step;
         }
         let mut machine = std::mem::replace(&mut self.machine, Machine::new(self.version));
         let mut account = self.decoded.take();
         let done = tokio::task::spawn_blocking(move || {
             let step = accept(&mut machine, &mut account, &message);
+            drop(message);
             (step, machine, account)
         });
-        match done.await {
+        let done = done.await;
+        self.queue.decoded();
+        match done {
             Ok((step, machine, account)) => {
                 self.machine = machine;
                 self.decoded = account;
@@ -954,6 +1013,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
             Request::Logon(credentials) => {
                 let by = self.logon_by.unwrap_or(Instant::now() + LOGON_TIMEOUT);
                 let logon = self.backend.logon(self.peer, credentials);
+                let logon = until_stopped(&self.phase, logon);
                 let login = match timeout_at(by, logon).await {
                     Ok(l) => l,
                     Err(_) => Err(Failure::new(
@@ -965,6 +1025,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
                     self.stats.logon_failures.fetch_add(1, Ordering::Relaxed);
                 })?;
                 self.login = Some(login);
+                self.login_input = self.decoded.take();
                 self.logon_by = None;
                 self.anonymous = None;
                 self.queue
@@ -977,6 +1038,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
             }
             Request::Logoff => {
                 self.login = None;
+                self.login_input = None;
                 self.logon_by = Some(Instant::now() + LOGON_TIMEOUT);
                 plain(Vec::new())
             }
@@ -993,6 +1055,8 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
             Request::Discard(f) => self.fetch(result, f.rows, false).await,
             Request::Begin(extra) => plain(self.begin(extra).await?),
             Request::Commit => {
+                // a change of the grants ends the transaction here too
+                self.checked().await?;
                 let bookmark = self
                     .transaction
                     .as_ref()
@@ -1028,7 +1092,8 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         let Some(login) = &mut self.login else {
             return Err(Failure::new(Status::Unauthorized, "nobody has logged on"));
         };
-        self.backend.check(self.peer, login, open).await?;
+        let check = self.backend.check(self.peer, login, open);
+        until_stopped(&self.phase, check).await?;
         Ok(login)
     }
 
@@ -1070,9 +1135,18 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         };
         let work = self.backend.begin(call, &extra);
         let begun = perform(self.out, self.queue, &cancel, None, work).await?;
+        if deadline.passed() {
+            let late = Some(begun.transaction);
+            self.backend.release(Vec::new(), late).await;
+            return Err(Failure::new(
+                deadline.status(),
+                "the time limit passed before the transaction was open",
+            ));
+        }
         let summary = self.resolved(&extra, &begun.database);
         self.transaction = Some(Transaction {
             begun,
+            input: self.decoded.take(),
             extra,
             deadline,
             _count: Counted::new(&self.stats.transactions),
@@ -1109,7 +1183,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         };
         let statement = discovery::parse(&query).transpose()?;
         let (rows, fields, database, bookmark) = if let Some(s) = statement {
-            self.backend.admit(self.peer, login).await?;
+            until_stopped(&self.phase, self.backend.admit(self.peer, login)).await?;
             let database = match &self.transaction {
                 Some(t) => t.begun.database.clone(),
                 None => discovery_database(self.backend, login, &extra)?,
@@ -1143,7 +1217,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         };
         let base = match &self.transaction {
             Some(t) => t.extra.filter(&self.filter),
-            None => self.filter.clone(),
+            None => self.filter,
         };
         let mut summary = vec![
             (
@@ -1161,6 +1235,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
             result,
             Outcomes {
                 rows,
+                input: self.decoded.take(),
                 cancel,
                 deadline,
                 database,

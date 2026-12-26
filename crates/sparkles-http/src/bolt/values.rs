@@ -4,7 +4,7 @@ use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term};
 use sha2::{Digest, Sha256};
 use sparkles_bolt::Value;
-use sparkles_bolt::packstream::{self as pack, MAX_LENGTH, Sink};
+use sparkles_bolt::packstream::{self as pack, Sink};
 use sparkles_bolt::temporal::{self, Sent};
 use sparkles_cypher::{Node, Parameter, Path, Relationship, Scalar, Value as Cypher};
 use std::collections::HashMap;
@@ -25,7 +25,8 @@ fn legacy_id(element_id: &str) -> i64 {
 }
 
 /// Write a value. `inexact` is set when a part of it has no exact Bolt form and goes as
-/// its lexical form.
+/// its lexical form. A nested value can hold one part in many places, so its message can
+/// be far longer than what it takes in memory, and the writing stops at a full sink.
 pub(super) fn write(out: &mut dyn Sink, v: &Cypher, inexact: &mut bool) {
     match v {
         Cypher::Null => pack::null(out),
@@ -36,6 +37,9 @@ pub(super) fn write(out: &mut dyn Sink, v: &Cypher, inexact: &mut bool) {
         Cypher::List(items) => {
             pack::list(out, items.len());
             for v in &**items {
+                if out.full() {
+                    return;
+                }
                 write(out, v, inexact);
             }
         }
@@ -81,6 +85,9 @@ fn literal(out: &mut dyn Sink, l: &Literal, inexact: &mut bool) {
 fn properties(out: &mut dyn Sink, entries: &[(Arc<str>, Cypher)], inexact: &mut bool) {
     pack::dictionary(out, entries.len());
     for (k, v) in entries {
+        if out.full() {
+            return;
+        }
         pack::string(out, k);
         write(out, v, inexact);
     }
@@ -149,10 +156,16 @@ fn path(out: &mut dyn Sink, p: &Path, inexact: &mut bool) {
     pack::structure(out, PATH, 3);
     pack::list(out, nodes.len());
     for n in nodes {
+        if out.full() {
+            return;
+        }
         node(out, n, inexact);
     }
     pack::list(out, rels.len());
     for r in rels {
+        if out.full() {
+            return;
+        }
         let id = r.element_id();
         pack::structure(out, UNBOUND_RELATIONSHIP, 4);
         pack::integer(out, legacy_id(&id));
@@ -163,42 +176,6 @@ fn path(out: &mut dyn Sink, p: &Path, inexact: &mut bool) {
     pack::list(out, steps.len());
     for i in steps {
         pack::integer(out, i);
-    }
-}
-
-/// Whether the texts of a row take at most `room` bytes, counted by the lexical forms.
-/// A nested value can hold one part in many places, so its text can be far longer than
-/// what it takes in memory, and a `RECORD` that has begun must end.
-pub(super) fn fits(row: &[Cypher], mut room: u64) -> bool {
-    row.iter().all(|v| measure(v, &mut room))
-}
-
-fn take(bytes: usize, room: &mut u64) -> bool {
-    if bytes > MAX_LENGTH {
-        return false;
-    }
-    match room.checked_sub(bytes as u64) {
-        Some(left) => {
-            *room = left;
-            true
-        }
-        None => false,
-    }
-}
-
-fn measure(v: &Cypher, room: &mut u64) -> bool {
-    let entries = |list: &[(Arc<str>, Cypher)], room: &mut u64| {
-        list.iter()
-            .all(|(k, v)| take(k.len() + 1, room) && measure(v, room))
-    };
-    match v {
-        Cypher::Literal(l) => take(l.value().len(), room),
-        Cypher::Node(n) => take(1, room) && entries(n.properties(), room),
-        Cypher::Relationship(r) => take(1, room) && entries(r.properties(), room),
-        Cypher::Path(p) => p.elements().iter().all(|v| measure(v, room)),
-        Cypher::List(items) => take(1, room) && items.iter().all(|v| measure(v, room)),
-        Cypher::Map(m) => take(1, room) && entries(m, room),
-        _ => take(1, room),
     }
 }
 
@@ -306,14 +283,28 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_value_is_measured_in_each_place() {
-        let mut v = typed(&"x".repeat(1000), "string");
-        for _ in 0..40 {
-            v = Cypher::List([v.clone(), v].into());
+    fn a_shared_value_stops_at_a_full_sink() {
+        struct Counted(usize);
+        impl Sink for Counted {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+            fn full(&self) -> bool {
+                self.0 > 1 << 20
+            }
         }
-        assert!(!fits(&[v], 1 << 20));
-        let small = Cypher::List([typed("abc", "string"), Cypher::Null].into());
-        assert!(fits(std::slice::from_ref(&small), 100) && !fits(&[small], 3));
+        // 2^40 copies in a list and in a map
+        let mut v = typed(&"x".repeat(1000), "string");
+        for i in 0..40 {
+            v = if i % 2 == 0 {
+                Cypher::List([v.clone(), v].into())
+            } else {
+                Cypher::Map([("a".into(), v.clone()), ("b".into(), v)].into())
+            };
+        }
+        let mut out = Counted(0);
+        write(&mut out, &v, &mut false);
+        assert!((1 << 20..(1 << 20) + 2000).contains(&out.0), "{}", out.0);
     }
 
     #[test]

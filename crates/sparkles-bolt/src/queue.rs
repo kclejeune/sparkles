@@ -24,6 +24,8 @@ struct Inner<A> {
     bytes: usize,
     /// the bytes of the message that is arriving
     arriving: usize,
+    /// the bytes of the message that the executor has taken and not decoded
+    taken: usize,
     /// the resets that wait
     resets: usize,
     /// the most bytes of one message
@@ -32,7 +34,7 @@ struct Inner<A> {
     closed: bool,
     fault: Option<Failure>,
     pong: Option<Vec<u8>>,
-    /// charges the waiting bytes, once a user has logged on
+    /// charges the bytes held, once a user has logged on
     account: Option<A>,
 }
 
@@ -56,6 +58,7 @@ impl<A: Account> Queue<A> {
                 messages: VecDeque::new(),
                 bytes: 0,
                 arriving: 0,
+                taken: 0,
                 resets: 0,
                 ceiling,
                 running: None,
@@ -163,6 +166,7 @@ impl<A: Account> Queue<A> {
     fn poll(&self) -> Option<Next> {
         let mut q = self.inner.lock();
         q.running = None;
+        q.dropped();
         if q.closed {
             return Some(Next::Closed);
         }
@@ -170,8 +174,9 @@ impl<A: Account> Queue<A> {
             return Some(Next::Fault(f));
         }
         if let Some(m) = q.messages.pop_front() {
+            // the bytes stay charged until the message is dropped
             q.bytes -= m.len();
-            q.charge();
+            q.taken = m.len();
             if m == RESET {
                 q.resets -= 1;
                 return Some(Next::Message(m, false));
@@ -180,6 +185,11 @@ impl<A: Account> Queue<A> {
             return Some(Next::Message(m, interrupted));
         }
         q.pong.is_some().then_some(Next::Pong)
+    }
+
+    /// Release the charge of the message in hand, whose bytes have been dropped.
+    pub fn decoded(&self) {
+        self.inner.lock().dropped();
     }
 
     /// Whether no request waits.
@@ -213,7 +223,7 @@ impl<A: Account> Queue<A> {
 impl<A: Account> Inner<A> {
     /// Charge the bytes held. Without the memory the connection fails.
     fn charge(&mut self) -> bool {
-        let bytes = (self.bytes + self.arriving) as u64;
+        let bytes = (self.bytes + self.arriving + self.taken) as u64;
         let Some(a) = &mut self.account else {
             return true;
         };
@@ -227,11 +237,18 @@ impl<A: Account> Inner<A> {
         false
     }
 
+    fn dropped(&mut self) {
+        if self.taken > 0 {
+            self.taken = 0;
+            self.charge();
+        }
+    }
+
     fn drop_messages(&mut self) {
         self.messages.clear();
         (self.bytes, self.arriving, self.resets) = (0, 0, 0);
         if let Some(a) = &mut self.account {
-            a.resize(0);
+            a.resize(self.taken as u64);
         }
         if let Some(c) = &self.running {
             c.cancel();
@@ -252,6 +269,8 @@ impl<A: Account> Inner<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Limit(u64);
 
@@ -316,6 +335,44 @@ mod tests {
             panic!()
         };
         assert_eq!(f.status, Status::MemoryPool);
+    }
+
+    /// The bytes of a message are charged until the executor has dropped them.
+    #[test]
+    fn a_message_in_hand_stays_charged() {
+        struct Shown(Arc<AtomicU64>);
+        impl Account for Shown {
+            fn resize(&mut self, bytes: u64) -> bool {
+                self.0.store(bytes, Ordering::Relaxed);
+                true
+            }
+        }
+        let held = Arc::new(AtomicU64::new(0));
+        let now = || held.load(Ordering::Relaxed);
+        let q = Queue::new(100);
+        q.authenticate(100, Shown(held.clone()));
+        q.push(vec![0; 30]);
+        q.push(vec![0; 20]);
+        assert_eq!(now(), 50);
+        q.poll();
+        assert_eq!(now(), 50);
+        q.arriving(5);
+        assert_eq!(now(), 55);
+        q.decoded();
+        assert_eq!(now(), 25);
+        // a message that is dropped without decoding is released at the next take
+        q.poll();
+        assert_eq!(now(), 25);
+        assert_eq!(q.poll(), None);
+        assert_eq!(now(), 5);
+        // the end of the connection leaves the message in hand
+        q.push(vec![0; 40]);
+        q.push(vec![0; 10]);
+        q.poll();
+        q.close();
+        assert_eq!(now(), 40);
+        q.decoded();
+        assert_eq!(now(), 0);
     }
 
     #[test]

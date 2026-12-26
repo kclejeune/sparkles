@@ -6,6 +6,7 @@ use serde_json::{Value as J, json};
 use sparkles::io::Source;
 use sparkles::store::StoreOptions;
 use sparkles_bolt::Value;
+use sparkles_bolt::backend::Deadline;
 use sparkles_bolt::message::message;
 use sparkles_bolt::packstream::{Structure, decode_message};
 use sparkles_runtime::obs::Phase;
@@ -203,7 +204,8 @@ fn load(ds: &Dataset, turtle: &str) {
 trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
 
-struct Client(Box<dyn Wire>);
+/// A connection, and the bytes of the `RECORD` messages that it has read.
+struct Client(Box<dyn Wire>, u64);
 
 /// An answer as JSON. A structure is an object with its tag as the key.
 #[derive(Clone, Debug, PartialEq)]
@@ -291,7 +293,7 @@ fn db(name: &str) -> Value {
 
 impl Client {
     async fn open(io: Box<dyn Wire>) -> Client {
-        let mut c = Client(io);
+        let mut c = Client(io, 0);
         assert_eq!(c.offer([0, 8, 8, 5]).await, [0, 0, 8, 5]);
         c
     }
@@ -324,8 +326,10 @@ impl Client {
 
     async fn read(&mut self) -> Reply {
         let mut body = Vec::new();
+        let mut size = 0;
         loop {
             let n = self.0.read_u16().await.expect("the connection is open");
+            size += 2 + u64::from(n);
             if n == 0 && !body.is_empty() {
                 break;
             }
@@ -337,7 +341,10 @@ impl Client {
         let mut first = || shown(&s.fields.remove(0));
         match s.tag {
             0x70 => Reply::Success(first()),
-            0x71 => Reply::Record(first()),
+            0x71 => {
+                self.1 += size;
+                Reply::Record(first())
+            }
             0x7E => Reply::Ignored,
             0x7F => Reply::Failure(first()),
             tag => panic!("{tag:02X}"),
@@ -931,10 +938,13 @@ async fn budgets_end_the_query_and_not_the_connection() {
     let (rows, end) = c.pull(-1).await;
     assert_eq!(end.code(), "Terminated");
     assert!(!rows.is_empty() && rows.len() < 100_000);
+    // no byte beyond the limit was sent
+    assert!((50_000..=100_000).contains(&c.1), "{}", c.1);
     c.reset().await;
     // several pulls share the limit
     c.run(long).await.success();
     let mut pulls = 0;
+    c.1 = 0;
     let end = loop {
         match c.pull(1000).await.1 {
             Reply::Success(_) => pulls += 1,
@@ -943,8 +953,102 @@ async fn budgets_end_the_query_and_not_the_connection() {
     };
     assert_eq!(end.code(), "Terminated");
     assert!((5..100).contains(&pulls), "{pulls}");
+    assert!((50_000..=100_000).contains(&c.1), "{}", c.1);
     c.reset().await;
     assert_eq!(c.one("RETURN 1").await, 1);
+}
+
+/// A row that would pass the limit is refused whole, with the ids, labels and keys of a
+/// node counted.
+#[tokio::test]
+async fn a_row_within_the_limit_is_sent() {
+    let query = "MATCH (p:Person) WHERE p.age > 35 RETURN p";
+    let s = Bolt::new().await;
+    let mut c = s.client().await;
+    c.all(query).await;
+    let size = c.1;
+    for (limit, fits) in [(size, true), (size - 1, false)] {
+        let s = Bolt::with(|st| st.limits.max_result_bytes = Some(limit)).await;
+        let mut c = s.client().await;
+        c.run(query).await.success();
+        let (rows, end) = c.pull(-1).await;
+        assert_eq!(rows.len(), usize::from(fits));
+        if fits {
+            end.success();
+        } else {
+            assert_eq!(end.code(), "Terminated");
+            assert_eq!(c.1, 0);
+        }
+    }
+}
+
+/// The grant of a query can be the whole pool, which its own message must not hold.
+#[tokio::test]
+async fn a_query_fits_a_small_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = AppState::with_memory(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(20),
+        Some(16 << 20),
+    )
+    .unwrap();
+    let st = Arc::new(st);
+    load(&st.attach("t", DbType::Mem, None).unwrap(), DATA);
+    st.set_phase(Phase::Ready);
+    let s = Bolt::over(st, Some(dir), Some("t"), Transport::Plain).await;
+    let mut c = s.client().await;
+    assert_eq!(c.one("RETURN 1").await, 1);
+    let long = "x".repeat(500_000);
+    for transaction in [false, true] {
+        if transaction {
+            c.begin(dict(NONE)).await.success();
+        }
+        let (rows, _) = c
+            .all_with("RETURN $s AS s", [("s", text(&long))], dict(NONE))
+            .await;
+        assert_eq!(rows, [json!([long])]);
+    }
+    c.commit().await.success();
+    let pool = s.st.catalog.pool().unwrap();
+    assert_eq!(pool.granted(), 0);
+    // input has an allowance of its own
+    let server = Server {
+        st: s.st.clone(),
+        default: None,
+    };
+    let mut input = server.account();
+    assert!(input.resize(1 << 20) && input.resize(1000));
+    assert!(!input.resize(1 << 40));
+    assert_eq!((input.0.bytes(), pool.granted()), (1000, 0));
+}
+
+/// The time of a request covers the steps before its query.
+#[tokio::test]
+async fn admission_ends_at_the_deadline() {
+    let request = |at: Option<Instant>| Request {
+        id: "1",
+        text: "",
+        mode: Default::default(),
+        deadline: Deadline { at, client: true },
+    };
+    let cancel = Cancel::default();
+    let stuck = std::future::pending::<Result<(), Refusal>>;
+    let soon = Instant::now() + Duration::from_millis(50);
+    let late = within(&cancel, request(Some(soon)), stuck()).await;
+    assert_eq!(late.unwrap_err().failure.status, Status::TimedOutByClient);
+    assert!(Instant::now() >= soon);
+    // a deadline that has passed admits nothing
+    let late = within(&cancel, request(Some(soon)), async { Ok(()) }).await;
+    assert_eq!(late.unwrap_err().failure.status, Status::TimedOutByClient);
+    assert!(
+        within(&cancel, request(None), async { Ok(()) })
+            .await
+            .is_ok()
+    );
+    cancel.cancel();
+    let ended = within(&cancel, request(None), stuck()).await;
+    assert_eq!(ended.unwrap_err().failure.status, Status::Terminated);
 }
 
 #[tokio::test]

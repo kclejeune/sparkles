@@ -82,6 +82,11 @@ impl Dechunker {
     }
 }
 
+/// The bytes of a message of `body` bytes with its chunk headers and its end.
+pub fn framed(body: u64) -> u64 {
+    body + 2 * body.div_ceil(MAX_CHUNK as u64) + 2
+}
+
 /// Writes messages as chunks and hands them on in pieces of about 64 KiB, so that a
 /// message of any size takes no more memory than that.
 pub struct Chunks<F: FnMut(Vec<u8>, bool)> {
@@ -115,6 +120,11 @@ impl<F: FnMut(Vec<u8>, bool)> Chunks<F> {
         if self.out.len() >= PIECE {
             self.flush();
         }
+    }
+
+    /// The bytes gathered and not handed on.
+    pub fn held(&self) -> usize {
+        self.out.len()
     }
 
     /// Hand on what is gathered. Call it between messages.
@@ -242,6 +252,8 @@ mod tests {
             assert!(pieces.iter().all(|(p, _)| p.len() <= 2 * PIECE + 16));
             assert!(pieces.last().unwrap().1);
             let bytes = pieces.concat_pieces();
+            let sizes = framed(size as u64) + framed(1);
+            assert_eq!(bytes.len() as u64, sizes, "{size}");
             let want = if size == 0 {
                 vec![Event::KeepAlive, Event::Message(vec![9])]
             } else {

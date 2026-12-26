@@ -2,7 +2,6 @@
 
 use crate::handshake::Version;
 use crate::packstream::Value;
-use std::collections::BTreeSet;
 
 /// A condition that ends a request, with its Neo4j code and its GQLSTATUS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,11 +394,37 @@ impl Note {
 }
 
 /// Which notifications a client wants.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// the least severity, or `None` for all
     pub minimum: Option<Minimum>,
-    pub disabled: BTreeSet<String>,
+    pub disabled: Classes,
+}
+
+/// A set of the classifications that the server gives its notices. Names that it does not
+/// know match no notice, so none is kept, and a set takes no memory of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Classes(u8);
+
+impl Classes {
+    fn bit(name: &str) -> u8 {
+        match name {
+            "UNRECOGNIZED" => 1,
+            "HINT" => 1 << 1,
+            "GENERIC" => 1 << 2,
+            _ => 0,
+        }
+    }
+
+    pub fn contains(self, name: &str) -> bool {
+        self.0 & Classes::bit(name) != 0
+    }
+}
+
+impl<'a> FromIterator<&'a str> for Classes {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(names: I) -> Classes {
+        Classes(names.into_iter().fold(0, |set, n| set | Classes::bit(n)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,7 +570,7 @@ mod tests {
         ];
         let with = |minimum, disabled: &[&str]| Filter {
             minimum,
-            disabled: disabled.iter().map(|s| s.to_string()).collect(),
+            disabled: disabled.iter().copied().collect(),
         };
         let warning = Some(Minimum::Severity(Severity::Warning));
         for (filter, want) in [
@@ -570,6 +595,27 @@ mod tests {
         );
         let (key, list) = report(Version::V5_4, Outcome::Rows, &notes, &Filter::default()).unwrap();
         assert!(key == "notifications" && matches!(list, Value::List(l) if l.len() == 3));
+    }
+
+    /// Each notice can be disabled by its classification, and other names take no memory.
+    #[test]
+    fn a_set_knows_every_classification() {
+        for name in [
+            Notice::UnknownLabel,
+            Notice::UnknownRelationshipType,
+            Notice::UnknownPropertyKey,
+            Notice::MultiValuedProperty,
+            Notice::PathMultiplicity,
+            Notice::HintIgnored,
+            Notice::ValueAsString,
+        ]
+        .map(Notice::classification)
+        {
+            assert!(Classes::from_iter([name]).contains(name), "{name}");
+        }
+        let other = Classes::from_iter(["PERFORMANCE", "hint", ""]);
+        assert_eq!(other, Classes::default());
+        assert!(!other.contains("PERFORMANCE"));
     }
 
     #[test]

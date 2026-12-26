@@ -22,24 +22,24 @@ use self::refusal::{Refusal, Request};
 use super::{CallerContext, Params, query_reasoning};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sparkles::replication::LineageCheck;
 use sparkles::sparql::QueryOptions;
-use sparkles::sparql::pool::PoolGrant;
 use sparkles::store::Snapshot;
 use sparkles::task::Control;
 use sparkles_bolt::backend::{Begun, Call, Fetch, Fetched, Opened, Query};
 use sparkles_bolt::discovery::Database;
 use sparkles_bolt::message::{Credentials, Extra, shortened};
 use sparkles_bolt::status::{Failure, Status};
-use sparkles_bolt::{Account, Backend};
+use sparkles_bolt::{Account, Backend, Cancel};
 use sparkles_cypher::{Mode as Kind, Options, Parameter, Parameters};
 use sparkles_runtime::auth::logon::{self, Refusal as Refused};
 use sparkles_runtime::auth::{Endpoint, Level, Peer, Principal, split_branch};
 use sparkles_runtime::obs::{self, CancelOnDrop, Observation, Op};
 use sparkles_runtime::ratelimit::{self, Class, Held};
+use sparkles_runtime::server_memory::transfer::Credit;
 use sparkles_runtime::state::{AppState, Dataset, Lookup, ResidencyLease as Lease, Unavailable};
 use sparkles_runtime::{replication, server_memory};
 use std::future::Future;
@@ -64,9 +64,12 @@ pub async fn serve(
     listener: TcpListener,
     transport: Transport,
     default: Option<String>,
-    config: Config,
+    mut config: Config,
     stop: impl Future<Output = ()> + Send,
 ) {
+    // a longer message could never be charged, and a client would send it again and again
+    let most = usize::try_from(st.admission.bolt_meter().limit()).unwrap_or(usize::MAX);
+    config.max_message = config.max_message.min(most);
     let stats = Arc::new(Stats::default());
     let shown = stats.clone();
     let _ = st
@@ -114,18 +117,20 @@ pub enum Transaction {
     Pinned(Arc<Target>, Arc<View>),
 }
 
-/// Memory for the input of a connection from the server's query memory pool.
-pub struct Input(Option<PoolGrant>);
+/// Memory for the input of a connection. It has an allowance of its own beside the query
+/// memory pool, since a request holds its input while it waits for its grant of the pool.
+pub struct Input(Credit);
 
 impl Account for Input {
     fn resize(&mut self, bytes: u64) -> bool {
-        let Some(grant) = &self.0 else { return true };
-        let used = grant.used();
-        if bytes > used {
-            return grant.charge(bytes - used).is_ok();
+        let Ok(bytes) = usize::try_from(bytes) else {
+            return false;
+        };
+        let held = self.0.bytes();
+        if bytes > held {
+            return self.0.grow(bytes - held).is_ok();
         }
-        grant.release(used - bytes);
-        grant.trim_to_used();
+        drop(self.0.split(held - bytes));
         true
     }
 }
@@ -177,6 +182,26 @@ fn system_only() -> Failure {
 /// The peer as the authenticator and the rate limits know it.
 fn peer_of(peer: &sparkles_bolt::Peer<Peer>) -> Peer {
     peer.certificate.clone().unwrap_or(Peer::Tcp(peer.remote))
+}
+
+/// Wait for a step of admission until the deadline or the cancellation of its request.
+async fn within<T>(
+    cancel: &Cancel,
+    request: Request<'_>,
+    step: impl Future<Output = Result<T, Refusal>>,
+) -> Result<T, Refusal> {
+    let late = async {
+        match request.deadline.at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(request.engine(sparkles::Error::Cancelled)),
+        () = late => Err(request.engine(sparkles::Error::Timeout)),
+        done = step => done,
+    }
 }
 
 impl Server {
@@ -233,7 +258,8 @@ impl Server {
         }
     }
 
-    /// Open the dataset of a name, which can wait until it is read from disk.
+    /// Open the dataset of a name, which can wait until it is read from disk. The time of
+    /// the request bounds the wait.
     async fn open(
         &self,
         login: &Login,
@@ -241,18 +267,24 @@ impl Server {
         call: &Call<'_, Server>,
         request: Request<'_>,
     ) -> Result<Arc<Target>, Refusal> {
+        within(call.cancel, request, self.locate(login, named, request)).await
+    }
+
+    async fn locate(
+        &self,
+        login: &Login,
+        named: &Named,
+        request: Request<'_>,
+    ) -> Result<Arc<Target>, Refusal> {
         let Named::Data { base, branch } = named else {
             return Err(system_only().into());
         };
         let principal = login.principal.clone().on_branch(branch.as_deref());
-        let uri = Uri::from_static("/");
-        let admitted = self
+        let lease = self
             .st
-            .admit_authorized(base, branch.as_deref(), &principal, &uri);
-        let lease = tokio::select! {
-            lease = admitted => lease.map_err(|e| request.api(e, "dataset-opening"))?,
-            () = call.cancel.cancelled() => return Err(request.engine(sparkles::Error::Cancelled)),
-        };
+            .admit_resident(base, branch.as_deref(), &principal)
+            .await
+            .map_err(|e| request.api(e, "dataset-opening"))?;
         let main = match self.st.lookup(base) {
             Lookup::Open(ds) => ds,
             Lookup::Unavailable(u) => {
@@ -676,7 +708,8 @@ impl Backend for Server {
     type Account = Input;
 
     fn account(&self) -> Input {
-        Input(self.st.catalog.pool().map(|p| p.empty_grant()))
+        let meter = self.st.admission.bolt_meter();
+        Input(meter.reserve(0).expect("zero bytes always fit"))
     }
 
     fn upgrade(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -794,9 +827,9 @@ impl Backend for Server {
                     deadline,
                 };
                 server.view(&pinned, request)
-            })
-            .await
-            .map_err(|e| request.engine(e))??;
+            });
+            let view = async { view.await.map_err(|e| request.engine(e)).and_then(|v| v) };
+            let view = within(call.cancel, request, view).await?;
             Ok::<_, Refusal>((target, view))
         };
         let (target, view) = begun.await.map_err(|r| r.failure)?;

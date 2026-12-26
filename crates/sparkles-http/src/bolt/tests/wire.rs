@@ -17,7 +17,7 @@ async fn a_version_is_agreed() {
         ([0, 0, 0, 3], [0; 4]),
         ([0, 0, 1, 0xFF], [0, 0, 1, 0xFF]),
     ] {
-        let mut c = Client(Box::new(TcpStream::connect(s.at).await.unwrap()));
+        let mut c = Client(Box::new(TcpStream::connect(s.at).await.unwrap()), 0);
         assert_eq!(c.offer(offer).await, chosen);
         if chosen == [0; 4] {
             assert!(c.closed().await);

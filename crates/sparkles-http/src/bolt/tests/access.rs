@@ -179,6 +179,9 @@ async fn a_change_of_the_policy_reaches_open_connections() {
     etl.all(COUNT).await;
     c.begin(dict(NONE)).await.success();
     c.all(COUNT).await;
+    let mut done = bolt.login("bob", "bob-pw").await;
+    done.begin(dict(NONE)).await.success();
+    done.all(COUNT).await;
     // bob loses wiki, and the token is gone
     let mut text = support::config_text(&Fixture {
         bob_wiki: false,
@@ -191,6 +194,8 @@ async fn a_change_of_the_policy_reaches_open_connections() {
     std::fs::write(&s.config, text).unwrap();
     s.auth().reload().unwrap();
     assert_eq!(c.run(COUNT).await.code(), "AuthorizationExpired");
+    // the end of a transaction whose results are read is a request too
+    assert_eq!(done.commit().await.code(), "AuthorizationExpired");
     c.reset().await;
     assert_eq!(c.run(COUNT).await.code(), "DatabaseNotFound");
     c.reset().await;

@@ -87,6 +87,12 @@ pub fn dictionary_of<K: AsRef<str>>(out: &mut (impl Sink + ?Sized), entries: &[(
 /// Where encoded bytes go.
 pub trait Sink {
     fn put(&mut self, bytes: &[u8]);
+
+    /// Whether the value in hand is refused already, so that the rest of it need not be
+    /// written.
+    fn full(&self) -> bool {
+        false
+    }
 }
 
 impl Sink for Vec<u8> {
