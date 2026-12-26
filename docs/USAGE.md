@@ -3436,7 +3436,8 @@ source, but only the key bytes decide whether it opens.
 Other repository commands can override the configured references with
 `--repository-key-file`, `--repository-key-env`, `--repository-credential`,
 `--repository-passphrase-file`, `--repository-identity-file` or
-`--repository-key-command-argv`. The configured key policy and recipients still apply.
+`--repository-key-command-argv`. The configured key policy, recipients and write-only
+setting still apply.
 `--repository-key-command-timeout` sets the command's timeout. Passphrase recovery also needs the original
 slot label, because it identifies the stored Argon2 salt:
 
@@ -3494,7 +3495,8 @@ configuration, so a recipient added this way must be added again after each rota
 An identity opens a repository read-only. It can list, verify, restore and copy backups to
 another repository, and it cannot write backups or manage keys. Repository listings show
 such a repository as read-only, and backup policies refuse it as a destination. An identity
-cannot be combined with other keys. Anyone with write access to the bucket and the public key could replace the
+can be combined with another key only for a [write-only repository](#write-only-repositories).
+Anyone with write access to the bucket and the public key could replace the
 repository with one of their own, and the identity cannot detect that. Restore with a
 symmetric key or passphrase when the bucket itself is not trusted. A command's
 `--repository-identity-file` applies to every repository it opens, so to copy from a
@@ -3531,13 +3533,80 @@ A repository entry for recovery uses the key source `identity-file` with a `path
 recipient file must not be writable by its group or by others, and an identity file
 follows the rules for key files. Each may hold up to 16 KiB.
 
+### Write-only repositories
+
+A write-only repository separates creating backups from reading them. The host that makes
+backups holds a writer key, and only the identity files of the repository's recipients
+open the backups. An intruder on the backup host who copies its keys cannot read the
+stored datasets.
+
+```sh
+sparkles repo key generate --identity-file reader.identity --recipient-file reader.recipient
+sparkles repo key generate --identity-file spare.identity --recipient-file spare.recipient
+sparkles repo add vault --path /srv/backups/vault --encrypt --write-only \
+  --key-file /run/keys/writer --key-file /run/keys/writer-recovery \
+  --recipient-file /etc/sparkles/reader.recipient \
+  --recipient-file /etc/sparkles/spare.recipient
+sparkles backup create --loc db --repo vault --name b1
+sparkles repo verify vault                 # checks that every blob exists
+sparkles backup restore --repo vault b1 --to /srv/recovered \
+  --repository-identity-file /media/offline/reader.identity
+sparkles repo verify vault --level data --repository-identity-file /media/offline/reader.identity
+```
+
+Generate the key pairs on another machine and copy only the recipient files to the backup
+host. A repository accepts at most eight keys and recipients in total, and any one of the
+identities reads its backups. Creating it with a single recipient requires
+`--single-key-ok`, because the backups cannot be recovered after the only identity is
+lost. The suites and [key policies](#recovery-identities-and-key-policies) are those of
+recovery identities.
+
+Backups, deduplication, listing, retention, garbage collection and existence checks work
+with the writer key alone. Restore, `--level data` verification and copying from the
+repository need an identity. Without one, the CLI exits with 1 and the server answers
+`403 read-capability-required`. The writer can still read manifests, which hold file
+names, sizes and commit metadata, and it can test whether content that it guesses is in
+the repository.
+
+To change the recipients, edit `recipients` in the configuration and run
+`sparkles repo key rotate-master --repo vault`. Until then Sparkles keeps using the
+repository's own recipients and logs a warning that the configuration differs. A rotation
+changes the blob ids, so the next backup uploads everything again. Earlier backups stay
+readable only to their original recipients, and a removed recipient keeps that access.
+Reading them with a removed recipient's identity also requires the writer key, given with
+`--repository-key-file` beside `--repository-identity-file`. Data verification of the
+whole repository requires the identities of every epoch that still holds backups.
+
+The writer cannot notice that an identity was lost, so test a restore regularly on the
+host that holds one. An identity alone does not prove who wrote a repository, since anyone
+can encrypt to a public recipient and a bucket writer could replace the whole repository.
+When the storage is not trusted, also give the reading host the writer key. Sparkles then
+refuses a repository that this key does not open. Copying to an ordinary encrypted
+repository ends the write-only protection for the copy.
+
+Every stored blob is about 1.7 KB larger for each recipient of the default suite. Older
+releases refuse write-only repositories, and an existing repository cannot be turned into
+one. Copy its backups into a new write-only repository instead. The configuration file
+holds the setting beside the recipients:
+
+```toml
+[repositories.vault.encryption]
+write_only = true
+keys = [{ label = "writer", key = { source = "file", path = "/run/keys/writer" } }]
+recipients = [
+  { label = "reader", path = "/etc/sparkles/reader.recipient" },
+  { label = "spare", path = "/etc/sparkles/spare.recipient" },
+]
+```
+
 ### Encrypted repositories in the server
 
 With `backup-encryption` enabled, `serve --backup-config FILE` also opens the encrypted
 repositories that the operator defines in that file. Persistent repositories can use the
 same key files, environment variables, systemd credentials, passphrase files and command
 providers. An encrypted `type = "memory"` repository is refused, because it cannot keep
-its identity and data across a reload or restart. Secret files must stay outside the
+its identity and data across a reload or restart. A server that only creates backups can
+use a [write-only repository](#write-only-repositories). Secret files must stay outside the
 server's data directory and the repository directories.
 
 The server reads a repository's keys when it first needs them, and then caches the opened

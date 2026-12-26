@@ -172,7 +172,9 @@ referenced blobs; manifests alone cannot restore.
 [Repository encryption](../USAGE.md#encrypted-repositories) is optional and requires an
 independent recovery key; keep a separate copy and test it. A
 [recovery identity](../USAGE.md#recovery-identities-and-key-policies) keeps the private half
-of that key offline and supports post-quantum key wrapping.
+of that key offline and supports post-quantum key wrapping. A
+[write-only repository](../USAGE.md#write-only-repositories) keeps the backing-up host from
+reading the backups it creates.
 
 | Task | Command or route |
 |---|---|

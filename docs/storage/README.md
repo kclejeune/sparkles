@@ -223,8 +223,8 @@ checkpoint a control keyspace (default cap 256 MiB) to `control.bin` alongside W
 
 Sparkles encrypts temporary query spill files (`--spill encrypted`),
 [backup repositories](../operations/README.md#backups) with independent recovery keys
-([encrypted repositories](../USAGE.md#encrypted-repositories)), and sealed runtime model
-secrets (`--secrets-key`). [Encryption at rest](../specs/F11-encryption-at-rest.md) excludes
+([encrypted repositories](../USAGE.md#encrypted-repositories), optionally
+[write-only](../USAGE.md#write-only-repositories)), and sealed runtime model secrets (`--secrets-key`). [Encryption at rest](../specs/F11-encryption-at-rest.md) excludes
 live indexes, vocabulary, and WAL; use host volume encryption for the data directory.
 
 ## Compaction, clones and integrity

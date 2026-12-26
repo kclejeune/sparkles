@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Write-only backup repositories
+
+- `sparkles repo add --write-only --recipient-file FILE`, or `write_only = true` beside
+  `recipients` in the backup configuration, creates an encrypted repository whose backups
+  only the recipients' identity files can read. The writer key still creates,
+  deduplicates, lists, expires and collects backups and checks that their blobs exist.
+  Restore, `data` verification and copying from the repository need an identity, and
+  otherwise fail with `read-capability-required`, which is HTTP status 403.
+- `sparkles repo key rotate-master` gives later backups the configured recipients. For a
+  write-only repository, `--repository-identity-file` can stand beside another key, which
+  then authenticates the repository.
+- **Format.** The blobs of a write-only repository carry their data key wrapped to each
+  recipient, as `backup-data-keys` format 1, and its key slots use `backup-slots` format 4.
+  Older releases refuse such a repository. Other encrypted repositories keep format 3
+  slots and unchanged blobs.
+- **Rust API.** `RepositoryEncryption::write_only` and `EncryptionOptions::write_only` are
+  new public fields, `Code::ReadCapabilityRequired` is a new variant, and
+  `Repository::check_read_capability` is new. `EncryptionOptions::recovery_only` and
+  `RepositoryEncryption::recovery_only` are now false when a key or passphrase stands
+  beside an identity. Such a combination is refused when an ordinary repository is opened
+  instead of when the options are checked.
+
 ### Read-only openCypher
 
 - Added `GET` and `POST /{ds}/cypher` and `sparkles cypher`, which run read-only openCypher

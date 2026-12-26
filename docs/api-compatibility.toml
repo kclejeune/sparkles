@@ -31,6 +31,10 @@ schema_version = 1
 # - sparkles::store::CloneOptions::control, sparkles::store::CloneReport::jobs and
 #   sparkles::cloning::Spec::jobs are new public fields of structs that callers may build
 #   with a literal (CHANGELOG).
+# - sparkles::backup::config::RepositoryEncryption::write_only and
+#   sparkles_backup::crypto::EncryptionOptions::write_only are new public fields, and
+#   sparkles_backup::Code::ReadCapabilityRequired is a new variant of a public enum
+#   (item 65, CHANGELOG).
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]

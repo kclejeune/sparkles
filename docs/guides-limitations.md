@@ -98,7 +98,7 @@ This page consolidates the current technical and operational boundaries across a
 - P-core placement targets Linux hybrid Intel CPUs.
 - RDF/XML loads use one thread for documents with `rdf:ID`, lenient loads, transactional writes, and [compressed documents or streams](API.md#compression) of 8 MiB or more in automatic mode.
 - RDF/XML entities expand within [fixed limits](API.md#nesting-limits), so a document that repeats an entity longer than about 256 bytes many times can be refused.
-- Live RDF files stay unencrypted on disk, and repository keys lack KMS, Vault, and age support. A [recovery identity](USAGE.md#recovery-identities-and-key-policies) opens a repository read-only and cannot authenticate who wrote it.
+- Live RDF files stay unencrypted on disk, and repository keys lack KMS and Vault support. A [recovery identity](USAGE.md#recovery-identities-and-key-policies) opens a repository read-only and cannot authenticate who wrote it. A [write-only repository](USAGE.md#write-only-repositories) cannot detect that an identity was lost.
 - [Replication](operations/README.md#replication) follows one dataset's `main` branch asynchronously and does not provide branch families, encrypted captures, continuous archiving, synchronous quorum, or automatic failover.
 
 ## Web workbench

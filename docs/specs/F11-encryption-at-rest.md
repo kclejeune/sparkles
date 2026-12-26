@@ -7,12 +7,13 @@
 > CLI commands, and trusted operator TOML server support. Repositories use SHA-384
 > key derivation and can wrap their master key to classical, hybrid or post-quantum
 > recovery recipients. Authorized API/UI/Nix integration and further operator recovery
-> workflows remain. Phase 2 offers opt-in
-> FastCDC vocabulary chunking. Default enablement awaits the measurement in §6.4.
-> Write-only repositories, database-directory encryption and encryption of
-> full-text, vector and spatial files remain unbuilt.
+> workflows remain. Phase 2 offers write-only repositories for those recipients and
+> opt-in FastCDC vocabulary chunking. Default enablement of chunking awaits the
+> measurement in §6.4. Database-directory encryption and encryption of full-text,
+> vector and spatial files remain unbuilt.
 >
-> **User docs:** [Encrypted repositories](../USAGE.md#encrypted-repositories).
+> **User docs:** [Encrypted repositories](../USAGE.md#encrypted-repositories) and
+> [write-only repositories](../USAGE.md#write-only-repositories).
 > The engine uses `sparkles-backup/encryption`; the facade and CLI/server use
 > `backup-encryption`.
 >
@@ -226,7 +227,7 @@ master key (KEK)                     file, env, systemd credential, command, AWS
             └─ HKDF → session key                    per append session of a log file (§4.3)
 
 repository master key (RMK)          random 256-bit, per backup repository, one per key epoch
-  ├─ wrapped by each key slot → keys/<id>.json       key file, passphrase, command, KMS, age identity (Phase 2)
+  ├─ wrapped by each key slot → keys/<id>.json       key file, passphrase, command, recovery recipient, KMS
   └─ HKDF → id key, manifest key, blob key, chunker key
 ```
 
@@ -378,7 +379,6 @@ master key and writes it, wrapped, into one key slot. A slot is an object
 | `recipient` | AES-256-GCM under a key that a recipient's private key establishes (below) | 1 |
 | `vault-transit` | Vault Transit `decrypt` of the stored ciphertext, with the repository id as context | 1 |
 | `aws-kms`, `gcp-kms` | The service's `Decrypt` of the stored ciphertext, with the repository id as encryption context or associated data | 1, behind cargo features |
-| `age` | An age X25519 stanza, opened with an age identity file | 2 |
 
 The associated data of every local wrap starts with `repository id ‖ epoch ‖ slot id`. A
 slot copied into another repository does not open there. Format 2 slots also bind their
@@ -386,8 +386,11 @@ metadata: the label, the creation time, the source, the `kekId` and the Argon2
 parameters follow as length-prefixed fields. A slot whose metadata was edited fails to
 open. Format 3 slots also name the repository's scheme, which must match the marker's,
 and a recipient's slot carries its key encapsulation. Both are bound in the same way.
-This release writes format 3 and reads formats 2 and 3. It refuses format 1, a
-pre-release form that bound only the first three fields.
+Format 4 is the form of every slot of a write-only repository, and a recipient's slot
+then also holds and binds the public key ([write-only format](#write-only-format)). This
+release writes format 3 in ordinary repositories and format 4 in write-only ones, and it
+reads formats 2 to 4. It refuses format 1, a pre-release form that bound only the first
+three fields.
 
 **Recovery recipients.** A recipient is a public key whose private half, the identity,
 stays offline. A slot for one has `source` `recipient` and two more fields, `kem`
@@ -522,6 +525,9 @@ names the scheme:
                 "kdf": "hkdf-sha384", "epochs": [ { "epoch": 1, "state": "active", "created": "…" } ],
                 "padding": "padme", "writeOnly": false, "mac": "9a41…" }
 ```
+
+A write-only repository has `writeOnly: true` and one more field, `recipients`, which
+[§6.5](#write-only-format) describes.
 
 Scheme 2 is the scheme of every new repository. A scheme 1 repository names
 `sparkles-repo-v1`, `hmac-sha256` and `hkdf-sha256`. It stays at scheme 1 for reads,
@@ -699,14 +705,16 @@ their marker's settings.
 
 A write-only repository lets a server create backups it cannot read. Ransomware or an
 intruder on that server cannot then read old backups, and a stolen server key does not
-expose the history. This mode uses age X25519 recipients:
+expose the history. This mode uses the recovery recipients of §5.1. The first version of
+this section proposed age X25519 recipients, which a quantum computer could break. The
+recipients of §5.1 replace them, so that one set of suites and key policies covers
+recovery and write-only repositories.
 
-* The marker lists the recipients' public keys. The private identities stay off the
-  server, for example on an operator's machine or a hardware token.
-* Each backup draws a random data key and wraps it to every recipient as an age stanza
-  in the manifest's key table. Its new blobs are sealed under that key, and the blob
-  header names the key by an 8-byte id. A manifest lists the wrapped data key of every
-  blob it references, including blobs reused from earlier backups.
+* The marker names the recipients by their fingerprints, and the key slots hold their
+  public keys. The private identities stay off the server, for example on an operator's
+  machine.
+* Each backup draws a random data key and wraps it to every recipient. Its new blobs are
+  sealed under that key, and the header of each blob carries the wraps.
 * The writer holds a **writer key** instead of the master key. It derives the id key, the
   manifest key and the chunker key, so deduplication, manifests, listing, retention and
   GC work as in §5.5. Manifests stay readable to the writer. They reveal file names,
@@ -716,6 +724,70 @@ expose the history. This mode uses age X25519 recipients:
 
 The writer cannot detect a lost identity. The documentation therefore asks for a
 periodic `backup verify --level restore` on the host that holds an identity.
+
+#### Write-only format
+
+Write-only repositories use scheme 2. The marker's descriptor has `writeOnly: true` and
+`recipients`, the full SHA-384 fingerprints of the active epoch's recipients in
+hexadecimal, `SHA-384(suite ‖ 0x00 ‖ public key)`. There are between one and eight, all
+different. The descriptor's `mac` covers both fields, so removing the mode or changing a
+recipient fails authentication for every holder of the writer key.
+
+Every key slot has format 4. A slot of another format, or a format 4 slot in an ordinary
+repository, is refused. The slots of local keys and passphrases wrap the writer key. Each
+recipient has a slot that wraps the same key, so an identity alone opens the manifests.
+That slot also has `public`, the base64 public key. The associated data of a format 4
+wrap starts its bound fields with `sparkles/f11/slot-metadata/4` and appends `public` to
+the fields of format 3, and the recipient slot's `tag` covers it.
+
+A writer wraps data keys to the public keys in the active epoch's slots. It first checks
+their tags, and that they are exactly the recipients of the marker. If a slot is missing
+or was replaced, the writer refuses to seal a blob, so no backup silently leaves a
+recipient out or includes a stranger.
+
+A blob has byte 6 set to `3`, and its header has a variable length:
+
+| Bytes | Field |
+|---|---|
+| 0..4 | magic `SPKB` |
+| 4 | blob format `1` |
+| 5 | codec `0`. The real codec is inside the sealed payload. |
+| 6 | marking `3`: AES-256-GCM under a wrapped data key |
+| 7 | data key format `1` |
+| 8..12 | key epoch (u32 LE) |
+| 12..14 | length `w` of the wraps (u16 LE) |
+| 14..16 | zero |
+| 16..32 | blob salt, 16 random bytes |
+| 32..32+w | one wrap of the data key for each recipient of the epoch |
+| 32+w..80+w | HMAC-SHA384 of the preceding header, the repository id and the blob id |
+| 80+w..n | ciphertext and GCM tag, with the inner layout of §5.3 |
+
+A wrap is a suite byte (`1` for `ml-kem-1024`, `2` for `p384-ml-kem-1024`, `3` for `p384`),
+the first 16 bytes of the recipient's fingerprint, the key encapsulation of §5.1 and the
+32-byte data key sealed with AES-256-GCM. The encapsulation establishes the sealing key as
+it does for a slot. That key seals only this value, so the nonce is zero. The associated
+data is `"sparkles/f11/repo/data-key" ‖ 0x00 ‖ repository id ‖ epoch ‖ suite byte ‖
+fingerprint bytes`.
+
+The HMAC key is `HKDF-SHA384(writer key, info = "sparkles/f11/repo/blob-header")`. The
+content key is `HKDF-SHA384(data key, salt = blob salt, info =
+"sparkles/f11/repo/data-blob")`, and the associated data of the content is the whole
+header with its HMAC, the repository id and the blob id. The HMAC shows a handle without
+an identity that a holder of the writer key wrote the header, which epoch retirement
+needs.
+
+The wraps are only in the blob headers. The first version of this section put them in the
+manifest's key table. A writer cannot open a blob that it finds from an interrupted or
+concurrent backup, and no manifest lists that blob's data key, so the header has to hold
+the wraps in any case. A second copy in each manifest would add about 2 KiB of JSON for
+each ML-KEM recipient and each earlier backup that the manifest reuses blobs from. Blob
+ids differ between epochs and recipients change only with the epoch, so a reused blob
+always has the recipients of its epoch. The cost is 1,633 bytes in each blob for an
+`ml-kem-1024` recipient, 1,730 for `p384-ml-kem-1024` and 162 for `p384`.
+
+Builds that predate this format refuse the marker and the slots. This build refuses an
+unknown data key format in byte 7 with `incompatible-format`, and a newer slot format by
+its number.
 
 ## 7. Encryption at rest (Phases 3 and 4)
 
@@ -1020,12 +1092,11 @@ type KeySource =
   | { source: "env"; var: string }
   | { source: "credential"; name: string }           // $CREDENTIALS_DIRECTORY/<name> (systemd)
   | { source: "passphrase-file"; path: string }      // repositories only: Argon2id slot
-  | { source: "identity-file"; path: string }        // repositories only: a recovery identity, read-only
+  | { source: "identity-file"; path: string }        // repositories only: a recovery identity
   | { source: "command"; argv: string[]; timeoutSecs?: number }   // prints the key on stdout
   | { source: "vault-transit"; address: string; key: string; tokenFile: string; mount?: string; namespace?: string }
   | { source: "aws-kms"; keyId: string; region?: string }         // default AWS credential chain
-  | { source: "gcp-kms"; key: string; credentialsFile?: string }  // projects/…/cryptoKeys/…
-  | { source: "age-identity"; path: string };        // Phase 2, repositories only
+  | { source: "gcp-kms"; key: string; credentialsFile?: string }; // projects/…/cryptoKeys/…
 ```
 
 A key file must not be group- or world-readable, must be owned by the user Sparkles runs
@@ -1090,7 +1161,7 @@ sparkles load --loc DB --encrypt FILES…                  # a new dataset, encr
 
 sparkles repo add NAME … --encrypt (--key-file F | --key-env V | --passphrase-file F
                   | --key-command CMD… | --vault … | --aws-kms ARN | --gcp-kms KEY) [--single-key-ok]
-                  [--recipient-file F]… [--key-policy standard|post-quantum|cnsa-2.0]
+                  [--recipient-file F]… [--write-only] [--key-policy standard|post-quantum|cnsa-2.0]
 sparkles repo key generate --identity-file F --recipient-file F [--suite S]
 sparkles repo key list|add|remove|rotate-master|retire|export --repo R …
 ```
@@ -1102,6 +1173,9 @@ The backup config file of F05 §2.9 gains an `encryption` table per repository:
 key = { source = "credential", name = "sparkles-repo-s3-main" }
 allow_plaintext = false
 ```
+
+The implemented table takes labelled `keys` and `recipients`, `policy`, `single_key_ok`
+and `write_only`.
 
 ### 8.3 HTTP API
 
@@ -1242,8 +1316,7 @@ encrypted `fs` repository and the CDC run of §6.4. The results go to
 **Phase 2: chunking and write-only repositories.**
 
 * FastCDC with the keyed gear table, the measurement of §6.4 and the default it decides.
-* Write-only repositories with age recipients (the `age` crate) and the `age-identity`
-  key source. A11–A13.
+* Write-only repositories with the recipients of §5.1. A11–A13.
 
 **Phase 3: encryption at rest.**
 
@@ -1335,7 +1408,7 @@ different keys gives different chunk size sequences. In one repository, two back
 an unchanged file give the same sequence.
 
 **A13. Write-only.**
-* A repository with one age recipient. The server holds the writer key only. Backups and
+* A repository with one recipient. The server holds the writer key only. Backups and
   GC work, and verification at the `exists` level reports ok.
 * A restore on that server → `403 read-capability-required`.
 * On another host with the identity, `backup restore` succeeds, and so does a `data`
@@ -1644,8 +1717,7 @@ capabilities and remaining work are described by the spec status and Outcome.
   `aws-lc-rs` 1.18 (ISC AND Apache-2.0-or-ISC) is already in the tree through `rustls`.
   It becomes a direct dependency of `sparkles-backup`, and of `sparkles` behind a `crypt`
   feature, for AES-256-GCM, HKDF and HMAC. `argon2` 0.6 (MIT/Apache-2.0) and `zeroize` 1.x
-  (MIT/Apache-2.0) are already dependencies. Phase 2 adds the `age` crate
-  (MIT/Apache-2.0). The AWS and Google Cloud KMS clients would come behind cargo features
+  (MIT/Apache-2.0) are already dependencies. Phase 2 adds none. The AWS and Google Cloud KMS clients would come behind cargo features
   (spec open question 11). FastCDC is to be written from the paper, because it needs a
   keyed gear table.
 - **Recipient wraps:** designed from FIPS 203 (ML-KEM), SP 800-56A (ECDH), SP 800-56C and
@@ -1814,26 +1886,76 @@ attachment preserves the native directory durability fence and removes the obsol
 intent without rewriting the winner. Wrong credentials, plaintext or malformed markers
 and unrelated objects in a prefix without a repository remain refused.
 
+### Write-only repositories
+
+Phase 2 delivers the write-only repositories of §6.5. `repo add --write-only` with one or
+more `--recipient-file` values creates one, and `write_only = true` beside `recipients`
+in the operator's TOML file does the same for the server. The writer key derives blob
+ids, chunk boundaries and manifest keys. Backups, deduplication, listing, retention,
+garbage collection and verification at the `exists` level therefore run without an
+identity. A restore, a copy from the repository, or verification at the `data` level,
+needs an identity and otherwise fails with `read-capability-required`. The server answers
+`403` before it starts a task.
+
+The design changed in two ways, which §6.5 explains. The recipients are those of §5.1
+instead of age recipients, and the wrapped data keys are in the blob headers instead of
+the manifests. `BACKUP_SLOTS` format 4 and `BACKUP_DATA_KEYS` format 1 are registered in
+`sparkles-core::formats`.
+
+`repo key rotate-master` starts a new epoch with the configured recipients, or keeps the
+current ones if the configuration has none. An interrupted change resumes through the
+publication intent of other rotations. A new recipient cannot read earlier backups, and a
+removed one can still read the backups made for it. `repo key add --recipient-file` and
+the removal of a recipient's slot are refused, because recipients belong to the epoch.
+
+These properties limit the mode:
+
+* The writer reads manifests, including file names, sizes and commit metadata. It can also
+  test whether a piece of content that it guesses is in the repository, because blob ids
+  are a keyed hash of the content under its key.
+* Anyone can encrypt to a public recipient. An identity alone therefore does not prove
+  who wrote a repository, because someone with write access to the bucket can replace the
+  whole repository. A key or passphrase may stand beside an identity in a write-only
+  repository. It then has to open the active epoch itself, and otherwise the repository
+  is refused with `wrong-repository-key`.
+* A writer reuses an existing blob by its name and size and does not check its content.
+  Only a holder of an identity can find damaged content.
+* An identity that was removed in a rotation opens no later epoch, so reading the older
+  backups with it also needs the writer key. Verification of every backup at the `data`
+  level needs the identities of all epochs that still hold backups.
+* A rotation changes the blob ids, so the next backup uploads everything again.
+* Copying to an ordinary encrypted repository gives every holder of that repository's key
+  access to the content.
+* The cost of the wraps on a backup with many small blobs is not measured.
+
+A13 runs in the engine, the CLI and the server. Further tests cover tampered headers,
+ciphertext, slots and markers, unknown versions, wrong and missing identities, every
+suite and key policy, recipient changes interrupted at each publication boundary,
+retirement, copies and backup runs. A11 stays with item 1755.
+
+### Remaining work
+
 Remaining Phase 1 work includes a measurement of scheme 2 against scheme 1, Vault, authorized API provider/key-management workflows,
 UI/Nix wiring, paper export and operator recovery workflows, metrics/audit, non-Linux
 protected-memory backends, FIPS operational-mode evidence and representative performance
 measurements.
-Cloud KMS providers and all later phases remain unimplemented. No complete Phase 1
-claim is made.
+Cloud KMS providers and Phases 3 and 4 remain unimplemented. Item 1755 owns the FastCDC
+default of Phase 2. No complete Phase 1 claim is made.
 
 ### Roadmap follow-ups (2026-10-12)
 
 **Key workflows in the API, UI and NixOS module, Vault and cloud KMS, recovery export,
-write-only repositories, encrypted live datasets and derived indexes** (item 65, Tier 6,
-[ROADMAP](../ROADMAP.md)). The key-wrapping schemes and the algorithm policy of that item
-are built, as the Outcome records. §8, §11 and §7 hold the design; this section records what
-is missing at `537e048` and the order of the remaining work.
+encrypted live datasets and derived indexes** (item 65, Tier 6,
+[ROADMAP](../ROADMAP.md)). The key-wrapping schemes, the algorithm policy and the
+write-only repositories of that item are built, as the Outcome records. §8, §11 and §7
+hold the design; this section records what is missing at `537e048` and the order of the
+remaining work.
 
 * **What is missing today.**
-  * Key sources are `file`, `env`, `credential`, `passphrase-file` and `command`, as the
-    Outcome says. `vault-transit`, `aws-kms` and `gcp-kms` (§8.1) have no code; the
-    only KMS reference in `sparkles-backup` is S3's server-side `aws:kms` option
-    (`repo.rs`), which is not a key source.
+  * Key sources are `file`, `env`, `credential`, `passphrase-file`, `identity-file` and
+    `command`, as the Outcome says. `vault-transit`, `aws-kms` and `gcp-kms` (§8.1)
+    have no code; the only KMS reference in `sparkles-backup` is S3's server-side
+    `aws:kms` option (`repo.rs`), which is not a key source.
   * The API refuses encryption metadata on `POST` and `PUT /$/repositories`, and there
     are no `/$/repositories/{repo}/keys` or `/$/encryption` routes in
     `docs/openapi.json`. The UI has no lock badge or key slot panel. The NixOS module
@@ -1841,14 +1963,15 @@ is missing at `537e048` and the order of the remaining work.
     option is `secretsKeyFile` for C19's sealed secrets.
   * `sparkles repo key` has `list`, `add`, `remove`, `rotate-master` and `retire`, and
     no `export --paper` (§5.7).
-  * Phases 2 to 4 have no code: no FastCDC, no write-only repositories, no keyring in
-    dataset directories, and no encrypting Tantivy directory.
+  * Phases 3 and 4 have no code. There is no keyring in dataset directories and no
+    encrypting Tantivy directory.
   * Standard server source builds and packages enable `backup-encryption`. The
     library feature remains optional. Linux and Android provide per-mapping dump
     exclusion; macOS uses locked pages after explicit process-wide core-dump refusal.
 * **Measurement.** Compare `backup create` and `verify --level data` on a scheme 1 and a
   scheme 2 repository of the same dataset, on one host, and record the cost of
-  HMAC-SHA384 ids.
+  HMAC-SHA384 ids. Compare a write-only repository in the same run for the cost of its
+  blob headers.
 * **Order.**
   1. **API and NixOS key workflows** (§8.3, §8.4) for repositories: `encryption` in
      `RepositoryConfig` limited to key sources the config file allows, the key slot
@@ -1865,14 +1988,7 @@ is missing at `537e048` and the order of the remaining work.
      default credential chains, all through the outbound policy. A provider outage is
      `502 key-provider-unavailable` and keeps open handles working, as the
      generation-guarded cache already does for local providers.
-  4. **Write-only repositories** (Phase 2, §6). Add age recipients for backup producers
-     and the age-identity key source for readers, preserving the key hierarchy and
-     capability separation of §6. Complete A11 to A13, including a producer that can
-     create backups but cannot decrypt an existing one, authorized restore, recipient
-     changes and interruption. Item 1755 owns the shared FastCDC adoption gate for
-     plaintext and encrypted repositories. A failed chunking adoption measurement
-     does not remove the write-only repository contract.
-  5. **Encrypted live datasets** (Phase 3, §7) and then **derived indexes** (Phase 4),
+  4. **Encrypted live datasets** (Phase 3, §7) and then **derived indexes** (Phase 4),
      as designed. Phase 3 depends on [X12](X12-release-engineering.md)'s format window,
      because sealed generations are a new index format that a release must read beside
      the plaintext one; enabling encryption is a compaction into the sealed format, the
