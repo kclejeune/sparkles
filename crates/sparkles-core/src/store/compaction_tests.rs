@@ -1359,12 +1359,15 @@ fn damaged_sets_force_a_full_compaction() {
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(file, bytes).unwrap();
         let s = Store::open(root.path(), crate::store::flat_options()).unwrap();
+        assert!(s.statistics_check().is_some());
         upd(&s, "INSERT DATA { <urn:s1> <urn:q> 999 }");
         let expected = dump(&s);
         let report = s.compact_with(&opts).unwrap();
         assert_eq!(report.mode, "full");
         assert!(report.full_reason.unwrap().contains("stats.bin"));
         assert_eq!(dump(&s), expected);
+        // the compaction checked the file that it published
+        assert!(s.statistics_check().is_none());
         s.snapshot().generation.stats.verify_sets().unwrap();
     }
 }

@@ -1678,6 +1678,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             stop.check()?;
             governance::after_open(st, stop)?;
             stop.check()?;
+            warm::spawn_statistics_check(st);
             // the outcome is in the debug log: the server serves either way
             let _ = warm::warm_up(st, &rt);
             Ok(())

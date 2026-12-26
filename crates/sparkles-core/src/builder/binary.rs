@@ -380,6 +380,18 @@ impl Stats {
         Ok(())
     }
 
+    /// The check that the first query to use the mapped sets otherwise waits for, which
+    /// reads the whole file and hashes it. `None` when nothing is mapped or the check
+    /// has run. It holds only the mapping, so a store can close while it runs, and a
+    /// query that needs the sets meanwhile waits for its result.
+    pub(crate) fn sets_check(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+        let file = &self.charsets.mapped.as_ref()?.file;
+        file.valid.get().is_none().then(|| {
+            let file = file.clone();
+            move || file.verify().is_ok()
+        })
+    }
+
     /// `flat` enumerates files by name. Recheck the path used for a live
     /// backup or clone, since a valid mapping can outlive an unlinked file.
     pub(crate) fn verify_set_source(
@@ -634,6 +646,44 @@ mod tests {
         }
         assert!(index.get(600).is_none());
         assert!(rows.mapped_undecoded());
+    }
+
+    #[test]
+    fn a_check_ahead_of_the_first_use_serves_every_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(fixture(3).sets_check().is_none());
+        fixture(3).write_files(dir).unwrap();
+        let stats = read(dir).unwrap();
+        let clone = stats.clone();
+        let check = stats.sets_check().unwrap();
+        // making the check reads nothing
+        let mapped = |s: &Stats| {
+            s.charsets
+                .mapped
+                .as_ref()
+                .unwrap()
+                .file
+                .valid
+                .get()
+                .copied()
+        };
+        assert_eq!(mapped(&clone), None);
+        // it outlives the statistics it came from
+        drop(stats);
+        assert!(std::thread::spawn(check).join().unwrap());
+        assert_eq!(mapped(&clone), Some(true));
+        assert!(clone.sets_check().is_none());
+
+        // a damaged file is still refused
+        let path = dir.join("stats.bin");
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let stats = read(dir).unwrap();
+        assert!(!stats.sets_check().unwrap()());
+        assert_eq!(stats.charsets.rows().count(), 0);
+        assert!(stats.verify_sets().is_err());
     }
 
     #[test]

@@ -9026,6 +9026,14 @@ impl Store {
         Ok(gate)
     }
 
+    /// The check of the planner's mapped statistics that the first query would otherwise
+    /// run, for a server to run on another thread. `None` when the current generation has
+    /// none mapped or they are checked already. It keeps neither the store nor its
+    /// generation alive.
+    pub fn statistics_check(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+        self.snapshot().generation.stats.sets_check()
+    }
+
     /// Current read snapshot.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
