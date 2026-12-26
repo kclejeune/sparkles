@@ -106,7 +106,11 @@ fn definitions_are_checked() {
             "listed twice",
         ),
         (json!({}), json!({ "results": "csv" }), "leave out results"),
-        (json!({}), json!({ "visibility": "private" }), "visibility"),
+        (
+            json!({}),
+            json!({ "visibility": "private", "owner": "user:alice" }),
+            "visibility",
+        ),
         (
             json!({}),
             json!({ "query": "ASK { ?order ?p ?amount }" }),
