@@ -789,8 +789,8 @@
 - The Rust client checks the server's API description before every dry run, and refuses the
   call when the server does not advertise it. Such a server would have committed the write.
 - A materialization reads its `owl:imports` statements without collecting them first, and
-  can be cancelled while it does. It fails when the index holding them cannot be read,
-  where it skipped the imports before.
+  can be cancelled while it does. It fails when the index holding them or an imported
+  graph cannot be read, where it skipped the imports before.
 - The dry run of an RDF Patch that ends in `TA` answers with a `no-change` preview and the
   result of its preconditions. It answered with the receipt of an aborted patch.
 - A read-only server started with `--allow-dry-runs` previews stored updates.

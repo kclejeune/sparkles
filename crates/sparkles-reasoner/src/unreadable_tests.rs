@@ -10,7 +10,7 @@ use crate::facts::{Base, Memo};
 use crate::graph::{Graph, Triple};
 use crate::incremental::tests::{compiled, limits};
 use crate::incremental::{Closure, Plans, revive_overdeleted};
-use crate::inputs::{Inputs, resolve_ids_controlled};
+use crate::inputs::{Inputs, resolve_ids_controlled, resolve_run};
 use crate::maintain::recorded_derivation;
 use crate::terms::Terms;
 use crate::witness::Witnesses;
@@ -26,8 +26,14 @@ const PREFIXES: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 ";
 
+/// A snapshot of the dataset `trig` on disk, its `indexes` unreadable.
+fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
+    let (dir, store) = damaged_store(trig, indexes);
+    (dir, store.snapshot())
+}
+
 /// The dataset `trig` on disk, its `damaged` indexes unreadable.
-fn damaged(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
+fn damaged_store(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let bulk = StoreOptions {
@@ -55,7 +61,31 @@ fn damaged(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
         f.write_all_at(&[255; 4], 0).unwrap();
     }
     let s = Store::open(&root, StoreOptions::default()).unwrap();
-    (dir, s.snapshot())
+    (dir, s)
+}
+
+#[test]
+fn an_unreadable_imported_graph_is_not_a_missing_one() {
+    let data = "<urn:o> owl:imports <urn:import> .
+<urn:import> { <urn:x> a <urn:C> . }";
+    let resolved = |store: &Store| {
+        let budget = Budget::unlimited();
+        resolve_run(&store.snapshot(), &Inputs::default(), &budget, &|| Ok(()))
+            .map(|(resolved, _)| resolved)
+    };
+    let (_dir, readable) = damaged_store(data, &[]);
+    assert_eq!(
+        resolved(&readable).unwrap().graphs,
+        [GraphRef::Default, GraphRef::Named("urn:import".into())]
+    );
+    let (_dir, store) = damaged_store(data, &["gspo"]);
+    let run = crate::materialize(&store, &Profile::Rdfs, &ReasonOptions::default());
+    for error in [resolved(&store).map(drop), run.map(drop)].map(Result::unwrap_err) {
+        assert!(
+            format!("{error:#}").contains("testing the graph <urn:import> for quads"),
+            "{error:#}"
+        );
+    }
 }
 
 fn iri(i: &str) -> Term {

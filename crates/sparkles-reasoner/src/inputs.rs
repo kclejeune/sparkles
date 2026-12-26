@@ -512,11 +512,37 @@ pub enum MappingEntry {
 /// Where an import is read from: an exact entry (`name` → `altName`) wins over a prefix
 /// rewrite (`prefix` → `altPrefix`), and the longest matching prefix wins (Jena's
 /// `LocationMapper`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Vec<MappingEntry>", into = "Vec<MappingEntry>")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<MappingEntry>")]
 pub struct LocationMapping {
     pub names: BTreeMap<String, String>,
     pub prefixes: BTreeMap<String, String>,
+}
+
+/// Written as a list of [`MappingEntry`], without copying the mapping.
+impl Serialize for LocationMapping {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Entry<'a> {
+            #[serde(rename_all = "camelCase")]
+            Name { name: &'a str, alt_name: &'a str },
+            #[serde(rename_all = "camelCase")]
+            Prefix {
+                prefix: &'a str,
+                alt_prefix: &'a str,
+            },
+        }
+        let names = self
+            .names
+            .iter()
+            .map(|(name, alt_name)| Entry::Name { name, alt_name });
+        let prefixes = self
+            .prefixes
+            .iter()
+            .map(|(prefix, alt_prefix)| Entry::Prefix { prefix, alt_prefix });
+        serializer.collect_seq(names.chain(prefixes))
+    }
 }
 
 impl From<Vec<MappingEntry>> for LocationMapping {
@@ -557,17 +583,21 @@ impl LocationMapping {
 
     /// Where `iri` is read from.
     pub fn map(&self, iri: &str) -> String {
+        let (start, rest) = self.mapped(iri);
+        [start, rest].concat()
+    }
+
+    /// The two parts of where `iri` is read from, which a caller can measure before it
+    /// joins them.
+    fn mapped<'a>(&'a self, iri: &'a str) -> (&'a str, &'a str) {
         if let Some(alt) = self.names.get(iri) {
-            return alt.clone();
+            return (alt.as_str(), "");
         }
         self.prefixes
             .iter()
             .filter(|(p, _)| iri.starts_with(p.as_str()))
             .max_by_key(|(p, _)| p.len())
-            .map_or_else(
-                || iri.to_string(),
-                |(p, alt)| format!("{alt}{}", &iri[p.len()..]),
-            )
+            .map_or((iri, ""), |(p, alt)| (alt.as_str(), &iri[p.len()..]))
     }
 
     /// Mapped location for `iri` only when it differs from `iri`, admitting the
@@ -1678,7 +1708,8 @@ pub fn resolve_closure_admitted(
 /// [`resolve`] for a run, which may hold the writer lock meanwhile. The statements are
 /// read in place, `check` runs between them, and what they need is charged to `budget`
 /// before it is allocated. The result comes with the charge of what it keeps. An index
-/// that cannot be read fails the run, since inferences without an import would be wrong.
+/// that cannot be read fails the run, both for the statements and for the graphs they
+/// name, since inferences without an import would be wrong.
 pub(crate) fn resolve_run(
     snap: &Snapshot,
     inputs: &Inputs,
@@ -1703,7 +1734,7 @@ pub(crate) fn resolve_run(
         inputs,
         ReadableCheck::ById(&|_: Id| true),
         &ImportTargets::default(),
-        false,
+        true,
         &|| poll().map_err(Into::into),
         Some(ClosureAdmission {
             check: &poll,
@@ -1730,13 +1761,47 @@ struct ClosureAdmission<'a> {
     edges: bool,
 }
 
+/// [`Snapshot::lookup_iri`] with `check` between its steps, and with its read errors.
+fn lookup_iri_checked(
+    snap: &Snapshot,
+    iri: &str,
+    check: &dyn Fn() -> sparkles_core::Result<()>,
+) -> sparkles_core::Result<Option<Id>> {
+    snap.lookup_key_controlled(&id::iri_key(iri), |_, _| Ok(()), |_| Ok(()), check)
+}
+
+/// [`GraphRef::try_id`] within the controls of a run. It reads up to the graph's first
+/// quad, and `check` also runs between the deleted ones before it.
+fn graph_id_admitted(
+    snap: &Snapshot,
+    graph: &GraphRef,
+    ClosureAdmission { check, admit, .. }: ClosureAdmission<'_>,
+) -> sparkles_core::Result<Option<Id>> {
+    let GraphRef::Named(name) = graph else {
+        return Ok(Some(Id::DEFAULT_GRAPH));
+    };
+    admit(name.len() + 1)?;
+    let Some(id) = lookup_iri_checked(snap, name, check)? else {
+        return Ok(None);
+    };
+    let mut found = false;
+    snap.scan_checked(Perm::Gspo, &[id.0], check, |_| {
+        found = true;
+        Ok(false)
+    })?;
+    Ok(found.then_some(id))
+}
+
+/// [`imports_in`] within the controls of an admitted resolution. A scan error always
+/// fails it, and an object that cannot be decoded fails a strict one.
 fn imports_in_admitted(
     snap: &Snapshot,
     graph: Id,
     warnings: &mut Vec<String>,
+    strict: bool,
     ClosureAdmission { check, admit, .. }: ClosureAdmission<'_>,
 ) -> sparkles_core::Result<Vec<String>> {
-    let Some(predicate) = snap.lookup_iri(OWL_IMPORTS) else {
+    let Some(predicate) = lookup_iri_checked(snap, OWL_IMPORTS, check)? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
@@ -1768,11 +1833,17 @@ fn imports_in_admitted(
             Some(term) => {
                 warnings.push(format!("owl:imports {term} is not an IRI and was ignored"))
             }
+            None if strict => {
+                return Err(sparkles_core::Error::Corrupt(
+                    "the object of an owl:imports statement cannot be decoded".into(),
+                ));
+            }
             None => {}
         }
         Ok(())
     };
-    snap.scan(Perm::Pos, &[predicate.0], |chunk| {
+    // the control also runs between deleted rows, which the visitor never sees
+    snap.scan_checked(Perm::Pos, &[predicate.0], check, |chunk| {
         check()?;
         match chunk {
             Chunk::Block(block, start, end) => {
@@ -1804,12 +1875,14 @@ fn closure(
     };
     let with_edges = admission.is_none_or(|admission| admission.edges);
     let present = |g: &GraphRef| -> anyhow::Result<Option<Id>> {
-        if strict {
-            g.try_id(snap)
-                .with_context(|| format!("testing the graph <{}> for quads", g.as_str()))
-        } else {
-            Ok(g.id(snap))
+        if !strict {
+            return Ok(g.id(snap));
         }
+        match admission {
+            Some(admission) => graph_id_admitted(snap, g, admission),
+            None => g.try_id(snap),
+        }
+        .with_context(|| format!("testing the graph <{}> for quads", g.as_str()))
     };
     let id = |g: &GraphRef| -> anyhow::Result<Option<Id>> {
         match readable {
@@ -1866,7 +1939,7 @@ fn closure(
         check()?;
         let mut warnings = Vec::new();
         let imports = match admission {
-            Some(admission) => imports_in_admitted(snap, g, &mut warnings, admission)?,
+            Some(admission) => imports_in_admitted(snap, g, &mut warnings, strict, admission)?,
             None => imports_in(snap, g, &mut warnings, strict)?,
         };
         for iri in imports {
@@ -1910,16 +1983,17 @@ fn closure(
                 });
                 continue;
             }
-            let location = inputs.location_mapping.map(&iri);
+            let (start, rest) = inputs.location_mapping.mapped(&iri);
+            if iri.strip_prefix(start) != Some(rest) {
+                admit(128 + (start.len() + rest.len()) * 4)?;
+            }
+            let location = [start, rest].concat();
             if iri == INFERRED_GRAPH || location == INFERRED_GRAPH {
                 warnings.push(format!(
                     "owl:imports <{iri}> targets the inferred graph and was ignored"
                 ));
                 seen.insert(iri.clone(), (Vec::new(), None));
                 continue;
-            }
-            if location != iri {
-                admit(128 + location.len() * 4)?;
             }
             let mapped = match targets.map.get(&iri) {
                 Some(g) => {

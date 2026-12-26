@@ -3271,18 +3271,14 @@ fn materialize_admitted(
     };
     drop(staging);
     // The budgets of the later phases start without the charge of the inputs, which stay
-    // in memory until the run ends.
-    let within_inputs;
-    let opts = match opts.max_memory {
-        Some(limit) if opts.dry_run => {
-            within_inputs = ReasonOptions {
-                max_memory: Some(limit.saturating_sub(resolved_memory.bytes())),
-                ..opts.clone()
-            };
-            &within_inputs
-        }
-        _ => opts,
+    // in memory until the run ends. An ordinary run's limit does not cover them.
+    let phase_memory = if opts.dry_run {
+        opts.max_memory
+            .map(|limit| limit.saturating_sub(resolved_memory.bytes()))
+    } else {
+        opts.max_memory
     };
+    let phase_budget = || Budget::for_run(phase_memory, opts.memory_parent.clone());
     let snap = txn.worker_snapshot();
     let touches_footprint = match pre_lock_touches {
         Some(t) => Some(t),
@@ -3335,7 +3331,7 @@ fn materialize_admitted(
         (p, Some(decision))
     } else if request.is_auto() {
         progress(opts, 0.03, "selecting reasoning profile");
-        let route_budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+        let route_budget = phase_budget();
         let cancel = opts.cancel.clone();
         let stop = move || -> anyhow::Result<()> {
             if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -3411,7 +3407,7 @@ fn materialize_admitted(
             raw.as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .map(maintain::RawChanges::budget)
-                .unwrap_or_else(|| Budget::for_run(opts.max_memory, opts.memory_parent.clone())),
+                .unwrap_or_else(phase_budget),
         )
     } else {
         None
@@ -3484,6 +3480,7 @@ fn materialize_admitted(
                         inc.cache,
                         raw,
                         opts,
+                        phase_memory,
                         strict,
                         bounds,
                         &mut deletion,
@@ -3594,6 +3591,7 @@ fn materialize_admitted(
                         cfg,
                         &ids,
                         opts,
+                        phase_budget(),
                         inc.cache.is_some(),
                     )?;
                     laps.lap("derive");
@@ -3729,10 +3727,9 @@ fn materialize_admitted(
                 let mut attempted = incremental::AttemptedWork::default();
                 // Keep the attempt budget visible even when preparation returns
                 // before advance, including rule blockers and the ratio precheck.
-                let budget = raw.as_ref().map_or_else(
-                    |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
-                    maintain::RawChanges::budget,
-                );
+                let budget = raw
+                    .as_ref()
+                    .map_or_else(|_| phase_budget(), maintain::RawChanges::budget);
                 let result = update_closure(
                     budget.clone(),
                     exec,
@@ -3842,8 +3839,7 @@ fn materialize_admitted(
     // Return the detached entry to its retained budget before a full
     // fallback starts with a fresh work budget.
     drop(cache_guard);
-    let budget = layer_budget
-        .unwrap_or_else(|| Budget::for_run(opts.max_memory, opts.memory_parent.clone()));
+    let budget = layer_budget.unwrap_or_else(phase_budget);
     let keep_records = inc.cache.is_some_and(|cache| cache.limit() > 0);
     let mut d = exec.install(|| {
         let derive = |capture| {
@@ -4124,6 +4120,7 @@ fn maintain_shacl_af(
     cache: Option<&Cache>,
     raw: Result<maintain::RawChanges, String>,
     opts: &ReasonOptions,
+    max_memory: Option<usize>,
     strict: bool,
     bounds: shacl_af::DeletionBounds,
     deletion: &mut shacl_af::DeletionWork,
@@ -4210,7 +4207,7 @@ fn maintain_shacl_af(
     let (kept, backup, admitted) = if strict {
         // the copy is admitted to the run's budget before it is made, and the run takes
         // the charge over; the copy shares the parsed shapes
-        let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+        let budget = Budget::for_run(max_memory, opts.memory_parent.clone());
         let held = match Held::try_new(&budget, taken.kept().copy_bytes()) {
             Ok(h) => h,
             Err(e) => {

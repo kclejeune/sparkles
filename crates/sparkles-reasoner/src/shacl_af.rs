@@ -378,7 +378,8 @@ pub(crate) fn derive_kept(
     opts: &ReasonOptions,
     keep: bool,
 ) -> Result<(Derivation, Vec<RuleGroup>, Option<Kept>)> {
-    derive_for_cache(txn, snap, cfg, graphs, opts, keep).map(|(d, g, k, _)| (d, g, k))
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+    derive_for_cache(txn, snap, cfg, graphs, opts, budget, keep).map(|(d, g, k, _)| (d, g, k))
 }
 
 /// A full run: its derivation and groups, what it keeps for a maintained run, and why
@@ -388,13 +389,14 @@ pub(crate) type Derived = (Derivation, Vec<RuleGroup>, Option<Kept>, Option<Stri
 /// Derive the closure of the `shacl-af` rules over the input graphs `graphs` of `snap`,
 /// the state `txn` holds. When `keep` is set, keep what a maintained run of the rules
 /// starts from if the rules can be maintained ([`Plan::reason`]), and return why not
-/// otherwise.
+/// otherwise. The run is charged to `budget`.
 pub(crate) fn derive_for_cache(
     txn: &mut WriteTxn<'_>,
     snap: Arc<Snapshot>,
     cfg: &ShaclAf,
     graphs: &[Id],
     opts: &ReasonOptions,
+    budget: Arc<Budget>,
     keep: bool,
 ) -> Result<Derived> {
     progress(opts, 0.0, "reading the shapes graph");
@@ -406,7 +408,6 @@ pub(crate) fn derive_for_cache(
         s.dvocab_len = u64::MAX;
         Arc::new(s)
     };
-    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let mut g = graph::Graph::with_base_in(base.clone(), &budget)?;
     let terms = Terms::new_in(snap.clone(), &budget)?;

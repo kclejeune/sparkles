@@ -184,6 +184,20 @@ pub struct RouteDecision {
     pub warnings: Vec<String>,
 }
 
+/// The FNV hash of what is written to it.
+struct FnvWriter(u64);
+
+impl std::io::Write for FnvWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = crate::maintain::fnv(bytes, self.0);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Deterministic 64-bit hex digest of the effective resolved program, extras, and input policy.
 pub fn effective_program_digest(profile: &Profile, extras: &Extras, inputs: &Inputs) -> String {
     use crate::maintain::{FNV_START, fnv};
@@ -218,8 +232,10 @@ pub fn effective_program_digest(profile: &Profile, extras: &Extras, inputs: &Inp
     };
     h = fnv(imports_str.as_bytes(), h);
     h = fnv(b"\0locmap\0", h);
-    if let Ok(bytes) = serde_json::to_vec(&inputs.location_mapping) {
-        h = fnv(&bytes, h);
+    // hashed as it is written, since a mapping can be large
+    let mut json = FnvWriter(h);
+    if serde_json::to_writer(&mut json, &inputs.location_mapping).is_ok() {
+        h = json.0;
     }
     format!("{h:016x}")
 }
