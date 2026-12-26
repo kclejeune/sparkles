@@ -163,3 +163,55 @@ fn damaged_workbook_parts_are_an_error() {
     assert_eq!(csv(&rels, None, &few).unwrap(), "1\n");
     assert!(csv(&rels, Some(&many), &few).is_err());
 }
+
+/// References, a bare `&` and an unknown entity in the text of every kind of document. The
+/// XML reader gives each reference apart from the text around it.
+#[test]
+fn references_in_text_are_kept() {
+    let raw = "a &amp; b&#x41;&lt;c&gt; &#233; R&D &x; ";
+    let text = "a & bA<c> é R&D &x;";
+
+    let wb = format!(
+        r#"<workbook {X}><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships {RELS}><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    );
+    let shared = format!("<sst {X}><si><t>{raw}|</t></si></sst>");
+    let sheet = format!(
+        r#"<worksheet {X}><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>{raw}|</t></is></c></row></sheetData></worksheet>"#
+    );
+    let f = zip(&[
+        ("xl/workbook.xml", &wb),
+        ("xl/_rels/workbook.xml.rels", &rels),
+        ("xl/sharedStrings.xml", &shared),
+        ("xl/worksheets/sheet1.xml", &sheet),
+    ]);
+    let s = sheets(&f, Format::Xlsx, &Limits::default()).unwrap();
+    assert_eq!(s[0].csv, format!("{text} |,{text} |\n"));
+
+    let c = format!(
+        r#"<office:document-content {O}><office:body><office:spreadsheet><table:table table:name="T"><table:table-row><table:table-cell office:value-type="string"><text:p>{raw}|</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let f = zip(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        ("content.xml", &c),
+    ]);
+    let s = sheets(&f, Format::Ods, &Limits::default()).unwrap();
+    assert_eq!(s[0].csv, format!("{text} |\n"));
+
+    let doc = format!(
+        "<w:document {W}><w:body><w:p><w:r><w:t>one &amp; two&#x41;&#233; three</w:t></w:r></w:p></w:body></w:document>"
+    );
+    let md = to_markdown(
+        &zip(&[("word/document.xml", &doc)]),
+        Format::Docx,
+        &Limits::default(),
+    )
+    .unwrap()
+    .markdown;
+    assert!(
+        md.contains("one & twoAé three") || md.contains("one \\& twoAé three"),
+        "{md}"
+    );
+}

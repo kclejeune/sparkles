@@ -65,7 +65,8 @@ fn shared_strings(
     let Some(bytes) = pkg.read("xl/sharedStrings.xml")? else {
         return Ok(Vec::new());
     };
-    let mut r = xml::reader(&bytes);
+    let part = xml::utf8(&bytes);
+    let mut r = xml::reader(&part);
     let mut buf = Vec::new();
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -101,7 +102,8 @@ fn shared_strings(
                 out.push(String::new());
             }
             Event::Text(t) if in_t => cur.push_str(&xml::text_of(&t)),
-            Event::CData(c) if in_t => cur.push_str(&String::from_utf8_lossy(&c)),
+            Event::GeneralRef(name) if in_t => xml::push_reference(&name, &mut cur),
+            Event::CData(c) if in_t => cur.push_str(&c),
             Event::DocType(_) => return Err(corrupt("a DOCTYPE is not allowed")),
             Event::Eof => break,
             _ => {}
@@ -204,7 +206,8 @@ fn read_sheet(
         Inline,
     }
     let mut b = SheetBuilder::new(limits.max_cells);
-    let mut r = xml::reader(bytes);
+    let part = xml::utf8(bytes);
+    let mut r = xml::reader(&part);
     let mut buf = Vec::new();
     let mut row: sheet::Cells = Vec::new();
     let mut next_col = 0usize;
@@ -248,7 +251,10 @@ fn read_sheet(
                 }
             }
             Event::Text(t) if target != Target::None => text.push_str(&xml::text_of(t)),
-            Event::CData(c) if target != Target::None => text.push_str(&String::from_utf8_lossy(c)),
+            Event::GeneralRef(name) if target != Target::None => {
+                xml::push_reference(name, &mut text);
+            }
+            Event::CData(c) if target != Target::None => text.push_str(c),
             Event::End(e) => match xml::local(e.name().as_ref()).as_str() {
                 "v" | "t" => target = Target::None,
                 "rPh" => phonetic = phonetic.saturating_sub(1),

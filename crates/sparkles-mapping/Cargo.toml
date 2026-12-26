@@ -32,7 +32,7 @@ flate2.workspace = true
 yaml-rust2 = { version = "0.13", default-features = false }
 # SQLite sources of R2RML and RML mappings (feature `mapping-sqlite`; bundles SQLite's C
 # sources, so the library's default build leaves it out)
-rusqlite = { version = "0.40", features = ["bundled", "column_decltype", "hooks"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "column_decltype", "hooks"], optional = true }
 # Parquet sources of RML mappings (feature `mapping-parquet`): the row reader only, without
 # Arrow
 parquet = { version = "60.2", default-features = false, features = ["snap", "flate2-rust_backend", "lz4", "zstd", "brotli"], optional = true }

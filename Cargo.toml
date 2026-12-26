@@ -56,9 +56,9 @@ sparkles-http = { path = "crates/sparkles-http", default-features = false }
 sparkles-mcp = { path = "crates/sparkles-mcp", default-features = false }
 sparkles-assist = { path = "crates/sparkles-assist", default-features = false }
 sparkles-alloc = { path = "crates/sparkles-alloc" }
-oxrdf = { version = "0.3.5", features = ["rdfc-10", "rdf-12"] }
+oxrdf = { version = "0.3.6", features = ["rdfc-10", "rdf-12"] }
 oxrdfio = { version = "0.2", features = ["rdf-12"] }
-oxrdfxml = "0.2.5"
+oxrdfxml = "0.2.6"
 oxttl = { version = "0.2", features = ["rdf-12"] }
 oxiri = "0.2"
 spargebra = { version = "=0.4.8", features = ["sparql-12", "sep-0006"] }
@@ -142,11 +142,11 @@ aws-lc-rs = "=1.18.1"
 zeroize = "=1.9.0"
 argon2 = "=0.6.0"
 getrandom = "=0.4.3"
-tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"] }
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"] }
 icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 nix = { version = "0.31.3", default-features = false, features = ["resource"] }
-quick-xml = "0.37"
+quick-xml = "0.42"
 quick_cache = "0.7.0"
 ipnet = "2"
 httpdate = "1"
@@ -181,7 +181,7 @@ lsp-types = "0.97"
 wasm-bindgen = "0.2"
 # GeoSPARQL (feature `geo` of crates/sparkles-core); the `geo` crate is renamed so it does
 # not clash with the `sparkles_core::geo` module
-georust = { package = "geo", version = "0.33", default-features = false }
+georust = { package = "geo", version = "0.34", default-features = false }
 geo-index = { version = "0.4", default-features = false }
 geographiclib-rs = "0.2"
 
@@ -306,7 +306,7 @@ strip = true
 panic = "abort"
 
 # spargebra 0.4.8 with Sparkles parser fixes and guards (see vendor/spargebra/PATCHED.md)
-# and oxrdfxml 0.2.5 with canonical rdf:parseType="Literal" content and an entity expansion budget
+# and oxrdfxml 0.2.6 with canonical rdf:parseType="Literal" content and an entity expansion budget
 # (see vendor/oxrdfxml/PATCHED.md)
 [patch.crates-io]
 spargebra = { path = "vendor/spargebra" }

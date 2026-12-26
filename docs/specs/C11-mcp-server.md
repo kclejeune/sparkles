@@ -1496,7 +1496,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 **Phase 1 shipped on 2026-09-30**, with two Phase 2 tools brought forward.
 
-- `sparkles mcp` runs over stdio through the official rmcp SDK (3.5, with `server` and
+- `sparkles mcp` runs over stdio through the official rmcp SDK (3.9, with `server` and
   `transport-io` and no macros). It serves revision `2026-07-28` and the legacy
   `initialize` handshake of `2025-11-25` and `2025-06-18`. It sits behind the server
   binary's default-on `mcp` feature.
@@ -1636,7 +1636,7 @@ since the design added five tools or arguments.
   stored-query version. A session of the
   `initialize` era gets the two list notifications on its stream from
   `notifications/initialized` on. At most 64 subscriptions and sessions watch at once.
-- **Tasks.** The server declares the tasks extension (SEP-2663, which rmcp 3.5
+- **Tasks.** The server declares the tasks extension (SEP-2663, which rmcp 3.9
   implements). A call of a client that declares it and runs longer than
   `--task-after-ms` (`--mcp-task-after-ms`, 2000 by default) returns a task. `tasks/get`
   returns its state and result, and `tasks/cancel` sets the call's cancel flag. A task

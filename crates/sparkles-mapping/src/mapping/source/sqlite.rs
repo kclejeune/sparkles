@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// Open a connection's file read-only.
 fn connect(path: &Path, opts: &RunOptions) -> Result<rusqlite::Connection> {
-    let c = rusqlite::Connection::open_with_flags(
+    let mut c = rusqlite::Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -60,7 +60,7 @@ fn columns(c: &rusqlite::Connection, inner: &str) -> Result<Vec<String>> {
     let st = c
         .prepare(inner)
         .map_err(|e| Error::invalid(format!("SQL {inner:?}: {e}")))?;
-    Ok(st.column_names().into_iter().map(str::to_string).collect())
+    Ok(st.column_names().map(str::to_string).collect())
 }
 
 /// The column a reference names: an R2RML column name, which may be a delimited
@@ -398,7 +398,6 @@ impl RowSource for SqlSource {
             .map_err(|e| sql_err(e, &self.sql))?;
         let types: Vec<Option<Dt>> = st
             .columns()
-            .iter()
             .map(|c| c.decl_type().and_then(natural))
             .collect();
         let mut rows = st.query([]).map_err(|e| sql_err(e, &self.sql))?;

@@ -25,6 +25,8 @@ mod galician_rslp;
 #[cfg(feature = "text")]
 pub mod highlight;
 #[cfg(feature = "text")]
+pub mod language_stem;
+#[cfg(feature = "text")]
 pub mod light;
 #[cfg(feature = "text")]
 pub mod lucene;
@@ -516,8 +518,7 @@ pub fn standard_analyzer() -> tantivy::tokenizer::TextAnalyzer {
 #[cfg(feature = "text")]
 pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
     use tantivy::tokenizer::{
-        Language as L, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter,
-        TextAnalyzer,
+        Language as L, LowerCaser, RemoveLongFilter, SimpleTokenizer, StopWordFilter, TextAnalyzer,
     };
     let lang = match a {
         Analyzer::Cjk => {
@@ -605,7 +606,8 @@ pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         Some(stop) => b.filter_dynamic(stop),
         None => b,
     };
-    b.filter_dynamic(Stemmer::new(lang)).build()
+    b.filter_dynamic(language_stem::SnowballStemmer::new(lang))
+        .build()
 }
 
 #[cfg(feature = "text")]

@@ -7,8 +7,10 @@ used through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 The vendored release is 0.4.8. Its arithmetic associativity and OPTIONAL filter
 translation include the upstream fixes described below. The remaining changes are
-Sparkles patches, all in `src/parser.rs` unless noted. The package uses upstream's
-`oxrdf = "=0.3.5"`, which fixes numeric token slicing in nested triple terms.
+Sparkles patches, all in `src/parser.rs` unless noted. Upstream 0.4.8
+requires `oxrdf = "=0.3.5"`, which fixes numeric token slicing in nested triple terms.
+The copy requires `oxrdf = "=0.3.6"` instead, whose sources are identical to those of
+0.3.5, since the patched `oxrdfxml` 0.2.6 and `oxrdfio` 0.2.8 require that release.
 The workspace pins this package exactly so a later registry release cannot bypass
 these patches.
 
@@ -300,8 +302,8 @@ The archive's SHA-256 digest is
 `43d5fd4ba16eea5586aa54227ca2c0a394794a0f82e39c6c98a57cc6877f0230`.
 
 - The differences are in `README.md`, `src/algebra.rs`, `src/lib.rs`, `src/parser.rs` and
-  `src/query.rs`, and `src/nesting.rs` is new. `Cargo.toml` is unchanged, so the patches add
-  no dependency, feature or build script. The archive's `Cargo.lock`, `Cargo.toml.orig` and
+  `src/query.rs`, and `src/nesting.rs` is new. `Cargo.toml` differs only in the required
+  release of `oxrdf`, so the patches add no dependency, feature or build script. The archive's `Cargo.lock`, `Cargo.toml.orig` and
   `.cargo_vcs_info.json` are left out.
 - Each difference has an entry in this file. The review added the entries for the five
   smaller changes above.

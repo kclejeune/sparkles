@@ -262,3 +262,59 @@ fn reader_details() {
         assert!(read_trix(bad).is_err(), "{why}");
     }
 }
+
+/// One triple whose object is `object`, under the root's extra attributes `root`.
+fn one(root: &str, object: &str) -> Result<Term, TrixError> {
+    let doc = format!(
+        "<trix xmlns=\"{NAMESPACE}\"{root}><graph><triple><uri>urn:s</uri><uri>urn:p?a=1&amp;b=2</uri>{object}</triple></graph></trix>"
+    );
+    let q = read_trix(doc.as_bytes())?.remove(0);
+    assert_eq!(q.predicate.as_str(), "urn:p?a=1&b=2");
+    Ok(q.object)
+}
+
+#[test]
+fn references_in_text_are_read() {
+    let plain = |s: &str| Term::from(Literal::new_simple_literal(s));
+    assert_eq!(
+        one(
+            "",
+            "<plainLiteral> a &amp; b&#x41;&lt; &#233; </plainLiteral>"
+        )
+        .unwrap(),
+        plain(" a & bA< é ")
+    );
+    assert!(one("", "<plainLiteral>a &x; b</plainLiteral>").is_err());
+    // the lexical form of an XML literal keeps its references as they are written
+    let xml = "a &amp; <b c=\"&lt;\">&#x41;</b>";
+    assert_eq!(
+        one(
+            "",
+            &format!(
+                "<typedLiteral datatype=\"{}\">{xml}</typedLiteral>",
+                rdf::XML_LITERAL.as_str()
+            )
+        )
+        .unwrap(),
+        Term::from(Literal::new_typed_literal(xml, rdf::XML_LITERAL))
+    );
+    // the writer checks references before it writes a literal as XML
+    assert!(is_xml_content("a &amp; &#65;"));
+    assert!(!is_xml_content("a &x; b"));
+    assert!(!is_xml_content("a & b"));
+}
+
+#[test]
+fn many_namespaces_are_read_and_too_many_are_refused() {
+    let ns = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!(" xmlns:n{i}=\"urn:n{i}:\""))
+            .collect()
+    };
+    let object = "<qname>n299:x</qname>";
+    assert_eq!(
+        one(&ns(300), object).unwrap(),
+        Term::from(NamedNode::new("urn:n299:x").unwrap())
+    );
+    assert!(one(&ns(oxrdfxml::MAX_NAMESPACE_BINDINGS + 1), object).is_err());
+}

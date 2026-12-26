@@ -14,10 +14,12 @@ See the [spec landing page](README.md), [design](SPEC.md) and
     syntax compatibility only;
   - the Tantivy docs and spargebra's parser source;
   - the SPARQL 1.1 Query §4.2.3 collections syntax, BCP 47 and RFC 4647.
-- **Adopted:** `tantivy` 0.26.2 (MIT) with default features off, plus `mmap`, `stemmer`,
-  `stopwords` and `lz4-compression`. That set avoids zstd's C code. The `stemmer` feature
-  links `rust-stemmers` 1.2.0 (MIT OR BSD-3-Clause), the Snowball stemmers that the
-  per-language analyzers use. The `stopwords` feature adds no crate. Its lists are part of
+- **Adopted:** `tantivy` 0.27 (MIT) with default features off, plus `mmap`, `stemmer`,
+  `stopwords` and `lz4-compression`. That set avoids zstd's C code. The
+  per-language analyzers use the Snowball stemmers of `rust-stemmers` 1.2.0 (MIT OR
+  BSD-3-Clause) through a filter of their own, because the `frostem` crate that Tantivy's
+  `stemmer` feature links since 0.27 gives other stems for most languages, and an existing
+  index would miss matches. The feature stays on for the names of the languages. The `stopwords` feature adds no crate. Its lists are part of
   Tantivy's source. The English list is Lucene's, and the others are the Snowball
   project's (BSD-3-Clause, the license `rust-stemmers` already carries). Tantivy is behind the optional
   `text` feature of `sparkles`, which the server enables by default.
@@ -29,7 +31,7 @@ See the [spec landing page](README.md), [design](SPEC.md) and
   outside. That behaviour is the tokens and stop sets that the Lucene 9.11.1 bundled in
   Fuseki 5.1.0's `fuseki-server.jar` produces, which `scripts/text-lucene-compare` records
   as test fixtures. `rust-stemmers` became a direct dependency of `sparkles-core` for the
-  Dutch, Russian and Swedish stems, at the version Tantivy already links, so no crate was
+  Dutch, Russian and Swedish stems, at the version Tantivy then linked, so no crate was
   added. The fixtures and the comparison corpus use words from the Snowball project's test
   vocabularies (BSD-3-Clause) and the OpenTaal Dutch word list (BSD-3-Clause or CC BY 3.0),
   and Swedish words written for the tests.

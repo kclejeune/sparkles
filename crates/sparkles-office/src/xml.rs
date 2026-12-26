@@ -9,7 +9,9 @@
 use crate::budget::check_deadline;
 use crate::{Error, Limits};
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, BytesText, Event};
+use quick_xml::escape::unescape;
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, Default)]
 pub struct Node {
@@ -113,12 +115,8 @@ impl Node {
     }
 }
 
-pub fn local(name: &[u8]) -> String {
-    let n = match name.iter().rposition(|b| *b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
-    };
-    String::from_utf8_lossy(n).into_owned()
+pub fn local(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
 /// The most attributes an element may have. Real documents have a few dozen.
@@ -132,20 +130,30 @@ pub fn attrs(e: &BytesStart) -> Result<Vec<(String, String)>, Error> {
                 "an XML element has more than {MAX_ATTRS} attributes"
             )));
         }
-        let v = match a.unescape_value() {
-            Ok(v) => v.into_owned(),
-            Err(_) => String::from_utf8_lossy(&a.value).into_owned(),
-        };
-        out.push((String::from_utf8_lossy(a.key.as_ref()).into_owned(), v));
+        out.push((a.key.as_ref().to_string(), text_of(&a.value).into_owned()));
     }
     Ok(out)
 }
 
-pub fn text_of(t: &BytesText) -> String {
-    match t.unescape() {
-        Ok(s) => s.into_owned(),
-        Err(_) => String::from_utf8_lossy(t).into_owned(),
-    }
+/// The text that raw XML text stands for, or the raw text when a reference in it is not one
+/// of the predefined entities or a character.
+pub fn text_of(raw: &str) -> Cow<'_, str> {
+    unescape(raw).unwrap_or(Cow::Borrowed(raw))
+}
+
+/// Append a reference as it was written. The reader gives each reference in text as an
+/// event of its own, between the text before and after it.
+pub fn push_raw_reference(name: &BytesRef, out: &mut String) {
+    out.push('&');
+    out.push_str(name);
+    out.push(';');
+}
+
+/// Append the character a reference in text stands for.
+pub fn push_reference(name: &BytesRef, out: &mut String) {
+    let mut raw = String::with_capacity(name.len() + 2);
+    push_raw_reference(name, &mut raw);
+    out.push_str(&text_of(&raw));
 }
 
 fn too_many(limits: &Limits) -> Error {
@@ -159,16 +167,28 @@ fn corrupt(e: impl std::fmt::Display) -> Error {
     Error::Corrupt(format!("the XML cannot be read: {e}"))
 }
 
-/// A reader over the bytes of a part.
-pub fn reader(bytes: &[u8]) -> Reader<&[u8]> {
+/// The bytes of a part as UTF-8, with a replacement character for each invalid sequence,
+/// since the reader refuses a document with one.
+pub fn utf8(bytes: &[u8]) -> Cow<'_, str> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    Reader::from_reader(bytes)
+    String::from_utf8_lossy(bytes)
+}
+
+/// A reader over the text of a part.
+pub fn reader(part: &str) -> Reader<&[u8]> {
+    let mut r = Reader::from_str(part);
+    // a `&` that starts no reference is read as the text it is
+    r.config_mut().allow_dangling_amp = true;
+    r
 }
 
 /// Parse a part into a tree under the limits.
 pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Node, Error> {
-    let mut r = reader(bytes);
+    let part = utf8(bytes);
+    let mut r = reader(&part);
     let mut buf = Vec::new();
+    // the raw text read since the last markup, which becomes one text child
+    let mut run = String::new();
     let mut stack: Vec<Node> = vec![Node::default()];
     let mut nodes = 0usize;
     let mut events = 0u32;
@@ -178,6 +198,25 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Node, Error> {
         }
         events = events.wrapping_add(1);
         let ev = r.read_event_into(&mut buf).map_err(corrupt)?;
+        match &ev {
+            Event::Text(t) => run.push_str(t),
+            Event::GeneralRef(name) => push_raw_reference(name, &mut run),
+            _ if run.is_empty() => {}
+            _ => {
+                let s = text_of(&run);
+                if !(s.trim().is_empty() && s.contains(['\n', '\r']))
+                    && let Some(top) = stack.last_mut()
+                {
+                    // a text child costs a slot of the tree like an element does
+                    nodes += 1;
+                    if nodes > limits.max_nodes {
+                        return Err(too_many(limits));
+                    }
+                    top.children.push(Child::Text(s.into_owned()));
+                }
+                run.clear();
+            }
+        }
         match ev {
             Event::Start(e) => {
                 let attrs = attrs(&e)?;
@@ -222,21 +261,8 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Node, Error> {
                     top.children.push(Child::Node(n));
                 }
             }
-            Event::Text(t) => {
-                let s = text_of(&t);
-                if !(s.trim().is_empty() && s.contains(['\n', '\r']))
-                    && let Some(top) = stack.last_mut()
-                {
-                    // a text child costs a slot of the tree like an element does
-                    nodes += 1;
-                    if nodes > limits.max_nodes {
-                        return Err(too_many(limits));
-                    }
-                    top.children.push(Child::Text(s));
-                }
-            }
             Event::CData(c) => {
-                let s = String::from_utf8_lossy(&c).into_owned();
+                let s = c.to_string();
                 if let Some(top) = stack.last_mut() {
                     nodes += 1;
                     if nodes > limits.max_nodes {

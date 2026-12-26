@@ -11,8 +11,10 @@ use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use quick_xml::escape::unescape_with;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::*;
-use quick_xml::name::{LocalName, Namespace, PrefixDeclaration, PrefixIter, ResolveResult};
-use quick_xml::{Decoder, Error, NsReader, Writer};
+use quick_xml::name::{
+    LocalName, Namespace, NamespaceBindingsIter, PrefixDeclaration, QName, ResolveResult,
+};
+use quick_xml::{Error, NsReader, Writer, XmlVersion};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufReader, Read};
@@ -20,6 +22,10 @@ use std::str;
 use std::sync::Arc;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, BufReader as AsyncBufReader};
+
+/// Sparkles patch: the most namespace declarations that may be in scope at once.
+/// `quick-xml` allows 128 by default, which is fewer than some ontologies declare.
+pub const MAX_NAMESPACE_BINDINGS: usize = 1024;
 
 /// A [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) streaming parser.
 ///
@@ -125,7 +131,7 @@ impl RdfXmlParser {
         ReaderRdfXmlParser {
             results: Vec::new(),
             parser: self.into_internal(BufReader::new(reader)),
-            reader_buffer: Vec::default(),
+            reader_buffer: Vec::new(),
         }
     }
 
@@ -169,7 +175,7 @@ impl RdfXmlParser {
         TokioAsyncReaderRdfXmlParser {
             results: Vec::new(),
             parser: self.into_internal(AsyncBufReader::new(reader)),
-            reader_buffer: Vec::default(),
+            reader_buffer: Vec::new(),
         }
     }
 
@@ -247,6 +253,9 @@ impl RdfXmlParser {
     fn into_internal<T>(self, reader: T) -> InternalRdfXmlParser<T> {
         let mut reader = NsReader::from_reader(reader);
         reader.config_mut().expand_empty_elements = true;
+        reader
+            .resolver_mut()
+            .set_max_namespace_bindings(MAX_NAMESPACE_BINDINGS);
         InternalRdfXmlParser {
             reader,
             state: vec![RdfXmlState::Doc {
@@ -256,9 +265,13 @@ impl RdfXmlParser {
             expanded: Arc::new(Budget::new(1, 0)),
             fragment: None,
             in_literal_depth: 0,
-            known_rdf_id: HashSet::default(),
+            known_rdf_id: HashSet::new(),
             is_end: false,
             lenient: self.lenient,
+            xml_version: XmlVersion::Implicit1_0,
+            text_buffer: None,
+            raw_text: String::new(),
+            raw_text_end: 0,
         }
     }
 }
@@ -388,8 +401,7 @@ impl<R: Read> ReaderRdfXmlParser<R> {
     /// ```
     pub fn prefixes(&self) -> RdfXmlPrefixesIter<'_> {
         RdfXmlPrefixesIter {
-            inner: self.parser.reader.prefixes(),
-            decoder: self.parser.reader.decoder(),
+            inner: self.parser.reader.resolver().bindings(),
             lenient: self.parser.lenient,
         }
     }
@@ -527,8 +539,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderRdfXmlParser<R> {
     /// ```
     pub fn prefixes(&self) -> RdfXmlPrefixesIter<'_> {
         RdfXmlPrefixesIter {
-            inner: self.parser.reader.prefixes(),
-            decoder: self.parser.reader.decoder(),
+            inner: self.parser.reader.resolver().bindings(),
             lenient: self.parser.lenient,
         }
     }
@@ -664,8 +675,7 @@ impl SliceRdfXmlParser<'_> {
     /// ```
     pub fn prefixes(&self) -> RdfXmlPrefixesIter<'_> {
         RdfXmlPrefixesIter {
-            inner: self.parser.reader.prefixes(),
-            decoder: self.parser.reader.decoder(),
+            inner: self.parser.reader.resolver().bindings(),
             lenient: self.parser.lenient,
         }
     }
@@ -708,8 +718,7 @@ impl SliceRdfXmlParser<'_> {
 ///
 /// See [`ReaderRdfXmlParser::prefixes`].
 pub struct RdfXmlPrefixesIter<'a> {
-    inner: PrefixIter<'a>,
-    decoder: Decoder,
+    inner: NamespaceBindingsIter<'a>,
     lenient: bool,
 }
 
@@ -724,9 +733,6 @@ impl<'a> Iterator for RdfXmlPrefixesIter<'a> {
                 match key {
                     PrefixDeclaration::Default => "",
                     PrefixDeclaration::Named(name) => {
-                        let Ok(Cow::Borrowed(name)) = self.decoder.decode(name) else {
-                            continue;
-                        };
                         let Ok(Cow::Borrowed(name)) = unescape_with(name, |_| None) else {
                             continue;
                         };
@@ -737,10 +743,8 @@ impl<'a> Iterator for RdfXmlPrefixesIter<'a> {
                     }
                 },
                 {
-                    let Ok(Cow::Borrowed(value)) = self.decoder.decode(value.0) else {
-                        continue;
-                    };
-                    let Ok(Cow::Borrowed(value)) = unescape_with(value, |_| None) else {
+                    let Ok(Cow::Borrowed(value)) = unescape_with(value.into_inner(), |_| None)
+                    else {
                         continue;
                     };
                     if !self.lenient && Iri::parse(value).is_err() {
@@ -904,6 +908,12 @@ struct InternalRdfXmlParser<R> {
     known_rdf_id: HashSet<String>,
     is_end: bool,
     lenient: bool,
+    xml_version: XmlVersion,
+    text_buffer: Option<String>,
+    /// Sparkles patch: the run of text and references being read, as it is written
+    raw_text: String,
+    /// Sparkles patch: the position in the source where `raw_text` ends
+    raw_text_end: u64,
 }
 
 impl<R> InternalRdfXmlParser<R> {
@@ -912,28 +922,65 @@ impl<R> InternalRdfXmlParser<R> {
         event: Event<'_>,
         results: &mut Vec<Triple>,
     ) -> Result<(), RdfXmlParseError> {
-        match event {
-            Event::Start(event) => self.parse_start_event(&event, results),
-            Event::End(event) => self.parse_end_event(&event, results),
+        // Sparkles patch: a run of text and references ends at any other event, which is
+        // still handled after an error in the run, as below
+        let text_run = match event {
+            Event::Text(_) | Event::GeneralRef(_) => Ok(()),
+            _ => self.end_text_run(),
+        };
+        let done = match event {
+            Event::Start(event) => {
+                // We make sure we always run both, even if one fail for better error recovery
+                let text_error = if let Some(text_buffer) = self.text_buffer.take() {
+                    self.parse_text_event(text_buffer)
+                } else {
+                    Ok(())
+                };
+                let start_error = self.parse_start_event(&event, results);
+                text_error.and(start_error)
+            }
+            Event::End(event) => {
+                // We make sure we always run both, even if one fail for better error recovery
+                let text_error = if let Some(text_buffer) = self.text_buffer.take() {
+                    self.parse_text_event(text_buffer)
+                } else {
+                    Ok(())
+                };
+                let end_error = self.parse_end_event(&event, results);
+                text_error.and(end_error)
+            }
             Event::Empty(_) => Err(RdfXmlSyntaxError::msg(
                 "The expand_empty_elements option must be enabled",
             )
             .into()),
+            // Sparkles patch: a run of text and references is kept as it is written until
+            // it ends, so its expansion is measured as a whole before it is made
             Event::Text(event) => {
-                self.charge_expansion(&event)?;
-                self.canonical_event(&Event::Text(event.borrow()));
-                self.parse_text_event(&event)
-            }
-            Event::CData(event) => {
-                self.canonical_event(&Event::CData(event.borrow()));
-                self.parse_text_event(&event.escape()?)
-            }
-            Event::Comment(_) | Event::PI(_) => {
-                self.canonical_event(&event);
+                self.raw_text.push_str(&event);
+                self.raw_text_end = self.reader.buffer_position();
                 Ok(())
             }
-            Event::Decl(decl) => {
-                if let Some(encoding) = decl.encoding() {
+            Event::GeneralRef(event) => {
+                self.raw_text.push('&');
+                self.raw_text.push_str(&event);
+                self.raw_text.push(';');
+                self.raw_text_end = self.reader.buffer_position();
+                Ok(())
+            }
+            Event::CData(event) => {
+                self.text_buffer
+                    .get_or_insert_default()
+                    .push_str(&event.xml_content(self.xml_version));
+                self.canonical_event(&Event::CData(event), self.reader.buffer_position());
+                Ok(())
+            }
+            Event::Comment(_) | Event::PI(_) => {
+                self.canonical_event(&event, self.reader.buffer_position());
+                Ok(())
+            }
+            Event::Decl(event) => {
+                self.xml_version = event.xml_version()?;
+                if let Some(encoding) = event.encoding() {
                     if !is_utf8(&encoding?) {
                         return Err(RdfXmlSyntaxError::msg(
                             "Only UTF-8 is supported by the RDF/XML parser",
@@ -946,9 +993,13 @@ impl<R> InternalRdfXmlParser<R> {
             Event::DocType(dt) => self.parse_doctype(&dt),
             Event::Eof => {
                 self.is_end = true;
+                if let Some(text_buffer) = self.text_buffer.take() {
+                    self.parse_text_event(text_buffer)?;
+                }
                 Ok(())
             }
-        }
+        };
+        text_run.and(done)
     }
 
     fn parse_doctype(&mut self, dt: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
@@ -957,13 +1008,7 @@ impl<R> InternalRdfXmlParser<R> {
             return Ok(());
         };
         // we extract entities
-        for input in self
-            .reader
-            .decoder()
-            .decode(dt.as_ref())?
-            .split('<')
-            .skip(1)
-        {
+        for input in dt.xml_content(self.xml_version).split('<').skip(1) {
             if let Some(input) = input.strip_prefix("!ENTITY") {
                 let input = input.trim_start().strip_prefix('%').unwrap_or(input);
                 let (entity_name, input) = input.trim_start().split_once(|c: char| c.is_ascii_whitespace()).ok_or_else(|| {
@@ -971,12 +1016,17 @@ impl<R> InternalRdfXmlParser<R> {
                         "<!ENTITY declarations should contain both an entity name and an entity value",
                     )
                 })?;
-                let input = input.trim_start().strip_prefix('\"').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in double quotes")
-                })?;
-                let (entity_value, input) = input.split_once('"').ok_or_else(|| {
+                let input = input.trim_start();
+                let quote = input
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\''))
+                    .ok_or_else(|| {
+                        RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in quotes")
+                    })?;
+                let (entity_value, input) = input[1..].split_once(quote).ok_or_else(|| {
                     RdfXmlSyntaxError::msg(
-                        "<!ENTITY declarations values should be enclosed in double quotes",
+                        "<!ENTITY declarations values should be enclosed in quotes",
                     )
                 })?;
                 input.trim_start().strip_prefix('>').ok_or_else(|| {
@@ -1027,12 +1077,7 @@ impl<R> InternalRdfXmlParser<R> {
             writer, canonical, ..
         }) = self.state.last_mut()
         {
-            let mut clean_event = BytesStart::new(
-                self.reader
-                    .decoder()
-                    .decode(event.name().as_ref())?
-                    .to_string(),
-            );
+            let mut clean_event = BytesStart::new(event.name().into_inner().to_owned());
             for attr in event.attributes() {
                 clean_event.push_attribute(attr.map_err(Error::InvalidAttr)?);
             }
@@ -1044,21 +1089,20 @@ impl<R> InternalRdfXmlParser<R> {
                     .with_checks(false)
                     .filter_map(|a| a.ok()?.key.as_namespace_binding())
                     .collect();
-                for (prefix, namespace) in self.reader.prefixes() {
+                // Sparkles patch: 0.2.6 refuses a namespace that is not an absolute IRI as
+                // it is written, and so one that an entity stands for
+                for (prefix, namespace) in self.reader.resolver().bindings() {
                     if own.contains(&prefix) {
                         continue;
                     }
-                    match prefix {
-                        PrefixDeclaration::Default => {
-                            clean_event.push_attribute(("xmlns".as_bytes(), namespace.into_inner()))
-                        }
-                        PrefixDeclaration::Named(name) => {
-                            let mut attr = Vec::with_capacity(6 + name.len());
-                            attr.extend_from_slice(b"xmlns:");
-                            attr.extend_from_slice(name);
-                            clean_event.push_attribute((attr.as_slice(), namespace.into_inner()))
-                        }
-                    }
+                    let name = match prefix {
+                        PrefixDeclaration::Default => Cow::Borrowed("xmlns"),
+                        PrefixDeclaration::Named(name) => Cow::Owned(format!("xmlns:{name}")),
+                    };
+                    clean_event.push_attribute(Attribute {
+                        key: QName(&name),
+                        value: Cow::Borrowed(namespace.into_inner()),
+                    });
                 }
             }
             writer.write_event(Event::Start(clean_event))?;
@@ -1072,7 +1116,7 @@ impl<R> InternalRdfXmlParser<R> {
             return Ok(());
         }
 
-        let (tag_namespace, tag_local_name) = self.reader.resolve_element(event.name());
+        let (tag_namespace, tag_local_name) = self.reader.resolver().resolve_element(event.name());
         let tag_name = self.resolve_ns_name(tag_namespace, tag_local_name)?;
 
         // We read attributes
@@ -1081,7 +1125,7 @@ impl<R> InternalRdfXmlParser<R> {
         let mut id_attr = None;
         let mut node_id_attr = None;
         let mut about_attr = None;
-        let mut property_attrs = Vec::default();
+        let mut property_attrs = Vec::new();
         let mut resource_attr = None;
         let mut datatype_attr = None;
         let mut parse_type = RdfXmlParseType::Default;
@@ -1098,12 +1142,12 @@ impl<R> InternalRdfXmlParser<R> {
         for attribute in event.attributes() {
             let attribute = attribute.map_err(Error::InvalidAttr)?;
             let (attribute_namespace, attribute_local_name) =
-                self.reader.resolve_attribute(attribute.key);
+                self.reader.resolver().resolve_attribute(attribute.key);
             if attribute_namespace
-                == ResolveResult::Bound(Namespace(b"http://www.w3.org/XML/1998/namespace"))
+                == ResolveResult::Bound(Namespace("http://www.w3.org/XML/1998/namespace"))
             {
-                match attribute.key.local_name().as_ref() {
-                    b"lang" => {
+                match attribute.key.local_name().into_inner() {
+                    "lang" => {
                         let tag = self.convert_attribute(&attribute)?.to_ascii_lowercase();
                         language = Some(if self.lenient {
                             tag
@@ -1115,7 +1159,7 @@ impl<R> InternalRdfXmlParser<R> {
                                 .into_inner()
                         });
                     }
-                    b"base" => {
+                    "base" => {
                         let iri = self.convert_attribute(&attribute)?;
                         base_iri = Some(if self.lenient {
                             Iri::parse_unchecked(iri.into_owned())
@@ -1127,12 +1171,12 @@ impl<R> InternalRdfXmlParser<R> {
                     }
                     _ => (), // We ignore other xml attributes
                 }
-            } else if attribute.key.as_ref().starts_with(b"xml") {
+            } else if attribute.key.into_inner().starts_with("xml") {
                 // We ignore other xml attributes
             } else if cfg!(feature = "rdf-12")
                 && attribute_namespace
-                    == ResolveResult::Bound(Namespace(b"http://www.w3.org/2005/11/its"))
-                && attribute.key.local_name().as_ref() == b"dir"
+                    == ResolveResult::Bound(Namespace("http://www.w3.org/2005/11/its"))
+                && attribute.key.local_name().into_inner() == "dir"
             {
                 #[cfg(feature = "rdf-12")]
                 {
@@ -1140,8 +1184,8 @@ impl<R> InternalRdfXmlParser<R> {
                 }
             } else if cfg!(feature = "rdf-12")
                 && attribute_namespace
-                    == ResolveResult::Bound(Namespace(b"http://www.w3.org/2005/11/its"))
-                && attribute.key.local_name().as_ref() == b"version"
+                    == ResolveResult::Bound(Namespace("http://www.w3.org/2005/11/its"))
+                && attribute.key.local_name().into_inner() == "version"
             {
                 // We ignore its:version
             } else {
@@ -1475,7 +1519,7 @@ impl<R> InternalRdfXmlParser<R> {
                         #[cfg(feature = "rdf-12")]
                         base_direction,
                         subject,
-                        writer: Writer::new(Vec::default()),
+                        writer: Writer::new(Vec::new()),
                         canonical: Some(CanonicalLiteral::new(self.reader.buffer_position())),
                         id_attr,
                         #[cfg(feature = "rdf-12")]
@@ -1509,7 +1553,7 @@ impl<R> InternalRdfXmlParser<R> {
                         #[cfg(feature = "rdf-12")]
                         base_direction,
                         subject,
-                        objects: Vec::default(),
+                        objects: Vec::new(),
                         id_attr,
                         #[cfg(feature = "rdf-12")]
                         annotation_attr,
@@ -1541,7 +1585,7 @@ impl<R> InternalRdfXmlParser<R> {
                         #[cfg(feature = "rdf-12")]
                         base_direction,
                         subject,
-                        writer: Writer::new(Vec::default()),
+                        writer: Writer::new(Vec::new()),
                         canonical: None,
                         id_attr,
                         #[cfg(feature = "rdf-12")]
@@ -1572,9 +1616,7 @@ impl<R> InternalRdfXmlParser<R> {
             else {
                 unreachable!()
             };
-            writer.write_event(Event::End(BytesEnd::new(
-                self.reader.decoder().decode(event.name().as_ref())?,
-            )))?;
+            writer.write_event(Event::End(BytesEnd::new(event.name().into_inner())))?;
             if let Some(c) = canonical {
                 let cap = c.cap(self.reader.buffer_position(), writer.get_ref().len());
                 if c.end(cap).is_err() {
@@ -1592,9 +1634,9 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     /// Sparkles patch: enters a text, CDATA, comment or processing instruction event of
-    /// `rdf:parseType="Literal"` content into its canonical form. A failure drops the
-    /// form, and the upstream spelling is kept.
-    fn canonical_event(&mut self, event: &Event<'_>) {
+    /// `rdf:parseType="Literal"` content, which ends at `position` in the source, into its
+    /// canonical form. A failure drops the form, and the upstream spelling is kept.
+    fn canonical_event(&mut self, event: &Event<'_>, position: u64) {
         let Some(RdfXmlState::ParseTypeLiteralPropertyElt {
             writer, canonical, ..
         }) = self.state.last_mut()
@@ -1604,13 +1646,13 @@ impl<R> InternalRdfXmlParser<R> {
         let Some(c) = canonical.as_mut() else {
             return;
         };
-        let cap = c.cap(self.reader.buffer_position(), writer.get_ref().len());
+        let cap = c.cap(position, writer.get_ref().len());
         let entities = &self.entities;
         let done = match event {
-            Event::Text(e) => c.text(&self.reader, e, false, entities, cap),
-            Event::CData(e) => c.text(&self.reader, e, true, entities, cap),
-            Event::Comment(e) => c.comment(&self.reader, e, cap),
-            Event::PI(e) => c.processing_instruction(&self.reader, e, cap),
+            Event::Text(e) => c.text(e, false, entities, cap),
+            Event::CData(e) => c.text(e, true, entities, cap),
+            Event::Comment(e) => c.comment(e, cap),
+            Event::PI(e) => c.processing_instruction(e, cap),
             _ => Ok(()),
         };
         if done.is_err() {
@@ -1618,8 +1660,28 @@ impl<R> InternalRdfXmlParser<R> {
         }
     }
 
-    fn parse_text_event(&mut self, event: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
-        let text = event.unescape_with(|e| self.resolve_entity(e))?.to_string();
+    /// Sparkles patch: expands the run of text and references that has ended. `quick-xml`
+    /// gives each reference as an event of its own, but the budget counts the expansion of
+    /// the whole run against its written length.
+    fn end_text_run(&mut self) -> Result<(), RdfXmlParseError> {
+        if self.raw_text.is_empty() {
+            return Ok(());
+        }
+        let mut raw = std::mem::take(&mut self.raw_text);
+        self.charge_expansion(&raw)?;
+        let event = BytesText::from_escaped(raw.as_str());
+        let content = event.xml_content(self.xml_version);
+        self.canonical_event(&Event::Text(event), self.raw_text_end);
+        let text = unescape_with(&content, |e| self.entities.resolve(e)).map_err(Error::from)?;
+        self.text_buffer.get_or_insert_default().push_str(&text);
+        drop(text);
+        drop(content);
+        raw.clear();
+        self.raw_text = raw; // keeps the allocation
+        Ok(())
+    }
+
+    fn parse_text_event(&mut self, text: String) -> Result<(), RdfXmlParseError> {
         match self.state.last_mut() {
             Some(RdfXmlState::PropertyElt { object, .. }) => {
                 if is_object_defined(object) {
@@ -1657,24 +1719,23 @@ impl<R> InternalRdfXmlParser<R> {
     ) -> Result<String, RdfXmlParseError> {
         match namespace {
             ResolveResult::Bound(ns) => {
-                let mut value = Vec::with_capacity(ns.as_ref().len() + local_name.as_ref().len());
-                value.extend_from_slice(ns.as_ref());
-                value.extend_from_slice(local_name.as_ref());
+                let value = [ns.into_inner(), local_name.into_inner()].concat();
                 self.charge_expansion(&value)?;
-                Ok(unescape_with(&self.reader.decoder().decode(&value)?, |e| {
-                    self.resolve_entity(e)
-                })
-                .map_err(Error::from)?
-                .to_string())
+                Ok(
+                    match unescape_with(&value, |e| self.entities.resolve(e))
+                        .map_err(Error::from)?
+                    {
+                        Cow::Borrowed(_) => value,
+                        Cow::Owned(value) => value,
+                    },
+                )
             }
             ResolveResult::Unbound => {
                 Err(RdfXmlSyntaxError::msg("XML namespaces are required in RDF/XML").into())
             }
-            ResolveResult::Unknown(v) => Err(RdfXmlSyntaxError::msg(format!(
-                "Unknown prefix {}:",
-                self.reader.decoder().decode(&v)?
-            ))
-            .into()),
+            ResolveResult::Unknown(v) => {
+                Err(RdfXmlSyntaxError::msg(format!("Unknown prefix {v}:")).into())
+            }
         }
     }
 
@@ -2094,9 +2155,25 @@ impl<R> InternalRdfXmlParser<R> {
         &self,
         attribute: &Attribute<'a>,
     ) -> Result<Cow<'a, str>, RdfXmlParseError> {
-        self.charge_expansion(&attribute.value)?;
-        Ok(attribute
-            .decode_and_unescape_value_with(self.reader.decoder(), |e| self.resolve_entity(e))?)
+        let raw = &attribute.value;
+        // the bytes that a reference or a line break, also one of XML 1.1, starts with
+        if !raw
+            .bytes()
+            .any(|b| matches!(b, b'&' | b'\t' | b'\n' | b'\r' | 0xC2 | 0xE2))
+        {
+            return Ok(raw.clone());
+        }
+        // Sparkles patch: `normalized_value_with` expands the references that it finds in
+        // the value of an entity. Such a value is already expanded, so its `&` is a
+        // character, and expanding it again would pass the budget.
+        self.charge_expansion(raw)?;
+        let mut value = BytesText::from_escaped(raw.as_ref()).xml_content(self.xml_version);
+        if value.contains(['\t', '\n', '\r']) {
+            value = Cow::Owned(value.replace(['\t', '\n', '\r'], " "));
+        }
+        let value = unescape_with(&value, |e| self.entities.resolve_in_attribute(e))
+            .map_err(Error::from)?;
+        Ok(Cow::Owned(value.into_owned()))
     }
 
     fn convert_iri_attribute(
@@ -2236,14 +2313,10 @@ impl<R> InternalRdfXmlParser<R> {
         RdfVersion::V11
     }
 
-    fn resolve_entity(&self, e: &str) -> Option<&str> {
-        self.entities.resolve(e)
-    }
-
     /// Sparkles patch: counts the entity references of `raw`, which is about to be
     /// expanded, against the budget of the document. What a fragment repeats of the
     /// document, the prolog and the root start tag, was counted when it was first read.
-    fn charge_expansion(&self, raw: &[u8]) -> Result<(), RdfXmlSyntaxError> {
+    fn charge_expansion(&self, raw: &str) -> Result<(), RdfXmlSyntaxError> {
         if self.fragment.is_some() && self.state.len() == 1 {
             return Ok(());
         }
@@ -2254,18 +2327,18 @@ impl<R> InternalRdfXmlParser<R> {
     /// Sparkles patch: counts what the canonical form of a start tag expands, which is
     /// the namespaces of its names and the values of its attributes.
     fn charge_literal_start(&self, event: &BytesStart<'_>) -> Result<(), RdfXmlSyntaxError> {
-        if let (ResolveResult::Bound(namespace), _) = self.reader.resolve_element(event.name()) {
-            self.charge_expansion(namespace.as_ref())?;
+        let resolver = self.reader.resolver();
+        if let (ResolveResult::Bound(namespace), _) = resolver.resolve_element(event.name()) {
+            self.charge_expansion(namespace.into_inner())?;
         }
         for attribute in event.attributes().with_checks(false) {
             let Ok(attribute) = attribute else {
                 return Ok(()); // the parser reports it
             };
             self.charge_expansion(&attribute.value)?;
-            if let (ResolveResult::Bound(namespace), _) =
-                self.reader.resolve_attribute(attribute.key)
+            if let (ResolveResult::Bound(namespace), _) = resolver.resolve_attribute(attribute.key)
             {
-                self.charge_expansion(namespace.as_ref())?;
+                self.charge_expansion(namespace.into_inner())?;
             }
         }
         Ok(())
@@ -2284,15 +2357,15 @@ fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-fn is_utf8(encoding: &[u8]) -> bool {
+fn is_utf8(encoding: &str) -> bool {
     matches!(
-        encoding.to_ascii_lowercase().as_slice(),
-        b"unicode-1-1-utf-8"
-            | b"unicode11utf8"
-            | b"unicode20utf8"
-            | b"utf-8"
-            | b"utf8"
-            | b"x-unicode20utf8"
+        encoding.to_ascii_lowercase().as_str(),
+        "unicode-1-1-utf-8"
+            | "unicode11utf8"
+            | "unicode20utf8"
+            | "utf-8"
+            | "utf8"
+            | "x-unicode20utf8"
     )
 }
 

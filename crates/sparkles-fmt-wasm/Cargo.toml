@@ -15,9 +15,11 @@ sparkles-fmt = { path = "../sparkles-fmt", default-features = false, features = 
 wasm-bindgen.workspace = true
 serde_json.workspace = true
 
-# rand (through spargebra and oxrdf) takes its entropy from the browser's crypto API
+# rand takes its entropy from the browser's crypto API. spargebra uses rand 0.9 with
+# getrandom 0.3, and oxrdf uses rand 0.10 with getrandom 0.4, so both need the feature.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 # the lint and format entry points run in a real wasm runtime (node) in the tests
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]

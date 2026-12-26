@@ -73,10 +73,10 @@ adoption record below preserves the sources used to write those patches.
 
 ## Patched oxrdfxml (vendored)
 
-- **Adopted:** `oxrdfxml` 0.2.5 from crates.io (2026-12-09) for item 1743. Its
-  `Cargo.toml` gives the license as MIT OR Apache-2.0, and the copyright belongs to the
-  Oxigraph developers. The crate is copied to `vendor/oxrdfxml` and used through
-  `[patch.crates-io]` in the workspace `Cargo.toml` and the binding manifests.
+- **Adopted:** `oxrdfxml` 0.2.6 from crates.io, which replaced the 0.2.5 copy adopted for
+  item 1743. Its `Cargo.toml` gives the license as MIT OR Apache-2.0, and the copyright
+  belongs to the Oxigraph developers. The crate is copied to `vendor/oxrdfxml` and used
+  through `[patch.crates-io]` in the workspace `Cargo.toml` and the binding manifests.
 - **Changes** (`vendor/oxrdfxml/PATCHED.md`): the parser writes the content of
   `rdf:parseType="Literal"` as its exclusive canonical form from the events it reads,
   keeps the upstream spelling where canonicalization fails or passes its size bound, and

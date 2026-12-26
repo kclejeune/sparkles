@@ -24,7 +24,8 @@ use oxrdf::{
     BaseDirection, BlankNode, GraphName, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Quad,
     QuadRef, Term, TermRef, Triple, TripleRef,
 };
-use quick_xml::events::Event;
+use quick_xml::escape::unescape;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::name::{QName, ResolveResult};
 use quick_xml::reader::NsReader;
 use std::collections::HashMap;
@@ -96,18 +97,24 @@ enum State {
 }
 
 /// The namespace of `xml:lang`.
-const XML_NS: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// An attribute: its namespace, local name and value.
 struct Attr {
-    ns: Option<Vec<u8>>,
-    local: Vec<u8>,
+    ns: Option<String>,
+    local: String,
     value: String,
 }
 
 /// The terms of an open `<triple>`.
 struct Open {
     terms: Vec<Term>,
+}
+
+/// A reference as it was written. The reader gives each reference in text as an event of
+/// its own, between the text before and after it.
+fn reference(name: &BytesRef<'_>) -> String {
+    format!("&{};", &**name)
 }
 
 /// Read a TriX document, calling `sink` with each quad in document order. Relative IRIs
@@ -145,6 +152,8 @@ impl<R: BufRead> Reader<R> {
         let cfg = xml.config_mut();
         cfg.expand_empty_elements = true;
         cfg.check_end_names = true;
+        xml.resolver_mut()
+            .set_max_namespace_bindings(oxrdfxml::MAX_NAMESPACE_BINDINGS);
         let base = match base {
             Some(b) => Some(oxiri::Iri::parse(b.to_string()).map_err(|e| TrixError {
                 message: format!("invalid base IRI '{b}': {e}"),
@@ -188,13 +197,11 @@ impl<R: BufRead> Reader<R> {
             };
             match event {
                 Event::Start(start) => {
-                    let local = start.local_name().as_ref().to_vec();
-                    let tag = String::from_utf8_lossy(&local).into_owned();
+                    let tag = start.local_name().as_ref().to_string();
                     self.start(&tag, &start)?;
                 }
                 Event::End(end) => {
-                    let local = end.local_name().as_ref().to_vec();
-                    if let Some(q) = self.end(&local)? {
+                    if let Some(q) = self.end(end.local_name().as_ref())? {
                         return Ok(Some(q));
                     }
                 }
@@ -304,9 +311,9 @@ impl<R: BufRead> Reader<R> {
         Ok(())
     }
 
-    fn end(&mut self, local: &[u8]) -> Result<Option<Quad>, TrixError> {
+    fn end(&mut self, local: &str) -> Result<Option<Quad>, TrixError> {
         match local {
-            b"triple" => {
+            "triple" => {
                 let open = self.stack.pop().expect("a <triple> is open");
                 let n = open.terms.len();
                 if n < 3 {
@@ -338,12 +345,12 @@ impl<R: BufRead> Reader<R> {
                 let g = self.graph.clone().unwrap_or(GraphName::DefaultGraph);
                 Ok(Some(Quad::new(t.subject, t.predicate, t.object, g)))
             }
-            b"graph" => {
+            "graph" => {
                 self.state = State::Trix;
                 self.graph = None;
                 Ok(None)
             }
-            b"trix" | b"TriX" => {
+            "trix" | "TriX" => {
                 self.state = State::Done;
                 Ok(None)
             }
@@ -362,17 +369,15 @@ impl<R: BufRead> Reader<R> {
                 Err(e) => return self.xml_err(e),
             };
             match event {
-                Event::Text(t) => match t.unescape() {
+                Event::Text(t) => out.push_str(&t),
+                Event::GeneralRef(name) => match unescape(&reference(&name)) {
                     Ok(s) => out.push_str(&s),
                     Err(e) => return self.xml_err(e),
                 },
-                Event::CData(c) => match std::str::from_utf8(&c) {
-                    Ok(s) => out.push_str(s),
-                    Err(e) => return self.xml_err(e),
-                },
+                Event::CData(c) => out.push_str(&c),
                 Event::End(_) => return Ok(out),
                 Event::Start(s) => {
-                    let inner = String::from_utf8_lossy(s.local_name().as_ref()).into_owned();
+                    let inner = s.local_name().as_ref().to_string();
                     return self.err(format!("unexpected element <{inner}> inside <{tag}>"));
                 }
                 Event::Eof => return self.err(format!("the document ends inside <{tag}>")),
@@ -384,7 +389,7 @@ impl<R: BufRead> Reader<R> {
     /// The raw XML content of the element just started, up to its end tag: the lexical
     /// form of an `rdf:XMLLiteral`.
     fn raw_xml(&mut self) -> Result<String, TrixError> {
-        let mut out = Vec::new();
+        let mut out = String::new();
         let mut depth = 0usize;
         loop {
             self.buf.clear();
@@ -395,43 +400,41 @@ impl<R: BufRead> Reader<R> {
             match event {
                 Event::Start(s) => {
                     depth += 1;
-                    out.push(b'<');
-                    out.extend_from_slice(&s);
-                    out.push(b'>');
+                    out.push('<');
+                    out.push_str(&s);
+                    out.push('>');
                 }
                 Event::End(e) => {
                     if depth == 0 {
                         break;
                     }
                     depth -= 1;
-                    out.extend_from_slice(b"</");
-                    out.extend_from_slice(&e);
-                    out.push(b'>');
+                    out.push_str("</");
+                    out.push_str(&e);
+                    out.push('>');
                 }
-                Event::Text(t) => out.extend_from_slice(&t),
+                Event::Text(t) => out.push_str(&t),
+                Event::GeneralRef(name) => out.push_str(&reference(&name)),
                 Event::CData(c) => {
-                    out.extend_from_slice(b"<![CDATA[");
-                    out.extend_from_slice(&c);
-                    out.extend_from_slice(b"]]>");
+                    out.push_str("<![CDATA[");
+                    out.push_str(&c);
+                    out.push_str("]]>");
                 }
                 Event::Comment(c) => {
-                    out.extend_from_slice(b"<!--");
-                    out.extend_from_slice(&c);
-                    out.extend_from_slice(b"-->");
+                    out.push_str("<!--");
+                    out.push_str(&c);
+                    out.push_str("-->");
                 }
                 Event::PI(p) => {
-                    out.extend_from_slice(b"<?");
-                    out.extend_from_slice(&p);
-                    out.extend_from_slice(b"?>");
+                    out.push_str("<?");
+                    out.push_str(&p);
+                    out.push_str("?>");
                 }
                 Event::Eof => return self.err("the document ends inside <typedLiteral>"),
                 _ => {}
             }
         }
-        match String::from_utf8(out) {
-            Ok(s) => Ok(s),
-            Err(e) => self.xml_err(e),
-        }
+        Ok(out)
     }
 
     /// An `<uri>`, `<qname>` or `<id>` element just started, read to its end.
@@ -446,9 +449,9 @@ impl<R: BufRead> Reader<R> {
                     return self.err(format!("expected ':' in the prefixed name '{text}'"));
                 };
                 let probe = format!("{prefix}:x");
-                let (ns, _) = self.xml.resolve(QName(probe.as_bytes()), false);
+                let (ns, _) = self.xml.resolver().resolve(QName(&probe), false);
                 let ns = match ns {
-                    ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
+                    ResolveResult::Bound(ns) => ns.as_ref().to_string(),
                     _ => return self.err(format!("undefined namespace prefix '{prefix}'")),
                 };
                 Ok(Term::NamedNode(self.iri(&format!("{ns}{local}"))?))
@@ -488,29 +491,26 @@ impl<R: BufRead> Reader<R> {
                 Err(e) => return self.xml_err(e),
             };
             let key = a.key;
-            if key.as_ref() == b"xmlns" || key.as_ref().starts_with(b"xmlns:") {
+            if key.as_ref() == "xmlns" || key.as_ref().starts_with("xmlns:") {
                 continue;
             }
-            let (ns, local) = self.xml.resolve_attribute(key);
+            let (ns, local) = self.xml.resolver().resolve_attribute(key);
             let ns = match ns {
-                ResolveResult::Bound(n) => Some(n.as_ref().to_vec()),
+                ResolveResult::Bound(n) => Some(n.as_ref().to_string()),
                 ResolveResult::Unbound => None,
                 // the `xml` prefix is bound by definition
-                ResolveResult::Unknown(p) if p == b"xml" => Some(XML_NS.to_vec()),
+                ResolveResult::Unknown(p) if p == "xml" => Some(XML_NS.to_string()),
                 ResolveResult::Unknown(p) => {
-                    return self.err(format!(
-                        "undefined namespace prefix '{}'",
-                        String::from_utf8_lossy(&p)
-                    ));
+                    return self.err(format!("undefined namespace prefix '{p}'"));
                 }
             };
-            let value = match a.unescape_value() {
+            let value = match unescape(&a.value) {
                 Ok(v) => v.into_owned(),
                 Err(e) => return self.xml_err(e),
             };
             out.push(Attr {
                 ns,
-                local: local.as_ref().to_vec(),
+                local: local.as_ref().to_string(),
                 value,
             });
         }
@@ -523,12 +523,12 @@ impl<R: BufRead> Reader<R> {
     ) -> Result<Literal, TrixError> {
         let mut lang = None;
         for a in self.attributes(start)? {
-            if a.ns.as_deref() == Some(XML_NS) && a.local == b"lang" {
+            if a.ns.as_deref() == Some(XML_NS) && a.local == "lang" {
                 lang = Some(a.value);
             } else {
                 return self.err(format!(
                     "unexpected attribute '{}' on <plainLiteral>",
-                    String::from_utf8_lossy(&a.local)
+                    a.local
                 ));
             }
         }
@@ -569,16 +569,13 @@ impl<R: BufRead> Reader<R> {
         }
         let datatype = match attrs.into_iter().next() {
             // the attribute is unqualified, or in the TriX namespace
-            Some(a)
-                if a.local == b"datatype"
-                    && a.ns.as_deref().is_none_or(|n| n == NAMESPACE.as_bytes()) =>
-            {
+            Some(a) if a.local == "datatype" && a.ns.as_deref().is_none_or(|n| n == NAMESPACE) => {
                 a.value
             }
             Some(a) => {
                 return self.err(format!(
                     "unexpected attribute '{}' on <typedLiteral>",
-                    String::from_utf8_lossy(&a.local)
+                    a.local
                 ));
             }
             None => return self.err("<typedLiteral> without a datatype attribute"),
@@ -772,8 +769,8 @@ fn is_xml_content(s: &str) -> bool {
         match r.read_event() {
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => depth -= 1,
-            Ok(Event::Text(t)) => {
-                if t.unescape().is_err() {
+            Ok(Event::GeneralRef(name)) => {
+                if unescape(&reference(&name)).is_err() {
                     return false;
                 }
             }

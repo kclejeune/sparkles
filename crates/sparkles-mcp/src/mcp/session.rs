@@ -1,4 +1,4 @@
-//! Qualified Streamable HTTP session manager for unmodified `rmcp 3.5` (item 1305).
+//! Qualified Streamable HTTP session manager for unmodified `rmcp 3.9` (item 1305).
 //!
 //! Replaces `rmcp`'s stock `LocalSessionManager` so legacy HTTP sessions (`Mcp-Session-Id`)
 //! encode and replay SSE response frames from [`StagedResponse`] under the originating

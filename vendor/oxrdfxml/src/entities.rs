@@ -23,7 +23,6 @@ use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
 use quick_xml::Error;
 use quick_xml::escape::{resolve_xml_entity, unescape_with};
 use std::collections::HashMap;
-use std::str;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The most entities a document may declare.
@@ -43,6 +42,8 @@ const FREE_GROWTH: usize = 4;
 
 struct Entity {
     value: String,
+    /// `value` with its whitespace characters as spaces, where that is different
+    in_attribute: Option<String>,
     depth: usize,
 }
 
@@ -121,6 +122,15 @@ impl Entities {
         resolve_xml_entity(name).or_else(|| Some(self.values.get(name)?.value.as_str()))
     }
 
+    /// What a reference in an attribute value stands for. XML 1.0 §3.3.3 replaces each
+    /// whitespace character of the entity's value with a space.
+    pub fn resolve_in_attribute(&self, name: &str) -> Option<&str> {
+        resolve_xml_entity(name).or_else(|| {
+            let entity = self.values.get(name)?;
+            Some(entity.in_attribute.as_deref().unwrap_or(&entity.value))
+        })
+    }
+
     /// Expands and keeps the entity `name`, whose declared value is `raw`.
     pub fn declare(&mut self, name: &str, raw: &str) -> Result<(), RdfXmlParseError> {
         if self.declarations >= MAX_ENTITIES {
@@ -148,12 +158,17 @@ impl Entities {
         let value = unescape_with(raw, |e| self.resolve(e))
             .map_err(Error::from)?
             .into_owned();
+        let whitespace = ['\t', '\n', '\r'];
+        let in_attribute = value
+            .contains(whitespace)
+            .then(|| value.replace(whitespace, " "));
         self.declarations += 1;
         self.declared += bytes;
         self.values.insert(
             name.to_owned(),
             Entity {
                 value,
+                in_attribute,
                 depth: references + 1,
             },
         );
@@ -164,16 +179,13 @@ impl Entities {
     /// of the document, against the budget. It is called before `raw` is expanded.
     pub fn charge(
         &self,
-        raw: &[u8],
+        raw: &str,
         budget: &Budget,
         fragment: usize,
     ) -> Result<(), RdfXmlSyntaxError> {
         if self.values.is_empty() {
             return Ok(());
         }
-        let Ok(raw) = str::from_utf8(raw) else {
-            return Ok(()); // the decoder refuses it
-        };
         let free = raw.len().saturating_mul(FREE_GROWTH).max(FREE_VALUE_BYTES);
         let counted = self.measure(raw).0.saturating_sub(free);
         if counted == 0 {

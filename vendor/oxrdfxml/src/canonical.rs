@@ -25,7 +25,7 @@ use crate::entities::Entities;
 use oxiri::Iri;
 use quick_xml::NsReader;
 use quick_xml::events::BytesStart;
-use quick_xml::name::{QName, ResolveResult};
+use quick_xml::name::ResolveResult;
 use std::collections::HashMap;
 
 /// How many times the bytes of its source, or of the upstream spelling when that is
@@ -120,23 +120,19 @@ impl CanonicalLiteral {
         entities: &Entities,
         cap: usize,
     ) -> Result<(), Failed> {
-        let decoder = reader.decoder();
-        let qname = event.name();
-        let name = decoder
-            .decode(qname.as_ref())
-            .map_err(|_| Failed)?
-            .into_owned();
+        let resolver = reader.resolver();
+        let name = event.name().into_inner().to_owned();
         let mut used: Vec<(String, String)> = Vec::new();
         match event.name().prefix() {
-            Some(p) if p.as_ref() == b"xml" => {}
-            Some(p) if p.as_ref() == b"xmlns" => return Err(Failed),
+            Some(p) if p.into_inner() == "xml" => {}
+            Some(p) if p.into_inner() == "xmlns" => return Err(Failed),
             prefix => {
                 let prefix = match prefix {
-                    Some(p) => decoder.decode(p.as_ref()).map_err(|_| Failed)?.into_owned(),
+                    Some(p) => p.into_inner().to_owned(),
                     None => String::new(),
                 };
-                let (resolved, _) = reader.resolve_element(event.name());
-                used.push((prefix, namespace(reader, resolved, entities)?));
+                let (resolved, _) = resolver.resolve_element(event.name());
+                used.push((prefix, namespace(resolved, entities)?));
             }
         }
         let mut attributes = Vec::new();
@@ -144,28 +140,23 @@ impl CanonicalLiteral {
             let attribute = attribute.map_err(|_| Failed)?;
             let key = attribute.key;
             if key.as_namespace_binding().is_some() {
-                let raw = decoder.decode(&attribute.value).map_err(|_| Failed)?;
-                let value = attribute_value(&raw, entities)?;
+                let value = attribute_value(&attribute.value, entities)?;
                 if !value.is_empty() && (!value.is_ascii() || Iri::parse(value.as_str()).is_err()) {
                     return Err(Failed);
                 }
                 continue;
             }
-            let qname = decoder
-                .decode(key.as_ref())
-                .map_err(|_| Failed)?
-                .into_owned();
-            let raw = decoder.decode(&attribute.value).map_err(|_| Failed)?;
-            let value = attribute_value(&raw, entities)?;
+            let qname = key.into_inner().to_owned();
+            let value = attribute_value(&attribute.value, entities)?;
             let (uri, local) = match key.prefix() {
                 None => (String::new(), 0),
                 Some(p) => {
-                    let local = p.as_ref().len() + 1;
-                    if p.as_ref() == b"xml" {
+                    let local = p.into_inner().len() + 1;
+                    if p.into_inner() == "xml" {
                         (XML_NAMESPACE.to_owned(), local)
                     } else {
-                        let (resolved, _) = reader.resolve_attribute(QName(key.as_ref()));
-                        let uri = namespace(reader, resolved, entities)?;
+                        let (resolved, _) = resolver.resolve_attribute(key);
+                        let uri = namespace(resolved, entities)?;
                         let prefix = qname[..local - 1].to_owned();
                         used.push((prefix, uri.clone()));
                         (uri, local)
@@ -242,16 +233,14 @@ impl CanonicalLiteral {
     }
 
     /// Writes character data, with its references decoded unless it is a CDATA section.
-    pub fn text<R>(
+    pub fn text(
         &mut self,
-        reader: &NsReader<R>,
-        raw: &[u8],
+        raw: &str,
         cdata: bool,
         entities: &Entities,
         cap: usize,
     ) -> Result<(), Failed> {
-        let raw = reader.decoder().decode(raw).map_err(|_| Failed)?;
-        let mut rest = raw.as_ref();
+        let mut rest = raw;
         while let Some(c) = rest.chars().next() {
             rest = &rest[c.len_utf8()..];
             match c {
@@ -278,15 +267,9 @@ impl CanonicalLiteral {
     }
 
     /// Writes a comment, whose content is the raw text between `<!--` and `-->`.
-    pub fn comment<R>(
-        &mut self,
-        reader: &NsReader<R>,
-        raw: &[u8],
-        cap: usize,
-    ) -> Result<(), Failed> {
-        let raw = reader.decoder().decode(raw).map_err(|_| Failed)?;
+    pub fn comment(&mut self, raw: &str, cap: usize) -> Result<(), Failed> {
         self.scratch.push_str("<!--");
-        push_normalized(&mut self.scratch, &raw);
+        push_normalized(&mut self.scratch, raw);
         self.scratch.push_str("-->");
         self.commit(cap)
     }
@@ -294,13 +277,7 @@ impl CanonicalLiteral {
     /// Writes a processing instruction, whose content is the raw text between `<?` and
     /// `?>`: its target, then a space and its data without leading whitespace when the
     /// data is not empty.
-    pub fn processing_instruction<R>(
-        &mut self,
-        reader: &NsReader<R>,
-        raw: &[u8],
-        cap: usize,
-    ) -> Result<(), Failed> {
-        let raw = reader.decoder().decode(raw).map_err(|_| Failed)?;
+    pub fn processing_instruction(&mut self, raw: &str, cap: usize) -> Result<(), Failed> {
         let space = [' ', '\t', '\r', '\n'];
         let t = raw.find(space).unwrap_or(raw.len());
         let data = raw[t..].trim_start_matches(space);
@@ -317,16 +294,9 @@ impl CanonicalLiteral {
 
 /// The decoded, normalized namespace name a prefix resolves to, with `""` for no
 /// default namespace.
-fn namespace<R>(
-    reader: &NsReader<R>,
-    resolved: ResolveResult<'_>,
-    entities: &Entities,
-) -> Result<String, Failed> {
+fn namespace(resolved: ResolveResult<'_>, entities: &Entities) -> Result<String, Failed> {
     match resolved {
-        ResolveResult::Bound(ns) => {
-            let raw = reader.decoder().decode(ns.as_ref()).map_err(|_| Failed)?;
-            attribute_value(&raw, entities)
-        }
+        ResolveResult::Bound(ns) => attribute_value(ns.into_inner(), entities),
         ResolveResult::Unbound => Ok(String::new()),
         ResolveResult::Unknown(_) => Err(Failed),
     }

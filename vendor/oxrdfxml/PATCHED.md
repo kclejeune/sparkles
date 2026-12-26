@@ -1,6 +1,6 @@
-# oxrdfxml 0.2.5, patched
+# oxrdfxml 0.2.6, patched
 
-This is [oxrdfxml](https://crates.io/crates/oxrdfxml) 0.2.5 from the Oxigraph project
+This is [oxrdfxml](https://crates.io/crates/oxrdfxml) 0.2.6 from the Oxigraph project
 (<https://github.com/oxigraph/oxigraph>, `lib/oxrdfxml`), copyright the Oxigraph
 developers, dual-licensed under MIT or Apache-2.0 (as stated in its `Cargo.toml`). It is
 used through `[patch.crates-io]` in the workspace `Cargo.toml` and in the manifests of
@@ -14,7 +14,7 @@ modules `src/canonical.rs` and `src/entities.rs`.
   makes the literal of `parseTypeLiteralPropertyElt` the exclusive canonicalization,
   with comments and an empty InclusiveNamespaces PrefixList, of the element's content,
   and RDF Concepts 2004 §5.1 admits only that spelling in the lexical space of
-  `rdf:XMLLiteral`. 0.2.5 reserializes the content with every namespace declaration in
+  `rdf:XMLLiteral`. 0.2.6 reserializes the content with every namespace declaration in
   scope on each top-level element and the source's attribute order, drops comments and
   processing instructions, and decodes character references before it writes the text
   again, so `&#xD;` became a literal carriage return. The parser now also writes the
@@ -35,13 +35,14 @@ modules `src/canonical.rs` and `src/entities.rs`.
   parser keeps both spellings while it reads a literal and drops one at its end, which
   can double the memory that the content of one literal takes while it is read.
 
-- **One declaration per prefix in the upstream spelling.** 0.2.5 wrote each prefix in
+- **One declaration per prefix in the upstream spelling.** 0.2.6 writes each prefix in
   scope on a top-level element of the content, including those the element declares
-  itself, which it had already copied from its attributes, so `<p:a xmlns:p="urn:p"/>`
-  carried `xmlns:p` twice. The prefixes the element declares are written once.
+  itself, which it has already copied from its attributes, so `<p:a xmlns:p="urn:p"/>`
+  carries `xmlns:p` twice. The prefixes the element declares are written once.
 
-- **A budget for entity expansion.** 0.2.5 expands the entities that a document type
-  declares without a limit, so a document of a few hundred bytes could ask for gigabytes.
+- **A budget for entity expansion.** 0.2.6 limits how deeply the entities that a document
+  type declares nest but not how much they expand, so a document of a few hundred bytes
+  can still ask for gigabytes.
   A document may now declare 1,024 entities, each of which expands to at most 16 KiB and
   refers to others at most 8 levels deep. The declared values and the expansions in the
   document take at most 1 MiB together, where the expansion of an attribute value, a text
@@ -57,6 +58,28 @@ modules `src/canonical.rs` and `src/entities.rs`.
   it is expanded. `RdfXmlFragments::restart` gives back what later fragments counted, so
   the first error of a document over the budget can be found in order.
 
+- **Text and references as one run.** `quick-xml` 0.42 gives each reference in text as an
+  event of its own. 0.2.6 expands them one by one. The parser here puts a run of text and
+  references together again as it was written and expands it once when another event ends
+  it, so the entity budget and the canonical form see whole values. Text that follows a
+  comment, a processing instruction or a CDATA section belongs to the same literal.
+
+- **Attribute values expand once.** 0.2.6 reads attribute values through
+  `normalized_value_with`, which expands references that it finds in the value of an
+  entity again. The entity `<!ENTITY a "&#38;e;">` stands for the text `&e;`, and that
+  second expansion would not be counted against the budget. The parser here normalizes
+  white space as XML 1.0 §3.3.3 asks and expands declared entities once, with their values
+  taken from the declarations it has already measured.
+
+- **Namespaces that are written with entities.** 0.2.6 refuses `rdf:parseType="Literal"`
+  content when a namespace in scope is not an absolute IRI as it is written, which refuses
+  every ontology that declares `xmlns:owl="&owl;"` on its root. That check is left out.
+
+- **More namespace declarations.** `quick-xml` 0.42 refuses a document with more than 128
+  namespace declarations in scope. The parser here accepts 1,024
+  (`MAX_NAMESPACE_BINDINGS`), since ontologies that import many vocabularies declare more
+  than 128, and the bound still limits the memory and time that a start tag can take.
+
 An `rdf:datatype` literal keeps the lexical form of its text, as §7.2.16 says, whatever
 its datatype, so `rdf:datatype="&rdf;XMLLiteral"` content is the same term as the same
 spelling in Turtle or N-Triples.
@@ -67,9 +90,9 @@ Like the published crate, the copy has no `LICENSE` files. The license is the
 
 ## Review of the patches
 
-The copy was compared with the `oxrdfxml-0.2.5.crate` archive from crates.io on 2026-12-25.
+The copy was compared with the `oxrdfxml-0.2.6.crate` archive from crates.io on 2026-12-26.
 The archive's SHA-256 digest is
-`b69a81d41e2ee7d0d296980e6e44d3d2282f558cd82a8b3b4988c2eb06a6e07d`.
+`93567f2369bcdead8aed39e0607546d5a113bc88d0203cf9f8446bf0fddd2b20`.
 
 - The differences are in `src/lib.rs`, which declares the new modules and exports the limits
   and `RdfXmlFragments`, and in `src/parser.rs`. `src/canonical.rs` and `src/entities.rs` are
@@ -79,11 +102,11 @@ The archive's SHA-256 digest is
 - The patches contain no `unsafe` code and no file, network, process or environment access.
 - Text, attribute values and names are charged to the entity budget before they are
   expanded, and the canonical form is dropped when it passes its size limit.
-- The RustSec database has no advisory for `oxrdfxml`. It has two for `quick-xml` 0.37, which
-  this release requires. RUSTSEC-2026-0194 is a duplicate check that takes quadratic time in
-  the attributes of a start tag, and RUSTSEC-2026-0195 is unbounded memory for its namespace
-  declarations. The parser uses both affected paths, and no patch here limits them.
-- The later release 0.2.6 moves to `quick-xml` 0.42, which has both fixes. It limits how
-  deeply entities nest but not how much they expand, and it does not canonicalize XML
-  literals, so the patches are still needed on top of it. Item 1807 of the
-  [roadmap](../../docs/ROADMAP-DETAILS.md) covers the port.
+- The RustSec database has no advisory for `oxrdfxml`. The advisories for `quick-xml`
+  (RUSTSEC-2026-0194 and RUSTSEC-2026-0195) are fixed in 0.41, and this release requires 0.42.
+- The port from 0.2.5 was compared with that copy on 300,000 generated documents. Each
+  document that the old copy read is read by the new one. The results differ where XML asks
+  for it: a line break or tab written in an attribute value is a space, `\r\n` and `\r` in
+  text are `\n`, and text after a comment, a processing instruction or a CDATA section is
+  read. The old copy refused most of the documents with such text and dropped white space
+  there.

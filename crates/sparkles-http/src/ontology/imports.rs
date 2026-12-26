@@ -474,12 +474,11 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, String> {
     let mut root = false;
     // every element under the root but groups, accepted or skipped
     let mut counted = 0usize;
-    let attr = |e: &BytesStart<'_>, key: &[u8]| -> Result<Option<String>, String> {
+    let attr = |e: &BytesStart<'_>, key: &str| -> Result<Option<String>, String> {
         for a in e.attributes() {
             let a = a.map_err(|e| format!("the catalog is not well-formed XML: {e}"))?;
             if a.key.as_ref() == key {
-                return a
-                    .unescape_value()
+                return quick_xml::escape::unescape(&a.value)
                     .map(|v| Some(v.into_owned()))
                     .map_err(|e| format!("the catalog is not well-formed XML: {e}"));
             }
@@ -514,8 +513,8 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, String> {
                 continue;
             }
         };
-        let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-        let based = stack.last().copied().unwrap_or(false) || attr(&e, b"xml:base")?.is_some();
+        let local = e.local_name().as_ref().to_string();
+        let based = stack.last().copied().unwrap_or(false) || attr(&e, "xml:base")?.is_some();
         if stack.is_empty() {
             if root {
                 return Err("the catalog has more than one root element".into());
@@ -536,8 +535,8 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, String> {
             match local.as_str() {
                 "group" => {}
                 "uri" => {
-                    let name = attr(&e, b"name")?;
-                    let uri = attr(&e, b"uri")?;
+                    let name = attr(&e, "name")?;
+                    let uri = attr(&e, "uri")?;
                     match (name, uri) {
                         _ if based => out.skipped.push((
                             name_of(&e),
@@ -575,17 +574,21 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, String> {
 
 /// A short description of a catalog element for the skipped list.
 fn name_of(e: &quick_xml::events::BytesStart<'_>) -> String {
-    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+    let local = e.local_name().as_ref().to_string();
     let key = e
         .attributes()
         .flatten()
         .find(|a| {
             matches!(
                 a.key.as_ref(),
-                b"name" | b"uriStartString" | b"catalog" | b"systemId" | b"publicId"
+                "name" | "uriStartString" | "catalog" | "systemId" | "publicId"
             )
         })
-        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()));
+        .and_then(|a| {
+            quick_xml::escape::unescape(&a.value)
+                .ok()
+                .map(|v| v.into_owned())
+        });
     match key {
         Some(k) => format!("{local} {k}"),
         None => local,
@@ -1568,6 +1571,21 @@ mod tests {
                 "nextCatalog other.xml",
                 "uri http://ex.org/d"
             ]
+        );
+    }
+
+    #[test]
+    fn references_in_catalog_attributes_are_read() {
+        let c = parse_catalog(
+            br#"<catalog><uri name="http://ex.org/a?b=1&amp;c=2" uri="a&#x20;b.owl"/>&amp;</catalog>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.entries,
+            [CatalogEntry {
+                name: "http://ex.org/a?b=1&c=2".into(),
+                uri: "a b.owl".into()
+            }]
         );
     }
 

@@ -508,3 +508,25 @@ fn gml_curved_arc_tolerance_respects_projected_linear_units() {
         ls.0.len()
     );
 }
+
+#[test]
+fn references_and_comments_in_coordinates() {
+    // a reference is part of the text around it, and the text keeps its inner spaces
+    let plain = gml("<gml:Point><gml:pos>10 20</gml:pos></gml:Point>");
+    for pos in [
+        "&#49;0 20",
+        "10&#32;20",
+        "1&#x30; 2&#x30;",
+        "\n 10 &#50;0 \n",
+        "10 <!-- c -->20",
+    ] {
+        let g = gml(&format!("<gml:Point><gml:pos>{pos}</gml:pos></gml:Point>"));
+        assert_eq!(wkt(&g), wkt(&plain), "{pos:?}");
+    }
+    let bad = |s: &str| parse(s, GML_LITERAL).unwrap_err().to_string();
+    assert!(bad("<gml:Point><gml:pos>1&x; 2</gml:pos></gml:Point>").contains("invalid XML text"));
+    assert!(
+        bad("<gml:Point><gml:pos>1 2</gml:pos></gml:Point>&#120;")
+            .contains("text outside the root element")
+    );
+}

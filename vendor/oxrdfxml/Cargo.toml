@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.87"
 name = "oxrdfxml"
-version = "0.2.5"
+version = "0.2.6"
 authors = ["Tpt <thomas@pellissier-tanon.fr>"]
 build = false
 autolib = false
@@ -59,10 +59,10 @@ version = "0.1"
 version = "0.2.11"
 
 [dependencies.oxrdf]
-version = "=0.3.5"
+version = "=0.3.6"
 
 [dependencies.quick-xml]
-version = "0.37"
+version = "0.42"
 
 [dependencies.thiserror]
 version = ">=1.0.50, <3.0"

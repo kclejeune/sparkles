@@ -1892,10 +1892,7 @@ impl Ords {
 /// lookups that follow touch its blocks in order.
 fn decode(col: &BytesColumn, ords: &[u64], mut f: impl FnMut(&[u8])) -> Result<()> {
     col.dictionary()
-        .sorted_ords_to_term_cb(ords.iter().copied(), |k| {
-            f(k);
-            Ok(())
-        })
+        .sorted_ords_to_term_cb(ords, &mut f)
         .map_err(text_err)?;
     Ok(())
 }

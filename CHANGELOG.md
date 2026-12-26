@@ -416,6 +416,17 @@
   database date" and so reported no findings.
 - The workflows that publish packages, images and releases pin their GitHub Actions to
   commits.
+- Resolved every finding that failed the scan, without an exception. `quick-xml` is 0.42,
+  `serde_json` 1.0.157, `url` 2.5.9, `rmcp` 3.9, `rusqlite` 0.41, `tantivy` 0.27 and `geo`
+  0.34, which bring fixed releases of `libsqlite3-sys`, `lru` and `heapless`. The web UI is
+  built with SvelteKit 3 and Vite 8.4.
+- RDF/XML follows XML's rules for white space. A line break or tab written in an attribute
+  value is read as a space, `\r\n` and `\r` in text are read as `\n`, and text after a
+  comment, a processing instruction or a CDATA section belongs to the literal. Such text was
+  refused or lost its white space.
+- RDF/XML and TriX documents may have at most 1,024 namespace declarations in scope at once.
+- Text indexes keep their stems. The language analyzers use the same Snowball stemmers as
+  before, although Tantivy 0.27 moved to others, so no index needs a rebuild.
 
 ### GraphQL page in the web UI
 

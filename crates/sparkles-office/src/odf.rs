@@ -511,7 +511,8 @@ impl<'p, 'a> Cx<'p, 'a> {
 
 pub fn sheets(pkg: &mut Package, limits: &Limits) -> Result<Vec<Sheet>, Error> {
     let bytes = pkg.need("content.xml")?;
-    let mut r = xml::reader(&bytes);
+    let part = xml::utf8(&bytes);
+    let mut r = xml::reader(&part);
     let mut buf = Vec::new();
     let mut out: Vec<Sheet> = Vec::new();
     let mut budget = Budget::new(limits);
@@ -648,6 +649,9 @@ pub fn sheets(pkg: &mut Package, limits: &Limits) -> Result<Vec<Sheet>, Error> {
                 }
             }
             Event::Text(t) if in_p && annotation == 0 => para.push_str(&xml::text_of(t)),
+            Event::GeneralRef(name) if in_p && annotation == 0 => {
+                xml::push_reference(name, &mut para);
+            }
             Event::End(e) => match xml::local(e.name().as_ref()).as_str() {
                 "style" => style_name = None,
                 "annotation" => annotation = annotation.saturating_sub(1),

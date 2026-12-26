@@ -1394,10 +1394,7 @@ mod imp {
                 _ => return 0,
             };
             docs.iter()
-                .map(|d| {
-                    std::mem::size_of::<StagedDoc>()
-                        + d.doc.as_ref().map_or(0, |doc| doc.node_data.capacity())
-                })
+                .map(|d| std::mem::size_of::<StagedDoc>() + d.doc.as_ref().map_or(0, doc_buffer))
                 .sum::<usize>() as u64
         }
 
@@ -1725,16 +1722,28 @@ mod imp {
         }
     }
 
+    /// The files of a committed segment, with its deletes file when it has one.
+    fn segment_files(meta: &tantivy::SegmentMeta) -> impl Iterator<Item = PathBuf> + '_ {
+        use tantivy::index::SegmentComponent as C;
+        [
+            C::Postings,
+            C::Positions,
+            C::Terms,
+            C::Store,
+            C::FastFields,
+            C::FieldNorms,
+        ]
+        .into_iter()
+        .chain(meta.delete_opstamp().map(|_| C::Delete))
+        .map(|component| meta.relative_path(component))
+    }
+
     /// Check an index in the directory `root` that may hold unsynced writes: every file
     /// of the committed segments must exist and match its checksum.
     fn verify(index: &Index, root: &Path) -> Result<()> {
         let d = index.directory();
         for meta in index.searchable_segment_metas().map_err(text_err)? {
-            for f in meta.list_files() {
-                // `list_files` names a deletes file even for segments that have none
-                if meta.delete_opstamp().is_none() && f.extension().is_some_and(|e| e == "del") {
-                    continue;
-                }
+            for f in segment_files(&meta) {
                 if let Some(problem) = file_problem(d, root, &f, true) {
                     return Err(text_err(format!(
                         "{} is missing or damaged ({problem})",
@@ -1828,11 +1837,7 @@ mod imp {
             after_snapshot(&meta);
             let d = index.directory();
             for m in &meta.segments {
-                for f in m.list_files() {
-                    // `list_files` names a deletes file even for segments that have none
-                    if m.delete_opstamp().is_none() && f.extension().is_some_and(|e| e == "del") {
-                        continue;
-                    }
+                for f in segment_files(m) {
                     p.files += 1;
                     if let Some(problem) = file_problem(d, &dir, &f, checksums) {
                         p.damaged.push((f.display().to_string(), problem));
@@ -2141,6 +2146,27 @@ mod imp {
     /// Minimum estimated `TantivyDocument` buffer size (`TantivyDocument::default()`
     /// starts with a 1 KiB backing buffer).
     const MIN_DOC_ESTIMATE_BYTES: usize = 1024;
+    /// What a document's buffer holds beside the bytes of its values: a length of at most
+    /// five bytes before each of them.
+    const DOC_OVERHEAD_BYTES: usize = 128;
+
+    /// The bytes of a document's buffer, for memory charges. Tantivy does not show the
+    /// capacity, so this is what [`Terms::document`] allocates for these values.
+    fn doc_buffer(doc: &TantivyDocument) -> usize {
+        use tantivy::schema::Value;
+        let values: usize = doc
+            .field_values()
+            .map(|(_, v)| {
+                v.as_str()
+                    .map(str::len)
+                    .or_else(|| v.as_bytes().map(<[u8]>::len))
+                    .unwrap_or(0)
+            })
+            .sum();
+        values
+            .saturating_add(DOC_OVERHEAD_BYTES)
+            .max(MIN_DOC_ESTIMATE_BYTES)
+    }
 
     /// What documents need of predicates and graphs, decoded once per batch: the IRI (or
     /// graph name), its key, and whether it is in scope.
@@ -2309,23 +2335,22 @@ mod imp {
             let stemmed = lang_lower.as_deref().and_then(|t| f.stemmed_for(t));
             let o_len = o.len();
 
-            let mut reserve_payload = None;
+            // the values added below, so that the buffer is allocated once at its final
+            // size and [`doc_buffer`] can tell that size from the document
+            let buffer = 16usize
+                .saturating_add(s.len())
+                .saturating_add(p.len())
+                .saturating_add(o_len)
+                .saturating_add(g.len())
+                .saturating_add(lang_lower.as_deref().map_or(0, |tag| {
+                    tag.len() + tag.split_once('-').map_or(0, |(primary, _)| primary.len())
+                }))
+                .saturating_add(prefix_len)
+                .saturating_add(if stemmed.is_some() { prefix_len } else { 0 })
+                .saturating_add(DOC_OVERHEAD_BYTES)
+                .max(MIN_DOC_ESTIMATE_BYTES);
             if let Some(admit) = admit.as_mut() {
-                let payload_est = 16usize
-                    .saturating_add(s.len())
-                    .saturating_add(p.len())
-                    .saturating_add(o_len)
-                    .saturating_add(g.len())
-                    .saturating_add(
-                        lang_lower
-                            .as_deref()
-                            .map_or(0, |t| t.len().saturating_mul(2).saturating_add(16)),
-                    )
-                    .saturating_add(prefix_len)
-                    .saturating_add(if stemmed.is_some() { prefix_len } else { 0 })
-                    .saturating_add(128);
-                let doc_est = std::mem::size_of::<TantivyDocument>()
-                    .saturating_add(payload_est.max(MIN_DOC_ESTIMATE_BYTES));
+                let doc_est = std::mem::size_of::<TantivyDocument>().saturating_add(buffer);
                 let refetch_large = o_large.is_some();
                 if refetch_large {
                     // Drop any multi-MiB key allocation before potentially blocking in
@@ -2338,7 +2363,6 @@ mod imp {
                 } else if !admit(doc_est) {
                     return None;
                 }
-                reserve_payload = Some(payload_est);
             }
 
             let o: &[u8] = o_small
@@ -2349,12 +2373,7 @@ mod imp {
             let prefix = super::truncate_text(lex, cfg.max_text_bytes);
             let key = doc_key([&s, pk, o, gk]);
             let hash = doc_hash(&s, o);
-            let mut d = TantivyDocument::default();
-            if let Some(payload_est) = reserve_payload
-                && payload_est > d.node_data.capacity()
-            {
-                d.node_data.reserve_exact(payload_est - d.node_data.len());
-            }
+            let mut d = TantivyDocument::with_capacity(buffer);
             d.add_bytes(f.key, &key);
             d.add_bytes(f.s, &s);
             d.add_text(f.p, p);
@@ -2472,14 +2491,17 @@ mod imp {
                 }
                 charge(bytes)?;
                 let source = committed.index();
-                let index = Index::builder()
-                    .schema(source.schema())
-                    .tokenizers(source.tokenizers().clone())
-                    .fast_field_tokenizers(source.fast_field_tokenizer().clone())
-                    .create_in_ram()
-                    .map_err(text_err)?;
-                writer =
-                    Some(tantivy::SingleSegmentIndexWriter::new(index, 1 << 20).map_err(text_err)?);
+                writer = Some(
+                    Index::builder()
+                        .schema(source.schema())
+                        .tokenizers(source.tokenizers().clone())
+                        .fast_field_tokenizers(source.fast_field_tokenizer().clone())
+                        .single_segment_index_writer(
+                            tantivy::directory::RamDirectory::create(),
+                            1 << 20,
+                        )
+                        .map_err(text_err)?,
+                );
             }
             ctx.check()?;
             writer
@@ -2553,12 +2575,7 @@ mod imp {
             .tempdir_in(root)?;
         let mut files = std::collections::HashSet::new();
         for segment in &meta.segments {
-            for file in segment.list_files() {
-                if segment.delete_opstamp().is_none()
-                    && file.extension().is_some_and(|e| e == "del")
-                {
-                    continue;
-                }
+            for file in segment_files(segment) {
                 if files.insert(file.clone()) {
                     std::fs::copy(source.join("text").join(&file), tmp.path().join(&file))?;
                     crate::fsutil::sync_file(&tmp.path().join(&file))?;
@@ -3287,7 +3304,7 @@ mod imp {
     }
 
     fn doc_bytes(doc: &TantivyDocument) -> usize {
-        std::mem::size_of::<TantivyDocument>() + doc.node_data.capacity()
+        std::mem::size_of::<TantivyDocument>() + doc_buffer(doc)
     }
 
     struct WorkBatch {
@@ -5165,11 +5182,7 @@ mod imp {
         /// Replace the first two segments without changing the opstamp. The probe's
         /// metadata belongs to a separately opened index, so it cannot pin these files.
         fn merge_probed_segments(root: &Path, writer: &mut IndexWriter, meta: &tantivy::IndexMeta) {
-            let old = meta.segments[0]
-                .list_files()
-                .into_iter()
-                .find(|p| p.extension().is_some_and(|e| e == "idx"))
-                .unwrap();
+            let old = meta.segments[0].relative_path(tantivy::index::SegmentComponent::Postings);
             let ids: Vec<_> = meta.segments[..2].iter().map(|s| s.id()).collect();
             writer.merge(&ids).wait().unwrap();
             writer.garbage_collect_files().wait().unwrap();
@@ -6608,6 +6621,44 @@ mod imp {
             quads
         }
 
+        /// The size admitted before a document is built is the size charged for it after.
+        #[test]
+        fn a_document_is_charged_what_was_admitted() {
+            use oxrdf::{GraphName, Literal, NamedNode, Quad};
+            let store = crate::store::Store::in_memory(Default::default());
+            let mut corpus = rich_bulk_corpus(64);
+            corpus.push(Quad::new(
+                NamedNode::new_unchecked("http://example.org/long"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::new_language_tagged_literal_unchecked("long ".repeat(4096), "en-US"),
+                GraphName::DefaultGraph,
+            ));
+            build_test_store_quads(&store, corpus);
+            let snap = store.snapshot();
+            let config = TextConfig {
+                languages: Languages::from_tags(&["en"]).unwrap(),
+                ..Default::default()
+            };
+            let (_, fields) = schema(&config);
+            let mut terms = Terms::default();
+            let (mut seen, mut large) = (0, 0);
+            for_each_literal_quad(&snap, |q| {
+                let mut admitted = 0;
+                let doc = terms.document_budgeted(&snap, &fields, &config, q, |n| {
+                    admitted = n;
+                    true
+                });
+                if let Some(d) = doc {
+                    assert_eq!(doc_bytes(&d), admitted);
+                    seen += 1;
+                    large += usize::from(admitted > 2 * MIN_DOC_ESTIMATE_BYTES);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(seen > 32 && large == 1, "{seen} documents, {large} large");
+        }
+
         #[test]
         fn bulk_build_small_corpus_and_single_thread_use_fast_path() {
             let store = crate::store::Store::in_memory(Default::default());
@@ -6626,7 +6677,7 @@ mod imp {
                 BulkBuildLimits::for_build(4, 256 << 20),
                 &|| Ok(()),
                 |d| {
-                    docs_small.push(d.node_data);
+                    docs_small.push(d);
                     Ok(())
                 },
                 Some(&mut stats_small),
@@ -6709,7 +6760,7 @@ mod imp {
                     BulkBuildLimits::for_build(1, 64 << 20),
                     &|| Ok(()),
                     |d| {
-                        seq_docs.push(d.node_data);
+                        seq_docs.push(d);
                         Ok(())
                     },
                     None,
@@ -6733,7 +6784,7 @@ mod imp {
                     },
                     &|| Ok(()),
                     |d| {
-                        par_docs.push(d.node_data);
+                        par_docs.push(d);
                         Ok(())
                     },
                     Some(&mut stats),
@@ -6997,7 +7048,7 @@ mod imp {
                 BulkBuildLimits::for_build(1, 64 << 20),
                 &|| Ok(()),
                 |d| {
-                    seq_docs.push(d.node_data);
+                    seq_docs.push(d);
                     Ok(())
                 },
                 None,
@@ -7027,7 +7078,7 @@ mod imp {
                     if submitted.is_multiple_of(16) {
                         std::thread::sleep(Duration::from_micros(200));
                     }
-                    par_docs.push(d.node_data);
+                    par_docs.push(d);
                     Ok(())
                 },
                 Some(&mut stats),
@@ -7353,7 +7404,7 @@ mod imp {
                 &|| Ok(()),
                 |d| {
                     single_doc_bytes = single_doc_bytes.max(doc_bytes(&d));
-                    seq_docs.push(d.node_data);
+                    seq_docs.push(d);
                     Ok(())
                 },
                 None,
@@ -7381,7 +7432,7 @@ mod imp {
                 |d| {
                     // Slow submitter forces all 4 workers to race on oversized docs.
                     std::thread::sleep(Duration::from_millis(5));
-                    par_docs.push(d.node_data);
+                    par_docs.push(d);
                     Ok(())
                 },
                 Some(&mut stats),
@@ -7426,7 +7477,7 @@ mod imp {
                 BulkBuildLimits::for_build(1, 64 << 20),
                 &|| Ok(()),
                 |d| {
-                    mixed_seq.push(d.node_data);
+                    mixed_seq.push(d);
                     Ok(())
                 },
                 None,
@@ -7452,7 +7503,7 @@ mod imp {
                 &|| Ok(()),
                 |d| {
                     std::thread::sleep(Duration::from_millis(1));
-                    mixed_par.push(d.node_data);
+                    mixed_par.push(d);
                     Ok(())
                 },
                 Some(&mut mixed_stats),

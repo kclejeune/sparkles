@@ -270,3 +270,66 @@ fn documents_do_not_share_a_budget() {
         assert_eq!(parse(&doc).unwrap().len(), n);
     }
 }
+
+#[test]
+fn references_inside_an_entity_value_are_charged() {
+    // `&#38;e;` in a declaration is the text `&e;`, which the document may refer to
+    let declarations = entity("e", &"x".repeat(MAX_ENTITY_BYTES))
+        + &entity("again", &"&#38;e;".repeat(100))
+        + &entity("amp2", "x&#38;y");
+    let n = 2 * MAX_ENTITY_EXPANSION / MAX_ENTITY_BYTES / 100 + 1;
+    let body = node(&format!("<e:p e:q=\"{}\"/>", "&again;".repeat(n)));
+    if let Ok(quads) = parse(&document(&declarations, &body)) {
+        let bytes: usize = quads.iter().map(String::len).sum();
+        assert!(bytes < MAX_ENTITY_EXPANSION, "{bytes} bytes");
+    }
+    let body = node("<e:p>&amp2;</e:p>");
+    assert_eq!(
+        parse(&document(&declarations, &body)).unwrap(),
+        ["<urn:s> <urn:e:p> \"x&y\""]
+    );
+}
+
+#[test]
+fn text_is_one_run_around_references_and_comments() {
+    let body = node("<e:p> a &amp;&#x41; <!-- c -->&t;<![CDATA[ & ]]>b&lt; </e:p>");
+    assert_eq!(
+        parse(&document(&entity("t", "é ü"), &body)).unwrap(),
+        ["<urn:s> <urn:e:p> \" a &A é ü & b< \""]
+    );
+    let body = node("<e:p rdf:parseType=\"Literal\">a &amp; &t;<b>&#x3C;</b></e:p>");
+    assert_eq!(
+        parse(&document(&entity("t", "é"), &body)).unwrap(),
+        [format!(
+            "<urn:s> <urn:e:p> \"a &amp; é<b>&lt;</b>\"^^<{RDF}XMLLiteral>"
+        )]
+    );
+}
+
+#[test]
+fn namespace_entities_work_around_xml_literals() {
+    let doc = document(
+        &entity("o", "urn:o:"),
+        &node("<e:p rdf:parseType=\"Literal\"><o:x/></e:p>"),
+    )
+    .replace("xmlns:e=\"urn:e:\"", "xmlns:e=\"urn:e:\" xmlns:o=\"&o;\"");
+    assert_eq!(
+        parse(&doc).unwrap(),
+        [format!(
+            "<urn:s> <urn:e:p> \"<o:x xmlns:o=\\\"urn:o:\\\"></o:x>\"^^<{RDF}XMLLiteral>"
+        )]
+    );
+}
+
+#[test]
+fn many_namespaces_are_read_and_too_many_are_refused() {
+    let with = |n: usize| {
+        let ns: String = (0..n)
+            .map(|i| format!(" xmlns:n{i}=\"urn:n{i}:\""))
+            .collect();
+        document("", &node("<n0:p>v</n0:p>"))
+            .replace("xmlns:e=\"urn:e:\"", &format!("xmlns:e=\"urn:e:\"{ns}"))
+    };
+    assert_eq!(parse(&with(500)).unwrap(), ["<urn:s> <urn:n0:p> \"v\""]);
+    assert!(parse(&with(oxrdfxml::MAX_NAMESPACE_BINDINGS + 1)).is_err());
+}
