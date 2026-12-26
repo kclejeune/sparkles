@@ -333,7 +333,7 @@ fn damage_is_refused_without_a_rewrite() {
     let chunks = f.with_extension("zst");
     let refuse = |what: &str| {
         let files = f.files();
-        let error = f.read(&digest, "u").err().expect(what);
+        let error = f.read(&digest, "u").expect_err(what);
         assert_eq!(error.0, StatusCode::BAD_GATEWAY, "{what}");
         assert_eq!(f.files(), files, "{what}");
     };
@@ -387,11 +387,11 @@ fn unknown_versions_refuse_without_changing_any_file() {
     let store = f.store();
     let refuse = |what: &str, status: StatusCode| {
         let files = f.files();
-        assert_eq!(f.read(&digest, "u").err().expect(what).0, status, "{what}");
+        assert_eq!(f.read(&digest, "u").expect_err(what).0, status, "{what}");
         // The first install of a process reads every manifest.
         f.transfers.stores.lock().clear();
         let install = f.install(b"others", &public());
-        assert_eq!(install.err().expect(what).0, status, "{what}");
+        assert_eq!(install.expect_err(what).0, status, "{what}");
         assert_eq!(f.files(), files, "{what}");
     };
     let marker = store.join("FORMAT");
