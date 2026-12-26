@@ -4,8 +4,12 @@
 use std::path::Path;
 use std::process::Command;
 
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+fn git(package: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .current_dir(package)
+        .args(args)
+        .output()
+        .ok()?;
     output
         .status
         .success()
@@ -13,42 +17,57 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 /// Rebuild when the file `name` of the Git directory changes. False when there is none.
-fn watch(name: &str) -> bool {
+fn watch(package: &Path, name: &str) -> bool {
     // Ask Git for the path since a linked worktree has its own HEAD and shares the refs.
-    let Some(path) = git(&["rev-parse", "--git-path", name]) else {
+    let Some(path) = git(package, &["rev-parse", "--git-path", name]) else {
         return false;
     };
-    let found = Path::new(&path).is_file();
+    let found = package.join(&path).is_file();
     if found {
         println!("cargo:rerun-if-changed={path}");
     }
     found
 }
 
-fn revision() -> Option<String> {
-    // Do not mistake a source distribution unpacked in another repo for that repo.
-    if !Path::new("../../.git").exists() {
+/// Whether the directory `package` of this crate is in a Sparkles checkout, whose root has
+/// the Git directory. A source distribution has this crate directly below its own root, so
+/// when it is unpacked at the root of another checkout, `../..` is that checkout. It may
+/// even be a Sparkles checkout, so its copy of this crate must be the one being built.
+fn in_checkout(package: &Path) -> bool {
+    let root = package.join("../..");
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    root.join(".git").exists()
+        && root.join("crates/sparkles-server/Cargo.toml").is_file()
+        && same(&root.join("crates/sparkles-binding-support"), package)
+}
+
+/// The commit of the checkout that holds the directory `package` of this crate.
+pub fn revision(package: &Path) -> Option<String> {
+    if !in_checkout(package) {
         return None;
     }
     // The reflog of HEAD changes with every commit and checkout of this worktree. The refs
     // are shared with every linked worktree, so watching them would rebuild the bindings,
     // and fail a build that is running, whenever another worktree commits or fetches.
-    if !watch("logs/HEAD") {
+    if !watch(package, "logs/HEAD") {
         // Without a reflog, HEAD and its branch are all there is to watch.
-        watch("packed-refs");
-        if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
-            && !watch(&branch)
+        watch(package, "packed-refs");
+        if let Some(branch) = git(package, &["symbolic-ref", "-q", "HEAD"])
+            && !watch(package, &branch)
         {
             // A packed branch gets a loose ref on the next commit, in a directory that
             // might not exist yet.
-            let path = git(&["rev-parse", "--git-path", &branch])?;
-            if let Some(parent) = Path::new(&path).ancestors().find(|p| p.is_dir()) {
+            let path = git(package, &["rev-parse", "--git-path", &branch])?;
+            if let Some(parent) = Path::new(&path)
+                .ancestors()
+                .find(|p| package.join(p).is_dir())
+            {
                 println!("cargo:rerun-if-changed={}", parent.display());
             }
         }
     }
-    watch("HEAD");
-    git(&["rev-parse", "--verify", "HEAD"])
+    watch(package, "HEAD");
+    git(package, &["rev-parse", "--verify", "HEAD"])
 }
 
 fn main() {
@@ -57,7 +76,7 @@ fn main() {
     let commit = std::env::var("SPARKLES_BUILD_COMMIT")
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(revision)
+        .or_else(|| revision(Path::new(".")))
         .unwrap_or_else(|| "unknown".into());
     assert!(
         commit == "unknown"
