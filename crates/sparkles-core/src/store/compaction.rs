@@ -6605,8 +6605,10 @@ mod tests {
         let root = dir.path().join("db");
         let opts = StoreOptions {
             bulk_threshold: 0,
-            build: crate::builder::BuildOptions::default().with_memory_budget(128 << 20),
-            ..crate::store::flat_options()
+            build: crate::store::flat_options()
+                .build
+                .with_memory_budget(128 << 20),
+            ..Default::default()
         };
         let store = Store::open(&root, opts).unwrap();
         let mut nt = String::new();
@@ -6695,8 +6697,10 @@ mod tests {
             &root,
             StoreOptions {
                 bulk_threshold: 0,
-                build: crate::builder::BuildOptions::default().with_memory_budget(192 << 20),
-                ..crate::store::flat_options()
+                build: crate::store::flat_options()
+                    .build
+                    .with_memory_budget(192 << 20),
+                ..Default::default()
             },
         )
         .unwrap();
