@@ -261,8 +261,9 @@ pub struct DatasetState {
     pub(crate) closure_cache_triples: usize,
     /// a server starts and prepares the views (see [`DatasetOptions::defer_views`])
     pub(crate) defer_views: bool,
-    /// Set once the views maintained at commit were brought to the head after the open.
-    /// A lookup that finds the dataset in the branch cache waits for it.
+    /// Set once the views maintained at commit were brought to the head after the open
+    /// ([`Dataset::prepare_views_once`]). Lookups in the branch cache and in a server's
+    /// catalog wait for it.
     pub(crate) views_prepared: std::sync::OnceLock<()>,
     /// runs once before the views of one of this dataset's branches are prepared
     #[cfg(test)]

@@ -269,6 +269,23 @@ impl Dataset {
         prepare(&self.inner);
     }
 
+    /// [`prepare_views`](Self::prepare_views) after `before`, such as the installation of
+    /// a host, once per opening of the dataset. A concurrent call waits for the first one,
+    /// so no caller goes on while a view is not prepared, and no second installation of a
+    /// host interrupts the evaluation. `before` must not look the dataset up.
+    #[doc(hidden)]
+    pub fn prepare_views_once(&self, before: impl FnOnce()) {
+        // An evaluation returns memory, which can call a waiter of the pool back on this
+        // thread. A callback that looks the dataset up would wait for this very call, so
+        // the callbacks run after it.
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            self.inner.views_prepared.get_or_init(|| {
+                before();
+                self.prepare_views();
+            });
+        });
+    }
+
     /// Subscribe to `query`, a SELECT, ASK or CONSTRUCT query that a view could be
     /// (spec F13 §2.3). The first event is the result, and each commit that changes
     /// it sends the change.

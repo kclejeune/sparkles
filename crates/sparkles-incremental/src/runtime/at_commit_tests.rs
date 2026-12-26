@@ -753,3 +753,65 @@ fn a_write_waits_for_the_evaluation_after_an_abandoned_commit() {
     assert_eq!(state(&rt, &s, "v"), ViewState::Current);
     assert!(complete(&rt, &s, "v"));
 }
+
+/// A host whose reading of aggregate errors sets the mode of the circuits.
+struct ModeHost(sparkles_core::sparql::AggregateErrors);
+
+impl Host for ModeHost {
+    fn access(&self, _: Option<&str>) -> Result<Option<Arc<GraphAccess>>> {
+        Ok(None)
+    }
+    fn stored_query(&self, _: &str) -> Result<String> {
+        Err(Error::NotFound("none".into()))
+    }
+    fn aggregate_errors(&self) -> sparkles_core::sparql::AggregateErrors {
+        self.0
+    }
+}
+
+/// A view that an open could not evaluate in time, because a host was installed meanwhile,
+/// is evaluated by the first write, so a view that rejects holds from that write on. When
+/// the circuit has to change its mode first, which only the worker does, the write is
+/// refused.
+#[test]
+fn a_view_that_an_open_left_unsettled_still_refuses() {
+    use sparkles_core::sparql::AggregateErrors;
+    for mode_changes in [false, true] {
+        let s = Store::in_memory(StoreOptions::default());
+        insert(&s, 0, 5).unwrap();
+        let rt = runtime(&s, RuntimeOptions::default());
+        let small = ViewDef {
+            memory_bytes: 1 << 20,
+            ..guarding(ROWS)
+        };
+        rt.put(&s, "v", small).unwrap();
+        // the preparation is interrupted at its deadline
+        rt.set_options(RuntimeOptions {
+            pass_timeout: Duration::ZERO,
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&rt);
+        *rt.busy_locked_hook.lock() = Some(Arc::new(move || {
+            let rt = weak.upgrade().unwrap();
+            rt.set_host(Arc::new(ModeHost(AggregateErrors::default())));
+        }));
+        rt.prepare_commit_views(&s);
+        *rt.busy_locked_hook.lock() = None;
+        rt.set_options(RuntimeOptions::default());
+        assert!(cell(&rt, "v").info.lock().status == Status::Building);
+        if mode_changes {
+            rt.set_host(Arc::new(ModeHost(AggregateErrors::Sparkles)));
+            rt.refresh_mode();
+            let e = insert(&s, 50, 1).unwrap_err();
+            assert_eq!(e.code(), "view-maintenance", "{e}");
+            rt.round(&s);
+        }
+        let e = insert(&s, 100, 20_000).unwrap_err();
+        assert_eq!(e.code(), "view-maintenance", "{e}");
+        assert!(e.to_string().contains("over-budget"), "{e}");
+        insert(&s, 50, 1).unwrap();
+        assert!(complete(&rt, &s, "v"));
+        rt.round(&s);
+        assert_eq!(state(&rt, &s, "v"), ViewState::Current);
+    }
+}

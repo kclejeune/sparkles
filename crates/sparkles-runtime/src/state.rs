@@ -2026,8 +2026,8 @@ impl AppState {
             return Some(ds);
         }
         // A catalog that opened with the state was opened without the server's host. The
-        // first lookup of its datasets prepares their views, and a concurrent one does not
-        // return the dataset before that either.
+        // first lookup of its datasets prepares their views, and a concurrent one waits for
+        // that.
         crate::http::prepare_views(self, name, &dataset);
         let mut routing = self.routing.lock();
         if let Some(ds) = routing.get(name)
@@ -2193,7 +2193,10 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        open(&|ds| self.prepare_attached(name, ds))?;
+        // the catalog is locked meanwhile, so waiters for the pool's memory are told later
+        sparkles::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            open(&|ds| self.prepare_attached(name, ds))
+        })?;
         let dataset = self.get(name).expect("attached");
         if self.data_dir.as_os_str().is_empty()
             && let Some(root) = dataset.store.root()
@@ -2224,8 +2227,10 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        self.catalog
-            .attach_expected_with(name, source, |ds| self.prepare_attached(name, ds))?;
+        sparkles::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            self.catalog
+                .attach_expected_with(name, source, |ds| self.prepare_attached(name, ds))
+        })?;
         Ok(self.get(name).expect("attached"))
     }
 

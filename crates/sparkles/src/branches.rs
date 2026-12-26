@@ -58,7 +58,7 @@ impl Dataset {
     /// that an evaluation needs, such as those of a branch creation.
     fn await_prepared_views(&self) {
         if !self.state().defer_views {
-            self.state().views_prepared.get_or_init(|| {
+            self.prepare_views_once(|| {
                 #[cfg(test)]
                 if let Some(owner) = self.owner_state() {
                     let hook = owner.before_branch_views.lock().take();
@@ -66,7 +66,6 @@ impl Dataset {
                         hook();
                     }
                 }
-                self.prepare_views()
             });
         }
     }

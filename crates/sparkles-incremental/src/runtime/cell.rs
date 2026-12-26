@@ -954,8 +954,9 @@ pub(crate) struct Cell {
     /// when the circuit's views are maintained. Views of one query maintained at commit
     /// and after it, and live queries of it, do not share a circuit.
     pub(super) schedule: Schedule,
-    /// a commit failed after its pass, so the state is gone and the next commit or round
-    /// evaluates it at the published state
+    /// The next commit or round evaluates the view at the published state, and a commit
+    /// does not skip it as building: a commit failed after its pass and took the state
+    /// with it, or an open did not bring the view to the head in time.
     pub(super) discarded: AtomicBool,
     /// live queries joining the cell, which keep it from collection until they are
     /// among its subscribers

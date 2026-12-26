@@ -1009,3 +1009,71 @@ fn a_new_memory_branch_is_handed_out_with_its_views() {
         assert_eq!((view.state, view.rows), (ViewState::Current, 6), "{name}");
     }
 }
+
+/// Memory that the preparation of a branch's views returns can call a waiter of the pool
+/// back on the same thread. A callback that looks the branch up gets it once the
+/// preparation has ended, instead of waiting for the thread it runs on.
+#[test]
+fn a_pool_waiter_can_look_up_the_branch_whose_views_are_prepared() {
+    use crate::incr::Maintenance;
+    use crate::sparql::pool::QueryPool;
+    use std::sync::mpsc;
+    const WAIT: Duration = Duration::from_secs(20);
+    let pool = QueryPool::new(128 << 20);
+    let options = crate::DatasetOptions {
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open_with(dir.path(), options.clone()).unwrap();
+    ds.update("INSERT DATA { <urn:a> <urn:p> 1 }").unwrap();
+    let def = ViewDef {
+        maintenance: Maintenance::Commit,
+        branches: vec!["*".into()],
+        ..ViewDef::table("SELECT ?s WHERE { ?s ?p ?o }")
+    };
+    ds.views().put("v", def).unwrap();
+    ds.create_branch("dev", &Default::default()).unwrap();
+    drop(ds);
+
+    let ds = Dataset::open_with(dir.path(), options).unwrap();
+    // The waiter needs more than is free, and the return of the grant wakes it.
+    let need = 16u64 << 20;
+    let grant = pool.try_grant(2 * need).unwrap();
+    let filler = pool
+        .try_grant(pool.capacity() - pool.granted() - need / 2)
+        .unwrap();
+    let (found_tx, found) = mpsc::channel();
+    let reader = ds.clone();
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let ticket = pool.enter(
+        need,
+        Some(Arc::new(move || {
+            if called.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            reader.branch("dev").unwrap();
+            found_tx.send(()).unwrap();
+        })),
+    );
+    let (inside_tx, inside) = mpsc::channel();
+    *ds.state().before_branch_views.lock() = Some(Box::new(move || {
+        drop(grant);
+        inside_tx.send(()).unwrap();
+    }));
+    let (opened_tx, opened) = mpsc::channel();
+    let opener = {
+        let ds = ds.clone();
+        std::thread::spawn(move || {
+            ds.branch("dev").unwrap();
+            opened_tx.send(()).unwrap();
+        })
+    };
+    inside
+        .recv_timeout(WAIT)
+        .expect("the callback does not run inside the preparation");
+    opened.recv_timeout(WAIT).expect("the lookup returns");
+    found.recv_timeout(WAIT).expect("the waiter is called back");
+    opener.join().unwrap();
+    drop((ticket, filler));
+}

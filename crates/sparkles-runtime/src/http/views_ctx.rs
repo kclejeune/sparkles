@@ -166,15 +166,17 @@ pub fn declassified(ds: &str, view: &str, def: &sparkles::incr::ViewDef, p: &Pri
 }
 
 /// [`start`] the views of a dataset with views maintained at commit and bring those to
-/// the head, before the dataset serves a write. It can evaluate the views' queries, so it
-/// runs in a thread that opens a dataset or a branch and never under the routing lock.
+/// the head, before the dataset serves a write. The first caller of an opening does this,
+/// and the others wait for it. It can evaluate the views' queries, so it runs in a thread
+/// that opens a dataset or a branch and never under the routing lock.
 pub fn prepare(st: &AppState, name: &str, ds: &sparkles::Dataset) {
     if ds.inner_state().views.has_commit_views() {
-        #[cfg(any(test, feature = "failpoints"))]
-        st.lifecycle_hooks
-            .run(crate::state::tests::HookPoint::PreparingViews, name);
-        start(st, name, ds);
-        ds.prepare_views();
+        ds.prepare_views_once(|| {
+            #[cfg(any(test, feature = "failpoints"))]
+            st.lifecycle_hooks
+                .run(crate::state::tests::HookPoint::PreparingViews, name);
+            start(st, name, ds);
+        });
     }
 }
 
@@ -270,7 +272,8 @@ mod tests {
     }
 
     /// A state that opens its registered datasets at construction hands each out with its
-    /// views prepared, also to a lookup beside the first one.
+    /// views prepared. A lookup beside the first one waits for the same preparation and
+    /// does not install a host of its own meanwhile.
     #[test]
     fn a_synchronously_opened_dataset_enforces_its_views_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -296,10 +299,23 @@ mod tests {
                 entered
                     .recv_timeout(WAIT)
                     .expect("the first lookup prepares the views");
-                assert!(!first.is_finished());
-                refuses(&st.get("ds").unwrap());
+                let (second_entered, second_release) = pause(&st);
+                let (found_tx, found) = channel();
+                let state = &st;
+                let second = scope.spawn(move || found_tx.send(state.get("ds").unwrap()).unwrap());
+                let early = found.recv_timeout(Duration::from_millis(200));
+                let prepared_twice = second_entered.try_recv().is_ok();
                 release.send(()).unwrap();
+                second_release.send(()).unwrap();
+                assert!(early.is_err(), "a lookup did not wait for the views");
+                assert!(
+                    !prepared_twice,
+                    "a lookup prepared the views beside the first"
+                );
+                refuses(&found.recv_timeout(WAIT).unwrap());
                 refuses(&first.join().unwrap());
+                second.join().unwrap();
+                assert!(second_entered.try_recv().is_err());
             });
         }
     }

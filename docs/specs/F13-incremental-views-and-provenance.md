@@ -1877,14 +1877,20 @@ Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
   returns, so a rejecting view holds from the first write on. The server does the same
   with its own principals before it serves a dataset or a branch. It prepares an
   attachment before the catalog lists it, and the datasets of a catalog that opened
-  before the server's principals were known at their first lookup. A new in-memory branch
+  before the server's principals were known at their first lookup, which concurrent
+  lookups wait for. A new in-memory branch
   is listed before its views are prepared, since its creation holds locks that an
   evaluation must not wait under, and each lookup waits for them. An open therefore waits
   for the evaluation of a view without a usable checkpoint, which the pass timeout bounds
-  for each view. Views without commit maintenance still start in the background.
+  for each view. When the dataset's inference or aggregate settings change during the open
+  and a view does not settle within that time, the first write evaluates it. If the view
+  first has to switch to the new settings, which its background pass does, a rejecting
+  view refuses writes until then. Views without commit maintenance still start in the
+  background.
 - **Limits of the writer.** The writer's cancellation and deadline end the wait for a busy
   circuit, the collection of the commit's net changes and of the changes that a view
-  behind it catches up with, and the passes. The write fails with the
+  behind it catches up with, the reconstruction of the snapshots between those changes,
+  and the passes. The write fails with the
   writer's own error, and no view is suspended for it. The net changes take their memory
   from the views' pool as they grow, up to the 1,000,000 changes of one pass. Without that
   memory the views evaluate their queries again.

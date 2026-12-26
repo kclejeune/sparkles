@@ -13,7 +13,10 @@
 //! fails with the writer's error, and no view is suspended for it.
 //!
 //! A view that is still building, waits for a rebuild or is suspended runs no pass and
-//! refuses no commit. The runtime's worker brings it to the head like any other view.
+//! refuses no commit. The runtime's worker brings it to the head like any other view. A
+//! view whose state an abandoned commit discarded, or that an open could not bring to the
+//! head in time, is evaluated by the next commit instead. If only the worker can do that,
+//! a rejecting view refuses the commit.
 //!
 //! The writer lock is held throughout, so nothing here waits for the registry lock, whose
 //! holders may wait for the writer. A circuit's lock is waited for at most the pass
@@ -155,6 +158,15 @@ fn discard(cell: &Cell, st: &mut Slot) {
     info.publication = None;
     info.rows = 0;
     info.bytes = 0;
+}
+
+/// Make the next commit evaluate the view of `cell` itself instead of skipping it, after
+/// an open that could not bring the view to the head.
+pub(super) fn owe_evaluation(cell: &Cell) {
+    let info = cell.info.lock();
+    if !matches!(info.status, Status::Failed { .. }) {
+        cell.discarded.store(true, Ordering::Release);
+    }
 }
 
 impl Runtime {
@@ -375,7 +387,19 @@ impl CommitViews for Runtime {
             }
             if !ready {
                 deferred.retired.extend(st.circuit.drain_retired());
+                // A view that owes its evaluation and that only the worker can bring to
+                // the published state holds the write back until then.
+                let owes =
+                    reject && !st.view_limits.is_empty() && cell.discarded.load(Ordering::Acquire);
+                let refused = owes.then(|| {
+                    let why = "the view is not evaluated yet".to_string();
+                    refuse(st.view_limits.keys(), &("view-behind".into(), why))
+                });
                 held.pop();
+                if let Some(refused) = refused {
+                    self.kick();
+                    return Err(refused);
+                }
                 continue;
             }
             let delta = match &delta {

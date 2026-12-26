@@ -329,7 +329,8 @@ impl Runtime {
 
     /// Attach the views maintained at commit and bring them to the head on this thread,
     /// so that a dataset that was just opened maintains and enforces them from its first
-    /// write on. A view that fails is suspended as in any other round. The caller must
+    /// write on. A view that fails is suspended as in any other round, and the first
+    /// write evaluates one that did not settle within the pass timeout. The caller must
     /// not hold the store's writer.
     pub fn prepare_commit_views(&self, store: &Store) {
         let _operation = Operation::enter();
@@ -344,9 +345,9 @@ impl Runtime {
             .filter_map(Weak::upgrade)
             .collect();
         let deltas = Deltas::default();
-        let until = Instant::now() + self.opts.read().pass_timeout;
         let mut over = Vec::new();
         for cell in cells {
+            let until = Instant::now() + self.opts.read().pass_timeout;
             while !self.is_closed() {
                 let target = self.reg.lock().target_mode();
                 let done = self.wait_for_busy_cell(&cell, &target).is_some_and(|st| {
@@ -354,9 +355,15 @@ impl Runtime {
                         .round_cell_locked(store, &cell, st, &target, &deltas, &mut false, true);
                     matches!(pass, CellPass::Done)
                 });
+                if done {
+                    break;
+                }
                 // The mode changed or a replaced state is still being released, so the
-                // pass runs again. The worker takes over what does not settle.
-                if done || Instant::now() >= until {
+                // pass runs again. A view that does not settle is left to the worker, and
+                // to a write that comes first.
+                if Instant::now() >= until {
+                    at_commit::owe_evaluation(&cell);
+                    self.kick();
                     break;
                 }
                 self.refresh_mode();
@@ -631,6 +638,8 @@ impl Runtime {
         info.rows = 0;
         info.bytes = 0;
         info.status = Status::Failed { code, message };
+        // a suspended view owes the commits nothing
+        cell.discarded.store(false, Ordering::Release);
     }
 
     /// [`fail`](Self::fail), or drop the state and leave the failure with the commit that
