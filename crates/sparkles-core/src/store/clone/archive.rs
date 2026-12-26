@@ -315,13 +315,13 @@ impl Store {
         encoder.flush()?;
         drop(encoder);
         let id = uuid::Uuid::new_v4();
-        let prefer_virtual = *crate::format6::WRITE_DEFAULT_GSPO || *crate::format6::runs::WRITE;
+        let forced = *crate::format6::WRITE_DEFAULT_GSPO || *crate::format6::runs::WRITE;
         let format = options
             .build
             .index_format
             .unwrap_or_else(crate::builder::IndexFormat::process_default);
-        let meta = if prefer_virtual || format != crate::builder::IndexFormat::Flat {
-            builder.finish_partitioned(id, 1, prefer_virtual)?
+        let meta = if forced || format != crate::builder::IndexFormat::Flat {
+            builder.finish_format6(id, 1)?
         } else {
             builder.finish()?
         };

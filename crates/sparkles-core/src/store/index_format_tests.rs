@@ -11,7 +11,7 @@ const DATA: &str = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> \"x\" <urn:g> .\n
 
 /// The process-wide writer switches and `SPARKLES_INDEX_FORMAT` select another layout.
 fn default_writer() -> bool {
-    !*crate::format6::WRITE_DEFAULT_GSPO
+    *crate::format6::DEFAULT_GSPO == crate::format6::DefaultGspo::New
         && !*crate::format6::runs::WRITE
         && IndexFormat::process_default() == IndexFormat::Partitioned
 }
@@ -121,7 +121,8 @@ fn a_new_dataset_is_partitioned_by_bulk_load_and_by_compaction() {
             s.compact().unwrap();
         }
         assert_eq!(format(&s), 6, "by_load={by_load}");
-        assert!(!s.snapshot().generation.meta.virtual_gspo());
+        // the loaded data holds a named graph and the inserted triple does not
+        assert_eq!(s.snapshot().generation.meta.virtual_gspo(), !by_load);
         assert!(reader(dir.path()) >= 15);
         // later loads and compactions keep the layout
         s.load(&[source("<urn:c> <urn:p> <urn:d> .\n")]).unwrap();
@@ -134,6 +135,175 @@ fn a_new_dataset_is_partitioned_by_bulk_load_and_by_compaction() {
         drop(s);
         sound(dir.path(), &expected);
     }
+}
+
+/// The first partitioned build of a dataset without named graphs leaves GSPO to SPO, by
+/// a load, a compaction, a conversion and an import. A partial compaction keeps that, the
+/// first named graph writes GSPO, and a dataset that has it keeps it.
+#[test]
+fn a_default_graph_dataset_omits_gspo_until_it_holds_a_named_graph() {
+    if !default_writer() {
+        return;
+    }
+    let only_default = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> \"x\" .\n";
+    let virtual_gspo = |s: &Store| s.snapshot().generation.meta.virtual_gspo();
+    let gspo_files = |s: &Store| {
+        std::fs::read_dir(s.snapshot().generation.dir.as_ref().unwrap())
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_str().unwrap().starts_with("gspo")
+            })
+            .count()
+    };
+    for by in ["load", "compact", "convert", "import"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let start = (by == "convert").then_some(IndexFormat::Flat);
+        let mut s = Store::open(&root, bulk(start)).unwrap();
+        match by {
+            "compact" => {
+                insert(&s, "urn:first");
+                s.compact().unwrap();
+            }
+            "convert" => {
+                s.load(&[source(only_default)]).unwrap();
+                insert(&s, "urn:flat");
+                s.compact().unwrap();
+                assert_eq!(format(&s), 5, "the default does not convert a flat base");
+                s.compact_with(&CompactOptions::new().with_format6(true))
+                    .unwrap();
+            }
+            _ => {
+                s.load(&[source(only_default)]).unwrap();
+            }
+        }
+        if by == "import" {
+            let mut bytes = Vec::new();
+            s.export_archive(&mut bytes, &Default::default()).unwrap();
+            let import = dir.path().join("import");
+            Store::import_archive(bytes.as_slice(), &import, &bulk(None), &Default::default())
+                .unwrap();
+            s = Store::open(&import, bulk(None)).unwrap();
+        }
+        let root = s.root().unwrap().to_path_buf();
+        assert_eq!((format(&s), virtual_gspo(&s)), (6, true), "{by}");
+        assert_eq!(gspo_files(&s), 0, "{by}");
+        assert_eq!(reader(&root), crate::format6::DEFAULT_GSPO_READER, "{by}");
+        let g = s.snapshot().generation.clone();
+        assert_eq!(
+            g.rebuilt_bytes(),
+            g.disk_bytes() + g.perm(Perm::Spo).disk_bytes()
+        );
+        drop(g);
+
+        insert(&s, "urn:later");
+        assert_eq!(s.compact_with(&always()).unwrap().mode, "partial", "{by}");
+        assert!(virtual_gspo(&s), "{by}");
+        let expected = dump(&s);
+        drop(s);
+        sound(&root, &expected);
+
+        let s = Store::open(&root, bulk(None)).unwrap();
+        update(
+            &s,
+            "INSERT DATA { GRAPH <urn:g> { <urn:c> <urn:p> <urn:d> } }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(s.compact_with(&always()).unwrap().mode, "full", "{by}");
+        assert!(!virtual_gspo(&s), "{by}");
+        assert!(gspo_files(&s) > 0, "{by}");
+        update(&s, "DROP GRAPH <urn:g>", &QueryOptions::default()).unwrap();
+        for partial in [PartialMode::Always, PartialMode::Off] {
+            insert(&s, &format!("urn:last-{partial:?}"));
+            s.compact_with(&CompactOptions {
+                partial: Some(partial),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(!virtual_gspo(&s), "{by}: a build keeps physical GSPO");
+        }
+        let expected = dump(&s);
+        drop(s);
+        sound(&root, &expected);
+    }
+}
+
+/// A partitioned base written with physical GSPO, as every release before virtual GSPO
+/// became the default wrote it, keeps that order and its reader floor.
+#[test]
+fn a_physical_gspo_base_is_not_converted() {
+    const ROOT: &str = "SPARKLES_TEST_PHYSICAL_GSPO_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let s = Store::open(Path::new(&root), bulk(None)).unwrap();
+        s.load(&[source("<urn:a> <urn:p> <urn:b> .\n")]).unwrap();
+        assert!(!s.snapshot().generation.meta.virtual_gspo());
+        return;
+    }
+    if !default_writer() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(ROOT, &root)
+        .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let floor = reader(&root);
+    assert!(floor < crate::format6::DEFAULT_GSPO_READER);
+    let s = Store::open(&root, bulk(None)).unwrap();
+    for partial in [PartialMode::Always, PartialMode::Off] {
+        insert(&s, &format!("urn:{partial:?}"));
+        s.compact_with(&CompactOptions {
+            partial: Some(partial),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(format(&s), 6);
+        assert!(!s.snapshot().generation.meta.virtual_gspo(), "{partial:?}");
+    }
+    s.load(&[source("<urn:c> <urn:p> <urn:d> .\n")]).unwrap();
+    assert!(!s.snapshot().generation.meta.virtual_gspo());
+    assert_eq!(reader(&root), floor);
+    let expected = dump(&s);
+    drop(s);
+    sound(&root, &expected);
+}
+
+/// The streaming flat build of a memory-limited compaction reads GSPO through SPO.
+#[test]
+fn a_memory_limit_builds_flat_from_a_base_with_virtual_gspo() {
+    if !default_writer() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), bulk(None)).unwrap();
+    // more than one 32,768-row block of each order
+    let data: String = (0..40_000)
+        .map(|n| {
+            format!(
+                "<urn:s{}> <urn:p{}> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+                n % 997,
+                n % 5
+            )
+        })
+        .collect();
+    s.load(&[source(&data)]).unwrap();
+    assert!(s.snapshot().generation.meta.virtual_gspo());
+    insert(&s, "urn:first");
+    let expected = dump(&s);
+    s.compact_with(&CompactOptions {
+        max_memory_bytes: Some(64 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(format(&s), 5);
+    drop(s);
+    sound(dir.path(), &expected);
 }
 
 /// A partitioned dataset that lost all its quads and terms rebuilds partitioned, also

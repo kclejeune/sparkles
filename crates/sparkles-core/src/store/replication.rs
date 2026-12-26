@@ -4027,7 +4027,7 @@ mod tests {
                 .minimum_reader,
             if runs {
                 20
-            } else if *crate::format6::WRITE_DEFAULT_GSPO {
+            } else if crate::format6::new_base_prefers_virtual_gspo() {
                 assert!(replica.snapshot().generation.meta.virtual_gspo());
                 19
             } else if primary
@@ -4121,7 +4121,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            crate::builder::binary::READER
+            replica.snapshot().generation.meta.required_reader(true)
         );
         replica.promote().unwrap();
         insert_test_quad(&replica, &make_quad("third", "p", "v"), None);

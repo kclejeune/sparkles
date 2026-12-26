@@ -24,12 +24,47 @@ pub(crate) const BP128_READER: u32 = 18;
 pub(crate) const DEFAULT_GSPO_READER: u32 = 19;
 pub const VERSION: u32 = 6;
 
-/// Opt-in experimental writer switch (`SPARKLES_FORMAT6_DEFAULT_GSPO=1`), read at
-/// process startup. Enabling it permanently raises the written generation's on-disk
-/// `minimumReader` to 19 ([`DEFAULT_GSPO_READER`]).
-pub(crate) static WRITE_DEFAULT_GSPO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref() == Some(std::ffi::OsStr::new("1"))
+/// When a build of a base that holds only the default graph omits physical GSPO and
+/// projects it from SPO. A generation written that way needs reader 19
+/// ([`DEFAULT_GSPO_READER`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultGspo {
+    /// The first partitioned build of a dataset. Later builds keep its choice.
+    New,
+    /// Every build, which also converts partitioned bases with physical GSPO.
+    Always,
+    /// Only builds that replace a base whose GSPO is virtual already.
+    Never,
+}
+
+/// The writer setting `SPARKLES_FORMAT6_DEFAULT_GSPO`, read once per process: `1` is
+/// [`DefaultGspo::Always`], `0` is [`DefaultGspo::Never`] and unset is
+/// [`DefaultGspo::New`].
+pub(crate) static DEFAULT_GSPO: std::sync::LazyLock<DefaultGspo> = std::sync::LazyLock::new(|| {
+    let Some(value) = std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO") else {
+        return DefaultGspo::New;
+    };
+    match value.to_str() {
+        Some("1") => DefaultGspo::Always,
+        Some("0") => DefaultGspo::Never,
+        _ => {
+            tracing::warn!(
+                target: "sparkles::store",
+                "SPARKLES_FORMAT6_DEFAULT_GSPO must be 0 or 1, using the default"
+            );
+            DefaultGspo::New
+        }
+    }
 });
+
+/// Whether every build prefers virtual GSPO, and so converts existing bases.
+pub(crate) static WRITE_DEFAULT_GSPO: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| *DEFAULT_GSPO == DefaultGspo::Always);
+
+/// Whether the first partitioned build of a dataset prefers virtual GSPO.
+pub(crate) fn new_base_prefers_virtual_gspo() -> bool {
+    *DEFAULT_GSPO != DefaultGspo::Never || *runs::WRITE
+}
 
 pub(crate) fn bad(reason: &str) -> Error {
     Error::Corrupt(format!("index directory: {reason}"))

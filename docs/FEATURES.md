@@ -96,8 +96,9 @@ query uses full-text search.
 
 New datasets store their indexes with
 [partitioned vocabularies](storage/README.md#storage-and-indexes), the `partitioned`
-format, and `SPARKLES_INDEX_FORMAT=flat` selects the flat layout. BP128 columns, virtual
-GSPO and the log-structured delta runs of the Unix-only `lsm` format are opt-in.
+format, and `SPARKLES_INDEX_FORMAT=flat` selects the flat layout. A new dataset without
+named graphs reads GSPO from its SPO files instead of storing that order. BP128 columns and
+the log-structured delta runs of the Unix-only `lsm` format are opt-in.
 A server can keep the [cold ranges](storage/README.md#segment-tier) of `partitioned` datasets
 in a versioned S3 bucket behind a bounded local cache.
 

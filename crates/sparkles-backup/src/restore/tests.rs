@@ -1603,10 +1603,7 @@ async fn format6_repository_roundtrip() {
     repo.restore("format6", &dest, &RestoreOptions::default())
         .await
         .unwrap();
-    if floor == 20
-        || std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-    {
+    if floor >= 19 {
         assert!(m.index_features.iter().any(|f| f == "default-gspo-v1"));
         assert_eq!(
             sparkles_core::commit::read_dataset_versions(&dest)

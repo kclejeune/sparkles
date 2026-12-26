@@ -9,7 +9,7 @@ This page consolidates the current storage, versioning, and execution boundaries
 ## Storage and durability
 
 - The largest measured dataset is English DBpedia at 1.24 billion triples. Stores outside the [first-release format cutoff](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) require a dump and reload; run `sparkles migrate --check` before upgrading.
-- New persistent datasets build the [`partitioned` index format](storage/README.md#storage-and-indexes), which raises the dataset reader floor to at least 15. `SPARKLES_INDEX_FORMAT=flat` keeps the flat layout, existing `flat` datasets are not converted, and virtual GSPO, BP128 column compression and the Unix-only `lsm` format require explicit configuration.
+- New persistent datasets build the [`partitioned` index format](storage/README.md#storage-and-indexes), which raises the dataset reader floor to at least 15, and to 19 for a dataset without named graphs, whose GSPO order is virtual. `SPARKLES_INDEX_FORMAT=flat` keeps the flat layout, existing datasets are not converted, and BP128 column compression and the Unix-only `lsm` format require explicit configuration.
 - Bulk loads into a populated `partitioned` dataset hold the writer lock for the whole rebuild. A partial compaction whose working set exceeds the build-memory limit becomes a full rebuild, and a compaction limited to less than 128 MiB writes `flat`.
 - The `lsm` writer setting applies to the whole process rather than one dataset.
 - A dataset with ranges in the [segment tier](storage/README.md#segment-tier) opens only on a server with its configuration, offline commands cannot read it, and unused bucket objects are never deleted ([item 1800](ROADMAP-DETAILS.md#tier-5-backlog)).

@@ -117,7 +117,16 @@ fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
             .unwrap();
         let packed = format6 && packed_writer();
         assert_eq!(packed_generation(&store), packed);
-        assert_eq!(versions.minimum_reader, if packed { 18 } else { 17 });
+        // the dataset holds only the default graph, so a new `partitioned` base omits GSPO
+        let expected = if virtual_gspo(&store) {
+            19
+        } else if packed {
+            18
+        } else {
+            17
+        };
+        assert_eq!(versions.minimum_reader, expected);
+        assert!(format6 || !virtual_gspo(&store));
         drop(store);
         assert_eq!(
             Store::open(root, crate::flat_options())
@@ -135,6 +144,14 @@ fn packed_generation(store: &Store) -> bool {
         .generation
         .meta
         .has_feature("bp128-columns")
+}
+
+fn virtual_gspo(store: &Store) -> bool {
+    store
+        .snapshot()
+        .generation
+        .meta
+        .has_feature("default-gspo-v1")
 }
 
 fn packed_writer() -> bool {
@@ -200,7 +217,7 @@ fn format6_codec_transition_across_partial_compaction() {
             .unwrap()
             .unwrap()
             .minimum_reader,
-        18
+        if virtual_gspo(&store) { 19 } else { 18 }
     );
 }
 

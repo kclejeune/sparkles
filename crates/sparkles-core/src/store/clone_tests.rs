@@ -1049,7 +1049,10 @@ fn format6_default_graph_clone_preserves_grid_and_first_named_write() {
     source.clone_to(&copy, &CloneOptions::default()).unwrap();
     let cloned = checked(&copy);
     let meta = &source.snapshot().generation.meta;
-    assert_eq!(meta.virtual_gspo(), *crate::format6::WRITE_DEFAULT_GSPO);
+    assert_eq!(
+        meta.virtual_gspo(),
+        crate::format6::new_base_prefers_virtual_gspo()
+    );
     assert_eq!(
         crate::commit::read_dataset_versions(&copy)
             .unwrap()

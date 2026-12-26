@@ -715,6 +715,10 @@
 - New persistent datasets build their first index in the `partitioned` format, with
   partitioned vocabularies and quad orders. Builds that do not know dataset Reader 15
   refuse such a dataset. Existing `flat` datasets stay readable and keep their format.
+- New `partitioned` datasets without named graphs no longer store the GSPO order, which
+  repeats SPO. The synthetic 10.5M-triple index shrinks by about 17%. Such datasets need
+  dataset Reader 19. Existing datasets keep their layout, the first compaction after a
+  named graph appears is a full one, and `SPARKLES_FORMAT6_DEFAULT_GSPO=0` stores GSPO.
 - Added `SPARKLES_INDEX_FORMAT` and `BuildOptions::index_format`, which select the format
   of a new dataset by name. The numbers 5, 6 and 7 are aliases. `lsm` remains opt-in on
   Unix and applies to the whole process.

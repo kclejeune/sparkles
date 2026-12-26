@@ -2471,11 +2471,11 @@ fn format7_run_power_loss() {
 }
 
 #[test]
-fn virtual_format6_power_loss() {
+fn physical_gspo_format6_power_loss() {
     assert!(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "format6_publication_survives_power_loss"])
-            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
             .status()
             .unwrap()
             .success()
@@ -2505,7 +2505,7 @@ fn format6_publication_survives_power_loss() {
         assert_eq!(
             s.snapshot().generation.meta.has_feature("default-gspo-v1"),
             runs || std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
+                != Some(std::ffi::OsStr::new("0"))
         );
         if runs {
             let snap = s.snapshot();

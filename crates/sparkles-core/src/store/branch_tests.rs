@@ -4555,7 +4555,7 @@ fn format6_relink_raises_the_existing_branch_reader_floor() {
         .unwrap()
         .unwrap()
         .minimum_reader;
-    if *crate::format6::WRITE_DEFAULT_GSPO {
+    if crate::format6::new_base_prefers_virtual_gspo() {
         assert!(dev.snapshot().generation.meta.virtual_gspo());
         assert_eq!(reader, 19);
     } else {

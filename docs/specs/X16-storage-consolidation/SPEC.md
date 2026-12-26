@@ -1234,8 +1234,8 @@ bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd
   publication, compaction and linking. Writers validate reused frames in bounded buffers,
   share header and frame checks with offline verification, and raise `minimumReader` to 18
   whenever packed ranges survive a rewrite or link.
-- **Virtual GSPO (`default-gspo-v1`, Reader 19, `d70dabb37`).** Under
-  `SPARKLES_FORMAT6_DEFAULT_GSPO=1`, default-graph-only `partitioned` builds omit physical GSPO
+- **Virtual GSPO (`default-gspo-v1`, Reader 19, `d70dabb37`).** Default-graph-only
+  `partitioned` builds of new datasets omit physical GSPO
   ranges and project GSPO directly from SPO frames, raising `minimumReader` to 19. Mixed
   graph folds rebuild all seven orders physically, and replication manifests carry the
   captured dataset reader, index format and feature list.
@@ -1255,8 +1255,8 @@ bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd
 `format_version` 5, 6 and 7. The numbers on disk and in the wire protocols are unchanged,
 and the settings accept them as aliases.
 
-The first index build of a new persistent dataset writes `partitioned`, with physical GSPO
-and LZ4 columns, on every platform. `BuildOptions::index_format` and
+The first index build of a new persistent dataset writes `partitioned`, with LZ4 columns
+and with virtual GSPO when it holds only the default graph, on every platform. `BuildOptions::index_format` and
 `SPARKLES_INDEX_FORMAT` select another format. The choice applies only while the base is
 flat and empty, and a later build keeps the format of the generation it replaces, also
 when that generation is `partitioned` and has lost all its quads. A directory without
@@ -1266,9 +1266,24 @@ partitions records a codec other than `front` in the optional `empty_vocab_codec
 ignore it and take `front`. The `fsst-vocab` feature stays absent, because readers require
 it to match an FSST-coded partition. The empty first
 generation and in-memory generations stay `flat`, so the first partitioned build raises
-the dataset's reader floor before `CURRENT` moves, as an explicit conversion does. BP128
-columns and virtual GSPO keep their own settings, because they would raise that floor to
-Reader 18 and 19.
+the dataset's reader floor before `CURRENT` moves, as an explicit conversion does.
+
+Virtual GSPO joined the default because physical GSPO repeats the SPO frames of a dataset
+without named graphs. A synthetic index of 10,527,319 quads took 298.5 MiB as `flat`, and
+254.2 MiB as `partitioned` with virtual GSPO, on `atlas`. The frames, their row boundaries
+and the block directory of the projected order are those of SPO, so a scan decodes the same
+bytes. New default-graph datasets therefore need Reader 19 instead of 15 or 17. The choice
+belongs to the first partitioned build. A partitioned base with physical GSPO keeps it, also
+after its named graphs are dropped, so that upgrading Sparkles neither raises the floor of
+an existing dataset nor turns its next partial compaction into a full one.
+`SPARKLES_FORMAT6_DEFAULT_GSPO=0` writes physical GSPO, and `1` also converts existing
+bases. A compaction limited to less than 128 MiB writes `flat` from a base with virtual GSPO
+as it does from any other partitioned base. The `lsm` writer chooses virtual GSPO
+for every base that holds only the default graph, whatever the setting. Its run files store
+each change once, and GSPO adds only a 4-byte row number per change.
+
+BP128 columns stay opt-in. With virtual GSPO, the same index took 375.5 MiB with them,
+since SPO and SOP doubled in size.
 
 A partial compaction of a `partitioned` generation runs within the build-memory budget
 that a server's pool or `BuildOptions::memory_budget` sets. State that lives to the end,

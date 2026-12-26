@@ -701,6 +701,18 @@ impl Generation {
             + self.perms.iter().map(|p| p.disk_bytes()).sum::<u64>()
             + self.reifiers.disk_bytes()
     }
+
+    /// The most bytes a rebuild of the same quads writes. A base with virtual GSPO is
+    /// charged for that order as well, since the first quad of a named graph makes the
+    /// rebuild write it.
+    pub(crate) fn rebuilt_bytes(&self) -> u64 {
+        let gspo = if self.meta.virtual_gspo() {
+            self.perm(Perm::Spo).disk_bytes()
+        } else {
+            0
+        };
+        self.disk_bytes().saturating_add(gspo)
+    }
 }
 
 /// Inserted / deleted quads per permutation (keys in permutation order).
@@ -12537,7 +12549,7 @@ impl Store {
         let estimate = |rows: u64| {
             let base_rows = rows.min(snap.generation.meta.quads);
             compaction::rebuild_disk_need(
-                snap.generation.disk_bytes(),
+                snap.generation.rebuilt_bytes(),
                 snap.generation.meta.quads,
                 base_rows,
             )
@@ -12846,7 +12858,7 @@ impl Store {
         let mut builder = Builder::admitted(gdir, bopts, self.bulk_pool())?;
         let floor = reserve.unwrap_or(0);
         let need = compaction::rebuild_disk_need(
-            snap.generation.disk_bytes(),
+            snap.generation.rebuilt_bytes(),
             snap.generation.meta.quads,
             snap.len(),
         );
@@ -14749,7 +14761,7 @@ impl WriteTxn<'_> {
             0
         } else {
             let overlay = kept.saturating_sub(generation_quads);
-            compaction::rebuild_disk_need(generation.disk_bytes(), generation_quads, kept)
+            compaction::rebuild_disk_need(generation.rebuilt_bytes(), generation_quads, kept)
                 .saturating_add(overlay.saturating_mul(load_plan::BYTES_PER_QUAD))
                 .saturating_add(generation.dvocab.with(|v| v.bytes()) as u64)
         };

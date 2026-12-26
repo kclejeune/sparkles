@@ -1271,7 +1271,7 @@ impl Store {
     /// scaled to the quads it will hold, plus the builder's temporary files.
     fn compaction_disk_need(&self, snap: &Snapshot) -> u64 {
         rebuild_disk_need(
-            snap.generation.disk_bytes(),
+            snap.generation.rebuilt_bytes(),
             snap.generation.meta.quads,
             snap.len(),
         )
@@ -2553,7 +2553,10 @@ impl Store {
     /// a process-wide writer switch and an `lsm` base, which require a partitioned build.
     pub(super) fn builds_partitioned(&self, base: &Generation, limit: Option<u64>) -> bool {
         let meta = &base.meta;
-        if meta.prefer_virtual_gspo() || meta.format_version == crate::format6::runs::VERSION {
+        if *crate::format6::WRITE_DEFAULT_GSPO
+            || *crate::format6::runs::WRITE
+            || meta.format_version == crate::format6::runs::VERSION
+        {
             return true;
         }
         let empty = meta.quads == 0 && meta.terms == 0;

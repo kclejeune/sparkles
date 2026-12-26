@@ -565,9 +565,10 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode, format6: boo
         .unwrap();
         s.load_base(&[nt(1500, 0)]).unwrap();
         let runs = *crate::format6::runs::WRITE && mode == PartialMode::Always;
-        if runs {
+        if runs || (format6 && mode == PartialMode::Always) {
             // Both churn functions write named graphs. Make the initial fold
-            // build physical GSPO so that the crash points exercise a run.
+            // build physical GSPO so that the crash points exercise a partial
+            // compaction, and not the full rebuild of a base with virtual GSPO.
             upd(
                 &s,
                 "INSERT DATA { GRAPH <urn:s2> { <urn:s0> <urn:q> 999 } }",
@@ -2635,7 +2636,11 @@ fn format6_corrupt_reused_frame_preserves_current_and_wal() {
         .unwrap()
         .unwrap()
         .minimum_reader;
-    assert_eq!(reader >= crate::format6::BP128_READER, packed);
+    assert_eq!(reader, meta.required_reader(true));
+    assert_eq!(
+        reader >= crate::format6::BP128_READER,
+        packed || meta.virtual_gspo()
+    );
     drop(snap);
     drop(s);
     let mut bytes = fs::read(&path).unwrap();

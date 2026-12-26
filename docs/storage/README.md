@@ -29,7 +29,7 @@ dataset writes `partitioned` on every platform.
 
 | Format | Setting | Reader floor | Layout and tradeoff |
 |---|---|---|---|
-| `partitioned` (default) | None, or `SPARKLES_INDEX_FORMAT=partitioned` | Reader 15, or 17 with `stats.bin` | Splits the vocabulary and the seven quad orders into immutable partitions, so a partial compaction can add new terms and link unchanged files. |
+| `partitioned` (default) | None, or `SPARKLES_INDEX_FORMAT=partitioned` | Reader 19 with virtual GSPO, else 15, or 17 with `stats.bin` | Splits the vocabulary and the seven quad orders into immutable partitions, so a partial compaction can add new terms and link unchanged files. |
 | `flat` | `SPARKLES_INDEX_FORMAT=flat` | Reader 5, or 17 with `stats.bin` | Stores one file set per quad order and one vocabulary. In-memory datasets and empty first generations always use it. |
 | `lsm` (Unix only) | `SPARKLES_INDEX_FORMAT=lsm` | Reader 20 (`delta-runs-v1`) | Adds linked immutable runs and mutable canonical deltas to a partitioned base. The setting applies to every dataset in the process. |
 
@@ -37,12 +37,17 @@ On disk and in the wire protocols, `meta.json` records `flat`, `partitioned` and
 `format_version` 5, 6 and 7. The setting also accepts those numbers as aliases, and
 `SPARKLES_FORMAT7_LSM=1` is an older spelling of `lsm`.
 
-Two further writer settings change a `partitioned` base and are off by default.
+Two writer settings change a `partitioned` base.
 
 | Setting | Reader floor | Effect |
 |---|---|---|
-| `SPARKLES_FORMAT6_BP128=1` | Reader 18 (`bp128-columns`) | Packs the columns of new ranges with BP128 where that applies. |
-| `SPARKLES_FORMAT6_DEFAULT_GSPO=1` | Reader 19 (`default-gspo-v1`) | Omits physical GSPO on bases that hold only the default graph and projects it from SPO, which cuts disk use. |
+| `SPARKLES_FORMAT6_BP128=1` | Reader 18 (`bp128-columns`) | Packs the columns of new ranges with BP128 where that applies. It is off by default and can enlarge an index. |
+| `SPARKLES_FORMAT6_DEFAULT_GSPO` | Reader 19 (`default-gspo-v1`) | Controls virtual GSPO, which omits that order on bases that hold only the default graph and projects it from SPO. It is on for new datasets. `0` writes GSPO, and `1` also converts existing bases. |
+
+Virtual GSPO applies to the first partitioned build of a dataset, by a bulk load, a
+compaction, a conversion or an archive import. Later builds keep the choice of the base
+they replace, so a dataset with physical GSPO keeps it and its reader floor does not rise.
+On the 10.5M-triple synthetic dataset the omitted order is about 17% of the index.
 
 The format is chosen when a dataset builds its first index, by a bulk load, a compaction,
 an archive import or a rebuilt clone of an in-memory dataset. Library callers choose
@@ -83,8 +88,10 @@ The `lsm` format is not the Unix default, for these reasons, which
 - Staged bulk loads do not apply, and generations with runs cannot move to a segment tier.
 - Continuous integration covers the writer through dedicated tests only, and no quiet Intel timing has been recorded.
 
-A base with virtual GSPO stays virtual across default-only partial compaction; the first
-named-graph write stays in the delta until a full rebuild writes physical GSPO. The `lsm`
+A base with virtual GSPO stays virtual across default-only partial compaction. The first
+named-graph write stays in the delta until a full rebuild writes physical GSPO, so the
+next compaction of a large default-graph dataset after that write takes as long as a full
+one. The disk space reserved for a rebuild includes that order. The `lsm`
 writer puts net changes into linked immutable runs and merges the two oldest runs before
 adding a fifth. Generations with runs stay local, and the pre-compaction history check
 assumes independent copies of all members, so it can defer a flush that would fit with
@@ -102,7 +109,7 @@ vocabulary construction, sorting, and statistics.
 ### Indexes and vocabulary
 
 - **Term encoding:** 64-bit tagged IDs store canonical integers, decimals, doubles, booleans, dates, and dateTimes inline; other terms stay in the vocabulary to keep lexical identity.
-- **Seven permutations:** SPO, SOP, PSO, POS, OSP, OPS, and GSPO in 32,768-row blocks split into 2,048-row frames (`meta.json` tracks versions).
+- **Seven permutations:** SPO, SOP, PSO, POS, OSP, OPS, and GSPO in 32,768-row blocks split into 2,048-row frames (`meta.json` tracks versions). New `partitioned` datasets without named graphs read GSPO from the SPO files.
 - **Vocabulary and numeric column:** memory-mapped front-coded base with append-only delta, optional FSST (`--vocab-codec fsst`, ~30% smaller, 4–12% slower on string-heavy queries), and 8-byte `vocab.num` side column.
 - **Statistics and patterns:** predicate, class, and graph counts plus [predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md#outcome) for default/union graphs, falling back under triple protections, RDFS on read, specific named graphs, or large deltas.
 

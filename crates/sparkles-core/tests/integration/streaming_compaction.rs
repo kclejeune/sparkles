@@ -1730,7 +1730,12 @@ fn format6_interleaved_fsst_history_and_gap_exhaustion() {
         partial: Some(PartialMode::Always),
         ..Default::default()
     };
-    upd(&db, "INSERT DATA { <urn:a> <urn:p> <urn:z> }");
+    // The named graph gives the base physical GSPO, so that the later named-graph write
+    // compacts partially. It reuses a term, which leaves the vocabulary labels as they are.
+    upd(
+        &db,
+        "INSERT DATA { <urn:a> <urn:p> <urn:z> . GRAPH <urn:z> { <urn:a> <urn:p> <urn:z> } }",
+    );
     assert_eq!(db.compact_with(&o).unwrap().mode, "full");
     let first = db.snapshot();
     let original = dump_sorted(&first);
