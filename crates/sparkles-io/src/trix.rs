@@ -791,7 +791,7 @@ fn xml_forbidden(c: char) -> bool {
 }
 
 fn forbidden_error(c: char) -> io::Error {
-    io::Error::new(
+    crate::Unrepresentable::error(
         io::ErrorKind::InvalidData,
         format!(
             "TriX (XML 1.0) cannot hold the character U+{:04X}",

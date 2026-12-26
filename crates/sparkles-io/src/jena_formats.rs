@@ -1803,7 +1803,10 @@ fn rdf_json_object(t: TermRef<'_>) -> io::Result<serde_json::Value> {
             serde_json::Value::Object(o)
         }
         TermRef::Triple(_) => {
-            return Err(io::Error::other("RDF/JSON cannot hold a triple term"));
+            return Err(crate::Unrepresentable::error(
+                io::ErrorKind::Other,
+                "RDF/JSON cannot hold a triple term",
+            ));
         }
     })
 }

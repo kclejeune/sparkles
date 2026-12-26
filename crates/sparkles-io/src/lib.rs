@@ -44,6 +44,26 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The refusal of a writer whose format has no form for a value, inside the
+/// [`std::io::Error`] it returns. The message names the format and the kind of value, so
+/// a server can show it to the caller, who can ask for another format.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unrepresentable(String);
+
+impl Unrepresentable {
+    #[cold]
+    pub(crate) fn error(kind: std::io::ErrorKind, msg: impl Into<String>) -> std::io::Error {
+        std::io::Error::new(kind, Self(msg.into()))
+    }
+
+    /// Whether `e` is such a refusal and not a failure to read or write.
+    pub fn is(e: &std::io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
 /// Conversion from an [`std::io::Error`] that may carry a typed engine or I/O error
 /// inside [`std::io::Error::other`], preserving the original error across crate boundaries.
 pub trait FromIoError: From<Error> + Send + 'static {

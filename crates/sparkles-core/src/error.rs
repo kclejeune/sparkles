@@ -385,6 +385,8 @@ impl Error {
     /// act on.
     pub fn is_internal(&self) -> bool {
         match self {
+            // the result format cannot hold a value, which another format may
+            Error::Io(e) if sparkles_io::Unrepresentable::is(e) => false,
             Error::Io(_) | Error::Corrupt(_) | Error::Locked { .. } | Error::DryRun(_) => true,
             Error::Component(c) => c.is_internal(),
             _ => false,
@@ -619,6 +621,28 @@ mod tests {
         ] {
             assert!(e.is_internal(), "{e:?}");
             assert_eq!(e.public_message(), INTERNAL_MESSAGE, "{e:?}");
+        }
+        // a format that has no form for a value is for the caller to change
+        let triple = |object: oxrdf::Term| {
+            let node = oxrdf::NamedNode::new_unchecked("urn:n");
+            oxrdf::Triple::new(node.clone(), node, object)
+        };
+        let nested = triple(triple(oxrdf::Literal::from("t").into()).into());
+        let control = triple(oxrdf::Literal::from("\u{1}").into());
+        let rdf_json = sparkles_io::jena_formats::JenaFormat::RdfJson;
+        let mut json = sparkles_io::jena_formats::RdfWriter::new(rdf_json, Vec::new());
+        let json = json.triple(&nested).and_then(|()| json.finish().map(drop));
+        let trix = crate::trix::TrixWriter::new(Vec::new()).triple(&control);
+        for (refused, message) in [
+            (json, "I/O error: RDF/JSON cannot hold a triple term"),
+            (
+                trix,
+                "I/O error: TriX (XML 1.0) cannot hold the character U+0001",
+            ),
+        ] {
+            let e = crate::codec::io_error(refused.unwrap_err());
+            assert!(!e.is_internal(), "{e:?}");
+            assert_eq!(e.public_message(), message);
         }
         for e in [
             Error::Invalid("the filter is not boolean".into()),
