@@ -50,17 +50,9 @@ pub struct RemotePreviewArgs {
     pub insecure_http: bool,
 }
 
-/// `--server` takes the place of the `--loc` that a materialization needs.
-pub fn remote_options(cmd: clap::Command) -> clap::Command {
-    cmd.mut_arg("loc", |a| {
-        a.required(false).required_unless_present("server")
-    })
-}
-
 #[derive(Subcommand)]
 pub enum InferCmd {
     /// Materialize inferences, optionally checking for inconsistencies afterward
-    #[command(defer(remote_options))]
     Run {
         #[command(flatten)]
         run: Box<InferRunArgs>,
@@ -231,6 +223,8 @@ pub struct InferRunArgs {
     /// Keep derived facts in the stored graph or a disposable layer
     #[arg(long, value_enum)]
     pub storage: Option<StorageArg>,
+    // Stays required, as in the v1 command line. Clap waives a required option when one
+    // that conflicts with it is given, so `--server` takes its place.
     #[arg(long, required = true)]
     pub loc: Option<PathBuf>,
     /// rdfs (the default), rdfs-simple, owl-rl, or auto
@@ -1699,6 +1693,27 @@ mod infer_cli_tests {
                 assert_eq!(run.checks, ["disjoint-classes", "same-different"]);
                 assert_eq!(run.closure, "none");
 
+                // a server takes the place of the required --loc
+                for command in [&["infer"][..], &["infer", "run"]] {
+                    let remote = [
+                        "--dry-run",
+                        "--server",
+                        "http://localhost",
+                        "--dataset",
+                        "ds",
+                    ];
+                    let args = ["sparkles"].iter().chain(command).chain(&remote);
+                    let Cmd::Infer(parsed) = Cli::try_parse_from(args).unwrap().cmd else {
+                        panic!("expected a remote preview");
+                    };
+                    let (run, remote) = match parsed.cmd {
+                        Some(InferCmd::Run { run, remote }) => (*run, remote),
+                        _ => (parsed.args.run, parsed.remote),
+                    };
+                    assert_eq!(run.loc, None);
+                    assert_eq!(remote.server.as_deref(), Some("http://localhost"));
+                }
+
                 let export_count = Cli::try_parse_from([
                     "sparkles",
                     "infer",
@@ -1750,6 +1765,20 @@ mod infer_cli_tests {
                 for (args, expected) in [
                     (&["infer"][..], ErrorKind::MissingRequiredArgument),
                     (&["infer", "run"][..], ErrorKind::MissingRequiredArgument),
+                    (
+                        &[
+                            "infer",
+                            "run",
+                            "--dry-run",
+                            "--loc",
+                            "db",
+                            "--server",
+                            "http://localhost",
+                            "--dataset",
+                            "ds",
+                        ][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
                     (
                         &["infer", "export", "--loc", "db"][..],
                         ErrorKind::MissingRequiredArgument,
