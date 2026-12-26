@@ -5938,17 +5938,31 @@ impl Ctx {
             }
             // the delta vocabulary is shared with later snapshots, which append to it
             Tag::Delta if id.payload() >= self.snap.dvocab_len => TermKind::None,
-            Tag::Delta => self
-                .snap
-                .generation
-                .dvocab
-                .with(|d| d.get(id.payload()).map_or(TermKind::None, key_kind)),
+            Tag::Delta => self.delta_kind(id),
             Tag::Local => self
                 .local
                 .read()
                 .get(id.payload())
                 .map_or(TermKind::None, key_kind),
         }
+    }
+
+    /// [`Ctx::kind`] for an id that an update is about to write. The update's transaction
+    /// appends the terms it interns to the delta vocabulary after this context's snapshot
+    /// was taken, so [`Ctx::kind`] hides them. Only the holder of the writer may ask, and
+    /// only about ids that its transaction returned or that this context produced.
+    pub(super) fn written_kind(&self, id: Id) -> TermKind {
+        match id.tag() {
+            Tag::Delta => self.delta_kind(id),
+            _ => self.kind(id),
+        }
+    }
+
+    fn delta_kind(&self, id: Id) -> TermKind {
+        self.snap
+            .generation
+            .dvocab
+            .with(|d| d.get(id.payload()).map_or(TermKind::None, key_kind))
     }
 
     /// The order of two base-vocabulary simple literals (`xsd:string`) by their lexical

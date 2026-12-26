@@ -2913,11 +2913,11 @@ fn run_delete_insert(
                 // IRI, graph an IRI. Kinds come from the stored keys, including
                 // terms this transaction just added to the delta vocabulary.
                 if (iq.check_subject_kind
-                    && !matches!(ctx.kind(s), TermKind::Iri | TermKind::BNode))
-                    || (iq.check_predicate_kind && ctx.kind(p) != TermKind::Iri)
+                    && !matches!(ctx.written_kind(s), TermKind::Iri | TermKind::BNode))
+                    || (iq.check_predicate_kind && ctx.written_kind(p) != TermKind::Iri)
                     || (iq.check_graph_kind
                         && g != Id::DEFAULT_GRAPH
-                        && ctx.kind(g) != TermKind::Iri)
+                        && ctx.written_kind(g) != TermKind::Iri)
                 {
                     continue;
                 }
@@ -3760,6 +3760,44 @@ mod tests {
         assert!(matches!(e, Err(Error::Invalid(_))), "{:?}", e.err());
     }
 
+    /// A template variable may bind a term the store has never held. The transaction
+    /// interns it after the snapshot of the WHERE clause, and the check that a subject,
+    /// predicate and graph have a valid kind must still see it.
+    #[test]
+    fn template_variables_write_terms_new_to_the_store() {
+        let store = Store::in_memory(crate::store::StoreOptions::default());
+        let opts = QueryOptions::default();
+        let stats = update(
+            &store,
+            "INSERT { GRAPH ?g { ?s ?p ?o } } WHERE { VALUES (?g ?s ?p ?o) { \
+             (<urn:g> <urn:a> <urn:p> <urn:x>) (<urn:g> <urn:b> <urn:p> \"new\") } }",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(stats.inserted, 2);
+        // new terms of the wrong kind are still left out
+        let stats = update(
+            &store,
+            "INSERT { GRAPH ?g { ?s ?p ?o } } WHERE { VALUES (?g ?s ?p ?o) { \
+             (<urn:g> \"subject\" <urn:p> 1) (<urn:g> <urn:c> \"predicate\" 1) \
+             (\"graph\" <urn:c> <urn:p> 1) } }",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(stats.inserted, 0);
+        // a bound parameter that the store has never held
+        let bound = QueryOptions {
+            initial_bindings: vec![(
+                "s".into(),
+                Term::NamedNode(NamedNode::new_unchecked("urn:d")),
+            )],
+            ..Default::default()
+        };
+        let stats = update(&store, "INSERT { ?s <urn:q> 1 } WHERE {}", &bound).unwrap();
+        assert_eq!(stats.inserted, 1);
+        assert_eq!(store.snapshot().len(), 3);
+    }
+
     /// One parse serves an attempt that finds the writer busy and the run after it, as the
     /// HTTP layer runs a small data update in place first and on the blocking pool after.
     #[test]
@@ -4263,9 +4301,9 @@ mod hoist_stream_differential_tests {
                         let (Some(s), Some(p), Some(o), Some(g)) = (s, p, o, g) else {
                             continue;
                         };
-                        if !matches!(ctx.kind(s), TermKind::Iri | TermKind::BNode)
-                            || ctx.kind(p) != TermKind::Iri
-                            || g != Id::DEFAULT_GRAPH && ctx.kind(g) != TermKind::Iri
+                        if !matches!(ctx.written_kind(s), TermKind::Iri | TermKind::BNode)
+                            || ctx.written_kind(p) != TermKind::Iri
+                            || g != Id::DEFAULT_GRAPH && ctx.written_kind(g) != TermKind::Iri
                         {
                             continue;
                         }
