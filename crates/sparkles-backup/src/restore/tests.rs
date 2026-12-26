@@ -1516,7 +1516,13 @@ async fn format6_repository_roundtrip() {
     // The writer profile decides what the generation needs. The source was a flat dataset
     // at reader 17, which only a writer switch converts to virtual GSPO.
     let on = |name: &str| std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"));
-    let runs = on("SPARKLES_FORMAT7_LSM");
+    // Either the format's name, its number or the older switch selects the `lsm` writer.
+    let runs = cfg!(unix)
+        && (on("SPARKLES_FORMAT7_LSM")
+            || matches!(
+                std::env::var("SPARKLES_INDEX_FORMAT").as_deref(),
+                Ok("lsm" | "7")
+            ));
     let virtual_gspo = runs || on("SPARKLES_FORMAT6_DEFAULT_GSPO");
     let floor = if runs {
         20

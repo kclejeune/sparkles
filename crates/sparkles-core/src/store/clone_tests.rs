@@ -1030,7 +1030,12 @@ fn format6_default_graph_clone_preserves_grid_and_first_named_write() {
 
     let tmp = tempfile::tempdir().unwrap();
     let source = Store::open(&tmp.path().join("source"), crate::store::flat_options()).unwrap();
-    load(&source, "<urn:z> <urn:p> 1 . <urn:a> <urn:q> <urn:z> .");
+    // A bulk load would raise the dataset to reader 17, which keeps physical GSPO. The
+    // compaction of these writes is the first build of a new dataset.
+    upd(
+        &source,
+        "INSERT DATA { <urn:z> <urn:p> 1 . <urn:a> <urn:q> <urn:z> }",
+    );
     let widths = Arc::new(Mutex::new(Vec::new()));
     let log = widths.clone();
     let opts = CompactOptions {

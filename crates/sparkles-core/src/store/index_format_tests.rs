@@ -16,6 +16,32 @@ fn default_writer() -> bool {
         && IndexFormat::process_default() == IndexFormat::Partitioned
 }
 
+/// Whether this process writes the default profile, without packed columns, which need a
+/// later reader. When it does not, the current test has run in a child process that does.
+fn in_default_profile() -> bool {
+    const CHILD: &str = "SPARKLES_TEST_DEFAULT_PROFILE";
+    const PACKED: &str = "SPARKLES_FORMAT6_BP128";
+    if default_writer() && std::env::var_os(PACKED).as_deref() != Some("1".as_ref()) {
+        return true;
+    }
+    // A child that did not get its profile would start another one without end.
+    assert!(
+        std::env::var_os(CHILD).is_none(),
+        "the default profile did not take effect"
+    );
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env_remove(PACKED)
+        .env_remove("SPARKLES_FORMAT6_DEFAULT_GSPO")
+        .env_remove("SPARKLES_FORMAT7_LSM")
+        .env_remove("SPARKLES_INDEX_FORMAT")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 fn bulk(format: Option<IndexFormat>) -> StoreOptions {
     StoreOptions {
         bulk_threshold: 0,
@@ -268,7 +294,7 @@ fn a_physical_gspo_base_is_not_converted() {
 /// A flat dataset that needs reader 17 still needs no later one once it is converted.
 #[test]
 fn a_converted_flat_dataset_keeps_its_reader_floor() {
-    if !default_writer() {
+    if !in_default_profile() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -312,7 +338,7 @@ fn a_branch_of_an_empty_base_keeps_the_reader_floor_of_its_family() {
         }
         return;
     }
-    if !default_writer() {
+    if !in_default_profile() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -323,7 +349,6 @@ fn a_branch_of_an_empty_base_keeps_the_reader_floor_of_its_family() {
             .env(ROOT, &root)
             .env(PHASE, phase)
             .env("SPARKLES_FORMAT6_DEFAULT_GSPO", setting)
-            .env("SPARKLES_FORMAT6_BP128", "0")
             .status()
             .unwrap();
         assert!(status.success(), "{phase}");
