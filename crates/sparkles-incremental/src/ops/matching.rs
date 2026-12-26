@@ -182,6 +182,7 @@ impl MatchOp {
         let mut visit = |p: &mut Pass, rows: &mut dyn Iterator<Item = (&[Id], i64, &Ann)>| {
             let mut chunk = Vec::new();
             for (b, wb, ab) in rows {
+                p.tick()?;
                 if !self.pair_compatible(a, b) {
                     continue;
                 }
@@ -295,6 +296,7 @@ impl MatchOp {
             .try_reserve((r.len() as u64).saturating_mul(row_bytes(self.m.key.len()) + 32))?;
         let mut rindex: FxHashMap<Row, Vec<usize>> = FxHashMap::default();
         for (i, (b, _, _)) in r.iter().enumerate() {
+            p.tick()?;
             rindex.entry(self.m.key_right(b)).or_default().push(i);
         }
         self.lstate.clear();
@@ -337,6 +339,7 @@ impl MatchOp {
             if let Some(indices) = rindex.get(&self.m.key_left(&a)) {
                 if self.expr.is_none() {
                     for &i in indices {
+                        p.tick()?;
                         let (b, wb, ab) = &r[i];
                         if !self.pair_compatible(&a, b) {
                             continue;
@@ -359,6 +362,7 @@ impl MatchOp {
                 } else {
                     let mut chunk: Vec<usize> = Vec::new();
                     for &i in indices {
+                        p.tick()?;
                         let (b, _, _) = &r[i];
                         if !self.pair_compatible(&a, b) {
                             continue;
@@ -502,6 +506,7 @@ impl MatchOp {
             })?;
         }
         for (a, _, _) in &dl {
+            p.tick()?;
             if !touched.contains_key(a) {
                 scratch_bytes = scratch_bytes.saturating_add(row_bytes(lw) + 24);
                 if scratch_bytes > scratch_lease.bytes() {
@@ -517,6 +522,7 @@ impl MatchOp {
         let mut before: FxHashMap<Row, (Ann, Ann)> = FxHashMap::default();
         let zero_bytes = Ann::zero_bytes(mode);
         for a in touched.keys() {
+            p.tick()?;
             let la = lann.get(a);
             let sa = sann.as_ref().and_then(|s| s.get(a));
             scratch_bytes = scratch_bytes
@@ -537,6 +543,7 @@ impl MatchOp {
         let mut dw: FxHashMap<Row, i64> = FxHashMap::default();
         let mut dl_eff = EffectiveChanges::new(p);
         for (a, wa, aa) in dl {
+            p.tick()?;
             let est = self.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw))
@@ -570,6 +577,7 @@ impl MatchOp {
         // the joined part: ΔL ⋈ R_old
         if lj {
             for (a, wa, aa) in &dl {
+                p.tick()?;
                 self.for_each_matching_a(p, Which::Old, a, |b, wb, ab, p| {
                     let merged_ann = aa.mul(ab);
                     p.preadmit_achanges_push(
@@ -617,6 +625,7 @@ impl MatchOp {
         let mut ds_bytes = 0u64;
         let zero_ann_bytes = Ann::zero_bytes(mode);
         for (a, i) in hits {
+            p.tick()?;
             let (_, wb, ab) = &dr[i];
             if !dm.contains_key(&a) {
                 let add = row_bytes(lw) + 16;
@@ -671,6 +680,7 @@ impl MatchOp {
         let touched_bytes =
             (touched.len() as u64).saturating_mul(row_bytes(lw) + 24 - lw as u64 * 8);
         for (a, (ow, om)) in touched {
+            p.tick()?;
             let nw = ow + dw.get(&a).copied().unwrap_or(0);
             let nm = if ow != 0 {
                 if let (Some(s), Some(d)) = (sann.as_mut(), ds.remove(&a)) {
@@ -764,6 +774,7 @@ impl MatchOp {
         // the joined part: L_new ⋈ ΔR
         if lj {
             for (b, wb, ab) in &dr {
+                p.tick()?;
                 self.for_each_left_matching(p, b, |a, (wa, _), p| {
                     let la = prov::get(&lann, a, mode);
                     let merged_ann = la.mul(ab);
@@ -784,6 +795,7 @@ impl MatchOp {
         // rows that move in or out of the part without a match, or whose annotation
         // there changes
         for (a, (ow, om), (nw, nm)) in new {
+            p.tick()?;
             let was = ow != 0 && self.mode.alone(om);
             let is = nw != 0 && self.mode.alone(nm);
             let before_w = if was { ow } else { 0 };
@@ -864,6 +876,7 @@ impl MatchOp {
             Some(arr) => {
                 let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                 for (b, wb) in arr.get(&key) {
+                    p.tick()?;
                     if !self.pair_compatible(a, b) {
                         continue;
                     }
@@ -898,6 +911,7 @@ impl MatchOp {
                     let (probed, probe_lease) = bgp.probe_charged(p, w, &seed)?;
                     let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                     for (b, wb) in &probed {
+                        p.tick()?;
                         if !self.pair_compatible(a, b) {
                             continue;
                         }
@@ -948,6 +962,7 @@ impl MatchOp {
         let bk = self.lstate.bucket(&key);
         if self.expr.is_none() {
             for (a, v) in bk {
+                p.tick()?;
                 if self.pair_compatible(a, b) {
                     f(a, v, p)?;
                 }
@@ -957,6 +972,7 @@ impl MatchOp {
         let mut expr_lease = p.scratch_lease();
         let mut chunk: Vec<(&[Id], (i64, i64))> = Vec::new();
         for (a, v) in bk {
+            p.tick()?;
             if !self.pair_compatible(a, b) {
                 continue;
             }
@@ -1061,6 +1077,7 @@ impl MatchOp {
             let mut m = 0;
             if self.expr.is_none() {
                 for (b, wb) in rindex.get(&self.m.key_left(a)) {
+                    p.tick()?;
                     if !self.pair_compatible(a, b) {
                         continue;
                     }
@@ -1073,6 +1090,7 @@ impl MatchOp {
             } else {
                 let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                 for (b, wb) in rindex.get(&self.m.key_left(a)) {
+                    p.tick()?;
                     if !self.pair_compatible(a, b) {
                         continue;
                     }
@@ -1154,6 +1172,7 @@ impl MatchOp {
         // the joined part: ΔL ⋈ R_old
         if lj {
             for (a, wa) in &dl {
+                p.tick()?;
                 self.for_each_matching(p, Which::Old, a, |b, wb, p| {
                     p.preadmit_changes_push(&out, out_width, &mut out_lease)?;
                     out.push((self.m.merge(a, b), wa * wb));
@@ -1204,6 +1223,7 @@ impl MatchOp {
         // the left's own changes; a row that appears counts its matches anew
         let mut dw: FxHashMap<Row, i64> = FxHashMap::default();
         for (a, wa) in &dl {
+            p.tick()?;
             if !dw.contains_key(a) {
                 scratch_bytes = scratch_bytes.saturating_add(row_bytes(lw) + 16);
             }
@@ -1234,6 +1254,7 @@ impl MatchOp {
         #[allow(clippy::type_complexity)]
         let mut new: Vec<(Row, (i64, i64), (i64, i64))> = Vec::with_capacity(touched.len());
         for (a, (ow, om)) in touched {
+            p.tick()?;
             let nw = ow + dw.get(&a).copied().unwrap_or(0);
             let nm = if ow != 0 {
                 om + dm.get(&a).copied().unwrap_or(0)
@@ -1278,6 +1299,7 @@ impl MatchOp {
         // the joined part: L_new ⋈ ΔR
         if lj {
             for (b, wb) in &dr {
+                p.tick()?;
                 self.for_each_left_matching(p, b, |a, (wa, _), p| {
                     p.preadmit_changes_push(&out, out_width, &mut out_lease)?;
                     out.push((self.m.merge(a, b), wa * wb));
@@ -1289,6 +1311,7 @@ impl MatchOp {
         drop(dr_leases);
         // rows that move in or out of the part without a match
         for (a, (ow, om), (nw, nm)) in new {
+            p.tick()?;
             let before = if ow != 0 && self.mode.alone(om) {
                 ow
             } else {

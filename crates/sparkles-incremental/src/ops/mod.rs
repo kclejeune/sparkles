@@ -864,6 +864,7 @@ pub(crate) fn for_each_side_match(
     match arr {
         Some(a) => {
             for (r, w) in a.get(key) {
+                p.tick()?;
                 f(r, w, p)?;
             }
             Ok(())
@@ -872,6 +873,7 @@ pub(crate) fn for_each_side_match(
             Some(b) => {
                 let (rows, lease) = b.probe_charged(p, which, seed)?;
                 for (r, w) in &rows {
+                    p.tick()?;
                     f(r, *w, p)?;
                 }
                 drop(rows);
@@ -900,6 +902,7 @@ pub(crate) fn for_each_side_match_a(
     match (arr, ann) {
         (Some(a), Some(m)) => {
             for (r, w) in a.get(key) {
+                p.tick()?;
                 let ann = prov::get(m, r, p.prov);
                 f(r, w, &ann, p)?;
             }
@@ -909,6 +912,7 @@ pub(crate) fn for_each_side_match_a(
             Some(b) => {
                 let (rows, lease) = b.probe_a_charged(p, which, seed)?;
                 for (r, w, ann) in &rows {
+                    p.tick()?;
                     f(r, *w, ann, p)?;
                 }
                 drop(rows);

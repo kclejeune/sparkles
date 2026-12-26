@@ -133,6 +133,7 @@ impl Join {
         by_key_lease.try_reserve((r.len() as u64).saturating_mul(row_bytes(key_w) + 32))?;
         let mut by_key: FxHashMap<_, Vec<usize>> = FxHashMap::default();
         for (i, (row, _, _)) in r.iter().enumerate() {
+            p.tick()?;
             by_key.entry(self.m.key_right(row)).or_default().push(i);
         }
         let out_width = self.m.out.len();
@@ -143,6 +144,7 @@ impl Join {
             p.tick()?;
             if let Some(is) = by_key.get(&self.m.key_left(a)) {
                 for &i in is {
+                    p.tick()?;
                     let (b, wb, ab) = &r[i];
                     if self.m.compatible(a, b) {
                         let merged_ann = aa.mul(ab);
@@ -351,6 +353,7 @@ impl Join {
         by_key_lease.try_reserve((r.len() as u64).saturating_mul(row_bytes(key_w) + 32))?;
         let mut by_key: FxHashMap<_, Vec<usize>> = FxHashMap::default();
         for (i, (row, _)) in r.iter().enumerate() {
+            p.tick()?;
             by_key.entry(self.m.key_right(row)).or_default().push(i);
         }
         let out_width = self.m.out.len();
@@ -360,6 +363,7 @@ impl Join {
             p.tick()?;
             if let Some(is) = by_key.get(&self.m.key_left(a)) {
                 for &i in is {
+                    p.tick()?;
                     let (b, wb) = &r[i];
                     if self.m.compatible(a, b) {
                         p.preadmit_changes_push(&out, out_width, &mut out_lease)?;
@@ -422,10 +426,8 @@ impl Join {
                     } else {
                         merge.key_right(row)
                     };
-                    for (i, (r, w)) in arr.get(&key).enumerate() {
-                        if i % 1024 == 1023 {
-                            p.check_control()?;
-                        }
+                    for (r, w) in arr.get(&key) {
+                        p.tick()?;
                         emit(r, w, p)?;
                     }
                 } else {

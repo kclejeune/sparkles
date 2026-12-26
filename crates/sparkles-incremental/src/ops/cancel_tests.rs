@@ -35,8 +35,7 @@ pub(crate) struct Change {
 /// A store that holds [`ROWS`] triples of each predicate in `before` and one of each in
 /// `after`, and then gains [`ROWS`] triples of each in `after`.
 pub(crate) fn change(before: &[&str], after: &[&str]) -> Change {
-    let store = Store::in_memory(StoreOptions::default());
-    let load = |lists: &[(&[&str], std::ops::Range<usize>)]| {
+    let triples = |lists: &[(&[&str], std::ops::Range<usize>)]| {
         let mut nt = String::new();
         for (predicates, rows) in lists {
             for p in *predicates {
@@ -45,6 +44,33 @@ pub(crate) fn change(before: &[&str], after: &[&str]) -> Change {
                 }
             }
         }
+        nt
+    };
+    loaded(
+        triples(&[(before, 0..ROWS), (after, 0..1)]),
+        triples(&[(after, 1..ROWS)]),
+    )
+}
+
+/// A store that holds, for each `(predicate, n)` of `before`, `n` triples of one subject,
+/// and then gains those of `after`. Rows that join on the subject share one key.
+fn skewed(before: &[(&str, usize)], after: &[(&str, usize)]) -> Change {
+    let triples = |lists: &[(&str, usize)]| {
+        let mut nt = String::new();
+        for (p, n) in lists {
+            for i in 0..*n {
+                nt.push_str(&format!("<urn:s> <urn:{p}> <urn:o{i}> .\n"));
+            }
+        }
+        nt
+    };
+    loaded(triples(before), triples(after))
+}
+
+/// The change that loading `after` makes to a store of `before`, both N-Triples.
+fn loaded(before: String, after: String) -> Change {
+    let store = Store::in_memory(StoreOptions::default());
+    let load = |nt: String| {
         store
             .load(&[Source::from_bytes(
                 nt.into_bytes(),
@@ -54,8 +80,8 @@ pub(crate) fn change(before: &[&str], after: &[&str]) -> Change {
             .unwrap();
         store.snapshot()
     };
-    let old = load(&[(before, 0..ROWS), (after, 0..1)]);
-    let new = load(&[(after, 1..ROWS)]);
+    let old = load(before);
+    let new = load(after);
     let delta = crate::circuit::DeltaSet::read(&store, old.commit, &Control::none());
     assert!(delta.complete);
     Change {
@@ -184,6 +210,53 @@ fn join_stops_while_it_arranges_a_side() {
         for side in 0..2 {
             assert_stops_within(&init, side, 0, &format!("init {mode:?}"));
             assert_stops_within(&delta, side, 1, &format!("delta {mode:?}"));
+        }
+    }
+}
+
+/// One row can match every row of the other side. The loops over one key's rows check as
+/// they go, and so does the index that an initial join builds of its right side.
+#[test]
+fn joins_stop_inside_one_key() {
+    let side = |v, p| format!("{{ SELECT DISTINCT ?a ?{v} WHERE {{ ?a <urn:{p}> ?{v} }} }}");
+    let (x, y) = (side("x", "p"), side("y", "q"));
+    let join = format!("SELECT * WHERE {{ {x} {y} }}");
+    let optional = format!("SELECT * WHERE {{ {x} OPTIONAL {y} }}");
+    let filtered = format!("SELECT * WHERE {{ {x} OPTIONAL {{ {y} FILTER(?x != ?y) }} }}");
+    // the rows of the right side's arrangement
+    let seen = |n: &Node| {
+        let right = match &n.op {
+            Op::Join(j) => &j.rarr,
+            Op::Match(m) => &m.rarr,
+            _ => return None,
+        };
+        Some(vec![
+            right.as_ref().expect("an arranged side").iter().count(),
+        ])
+    };
+    for mode in MODES {
+        for q in [&join, &optional, &filtered] {
+            // the initial state: count the checks once the right side is arranged
+            let c = skewed(&[("p", 1), ("q", ROWS)], &[("r", 1)]);
+            let s = stops(&c, q, mode, Run::Init, seen);
+            let n = s.iter().filter(|s| s[0] == ROWS).count();
+            // the plain OPTIONAL probes the arrangement and builds no index
+            let indexed = *q == join || !mode.is_none();
+            let least = ROWS * (1 + usize::from(indexed)) / 1024;
+            assert!(n >= least, "init {mode:?} {q}: {n} checks of {s:?}");
+            // one new row on either side meets the rows of the other: against one row
+            // there, only the loops over the key differ
+            for (many, one) in [("q", "p"), ("p", "q")] {
+                let checks = |rows| {
+                    let c = skewed(&[(many, rows)], &[(one, 1)]);
+                    stops(&c, q, mode, Run::Delta, seen).len()
+                };
+                let (small, large) = (checks(1), checks(ROWS));
+                assert!(
+                    large >= small + ROWS / 1024,
+                    "delta of {one} {mode:?} {q}: {large} checks, {small} for one row"
+                );
+            }
         }
     }
 }
