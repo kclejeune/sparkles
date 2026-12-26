@@ -501,15 +501,31 @@ fn schema_errors(schemas: &J, s: &J, v: &J, at: &str, out: &mut Vec<String>) {
                 schema_errors(schemas, &schemas[name], v, at, out);
                 true
             }
-            "type" => match want.as_str().unwrap() {
-                "object" => v.is_object(),
-                "array" => v.is_array(),
-                "string" => v.is_string(),
-                "boolean" => v.is_boolean(),
-                "integer" => v.is_i64() || v.is_u64(),
-                "number" => v.is_number(),
-                t => panic!("{at}: type {t}"),
-            },
+            "type" => {
+                let is = |t: &J| match t.as_str().unwrap() {
+                    "object" => v.is_object(),
+                    "array" => v.is_array(),
+                    "string" => v.is_string(),
+                    "boolean" => v.is_boolean(),
+                    "integer" => v.is_i64() || v.is_u64(),
+                    "number" => v.is_number(),
+                    "null" => v.is_null(),
+                    t => panic!("{at}: type {t}"),
+                };
+                want.as_array()
+                    .map_or_else(|| is(want), |a| a.iter().any(is))
+            }
+            "allOf" => {
+                for part in want.as_array().unwrap() {
+                    schema_errors(schemas, part, v, at, out);
+                }
+                true
+            }
+            "anyOf" => want.as_array().unwrap().iter().any(|part| {
+                let mut errors = Vec::new();
+                schema_errors(schemas, part, v, at, &mut errors);
+                errors.is_empty()
+            }),
             "enum" => want.as_array().unwrap().contains(v),
             "required" => want
                 .as_array()
@@ -890,23 +906,38 @@ fn durable_work_openapi_describes_authorization_and_event_payloads() {
 fn stored_graphql_queries_are_described() {
     let doc = doc();
     let graphql = "application/graphql-response+json";
-    let body = &doc["paths"]["/{ds}/graphql"]["post"]["responses"]["200"]["content"][graphql];
-    assert!(body["schema"]["properties"]["errors"].is_object());
+    let conforms = |schema: &J, body: &J| {
+        let mut errors = Vec::new();
+        schema_errors(&doc["components"]["schemas"], schema, body, "", &mut errors);
+        errors.is_empty()
+    };
+    let refusal = serde_json::json!({ "errors": [{
+        "message": "dataset org has no GraphQL schema installed",
+        "extensions": { "code": "STORED_QUERY_INVALID", "storedQuery": "PeopleNamed" },
+    }] });
+    let error = serde_json::json!({ "error": "conflict", "code": "head-moved" });
+    let budget = serde_json::json!({ "error": "over the budget", "budget": "memory", "limit": 1 });
+    let data = serde_json::json!({ "data": null, "errors": [], "extensions": {} });
     for method in ["get", "post"] {
         let responses = &doc["paths"]["/{ds}/queries/{name}"][method]["responses"];
-        for status in ["200", "400", "408", "409", "422", "507"] {
-            let content = &responses[status]["content"];
-            assert_eq!(content[graphql], *body, "{method} {status}");
-            let json = &content["application/json"]["schema"];
-            if status == "200" {
-                assert!(json["anyOf"].as_array().unwrap().contains(&body["schema"]));
-            } else {
-                // the error of the other stored queries keeps its schema
-                assert!(json["$ref"].is_string(), "{method} {status}");
-                let text = responses[status]["description"].as_str().unwrap();
-                assert!(text.contains("GraphQL response"), "{method} {status}");
+        let schema =
+            |status: &str, media: &str| responses[status]["content"][media]["schema"].clone();
+        let ok = schema("200", graphql);
+        assert!(conforms(&ok, &data), "{method}");
+        let plain = schema("200", "application/json");
+        assert!(plain["anyOf"].as_array().unwrap().contains(&ok), "{method}");
+        for media in ["application/json", graphql] {
+            for status in ["400", "408", "409", "422", "507"] {
+                let schema = schema(status, media);
+                assert!(conforms(&schema, &refusal), "{method} {status} {media}");
+                assert!(!conforms(&schema, &serde_json::json!({ "data": null })));
+                // only plain JSON also carries the error of the other queries
+                let other = if status == "507" { &budget } else { &error };
+                assert_eq!(conforms(&schema, other), media != graphql);
             }
         }
+        // a budget error names its budget
+        assert!(!conforms(&schema("507", "application/json"), &error));
     }
     let schemas = &doc["components"]["schemas"];
     for text in ["query", "document"] {

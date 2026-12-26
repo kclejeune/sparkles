@@ -5606,6 +5606,10 @@ The OpenAPI description of `PATCH` on a change request no longer lists `merged` 
 It now lists the `quota` compaction reason and the `notifications` and `connections` server
 settings kinds, which the server already returned. A generated client that treats these
 enums as closed needs to be regenerated.
+The refusals of `/{ds}/queries/{name}` are described in OpenAPI as a union of the error
+object and a GraphQL response, which a stored GraphQL query answers with (item 37). The
+errors of stored SPARQL queries and updates keep their members, but a client generated
+from the description has to tell the two apart.
 
 `sparkles --version` keeps its one-line output. `sparkles version --verbose`
 and `sparkles version --format json` report the build and supported file

@@ -88467,7 +88467,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -88485,16 +88485,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "A parse error, a bad parameter or a malformed body. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "A parse error, a bad parameter or a malformed body."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -88512,7 +88543,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -88530,22 +88561,53 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request ran out of time. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request ran out of time."
           },
           "409": {
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -88563,16 +88625,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -88581,7 +88674,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -88599,22 +88692,53 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "A metric's data does not fit it, or a GraphQL request does not validate. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "A metric's data does not fit it, or a GraphQL request does not validate."
           },
           "507": {
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -88632,16 +88756,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BudgetError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/BudgetError"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request needs more than a budget allows. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request needs more than a budget allows."
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -89145,7 +89300,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -89163,16 +89318,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "A parse error, a bad parameter or a malformed body. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "A parse error, a bad parameter or a malformed body."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -89190,7 +89376,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -89208,22 +89394,53 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request ran out of time. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request ran out of time."
           },
           "409": {
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -89241,16 +89458,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -89265,7 +89513,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -89283,16 +89531,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "A metric's data does not fit it, or a GraphQL request does not validate. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "A metric's data does not fit it, or a GraphQL request does not validate."
           },
           "503": {
             "content": {
@@ -89320,7 +89599,7 @@
             "content": {
               "application/graphql-response+json": {
                 "schema": {
-                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
                       "type": [
@@ -89338,16 +89617,47 @@
                       "type": "object"
                     }
                   },
+                  "required": [
+                    "errors"
+                  ],
                   "type": "object"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BudgetError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/BudgetError"
+                    },
+                    {
+                      "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
+                      "properties": {
+                        "data": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "extensions": {
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The request needs more than a budget allows. The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+            "description": "The request needs more than a budget allows."
           },
           "default": {
             "$ref": "#/components/responses/Error"

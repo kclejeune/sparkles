@@ -994,9 +994,15 @@ fn graphql_body() -> J {
     .desc("A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.")
 }
 
-/// The refusals of a stored query's run whose body is a GraphQL response when the query is
-/// a GraphQL one. The schema of `application/json` stays the error of the other queries,
-/// which existing clients are generated from.
+/// The body of a refused GraphQL request, which always has `errors`.
+fn graphql_refusal() -> J {
+    graphql_body()
+        .extra("required", J::Array(vec!["errors".into()]))
+        .desc("A GraphQL response of a refused request: `errors` with `extensions.code`.")
+}
+
+/// The refusals of a stored query's run. The body is a GraphQL response when the query is
+/// a GraphQL one, and the error of the other queries otherwise.
 fn stored_graphql_errors(mut o: Op) -> Op {
     for (status, description) in [
         ("400", "A parse error, a bad parameter or a malformed body."),
@@ -1017,13 +1023,10 @@ fn stored_graphql_errors(mut o: Op) -> Op {
             "Error"
         };
         let content = media_content([
-            ("application/json", sref(error)),
-            ("application/graphql-response+json", graphql_body()),
+            ("application/json", any_of([sref(error), graphql_refusal()])),
+            ("application/graphql-response+json", graphql_refusal()),
         ]);
-        let description = format!(
-            "{description} The body is a GraphQL response in either media type when the stored query is a GraphQL one."
-        );
-        o = o.resp(status, &description, Some(content));
+        o = o.resp(status, description, Some(content));
     }
     o
 }
