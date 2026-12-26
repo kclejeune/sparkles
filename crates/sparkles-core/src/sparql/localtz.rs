@@ -192,7 +192,7 @@ impl<'a> Block<'a> {
                 );
                 let valid = offset != i32::MIN
                     && (name.is_empty() || is_zone_name(name))
-                    && indicators != (0, 1);
+                    && matches!(indicators, (0, 0) | (1, 0) | (1, 1));
                 valid.then_some(LocalType {
                     offset,
                     daylight,
@@ -270,7 +270,11 @@ fn tzif_offset(data: &[u8], now: i64) -> Option<i32> {
         return None;
     }
     if let (Some(rule), Some(&time), Some(&start)) = (&rule, times.last(), starts.last()) {
-        // The rule must agree with the last transition where it takes over.
+        // The rule must agree with the last transition where it takes over. As in `chrono`, the
+        // least time has no rule to agree with.
+        if time == i64::MIN {
+            return None;
+        }
         let correction = leaps
             .iter()
             .rfind(|(leap, _)| *leap < time)
@@ -706,6 +710,17 @@ mod tests {
         data
     }
 
+    /// The file of [`tzif`] with one transition, and with these standard and UT indicators
+    /// for its first type.
+    fn tzif_with_indicators(standard: u8, ut: u8) -> Vec<u8> {
+        let mut data = tzif(&[JANUARY], "");
+        // The counts in the second header, then the indicators after the names.
+        data[88] = 2;
+        data[92] = 2;
+        data.splice(134..134, [standard, 0, ut, 0]);
+        data
+    }
+
     const DAYLIGHT_RULE: &str = "AAA-2BBB,M3.2.0,M11.1.0";
 
     /// Files that `chrono` refuses too, each with what is wrong with it.
@@ -720,6 +735,7 @@ mod tests {
         .into();
         files.push(("equal transitions", tzif(&[JANUARY, JANUARY], "")));
         files.push(("descending transitions", tzif(&[JULY, JANUARY], "")));
+        files.push(("rule after the least time", tzif(&[i64::MIN], "AAA-2")));
         // The first block takes 65 bytes and the second header 44.
         for (what, at, byte) in [
             ("version 1 with a second block", 4, 0),
@@ -750,6 +766,13 @@ mod tests {
         assert_eq!(tzif_offset(&data, JANUARY - 1), Some(HOUR));
         assert_eq!(tzif_offset(&data, JANUARY), Some(2 * HOUR));
         assert_eq!(tzif_offset(&data, JULY), Some(3 * HOUR));
+        for (standard, ut) in [(0, 0), (1, 0), (1, 1)] {
+            let data = tzif_with_indicators(standard, ut);
+            assert_eq!(tzif_offset(&data, JANUARY), Some(2 * HOUR));
+        }
+        // The least time is refused only before a rule.
+        let data = tzif(&[i64::MIN], "");
+        assert_eq!(tzif_offset(&data, JANUARY), Some(2 * HOUR));
         // Without transitions, the rule applies at all times.
         let data = tzif(&[], DAYLIGHT_RULE);
         assert_eq!(tzif_offset(&data, JANUARY - 1), Some(2 * HOUR));
@@ -765,6 +788,9 @@ mod tests {
         let mut data = tzif(&[JANUARY], "");
         data[69] = b'2';
         files.push(("two versions", data));
+        for (standard, ut) in [(0, 1), (2, 0), (0, 2), (1, 2), (2, 1), (2, 2), (255, 0)] {
+            files.push(("indicators", tzif_with_indicators(standard, ut)));
+        }
         for (what, data) in files {
             for now in [JANUARY - 1, JANUARY, JULY] {
                 let len = data.len();
