@@ -2617,6 +2617,26 @@ fn print_restore(
     Ok(())
 }
 
+/// An error of an offline backup or restore for the terminal. A busy database keeps its
+/// code and message, and `RUST_LOG=info` shows the directory and the process of its lock.
+fn busy(e: sparkles_backup::BackupError) -> anyhow::Error {
+    match e.redacted() {
+        Some(public) if e.code() == sparkles_backup::Code::DatasetBusy => {
+            tracing::info!(target: "sparkles::backup", "{e}");
+            public.into()
+        }
+        _ => e.into(),
+    }
+}
+
+/// [`busy`] for the data directory of a server, whose lock the catalog takes.
+fn busy_catalog(e: sparkles::Error) -> anyhow::Error {
+    match e {
+        e @ sparkles::Error::Locked { .. } => busy(e.into()),
+        e => e.into(),
+    }
+}
+
 /// The "in use by another process" error if a process holds `dir`'s database lock.
 fn refuse_if_open(dir: &Path) -> Result<()> {
     let path = dir.join("sparkles.lock");
@@ -2628,11 +2648,11 @@ fn refuse_if_open(dir: &Path) -> Result<()> {
         Ok(()) => drop(sparkles::store::ProcessLock::from_locked_file(f)),
         Err(std::fs::TryLockError::WouldBlock) => {
             let pid = std::fs::read_to_string(&path).unwrap_or_default();
-            bail!(
-                "database {} is in use by another process (pid {}); stop it or talk to it over HTTP",
+            return Err(busy(sparkles_backup::BackupError::in_use(format_args!(
+                "database {} is locked by pid {}",
                 dir.display(),
                 pid.trim()
-            );
+            ))));
         }
         Err(std::fs::TryLockError::Error(_)) => (),
     }
@@ -2711,7 +2731,7 @@ fn restore_to(
         if to.exists() && empty(&to) {
             std::fs::remove_dir(&to)?;
         }
-        sparkles_backup::restore::swap_dir(&to, &tmp, false)?;
+        sparkles_backup::restore::swap_dir(&to, &tmp, false).map_err(busy)?;
         Ok(())
     })();
     if let Err(e) = published {
@@ -2731,7 +2751,7 @@ fn restore_data(
     out: &OutputArg,
     quiet: QuietArg,
 ) -> Result<()> {
-    let catalog = sparkles::Catalog::open(data, a.opts.into())?;
+    let catalog = sparkles::Catalog::open(data, a.opts.into()).map_err(busy_catalog)?;
     let cli = Cli::with_bar(quiet)?;
     let req = sparkles_backup::RestoreRequest {
         target: as_name,
@@ -3221,7 +3241,7 @@ fn capture_closed(
         if branch != "main" {
             bail!("retained history requires the main branch");
         }
-        return Ok(Source::from_closed_dir_checked(
+        return Source::from_closed_dir_checked(
             loc,
             true,
             &sparkles::guard::WriteOptions {
@@ -3229,9 +3249,10 @@ fn capture_closed(
                 ..Default::default()
             },
             check,
-        )?);
+        )
+        .map_err(busy);
     }
-    Ok(Source::from_closed_branch_checked(
+    Source::from_closed_branch_checked(
         loc,
         branch,
         &sparkles::store::MemoryCaptureOptions {
@@ -3239,7 +3260,8 @@ fn capture_closed(
             ..Default::default()
         },
         check,
-    )?)
+    )
+    .map_err(busy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3256,7 +3278,7 @@ fn create_catalog(
     license: &crate::resources::export::LocalArgs,
     quiet: QuietArg,
 ) -> Result<()> {
-    let _lock = sparkles::catalog::lock_data_dir(data)?;
+    let _lock = sparkles::catalog::lock_data_dir(data).map_err(busy_catalog)?;
     if !data.join("config.json").is_file() {
         bail!("missing catalog config.json");
     }

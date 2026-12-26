@@ -934,7 +934,12 @@ fn swap_dir_refuses_a_target_with_a_pending_migration() {
         let e = swap_dir(&target, &restored, false).unwrap_err();
         assert_eq!(e.code(), Code::DatasetBusy);
         assert!(e.message().contains("sparkles migrate"), "{e}");
-        assert!(e.message().contains(".migrate-db"), "{e}");
+        // the directories are the private cause, for the log
+        assert!(e.to_string().contains(".migrate-db"), "{e}");
+        for text in [e.message().to_string(), e.public().to_string()] {
+            assert!(!text.contains(".migrate-db"), "{text}");
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+        }
         assert_eq!(target.exists(), present);
         if present {
             assert_eq!(
@@ -1054,7 +1059,13 @@ fn swap_dir_refuses_an_open_database() {
     let restored = db_with(dir.path(), "db.restore-1", "new");
     let e = swap_dir(&target, &restored, false).unwrap_err();
     assert_eq!(e.code(), Code::DatasetBusy);
-    assert!(e.message().contains("in use by another process"), "{e}");
+    let pid = format!("pid {}", std::process::id());
+    assert!(e.to_string().contains(&pid), "{e}");
+    for text in [e.message().to_string(), e.public().to_string()] {
+        assert!(text.contains("in use by another process"), "{text}");
+        assert!(!text.contains("pid"), "{text}");
+        assert!(!text.contains(target.to_str().unwrap()), "{text}");
+    }
     drop(s);
     assert!(target.join("CURRENT").exists() && restored.exists());
 }

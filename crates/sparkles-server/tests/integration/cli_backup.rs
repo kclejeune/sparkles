@@ -1459,6 +1459,7 @@ fn offline_disaster_recovery() {
         1,
     );
     assert!(stderr(&o).contains("in use"), "{}", stderr(&o));
+    assert!(!stderr(&o).contains(s(&data)), "{}", stderr(&o));
     assert!(!data.join("databases").join("ds2").exists());
     let live = data.join("databases").join("ds");
     let o = expect(
@@ -1480,6 +1481,8 @@ fn offline_disaster_recovery() {
         "{}",
         stderr(&o)
     );
+    assert!(!stderr(&o).contains(s(&live)), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("pid "), "{}", stderr(&o));
     let o = expect(
         h,
         &["backup", "create", "--loc", s(&live), "--repo", &url],
@@ -1490,6 +1493,8 @@ fn offline_disaster_recovery() {
         "{}",
         stderr(&o)
     );
+    assert!(!stderr(&o).contains(s(&live)), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("pid "), "{}", stderr(&o));
     drop(server);
     assert_eq!(count(h, &live), 2);
 }

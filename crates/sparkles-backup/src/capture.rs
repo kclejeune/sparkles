@@ -235,6 +235,11 @@ mod tests {
         let _open = Store::open(&dir, StoreOptions::default()).unwrap();
         let e = Source::from_closed_dir(&dir).unwrap_err();
         assert_eq!(e.code(), Code::DatasetBusy);
+        for text in [e.message().to_string(), e.public().to_string()] {
+            assert!(text.contains("in use by another process"), "{text}");
+            assert!(!text.contains(dir.to_str().unwrap()), "{text}");
+            assert!(!text.contains("pid"), "{text}");
+        }
     }
 
     #[test]

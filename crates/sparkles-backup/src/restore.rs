@@ -1222,13 +1222,10 @@ fn swap_dir_with(
 /// the database while a migration copy is pending.
 fn check_not_migrating(target: &Path) -> Result<()> {
     if let Some(work) = sparkles_core::migrate::pending(target)? {
-        return Err(BackupError::new(
+        return Err(BackupError::caused(
             Code::DatasetBusy,
-            format!(
-                "{}: an interrupted `sparkles migrate` left {}; run `sparkles migrate` on this database again (without --check) before restoring over it",
-                target.display(),
-                work.display()
-            ),
+            "an interrupted `sparkles migrate` of this database is pending; run `sparkles migrate` on it again (without --check) before restoring over it",
+            format_args!("{} left {}", target.display(), work.display()),
         ));
     }
     Ok(())
@@ -1262,14 +1259,11 @@ fn lock_database(root: &Path) -> Result<ProcessLock> {
         Ok(()) => Ok(ProcessLock::from_locked_file(f)),
         Err(std::fs::TryLockError::WouldBlock) => {
             let pid = std::fs::read_to_string(&path).unwrap_or_default();
-            Err(BackupError::new(
-                Code::DatasetBusy,
-                format!(
-                    "database {} is in use by another process (pid {}); stop it or talk to it over HTTP",
-                    root.display(),
-                    pid.trim()
-                ),
-            ))
+            Err(BackupError::in_use(format_args!(
+                "database {} is locked by pid {}",
+                root.display(),
+                pid.trim()
+            )))
         }
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }

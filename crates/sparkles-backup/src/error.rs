@@ -286,14 +286,20 @@ impl BackupError {
     /// and the process of a held lock, is a private cause.
     pub fn busy(e: sparkles_core::Error) -> BackupError {
         if e.is_internal() {
-            BackupError::caused(
-                Code::DatasetBusy,
-                "the dataset is in use by another process or its lock changed; retry once it is released",
-                e,
-            )
+            BackupError::in_use(e)
         } else {
             BackupError::new(Code::DatasetBusy, e.to_string())
         }
+    }
+
+    /// `dataset-busy` for a database whose lock another process holds. `cause` can name
+    /// the directory and the process, so it is private.
+    pub fn in_use(cause: impl std::fmt::Display) -> BackupError {
+        BackupError::caused(
+            Code::DatasetBusy,
+            "the dataset is in use by another process or its lock changed; retry once it is released",
+            cause,
+        )
     }
 
     /// Add a field to the error body (`{error, code, <key>: value}`).
