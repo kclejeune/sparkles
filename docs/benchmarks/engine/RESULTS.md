@@ -85,6 +85,35 @@ moved by 0.7% or less, which is within their noise at about 0.27 ms of client ti
 request in the Sparkles format names its patterns and pays these instructions, since its
 answer shows them.
 
+### The cost of copying the middleware stack
+
+Axum's function middleware clones the service it wraps on every request, and each layer
+of the router boxes the one below it. A request previously copied the rest of the stack
+again at every layer, so the copies grew with the square of the number of layers. Each
+layer now holds the service below it behind a shared pointer in
+`crates/sparkles-http/src/shared_service.rs`, so clone work grows linearly with the number
+of layers while preserving layer order.
+
+The table compares `e50990dc8` against `75e57c5b1` on quiet `forge` Intel hardware at
+10.5M triples. Both binaries were built with `CARGO_PROFILE_RELEASE_DEBUG=0`. The server
+and client ran pinned to separate P-cores over a verified persistent HTTP/1.1 keep-alive
+connection sending `POST /bench/sparql` with `Accept: text/tab-separated-values`. Five
+counterbalanced interleaved rounds each ran 50 warmup requests and 300 measured requests
+per query and arm, giving 1,500 measured requests per arm per query. Base and tip
+responses matched byte-for-byte on SHA-256 for all four queries.
+
+| Query | Base median (µs) | Shared median (µs) | Ratio (95% CI) | Delta (µs) | Faster rounds |
+|---|--:|--:|--:|--:|--:|
+| `count-all` | 160.01 | **155.06** | 0.9691 (0.9671 to 0.9718) | −4.95 (−3.09%) | 5/5 |
+| `distinct-obj` | 157.45 | **151.84** | 0.9644 (0.9630 to 0.9656) | −5.61 (−3.56%) | 5/5 |
+| `path-plus` | 159.90 | **155.10** | 0.9700 (0.9684 to 0.9714) | −4.80 (−3.00%) | 4/5 |
+| `values-star` | 270.27 | **266.58** | 0.9863 (0.9840 to 0.9884) | −3.69 (−1.37%) | 5/5 |
+
+Every query has a 95% confidence interval below 1.0 across the 1,500 samples per arm,
+cutting median latency by 3.69 to 5.61 µs. On `path-plus`, round 4 differed by +0.05 µs
+with ratio 1.0003, while the other four rounds were faster. The layers wrap every route,
+though only these four queries were measured.
+
 ### The cost of result serialization
 
 Eager answers are serialized into an 8 KiB buffer of the engine and written to the response
@@ -702,6 +731,7 @@ fingerprint, compiler identity and command script is retained in
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
 | Plan pattern references instruction counts | `atlas` (Intel Core i5-13500) | Nix dev shell release builds | Inline `perf stat` counts |
+| Shared HTTP middleware stack (10.5M, persistent HTTP/1.1) | `forge` (Intel, quiet, pinned) | Base `e50990dc8` vs. `75e57c5b1`, `CARGO_PROFILE_RELEASE_DEBUG=0` | Inline 5-round A/B medians |
 | Eager result serialization instruction counts | Development laptop (Intel Core Ultra X7 358H) | Nix dev shell release builds | Inline `perf stat` counts |
 | Streamed result serialization (instructions and wall time) | Laptop (Intel Core Ultra X7 358H, 4 P-cores) and `atlas` (builds from `wally`) | Before `8baa5686` vs. buffered `a016b7bd` | Inline counts and A/B wall times |
 | Unified result writers (12T confirmation and 34-pair matrix) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, quiet; built on `wally`) | Base `fd47b7ae` vs. `a6814599` (12T) and `726563ad` (34-pair); `rustc 1.99.1`, `LLD 23.1.1`, `GCC 15.3.0` | [X14 Outcome](../../specs/X14-unified-executor/SPEC.md#one-writer-per-format-and-exact-row-accounting-items-828-and-243) |
