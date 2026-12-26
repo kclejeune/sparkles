@@ -110,7 +110,8 @@ impl Weight for SloppyWeight {
         let mut s = self.scorer_of(reader, 1.0)?.ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument(format!("{doc} does not match"))
         })?;
-        if s.seek(doc) != doc {
+        // a scorer never seeks backwards
+        if s.doc() > doc || s.seek(doc) != doc {
             return Err(tantivy::TantivyError::InvalidArgument(format!(
                 "{doc} does not match"
             )));

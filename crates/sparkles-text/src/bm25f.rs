@@ -2748,7 +2748,8 @@ impl Weight for Bm25fTermWeight {
         let mut scorer = self.open_scorer(reader, 1.0)?.ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument(format!("doc {doc} does not match"))
         })?;
-        if scorer.seek(doc) != doc {
+        // a scorer never seeks backwards
+        if scorer.doc() > doc || scorer.seek(doc) != doc {
             return Err(tantivy::TantivyError::InvalidArgument(format!(
                 "doc {doc} does not match"
             )));
@@ -3592,7 +3593,8 @@ impl Weight for Bm25fDisjunctionWeight {
         let mut scorer = self.open_scorer(reader, 1.0)?.ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument(format!("doc {doc} does not match"))
         })?;
-        if scorer.seek(doc) != doc {
+        // a scorer never seeks backwards
+        if scorer.doc() > doc || scorer.seek(doc) != doc {
             return Err(tantivy::TantivyError::InvalidArgument(format!(
                 "doc {doc} does not match"
             )));
@@ -4391,7 +4393,8 @@ impl Weight for Bm25fPhraseWeight {
         let mut scorer = self.open_scorer(reader, 1.0)?.ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument(format!("doc {doc} does not match"))
         })?;
-        if scorer.seek(doc) != doc {
+        // a scorer never seeks backwards
+        if scorer.doc() > doc || scorer.seek(doc) != doc {
             return Err(tantivy::TantivyError::InvalidArgument(format!(
                 "doc {doc} does not match"
             )));
