@@ -84,7 +84,7 @@ fn waiting_for_compaction_is_independent_of_running_or_cancelling_it() -> sparkl
 
 #[cfg(feature = "geo")]
 #[test]
-fn failed_spatial_index_keeps_its_diagnostic() -> sparkles::Result<()> {
+fn failed_spatial_index_reports_its_failure_without_the_cause() -> sparkles::Result<()> {
     let ds = Dataset::memory();
     let geo = ds.indexes().geo();
     let work = geo.prepare_enable(Default::default())?;
@@ -100,7 +100,12 @@ fn failed_spatial_index_keeps_its_diagnostic() -> sparkles::Result<()> {
     assert_eq!(failed.state, WaitState::Failed);
     let last = failed.last.unwrap();
     assert_eq!(last.state, "failed");
-    assert!(last.message.unwrap().contains("injected"));
+    assert_eq!(last.code.as_deref(), Some("index-failed"));
+    // the cause can name files, so only the log holds it
+    assert_eq!(
+        last.message.as_deref(),
+        Some("the index could not be updated; rebuild it. The server's log holds the details")
+    );
     Ok(())
 }
 
