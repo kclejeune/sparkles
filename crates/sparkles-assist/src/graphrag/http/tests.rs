@@ -1190,7 +1190,19 @@ async fn invalid_settings_expose_no_reports() {
             .remove("defaultConfiguration");
         let mut unread = v.clone();
         unread["configurations"]["external"]["levels"] = json!("many");
+        // no entry at all is not the single form, which would show these reports
+        let mut empty = v["configurations"]["external"].clone();
+        empty.as_object_mut().unwrap().remove("id");
+        empty["enabled"] = json!(true);
+        empty["configurations"] = json!({});
+        let bare = json!({ "configurations": {} });
+        for bad in [&empty, &bare] {
+            let (s, b) = put(&f.app, bad.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        }
         for (what, bad) in [
+            ("no entry", &empty),
+            ("an empty map", &bare),
             ("unknown default", &unknown),
             ("aliased graphs", &aliased),
             ("no default", &missing),
@@ -1212,11 +1224,20 @@ async fn invalid_settings_expose_no_reports() {
                 let uri = format!("/$/graphrag/org/review{q}");
                 let (s, b) = call(&f.app, "POST", &uri, Some(review)).await;
                 assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {b}");
-                let uri = format!("/$/graphrag/org/build{q}");
-                let (s, b) = call(&f.app, "POST", &uri, None).await;
-                assert_eq!(s, StatusCode::BAD_REQUEST, "{at}: {b}");
-                assert_eq!(b["code"], "invalid-settings", "{at}: {b}");
             }
+            // a name says nothing before the settings can be read
+            for q in ["", "?config=default", "?config=external"] {
+                for route in ["build", "refresh"] {
+                    let at = format!("{what}, legacy {legacy}, {route}{q}");
+                    let uri = format!("/$/graphrag/org/{route}{q}");
+                    let (s, b) = call(&f.app, "POST", &uri, None).await;
+                    assert_eq!(s, StatusCode::BAD_REQUEST, "{at}: {b}");
+                    assert_eq!(b["code"], "invalid-settings", "{at}: {b}");
+                }
+            }
+            let (s, b) = call(&f.app, "GET", "/$/graphrag/org?config=external", None).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
+            assert_eq!(b["code"], "invalid-settings", "{what}: {b}");
             assert_eq!(triples(&f, REPORTS), held, "{what}");
         }
         // the valid settings show them again
@@ -1455,4 +1476,249 @@ async fn an_automatic_refresh_is_admitted_under_automatic_settings_only() {
     })
     .await
     .unwrap();
+}
+
+/// Two built configurations: `external` by default with its own graph, and `old` with the
+/// identity and the graph of the single form.
+async fn two_histories() -> (super::super::build::tests::Fixture, String) {
+    const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
+    let f = fixture(4);
+    f.allow_rows().await;
+    enable(&f.app).await;
+    build(&f.app, "").await;
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["old"] = v["configurations"]["external"].clone();
+    v["configurations"]["old"]["reportsGraph"] = json!(REPORTS);
+    v["configurations"]["old"]["id"] =
+        json!(crate::graphrag::configurations::default_id().to_string());
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    build(&f.app, "").await;
+    let mix = format!("ADD <{REPORTS}> TO <{EXTERNAL}>");
+    (f, mix)
+}
+
+/// Run `text` as a direct write at `point` of the next request about the dataset.
+fn write_at(ds: &std::sync::Arc<crate::state::Dataset>, point: super::ReadPoint, text: &str) {
+    let (ds2, text) = (ds.clone(), text.to_string());
+    let run = move || {
+        sparkles::sparql::update::update(&ds2.store, &text, &Default::default()).unwrap();
+    };
+    super::READ_HOOKS
+        .lock()
+        .push((ds.store.dataset_id(), point, Box::new(run)));
+}
+
+/// A direct write between the look at the owner of a reports graph and the read of its
+/// reports: the answer comes from the state whose owner was looked at (spec C22b §2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_reads_the_state_whose_owner_it_checked() {
+    use super::ReadPoint;
+    const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    let (f, mix) = two_histories().await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let write = |text: &str| {
+        sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+    };
+    write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    let list = communities(&f.app, "").await;
+    let community = list["communities"][0]["iri"].as_str().unwrap().to_string();
+    let iri = percent_encoding::utf8_percent_encode(&community, percent_encoding::NON_ALPHANUMERIC);
+    let uri = format!("/$/graphrag/org/community?iri={iri}");
+    let (_, one) = call(&f.app, "GET", &uri, None).await;
+    let member = one["members"][0]["iri"].clone();
+    assert!(member.is_string(), "{one}");
+    let nodes = json!({ "nodes": [member], "level": 0 });
+
+    for (method, uri, body) in [
+        ("GET", "/$/graphrag/org", None),
+        ("GET", "/$/graphrag/org/communities", None),
+        ("GET", uri.as_str(), None),
+        ("POST", "/$/graphrag/org/memberships", Some(nodes)),
+        ("GET", "/$/memory/org/inbox", None),
+    ] {
+        // the inbox also counts what is not about reports
+        let part = |(s, v): (StatusCode, Value)| match uri.ends_with("inbox") {
+            true => (s, v["communities"].clone()),
+            false => (s, v),
+        };
+        let before = part(call(&f.app, method, uri, body.clone()).await);
+        assert_eq!(before.0, StatusCode::OK, "{uri}: {}", before.1);
+        write_at(&ds, ReadPoint::Checked, &mix);
+        let during = part(call(&f.app, method, uri, body.clone()).await);
+        assert!(
+            super::READ_HOOKS
+                .lock()
+                .iter()
+                .all(|h| h.0 != ds.store.dataset_id())
+        );
+        assert_eq!(during, before, "{uri}");
+        // the graph is mixed now, and the next request sees it
+        assert_eq!(communities(&f.app, "").await["available"], false, "{uri}");
+        let after = part(call(&f.app, method, uri, body).await);
+        assert_ne!(after, before, "{uri}");
+        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+    }
+}
+
+/// A direct write that mixes the graph after a review looked at its owner, also right
+/// before the review is written, refuses the review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_is_written_only_to_the_reports_of_its_configuration() {
+    use super::ReadPoint;
+    const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    let (f, mix) = two_histories().await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let write = |text: &str| {
+        sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+    };
+    write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    let rep = communities(&f.app, "").await["communities"][0]["report"]["iri"].clone();
+    assert!(rep.is_string());
+    for point in [ReadPoint::Publish, ReadPoint::Checked] {
+        let mut expected = triples(&f, EXTERNAL);
+        expected.extend(triples(&f, "urn:x-sparkles:graphrag:reports"));
+        expected.sort();
+        expected.dedup();
+        write_at(&ds, point, &mix);
+        let review = json!({ "report": rep, "status": "rejected" });
+        let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{point:?}: {b}");
+        assert_eq!(triples(&f, EXTERNAL), expected, "{point:?}");
+        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+    }
+    let review = json!({ "report": rep, "status": "rejected" });
+    let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// The memory brief, `recall` and `community_reports` look at the owner in the state they
+/// read, a snapshot or an evidence view, and not in the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_checks_the_owner_in_its_own_state() {
+    use super::super::communities::{brief_reports, seed_communities};
+    use crate::mcp::memory::Reader;
+    let (f, mix) = two_histories().await;
+    tokio::task::spawn_blocking(move || {
+        let ds = f.st.datasets().get("org").cloned().unwrap();
+        let server = crate::mcp::McpServer::new(f.st.clone(), Default::default());
+        let write = |text: &str| {
+            sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let prep = sparkles::access::Preparation::new(
+            sparkles::task::Control {
+                deadline: Some(deadline),
+                ..sparkles::task::Control::none()
+            },
+            64 << 20,
+        )
+        .unwrap();
+        // an evidence view covers the commits after this one
+        ds.dataset
+            .store()
+            .activate_memory_configuration_history(&prep)
+            .unwrap();
+        let readers = || {
+            let view = ds
+                .dataset
+                .store()
+                .evidence_view(&sparkles::history::At::Head, &prep)
+                .unwrap();
+            let opts = sparkles::sparql::QueryOptions::default();
+            (
+                Reader::from_snapshot(ds.store.snapshot(), opts.clone(), deadline, false),
+                Reader::from_evidence(view, ds.dataset.clone(), opts, deadline, false),
+            )
+        };
+        let seeds = [(0, "http://ex/x1".to_string())];
+        let check = |(snap, evidence): &(Reader, Reader), own: bool, what: &str| {
+            let brief = brief_reports(&server, &ds, snap, false).unwrap();
+            assert_eq!(!brief.is_empty(), own, "{what}");
+            for (kind, r) in [("snapshot", snap), ("evidence", evidence)] {
+                let c = seed_communities(&server, &ds, r, &seeds, None, None).unwrap();
+                let expected = (!own).then_some("off");
+                assert_eq!(c.unavailable, expected, "{what}, {kind}");
+                assert_eq!(!c.reports.is_empty(), own, "{what}, {kind}");
+            }
+        };
+        write(&format!(
+            "COPY <{EXTERNAL}> TO <urn:x-sparkles:graphrag:kept>"
+        ));
+        let clean = readers();
+        check(&clean, true, "clean");
+        write(&mix);
+        let mixed = readers();
+        check(&mixed, false, "mixed");
+        check(&clean, true, "clean, read after the mix");
+        write(&format!(
+            "COPY <urn:x-sparkles:graphrag:kept> TO <{EXTERNAL}>"
+        ));
+        check(&mixed, false, "mixed, read after the repair");
+        check(&readers(), true, "repaired");
+    })
+    .await
+    .unwrap();
+}
+
+/// A settings request that ends the automatic refresh waits while a refresh admitted
+/// under the automatic settings is being listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_request_waits_for_an_admitted_refresh() {
+    use super::super::build::{self as builds, BuildHookPoint, Mode, set_build_hook};
+    use crate::settings::{GRAPHRAG, http::Op};
+    use std::sync::mpsc;
+    let f = fixture(4);
+    f.allow_rows().await;
+    let mut auto = two(json!({}), json!({}));
+    auto["configurations"]["external"]["refresh"] = json!({ "mode": "auto" });
+    let (s, b) = put(&f.app, auto.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mut manual = auto;
+    manual["configurations"]["external"]["refresh"]["mode"] = json!("manual");
+    let st = f.st.clone();
+    let id = tokio::task::spawn_blocking(move || {
+        let ds = st.datasets().get("org").cloned().unwrap();
+        let settings = crate::graphrag::configurations::selected(&st, &ds);
+        let (tx, rx) = mpsc::channel();
+        let rx = std::rc::Rc::new(rx);
+        let answer = rx.clone();
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, st2, ds2) = (reached.clone(), st.clone(), ds.clone());
+        let hook = set_build_hook(move |point, _| {
+            if point != BuildHookPoint::SpawnPublish || seen.replace(true) {
+                return;
+            }
+            let (st3, ds3, manual, tx) = (st2.clone(), ds2.clone(), manual.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let put = Op::Put(manual);
+                let r = crate::settings::http::apply(
+                    &st3, &ds3, &GRAPHRAG, put, None, None, None, "test",
+                );
+                tx.send(r.map(|_| ()).map_err(|e| (e.0, e.1))).unwrap();
+            });
+            let early = rx.recv_timeout(Duration::from_millis(500));
+            assert!(
+                early.is_err(),
+                "the settings changed between the check and the listed task: {early:?}"
+            );
+        });
+        let why = Some("a test".to_string());
+        let task = builds::spawn(&st, ds.clone(), settings, Mode::Refresh, true, why).unwrap();
+        assert!(reached.get());
+        drop(hook);
+        answer
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .expect("the settings are written after the task is listed");
+        let now = crate::graphrag::configurations::selected(&st, &ds);
+        assert_eq!(
+            now.refresh.mode,
+            crate::graphrag::settings::RefreshMode::Manual
+        );
+        task.id
+    })
+    .await
+    .unwrap();
+    finished(&f.app, &id).await;
 }

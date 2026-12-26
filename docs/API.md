@@ -19372,9 +19372,13 @@ without the `id` and two entries that exchange their graphs. When the settings f
 restored file does the same, the entry reads as disabled, its reports are unavailable, and
 `build` and `refresh` answer the same `409`. The status names the owner to a dataset admin.
 `DROP GRAPH` by a writer without graph or triple restrictions discards the reports and
-frees the graph. Settings that cannot be read, and named configurations that do not
-validate, make all reports of the dataset unavailable, and `build` and `refresh` answer
-`400` with `invalid-settings`.
+frees the graph. A request reads reports from the state in which it checked their owner,
+and a review is refused when a direct write mixed the graph before the review is written.
+
+Settings that cannot be read, and named configurations that do not validate, make all
+reports of the dataset unavailable. An empty `configurations` object is such a named form.
+`build` and `refresh` then answer `400` with `invalid-settings` for every `config`, and so
+does the status to an admin whose `config` names something other than `default`.
 
 A `refresh` keeps the reports whose facts did not change, except those whose text is in
 another language than `language`, which it writes again as `unreviewed`. A change of

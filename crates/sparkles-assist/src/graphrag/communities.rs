@@ -212,6 +212,32 @@ pub fn run_community_reports(
     CommunityTools(&tools).community_reports(args)
 }
 
+/// The default report configuration, with the owner of its reports graph as the state that
+/// `r` reads has it. The reports come from the same state.
+fn selected_for(
+    st: &crate::state::AppState,
+    ds: &crate::state::Dataset,
+    r: &Reader,
+) -> Result<crate::graphrag::settings::GraphragSettings, Error> {
+    use crate::graphrag::configurations::{selected_at, selected_from};
+    if let ReaderSource::Snapshot(snap) = r.source() {
+        return Ok(selected_at(st, ds, snap));
+    }
+    // who owns the graph does not depend on what the caller may see
+    let mut opts = r.timed()?;
+    opts.graphs = None;
+    Ok(selected_from(st, ds, |q| {
+        Ok(r.execute(q, opts)?
+            .rows()?
+            .iter()
+            .map(|row| match row.values().first() {
+                Some(Some(Term::Literal(l))) => l.value().to_string(),
+                _ => "unknown".into(),
+            })
+            .collect())
+    }))
+}
+
 /// Hook implementation for `sparkles_mcp::AssistHooks::brief_reports`.
 pub fn brief_reports(
     server: &McpServer,
@@ -219,7 +245,7 @@ pub fn brief_reports(
     r: &Reader,
     reviewed_only: bool,
 ) -> Result<Vec<CommunityReportSummary>, Error> {
-    let settings = crate::graphrag::configurations::selected(&server.state, ds);
+    let settings = selected_for(&server.state, ds, r)?;
     if !settings.enabled {
         return Ok(Vec::new());
     }
@@ -259,7 +285,7 @@ pub fn seed_communities(
     level: Option<u32>,
     review_policy_iri: Option<&str>,
 ) -> Result<SeedCommunities, Error> {
-    let settings = crate::graphrag::configurations::selected(&server.state, ds);
+    let settings = selected_for(&server.state, ds, r)?;
     if !settings.enabled {
         return Ok(SeedCommunities {
             unavailable: Some("off"),
@@ -740,7 +766,7 @@ impl CommunityTools<'_> {
             review_policy_name,
         } = params;
         let eng = |e| ctx.engine(e);
-        let settings = crate::graphrag::configurations::selected(&self.server.state, ds);
+        let settings = selected_for(&self.server.state, ds, r).map_err(eng)?;
         if !settings.enabled {
             return Ok(Selection::Unavailable(
                 "off",

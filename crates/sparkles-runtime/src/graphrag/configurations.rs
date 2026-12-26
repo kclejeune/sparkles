@@ -181,12 +181,11 @@ fn is_set(v: Option<&Value>) -> bool {
     v.is_some_and(|v| !v.is_null())
 }
 
-/// Whether a value of the kind is in the named form.
+/// Whether a value of the kind is in the named form. An empty `configurations` is too: it
+/// names no configuration and does not validate, and reading it as the single form would
+/// show the reports of the built-in one.
 pub fn is_named_form(v: &Value) -> bool {
-    NAMED_MEMBERS.iter().any(|m| match v.get(m) {
-        Some(Value::Object(o)) => !o.is_empty(),
-        other => is_set(other),
-    })
+    NAMED_MEMBERS.iter().any(|m| is_set(v.get(m)))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -296,6 +295,11 @@ impl Document {
                 }))
             }
         }
+    }
+
+    /// Why the settings cannot be used, when they cannot.
+    pub fn invalid(&self) -> Option<&str> {
+        self.invalid.as_deref()
     }
 
     /// Whether the settings are in the named form.
@@ -579,11 +583,21 @@ fn owners_of(snap: &Snapshot) -> sparkles::Result<Arc<Owners>> {
 /// configuration's, whether or not the graph also holds reports of `s`. A graph that cannot
 /// be read counts as another one's.
 pub fn graph_conflict(snap: &Snapshot, s: &GraphragSettings) -> Option<String> {
+    let g = snap.lookup_iri(&s.reports_graph)?;
+    match owners_of(snap) {
+        Ok(o) => conflict_of(s, Ok(o.get(&g)?)),
+        Err(e) => conflict_of(s, Err(e)),
+    }
+}
+
+/// [`graph_conflict`] from the owners that the reports graph of `s` shows.
+fn conflict_of(
+    s: &GraphragSettings,
+    owners: sparkles::Result<&BTreeSet<String>>,
+) -> Option<String> {
     let (id, graph) = (s.identity.id, &s.reports_graph);
-    let g = snap.lookup_iri(graph)?;
-    let held = match owners_of(snap) {
+    let held = match owners {
         Ok(o) => o
-            .get(&g)?
             .iter()
             .find(|o| Uuid::parse_str(o).ok() != Some(id))
             .map(|o| format!("holds the reports of the configuration with id {o}"))?,
@@ -622,8 +636,20 @@ impl Document {
 /// configuration's reports. A configuration whose reports graph holds another one's reports
 /// reads as disabled too, however the settings came to name that graph.
 pub fn document(st: &AppState, ds: &Dataset) -> Document {
+    document_at(st, ds, &ds.store.snapshot())
+}
+
+/// [`document`] with the owners of the reports graphs as `snap` has them. Whoever reads
+/// reports reads them from the same snapshot, since a commit between the two could mix
+/// another configuration's reports into the graph.
+pub fn document_at(st: &AppState, ds: &Dataset, snap: &Snapshot) -> Document {
+    live(st, ds).with_conflicts(snap)
+}
+
+/// The dataset's configurations before the owners of their graphs are looked at.
+fn live(st: &AppState, ds: &Dataset) -> Document {
     match usable(st, ds) {
-        Ok(d) => d.with_conflicts(&ds.store.snapshot()),
+        Ok(d) => d,
         Err(e) => {
             tracing::warn!(target: "sparkles::graphrag", dataset = %ds.name, "GraphRAG is off: {e}");
             Document::unavailable(e)
@@ -647,7 +673,42 @@ fn usable(st: &AppState, ds: &Dataset) -> Result<Document, String> {
 
 /// The settings of the dataset's default configuration.
 pub fn selected(st: &AppState, ds: &Dataset) -> GraphragSettings {
-    document(st, ds).select(None).unwrap_or_default()
+    selected_at(st, ds, &ds.store.snapshot())
+}
+
+/// [`selected`] for a reader of `snap`, as [`document_at`] is of [`document`].
+pub fn selected_at(st: &AppState, ds: &Dataset, snap: &Snapshot) -> GraphragSettings {
+    document_at(st, ds, snap).select(None).unwrap_or_default()
+}
+
+/// [`selected`] for a reader that holds no snapshot, such as one of an evidence view.
+/// `rows` answers a query of one variable over everything that reader's state holds.
+pub fn selected_from(
+    st: &AppState,
+    ds: &Dataset,
+    rows: impl FnOnce(&str) -> sparkles::Result<Vec<String>>,
+) -> GraphragSettings {
+    let mut s = live(st, ds).select(None).unwrap_or_default();
+    if s.identity.graph_conflict.is_none() {
+        let q = format!(
+            "SELECT DISTINCT ?o WHERE {{ GRAPH <{graph}> {{ {{ ?x <{owner}> ?o }} UNION {{ ?x <{d}>|<{status}>|<{level}> ?v FILTER NOT EXISTS {{ ?x <{owner}> ?any }} BIND(\"{default}\" AS ?o) }} }} }}",
+            graph = s.reports_graph,
+            owner = owner_predicate(),
+            d = gr("disclosure"),
+            status = gr("status"),
+            level = gr("level"),
+            default = default_id(),
+        );
+        let owners = rows(&q).map(BTreeSet::from_iter);
+        s.identity.graph_conflict = conflict_of(
+            &s,
+            owners
+                .as_ref()
+                .map_err(|e| sparkles::Error::invalid(e.to_string())),
+        );
+        s.enabled &= s.identity.graph_conflict.is_none();
+    }
+    s
 }
 
 #[cfg(test)]
@@ -735,6 +796,28 @@ mod tests {
         let edited = parse(v).unwrap().by_id(old.identity.id).unwrap();
         assert_ne!(edited.identity.revision, old.identity.revision);
         assert_ne!(edited, old);
+    }
+
+    #[test]
+    fn an_empty_named_form_is_refused() {
+        for v in [
+            json!({ "configurations": {} }),
+            json!({ "configurations": {}, "enabled": true, "principal": "p" }),
+            json!({ "defaultConfiguration": {} }),
+        ] {
+            assert!(is_named_form(&v), "{v}");
+            assert!(parse(v).is_err());
+        }
+        assert!(!is_named_form(&json!({ "configurations": null })));
+        let layer = json!({ "configurations": {} });
+        let r = resolve(
+            &GRAPHRAG,
+            &Declared::default(),
+            "org",
+            layer,
+            Providers::Unchecked,
+        );
+        assert!(r.status.is_err());
     }
 
     #[test]

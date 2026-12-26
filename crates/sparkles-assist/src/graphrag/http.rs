@@ -37,6 +37,7 @@ use oxrdf::Term;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sparkles::sparql::{self, QueryOptions};
+use sparkles::store::Snapshot;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -71,10 +72,21 @@ struct Selector {
     config: Option<String>,
 }
 
-/// The configuration an administrator names.
+/// The configuration an administrator names. Settings that cannot be used say nothing of
+/// which names exist, so they are the answer for every name.
 fn chosen(st: &AppState, ds: &Dataset, q: &Selector) -> ApiResult<GraphragSettings> {
-    configurations::document(st, ds)
-        .select(q.config.as_deref())
+    named(&configurations::document(st, ds), q)
+}
+
+fn named(doc: &Document, q: &Selector) -> ApiResult<GraphragSettings> {
+    if let Some(why) = doc.invalid() {
+        return Err(err_code(
+            StatusCode::BAD_REQUEST,
+            configurations::INVALID_SETTINGS,
+            why,
+        ));
+    }
+    doc.select(q.config.as_deref())
         .ok_or_else(unknown_configuration)
 }
 
@@ -94,18 +106,60 @@ fn not_enabled() -> crate::http::ApiError {
     )
 }
 
-/// The configuration a reader names, when its reports graph is proven for them. A name
-/// that no configuration has and one of a hidden configuration give the same `None`.
-fn readable(st: &AppState, ds: &Dataset, p: &Principal, q: &Selector) -> Option<GraphragSettings> {
-    configurations::document(st, ds)
+/// The configuration a reader names, when its reports graph is proven for them in `snap`,
+/// which the caller then reads the reports from. A name that no configuration has and one
+/// of a hidden configuration give the same `None`.
+fn readable(
+    st: &AppState,
+    ds: &Dataset,
+    snap: &Arc<Snapshot>,
+    p: &Principal,
+    q: &Selector,
+) -> Option<GraphragSettings> {
+    let found = configurations::document_at(st, ds, snap)
         .select(q.config.as_deref())
-        .filter(|s| has_reports(ds, p, s))
+        .filter(|s| has_reports(snap, ds, p, s));
+    #[cfg(test)]
+    fire_read_hook(ds, ReadPoint::Checked);
+    found
 }
 
-/// Whether the caller may read the reports of `s`: its graph holds them and no other
-/// configuration's, and is proven for the caller.
-fn has_reports(ds: &Dataset, p: &Principal, s: &GraphragSettings) -> bool {
-    s.identity.graph_conflict.is_none() && proven(ds, p, &s.reports_graph)
+/// Whether the caller may read the reports of `s`, whose owners were looked up in `snap`:
+/// its graph holds them and no other configuration's, and is proven for the caller.
+fn has_reports(snap: &Arc<Snapshot>, ds: &Dataset, p: &Principal, s: &GraphragSettings) -> bool {
+    s.identity.graph_conflict.is_none() && proven(snap, ds, p, &s.reports_graph)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadPoint {
+    /// the owner of the reports graph was checked, and nothing was read yet
+    Checked,
+    /// a review is about to be written
+    Publish,
+}
+
+/// What a test runs once at a point of a request about one dataset. A request reads on a
+/// thread of its own, so the dataset names it.
+#[cfg(test)]
+type ReadHook = (uuid::Uuid, ReadPoint, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static READ_HOOKS: parking_lot::Mutex<Vec<ReadHook>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn fire_read_hook(ds: &Dataset, point: ReadPoint) {
+    let id = ds.store.dataset_id();
+    let hook = {
+        let mut hooks = READ_HOOKS.lock();
+        hooks
+            .iter()
+            .position(|(d, p, _)| *d == id && *p == point)
+            .map(|i| hooks.remove(i).2)
+    };
+    if let Some(f) = hook {
+        f();
+    }
 }
 
 /// Add the configuration `s` to an answer about its reports, in the named form or when
@@ -149,8 +203,8 @@ fn ledger_of(
     })
 }
 
-/// Whether footprint `fp` covers `graph` in the head snapshot.
-fn footprint_present(ds: &Dataset, fp: &str, graph: &str) -> bool {
+/// Whether footprint `fp` covers `graph` in `snap`.
+fn footprint_present(snap: &Arc<Snapshot>, fp: &str, graph: &str) -> bool {
     let (Ok(f), Ok(g)) = (oxrdf::NamedNode::new(fp), oxrdf::NamedNode::new(graph)) else {
         return false;
     };
@@ -159,7 +213,7 @@ fn footprint_present(ds: &Dataset, fp: &str, graph: &str) -> bool {
         super::guard::DISCLOSURE_GRAPH,
         gr("covers"),
     );
-    rows(ds, &QueryOptions::default(), &q).is_ok_and(|r| !r.is_empty())
+    rows(snap, &QueryOptions::default(), &q).is_ok_and(|r| !r.is_empty())
 }
 
 /// The caller's query options on `ds`, under the server's query timeout and budgets.
@@ -167,16 +221,16 @@ fn caller_options(st: &AppState, ds: &Dataset, p: &Principal) -> QueryOptions {
     crate::http::caller::CallerContext::for_caller(st, ds, p).read_options()
 }
 
-/// Whether the caller may read the reports graph at the head commit (§6.3).
-fn proven(ds: &Dataset, p: &Principal, graph: &str) -> bool {
+/// Whether the caller may read the reports graph in `snap` (§6.3).
+fn proven(snap: &Arc<Snapshot>, ds: &Dataset, p: &Principal, graph: &str) -> bool {
     match p.view(&ds.name, Endpoint::Query) {
         None => true,
-        Some(v) => v.bound(&ds.store.snapshot()).read.allows_iri(graph),
+        Some(v) => v.bound(snap).read.allows_iri(graph),
     }
 }
 
-fn rows(ds: &Dataset, opts: &QueryOptions, q: &str) -> ApiResult<Vec<Vec<Option<Term>>>> {
-    sparql::query(ds.store.snapshot(), q, opts)
+fn rows(snap: &Arc<Snapshot>, opts: &QueryOptions, q: &str) -> ApiResult<Vec<Vec<Option<Term>>>> {
+    sparql::query(snap.clone(), q, opts)
         .and_then(|r| r.rows())
         // An application copy, as before the retained row owners.
         .map(|rows| rows.iter().map(|row| row.values().to_vec()).collect())
@@ -247,12 +301,11 @@ async fn start(
     let b: BuildBody = body(&b)?;
     let settings = chosen(&st, &ds, &q)?;
     if let Some(why) = &settings.identity.graph_conflict {
-        let (status, code) = if why.starts_with(configurations::REPORT_GRAPH_CONFLICT) {
-            (StatusCode::CONFLICT, configurations::REPORT_GRAPH_CONFLICT)
-        } else {
-            (StatusCode::BAD_REQUEST, configurations::INVALID_SETTINGS)
-        };
-        return Err(err_code(status, code, why.clone()));
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            configurations::REPORT_GRAPH_CONFLICT,
+            why.clone(),
+        ));
     }
     if !settings.enabled {
         return Err(not_enabled());
@@ -397,7 +450,11 @@ async fn post_migrate(
 }
 
 /// The reports of a graph by status, as the caller reads them.
-fn statuses(ds: &Dataset, opts: &QueryOptions, graph: &str) -> ApiResult<BTreeMap<String, u64>> {
+fn statuses(
+    snap: &Arc<Snapshot>,
+    opts: &QueryOptions,
+    graph: &str,
+) -> ApiResult<BTreeMap<String, u64>> {
     let q = format!(
         "SELECT ?s (COUNT(?r) AS ?n) WHERE {{ GRAPH <{graph}> {{ ?c <{}> ?r . ?r <{}> ?s }} }} GROUP BY ?s",
         gr("report"),
@@ -407,7 +464,7 @@ fn statuses(ds: &Dataset, opts: &QueryOptions, graph: &str) -> ApiResult<BTreeMa
         .iter()
         .map(|s| (s.as_str().to_string(), 0))
         .collect();
-    for r in rows(ds, opts, &q)? {
+    for r in rows(snap, opts, &q)? {
         if let (Some(s), Some(n)) = (lit(&r[0]), int(&r[1])) {
             out.insert(s, n);
         }
@@ -427,12 +484,15 @@ async fn get_status(
     let ds = dataset(&st, &name)?;
     let st2 = st.clone();
     let v = blocking(move || {
-        let doc = configurations::document(&st2, &ds);
+        let snap = ds.store.snapshot();
+        let doc = configurations::document_at(&st2, &ds, &snap);
         let admin = p.can(&ds.name, Level::Admin);
         let found = doc.select(q.config.as_deref());
         let visible = found
             .as_ref()
-            .is_some_and(|s| has_reports(&ds, &p, s));
+            .is_some_and(|s| has_reports(&snap, &ds, &p, s));
+        #[cfg(test)]
+        fire_read_hook(&ds, ReadPoint::Checked);
         // an answer that differed between a hidden configuration and none would tell a
         // reader that the hidden one exists
         if !visible && !admin && (doc.is_named() || q.config.is_some()) {
@@ -445,11 +505,15 @@ async fn get_status(
                 "reason": UNAVAILABLE,
             });
             if doc.is_named() {
-                out["configurations"] = listed(&doc, &ds, &p, admin);
+                out["configurations"] = listed(&doc, &snap, &ds, &p, admin);
             }
             return Ok(out);
         }
-        let s = found.ok_or_else(unknown_configuration)?;
+        // an unknown name under settings that cannot be used is their error
+        let s = match found {
+            Some(s) => s,
+            None => named(&doc, &q)?,
+        };
         let graph = s.reports_graph.clone();
         let mut out = json!({
             "dataset": ds.name,
@@ -459,7 +523,7 @@ async fn get_status(
         });
         name_configuration(&mut out, &s, &q);
         if doc.is_named() {
-            out["configurations"] = listed(&doc, &ds, &p, admin);
+            out["configurations"] = listed(&doc, &snap, &ds, &p, admin);
         }
         if !visible {
             out["available"] = false.into();
@@ -472,14 +536,14 @@ async fn get_status(
         }
         out["available"] = true.into();
         let opts = caller_options(&st, &ds, &p);
-        out["reports"] = json!(statuses(&ds, &opts, &graph)?);
+        out["reports"] = json!(statuses(&snap, &opts, &graph)?);
         let q = format!(
             "SELECT ?l (COUNT(?c) AS ?n) WHERE {{ GRAPH <{graph}> {{ ?c a <{}> ; <{}> ?l }} }} GROUP BY ?l ORDER BY ?l",
             gr("Community"),
             gr("level")
         );
         let mut levels = Vec::new();
-        for r in rows(&ds, &opts, &q)? {
+        for r in rows(&snap, &opts, &q)? {
             if let (Some(l), Some(n)) = (int(&r[0]), int(&r[1])) {
                 levels.push(json!({ "level": l, "communities": n }));
             }
@@ -498,7 +562,7 @@ async fn get_status(
         let restricted = p.view(&ds.name, Endpoint::Query).is_some();
         if let Some(b) = state.and_then(|s| s.last_build)
             && b.reports_graph == graph
-            && (!restricted || footprint_present(&ds, &b.footprint, &graph))
+            && (!restricted || footprint_present(&snap, &b.footprint, &graph))
         {
             out["lastBuild"] = json!({
                 "sourceCommit": b.source_commit,
@@ -546,11 +610,11 @@ async fn get_status(
 
 /// The configurations a caller may know of: every one for an administrator, and for
 /// another reader those whose reports are proven for them.
-fn listed(doc: &Document, ds: &Dataset, p: &Principal, admin: bool) -> Value {
+fn listed(doc: &Document, snap: &Arc<Snapshot>, ds: &Dataset, p: &Principal, admin: bool) -> Value {
     doc.all()
         .iter()
         .filter_map(|s| {
-            let available = has_reports(ds, p, s);
+            let available = has_reports(snap, ds, p, s);
             (admin || available).then(|| {
                 let mut v = s.identity.json();
                 v["enabled"] = s.enabled.into();
@@ -571,7 +635,8 @@ async fn get_communities(
     let ds = dataset(&st, &name)?;
     let st2 = st.clone();
     let v = blocking(move || {
-        let Some(s) = readable(&st2, &ds, &p, &config) else {
+        let snap = ds.store.snapshot();
+        let Some(s) = readable(&st2, &ds, &snap, &p, &config) else {
             return Ok(json!({ "available": false, "communities": [] }));
         };
         let graph = &s.reports_graph;
@@ -587,7 +652,7 @@ async fn get_communities(
             status = gr("status"),
             rating = gr("rating"),
         );
-        let list: Vec<Value> = rows(&ds, &opts, &q)?
+        let list: Vec<Value> = rows(&snap, &opts, &q)?
             .into_iter()
             .map(|r| {
                 json!({
@@ -633,11 +698,12 @@ async fn get_community(
     let v = blocking(move || {
         let none = || err(StatusCode::NOT_FOUND, "no such community");
         let config = Selector { config: q.config };
-        let s = readable(&st2, &ds, &p, &config).ok_or_else(none)?;
+        let snap = ds.store.snapshot();
+        let s = readable(&st2, &ds, &snap, &p, &config).ok_or_else(none)?;
         let graph = &s.reports_graph;
         let opts = caller_options(&st, &ds, &p);
         let head = rows(
-            &ds,
+            &snap,
             &opts,
             &format!(
                 "SELECT ?l ?parent ?n ?f ?r WHERE {{ GRAPH <{graph}> {{ {c} a <{}> ; <{}> ?l ; <{}> ?n ; <{}> ?f . OPTIONAL {{ {c} <{}> ?parent }} OPTIONAL {{ {c} <{}> ?r }} }} }}",
@@ -660,7 +726,7 @@ async fn get_community(
             "factCount": int(&h[3]),
         });
         let members: Vec<Value> = rows(
-            &ds,
+            &snap,
             &opts,
             &format!(
                 "SELECT ?m (SAMPLE(?label) AS ?l) WHERE {{ GRAPH <{graph}> {{ {c} <{}> ?m }} OPTIONAL {{ GRAPH ?g {{ ?m <{}> ?label }} }} }} GROUP BY ?m ORDER BY ?m LIMIT {MAX_MEMBERS}",
@@ -673,7 +739,7 @@ async fn get_community(
         .collect();
         out["members"] = members.into();
         let children: Vec<Value> = rows(
-            &ds,
+            &snap,
             &opts,
             &format!(
                 "SELECT ?k ?title WHERE {{ GRAPH <{graph}> {{ ?k <{}> {c} . OPTIONAL {{ ?k <{}> ?r . ?r <{}> ?title }} }} }} ORDER BY ?k",
@@ -687,7 +753,7 @@ async fn get_community(
         .collect();
         out["children"] = children.into();
         if let Some(rep) = iri(&h[4]) {
-            out["report"] = report_json(&ds, &opts, graph, &rep)?;
+            out["report"] = report_json(&snap, &opts, graph, &rep)?;
         }
         name_configuration(&mut out, &s, &config);
         Ok(out)
@@ -749,7 +815,8 @@ async fn post_memberships(
     }
     let st2 = st.clone();
     let v = blocking(move || {
-        let Some(s) = readable(&st2, &ds, &p, &config) else {
+        let snap = ds.store.snapshot();
+        let Some(s) = readable(&st2, &ds, &snap, &p, &config) else {
             return Ok(json!({ "available": false, "memberships": [], "communities": [] }));
         };
         let graph = &s.reports_graph;
@@ -767,7 +834,7 @@ async fn post_memberships(
                 member = gr("member"),
                 lvl = gr("level"),
             );
-            for r in rows(&ds, &opts, &q)? {
+            for r in rows(&snap, &opts, &q)? {
                 let (Some(m), Some(c)) = (iri(&r[0]), iri(&r[1])) else {
                     continue;
                 };
@@ -786,7 +853,7 @@ async fn post_memberships(
                 report = gr("report"),
                 label = store::RDFS_LABEL,
             );
-            for r in rows(&ds, &opts, &q)? {
+            for r in rows(&snap, &opts, &q)? {
                 list.push(json!({
                     "iri": iri(&r[0]),
                     "level": int(&r[1]),
@@ -809,9 +876,14 @@ async fn post_memberships(
 }
 
 /// A report with its findings, citations and provenance.
-fn report_json(ds: &Dataset, opts: &QueryOptions, graph: &str, rep: &str) -> ApiResult<Value> {
+fn report_json(
+    snap: &Arc<Snapshot>,
+    opts: &QueryOptions,
+    graph: &str,
+    rep: &str,
+) -> ApiResult<Value> {
     let r = rows(
-        ds,
+        snap,
         opts,
         &format!(
             "SELECT ?title ?summary ?status ?rating ?failure ?model ?in ?out ?at ?prev ?dc ?du ?commit ?policy ?version ?configuration WHERE {{ GRAPH <{graph}> {{ <{rep}> <{status}> ?status . OPTIONAL {{ <{rep}> <{policy}> ?policy ; <{version}> ?version ; <{configuration}> ?configuration }} OPTIONAL {{ <{rep}> <{label}> ?title }} OPTIONAL {{ <{rep}> <{summary}> ?summary }} OPTIONAL {{ <{rep}> <{rating}> ?rating }} OPTIONAL {{ <{rep}> <{failure}> ?failure }} OPTIONAL {{ <{rep}> <{prov}wasGeneratedBy> ?a . ?a <{spk}model> ?model ; <{spk}inputTokens> ?in ; <{spk}outputTokens> ?out ; <{prov}startedAtTime> ?at }} OPTIONAL {{ <{rep}> <{prov}wasRevisionOf> ?prev }} OPTIONAL {{ <{rep}> <{dc}> ?dc }} OPTIONAL {{ <{rep}> <{du}> ?du }} OPTIONAL {{ <{rep}> <{sc}> ?commit }} }} }}",
@@ -865,7 +937,7 @@ fn report_json(ds: &Dataset, opts: &QueryOptions, graph: &str, rep: &str) -> Api
     }
     let mut findings: BTreeMap<u64, Value> = BTreeMap::new();
     for f in rows(
-        ds,
+        snap,
         opts,
         &format!(
             "SELECT ?n ?text ?p ?o WHERE {{ GRAPH <{graph}> {{ <{rep}> <{}> ?f . ?f <{}> ?n ; <{}> ?text . OPTIONAL {{ ?f ?p ?o FILTER(?p IN (<{}>, <{}>, <{}>, <{}>, <{}>)) }} }} }}",
@@ -980,8 +1052,7 @@ async fn post_review(
     let st2 = st.clone();
     let v = blocking(move || {
         let none = || err(StatusCode::NOT_FOUND, "no such report");
-        let s = readable(&st2, &ds, &p, &config).ok_or_else(none)?;
-        let graph = s.reports_graph.clone();
+        readable(&st2, &ds, &ds.store.snapshot(), &p, &config).ok_or_else(none)?;
         // only an unrestricted writer writes a guarded graph (§6.2): a restricted one
         // could otherwise write past its grants, or copy a report it sees only in part
         // a read-only grant on the update endpoint also has no restrictions, so the
@@ -996,13 +1067,20 @@ async fn post_review(
             ));
         }
         // reviews and builds of the dataset commit one at a time, and the report is read
-        // under the same lock
+        // under the same lock. The settings stay as they are read here until the commit.
         let lock = crate::graphrag::runtime(&st2).lock(&ds.name);
         let _held = lock.lock();
+        let settings_lock = st2
+            .settings
+            .write_lock(&ds.name, &crate::settings::GRAPHRAG);
+        let _settings = settings_lock.lock();
+        let snap = ds.store.snapshot();
+        let s = readable(&st2, &ds, &snap, &p, &config).ok_or_else(none)?;
+        let graph = s.reports_graph.clone();
         // the report as the caller reads it, and its community
         let opts = caller_options(&st, &ds, &p);
         let found = rows(
-            &ds,
+            &snap,
             &opts,
             &format!(
                 "SELECT ?c ?lang WHERE {{ GRAPH <{graph}> {{ ?c <{}> {rep} . OPTIONAL {{ {rep} <{}> ?summary BIND(LANG(?summary) AS ?lang) }} }} }}",
@@ -1016,7 +1094,7 @@ async fn post_review(
         let community = iri(&f[0]).ok_or_else(none)?;
         let text = if edit {
             let lang = lit(&f[1]).filter(|l| !l.is_empty()).unwrap_or(s.language.clone());
-            revision_text(&ds, &opts, &graph, rep.as_str(), &community, &lang, b.title.as_deref(), b.summary.as_deref())?
+            revision_text(&snap, &opts, &graph, rep.as_str(), &community, &lang, b.title.as_deref(), b.summary.as_deref())?
         } else {
             format!(
                 "DELETE {{ GRAPH <{graph}> {{ {rep} <{status}> ?s }} }} INSERT {{ GRAPH <{graph}> {{ {rep} <{status}> \"{new}\" }} }} WHERE {{ GRAPH <{graph}> {{ {rep} <{status}> ?s }} }}",
@@ -1024,26 +1102,45 @@ async fn post_review(
                 new = status.as_str(),
             )
         };
+        // a direct write takes neither lock, so the owner is checked again under the
+        // writer lock, on the state the review is written to
+        let owned = s.clone();
+        let owner_check = sparkles::guard::Precondition::new(move |head| {
+            match configurations::graph_conflict(head, &owned) {
+                Some(why) => Err(sparkles::Error::PreconditionFailed(why)),
+                None => Ok(()),
+            }
+        });
+        #[cfg(test)]
+        fire_read_hook(&ds, ReadPoint::Publish);
         let o = QueryOptions {
             write: sparkles::guard::WriteOptions {
                 message: Some("GraphRAG review".into()),
                 author: author.clone(),
+                precondition: Some(owner_check),
                 ..Default::default()
             },
             ..ds.dataset.query_options()
         };
         let stats =
             sparkles::sparql::update::update_as(&ds.store, &text, &o, sparkles::commit::CommitKind::Graphrag)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let counts = statuses(&ds, &QueryOptions::default(), &graph)?;
-        crate::graphrag::runtime(&st2)
-            .update_if_live(&st2, &ds.name, super::runtime::owner_id(&ds), |f| {
-                let reports = Status::ALL
-                    .iter()
-                    .map(|s| (s.as_str(), counts.get(s.as_str()).copied().unwrap_or(0)))
-                    .collect();
-                f.set(s.identity.id, reports, None);
-            });
+                .map_err(|e| match e {
+                    // as a request that came after the write finds it
+                    sparkles::Error::PreconditionFailed(_) => none(),
+                    e => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                })?;
+        let after = ds.store.snapshot();
+        if configurations::graph_conflict(&after, &s).is_none() {
+            let counts = statuses(&after, &QueryOptions::default(), &graph)?;
+            crate::graphrag::runtime(&st2)
+                .update_if_live(&st2, &ds.name, super::runtime::owner_id(&ds), |f| {
+                    let reports = Status::ALL
+                        .iter()
+                        .map(|s| (s.as_str(), counts.get(s.as_str()).copied().unwrap_or(0)))
+                        .collect();
+                    f.set(s.identity.id, reports, None);
+                });
+        }
         let mut out = json!({
             "report": b.report,
             "status": status.as_str(),
@@ -1063,7 +1160,7 @@ async fn post_review(
 /// report keeps its triples, and the community links to the new one.
 #[allow(clippy::too_many_arguments)]
 fn revision_text(
-    ds: &Dataset,
+    snap: &Arc<Snapshot>,
     opts: &QueryOptions,
     graph: &str,
     old: &str,
@@ -1084,7 +1181,7 @@ fn revision_text(
         }
     };
     let found = rows(
-        ds,
+        snap,
         opts,
         &format!(
             "SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o FILTER(?s = <{old}> || STRSTARTS(STR(?s), \"{old}#\")) }} }}"
@@ -1195,14 +1292,17 @@ const MAX_INBOX_REPORTS: usize = 50;
 /// `errors`. `None` when GraphRAG is off for the dataset. It reads the default report
 /// configuration.
 pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value> {
-    let s = configurations::selected(st, ds);
+    let snap = &ds.store.snapshot();
+    let s = configurations::selected_at(st, ds, snap);
+    #[cfg(test)]
+    fire_read_hook(ds, ReadPoint::Checked);
     // reports that cannot be read show no owner either, which disables their configuration
     let unreadable = s.identity.reports_unreadable;
     if !s.enabled && !unreadable {
         return None;
     }
     let admin = p.can(&ds.name, Level::Admin);
-    let proven = proven(ds, p, &s.reports_graph);
+    let proven = proven(snap, ds, p, &s.reports_graph);
     let mut out = json!({ "reportsGraph": "" });
     // a reader learns of a named configuration only from reports they may read
     if proven || admin || !s.identity.is_named() {
@@ -1238,7 +1338,7 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
         label = store::RDFS_LABEL,
         rating = gr("rating"),
     );
-    let read = rows(ds, &opts, &q).and_then(|r| Ok((r, statuses(ds, &opts, graph)?)));
+    let read = rows(snap, &opts, &q).and_then(|r| Ok((r, statuses(snap, &opts, graph)?)));
     let (found, counts) = match read {
         Ok(r) => r,
         Err(e) => {

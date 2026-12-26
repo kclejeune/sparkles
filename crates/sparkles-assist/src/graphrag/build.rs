@@ -3652,6 +3652,9 @@ pub fn spawn(
     if let Some(id) = st.active_task(TASK_KIND, &ds.name) {
         return Err(id);
     }
+    // no settings request comes between this look at the settings and the listed task
+    let settings_lock = st.settings.write_lock(&ds.name, &crate::settings::GRAPHRAG);
+    let _settings = settings_lock.lock();
     let live = configurations::document(st, &ds).by_id(settings.identity.id);
     if is_auto
         && !live.as_ref().is_some_and(|s| {

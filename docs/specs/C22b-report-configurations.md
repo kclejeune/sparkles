@@ -232,7 +232,9 @@ defines, and it reads as one configuration named `default`. The named form holds
 `configurations`, `defaultConfiguration` and the dataset's `budget`. A document that is
 ambiguous is refused when it is written, and one that became ambiguous through the
 settings file makes every configuration of the dataset unavailable, also under the name
-`default`. Two configurations with one reports graph are refused
+`default`. An empty `configurations` object is a named form without an entry and is refused
+the same way. A build or refresh reports unusable settings before it looks for the
+configuration that it was asked for. Two configurations with one reports graph are refused
 with `409 report-graph-conflict`, two with the same identity are refused, and a default
 that is missing or disabled is refused.
 
@@ -264,6 +266,13 @@ the other one's reports. A build holds the write lock of the settings from its l
 of them to its commit, so a settings request sees the reports of a first build or ends that
 build. The record is part of the data, so a copy of the reports carries
 it. Dropping the graph frees it.
+
+The owner of a reports graph is checked in the same snapshot that the reports are read
+from. This holds for the routes, the review inbox, the Explore overview, Ask,
+`community_reports`, `recall` and the memory brief, and a reader of an evidence view asks
+that view. A review holds the write lock of the settings and checks the owner once more
+under the writer lock of the store, on the state that it is written to. A direct write that
+mixes the graph right before it therefore refuses the review.
 
 A refresh writes a report again when the language of its text is not the configured one,
 because no fact shows that change. The levels, the resolution and the smallest community
@@ -306,7 +315,8 @@ division of the dataset's total. What the single form spent belongs to the confi
   configurations, so no fair scheduler is needed yet.
 - **Automatic refresh follows the default configuration only.** `refresh.mode: auto` on
   another configuration is refused. The task is admitted only while the configuration is
-  still the enabled default with `refresh.mode: auto`.
+  still the enabled default with `refresh.mode: auto`. The write lock of the settings is
+  held from that check until the task is listed.
 
 ### Remaining work
 
@@ -324,10 +334,12 @@ division of the dataset's total. What the single form spent belongs to the confi
 
 Tests with stub providers cover A1 to A5, and A10 for identities and review histories,
 including renames without an `id`, exchanged graphs, graphs with two histories, invalid
-settings and settings stored without a request.
+settings, an empty named form and settings stored without a request.
 Others cover a change of language, both orders of a migration and a build, a reassignment
 during the commit of a first build, settings that change right before an automatic refresh
-is admitted, and a command with `--config` against a server that ignores it.
+is admitted or while its task is listed, direct writes between the check of an owner and
+the read or review of its reports, and a command with `--config` against a server that
+ignores it.
 A6 and A7 rest on the guard of C22, whose tests run per reports graph. A8 is covered as
 the refusal of unknown versions and the single settings replacement, without a
 crash-injection test. The part of A9 about restores waits for the backup work above.

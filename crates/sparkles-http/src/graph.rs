@@ -86,13 +86,6 @@ pub(super) async fn groups(
     if req.reads_reports() {
         // the reports belong to main (spec C22 §6.5), and the settings name their graph
         req.check_branch(&ds.store.branch_name())?;
-        // the default report configuration (spec C22b)
-        let settings = sparkles_runtime::graphrag::configurations::selected(&st, &ds);
-        // a graph with another configuration's reports is not the default one's
-        req.default_reports_graph(match settings.identity.graph_conflict {
-            None => &settings.reports_graph,
-            Some(_) => sparkles_runtime::graphrag::configurations::NO_REPORTS_GRAPH,
-        });
     }
     let params = Params::from_query(&uri);
     let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
@@ -108,6 +101,16 @@ pub(super) async fn groups(
     blocking(move || {
         let started = Instant::now();
         let (snap, _) = super::history::snapshot_for(&ds, req.at.as_ref(), &opts)?;
+        if req.reads_reports() {
+            use sparkles_runtime::graphrag::configurations;
+            // the default report configuration (spec C22b), as the snapshot that is read
+            // has it: a graph with another configuration's reports is not the default one's
+            let settings = configurations::selected_at(&st, &ds, &snap);
+            req.default_reports_graph(match settings.identity.graph_conflict {
+                None => &settings.reports_graph,
+                Some(_) => configurations::NO_REPORTS_GRAPH,
+            });
+        }
         let ev_key = snap.evidence_visibility_key();
         let key = cache::Key {
             branch: ds.store.branch_id(),
