@@ -15151,7 +15151,7 @@ export interface components {
              * @enum {string}
              */
             state: "running" | "cancelling" | "ended";
-            /** @description The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it. */
+            /** @description The query's timeout. Absent when it has none. Over HTTP it counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it. Over Bolt it is the time left when the query opened, and it includes the pauses of the client. */
             timeoutMs?: number;
         };
         /** @description The next runs of a schedule. */
