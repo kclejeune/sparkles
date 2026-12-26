@@ -505,7 +505,10 @@ impl View {
         if read_only || !self.writes(&r.id) {
             return Vec::new();
         }
-        let mut out = vec!["edit", "delete", "add-version"];
+        let mut out = vec!["edit", "delete", "add-version", "schedule"];
+        if !r.restricted() || r.accepted() {
+            out.push("check");
+        }
         if r.versions.is_empty() {
             return out;
         }
@@ -517,8 +520,11 @@ impl View {
                 "accept-terms"
             });
         }
-        if r.input.kind != super::Kind::Dataset && (!r.restricted() || r.accepted()) {
-            out.push("load");
+        if !r.restricted() || r.accepted() {
+            out.push("fetch");
+            if r.input.kind != super::Kind::Dataset {
+                out.push("load");
+            }
         }
         out
     }

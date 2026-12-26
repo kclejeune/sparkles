@@ -1430,7 +1430,7 @@ pub fn owner_sight(
 
 /// The principal `owner` acts as now, `None` when it no longer exists or is not
 /// admitted, or when auth was turned on or off since the watch was made.
-fn owner_principal(st: &AppState, owner: &Owner) -> Option<crate::auth::Principal> {
+pub(crate) fn owner_principal(st: &AppState, owner: &Owner) -> Option<crate::auth::Principal> {
     let Some(_auth) = st.auth.as_ref() else {
         return (owner.kind == Kind::Local).then(crate::auth::Principal::local);
     };

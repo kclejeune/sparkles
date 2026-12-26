@@ -6,9 +6,11 @@
 use super::Pin;
 use crate::auth::{Level, Principal, ServerPerm};
 use crate::http::params::{Params, WriteDeadline};
-use crate::http::{ApiResult, err_code};
+use crate::http::{ApiResult, blocking, err_code};
 use crate::state::{AppState, Task, TaskFailure, TaskHandle, TaskStarter};
-use axum::http::StatusCode;
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -17,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const LOAD: &str = "source-load";
-const KINDS: [&str; 1] = [LOAD];
+pub const CHECK: &str = "source-check";
+pub const FETCH: &str = "source-fetch";
+const KINDS: [&str; 3] = [LOAD, CHECK, FETCH];
 /// The shortest time between two reports of received bytes.
 const EVERY: Duration = Duration::from_millis(200);
 
@@ -258,6 +262,46 @@ pub fn start<T: Serialize>(
             }
         }
     }))
+}
+
+/// Answer an operation on the resource `id`: its result, or the task that runs it with
+/// `async=true`. `admit` refuses what `p` may not start, before any request upstream.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn respond<T: Serialize + Send + 'static>(
+    st: Arc<AppState>,
+    p: Principal,
+    kind: &'static str,
+    id: String,
+    uri: &Uri,
+    headers: &HeaderMap,
+    admit: impl FnOnce(&Arc<AppState>, &Principal) -> ApiResult<()> + Send + 'static,
+    work: impl FnOnce(&Arc<AppState>, &Principal, &WriteOptions, &Progress) -> ApiResult<T>
+    + Send
+    + 'static,
+) -> ApiResult<Response> {
+    st.resources.grants.view(&p).changes(&id)?;
+    super::http::writable(&st)?;
+    let params = Params::from_query(uri);
+    let background = asked(&params)?;
+    let (deadline, cancel) = crate::http::body_write_options(&st, &params, headers, Some(&p))?;
+    if !background {
+        let _cancel = cancel;
+        let (opts, _) = deadline.start();
+        return blocking(move || {
+            admit(&st, &p)?;
+            Ok(Json(work(&st, &p, &opts, &Progress::default())?).into_response())
+        })
+        .await;
+    }
+    blocking(move || {
+        admit(&st, &p)?;
+        let (state, principal) = (st.clone(), p.clone());
+        let task = start(&st, &p, kind, "", [id], move |progress| {
+            work(&state, &principal, &progress.options(deadline), progress)
+        })?;
+        Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    })
+    .await
 }
 
 /// Whether `p` may follow and cancel `t`, or `None` for a task that is not of this module.

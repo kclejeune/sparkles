@@ -9262,7 +9262,7 @@ describes the format and recovery rules.
 
 #### Source tasks
 
-With `async=true`, a load, reload or bundle answers `202` with a task and runs in
+With `async=true`, a load, reload, bundle, check or fetch answers `202` with a task and runs in
 the background. The request first checks the grants, the plan and the terms, so a refusal is
 answered at once. The task's `phase` is `connecting`, `transferring`, `verifying`,
 `installing` or `publishing`. `detail.progress` names the `resource` and `version`, its
@@ -9272,9 +9272,71 @@ already held the file. At the end `detail.result` holds the body of the synchron
 or `detail.error` the error with its `status`.
 
 `DELETE /$/tasks/{id}` cancels the task until it publishes. A cancelled load leaves no commit
-and keeps the received prefix, so a retry resumes. The task is visible to the caller that
+and keeps the received prefix, so a retry resumes. A server that stops ends its source tasks,
+and the next server does not start them again. The task is visible to the caller that
 started it, as long as its grants show every resource of the task, and to server
 administrators. A caller without a name of its own cannot start one.
+
+#### Source checks
+
+`POST /$/resources/{id}/check` asks the origin whether the files of the current version
+changed. An HTTP check sends the last `ETag` and `Last-Modified` and stops after the headers,
+an S3 check compares the object metadata, and a file check compares the size and the
+modification time. A file whose validators changed is read into the source store, and only its
+SHA-256 digest decides what the check reports.
+
+| `result` | Meaning |
+|---|---|
+| `unchanged` | Upstream serves the current version, or the pending proposal. |
+| `known` | Upstream serves an earlier version of the catalog. |
+| `proposed` | A new digest arrived, and `proposal` holds a version for it. |
+| `promoted` | A schedule added the proposed version. |
+| `failed` | The origin failed. `message` in the schedule's `lastCheck` names the reason. |
+| `skipped` | The creator of the schedule may no longer change the resource. |
+
+`proposal.version` is the body that `POST /$/resources/{id}/versions` takes, so accepting a
+proposal is that request. The digest is whatever arrived, without a pin from upstream, and
+`proposal.hops` names each URL and redirect that led to it. The version string is the one of
+the registry entry when it is valid and new, and `auto-<date>-<first 8 digits of the digest>`
+otherwise. One digest has one proposal.
+
+`PUT /$/resources/{id}/schedule` replaces the schedule, and `GET` reads it with the last
+check, the proposal and the bytes that checks fetched on this UTC day.
+
+```json
+{"intervalSeconds": 86400,
+ "watch": {"url": "https://obofoundry.org/registry/ontologies.jsonld",
+           "kind": "obo-foundry", "entry": "go"},
+ "promote": false}
+```
+
+`watch` replaces the URLs of the current version. It names a file, or with `kind` a registry
+document in one of the formats of the harvest preview except `qleverfile`, whose `entry` names
+the files. An entry may name only public HTTP and HTTPS files. `intervalSeconds` is at least 900, and
+without it only requests check the source. Each due time is up to a tenth of the interval
+late, so that sources spread out. Scheduled checks appear in `lastCheck` and not among the
+tasks.
+
+A schedule acts for the account that wrote it. Each check needs the read-write grant that the
+account has then, and does nothing without it. An anonymous caller or a static token cannot set
+an interval. With `promote`, a scheduled check adds the version it finds. A file that was
+reached over plain HTTP at any hop stays a proposal with a `blocked` reason, unless
+`--source-insecure-promotion ID` exempts the resource.
+
+At most four checks run at once and one for each host. A failure pauses the schedule for 15
+minutes, doubling up to a day. An origin's `Retry-After`, up to a week, also makes requested checks
+answer `429 source-retry-later`. `--source-check-bytes` limits the completed files that
+checks fetch for one source in a UTC day to 32 GiB by default, and `429 source-check-budget`
+reports the limit.
+
+The state is the file `source-state.json` in the data directory. A server that cannot read it
+answers `503 source-state-unreadable`, runs no checks and leaves the file unchanged. It holds
+only upstream state and schedules, so stopping the server and moving the file away starts
+anew.
+
+`POST /$/resources/{id}/versions/{version}/fetch` reads and verifies every file of a pinned
+version without a load, so that a later load needs no request to the origin. Checks and
+fetches need a read-write grant and accepted terms.
 
 #### Storage accounting
 

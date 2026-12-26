@@ -21,6 +21,7 @@ pub mod license;
 pub mod load;
 pub mod manager;
 pub mod mint;
+pub mod monitor;
 pub mod rdf;
 pub mod recipe;
 pub mod report;
@@ -839,6 +840,7 @@ pub struct Resources {
     mem: Mutex<CatalogFile>,
     export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
     pub grants: grants::Store,
+    pub monitor: monitor::Store,
 }
 
 impl Resources {
@@ -863,6 +865,7 @@ impl Resources {
             mem: Mutex::new(CatalogFile::default()),
             export_cache: Mutex::new(None),
             grants: grants::Store::open(dir),
+            monitor: monitor::Store::open(dir),
         }
     }
 
@@ -1139,7 +1142,9 @@ impl Acting<'_> {
             }
             c.resources.retain(|r| r.id != id);
             Ok(())
-        })
+        })?;
+        self.store.monitor.forget(id);
+        Ok(())
     }
 
     /// Add a version to a resource.

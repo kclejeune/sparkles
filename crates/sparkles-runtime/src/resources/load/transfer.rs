@@ -31,7 +31,7 @@ enum Target {
 }
 
 /// Why an attempt ended before the last byte.
-enum Stop {
+pub(super) enum Stop {
     /// The origin serves the file but not its ranges.
     Unsupported,
     /// The origin now serves other bytes, so the prefix is worthless.
@@ -80,7 +80,7 @@ fn broken(e: sparkles::Error) -> Stop {
 }
 
 /// `429` and the transient `5xx` statuses, with the origin's `Retry-After`.
-fn transient(response: &Download) -> Option<Stop> {
+pub(super) fn transient(response: &Download) -> Option<Stop> {
     let status = response.status();
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504).then(|| {
         let after = response.header("retry-after").and_then(|value| {
@@ -96,11 +96,11 @@ fn transient(response: &Download) -> Option<Stop> {
     })
 }
 
-fn status_error(status: StatusCode) -> crate::http::ApiError {
+pub(super) fn status_error(status: StatusCode) -> crate::http::ApiError {
     fetch_error(format!("source returned HTTP {status}"))
 }
 
-fn check_encoding(encoded: bool) -> ApiResult<()> {
+pub(super) fn check_encoding(encoded: bool) -> ApiResult<()> {
     if encoded {
         return Err(fetch_error(
             "the source sent a Content-Encoding, which its pinned digest does not cover",
@@ -176,6 +176,35 @@ impl Remote {
                 Ok(Self::S3 { store, key })
             }
             _ => Err(forbidden("unsupported source transport")),
+        }
+    }
+
+    /// The redirects that the last answer went through, from the catalog URL on.
+    pub(super) fn hops(&self, url: &str) -> Vec<String> {
+        match self {
+            Self::Http(client) => client.hops(),
+            #[cfg(feature = "backup")]
+            Self::S3 { .. } => vec![url.to_owned()],
+        }
+    }
+
+    /// The metadata of an S3 object. HTTP answers a conditional request instead.
+    pub(super) async fn validators(&self) -> ApiResult<super::Validators> {
+        match self {
+            Self::Http(_) => Err(forbidden("unsupported source transport")),
+            #[cfg(feature = "backup")]
+            Self::S3 { store, key } => {
+                let meta = store
+                    .head(key)
+                    .await
+                    .map_err(|_| fetch_error("S3 source read failed"))?;
+                let time = meta.last_modified.to_rfc3339();
+                Ok(super::Validators::of(
+                    meta.e_tag.as_deref(),
+                    Some(&time),
+                    Some(meta.size),
+                ))
+            }
         }
     }
 
@@ -375,6 +404,12 @@ impl Remote {
                 {
                     return Err(Stop::Changed);
                 }
+                if matches!(
+                    response.status(),
+                    StatusCode::OK | StatusCode::PARTIAL_CONTENT
+                ) {
+                    ctx.represents(dest, response.header("etag"))?;
+                }
                 let split = match response.status() {
                     StatusCode::OK => {
                         check_encoding(response.encoded())?;
@@ -427,6 +462,7 @@ impl Remote {
                 if ctx.size > meta.size {
                     return Err(Stop::Changed);
                 }
+                ctx.represents(dest, meta.e_tag.as_deref())?;
                 ctx.expect(meta.size)?;
                 if parallel && (ctx.size > 0 || meta.size > PART) {
                     let target = Target::S3(meta.e_tag);

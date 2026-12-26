@@ -19,10 +19,19 @@
   reclaimable bytes of the source store to server administrators.
 - `async=true` runs a source load, reload or bundle as a task that reports the received and
   total bytes and the offset it resumed from, and that `DELETE /$/tasks/{id}` cancels.
+- `POST /$/resources/{id}/check` asks the origin of a source for a new version with
+  conditional requests and proposes one version for each new digest.
+  `/$/resources/{id}/schedule` repeats checks under the grants of the schedule's creator and
+  can add what they find. `POST /$/resources/{id}/versions/{version}/fetch` fills the source
+  store without a load. `serve --source-check-bytes` limits the daily transfers of a source.
+- A harvest preview of a DCAT document reports `dcat:version`.
 - `storage` is a reserved name for new datasets.
 - **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the
   catalog from everyone except server administrators and leaves the file unchanged. An
   earlier release ignores the file and requires server `admin` as before.
+- **Format.** `source-state.json` has format 1 and holds check schedules and upstream state.
+  A server that cannot read the file runs no checks and leaves it unchanged. An earlier
+  release ignores it.
 - **Rust API.** `sparkles::catalog::RESERVED_NAMES` and `check_new_name` are new.
 
 ### Shared source store

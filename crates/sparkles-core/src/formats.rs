@@ -1192,6 +1192,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("resources.json", 3),
     // who sees and changes the catalog (spec C30, phase 3B)
     server("source-grants.json", 1),
+    // what upstream served last, and the check schedules (spec C30, phase 3B)
+    server("source-state.json", 1),
     server(".key-epoch.json", 1),
 ];
 

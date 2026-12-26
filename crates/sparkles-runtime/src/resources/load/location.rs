@@ -15,6 +15,13 @@ pub struct SourceConfig {
     /// Maximum raw bytes held for resumable transfers, including the active file.
     #[arg(long, default_value_t = DOWNLOAD_LIMIT)]
     pub source_partial_bytes: u64,
+    /// Maximum bytes that upstream checks fetch for one source in a day.
+    #[arg(long, default_value_t = DOWNLOAD_LIMIT)]
+    pub source_check_bytes: u64,
+    /// Let schedules add versions of this resource that were reached over plain HTTP.
+    /// Repeat for several resources.
+    #[arg(long, value_name = "ID")]
+    pub source_insecure_promotion: Vec<String>,
     /// Keep this raw SHA-256 digest in the source store. Repeat for several pins.
     #[arg(long, value_parser = pin)]
     pub source_pin: Vec<String>,
@@ -33,6 +40,8 @@ impl Default for SourceConfig {
         Self {
             source_store_bytes: STORE_BYTES,
             source_partial_bytes: DOWNLOAD_LIMIT,
+            source_check_bytes: DOWNLOAD_LIMIT,
+            source_insecure_promotion: Vec::new(),
             source_pin: Vec::new(),
             source_file_root: Vec::new(),
             #[cfg(feature = "backup")]

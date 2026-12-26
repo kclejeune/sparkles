@@ -3385,6 +3385,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/check": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Check upstream for a new version
+         * @description Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). Needs a read-write catalog grant for the resource and accepted terms.
+         */
+        post: operations["checkResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/header": {
         parameters: EmptyParameters;
         /**
@@ -3475,6 +3490,25 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/schedule": {
+        parameters: EmptyParameters;
+        /**
+         * Read a resource's check schedule
+         * @description The schedule, the last check, the proposed version and the bytes that checks fetched today. Needs a catalog grant for the resource.
+         */
+        get: operations["getResourceSchedule"];
+        /**
+         * Replace a resource's check schedule
+         * @description The caller becomes the creator, and each scheduled check needs the grants that the creator has then. A new schedule is due at once. Needs a read-write catalog grant for the resource, and an account of a user for an interval.
+         */
+        put: operations["replaceResourceSchedule"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/usage": {
         parameters: EmptyParameters;
         /**
@@ -3529,6 +3563,21 @@ export interface paths {
          * @description Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.
          */
         post: operations["installVocabularyBundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/versions/{version}/fetch": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Fetch a version's files into the source store
+         * @description Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.
+         */
+        post: operations["fetchResourceVersion"];
         delete?: never;
         options?: never;
         head?: never;
@@ -14871,7 +14920,7 @@ export interface components {
             /** @description What the caller may do with the resource. */
             access: {
                 /** @description The actions the caller may take now. A read-only server and unaccepted terms remove actions. */
-                actions: ("edit" | "delete" | "add-version" | "remove-version" | "accept-terms" | "withdraw-terms" | "load")[];
+                actions: ("edit" | "delete" | "add-version" | "remove-version" | "accept-terms" | "withdraw-terms" | "load" | "check" | "fetch" | "schedule")[];
                 /** @enum {string} */
                 tier: "read-only" | "read-write";
             };
@@ -15832,6 +15881,30 @@ export interface components {
             /** @description Keep the snapshot materialized. */
             warm?: boolean | string;
         };
+        /** @description The result of a check of upstream. */
+        SourceCheck: {
+            /** @description An RFC 3339 time. */
+            at: string;
+            message?: string;
+            proposal: components["schemas"]["SourceProposal"] | null;
+            /** @description The bytes of the files that this check fetched. */
+            receivedBytes: number;
+            resource: string;
+            /** @enum {string} */
+            result: "unchanged" | "known" | "proposed" | "promoted" | "failed" | "skipped";
+            /** @description The version that a schedule added. */
+            version?: string;
+        };
+        /** @description The files that a fetch put into the source store. */
+        SourceFetch: {
+            files: {
+                byteSize: number;
+                sha256: string;
+                url: string;
+            }[];
+            resource: string;
+            version: string;
+        };
         /** @description Who sees and changes the resource catalog. */
         SourceGrants: {
             /** @description At most 10,000 grants. The highest tier among the matching ones applies. */
@@ -15952,6 +16025,19 @@ export interface components {
             manifest: components["schemas"]["SourceLoadManifest"];
             receipt: components["schemas"]["Receipt"];
         };
+        /** @description A version that upstream serves and the catalog does not have. */
+        SourceProposal: {
+            /** @description An RFC 3339 time. */
+            at: string;
+            /** @description Why a schedule did not add the version itself. */
+            blocked?: string;
+            /** @description Each distribution's URL with the redirects that led to the file, without query strings. */
+            hops: {
+                [key: string]: string[];
+            };
+            /** @description The body that `POST /$/resources/{id}/versions` takes. */
+            version: components["schemas"]["ResourceVersionInput"];
+        };
         /** @description A load manifest as the caller may read it. */
         SourceProvenance: {
             /** @description Who loaded it. Absent when the caller has no catalog grant for one of the sources. */
@@ -16010,6 +16096,60 @@ export interface components {
             recommendedIndexes?: {
                 [key: string]: string;
             };
+        };
+        /** @description The schedule of a resource and what its last check learned. */
+        SourceSchedule: {
+            /** @description The account whose grants a scheduled check needs, such as `user:bob`. */
+            creator: string | null;
+            dailyLimit: number;
+            /** @description The failed checks since the last one that worked. */
+            failures: number;
+            /** @description The bytes that checks fetched on this UTC day. */
+            fetchedToday: number;
+            intervalSeconds: number | null;
+            lastCheck: {
+                at: string;
+                message?: string;
+                /** @enum {string} */
+                result: "unchanged" | "known" | "proposed" | "promoted" | "failed" | "skipped";
+            } | null;
+            /** @description An RFC 3339 time. */
+            nextCheck: string | null;
+            promote: boolean;
+            proposal: components["schemas"]["SourceProposal"] | null;
+            resource: string;
+            /** @description When the origin accepts requests again. */
+            retryAt: string | null;
+            watch: {
+                /** @description The entry of the registry document, as a harvest preview shows its `id`. The greatest version counts when several entries match. */
+                entry?: string;
+                /**
+                 * @description The registry format of the document. Absent when `url` is the file.
+                 * @enum {string}
+                 */
+                kind?: "obo-foundry" | "bioregistry" | "lov" | "ckan" | "databus" | "dcat";
+                /** @description The file, or the registry document that names it. */
+                url: string;
+            } | null;
+        };
+        /** @description When and what to check. Every member is optional, and an absent one returns to its default. */
+        SourceScheduleInput: {
+            /** @description The pause between two checks, from 15 minutes to 366 days. Without one only requests check the source. */
+            intervalSeconds?: number | null;
+            /** @description Whether a scheduled check adds what it finds to the catalog. */
+            promote?: boolean;
+            /** @description What to look at instead of the URLs of the current version. */
+            watch?: {
+                /** @description The entry of the registry document, as a harvest preview shows its `id`. The greatest version counts when several entries match. */
+                entry?: string;
+                /**
+                 * @description The registry format of the document. Absent when `url` is the file.
+                 * @enum {string}
+                 */
+                kind?: "obo-foundry" | "bioregistry" | "lov" | "ckan" | "databus" | "dcat";
+                /** @description The file, or the registry document that names it. */
+                url: string;
+            } | null;
         };
         /** @description The figures of the whole source store. */
         SourceStorage: {
@@ -16075,7 +16215,7 @@ export interface components {
             finishedAt?: string;
             id: string;
             /** @enum {string} */
-            kind: "source-load";
+            kind: "source-load" | "source-check" | "source-fetch";
             message?: string;
             /**
              * @description What a running task does now.
@@ -30706,6 +30846,51 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    checkResource: {
+        parameters: {
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the check found. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceCheck"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     getVocabularyHeader: {
         parameters: {
             query?: never;
@@ -30918,6 +31103,67 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getResourceSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The schedule. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceSchedule"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    replaceResourceSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceScheduleInput"];
+            };
+        };
+        responses: {
+            /** @description The schedule. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceSchedule"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     getResourceUsage: {
         parameters: {
             query?: never;
@@ -31063,6 +31309,52 @@ export interface operations {
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    fetchResourceVersion: {
+        parameters: {
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The verified files. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceFetch"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

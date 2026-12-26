@@ -13,7 +13,7 @@ pub struct Request {
     pub document: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     OboFoundry,
@@ -35,11 +35,11 @@ pub struct Preview {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
-    id: String,
+    pub(super) id: String,
     title: String,
-    version: Option<String>,
+    pub(super) version: Option<String>,
     namespace: Option<String>,
-    distributions: Vec<Distribution>,
+    pub(super) distributions: Vec<Distribution>,
 }
 
 #[derive(Serialize)]
@@ -179,6 +179,7 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
     let mut datasets = HashMap::<NamedOrBlankNode, Vec<NamedOrBlankNode>>::new();
     let mut distributions = HashMap::<NamedOrBlankNode, Vec<Distribution>>::new();
     let mut titles = HashMap::<_, String>::new();
+    let mut versions = HashMap::<NamedOrBlankNode, String>::new();
     for quad in RdfParser::from_format(RdfFormat::Turtle).for_slice(document.as_bytes()) {
         let quad = quad.map_err(|e| invalid(format!("invalid DCAT Turtle: {e}")))?;
         let subject = quad.subject;
@@ -194,6 +195,11 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                         .entry(subject)
                         .or_default()
                         .push(distribution(url.into_string()));
+                }
+            }
+            Some("version") => {
+                if let Term::Literal(version) = quad.object {
+                    versions.insert(subject, version.value().to_owned());
                 }
             }
             _ if quad.predicate.as_str() == "http://purl.org/dc/terms/title" => {
@@ -223,8 +229,8 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                 .collect();
             Some(Candidate {
                 title: titles.remove(&dataset).unwrap_or_else(|| id.clone()),
+                version: versions.remove(&dataset),
                 id,
-                version: None,
                 namespace: None,
                 distributions: files,
             })

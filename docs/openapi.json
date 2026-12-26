@@ -31985,7 +31985,10 @@
                     "remove-version",
                     "accept-terms",
                     "withdraw-terms",
-                    "load"
+                    "load",
+                    "check",
+                    "fetch",
+                    "schedule"
                   ],
                   "type": "string"
                 },
@@ -35233,6 +35236,107 @@
         },
         "type": "object"
       },
+      "SourceCheck": {
+        "additionalProperties": false,
+        "description": "The result of a check of upstream.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "properties": {
+          "at": {
+            "description": "An RFC 3339 time.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "proposal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receivedBytes": {
+            "description": "The bytes of the files that this check fetched.",
+            "type": "integer"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "result": {
+            "enum": [
+              "unchanged",
+              "known",
+              "proposed",
+              "promoted",
+              "failed",
+              "skipped"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "description": "The version that a schedule added.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "at",
+          "result",
+          "receivedBytes",
+          "proposal"
+        ],
+        "type": "object"
+      },
+      "SourceFetch": {
+        "additionalProperties": false,
+        "description": "The files that a fetch put into the source store.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "properties": {
+          "files": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "byteSize": {
+                  "type": "integer"
+                },
+                "sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url",
+                "sha256",
+                "byteSize"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "version",
+          "files"
+        ],
+        "type": "object"
+      },
       "SourceGrants": {
         "additionalProperties": false,
         "description": "Who sees and changes the resource catalog.",
@@ -35728,6 +35832,43 @@
         ],
         "type": "object"
       },
+      "SourceProposal": {
+        "additionalProperties": false,
+        "description": "A version that upstream serves and the catalog does not have.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "properties": {
+          "at": {
+            "description": "An RFC 3339 time.",
+            "type": "string"
+          },
+          "blocked": {
+            "description": "Why a schedule did not add the version itself.",
+            "type": "string"
+          },
+          "hops": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": "Each distribution's URL with the redirects that led to the file, without query strings.",
+            "type": "object"
+          },
+          "version": {
+            "$ref": "#/components/schemas/ResourceVersionInput",
+            "description": "The body that `POST /$/resources/{id}/versions` takes."
+          }
+        },
+        "required": [
+          "at",
+          "version",
+          "hops"
+        ],
+        "type": "object"
+      },
       "SourceProvenance": {
         "additionalProperties": false,
         "description": "A load manifest as the caller may read it.",
@@ -35947,6 +36088,232 @@
         ],
         "type": "object"
       },
+      "SourceSchedule": {
+        "additionalProperties": false,
+        "description": "The schedule of a resource and what its last check learned.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "properties": {
+          "creator": {
+            "description": "The account whose grants a scheduled check needs, such as `user:bob`.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dailyLimit": {
+            "type": "integer"
+          },
+          "failures": {
+            "description": "The failed checks since the last one that worked.",
+            "type": "integer"
+          },
+          "fetchedToday": {
+            "description": "The bytes that checks fetched on this UTC day.",
+            "type": "integer"
+          },
+          "intervalSeconds": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastCheck": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "result": {
+                    "enum": [
+                      "unchanged",
+                      "known",
+                      "proposed",
+                      "promoted",
+                      "failed",
+                      "skipped"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "at",
+                  "result"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nextCheck": {
+            "description": "An RFC 3339 time.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "promote": {
+            "type": "boolean"
+          },
+          "proposal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resource": {
+            "type": "string"
+          },
+          "retryAt": {
+            "description": "When the origin accepts requests again.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry": {
+                    "description": "The entry of the registry document, as a harvest preview shows its `id`. The greatest version counts when several entries match.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "The registry format of the document. Absent when `url` is the file.",
+                    "enum": [
+                      "obo-foundry",
+                      "bioregistry",
+                      "lov",
+                      "ckan",
+                      "databus",
+                      "dcat"
+                    ],
+                    "type": "string"
+                  },
+                  "url": {
+                    "description": "The file, or the registry document that names it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "resource",
+          "intervalSeconds",
+          "watch",
+          "promote",
+          "creator",
+          "nextCheck",
+          "lastCheck",
+          "failures",
+          "retryAt",
+          "proposal",
+          "fetchedToday",
+          "dailyLimit"
+        ],
+        "type": "object"
+      },
+      "SourceScheduleInput": {
+        "additionalProperties": false,
+        "description": "When and what to check. Every member is optional, and an absent one returns to its default.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "properties": {
+          "intervalSeconds": {
+            "description": "The pause between two checks, from 15 minutes to 366 days. Without one only requests check the source.",
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "promote": {
+            "description": "Whether a scheduled check adds what it finds to the catalog.",
+            "type": "boolean"
+          },
+          "watch": {
+            "description": "What to look at instead of the URLs of the current version.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry": {
+                    "description": "The entry of the registry document, as a harvest preview shows its `id`. The greatest version counts when several entries match.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "The registry format of the document. Absent when `url` is the file.",
+                    "enum": [
+                      "obo-foundry",
+                      "bioregistry",
+                      "lov",
+                      "ckan",
+                      "databus",
+                      "dcat"
+                    ],
+                    "type": "string"
+                  },
+                  "url": {
+                    "description": "The file, or the registry document that names it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SourceStorage": {
         "additionalProperties": false,
         "description": "The figures of the whole source store.",
@@ -36149,7 +36516,9 @@
           },
           "kind": {
             "enum": [
-              "source-load"
+              "source-load",
+              "source-check",
+              "source-fetch"
             ],
             "type": "string"
           },
@@ -71737,6 +72106,104 @@
         "x-sparkles-permission": "any caller"
       }
     },
+    "/$/resources/{id}/check": {
+      "post": {
+        "description": "Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). Needs a read-write catalog grant for the resource and accepted terms.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "operationId": "checkResource",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceCheck"
+                }
+              }
+            },
+            "description": "What the check found."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Check upstream for a new version",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/$/resources/{id}/header": {
       "get": {
         "description": "Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs a catalog grant for the resource.",
@@ -72255,6 +72722,147 @@
         "x-sparkles-permission": "any caller"
       }
     },
+    "/$/resources/{id}/schedule": {
+      "get": {
+        "description": "The schedule, the last check, the proposed version and the bytes that checks fetched today. Needs a catalog grant for the resource.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "operationId": "getResourceSchedule",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceSchedule"
+                }
+              }
+            },
+            "description": "The schedule."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Read a resource's check schedule",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      },
+      "put": {
+        "description": "The caller becomes the creator, and each scheduled check needs the grants that the creator has then. A new schedule is due at once. Needs a read-write catalog grant for the resource, and an account of a user for an interval.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "operationId": "replaceResourceSchedule",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceScheduleInput"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceSchedule"
+                }
+              }
+            },
+            "description": "The schedule."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Replace a resource's check schedule",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/$/resources/{id}/usage": {
       "get": {
         "description": "The graphs that were last loaded from a version of the resource, over the datasets that the caller may query, with the raw and stored bytes of its files. A graph appears only when the caller may read all of it. Needs a catalog grant for the resource.",
@@ -72586,6 +73194,104 @@
           "Catalog"
         ],
         "x-sparkles-permission": "write"
+      }
+    },
+    "/$/resources/{id}/versions/{version}/fetch": {
+      "post": {
+        "description": "Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
+        },
+        "operationId": "fetchResourceVersion",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/version"
+          },
+          {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceFetch"
+                }
+              }
+            },
+            "description": "The verified files."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Fetch a version's files into the source store",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/versions/{version}/lock": {

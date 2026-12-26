@@ -21,6 +21,9 @@ const ACTIONS: &[&str] = &[
     "accept-terms",
     "withdraw-terms",
     "load",
+    "check",
+    "fetch",
+    "schedule",
 ];
 
 fn stamp() -> J {
@@ -274,7 +277,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
     }};
     put_obj! { put, "SourceTask", "A source operation that runs as a task.", "source-tasks" => {
         *"id": string(),
-        *"kind": string_enum(&["source-load"]),
+        *"kind": string_enum(&["source-load", "source-check", "source-fetch"]),
         *"dataset": string() => "Empty for an operation without a target dataset.",
         *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
         *"startedAt": date_time(),
@@ -298,6 +301,70 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             "result": open_schema! {} => "The body that the request without `async` answers.",
             "error": open_schema! {} => "The error body of a failed operation, with its HTTP `status`.",
         },
+    }};
+    let watch = || {
+        closed_schema! {
+            *"url": string() => "The file, or the registry document that names it.",
+            "kind": string_enum(&["obo-foundry", "bioregistry", "lov", "ckan", "databus", "dcat"]) => "The registry format of the document. Absent when `url` is the file.",
+            "entry": string() => "The entry of the registry document, as a harvest preview shows its `id`. The greatest version counts when several entries match.",
+        }
+    };
+    let verdict = || {
+        string_enum(&[
+            "unchanged",
+            "known",
+            "proposed",
+            "promoted",
+            "failed",
+            "skipped",
+        ])
+    };
+    put_closed! { put, "SourceProposal", "A version that upstream serves and the catalog does not have.", "source-checks" => {
+        *"at": string() => "An RFC 3339 time.",
+        *"version": sref("ResourceVersionInput") => "The body that `POST /$/resources/{id}/versions` takes.",
+        *"hops": map_of(array(string())) => "Each distribution's URL with the redirects that led to the file, without query strings.",
+        "blocked": string() => "Why a schedule did not add the version itself.",
+    }};
+    put_closed! { put, "SourceCheck", "The result of a check of upstream.", "source-checks" => {
+        *"resource": string(),
+        *"at": string() => "An RFC 3339 time.",
+        *"result": verdict(),
+        "message": string(),
+        *"receivedBytes": int() => "The bytes of the files that this check fetched.",
+        "version": string() => "The version that a schedule added.",
+        *"proposal": or_null(sref("SourceProposal")),
+    }};
+    put_closed! { put, "SourceScheduleInput", "When and what to check. Every member is optional, and an absent one returns to its default.", "source-checks" => {
+        "intervalSeconds": or_null(int()) => "The pause between two checks, from 15 minutes to 366 days. Without one only requests check the source.",
+        "watch": or_null(watch()) => "What to look at instead of the URLs of the current version.",
+        "promote": boolean() => "Whether a scheduled check adds what it finds to the catalog.",
+    }};
+    put_closed! { put, "SourceSchedule", "The schedule of a resource and what its last check learned.", "source-checks" => {
+        *"resource": string(),
+        *"intervalSeconds": or_null(int()),
+        *"watch": or_null(watch()),
+        *"promote": boolean(),
+        *"creator": or_null(string()) => "The account whose grants a scheduled check needs, such as `user:bob`.",
+        *"nextCheck": or_null(string()) => "An RFC 3339 time.",
+        *"lastCheck": or_null(closed_schema! {
+            *"at": string(),
+            *"result": verdict(),
+            "message": string(),
+        }),
+        *"failures": int() => "The failed checks since the last one that worked.",
+        *"retryAt": or_null(string()) => "When the origin accepts requests again.",
+        *"proposal": or_null(sref("SourceProposal")),
+        *"fetchedToday": int() => "The bytes that checks fetched on this UTC day.",
+        *"dailyLimit": int(),
+    }};
+    put_closed! { put, "SourceFetch", "The files that a fetch put into the source store.", "source-checks" => {
+        *"resource": string(),
+        *"version": string(),
+        *"files": array(closed_schema! {
+            *"url": string(),
+            *"sha256": digest(),
+            *"byteSize": int(),
+        }),
     }};
     put_closed! { put, "SourceLoadPlan" => {
         *"kind": const_val("load-plan"),

@@ -4,6 +4,12 @@ use super::{DELETE, GET, POST, PUT, RDF, license_warning, media};
 use crate::builders::*;
 use crate::{Op, Paths, op, sref};
 
+/// An operation that `async=true` runs as a task.
+fn background(o: Op) -> Op {
+    o.q_bool("async", "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.")
+        .accepted("The task, for async=true. Follow it at `/$/tasks/{id}`.", "SourceTask")
+}
+
 /// Source load and vocabulary management from spec C30.
 fn source_manager(p: &mut Paths) {
     let write = |o: Op| {
@@ -11,10 +17,6 @@ fn source_manager(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 409, 412, 413, 502, 503, 507])
     };
     let manifest_commit = |o: Op| o.param("commit");
-    let background = |o: Op| {
-        o.q_bool("async", "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.")
-            .accepted("The task, for async=true. Follow it at `/$/tasks/{id}`.", "SourceTask")
-    };
 
     routes! { p, tag = "Catalog", see = "source-manager" => {
         GET "/$/sources" => "listCatalogSources", "List catalog sources"
@@ -208,6 +210,33 @@ pub(super) fn resources(p: &mut Paths) {
             .see("storage-accounting")
             .ok("The usage.", "ResourceUsage")
             .errors(&[404, 408, 503]);
+
+        POST "/$/resources/{id}/check" => "checkResource", "Check upstream for a new version"
+            .doc("Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). Needs a read-write catalog grant for the resource and accepted terms.")
+            .see("source-checks")
+            .ok("What the check found.", "SourceCheck")
+            .errors(&[400, 403, 404, 408, 409, 429, 502, 503])
+            .pipe(background);
+
+        GET "/$/resources/{id}/schedule" => "getResourceSchedule", "Read a resource's check schedule"
+            .doc("The schedule, the last check, the proposed version and the bytes that checks fetched today. Needs a catalog grant for the resource.")
+            .see("source-checks")
+            .ok("The schedule.", "SourceSchedule")
+            .errors(&[404, 503]);
+
+        PUT "/$/resources/{id}/schedule" => "replaceResourceSchedule", "Replace a resource's check schedule"
+            .doc("The caller becomes the creator, and each scheduled check needs the grants that the creator has then. A new schedule is due at once. Needs a read-write catalog grant for the resource, and an account of a user for an interval.")
+            .see("source-checks")
+            .json_req("SourceScheduleInput")
+            .ok("The schedule.", "SourceSchedule")
+            .errors(&[400, 403, 404, 503]);
+
+        POST "/$/resources/{id}/versions/{version}/fetch" => "fetchResourceVersion", "Fetch a version's files into the source store"
+            .doc("Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.")
+            .see("source-checks")
+            .ok("The verified files.", "SourceFetch")
+            .errors(&[400, 403, 404, 408, 409, 502, 503])
+            .pipe(background);
 
         GET "/$/resources/{id}/recipes" => "getVocabularyRecipes", "Export PURL or w3id redirection recipes"
             .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.")

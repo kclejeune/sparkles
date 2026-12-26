@@ -27,6 +27,7 @@ fn context<'a>(
         expected: None,
         size: 0,
         digest: Sha256::new(),
+        tag: None,
         progress: Progress::default(),
     }
 }
@@ -1014,6 +1015,38 @@ mod s3 {
         ok(result);
         assert_eq!(whole, bytes);
         assert!(d.meter.reserve(4 << 20).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_object_has_other_validators_and_never_continues_the_old_one() {
+        let store = Arc::new(InMemory::new());
+        let (old, new) = (noise(14, 300_000), noise(15, 300_000));
+        put(&store, &old).await;
+        let remote = remote(store.clone());
+        let before = ok(remote.validators().await);
+        assert!(before.etag.is_some());
+        assert_eq!(before.byte_size, Some(old.len() as u64));
+        assert_eq!(ok(remote.validators().await), before);
+        put(&store, &new).await;
+        let after = ok(remote.validators().await);
+        assert_ne!(after, before);
+
+        // a transfer that was started for the old object refuses the new one
+        let dir = tempfile::tempdir().unwrap();
+        let (meter, opts) = (Meter::new(4 << 20), WriteOptions::default());
+        let limits = crate::state::Limits::default();
+        let transfers = Transfers::default();
+        let run = async |tag: &Option<String>| {
+            let mut ctx = context(dir.path(), &meter, &opts, &limits);
+            ctx.tag = tag.clone();
+            let key = "b".repeat(64);
+            let mut partial =
+                Partial::open(&transfers, dir.path(), &key, &public(), 1 << 30, &opts)?;
+            remote.download(&mut partial, &mut ctx, &key).await?;
+            ApiResult::Ok(ctx.digest.finalize())
+        };
+        assert!(run(&before.etag).await.is_err());
+        assert_eq!(ok(run(&after.etag).await), Sha256::digest(&new));
     }
 
     #[tokio::test]

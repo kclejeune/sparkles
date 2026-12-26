@@ -3,6 +3,8 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod checks;
+
 const TRIPLE: &str = "<urn:a> <urn:p> <urn:b> .\n";
 
 fn sha256(bytes: &str) -> String {
@@ -58,6 +60,11 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("GET", format!("{r}/notice"), None),
         ("GET", format!("{r}/header"), None),
         ("GET", format!("{r}/usage"), None),
+        ("GET", format!("{r}/schedule"), None),
+        ("PUT", format!("{r}/schedule"), Some(json!({}))),
+        ("POST", format!("{r}/check"), None),
+        ("POST", format!("{r}/check?async=true"), None),
+        ("POST", format!("{v}/fetch"), None),
         ("GET", format!("{r}/recipes"), None),
         ("GET", format!("{v}/recipe"), None),
         ("GET", format!("{v}/lock"), None),

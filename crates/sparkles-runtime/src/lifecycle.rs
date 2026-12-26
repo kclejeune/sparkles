@@ -183,7 +183,13 @@ impl Managed {
             crate::tiering::spawn(st.clone());
             #[cfg(feature = "reasoning")]
             crate::reasoning::spawn_auto_reason(st.clone());
-            crate::vector::spawn_embedders(st);
+            crate::vector::spawn_embedders(st.clone());
+            // requests to origins run on the runtime of the listener
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                supervise(st, "source-checks", move |st| {
+                    crate::resources::monitor::tick(st, &runtime);
+                })?;
+            }
         }
         Ok(managed)
     }

@@ -260,6 +260,20 @@ impl Context<'_> {
         Ok(())
     }
 
+    /// Refuse an answer with another entity tag than the one that names the prefix, so
+    /// that a file without a known digest never joins two representations.
+    pub(super) fn represents(
+        &mut self,
+        dest: &mut Partial<'_>,
+        tag: Option<&str>,
+    ) -> ApiResult<()> {
+        if self.tag.is_none() || self.tag.as_deref() == tag {
+            return Ok(());
+        }
+        self.restart(dest)?;
+        Err(fetch_error("the source changed after its check"))
+    }
+
     /// Learn the total length that the origin reports.
     pub(super) fn expect(&mut self, n: u64) -> ApiResult<()> {
         if self.expected.is_some_and(|pinned| n != pinned) || n < self.size {

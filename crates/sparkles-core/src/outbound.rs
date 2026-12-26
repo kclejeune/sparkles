@@ -805,13 +805,51 @@ pub struct SourceClient {
     deadline: Instant,
     client: reqwest::Client,
     failed: Arc<Mutex<Option<Failure>>>,
+    hops: Hops,
+}
+
+/// The redirect targets of the last request, in order.
+type Hops = Arc<Mutex<Vec<String>>>;
+
+/// A URL without its credentials, query and fragment, which can carry a signature.
+fn place(u: &Url) -> String {
+    let mut u = u.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    u.into()
 }
 
 impl SourceClient {
     /// Fetch the catalog URL from `offset`, following redirects as the policy allows.
     pub async fn get(&self, offset: u64) -> crate::Result<Download> {
         let range = (offset != 0).then(|| format!("bytes={offset}-"));
-        self.send(self.url.clone(), range, None).await
+        self.hops.lock().clear();
+        self.send(self.url.clone(), range, &[]).await
+    }
+
+    /// Ask whether the catalog URL still serves the representation that these validators
+    /// name. The caller reads the headers and drops the body.
+    pub async fn check(
+        &self,
+        etag: Option<&str>,
+        modified: Option<&str>,
+    ) -> crate::Result<Download> {
+        let conditions = [
+            (reqwest::header::IF_NONE_MATCH, etag),
+            (reqwest::header::IF_MODIFIED_SINCE, modified),
+        ];
+        self.hops.lock().clear();
+        self.send(self.url.clone(), None, &conditions).await
+    }
+
+    /// The catalog URL and every redirect that the last [`get`](Self::get) or
+    /// [`check`](Self::check) followed, without query strings.
+    pub fn hops(&self) -> Vec<String> {
+        std::iter::once(place(&self.url))
+            .chain(self.hops.lock().iter().cloned())
+            .collect()
     }
 
     /// Fetch the inclusive range from the URL that answered the first request. A server
@@ -826,8 +864,8 @@ impl SourceClient {
             .check_parsed(&target.url)
             .map_err(|f| crate::Error::Invalid(f.to_string()))?;
         let range = Some(format!("bytes={start}-{end}"));
-        self.send(target.url.clone(), range, target.etag.as_deref())
-            .await
+        let condition = [(reqwest::header::IF_RANGE, target.etag.as_deref())];
+        self.send(target.url.clone(), range, &condition).await
     }
 
     /// Whether `target` was reached through a redirect, so resolving it again can help.
@@ -839,7 +877,7 @@ impl SourceClient {
         &self,
         url: Url,
         range: Option<String>,
-        if_range: Option<&str>,
+        conditions: &[(reqwest::header::HeaderName, Option<&str>)],
     ) -> crate::Result<Download> {
         #[cfg(any(test, feature = "failpoints"))]
         if probe::intercept(url.as_str()) {
@@ -853,8 +891,10 @@ impl SourceClient {
         if let Some(range) = range {
             request = request.header(reqwest::header::RANGE, range);
         }
-        if let Some(tag) = if_range {
-            request = request.header(reqwest::header::IF_RANGE, tag);
+        for (name, value) in conditions {
+            if let Some(value) = value {
+                request = request.header(name, *value);
+            }
         }
         if let Some(token) = &self.bearer {
             request = request.bearer_auth(token);
@@ -1246,7 +1286,7 @@ impl OutboundPolicy {
         };
         let failed = Arc::default();
         let client = self
-            .async_client(false, url, until, &failed)
+            .async_client(false, url, until, &failed, &Hops::default())
             .map_err(|e| SendFailure::Failed(e.to_string()))?;
         let mut request = client.get(target).header("Accept", accept);
         if let Some(hook) = HOOK.get() {
@@ -1308,7 +1348,7 @@ impl OutboundPolicy {
         abort: Option<AbortCheck>,
         deadline: Instant,
     ) -> io::Result<reqwest::blocking::Client> {
-        let redirect = self.redirect_policy(failed, redirected.clone(), false);
+        let redirect = self.redirect_policy(failed, redirected.clone(), false, &Hops::default());
         let mut b = reqwest::blocking::Client::builder()
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)
@@ -1346,7 +1386,9 @@ impl OutboundPolicy {
         failed: &Arc<Mutex<Option<Failure>>>,
         redirected: Arc<AtomicBool>,
         authenticated: bool,
+        hops: &Hops,
     ) -> reqwest::redirect::Policy {
+        let hops = hops.clone();
         let (p, slot, max) = (self.clone(), failed.clone(), self.max_redirects);
         let custom = self.tls.is_custom();
         reqwest::redirect::Policy::custom(move |a| {
@@ -1378,7 +1420,10 @@ impl OutboundPolicy {
                 return a.error(m);
             }
             match p.check_parsed(a.url()) {
-                Ok(()) => a.follow(),
+                Ok(()) => {
+                    hops.lock().push(place(a.url()));
+                    a.follow()
+                }
                 Err(f) => {
                     let m = format!("redirect to {}: {f}", a.url());
                     let failure = match f {
@@ -1398,11 +1443,12 @@ impl OutboundPolicy {
         url: &str,
         deadline: Instant,
         failed: &Arc<Mutex<Option<Failure>>>,
+        hops: &Hops,
     ) -> crate::Result<reqwest::Client> {
         let redirected = Arc::new(AtomicBool::new(false));
         let mut builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
-            .redirect(self.redirect_policy(failed, redirected.clone(), authenticated))
+            .redirect(self.redirect_policy(failed, redirected.clone(), authenticated, hops))
             .no_proxy()
             .no_gzip()
             .no_brotli()
@@ -1483,13 +1529,15 @@ impl OutboundPolicy {
     ) -> crate::Result<SourceClient> {
         let checked = self.check_source_url(url, bearer.is_some())?;
         let failed = Arc::new(Mutex::new(None));
+        let hops = Hops::default();
         Ok(SourceClient {
             policy: self.clone(),
             url: checked,
             bearer: bearer.map(str::to_owned),
             deadline,
-            client: self.async_client(bearer.is_some(), url, deadline, &failed)?,
+            client: self.async_client(bearer.is_some(), url, deadline, &failed, &hops)?,
             failed,
+            hops,
         })
     }
 }
@@ -2069,7 +2117,7 @@ pub(crate) fn post_json_controlled(
     let target = policy.check_url(url)?;
     let failed = Arc::default();
     let client = policy
-        .async_client(false, url, until, &failed)
+        .async_client(false, url, until, &failed, &Hops::default())
         .map_err(|e| Failure::Failed(e.to_string()))?;
     let mut request = client
         .post(target)

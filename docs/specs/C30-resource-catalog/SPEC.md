@@ -706,6 +706,10 @@ unknown format disables checks and schedules and is never rewritten.
   the source.
 * An upstream version string is used when it fits the version grammar. Otherwise the
   version is `auto-<date>-<first 8 hexadecimal digits of the digest>`.
+* A stable URL can serve a new file while its registry document does not change, so a `304`
+  for the document still checks the files of the entry.
+* Only completed files count against the byte budget. Scheduled checks show in the state of
+  the source and are not listed as tasks.
 * A schedule runs with the authority of its creator. Each run evaluates the creator's tier
   and does nothing when it is below read-write.
 

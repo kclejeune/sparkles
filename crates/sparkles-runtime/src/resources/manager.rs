@@ -67,7 +67,7 @@ pub async fn no_store(req: Request, next: Next) -> Response {
     response
 }
 
-fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+pub(super) fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|e| {
         err_code(
             StatusCode::BAD_REQUEST,

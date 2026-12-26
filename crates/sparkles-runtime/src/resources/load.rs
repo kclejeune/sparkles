@@ -611,6 +611,7 @@ fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String
 mod cache;
 mod location;
 mod partial;
+mod probe;
 #[cfg(test)]
 mod store_tests;
 mod transfer;
@@ -618,6 +619,9 @@ pub(super) use cache::{Stored, Totals};
 pub(super) use location::Location;
 pub use location::SourceConfig;
 pub(super) use partial::{Held, Transfers};
+pub(super) use probe::{
+    Failed, Found, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
+};
 
 /// The digests that the store never evicts.
 pub(super) fn pins(st: &AppState) -> BTreeSet<String> {
@@ -667,6 +671,9 @@ struct Context<'a> {
     expected: Option<u64>,
     size: u64,
     digest: Sha256,
+    /// The strong entity tag that every answer has to carry, for a file whose digest is
+    /// not known yet.
+    tag: Option<String>,
     progress: Progress,
 }
 
@@ -900,6 +907,50 @@ impl Spool<'_> {
     }
 }
 
+/// The outbound policy with the limits of a source transfer.
+fn transfer_policy(st: &AppState) -> OutboundPolicy {
+    OutboundPolicy {
+        timeout: DOWNLOAD_TIME,
+        request_timeout: DOWNLOAD_TIME,
+        max_response_bytes: DOWNLOAD_LIMIT,
+        max_request_bytes: DOWNLOAD_LIMIT,
+        ..st.outbound.clone()
+    }
+}
+
+/// Decide how the server may read `url`: where it is, with which credential, and who may
+/// reuse its bytes. A `limited` file comes under restricted terms.
+fn opened(
+    st: &AppState,
+    data: &Path,
+    policy: &OutboundPolicy,
+    url: &str,
+    limited: bool,
+) -> ApiResult<(Location, Option<String>, cache::Grant)> {
+    let location = Location::parse(url)?;
+    location.authorize(&st.source_store)?;
+    let datasets = st.open_datasets();
+    location.outside(
+        std::iter::once(data).chain(datasets.iter().filter_map(|(_, ds)| ds.store.root())),
+    )?;
+    let key = recipe::hash(url.as_bytes());
+    let token = if location.scoped() {
+        None
+    } else {
+        let token = credential(data, &key, limited)?;
+        policy
+            .check_source_url(url, token.is_some())
+            .map_err(download_error)?;
+        token
+    };
+    let grant = cache::Grant {
+        public: !location.scoped() && !limited && token.is_none(),
+        url: key,
+    };
+    Ok((location, token, grant))
+}
+
+/// Stage every file of the plan and return its path.
 fn spool(
     st: &AppState,
     plan: &Plan,
@@ -908,14 +959,8 @@ fn spool(
     restricted: &BTreeSet<Pin>,
     opts: &WriteOptions,
     progress: &Progress,
-) -> ApiResult<Vec<Source>> {
-    let policy = OutboundPolicy {
-        timeout: DOWNLOAD_TIME,
-        request_timeout: DOWNLOAD_TIME,
-        max_response_bytes: DOWNLOAD_LIMIT,
-        max_request_bytes: DOWNLOAD_LIMIT,
-        ..st.outbound.clone()
-    };
+) -> ApiResult<Vec<PathBuf>> {
+    let policy = transfer_policy(st);
     let deadline = Instant::now()
         .checked_add(policy.request_timeout)
         .ok_or(sparkles::Error::Timeout)?;
@@ -932,43 +977,27 @@ fn spool(
         policy: &policy,
         deadline,
     };
-    let datasets = st.open_datasets();
     let mut disk = BodyBudget::new(&st.limits);
     disk.disk(dir, 0)?;
     let mut remaining = policy.max_request_bytes;
-    let mut sources = Vec::with_capacity(plan.files.len());
+    let mut paths = Vec::with_capacity(plan.files.len());
     // Bytes staged under a digest serve another URL only on the terms of the store. An
     // empty URL stands for all of them.
     let mut staged: BTreeMap<(String, String), (u64, PathBuf)> = BTreeMap::new();
     for (i, file) in plan.files.iter().enumerate() {
         opts.check()?;
         progress.source(&file.source, i + 1, plan.files.len(), file.byte_size);
-        let location = Location::parse(&file.url)?;
-        location.authorize(&st.source_store)?;
-        location.outside(
-            std::iter::once(data).chain(datasets.iter().filter_map(|(_, ds)| ds.store.root())),
-        )?;
-        let scoped = location.scoped();
         let limited = restricted.contains(&file.source);
-        let url = recipe::hash(file.url.as_bytes());
-        let token = if scoped {
-            None
-        } else {
-            let token = credential(data, &url, limited)?;
-            policy
-                .check_source_url(&file.url, token.is_some())
-                .map_err(download_error)?;
-            token
-        };
+        let (location, token, grant) = opened(st, data, &policy, &file.url, limited)?;
         let digest = file.sha256.to_ascii_lowercase();
-        let known = [url.as_str(), ""]
+        let known = [grant.url.as_str(), ""]
             .into_iter()
             .find_map(|url| staged.get(&(digest.clone(), url.to_owned())))
             .cloned();
         let (size, path) = if let Some(known) = known {
             known
         } else {
-            let path = dir.join(format!("source-{}", sources.len()));
+            let path = dir.join(format!("source-{}", paths.len()));
             let mut context = Context {
                 opts,
                 meter: st.admission.decoded_meter(),
@@ -980,13 +1009,10 @@ fn spool(
                 expected: file.byte_size,
                 size: 0,
                 digest: Sha256::new(),
+                tag: None,
                 progress: progress.clone(),
             };
             context.check_size(file.byte_size.unwrap_or(0))?;
-            let grant = cache::Grant {
-                public: !scoped && !limited && token.is_none(),
-                url,
-            };
             let wanted = Wanted {
                 url: &file.url,
                 digest: &digest,
@@ -1007,6 +1033,15 @@ fn spool(
                 file.url
             )));
         }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// What the parser reads of each staged file.
+fn parsed(st: &AppState, plan: &Plan, paths: Vec<PathBuf>) -> ApiResult<Vec<Source>> {
+    let mut sources = Vec::with_capacity(paths.len());
+    for (file, path) in plan.files.iter().zip(paths) {
         let graph = NamedNode::new(&file.graph).map_err(|e| super::invalid(e.to_string()))?;
         let format = RdfSyntax::from_name(&file.rdf_format)
             .ok_or_else(|| super::invalid("unrecognized RDF format in source plan"))?;
@@ -1116,7 +1151,7 @@ pub(super) fn execute_with(
     if let Some(root) = ds.store.root() {
         prepare_manifests(root).map_err(sparkles::Error::from)?;
     }
-    let sources = spool(
+    let paths = spool(
         st,
         &plan,
         data_dir,
@@ -1125,6 +1160,7 @@ pub(super) fn execute_with(
         &opts,
         progress,
     )?;
+    let sources = parsed(st, &plan, paths)?;
     let graphs = sources
         .iter()
         .map(|s| s.graph.clone())
