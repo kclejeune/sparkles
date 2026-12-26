@@ -6,7 +6,7 @@
 //! server, of which parsing, planning, execution and serialization took 0.8 ms. Most of
 //! the rest was page faults on the machine code and the first use of state that
 //! is built once, such as compiled regular expressions and the CPU limits read from the
-//! cgroup files. Three steps move that work before readiness:
+//! cgroup files. Two steps move that work before readiness:
 //!
 //! * [`spawn_code_read_ahead`] asks the kernel to read the executable's code into the page
 //!   cache, on a background thread. It does not map the code: a server uses about 11 MiB
@@ -16,11 +16,8 @@
 //!   API, on a scratch in-memory dataset that no request can reach. It is not logged or
 //!   counted, and it reads nothing of the served datasets, so their files stay as cold as
 //!   they were. It maps the code that every query runs. `serve --no-warm-up` turns it off.
-//! * [`spawn_statistics_check`] checks the mapped planner statistics (`stats.bin`) of the
-//!   served datasets on a background thread. It reads that file and nothing else of a
-//!   dataset, so quads and terms stay as cold as they were.
 //!
-//! Only `serve` runs these steps, so the embedded library and the other commands are
+//! Only `serve` runs either step, so the embedded library and the other commands are
 //! unaffected.
 
 use sparkles_runtime::state::{AppState, Dataset, DbType};
@@ -51,34 +48,6 @@ pub fn spawn_code_read_ahead() {
         });
     if let Err(e) = spawned {
         tracing::debug!(target: "sparkles::warm", "not reading the code ahead: {e}");
-    }
-}
-
-/// Check the planner statistics of the open persistent datasets on a background thread.
-/// The first query that plans a join otherwise waits while its generation's `stats.bin`
-/// is read and hashed. The thread holds only the mapped files, so datasets can close
-/// while it runs, and it reads no quads and no terms.
-pub fn spawn_statistics_check(st: &AppState) {
-    let checks: Vec<_> = st
-        .datasets()
-        .into_iter()
-        .filter(|(_, ds)| ds.kind == DbType::Persistent)
-        .filter_map(|(name, ds)| Some((name, ds.store.statistics_check()?)))
-        .collect();
-    if checks.is_empty() {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("check-stats".into())
-        .spawn(move || {
-            for (name, check) in checks {
-                let t = Instant::now();
-                let valid = check();
-                tracing::debug!(target: "sparkles::warm", "checked the statistics of /{name} in {:?}, valid: {valid}", t.elapsed());
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::debug!(target: "sparkles::warm", "not checking the statistics ahead: {e}");
     }
 }
 
@@ -307,36 +276,5 @@ mod tests {
         );
         assert!(!sparkles_runtime::obs::render_prometheus(&st).contains(WARM_UP_DATASET));
         assert_eq!(before, requests(&st), "the warm-up is not counted");
-    }
-
-    #[test]
-    fn the_statistics_of_served_datasets_are_checked_without_a_query() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("in.nt");
-        let quads: String = (0..200)
-            .map(|i| format!("<urn:s{i}> <urn:p{}> <urn:o{}> .\n", i % 7, i % 13))
-            .collect();
-        std::fs::write(&data, quads).unwrap();
-        let open = || {
-            let st = AppState::new(dir.path(), Default::default(), Duration::from_secs(30));
-            let st = st.unwrap();
-            let ds = st.attach("ds", DbType::Persistent, None).unwrap();
-            (st, ds)
-        };
-        let (st, ds) = open();
-        ds.dataset.load_file(&data).unwrap();
-        ds.store.compact().unwrap();
-        drop((ds, st));
-        let (st, ds) = open();
-        assert!(
-            ds.store.statistics_check().is_some(),
-            "opening checks nothing"
-        );
-        spawn_statistics_check(&st);
-        let t = Instant::now();
-        while ds.store.statistics_check().is_some() {
-            assert!(t.elapsed() < Duration::from_secs(60));
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 }

@@ -4,6 +4,7 @@
 use super::{CharSet, MAX_CHARSETS, Stats};
 use crate::error::{Error, Result};
 use memmap2::Mmap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -17,6 +18,8 @@ pub(crate) const READER: u32 = 17;
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const BUFFER: usize = 64 << 10;
 const HEADER: usize = 40;
+/// Bytes hashed between two looks at whether to stop.
+const CHECK_CHUNK: usize = 256 << 10;
 
 fn bad() -> Error {
     Error::Corrupt("stats.bin: invalid characteristic sets or checksum".into())
@@ -29,6 +32,8 @@ struct Mapping {
     split: usize,
     counts: [usize; 2],
     valid: OnceLock<bool>,
+    /// Held during the check, so that a reader waits for one that runs ahead of it.
+    checking: Mutex<()>,
 }
 
 impl Mapping {
@@ -41,23 +46,44 @@ impl Mapping {
     }
 
     fn verify(&self) -> Result<()> {
-        let valid = self.valid.get_or_init(|| {
-            let valid = self.validate();
-            if !valid {
-                tracing::warn!(target: "sparkles::builder::binary", "stats.bin failed validation, ignoring its characteristic sets");
-            }
-            valid
-        });
-        if !valid {
-            return Err(bad());
+        match self.check(&|| false) {
+            Some(true) => Ok(()),
+            _ => Err(bad()),
         }
-        Ok(())
     }
 
-    fn validate(&self) -> bool {
-        if crate::format6::key_hex(&Sha256::digest(&self.map[..])) != self.digest {
-            return false;
+    /// Whether the file is valid, which the first call finds out. `None` when `stop` ended
+    /// that call early, which leaves the check to the next one.
+    fn check(&self, stop: &dyn Fn() -> bool) -> Option<bool> {
+        if let Some(&valid) = self.valid.get() {
+            return Some(valid);
         }
+        let _checking = self.checking.lock();
+        if let Some(&valid) = self.valid.get() {
+            return Some(valid);
+        }
+        let valid = self.validate(stop)?;
+        if !valid {
+            tracing::warn!(target: "sparkles::builder::binary", "stats.bin failed validation, ignoring its characteristic sets");
+        }
+        Some(*self.valid.get_or_init(|| valid))
+    }
+
+    fn validate(&self, stop: &dyn Fn() -> bool) -> Option<bool> {
+        let mut sha = Sha256::new();
+        for chunk in self.map.chunks(CHECK_CHUNK) {
+            if stop() {
+                return None;
+            }
+            sha.update(chunk);
+        }
+        if stop() {
+            return None;
+        }
+        Some(crate::format6::key_hex(&sha.finalize()) == self.digest && self.well_formed())
+    }
+
+    fn well_formed(&self) -> bool {
         for family in 0..2 {
             let mut bytes = self.bytes(family);
             for _ in 0..self.counts[family] {
@@ -382,13 +408,16 @@ impl Stats {
 
     /// The check that the first query to use the mapped sets otherwise waits for, which
     /// reads the whole file and hashes it. `None` when nothing is mapped or the check
-    /// has run. It holds only the mapping, so a store can close while it runs, and a
+    /// has run. It takes a function that tells it to stop, and returns `None` when that
+    /// ended it early. It holds only the mapping, so a store can close while it runs, and a
     /// query that needs the sets meanwhile waits for its result.
-    pub(crate) fn sets_check(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+    pub(crate) fn sets_check(
+        &self,
+    ) -> Option<impl FnOnce(&dyn Fn() -> bool) -> Option<bool> + Send + use<>> {
         let file = &self.charsets.mapped.as_ref()?.file;
         file.valid.get().is_none().then(|| {
             let file = file.clone();
-            move || file.verify().is_ok()
+            move |stop: &dyn Fn() -> bool| file.check(stop)
         })
     }
 
@@ -468,6 +497,7 @@ impl Stats {
             split,
             counts,
             valid: OnceLock::new(),
+            checking: Mutex::new(()),
         });
         let family = |index| Sets {
             owned: Vec::new(),
@@ -669,9 +699,17 @@ mod tests {
                 .copied()
         };
         assert_eq!(mapped(&clone), None);
+        // stopped before it starts and halfway, it decides nothing
+        assert_eq!(check(&|| true), None);
+        let looks = std::cell::Cell::new(0);
+        let halfway = stats.sets_check().unwrap()(&|| looks.replace(looks.get() + 1) == 1);
+        assert_eq!((halfway, looks.get()), (None, 2));
+        assert_eq!(mapped(&clone), None);
         // it outlives the statistics it came from
+        let check = stats.sets_check().unwrap();
         drop(stats);
-        assert!(std::thread::spawn(check).join().unwrap());
+        let ran = std::thread::spawn(move || check(&|| false)).join().unwrap();
+        assert_eq!(ran, Some(true));
         assert_eq!(mapped(&clone), Some(true));
         assert!(clone.sets_check().is_none());
 
@@ -681,7 +719,7 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         let stats = read(dir).unwrap();
-        assert!(!stats.sets_check().unwrap()());
+        assert_eq!(stats.sets_check().unwrap()(&|| false), Some(false));
         assert_eq!(stats.charsets.rows().count(), 0);
         assert!(stats.verify_sets().is_err());
     }

@@ -1678,7 +1678,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             stop.check()?;
             governance::after_open(st, stop)?;
             stop.check()?;
-            warm::spawn_statistics_check(st);
             // the outcome is in the debug log: the server serves either way
             let _ = warm::warm_up(st, &rt);
             Ok(())
@@ -1897,6 +1896,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 }
             }
         });
+        if let Err(error) = sparkles_runtime::lifecycle::check_statistics(&st) {
+            tracing::debug!(target: "sparkles", %error, "not checking the statistics ahead");
+        }
         if prewarm {
             *prewarm_slot.lock() = prewarm::start(st.clone(), prewarm_interval);
         }

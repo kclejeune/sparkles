@@ -97,6 +97,56 @@ pub(crate) fn supervise(
     Ok(())
 }
 
+/// Check the planner statistics of the served persistent datasets on a background thread
+/// once the server is ready, so that the first query that plans a join does not wait while
+/// `stats.bin` is read and hashed (spec X07, "Partitioned stores and the statistics
+/// check"). It reads no quads and no terms. A drain ends the check that runs, and
+/// [`Managed::shutdown`] waits for the thread. Call after [`Managed::start`].
+pub fn check_statistics(st: &Arc<AppState>) -> std::io::Result<()> {
+    let Some(permit) = st.workers.enter() else {
+        return Ok(());
+    };
+    let weak = Arc::downgrade(st);
+    std::thread::Builder::new()
+        .name("check-stats".into())
+        .spawn(move || {
+            let workers = permit.0.clone();
+            let stopped = || workers.counts.lock().closed;
+            let checks = loop {
+                let mut counts = workers.counts.lock();
+                if counts.closed {
+                    return;
+                }
+                let Some(st) = weak.upgrade() else { return };
+                if st.phase() != Phase::Starting {
+                    drop(counts);
+                    break statistics_checks(&st);
+                }
+                drop(st);
+                workers
+                    .changed
+                    .wait_for(&mut counts, Duration::from_millis(5));
+            };
+            for (name, check) in checks {
+                let t = Instant::now();
+                let Some(valid) = check(&stopped) else { return };
+                tracing::debug!(target: "sparkles::lifecycle",
+                    "checked the statistics of /{name} in {:?}, valid: {valid}", t.elapsed());
+            }
+        })?;
+    Ok(())
+}
+
+type StatisticsCheck = Box<dyn FnOnce(&dyn Fn() -> bool) -> Option<bool> + Send>;
+
+/// The checks still to run. They hold only the mapped files, so datasets can close.
+fn statistics_checks(st: &AppState) -> Vec<(String, StatisticsCheck)> {
+    (st.datasets().into_iter())
+        .filter(|(_, ds)| ds.kind == crate::state::DbType::Persistent)
+        .filter_map(|(name, ds)| Some((name, Box::new(ds.store.statistics_check()?) as _)))
+        .collect()
+}
+
 /// A cloneable control for the owner of the HTTP listener.
 #[derive(Clone)]
 pub struct Control {
@@ -393,5 +443,60 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap().to_string(), "failed attach");
         assert_eq!(managed.control().readiness(), ("draining", false));
         managed.shutdown(Instant::now() + wait).unwrap();
+    }
+
+    /// A data directory with one persistent dataset whose statistics are not checked yet.
+    fn unchecked(dir: &std::path::Path) -> Arc<AppState> {
+        let nt: String = (0..200)
+            .map(|i| format!("<urn:s{i}> <urn:p{}> <urn:o{}> .\n", i % 7, i % 13))
+            .collect();
+        let data = dir.join("in.nt");
+        std::fs::write(&data, nt).unwrap();
+        let open = || {
+            let st = AppState::new(dir, Default::default(), Duration::from_secs(30)).unwrap();
+            st.attach("ds", crate::state::DbType::Persistent, None)
+                .unwrap();
+            Arc::new(st)
+        };
+        let st = open();
+        let ds = st.get("ds").unwrap();
+        ds.dataset.load_file(&data).unwrap();
+        ds.store.compact().unwrap();
+        drop((ds, st));
+        let st = open();
+        st.set_phase(Phase::Starting);
+        st
+    }
+
+    #[test]
+    fn statistics_are_checked_only_after_the_server_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = unchecked(dir.path());
+        let store = &st.get("ds").unwrap().store;
+        check_statistics(&st).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(store.statistics_check().is_some(), "read before readiness");
+        assert!(st.mark_ready());
+        st.workers
+            .join(Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(store.statistics_check().is_none());
+    }
+
+    #[test]
+    fn a_drain_ends_the_statistics_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = unchecked(dir.path());
+        let store = &st.get("ds").unwrap().store;
+        check_statistics(&st).unwrap();
+        assert!(st.workers.join(Instant::now()).is_err(), "it is tracked");
+        st.stop_tasks();
+        st.workers
+            .join(Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(store.statistics_check().is_some(), "nothing was read");
+        // no worker starts once the server drains
+        check_statistics(&st).unwrap();
+        st.workers.join(Instant::now()).unwrap();
     }
 }

@@ -9028,9 +9028,12 @@ impl Store {
 
     /// The check of the planner's mapped statistics that the first query would otherwise
     /// run, for a server to run on another thread. `None` when the current generation has
-    /// none mapped or they are checked already. It keeps neither the store nor its
-    /// generation alive.
-    pub fn statistics_check(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+    /// none mapped or they are checked already. It asks its argument now and then whether to
+    /// stop, and returns whether the statistics are valid, or `None` when it stopped. It keeps
+    /// neither the store nor its generation alive.
+    pub fn statistics_check(
+        &self,
+    ) -> Option<impl FnOnce(&dyn Fn() -> bool) -> Option<bool> + Send + use<>> {
         self.snapshot().generation.stats.sets_check()
     }
 

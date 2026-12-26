@@ -1756,7 +1756,7 @@ impl Store {
         gen_._tmp = tmp;
         // checked here, so that no query after the switch waits for it
         if let Some(check) = gen_.stats.sets_check() {
-            check();
+            check(&cancelled);
         }
         let gen_ = Arc::new(gen_);
         // the spatial index base of the new generation, built now rather than at the
