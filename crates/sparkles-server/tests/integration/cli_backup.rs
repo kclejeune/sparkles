@@ -924,6 +924,8 @@ fn sparkles(home: &Path) -> Command {
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env_remove("SPARKLES_BACKUP_CONFIG")
         .env_remove("SPARKLES_GROUP_COMMIT")
+        // the checks of stderr expect the default log level
+        .env_remove("RUST_LOG")
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .env_remove("SPARKLES_GEO_CRS");
