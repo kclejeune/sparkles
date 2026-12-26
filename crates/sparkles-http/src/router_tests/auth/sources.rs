@@ -57,6 +57,7 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("GET", format!("{r}/license"), None),
         ("GET", format!("{r}/notice"), None),
         ("GET", format!("{r}/header"), None),
+        ("GET", format!("{r}/usage"), None),
         ("GET", format!("{r}/recipes"), None),
         ("GET", format!("{v}/recipe"), None),
         ("GET", format!("{v}/lock"), None),
@@ -454,4 +455,172 @@ async fn storage_is_no_name_for_a_new_dataset() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
     assert!(s.state.rename("wiki", "storage").is_err());
     assert!(s.state.get("wiki").is_some());
+}
+
+/// Triples whose literals do not compress into each other.
+fn triples(range: std::ops::Range<u32>) -> String {
+    range
+        .map(|i| {
+            let noise = sha256(&i.to_string());
+            format!("<urn:s{i}> <urn:p> \"{noise}{}\" .\n", sha256(&noise))
+        })
+        .collect()
+}
+
+fn source_of(id: &str, url: &str, bytes: &str) -> J {
+    let mut s = source(id, url);
+    s["versions"][0]["distributions"] = json!([{"url": url, "sha256": sha256(bytes)}]);
+    s
+}
+
+/// An origin that answers every request with the file of its path.
+async fn origin(files: Vec<(&'static str, String)>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                match socket.read_u8().await {
+                    Ok(byte) => request.push(byte),
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let Some((_, body)) = files.iter().find(|(p, _)| *p == path) else {
+                continue;
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        }
+    });
+    url
+}
+
+fn disk_usage(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                disk_usage(&path)
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "zst" || e == "manifest")
+            {
+                std::fs::metadata(path).unwrap().len()
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+/// `carol` administers `wiki-db` and sees `open`. The hidden source shares its chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_counts_each_binding_and_no_figure_shows_a_hidden_source() {
+    let s = build_with_dataset(
+        "",
+        "wiki-db",
+        DbType::Persistent,
+        TRIPLE,
+        oxrdfio::RdfFormat::NTriples,
+    );
+    let open = triples(0..8_000);
+    let hidden = triples(0..10_000);
+    let url = origin(vec![("/a.nt", open.clone()), ("/b.nt", hidden.clone())]).await;
+    add(&s, source_of("open", &format!("{url}/a.nt"), &open)).await;
+    add(&s, source_of("hidden", &format!("{url}/b.nt"), &hidden)).await;
+    grant(
+        &s,
+        &[
+            ("user:carol", "open", "read-write"),
+            ("user:bob", "open", "read-only"),
+        ],
+    )
+    .await;
+    let load = |id: &str, graphs: &[&str]| {
+        let inputs: Vec<J> = graphs
+            .iter()
+            .map(|g| json!({"source": {"resource": id, "version": "1"}, "graph": g}))
+            .collect();
+        json!({"format": 1, "kind": "recipe", "inputs": inputs})
+    };
+    let usage = "/$/resources/open/usage";
+    let r = send(&s, "carol", "GET", usage, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["bindings"], json!([]));
+    assert_eq!(r.json()["versions"][0]["files"][0]["storedBytes"], J::Null);
+
+    let route = "/$/sources/wiki-db/load";
+    let body = load("open", &["urn:g1", "urn:g2"]);
+    let r = send(&s, "carol", "POST", route, Some(&body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let one = send(&s, "carol", "GET", usage, None).await.json();
+    let graphs: Vec<&str> = one["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["graph"].as_str().unwrap())
+        .collect();
+    assert_eq!(graphs, ["urn:g1", "urn:g2"]);
+    assert_eq!(one["logicalBytes"], 2 * open.len());
+    assert_eq!(one["complete"], true);
+    let stored = &one["versions"][0]["files"][0]["storedBytes"];
+    assert!(stored.as_u64().is_some_and(|n| n > 0), "{one}");
+    assert_eq!(&one["storedBytes"], stored, "one digest is stored once");
+
+    let r = send(
+        &s,
+        "alice",
+        "POST",
+        route,
+        Some(&load("hidden", &["urn:h"])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let two = send(&s, "carol", "GET", usage, None).await;
+    assert_eq!(two.json(), one, "a hidden source changed a visible figure");
+    // a dataset that the caller may not read is not named
+    let bob = send(&s, "bob", "GET", usage, None).await;
+    assert_eq!(bob.json()["bindings"], json!([]), "{}", bob.text());
+
+    let totals = "/$/sources/storage";
+    let r = send(&s, "carol", "GET", totals, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(&s, "alice", "GET", totals, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let store = r.json()["store"].clone();
+    assert_eq!(store["objects"], 2);
+    assert_eq!(store["logicalBytes"], open.len() + hidden.len());
+    assert_eq!(
+        store["storedBytes"],
+        disk_usage(&s.dir.path().join(".source-store"))
+    );
+    assert!(store["savedBytes"].as_u64().unwrap() > 0, "{store}");
+
+    let s = s.restart();
+    assert_eq!(send(&s, "carol", "GET", usage, None).await.json(), one);
+    let again = send(&s, "alice", "GET", totals, None).await.json();
+    assert_eq!(again["store"], store);
+    // another load of a graph ends its earlier binding
+    let r = send(
+        &s,
+        "alice",
+        "POST",
+        route,
+        Some(&load("hidden", &["urn:g2"])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let last = send(&s, "carol", "GET", usage, None).await;
+    assert_eq!(last.json()["bindings"].as_array().unwrap().len(), 1);
+    assert!(!last.text().contains("hidden"), "{}", last.text());
 }

@@ -8975,7 +8975,8 @@ read-only server.
 | `GET /$/resources/{id}/license` | Reports a version's licence obligations and the gate's verdict. |
 | `GET /$/resources/{id}/notice` | Writes a version's NOTICE as plain text. |
 | `GET /$/resources/{id}/header` | Reads a vocabulary's header from its graphs. |
-| `GET /$/resources/{id}/recipes` | Exports Apache `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
+| `GET /$/resources/{id}/usage` | Reports the [graphs that use the resource](#storage-accounting) and the bytes of its files. |
+| `GET /$/resources/{id}/recipes` | Exports `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
 | `POST /$/resources/{id}/install/{ds}` | Binds a vocabulary's namespaces as prefixes of a dataset. |
 
 A resource has an `id` of 1 to 64 letters, digits, `.`, `_` and `-` that starts with a
@@ -9164,6 +9165,7 @@ before the write.
 | Route | Operation |
 |---|---|
 | `GET /$/sources` | Lists the source resources of the catalog. |
+| `GET /$/sources/storage` | Reports the [figures of the source store](#storage-accounting) to server administrators. |
 | `POST /$/sources/harvest` | Reads `kind` and `document` and previews source candidates or file rules. |
 | `GET /$/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
 | `POST /$/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
@@ -9257,6 +9259,25 @@ other than `identity` is refused, because the pinned digest covers the file as p
 slow origin delays only loads of the same distribution, and those share one transfer. The
 [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
 describes the format and recovery rules.
+
+#### Storage accounting
+
+`GET /$/resources/{id}/usage` lists the files of each version and the `bindings` of the
+resource. A binding is a graph whose newest source manifest names a version of the resource,
+with its `dataset`, `commit`, `version` and `sha256`. Only datasets that the caller may query
+appear, and only graphs that the caller may read whole. `logicalBytes` is the raw size of a
+file, counted for each binding. `storedBytes` is the sum of the stored sizes of a file's
+chunks, counted in full for each distinct file whatever it shares with others, so it does
+not change when another file enters or leaves the store. It is null when the store holds no
+copy that the distribution's URL may read. `complete` is false when the provenance of a
+readable dataset is partly unknown, as after a merge, or cannot be read.
+
+`GET /$/sources/storage` needs server `admin`, since its figures count every resource.
+`storedBytes` is the size of all chunks and object manifests, which the quota limits.
+`savedBytes` is what sharing chunks saves, `pinnedBytes` covers the unique chunks and the
+manifests of pinned files, and `reclaimableBytes` is what evicting every other file would
+free. `partials` counts the saved prefixes of transfers. The request reads every object
+manifest and the size of every chunk file, and it delays new installations meanwhile.
 
 A manifest records the authoring dataset ID. The commit annotation binds its
 digest until pruning, when a checkpoint retains the digests needed to resolve

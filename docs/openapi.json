@@ -32433,6 +32433,148 @@
         ],
         "type": "object"
       },
+      "ResourceUsage": {
+        "additionalProperties": false,
+        "description": "What uses a resource and what its files cost.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#storage-accounting"
+        },
+        "properties": {
+          "bindings": {
+            "description": "The files that each readable graph was last loaded from.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "commit": {
+                  "description": "The commit whose source manifest names the file.",
+                  "type": "integer"
+                },
+                "dataset": {
+                  "type": "string"
+                },
+                "graph": {
+                  "type": "string"
+                },
+                "logicalBytes": {
+                  "oneOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "dataset",
+                "graph",
+                "commit",
+                "version",
+                "sha256",
+                "logicalBytes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "complete": {
+            "description": "False when the provenance of a readable dataset is partly unknown or could not be read.",
+            "type": "boolean"
+          },
+          "logicalBytes": {
+            "description": "The raw bytes of every binding whose size is known.",
+            "type": "integer"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "storedBytes": {
+            "description": "The stored bytes of each distinct file of the versions.",
+            "type": "integer"
+          },
+          "versions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "logicalBytes": {
+                        "description": "The raw size, when the catalog or the store knows it.",
+                        "oneOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "pinned": {
+                        "description": "Whether the store keeps the file from eviction.",
+                        "type": "boolean"
+                      },
+                      "sha256": {
+                        "pattern": "^[0-9a-f]{64}$",
+                        "type": "string"
+                      },
+                      "storedBytes": {
+                        "description": "The stored sizes of the file's chunks, counted in full whatever other files share. Null when the store holds no copy for this distribution.",
+                        "oneOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "url": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "logicalBytes",
+                      "storedBytes",
+                      "pinned"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version",
+                "files"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "resource",
+          "versions",
+          "bindings",
+          "logicalBytes",
+          "storedBytes",
+          "complete"
+        ],
+        "type": "object"
+      },
       "ResourceVersion": {
         "description": "A version, with who added it and when.",
         "externalDocs": {
@@ -35802,6 +35944,103 @@
           "kind",
           "format",
           "inputs"
+        ],
+        "type": "object"
+      },
+      "SourceStorage": {
+        "additionalProperties": false,
+        "description": "The figures of the whole source store.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#storage-accounting"
+        },
+        "properties": {
+          "partials": {
+            "additionalProperties": false,
+            "description": "The saved prefixes of transfers.",
+            "properties": {
+              "active": {
+                "description": "The transfers that run now.",
+                "type": "integer"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "files",
+              "bytes",
+              "active"
+            ],
+            "type": "object"
+          },
+          "partialsLimitBytes": {
+            "type": "integer"
+          },
+          "store": {
+            "additionalProperties": false,
+            "properties": {
+              "chunkBytes": {
+                "type": "integer"
+              },
+              "chunks": {
+                "type": "integer"
+              },
+              "logicalBytes": {
+                "description": "The raw size of every stored file.",
+                "type": "integer"
+              },
+              "manifestBytes": {
+                "type": "integer"
+              },
+              "objects": {
+                "type": "integer"
+              },
+              "pinnedBytes": {
+                "description": "The manifests and the unique chunks of pinned files.",
+                "type": "integer"
+              },
+              "pinnedObjects": {
+                "type": "integer"
+              },
+              "reclaimableBytes": {
+                "description": "The bytes that evicting every other file would free.",
+                "type": "integer"
+              },
+              "savedBytes": {
+                "description": "The bytes that sharing chunks saves.",
+                "type": "integer"
+              },
+              "storedBytes": {
+                "description": "The chunks and the object manifests, which the quota counts.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "objects",
+              "logicalBytes",
+              "chunks",
+              "chunkBytes",
+              "manifestBytes",
+              "storedBytes",
+              "savedBytes",
+              "pinnedObjects",
+              "pinnedBytes",
+              "reclaimableBytes"
+            ],
+            "type": "object"
+          },
+          "storeLimitBytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "store",
+          "storeLimitBytes",
+          "partials",
+          "partialsLimitBytes"
         ],
         "type": "object"
       },
@@ -71864,6 +72103,73 @@
         "x-sparkles-permission": "any caller"
       }
     },
+    "/$/resources/{id}/usage": {
+      "get": {
+        "description": "The graphs that were last loaded from a version of the resource, over the datasets that the caller may query, with the raw and stored bytes of its files. A graph appears only when the caller may read all of it. Needs a catalog grant for the resource.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#storage-accounting"
+        },
+        "operationId": "getResourceUsage",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceUsage"
+                }
+              }
+            },
+            "description": "The usage."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Read what uses a resource",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/$/resources/{id}/versions": {
       "post": {
         "description": "Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs a read-write catalog grant for the resource. A distribution other than public HTTP or HTTPS needs server `admin`.",
@@ -75764,6 +76070,50 @@
           "Catalog"
         ],
         "x-sparkles-permission": "any caller"
+      }
+    },
+    "/$/sources/storage": {
+      "get": {
+        "description": "The bytes that the source store holds, saves by sharing chunks, pins and could free, and the saved prefixes of transfers. The figures count every resource. Needs server admin.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#storage-accounting"
+        },
+        "operationId": "getSourceStorage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceStorage"
+                }
+              }
+            },
+            "description": "The figures."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the source store's figures",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "server-admin"
       }
     },
     "/$/sources/{ds}/load": {

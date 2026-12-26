@@ -14,6 +14,9 @@
 - A reader of a whole dataset may read its load manifests, and the licence report and NOTICE
   of a dataset resource, without a catalog grant. The URL, title and size of a hidden source
   are left out. The NOTICE and the licence report now list SHA-256 digests.
+- `GET /$/resources/{id}/usage` reports the graphs loaded from a resource and its logical and
+  stored bytes, and `GET /$/sources/storage` reports the totals, savings, pinned and
+  reclaimable bytes of the source store to server administrators.
 - `storage` is a reserved name for new datasets.
 - **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the
   catalog from everyone except server administrators and leaves the file unchanged. An

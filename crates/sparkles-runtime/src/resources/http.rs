@@ -45,6 +45,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/resources/{id}/license", get(license))
         .route("/$/resources/{id}/notice", get(notice))
         .route("/$/resources/{id}/header", get(header_read))
+        .route("/$/resources/{id}/usage", get(super::usage::read))
         .route(
             "/$/resources/{id}/recipes",
             get(crate::linked_data::http::recipes),

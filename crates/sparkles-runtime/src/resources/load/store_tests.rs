@@ -1308,3 +1308,67 @@ fn a_reopened_prefix_counts_from_the_moment_it_is_active() {
     assert_eq!(refused.0, StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(fs::read(&path).unwrap(), [1; 8]);
 }
+
+/// Every figure is checked against the files on disk.
+#[test]
+fn the_totals_equal_the_disk_and_a_shared_object_changes_no_other_size() {
+    let mut f = Fixture::new();
+    let opts = WriteOptions::default();
+    let first = noise(1, 24 * MIB);
+    let mut second = first.clone();
+    second.extend(noise(2, 6 * MIB));
+    let measure = |f: &Fixture, digest: &str, url: &str| {
+        let wanted = [(digest.to_owned(), [recipe::hash(url.as_bytes())].into())].into();
+        let cache = ok(Cache::existing(f.dir.path())).unwrap();
+        ok(cache.measure(&wanted, &opts)).get(digest).copied()
+    };
+    let totals = |f: &Fixture, pins: &[&String]| {
+        let pins = pins.iter().map(|p| (*p).clone()).collect();
+        let cache = ok(Cache::existing(f.dir.path())).unwrap();
+        ok(cache.totals(&pins, &f.meter, &opts))
+    };
+    assert!(ok(Cache::existing(f.dir.path())).is_none());
+    assert!(!f.store().exists(), "a reader created the store");
+
+    let a = ok(f.install(&first, &bound("a")));
+    let alone = totals(&f, &[]);
+    assert_eq!(alone.stored_bytes, f.used());
+    assert_eq!(alone.saved_bytes, 0);
+    assert_eq!(alone.logical_bytes, first.len() as u64);
+    let size = measure(&f, &a, "a").unwrap();
+    assert_eq!(size.logical, first.len() as u64);
+    assert_eq!(size.stored, alone.chunk_bytes);
+    assert!(measure(&f, &a, "b").is_none(), "the URL never fetched it");
+
+    let b = ok(f.install(&second, &bound("b")));
+    assert_eq!(measure(&f, &a, "a"), Some(size));
+    let both = totals(&f, &[]);
+    assert_eq!(both.stored_bytes, f.used());
+    assert_eq!(both.chunks, f.chunks() as u64);
+    let sum = size.stored + measure(&f, &b, "b").unwrap().stored;
+    assert_eq!(both.saved_bytes, sum - both.chunk_bytes);
+    assert!(both.saved_bytes > 0);
+    assert_eq!((both.pinned_bytes, both.reclaimable_bytes), (0, f.used()));
+
+    // Pinned objects count a shared chunk once.
+    let manifest = |d: &str| fs::metadata(f.object(d)).unwrap().len();
+    let one = totals(&f, &[&a]);
+    assert_eq!(one.pinned_bytes, size.stored + manifest(&a));
+    assert_eq!(one.reclaimable_bytes, f.used() - one.pinned_bytes);
+    let pinned = totals(&f, &[&a, &b]);
+    assert_eq!(pinned.pinned_objects, 2);
+    assert_eq!(
+        (pinned.pinned_bytes, pinned.reclaimable_bytes),
+        (f.used(), 0)
+    );
+
+    f.restart();
+    assert_eq!(totals(&f, &[&a, &b]), pinned);
+    assert_eq!(measure(&f, &a, "a"), Some(size));
+    // A damaged object has no size, and the others keep theirs.
+    let object = f.object(&b);
+    let text = fs::read_to_string(&object).unwrap();
+    fs::write(&object, format!("{text}trailing\n")).unwrap();
+    assert!(measure(&f, &b, "b").is_none());
+    assert_eq!(measure(&f, &a, "a"), Some(size));
+}

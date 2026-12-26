@@ -89,7 +89,8 @@ MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-ca
 loading replaces selected graphs. [Catalog grants](../API.md#catalog-grants) make a
 resource read-only or read-write for a user, role, group or token. Other callers cannot
 tell it from one that does not exist, and by default only server administrators have
-access.
+access. [Usage and storage reports](../API.md#storage-accounting) show the graphs that use a
+resource and the bytes it stores.
 
 The [source manager](../API.md#source-manager) keeps verified files as shared zstd chunks,
 resumes HTTP and S3 downloads and reads allowlisted Unix files. Openly fetched files serve

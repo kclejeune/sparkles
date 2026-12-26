@@ -23,6 +23,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/$/source-grants", get(read_grants).put(write_grants))
         .route("/$/sources", get(sources))
+        .route("/$/sources/storage", get(super::usage::storage))
         .route("/$/sources/plan", post(plan))
         .route("/$/sources/harvest", post(harvest))
         .route("/$/sources/{ds}/load", post(execute))

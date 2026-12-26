@@ -1,6 +1,6 @@
 # C30: Resource catalog
 
-> **Status:** implemented in part (Phases 1, 2 and 3A, and the grants of 3B)
+> **Status:** implemented in part (Phases 1, 2 and 3A, and the grants and accounting of 3B)
 
 This spec covers a server-level catalog of versioned sources, vocabularies and datasets with a content-addressed source store, recipes and harvesters, load manifests, pinned imports, mirrors, IRI minting and licence records. The [Outcome](SPEC.md#outcome) records the shipped phases and
 [roadmap item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds the remaining work.
@@ -20,8 +20,9 @@ IRI reservations. The
 [Phase 3A](SPEC.md#phase-3a-source-storage-and-transfer) shares verified sources across
 datasets in a chunked store with access rules for each file, and supports resumable
 downloads, S3 and allowlisted local files. The [catalog grants](SPEC.md#catalog-grants) of
-Phase 3B give callers read-only or read-write access to resources and hide the others. The
-rest of Phase 3B covers monitoring, mirrors and accounting, and Phase 3C the dataset and
+Phase 3B give callers read-only or read-write access to resources and hide the others, and
+[accounting](SPEC.md#accounting) reports usage and storage. The rest of Phase 3B covers
+monitoring and mirrors, and Phase 3C the dataset and
 source management view.
 
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), the

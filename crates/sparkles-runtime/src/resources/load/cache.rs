@@ -9,6 +9,9 @@ use sparkles::formats::SOURCE_STORE;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, BufWriter};
 
+mod accounting;
+pub(in crate::resources) use accounting::{Stored, Totals};
+
 pub(super) const STORE: &str = ".source-store";
 const FAMILY: &str = "sparkles-source-store ";
 const OBJECTS: &str = "objects";

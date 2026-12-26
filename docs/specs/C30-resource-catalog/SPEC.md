@@ -742,6 +742,10 @@ removing its data from a dataset.
   bytes are the unique chunks that pinned objects reach.
 * Usage is rebuilt from verified manifests and current bindings after a restart, and equals
   the usage before it.
+* The figures are computed for each request and nothing is stored. A binding is a graph whose
+  newest source manifest names the resource, when the graph still holds triples. The stored
+  bytes of a digest are shown only when one of the resource's URLs may read the object, so
+  that a credentialed copy which another URL fetched stays unknown.
 
 ### Phase 3B acceptance
 
@@ -913,6 +917,10 @@ Phase 3B adds the catalog grants. `resources::grants` holds the one decision tha
 and the loader share, and `Resources::acting` applies it to every write. The CLI calls the
 HTTP routes. A caller without a grant gets `404` from the two list routes, which serves
 clients as the capability probe.
+
+`GET /$/resources/{id}/usage` and `GET /$/sources/storage` report the
+[accounting](#accounting). The first walks the source manifests of the datasets that the
+caller may read, and the second reads every object manifest under the store's shared lock.
 
 The catalog is per server, as the non-goals require. A vocabulary resource names the
 dataset graphs that hold the vocabulary, and each dataset keeps its own term dictionary.

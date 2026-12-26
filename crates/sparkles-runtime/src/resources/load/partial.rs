@@ -9,6 +9,8 @@ pub(super) const PART: u64 = 512 << 10;
 /// Quota is granted in larger steps than frames, since each grant scans the directory.
 const GRANT: u64 = 8 << 20;
 
+const PARTIALS: &str = ".source-partials";
+
 /// The transfers and stores of this process.
 #[derive(Default)]
 pub(in crate::resources) struct Transfers {
@@ -19,7 +21,50 @@ pub(in crate::resources) struct Transfers {
     pub(super) stores: parking_lot::Mutex<BTreeMap<PathBuf, u64>>,
 }
 
+/// The saved prefixes of a data directory.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::resources) struct Held {
+    pub files: u64,
+    pub bytes: u64,
+    /// The transfers that run now.
+    pub active: u64,
+}
+
 impl Transfers {
+    pub(super) fn held(&self, data: &Path, opts: &WriteOptions) -> ApiResult<Held> {
+        let dir = data.join(PARTIALS);
+        let mut held = Held {
+            active: lock_checked(&self.active, opts)?
+                .keys()
+                .filter(|p| p.parent() == Some(dir.as_path()))
+                .count() as u64,
+            ..Default::default()
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(held),
+            Err(e) => return Err(fetch_error(e)),
+        };
+        for entry in entries {
+            opts.check()?;
+            let entry = entry.map_err(fetch_error)?;
+            if entry.path().extension().is_none_or(|ext| ext != "part") {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => {
+                    held.files += 1;
+                    held.bytes += meta.len();
+                }
+                // a finished transfer moves its file away
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(fetch_error(e)),
+            }
+        }
+        Ok(held)
+    }
+
     /// Admit `need` more bytes for `path`, evicting the oldest inactive prefixes.
     fn grant(&self, path: &Path, need: u64, limit: u64, opts: &WriteOptions) -> ApiResult<u64> {
         let dir = path.parent().expect("partial directory");
@@ -87,7 +132,7 @@ impl<'a> Partial<'a> {
         limit: u64,
         opts: &WriteOptions,
     ) -> ApiResult<Self> {
-        let dir = private_dir(data, ".source-partials").map_err(fetch_error)?;
+        let dir = private_dir(data, PARTIALS).map_err(fetch_error)?;
         let class = if grant.public { "public" } else { "bound" };
         let path = dir.join(format!("{digest}-{}.{class}.part", grant.url));
         let mut open = File::options();

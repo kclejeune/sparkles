@@ -613,9 +613,45 @@ mod partial;
 #[cfg(test)]
 mod store_tests;
 mod transfer;
+pub(super) use cache::{Stored, Totals};
 pub(super) use location::Location;
 pub use location::SourceConfig;
-pub(super) use partial::Transfers;
+pub(super) use partial::{Held, Transfers};
+
+/// The digests that the store never evicts.
+pub(super) fn pins(st: &AppState) -> BTreeSet<String> {
+    st.source_store
+        .source_pin
+        .iter()
+        .map(|d| d.to_ascii_lowercase())
+        .collect()
+}
+
+/// The sizes of stored objects, each asked for by the SHA-256 digests of some URLs. An
+/// object that none of the URLs may read is absent.
+pub(super) fn measure(
+    st: &AppState,
+    wanted: &BTreeMap<String, BTreeSet<String>>,
+    opts: &WriteOptions,
+) -> ApiResult<BTreeMap<String, Stored>> {
+    if wanted.is_empty() || st.data_dir.as_os_str().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    cache::Cache::existing(&st.data_dir)?
+        .map_or_else(|| Ok(BTreeMap::new()), |c| c.measure(wanted, opts))
+}
+
+/// The figures of the whole store and of the saved prefixes.
+pub(super) fn totals(st: &AppState, opts: &WriteOptions) -> ApiResult<(Totals, Held)> {
+    if st.data_dir.as_os_str().is_empty() {
+        return Ok(Default::default());
+    }
+    let totals = match cache::Cache::existing(&st.data_dir)? {
+        Some(c) => c.totals(&pins(st), st.admission.decoded_meter(), opts)?,
+        None => Totals::default(),
+    };
+    Ok((totals, st.resources.transfers.held(&st.data_dir, opts)?))
+}
 
 struct Context<'a> {
     opts: &'a WriteOptions,

@@ -244,7 +244,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/resources/{id}/recipes", &["GET"]),
     ("/$/resources/{id}/install/{ds}", &["POST"]),
     ("/$/source-grants", &["GET", "PUT"]),
+    ("/$/resources/{id}/usage", &["GET"]),
     ("/$/sources", &["GET"]),
+    ("/$/sources/storage", &["GET"]),
     ("/$/sources/plan", &["POST"]),
     ("/$/sources/harvest", &["POST"]),
     ("/$/sources/{ds}/load", &["POST"]),
@@ -677,14 +679,15 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/resources/{id}/license"
         | "/$/resources/{id}/notice"
         | "/$/resources/{id}/header"
+        | "/$/resources/{id}/usage"
         | "/$/resources/{id}/recipes"
         | "/$/resources/{id}/versions/{version}/recipe"
         | "/$/resources/{id}/versions/{version}/lock"
         | "/$/sources"
         | "/$/sources/plan"
         | "/$/sources/harvest" => Caller,
-        // who sees and changes the catalog
-        "/$/source-grants" => Server(ServerPerm::ServerAdmin),
+        // who sees and changes the catalog, and figures that count hidden resources
+        "/$/source-grants" | "/$/sources/storage" => Server(ServerPerm::ServerAdmin),
         // linked-data publishing front end (C32): handlers enforce dataset, graph and
         // triple read permissions
         "/$/ld"

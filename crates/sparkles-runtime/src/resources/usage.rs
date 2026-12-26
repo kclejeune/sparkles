@@ -1,0 +1,271 @@
+//! What uses a catalog resource and what its files cost (spec C30, phase 3B).
+//!
+//! Nothing here is stored. The bindings come from the verified source manifests of the
+//! datasets that the caller may read, and the sizes from the source store, so the answer
+//! after a restart equals the one before it.
+
+use super::export::{self, Graphs};
+use super::grants::View;
+use super::{Resource, find, load, recipe};
+use crate::auth::{Endpoint, Level, Principal};
+use crate::http::{ApiResult, blocking};
+use crate::state::{AppState, Dataset};
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::Serialize;
+use serde_json::json;
+use sparkles::guard::WriteOptions;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// The most graph names that one dataset's walk remembers.
+const MAX_GRAPHS: usize = 100_000;
+
+/// A distribution of a version.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct File {
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    /// The raw size, when the catalog or the store knows it.
+    logical_bytes: Option<u64>,
+    /// `None`: the store does not hold it for this distribution.
+    stored_bytes: Option<u64>,
+    pinned: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionFiles {
+    version: String,
+    files: Vec<File>,
+}
+
+/// A file that a graph was last loaded from.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Binding {
+    dataset: String,
+    graph: String,
+    commit: u64,
+    version: String,
+    sha256: String,
+    logical_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    resource: String,
+    versions: Vec<VersionFiles>,
+    bindings: Vec<Binding>,
+    /// The sum over the bindings whose size is known.
+    logical_bytes: u64,
+    /// The stored bytes of each distinct digest of the versions, counted in full.
+    stored_bytes: u64,
+    /// Whether the provenance of every readable dataset was read.
+    complete: bool,
+}
+
+/// The current bindings of `id` in one dataset, for a caller that reads whole graphs.
+/// Returns whether the provenance is complete.
+fn bindings(
+    st: &AppState,
+    p: &Principal,
+    name: &str,
+    ds: &Dataset,
+    id: &str,
+    opts: &WriteOptions,
+    out: &mut Vec<Binding>,
+) -> ApiResult<bool> {
+    let access = p.view(name, Endpoint::Query);
+    if access.as_ref().is_some_and(|v| v.hides_triples()) {
+        return Ok(true);
+    }
+    let store = &ds.store;
+    match load::has_manifests(store) {
+        Ok(true) => {}
+        Ok(false) => return Ok(true),
+        Err(_) => return Ok(false),
+    }
+    let snapshot = store.snapshot();
+    let mut through = store.head_commit().seq;
+    let mut complete = !store.source_provenance_unknown_at(through)
+        && store.source_provenance_break(through).is_none();
+    let mut current =
+        export::snapshot_coverage(&snapshot, access.as_deref(), export::GraphSelection::All);
+    // The newest manifest that names a graph is its binding.
+    let mut resolved = BTreeSet::new();
+    loop {
+        let commits = store.source_manifest_commits(through, 128);
+        let Some(oldest) = commits.last().copied() else {
+            return Ok(complete);
+        };
+        for seq in commits {
+            opts.check()?;
+            let Ok(manifest) = load::read_manifest_for_export(&st.resources, store, seq) else {
+                complete = false;
+                continue;
+            };
+            let mut matched = BTreeSet::new();
+            for (graph, pins) in &manifest.graphs {
+                if !resolved.insert(graph.clone()) || !pins.iter().any(|pin| pin.resource == id) {
+                    continue;
+                }
+                if current(Graphs::Named(graph))? {
+                    matched.insert(graph.as_str());
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let Ok(full) = load::read_manifest(store, seq) else {
+                complete = false;
+                continue;
+            };
+            for f in &full.plan.files {
+                if f.source.resource == id && matched.contains(f.graph.as_str()) {
+                    out.push(Binding {
+                        dataset: name.to_owned(),
+                        graph: f.graph.clone(),
+                        commit: seq,
+                        version: f.source.version.clone(),
+                        sha256: f.sha256.to_ascii_lowercase(),
+                        logical_bytes: f.byte_size,
+                    });
+                }
+            }
+        }
+        if resolved.len() > MAX_GRAPHS {
+            return Ok(false);
+        }
+        let Some(next) = oldest.checked_sub(1) else {
+            return Ok(complete);
+        };
+        through = next;
+    }
+}
+
+/// The usage of a resource that the caller sees, over the datasets that it may read.
+pub fn usage(
+    st: &AppState,
+    p: &Principal,
+    view: &View,
+    id: &str,
+    opts: &WriteOptions,
+) -> ApiResult<Usage> {
+    view.reads(id)?;
+    let catalog = st.resources.read()?;
+    let resource: &Resource = find(&catalog, id).ok_or_else(|| super::no_such(id))?;
+    let mut found = Vec::new();
+    let mut complete = true;
+    for info in st.catalog.list() {
+        opts.check()?;
+        if !p.can_at(&info.name, Endpoint::Query, Level::Read) {
+            continue;
+        }
+        complete &= match st.get(&info.name) {
+            Some(ds) => bindings(st, p, &info.name, &ds, id, opts, &mut found)?,
+            None => false,
+        };
+    }
+    found.sort_by(|a, b| {
+        (&a.dataset, &a.graph, &a.version, &a.sha256)
+            .cmp(&(&b.dataset, &b.graph, &b.version, &b.sha256))
+    });
+
+    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for d in resource
+        .versions
+        .iter()
+        .flat_map(|v| &v.input.distributions)
+    {
+        if let Some(digest) = &d.sha256 {
+            wanted
+                .entry(digest.to_ascii_lowercase())
+                .or_default()
+                .insert(recipe::hash(d.url.as_bytes()));
+        }
+    }
+    let sizes = load::measure(st, &wanted, opts)?;
+    let pins = load::pins(st);
+    let logical = |digest: &str| sizes.get(digest).map(|s| s.logical);
+    let versions = resource
+        .versions
+        .iter()
+        .map(|v| VersionFiles {
+            version: v.input.version.clone(),
+            files: v
+                .input
+                .distributions
+                .iter()
+                .map(|d| {
+                    let sha256 = d.sha256.as_ref().map(|s| s.to_ascii_lowercase());
+                    let digest = sha256.as_deref().unwrap_or_default();
+                    File {
+                        url: d.url.clone(),
+                        logical_bytes: d.byte_size.or_else(|| logical(digest)),
+                        stored_bytes: sizes.get(digest).map(|s| s.stored),
+                        pinned: pins.contains(digest),
+                        sha256,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    for b in &mut found {
+        b.logical_bytes = b.logical_bytes.or_else(|| logical(&b.sha256));
+    }
+    Ok(Usage {
+        resource: id.to_owned(),
+        versions,
+        logical_bytes: found.iter().filter_map(|b| b.logical_bytes).sum(),
+        bindings: found,
+        stored_bytes: sizes.values().map(|s| s.stored).sum(),
+        complete,
+    })
+}
+
+/// The options of a read that walks manifests: the query timeout, and the end of the
+/// request.
+fn read_options(st: &AppState) -> (WriteOptions, crate::obs::CancelOnDrop) {
+    let (cancel, guard) = crate::http::params::cancel_on_drop();
+    let opts = WriteOptions {
+        cancel: Some(cancel),
+        deadline: Instant::now().checked_add(st.default_timeout),
+        ..Default::default()
+    };
+    (opts, guard)
+}
+
+/// `GET /$/resources/{id}/usage`
+pub(super) async fn read(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Response> {
+    let view = super::manager::view(&st, &p);
+    view.reads(&id)?;
+    let (opts, _cancel) = read_options(&st);
+    blocking(move || Ok(Json(usage(&st, &p, &view, &id, &opts)?).into_response())).await
+}
+
+/// `GET /$/sources/storage`: totals that count what is hidden from other callers, so the
+/// route table admits only server administrators.
+pub(super) async fn storage(State(st): State<Arc<AppState>>) -> ApiResult<Response> {
+    let (opts, _cancel) = read_options(&st);
+    blocking(move || {
+        let (store, partials) = load::totals(&st, &opts)?;
+        Ok(Json(json!({
+            "store": store,
+            "storeLimitBytes": st.source_store.source_store_bytes,
+            "partials": partials,
+            "partialsLimitBytes": st.source_store.source_partial_bytes,
+        }))
+        .into_response())
+    })
+    .await
+}

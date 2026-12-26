@@ -3475,6 +3475,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/usage": {
+        parameters: EmptyParameters;
+        /**
+         * Read what uses a resource
+         * @description The graphs that were last loaded from a version of the resource, over the datasets that the caller may query, with the raw and stored bytes of its files. A graph appears only when the caller may read all of it. Needs a catalog grant for the resource.
+         */
+        get: operations["getResourceUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/versions": {
         parameters: EmptyParameters;
         get?: never;
@@ -4044,6 +4059,21 @@ export interface paths {
          * @description Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.
          */
         post: operations["planCatalogLoad"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/storage": {
+        parameters: EmptyParameters;
+        /**
+         * Read the source store's figures
+         * @description The bytes that the source store holds, saves by sharing chunks, pins and could free, and the saved prefixes of transfers. The figures count every resource. Needs server admin.
+         */
+        get: operations["getSourceStorage"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -14985,6 +15015,39 @@ export interface components {
             ownership?: "owned" | "mirrored" | "synced";
             title: string;
         };
+        /** @description What uses a resource and what its files cost. */
+        ResourceUsage: {
+            /** @description The files that each readable graph was last loaded from. */
+            bindings: {
+                /** @description The commit whose source manifest names the file. */
+                commit: number;
+                dataset: string;
+                graph: string;
+                logicalBytes: number | null;
+                sha256: string;
+                version: string;
+            }[];
+            /** @description False when the provenance of a readable dataset is partly unknown or could not be read. */
+            complete: boolean;
+            /** @description The raw bytes of every binding whose size is known. */
+            logicalBytes: number;
+            resource: string;
+            /** @description The stored bytes of each distinct file of the versions. */
+            storedBytes: number;
+            versions: {
+                files: {
+                    /** @description The raw size, when the catalog or the store knows it. */
+                    logicalBytes: number | null;
+                    /** @description Whether the store keeps the file from eviction. */
+                    pinned: boolean;
+                    sha256?: string;
+                    /** @description The stored sizes of the file's chunks, counted in full whatever other files share. Null when the store holds no copy for this distribution. */
+                    storedBytes: number | null;
+                    url: string;
+                }[];
+                version: string;
+            }[];
+        };
         /** @description A version, with who added it and when. */
         ResourceVersion: {
             added: {
@@ -15947,6 +16010,35 @@ export interface components {
             recommendedIndexes?: {
                 [key: string]: string;
             };
+        };
+        /** @description The figures of the whole source store. */
+        SourceStorage: {
+            /** @description The saved prefixes of transfers. */
+            partials: {
+                /** @description The transfers that run now. */
+                active: number;
+                bytes: number;
+                files: number;
+            };
+            partialsLimitBytes: number;
+            store: {
+                chunkBytes: number;
+                chunks: number;
+                /** @description The raw size of every stored file. */
+                logicalBytes: number;
+                manifestBytes: number;
+                objects: number;
+                /** @description The manifests and the unique chunks of pinned files. */
+                pinnedBytes: number;
+                pinnedObjects: number;
+                /** @description The bytes that evicting every other file would free. */
+                reclaimableBytes: number;
+                /** @description The bytes that sharing chunks saves. */
+                savedBytes: number;
+                /** @description The chunks and the object manifests, which the quota counts. */
+                storedBytes: number;
+            };
+            storeLimitBytes: number;
         };
         /** @description `application/x-sparkles+json`, the UI's result format. */
         SparklesResult: {
@@ -30777,6 +30869,35 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getResourceUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The usage. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceUsage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     addResourceVersion: {
         parameters: {
             query?: never;
@@ -32525,6 +32646,27 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getSourceStorage: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description The figures. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceStorage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            408: components["responses"]["Timeout"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };

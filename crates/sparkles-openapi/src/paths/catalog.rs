@@ -18,6 +18,12 @@ fn source_manager(p: &mut Paths) {
             .ok("Catalog sources.", "ResourceList")
             .errors(&[404, 503]);
 
+        GET "/$/sources/storage" => "getSourceStorage", "Read the source store's figures"
+            .doc("The bytes that the source store holds, saves by sharing chunks, pins and could free, and the saved prefixes of transfers. The figures count every resource. Needs server admin.")
+            .see("storage-accounting")
+            .ok("The figures.", "SourceStorage")
+            .errors(&[408, 502, 503]);
+
         POST "/$/sources/plan" => "planCatalogLoad", "Plan a source load"
             .doc("Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.")
             .json_req("SourceRecipe")
@@ -189,6 +195,12 @@ pub(super) fn resources(p: &mut Paths) {
             .see("vocabulary-resources")
             .ok("The headers.", "VocabularyHeader")
             .errors(&[404, 409, 503]);
+
+        GET "/$/resources/{id}/usage" => "getResourceUsage", "Read what uses a resource"
+            .doc("The graphs that were last loaded from a version of the resource, over the datasets that the caller may query, with the raw and stored bytes of its files. A graph appears only when the caller may read all of it. Needs a catalog grant for the resource.")
+            .see("storage-accounting")
+            .ok("The usage.", "ResourceUsage")
+            .errors(&[404, 408, 503]);
 
         GET "/$/resources/{id}/recipes" => "getVocabularyRecipes", "Export PURL or w3id redirection recipes"
             .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.")

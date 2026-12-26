@@ -227,6 +227,51 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             *"tier": tier(),
         }) => "At most 10,000 grants. The highest tier among the matching ones applies.",
     }};
+    put_closed! { put, "ResourceUsage", "What uses a resource and what its files cost.", "storage-accounting" => {
+        *"resource": string(),
+        *"versions": array(closed_schema! {
+            *"version": string(),
+            *"files": array(closed_schema! {
+                *"url": string(),
+                "sha256": digest(),
+                *"logicalBytes": or_null(int()) => "The raw size, when the catalog or the store knows it.",
+                *"storedBytes": or_null(int()) => "The stored sizes of the file's chunks, counted in full whatever other files share. Null when the store holds no copy for this distribution.",
+                *"pinned": boolean() => "Whether the store keeps the file from eviction.",
+            }),
+        }),
+        *"bindings": array(closed_schema! {
+            *"dataset": string(),
+            *"graph": string(),
+            *"commit": int() => "The commit whose source manifest names the file.",
+            *"version": string(),
+            *"sha256": digest(),
+            *"logicalBytes": or_null(int()),
+        }) => "The files that each readable graph was last loaded from.",
+        *"logicalBytes": int() => "The raw bytes of every binding whose size is known.",
+        *"storedBytes": int() => "The stored bytes of each distinct file of the versions.",
+        *"complete": boolean() => "False when the provenance of a readable dataset is partly unknown or could not be read.",
+    }};
+    put_closed! { put, "SourceStorage", "The figures of the whole source store.", "storage-accounting" => {
+        *"store": closed_schema! {
+            *"objects": int(),
+            *"logicalBytes": int() => "The raw size of every stored file.",
+            *"chunks": int(),
+            *"chunkBytes": int(),
+            *"manifestBytes": int(),
+            *"storedBytes": int() => "The chunks and the object manifests, which the quota counts.",
+            *"savedBytes": int() => "The bytes that sharing chunks saves.",
+            *"pinnedObjects": int(),
+            *"pinnedBytes": int() => "The manifests and the unique chunks of pinned files.",
+            *"reclaimableBytes": int() => "The bytes that evicting every other file would free.",
+        },
+        *"storeLimitBytes": int(),
+        *"partials": closed_schema! {
+            *"files": int(),
+            *"bytes": int(),
+            *"active": int() => "The transfers that run now.",
+        } => "The saved prefixes of transfers.",
+        *"partialsLimitBytes": int(),
+    }};
     put_closed! { put, "SourceLoadPlan" => {
         *"kind": const_val("load-plan"),
         *"format": fmt1(),

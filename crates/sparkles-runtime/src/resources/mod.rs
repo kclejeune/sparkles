@@ -24,6 +24,7 @@ pub mod mint;
 pub mod rdf;
 pub mod recipe;
 pub mod report;
+pub mod usage;
 
 use license::Class;
 use parking_lot::Mutex;
