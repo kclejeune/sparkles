@@ -95,7 +95,7 @@ impl LiveEvent {
     /// not follow on).
     pub fn merge(&self, next: &LiveEvent) -> Option<LiveEvent> {
         if self.positioned() || next.positioned() {
-            return self.merge_positioned(next);
+            return Some(self.compose_positioned(next)?.build());
         }
         match (self, next) {
             (
@@ -213,6 +213,10 @@ impl LiveEvent {
     }
 }
 
+/// The scratch for each row of two positioned events while they are composed: a run of 24
+/// bytes in at most sixteen places.
+const COMPOSE_ROW_BYTES: u64 = 384;
+
 /// A positioned diff's rows by reference.
 type RowDiff<'a> = Diff<&'a Vec<Option<Term>>>;
 
@@ -235,8 +239,8 @@ fn runs<'a>(removed: &'a [LiveRow], added: &'a [LiveRow]) -> Option<RowDiff<'a>>
     })
 }
 
-fn positioned_rows(runs: Vec<Run<&Vec<Option<Term>>>>) -> Arc<[LiveRow]> {
-    runs.into_iter()
+fn positioned_rows(runs: &[Run<&Vec<Option<Term>>>]) -> Arc<[LiveRow]> {
+    runs.iter()
         .map(|r| LiveRow {
             terms: r.row.clone(),
             count: r.count,
@@ -245,10 +249,65 @@ fn positioned_rows(runs: Vec<Run<&Vec<Option<Term>>>>) -> Arc<[LiveRow]> {
         .collect()
 }
 
+/// The event that two events with positions amount to, with their rows by reference.
+/// A row whose run the second event splits appears more than once, so the event can take
+/// more memory than the two.
+enum Composed<'a> {
+    Diff {
+        commit: u64,
+        from: u64,
+        net: RowDiff<'a>,
+    },
+    Snapshot {
+        commit: u64,
+        vars: &'a Arc<[String]>,
+        rows: Vec<Run<&'a Vec<Option<Term>>>>,
+        reset: bool,
+    },
+}
+
+impl Composed<'_> {
+    /// The [`row_bytes`](LiveEvent::row_bytes) of the event before its rows are copied.
+    fn row_bytes(&self) -> u64 {
+        let sum = |runs: &[Run<&Vec<Option<Term>>>]| {
+            runs.iter()
+                .map(|r| size_of::<LiveRow>() as u64 + crate::circuit::decoded_row_bytes(r.row))
+                .fold(0, u64::saturating_add)
+        };
+        match self {
+            Composed::Diff { net, .. } => sum(&net.removed).saturating_add(sum(&net.added)),
+            Composed::Snapshot { rows, .. } => sum(rows),
+        }
+    }
+
+    fn build(&self) -> LiveEvent {
+        match self {
+            Composed::Diff { commit, from, net } => LiveEvent::Diff {
+                commit: *commit,
+                from: *from,
+                removed: positioned_rows(&net.removed),
+                added: positioned_rows(&net.added),
+            },
+            Composed::Snapshot {
+                commit,
+                vars,
+                rows,
+                reset,
+            } => LiveEvent::Snapshot {
+                commit: *commit,
+                vars: (*vars).clone(),
+                rows: positioned_rows(rows),
+                value: None,
+                reset: *reset,
+            },
+        }
+    }
+}
+
 impl LiveEvent {
     /// [`merge`](Self::merge) for rows with positions: the positioned diff that two
     /// consecutive ones amount to, or the ordered result after a diff.
-    fn merge_positioned(&self, next: &LiveEvent) -> Option<LiveEvent> {
+    fn compose_positioned<'a>(&'a self, next: &'a LiveEvent) -> Option<Composed<'a>> {
         let LiveEvent::Diff {
             from: f2,
             commit: c2,
@@ -265,15 +324,11 @@ impl LiveEvent {
                 commit,
                 removed,
                 added,
-            } if commit == f2 => {
-                let net = moves::compose(&runs(removed, added)?, &second);
-                Some(LiveEvent::Diff {
-                    commit: *c2,
-                    from: *from,
-                    removed: positioned_rows(net.removed),
-                    added: positioned_rows(net.added),
-                })
-            }
+            } if commit == f2 => Some(Composed::Diff {
+                commit: *c2,
+                from: *from,
+                net: moves::compose(&runs(removed, added)?, &second),
+            }),
             LiveEvent::Snapshot {
                 commit,
                 vars,
@@ -285,21 +340,16 @@ impl LiveEvent {
                 let mut at = 0;
                 let rows = moves::apply(&old, &second)?
                     .into_iter()
-                    .map(|(terms, count)| {
-                        let position = Some(at);
+                    .map(|(row, count)| {
+                        let pos = at;
                         at += count;
-                        LiveRow {
-                            terms: terms.clone(),
-                            count,
-                            position,
-                        }
+                        Run { pos, count, row }
                     })
                     .collect();
-                Some(LiveEvent::Snapshot {
+                Some(Composed::Snapshot {
                     commit: *c2,
-                    vars: vars.clone(),
+                    vars,
                     rows,
-                    value: None,
                     reset: *reset,
                 })
             }
@@ -308,6 +358,7 @@ impl LiveEvent {
     }
 
     /// The bytes of the event's decoded rows.
+    #[cfg(test)]
     fn row_bytes(&self) -> u64 {
         let sum = |rows: &[LiveRow]| {
             std::mem::size_of_val(rows) as u64
@@ -1014,35 +1065,43 @@ impl LiveQuery {
         drop(self.shared.mark_overflow());
     }
 
-    /// Reserve both merge scratch and the resulting copy before coalescing.
+    /// Merge two consecutive events, or return `None` when they do not merge or when the
+    /// subscription's budget or the pool has no room for the merged copy beside its
+    /// scratch. The room is reserved before any row is copied.
     #[doc(hidden)]
     pub fn merge_leased(&self, a: &QueuedEvent, b: &QueuedEvent) -> Option<QueuedEvent> {
         if a.pinned.is_some() || b.pinned.is_some() {
             return None;
         }
-        let size = |e: &QueuedEvent| e.lease.as_ref().map_or(0, |l| l.bytes);
-        let mut bytes = size(a).checked_add(size(b))?;
-        let mut scratch = (a.event.rows() + b.event.rows()) as u64 * 192;
-        let positioned = a.event.positioned() || b.event.positioned();
-        if positioned {
-            // a diff can split the runs of the event before it, whose rows then double
-            scratch = scratch.checked_add(bytes)?.checked_mul(2)?;
-        }
-        let total = bytes.checked_add(scratch)?;
-        if total > self.shared.byte_limit {
-            return None;
-        }
-        let mut credit = self
-            .shared
-            .pool
-            .as_ref()
-            .map(|p| p.work_parent().reserve(total))
-            .transpose()
-            .ok()?;
-        let event = a.event.merge(&b.event)?;
-        if positioned {
-            bytes = event.row_bytes().min(total);
-            scratch = total - bytes;
+        let rows = (a.event.rows() + b.event.rows()) as u64;
+        let reserve = |bytes: u64| {
+            if bytes > self.shared.byte_limit {
+                return None;
+            }
+            let parent = self.shared.pool.as_ref().map(|p| p.work_parent());
+            parent.map(|p| p.reserve(bytes)).transpose().ok()
+        };
+        let (event, bytes, mut credit, scratch);
+        if a.event.positioned() || b.event.positioned() {
+            // The runs hold their rows by reference. Composing them keeps a few lists,
+            // which can grow to twice their length.
+            scratch = rows.checked_mul(COMPOSE_ROW_BYTES)?;
+            credit = reserve(scratch)?;
+            let composed = a.event.compose_positioned(&b.event)?;
+            bytes = composed.row_bytes();
+            if scratch.checked_add(bytes)? > self.shared.byte_limit {
+                return None;
+            }
+            if let Some(c) = &mut credit {
+                c.try_grow(bytes).ok()?;
+            }
+            event = composed.build();
+        } else {
+            let size = |e: &QueuedEvent| e.lease.as_ref().map_or(0, |l| l.bytes);
+            bytes = size(a).checked_add(size(b))?;
+            scratch = rows.checked_mul(192)?;
+            credit = reserve(bytes.checked_add(scratch)?)?;
+            event = a.event.merge(&b.event)?;
         }
         if let Some(c) = &mut credit {
             c.shrink(scratch).ok()?;
@@ -1122,6 +1181,93 @@ pub(crate) mod tests {
             *slot.borrow_mut() = Some(Box::new(cb));
         });
         TakeHookGuard
+    }
+
+    /// Merging diffs with positions copies a row once for each run that the second diff
+    /// splits it into. The merge is refused before the copies are made when they pass the
+    /// subscription's budget or the pool, and otherwise charged for what they take.
+    #[test]
+    fn a_positioned_merge_is_admitted_by_what_it_makes() {
+        let huge = 100_000;
+        let row = |text: String, position, count| LiveRow {
+            terms: vec![Some(oxrdf::Literal::new_simple_literal(text).into())],
+            count,
+            position: Some(position),
+        };
+        let queued = |event: LiveEvent| {
+            let bytes = event.row_bytes();
+            QueuedEvent::new(event, QueuedLease::new(bytes, None))
+        };
+        let first = |diff: bool| {
+            let rows: Arc<[LiveRow]> = Arc::from(vec![row("x".repeat(huge), 0, 10)]);
+            queued(if diff {
+                LiveEvent::Diff {
+                    commit: 2,
+                    from: 1,
+                    removed: Arc::from(Vec::new()),
+                    added: rows,
+                }
+            } else {
+                LiveEvent::Snapshot {
+                    commit: 2,
+                    vars: Arc::from(vec!["v".to_string()]),
+                    rows,
+                    value: None,
+                    reset: false,
+                }
+            })
+        };
+        // four rows between the copies of the first, which leave five runs of it
+        let next = queued(LiveEvent::Diff {
+            commit: 3,
+            from: 2,
+            removed: Arc::from(Vec::new()),
+            added: (0..4).map(|i| row(format!("{i}"), 3 * i + 2, 1)).collect(),
+        });
+        let s = Store::in_memory(StoreOptions::default());
+        let pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+        let rt = Runtime::open_with_pool(
+            None,
+            s.dataset_id(),
+            RuntimeOptions::default(),
+            Some(pool.clone()),
+        );
+        rt.set_host(Arc::new(crate::runtime::OpenHost));
+        let live = |max: u64| {
+            let o = LiveOptions {
+                max_memory_bytes: Some(max),
+                ..Default::default()
+            };
+            rt.live(&s, "SELECT ?v WHERE { ?s ?p ?v } ORDER BY ?v", None, &o)
+                .unwrap()
+        };
+        for diff in [true, false] {
+            let first = first(diff);
+            let whole = first.event.merge(&next.event).expect("consecutive");
+            let bytes = whole.row_bytes();
+            assert!(bytes > 5 * huge as u64);
+            let scratch = 5 * COMPOSE_ROW_BYTES;
+            assert!(
+                live(bytes + scratch - 1)
+                    .merge_leased(&first, &next)
+                    .is_none()
+            );
+            let fits = live(bytes + scratch);
+            let before = pool.granted();
+            let merged = fits.merge_leased(&first, &next).expect("it fits");
+            assert_eq!(format!("{:?}", merged.event), format!("{whole:?}"));
+            assert_eq!(merged.lease.as_ref().unwrap().bytes, bytes);
+            assert_eq!(pool.granted(), before + bytes, "the scratch is returned");
+            drop(merged);
+            assert_eq!(pool.granted(), before);
+            // the pool refuses it as well
+            let filler = pool
+                .work_parent()
+                .reserve(pool.capacity() - before - bytes)
+                .unwrap();
+            assert!(fits.merge_leased(&first, &next).is_none());
+            assert_eq!(pool.granted(), before + filler.bytes());
+        }
     }
 
     pub(crate) fn enable_evidence_policy(store: &Store, output_iri: &str) {
