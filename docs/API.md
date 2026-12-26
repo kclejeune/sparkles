@@ -4217,9 +4217,11 @@ a POSIX rule, and `/etc/localtime` applies when `TZ` is unset. An empty `TZ` is 
 with daylight saving time must give its transition dates, as in `EST5EDT,M3.2.0,M11.1.0`,
 unless the database has a zone of that name. Any other value falls back to the system's
 timezone, or to UTC when that timezone cannot be loaded. An offset of 24 hours or more also
-reads as UTC. The `TZDIR` variable is not read. `afn:version()` is the Sparkles version.
-`afn:wait(ms)` sleeps that many milliseconds and returns `true`, stopping early when the
-query is cancelled or times out. Three of them differ from ARQ. `afn:collation(c, s)`
+reads as UTC. The `TZDIR` variable is not read. Android and OpenHarmony are not supported
+platforms, and their packed `tzdata` file is not read, so zone names and the system's
+timezone read as UTC there. `afn:version()` is the Sparkles version. `afn:wait(ms)` sleeps
+that many milliseconds and returns `true`, stopping early when the query is cancelled or
+times out. Three of them differ from ARQ. `afn:collation(c, s)`
 returns `s`, so it orders by code point where ARQ orders by the locale's collator.
 `afn:print(x)` and `afn:execTime()` return `true` without printing, as a server has no
 console for them.

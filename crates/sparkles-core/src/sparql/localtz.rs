@@ -4,6 +4,11 @@
 //! thread-local storage. The language bindings are loaded with `dlopen` and have little of
 //! that storage to spend, so this module reads the zone itself and keeps the current offset
 //! in one process-wide atomic.
+//!
+//! Zones are read from files of their own, as Linux, macOS and the BSDs install them. The
+//! single `tzdata` file in which Android and OpenHarmony pack every zone is not supported.
+//! On those systems zone names and the system's zone read as UTC, and only POSIX rules and
+//! absolute paths to zone files give another offset.
 
 use chrono::{DateTime, Datelike, NaiveDate};
 use std::io::Read;
@@ -121,8 +126,14 @@ struct Block<'a> {
     starts: &'a [u8],
     /// The local time types, of six bytes each.
     types: &'a [u8],
+    /// The names of the local time types, each ending in a zero byte.
+    names: &'a [u8],
     /// The leap seconds, each a time and a four-byte total correction.
     leaps: &'a [u8],
+    /// Whether each type's transitions were given in standard time, or none.
+    standard_indicators: &'a [u8],
+    /// Whether each type's transitions were given in UT, or none.
+    ut_indicators: &'a [u8],
 }
 
 impl<'a> Block<'a> {
@@ -135,61 +146,157 @@ impl<'a> Block<'a> {
         let mut count = || usize::try_from(signed_be(take(rest, 4)?)).ok();
         let (ut_indicators, standard_indicators) = (count()?, count()?);
         let (leaps, times, types, names) = (count()?, count()?, count()?, count()?);
-        let block = Block {
+        let indicators_fit = |n: usize| n == 0 || n == types;
+        if types == 0
+            || names == 0
+            || !indicators_fit(ut_indicators)
+            || !indicators_fit(standard_indicators)
+        {
+            return None;
+        }
+        // The fields are in the order of the file.
+        Some(Block {
             version,
             time_size,
             times: take(rest, times.checked_mul(time_size)?)?,
             starts: take(rest, times)?,
             types: take(rest, types.checked_mul(6)?)?,
-            leaps: {
-                take(rest, names)?;
-                take(rest, leaps.checked_mul(time_size + 4)?)?
-            },
-        };
-        take(rest, standard_indicators)?;
-        take(rest, ut_indicators)?;
-        Some(block)
+            names: take(rest, names)?,
+            leaps: take(rest, leaps.checked_mul(time_size + 4)?)?,
+            standard_indicators: take(rest, standard_indicators)?,
+            ut_indicators: take(rest, ut_indicators)?,
+        })
+    }
+
+    /// The local time types, or `None` when one is malformed.
+    fn local_types(&self) -> Option<Vec<LocalType<'a>>> {
+        let names = self.names;
+        let indicator = |indicators: &[u8], i: usize| indicators.get(i).copied().unwrap_or(0);
+        self.types
+            .chunks_exact(6)
+            .enumerate()
+            .map(|(i, record)| {
+                let (offset, rest) = record.split_at(4);
+                let offset = i32::try_from(signed_be(offset)).ok()?;
+                let daylight = match rest[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let name = names.get(usize::from(rest[1])..)?;
+                let name = &name[..name.iter().position(|&b| b == 0)?];
+                // A transition given in UT is also given in standard time.
+                let indicators = (
+                    indicator(self.standard_indicators, i),
+                    indicator(self.ut_indicators, i),
+                );
+                let valid = offset != i32::MIN
+                    && (name.is_empty() || is_zone_name(name))
+                    && indicators != (0, 1);
+                valid.then_some(LocalType {
+                    offset,
+                    daylight,
+                    name,
+                })
+            })
+            .collect()
+    }
+
+    /// The times of the leap seconds and their total corrections, or `None` when they are
+    /// not one second each and at least 28 days apart.
+    fn leap_seconds(&self) -> Option<Vec<(i64, i64)>> {
+        const MIN_INTERVAL: i64 = 28 * DAY as i64 - 1;
+        let leaps: Vec<(i64, i64)> = self
+            .leaps
+            .chunks_exact(self.time_size + 4)
+            .map(|leap| {
+                let (time, correction) = leap.split_at(self.time_size);
+                (signed_be(time), signed_be(correction))
+            })
+            .collect();
+        let first = leaps
+            .first()
+            .is_none_or(|&(time, correction)| time >= 0 && correction.abs() == 1);
+        let apart = leaps.windows(2).all(|pair| {
+            pair[1].0.saturating_sub(pair[0].0) >= MIN_INTERVAL
+                && (pair[1].1 - pair[0].1).abs() == 1
+        });
+        (first && apart).then_some(leaps)
     }
 }
 
-/// The offset at `now` in the zone that a TZif file describes. `None` when it is malformed.
+/// Standard or daylight saving time in one zone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalType<'a> {
+    offset: i32,
+    daylight: bool,
+    /// Empty when a zone file gives none.
+    name: &'a [u8],
+}
+
+/// The offset at `now` in the zone that a TZif file describes. The whole file is checked
+/// first, so a malformed one gives `None` at every time.
 fn tzif_offset(data: &[u8], now: i64) -> Option<i32> {
     let mut rest = data;
-    // Version 1 has only a block of 32-bit times. Later versions repeat it with 64-bit times
-    // and end in a rule for the time after the last transition.
+    // Version 1 has only a block of 32-bit times. Versions 2 and 3 repeat it with 64-bit
+    // times and end in a rule for the time after the last transition.
     let mut block = Block::read(&mut rest, 4)?;
-    let mut rule = "";
-    if block.version != 0 {
-        block = Block::read(&mut rest, 8)?;
-        let footer = rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
-        rule = std::str::from_utf8(footer).ok()?;
+    let mut rule = None;
+    match block.version {
+        0 if rest.is_empty() => {}
+        version @ (b'2' | b'3') => {
+            block = Block::read(&mut rest, 8)?;
+            if block.version != version {
+                return None;
+            }
+            let footer = rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
+            if !footer.is_empty() {
+                let footer = std::str::from_utf8(footer).ok()?;
+                rule = Some(Rule::parse(footer, version == b'3')?);
+            }
+        }
+        _ => return None,
+    }
+
+    let types = block.local_types()?;
+    let leaps = block.leap_seconds()?;
+    let times: Vec<i64> = block
+        .times
+        .chunks_exact(block.time_size)
+        .map(signed_be)
+        .collect();
+    let starts = block.starts;
+    if !times.is_sorted_by(|a, b| a < b) || starts.iter().any(|&t| usize::from(t) >= types.len()) {
+        return None;
+    }
+    if let (Some(rule), Some(&time), Some(&start)) = (&rule, times.last(), starts.last()) {
+        // The rule must agree with the last transition where it takes over.
+        let correction = leaps
+            .iter()
+            .rfind(|(leap, _)| *leap < time)
+            .map_or(0, |(_, correction)| *correction);
+        if rule.at(time.checked_sub(correction)?)? != types[usize::from(start)] {
+            return None;
+        }
     }
 
     // The transitions of the database's `right` zones count leap seconds.
     let mut counted = now;
-    for leap in block.leaps.chunks_exact(block.time_size + 4) {
-        let (time, correction) = leap.split_at(block.time_size);
-        if counted < signed_be(time) {
+    for (time, correction) in leaps {
+        if counted < time {
             break;
         }
-        counted = now.checked_add(signed_be(correction))?;
+        counted = now.checked_add(correction)?;
     }
-
-    let times = block.times.chunks_exact(block.time_size);
-    if !times.clone().map(signed_be).is_sorted_by(|a, b| a < b) {
-        return None;
-    }
-    let passed = times.take_while(|time| signed_be(time) <= counted).count();
-    if passed == block.starts.len() && !rule.is_empty() {
-        return rule_offset(rule, block.version >= b'3', now);
+    let passed = times.partition_point(|&time| time <= counted);
+    if passed == times.len()
+        && let Some(rule) = rule
+    {
+        return Some(rule.at(now)?.offset);
     }
     // The first type applies before the first transition.
-    let start = match passed.checked_sub(1) {
-        Some(last) => usize::from(block.starts[last]),
-        None => 0,
-    };
-    let offset = block.types.chunks_exact(6).nth(start)?.get(..4)?;
-    i32::try_from(signed_be(offset)).ok()
+    let start = passed.checked_sub(1).map_or(0, |last| starts[last]);
+    Some(types[usize::from(start)].offset)
 }
 
 /// The day of a year on which daylight saving time starts or ends.
@@ -239,44 +346,84 @@ impl Change {
     }
 }
 
-/// The offset at `now` under a POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`. `None` when it
-/// is malformed or has daylight saving time without its dates. `extended` admits the times
-/// of day from -167 to 167 hours that TZif files use since version 3.
-fn rule_offset(rule: &str, extended: bool, now: i64) -> Option<i32> {
-    let mut rest = rule;
-    zone_name(&mut rest)?;
-    // POSIX counts offsets west of UTC.
-    let standard = -signed_time(&mut rest, 23)?;
-    if rest.is_empty() {
-        return Some(standard);
-    }
-    zone_name(&mut rest)?;
-    let daylight = if rest.starts_with(',') {
-        standard + HOUR
-    } else {
-        -signed_time(&mut rest, 23)?
-    };
-    let start = change(&mut rest, extended)?;
-    let end = change(&mut rest, extended)?;
-    if !rest.is_empty() {
-        return None;
+/// A POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`.
+struct Rule<'a> {
+    standard: LocalType<'a>,
+    /// Daylight saving time with its start and end, in a zone that has it.
+    daylight: Option<(LocalType<'a>, Change, Change)>,
+}
+
+impl<'a> Rule<'a> {
+    /// `None` when the rule is malformed or has daylight saving time without its dates.
+    /// `extended` admits the times of day from -167 to 167 hours that TZif files use since
+    /// version 3.
+    fn parse(rule: &'a str, extended: bool) -> Option<Rule<'a>> {
+        let mut rest = rule;
+        let name = zone_name(&mut rest)?;
+        let standard = LocalType {
+            // POSIX counts offsets west of UTC.
+            offset: -signed_time(&mut rest, 23)?,
+            daylight: false,
+            name,
+        };
+        if rest.is_empty() {
+            return Some(Rule {
+                standard,
+                daylight: None,
+            });
+        }
+        let name = zone_name(&mut rest)?;
+        let offset = if rest.starts_with(',') {
+            standard.offset + HOUR
+        } else {
+            -signed_time(&mut rest, 23)?
+        };
+        let daylight = LocalType {
+            offset,
+            daylight: true,
+            name,
+        };
+        let start = change(&mut rest, extended)?;
+        let end = change(&mut rest, extended)?;
+        rest.is_empty().then_some(Rule {
+            standard,
+            daylight: Some((daylight, start, end)),
+        })
     }
 
-    let year = DateTime::from_timestamp(now, 0)?.year();
-    // South of the equator, daylight saving time ends in the year after it starts.
-    let ends_next_year = start.at(year, standard)? > end.at(year, daylight)?;
-    // A time of day outside 0 to 24 hours can move a change into a neighbouring year.
-    for from in year - 2..=year + 1 {
-        let until = from + i32::from(ends_next_year);
-        if start.at(from, standard)? <= now && now < end.at(until, daylight)? {
-            return Some(daylight);
+    /// The local time type at `now`, or `None` when its year is out of range.
+    fn at(&self, now: i64) -> Option<LocalType<'a>> {
+        let standard = self.standard;
+        let Some((daylight, start, end)) = &self.daylight else {
+            return Some(standard);
+        };
+        let year = DateTime::from_timestamp(now, 0)?.year();
+        // South of the equator, daylight saving time ends in the year after it starts.
+        let ends_next_year = start.at(year, standard.offset)? > end.at(year, daylight.offset)?;
+        // A time of day outside 0 to 24 hours can move a change into a neighbouring year.
+        for from in year - 2..=year + 1 {
+            let until = from + i32::from(ends_next_year);
+            if start.at(from, standard.offset)? <= now && now < end.at(until, daylight.offset)? {
+                return Some(*daylight);
+            }
         }
+        Some(standard)
     }
-    Some(standard)
+}
+
+/// The offset at `now` under a POSIX rule, or `None` when [`Rule::parse`] refuses it.
+fn rule_offset(rule: &str, extended: bool, now: i64) -> Option<i32> {
+    Some(Rule::parse(rule, extended)?.at(now)?.offset)
+}
+
+/// Whether `name` can be a zone abbreviation.
+fn is_zone_name(name: &[u8]) -> bool {
+    let valid = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-');
+    (3..=7).contains(&name.len()) && name.iter().all(valid)
 }
 
 /// Reads a zone abbreviation, which is letters or is quoted as in `<+0545>`.
-fn zone_name(rest: &mut &str) -> Option<()> {
+fn zone_name<'a>(rest: &mut &'a str) -> Option<&'a [u8]> {
     let name;
     if let Some(quoted) = rest.strip_prefix('<') {
         (name, *rest) = quoted.split_once('>')?;
@@ -286,8 +433,7 @@ fn zone_name(rest: &mut &str) -> Option<()> {
             .unwrap_or(rest.len());
         (name, *rest) = rest.split_at(end);
     }
-    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'-';
-    ((3..=7).contains(&name.len()) && name.bytes().all(valid)).then_some(())
+    is_zone_name(name.as_bytes()).then_some(name.as_bytes())
 }
 
 /// Reads a decimal number of at most `max`.
@@ -536,18 +682,20 @@ mod tests {
         }
     }
 
-    /// A version 3 file with one transition, from one hour to two at `JANUARY`, and `rule`.
-    fn tzif(rule: &str) -> Vec<u8> {
+    /// A version 3 file whose type changes from one hour to two at `times`, with `rule`.
+    fn tzif(times: &[i64], rule: &str) -> Vec<u8> {
         let mut data = Vec::new();
         for size in [4, 8] {
             data.extend_from_slice(b"TZif3");
             data.extend_from_slice(&[0; 15]);
             // UT indicators, standard indicators, leap seconds, transitions, types, names
-            for count in [0_u32, 0, 0, 1, 2, 4] {
+            for count in [0, 0, 0, u32::try_from(times.len()).unwrap(), 2, 4] {
                 data.extend_from_slice(&count.to_be_bytes());
             }
-            data.extend_from_slice(&JANUARY.to_be_bytes()[8 - size..]);
-            data.push(1);
+            for time in times {
+                data.extend_from_slice(&time.to_be_bytes()[8 - size..]);
+            }
+            data.resize(data.len() + times.len(), 1);
             for offset in [HOUR, 2 * HOUR] {
                 data.extend_from_slice(&offset.to_be_bytes());
                 data.extend_from_slice(&[0, 0]);
@@ -558,18 +706,125 @@ mod tests {
         data
     }
 
+    const DAYLIGHT_RULE: &str = "AAA-2BBB,M3.2.0,M11.1.0";
+
+    /// Files that `chrono` refuses too, each with what is wrong with it.
+    fn malformed_files() -> Vec<(&'static str, Vec<u8>)> {
+        let mut files: Vec<_> = [
+            ("not a rule", "AAA"),
+            ("rule with another offset", "AAA-3"),
+            ("rule with another name", "BBB-2"),
+            ("rule in daylight saving time", "BBB-1AAA,0/0,J365/25"),
+        ]
+        .map(|(what, rule)| (what, tzif(&[JANUARY], rule)))
+        .into();
+        files.push(("equal transitions", tzif(&[JANUARY, JANUARY], "")));
+        files.push(("descending transitions", tzif(&[JULY, JANUARY], "")));
+        // The first block takes 65 bytes and the second header 44.
+        for (what, at, byte) in [
+            ("version 1 with a second block", 4, 0),
+            ("version before 2", 4, b'1'),
+            ("version after 3", 4, b'4'),
+            ("second magic number", 65, b'X'),
+            ("one UT indicator for two types", 88, 1),
+            ("transition to a third type", 117, 2),
+            ("daylight saving indicator", 122, 2),
+            ("name past the names", 123, 4),
+            ("character of a name", 130, b'_'),
+            ("name without an end", 133, b'A'),
+        ] {
+            let mut data = tzif(&[JANUARY], "");
+            data[at] = byte;
+            files.push((what, data));
+        }
+        files
+    }
+
     #[test]
     fn zone_files_give_transitions_then_their_rule() {
-        let data = tzif("");
+        let data = tzif(&[JANUARY], "");
         assert_eq!(tzif_offset(&data, JANUARY - 1), Some(HOUR));
         assert_eq!(tzif_offset(&data, JANUARY), Some(2 * HOUR));
-        let data = tzif("AAA-3");
+        assert_eq!(tzif_offset(&data, JULY), Some(2 * HOUR));
+        let data = tzif(&[JANUARY], DAYLIGHT_RULE);
         assert_eq!(tzif_offset(&data, JANUARY - 1), Some(HOUR));
-        assert_eq!(tzif_offset(&data, JANUARY), Some(3 * HOUR));
+        assert_eq!(tzif_offset(&data, JANUARY), Some(2 * HOUR));
+        assert_eq!(tzif_offset(&data, JULY), Some(3 * HOUR));
+        // Without transitions, the rule applies at all times.
+        let data = tzif(&[], DAYLIGHT_RULE);
+        assert_eq!(tzif_offset(&data, JANUARY - 1), Some(2 * HOUR));
+    }
+
+    #[test]
+    fn malformed_zone_files_are_refused_at_every_time() {
+        let mut files = malformed_files();
+        let data = tzif(&[JANUARY], DAYLIGHT_RULE);
         for len in 0..data.len() {
-            assert_eq!(tzif_offset(&data[..len], JANUARY), None, "{len}");
+            files.push(("truncated", data[..len].to_vec()));
         }
-        assert_eq!(tzif_offset(&tzif("AAA"), JANUARY), None);
+        let mut data = tzif(&[JANUARY], "");
+        data[69] = b'2';
+        files.push(("two versions", data));
+        for (what, data) in files {
+            for now in [JANUARY - 1, JANUARY, JULY] {
+                let len = data.len();
+                assert_eq!(tzif_offset(&data, now), None, "{what}, {len} bytes, {now}");
+            }
+        }
+    }
+
+    /// `TZ` can name a file. A malformed one gives the system's zone, as it does in `chrono`.
+    #[test]
+    fn zone_files_match_chrono() {
+        // `chrono` looks for the system's zone in this directory only.
+        if !Path::new(ZONE_DIRECTORIES[0]).exists() {
+            return;
+        }
+        let mut files = malformed_files();
+        files.push(("valid", tzif(&[JANUARY], "")));
+        files.push(("valid with a rule", tzif(&[JANUARY], DAYLIGHT_RULE)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zone");
+        for (what, data) in files {
+            println!("{what}");
+            std::fs::write(&path, data).unwrap();
+            offset_under(Some(path.to_str().unwrap()), true);
+        }
+    }
+
+    #[test]
+    fn leap_seconds_are_checked() {
+        let block = |leaps: &[(i64, i32)]| {
+            let mut bytes = Vec::new();
+            for (time, correction) in leaps {
+                bytes.extend_from_slice(&time.to_be_bytes());
+                bytes.extend_from_slice(&correction.to_be_bytes());
+            }
+            let block = Block {
+                version: b'2',
+                time_size: 8,
+                times: &[],
+                starts: &[],
+                types: &[],
+                names: &[],
+                leaps: &bytes,
+                standard_indicators: &[],
+                ut_indicators: &[],
+            };
+            block.leap_seconds()
+        };
+        // The leap seconds at the end of June and of December 1972.
+        let valid = [(78_796_800, 1), (94_694_401, 2)];
+        assert_eq!(block(&valid), Some(vec![(78_796_800, 1), (94_694_401, 2)]));
+        assert_eq!(block(&[]), Some(Vec::new()));
+        for leaps in [
+            &[(78_796_800, 2)][..],
+            &[(-1, 1)],
+            &[(78_796_800, 1), (94_694_401, 3)],
+            &[(78_796_800, 1), (78_796_801, 2)],
+        ] {
+            assert_eq!(block(leaps), None, "{leaps:?}");
+        }
     }
 
     #[test]

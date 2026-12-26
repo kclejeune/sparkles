@@ -459,6 +459,10 @@
 - Fixed the query text that Sparkles writes for a filter followed by other elements, such
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.
+- `afn:system-timezone` and `afn:nowtz` read the timezone without thread-local storage,
+  which keeps the Node addon within its limit for that storage. The packed `tzdata` file of
+  Android and OpenHarmony, which are not supported platforms, is no longer read, so zone
+  names and the system's timezone read as UTC there.
 
 ### Reasoning in Ask and Explore's facets
 
