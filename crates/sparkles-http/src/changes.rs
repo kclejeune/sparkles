@@ -154,6 +154,7 @@ impl Ask {
             max_commits: self.limit,
             max_quads: self.max_quads,
             cancel: self.cancel.clone(),
+            cancellation: None,
             // each page of a waiting request starts its own
             deadline: Instant::now().checked_add(self.timeout),
             graphs: self.graphs.clone(),

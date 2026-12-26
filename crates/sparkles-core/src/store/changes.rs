@@ -35,6 +35,8 @@ pub struct ChangesOptions {
     /// listed without them.
     pub max_quads: u64,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Additional cancellation sources, intersected with `cancel`.
+    pub cancellation: Option<crate::task::Cancellation>,
     pub deadline: Option<Instant>,
     /// The graphs the caller may read (`None`: every graph). Each commit lists only its
     /// changes in these graphs, and they alone count against `max_quads`.
@@ -47,6 +49,7 @@ impl Default for ChangesOptions {
             max_commits: 100,
             max_quads: 0,
             cancel: None,
+            cancellation: None,
             deadline: None,
             graphs: None,
         }
@@ -317,7 +320,7 @@ impl ChangesOptions {
             graph: graph.cloned(),
             max_quads,
             cancel: self.cancel.clone(),
-            cancellation: None,
+            cancellation: self.cancellation.clone(),
             deadline: self.deadline,
             graphs: self.graphs.clone(),
             terms: None,
@@ -396,6 +399,7 @@ impl Store {
         // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -432,6 +436,7 @@ impl Store {
         Self::check_change_feed_triple_admission(o)?;
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -801,6 +806,7 @@ impl Store {
         o.check()?;
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -935,6 +941,7 @@ impl Store {
         };
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -1033,6 +1040,7 @@ impl Store {
         };
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
+            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };

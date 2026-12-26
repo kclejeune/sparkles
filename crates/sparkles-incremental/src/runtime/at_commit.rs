@@ -326,9 +326,11 @@ impl CommitViews for Runtime {
         let mut delta = None;
         for cell in cells {
             // A build runs under the circuit's lock, so its status is read first: a
-            // commit does not wait for the first evaluation of a view.
-            let building = cell.info.lock().status == Status::Building;
-            if building && !cell.discarded.load(Ordering::Acquire) {
+            // commit does not wait for the first evaluation of a view. It does wait for
+            // the evaluation that replaces a discarded state. That one ends with the
+            // status and then the flag, so the flag is read before the status.
+            let discarded = cell.discarded.load(Ordering::Acquire);
+            if !discarded && cell.info.lock().status == Status::Building {
                 continue;
             }
             let reject = cell.schedule == Schedule::Commit { reject: true };

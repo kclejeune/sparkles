@@ -662,7 +662,6 @@ impl Runtime {
             self.fail_inside(cell, st, e, inside, deferred);
             return;
         }
-        cell.discarded.store(false, Ordering::Release);
         let snap = store.snapshot();
         let before = st.circuit.applied;
         let had_snap = st.circuit.snap.is_some();
@@ -699,6 +698,9 @@ impl Runtime {
             }
             Err(e) => self.fail_inside(cell, st, e, inside, deferred),
         }
+        // Only now, after the status, so that a commit during the evaluation waits for it
+        // instead of taking it for the view's first.
+        cell.discarded.store(false, Ordering::Release);
     }
 
     pub(super) fn advance(

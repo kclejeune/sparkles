@@ -296,6 +296,7 @@ impl Store {
             let entries: Vec<_> = {
                 let wo = crate::guard::WriteOptions {
                     cancel: o.cancel.clone(),
+                    cancellation: o.cancellation.clone(),
                     deadline: o.deadline,
                     ..Default::default()
                 };
@@ -490,6 +491,15 @@ mod tests {
                 store.commit_deltas(0, &cancelled),
                 Err(Error::Cancelled)
             ));
+            let source = ChangesOptions {
+                cancellation: Some(crate::task::Cancellation::from_check(|| true)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                store.commit_deltas(0, &source),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(store.changes(0, &source), Err(Error::Cancelled)));
             let expired = ChangesOptions {
                 deadline: Some(std::time::Instant::now()),
                 ..Default::default()

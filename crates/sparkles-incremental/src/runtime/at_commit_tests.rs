@@ -496,3 +496,203 @@ fn a_rebuild_that_moves_ties_at_one_commit_ends_the_order() {
     assert!(matches!(live.try_next(), Some(LiveEvent::Diff { .. })));
     assert_eq!(live.order(), Some(renewed));
 }
+
+/// A control whose further source cancels from its check number `at` on (from 0), and
+/// the number of its checks so far.
+fn cancelled_at(at: usize) -> (Control, Arc<AtomicUsize>) {
+    let checks = Arc::new(AtomicUsize::new(0));
+    let seen = checks.clone();
+    let source = Cancellation::from_check(move || seen.fetch_add(1, Ordering::SeqCst) >= at);
+    let mut control = Control::none();
+    control.cancel = control.cancel.with_sources(source);
+    (control, checks)
+}
+
+/// The changes a catch-up reads, net or one commit at a time as for `keepCommits`, end
+/// with every source of the writer's cancellation, whichever check of the change reader
+/// or of the collection after it meets it.
+#[test]
+fn a_cancelled_writer_collects_no_changes() {
+    let s = Store::in_memory(StoreOptions::default());
+    let _recent = s.subscribe_deltas();
+    insert(&s, 0, 3000).unwrap();
+    insert(&s, 3000, 3000).unwrap();
+    // the checks of the change reader alone
+    let (control, checks) = cancelled_at(usize::MAX);
+    let options = sparkles_core::store::ChangesOptions {
+        max_commits: 1000,
+        cancellation: control.cancel.sources().cloned(),
+        ..Default::default()
+    };
+    assert_eq!(s.commit_deltas(0, &options).unwrap().commits.len(), 2);
+    let reader = checks.load(Ordering::SeqCst);
+    assert!(reader > 0);
+
+    let net = |control: &Control| {
+        let d = DeltaSet::read(&s, 0, control);
+        assert_eq!(d.added.len(), if d.complete { 6000 } else { 0 });
+        d.complete
+    };
+    let stepped = |control: &Control| match DeltaSet::steps(&s, 0, control) {
+        Some(steps) => {
+            assert_eq!(steps.len(), 2);
+            true
+        }
+        None => false,
+    };
+    type Probe<'a> = (&'a str, &'a dyn Fn(&Control) -> bool);
+    let collections: [Probe<'_>; 2] = [("net", &net), ("stepped", &stepped)];
+    for (what, collect) in collections {
+        let (control, checks) = cancelled_at(usize::MAX);
+        assert!(collect(&control), "{what}");
+        let all = checks.load(Ordering::SeqCst);
+        assert!(all > reader, "{what}: the collection checks too");
+        for at in 0..all {
+            let (control, checks) = cancelled_at(at);
+            assert!(
+                !collect(&control),
+                "{what}: cancelled at check {at} of {all}"
+            );
+            let asked = checks.load(Ordering::SeqCst);
+            assert!(asked <= at + 2, "{what}: {asked} checks after check {at}");
+        }
+    }
+}
+
+/// A writer that is cancelled while a view catches up fails as cancelled wherever the
+/// cancellation meets it, with and without `keepCommits`, and suspends no view.
+#[test]
+fn a_writer_cancelled_during_a_catch_up_suspends_no_view() {
+    for keep in [0, 4] {
+        let mut cancelled = 0;
+        for at in (0..).map(|n| n * 3) {
+            let s = Store::in_memory(StoreOptions::default());
+            let rt = runtime(&s, RuntimeOptions::default());
+            let def = ViewDef {
+                keep_commits: keep,
+                ..at_commit(ROWS)
+            };
+            rt.put(&s, "v", def).unwrap();
+            rt.round(&s);
+            // commits that do not wait for the busy circuit leave it behind
+            let held = cell(&rt, "v");
+            let busy = held.state.lock();
+            rt.set_options(RuntimeOptions {
+                pass_timeout: Duration::from_millis(5),
+                ..Default::default()
+            });
+            insert(&s, 0, 2000).unwrap();
+            insert(&s, 2000, 2000).unwrap();
+            rt.set_options(RuntimeOptions::default());
+            drop(busy);
+            assert_eq!(state(&rt, &s, "v"), ViewState::Behind { commits: 2 });
+            let (control, _) = cancelled_at(at);
+            let written = insert_with(
+                &s,
+                WriteOptions {
+                    cancellation: control.cancel.sources().cloned(),
+                    ..Default::default()
+                },
+            );
+            let what = format!("keepCommits {keep}, check {at}");
+            let done = match written {
+                Ok(()) => true,
+                Err(Error::Cancelled) => false,
+                Err(e) => panic!("{what}: {e}"),
+            };
+            let after = state(&rt, &s, "v");
+            assert!(!matches!(after, ViewState::Suspended { .. }), "{what}");
+            rt.round(&s);
+            assert_eq!(state(&rt, &s, "v"), ViewState::Current, "{what}");
+            assert!(complete(&rt, &s, "v"), "{what}");
+            if done {
+                break;
+            }
+            cancelled += 1;
+        }
+        assert!(cancelled > 0, "keepCommits {keep}");
+    }
+}
+
+/// An abandoned commit whose pass evaluated an ordered view again returns the rows of
+/// the moves with the rest of the state, before any round recovers the view.
+#[test]
+fn an_abandoned_evaluation_keeps_no_moves() {
+    for abandoned in [false, true] {
+        let s = Store::in_memory(StoreOptions::default());
+        insert(&s, 0, 50).unwrap();
+        let rt = runtime(&s, RuntimeOptions::default());
+        rt.put(&s, "v", at_commit(&format!("{ROWS} ORDER BY ?v ?s")))
+            .unwrap();
+        rt.round(&s);
+        let cell = cell(&rt, "v");
+        // the pass inside the next commit evaluates the query again
+        cell.state.lock().circuit.require_rebuild();
+        let refuse = PublishHook::new(|| Err(Error::invalid("refused")));
+        let written = insert_with(
+            &s,
+            WriteOptions {
+                before_publish: abandoned.then_some(refuse),
+                ..Default::default()
+            },
+        );
+        assert_eq!(written.is_err(), abandoned);
+        {
+            let st = cell.state.lock();
+            let moves = st.circuit.moves_row_count();
+            if abandoned {
+                assert_eq!(moves, None, "the abandoned moves are dropped");
+                assert_eq!(st.circuit.result.total(), 0);
+            } else {
+                assert!(
+                    moves.is_some_and(|n| n > 0),
+                    "the evaluation has moves to report"
+                );
+            }
+        }
+        rt.round(&s);
+        assert_eq!(state(&rt, &s, "v"), ViewState::Current);
+        assert!(complete(&rt, &s, "v"));
+    }
+}
+
+/// After an abandoned commit the worker evaluates the view again. A write meanwhile waits
+/// for that evaluation, so a view that rejects still holds.
+#[test]
+fn a_write_waits_for_the_evaluation_after_an_abandoned_commit() {
+    const WAIT: Duration = Duration::from_secs(20);
+    let s = Store::in_memory(StoreOptions::default());
+    insert(&s, 0, 5).unwrap();
+    let rt = runtime(&s, RuntimeOptions::default());
+    let small = ViewDef {
+        memory_bytes: 1 << 20,
+        ..guarding(ROWS)
+    };
+    rt.put(&s, "v", small).unwrap();
+    rt.round(&s);
+    insert(&s, 100, 20_000).unwrap_err();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let paused = Mutex::new(Some((entered_tx, release_rx)));
+    *rt.note_pass_hook.lock() = Some(Arc::new(move |_| {
+        let first = paused.lock().take();
+        if let Some((entered, release)) = first {
+            entered.send(()).unwrap();
+            let _ = release.recv_timeout(WAIT);
+        }
+    }));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| rt.round(&s));
+        entered.recv_timeout(WAIT).expect("the evaluation runs");
+        let writer = scope.spawn(|| insert(&s, 100, 20_000));
+        std::thread::sleep(Duration::from_millis(60));
+        release.send(()).unwrap();
+        let e = writer.join().unwrap().expect_err("the view holds");
+        assert_eq!(e.code(), "view-maintenance", "{e}");
+        worker.join().unwrap();
+    });
+    *rt.note_pass_hook.lock() = None;
+    insert(&s, 50, 1).unwrap();
+    assert_eq!(state(&rt, &s, "v"), ViewState::Current);
+    assert!(complete(&rt, &s, "v"));
+}

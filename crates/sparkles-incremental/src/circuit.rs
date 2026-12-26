@@ -48,8 +48,28 @@ pub struct DeltaSet {
     old: OnceLock<std::result::Result<Arc<Snapshot>, String>>,
 }
 
+/// Checks a control on every 1024th change that a loop collects, so that a cancelled
+/// writer does not wait for a long run of commits.
+struct Poll<'a> {
+    control: &'a Control,
+    seen: usize,
+}
+
+impl<'a> Poll<'a> {
+    fn new(control: &'a Control) -> Poll<'a> {
+        Poll { control, seen: 0 }
+    }
+
+    /// Count one change, and tell whether the control has ended the work.
+    fn stopped(&mut self) -> bool {
+        self.seen += 1;
+        self.seen.is_multiple_of(1024) && self.control.check().is_err()
+    }
+}
+
 impl DeltaSet {
-    /// The net changes after commit `after` up to the store's head.
+    /// The net changes after commit `after` up to the store's head. A cancellation or a
+    /// deadline of `control` ends the collection and leaves the set incomplete.
     pub fn read(store: &Store, after: u64, control: &Control) -> DeltaSet {
         let snap = store.snapshot();
         let mut d = DeltaSet {
@@ -64,11 +84,13 @@ impl DeltaSet {
             return d;
         }
         let mut net: FxHashMap<[Id; 4], i64> = FxHashMap::default();
+        let mut poll = Poll::new(control);
         let mut at = after;
         let o = ChangesOptions {
             max_commits: 1000,
             max_quads: MAX_PASS_CHANGES as u64,
             cancel: Some(control.cancel.flag()),
+            cancellation: control.cancel.sources().cloned(),
             deadline: control.deadline,
             ..Default::default()
         };
@@ -94,6 +116,10 @@ impl DeltaSet {
                 }
                 for (qs, sign) in [(&c.removed, -1), (&c.added, 1)] {
                     for q in qs {
+                        if poll.stopped() {
+                            d.complete = false;
+                            break 'pages;
+                        }
                         let n = net.entry(*q).or_default();
                         *n += sign;
                         if *n == 0 {
@@ -113,6 +139,12 @@ impl DeltaSet {
         }
         if d.complete {
             for (q, n) in net {
+                if poll.stopped() {
+                    d.complete = false;
+                    d.added = Vec::new();
+                    d.removed = Vec::new();
+                    break;
+                }
                 match n.cmp(&0) {
                     std::cmp::Ordering::Greater => d.added.push(q),
                     std::cmp::Ordering::Less => d.removed.push(q),
@@ -130,16 +162,19 @@ impl DeltaSet {
     /// the previous one as [`Steps::next`] yields it, so no history is read and at most
     /// two derived snapshots are alive. The last set leads to the head's own snapshot.
     /// `None` when some commit's changes are not known, when the commits list more than
-    /// [`MAX_PASS_CHANGES`] changes together, or when a generation switch interrupts
-    /// the listing: a reader then evaluates again at the head.
+    /// [`MAX_PASS_CHANGES`] changes together, when a generation switch interrupts the
+    /// listing, or when `control` ends it: a reader then evaluates again at the head,
+    /// under the same control.
     pub fn steps(store: &Store, after: u64, control: &Control) -> Option<Steps> {
         let snap = store.snapshot();
         let mut commits = std::collections::VecDeque::new();
         let mut net: FxHashMap<[Id; 4], i64> = FxHashMap::default();
+        let mut poll = Poll::new(control);
         let o = ChangesOptions {
             max_commits: 1000,
             max_quads: MAX_PASS_CHANGES as u64,
             cancel: Some(control.cancel.flag()),
+            cancellation: control.cancel.sources().cloned(),
             deadline: control.deadline,
             ..Default::default()
         };
@@ -161,11 +196,13 @@ impl DeltaSet {
                 if listed > MAX_PASS_CHANGES {
                     return None;
                 }
-                for q in &c.removed {
-                    *net.entry(*q).or_insert(0) -= 1;
-                }
-                for q in &c.added {
-                    *net.entry(*q).or_insert(0) += 1;
+                for (qs, sign) in [(&c.removed, -1), (&c.added, 1)] {
+                    for q in qs {
+                        if poll.stopped() {
+                            return None;
+                        }
+                        *net.entry(*q).or_insert(0) += sign;
+                    }
                 }
                 at = c.seq;
                 commits.push_back(c);
@@ -173,6 +210,9 @@ impl DeltaSet {
         }
         let (mut added, mut removed) = (Vec::new(), Vec::new());
         for (q, n) in net {
+            if poll.stopped() {
+                return None;
+            }
             match n.cmp(&0) {
                 std::cmp::Ordering::Greater => added.push(q),
                 std::cmp::Ordering::Less => removed.push(q),
@@ -720,7 +760,7 @@ impl Circuit {
         self.budget.drain_retired()
     }
 
-    /// Free all operator, result, term, provenance and snapshot state and detach all
+    /// Free all operator, result, move, term, provenance and snapshot state and detach all
     /// persistent state credit down to zero (when no external/scratch bytes remain).
     pub(crate) fn clear_state(&mut self) {
         self.root.clear();
@@ -734,6 +774,7 @@ impl Circuit {
         self.snap = None;
         self.version = None;
         self.slots = None;
+        self.reset_moves = None;
         self.rebuild_pending = false;
         self.budget.clear_state();
     }
@@ -2775,7 +2816,7 @@ impl Circuit {
 
     /// Keep the last publication for comparison. The next pass must replace
     /// the entire operator tree and result before publishing again.
-    fn require_rebuild(&mut self) {
+    pub(crate) fn require_rebuild(&mut self) {
         self.slots = None;
         self.version_stale = true;
         self.rebuild_pending = true;
