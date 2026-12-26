@@ -173,12 +173,12 @@ pub fn minimal_edit(old: &str, new: &str) -> Option<Edit> {
 /// [`minimal_edit`], or `None` once `late` says so, which is asked after every [`CHUNK`]
 /// bytes.
 pub fn minimal_edit_by(old: &str, new: &str, late: &dyn Fn() -> bool) -> Option<Option<Edit>> {
-    if old == new {
-        return Some(None);
-    }
     let (o, n) = (old.as_bytes(), new.as_bytes());
     let max = o.len().min(n.len());
     let mut p = equal_run(o.iter().zip(n), late)?;
+    if p == o.len() && p == n.len() {
+        return Some(None);
+    }
     while !(old.is_char_boundary(p) && new.is_char_boundary(p)) {
         p -= 1;
     }
@@ -229,24 +229,30 @@ mod tests {
         );
     }
 
-    /// Both scans of the edit, from the start and from the end, stop part way.
+    /// Both scans of the edit, from the start and from the end, stop part way, and so does
+    /// the scan of equal texts.
     #[test]
     fn a_minimal_edit_keeps_to_the_deadline() {
         let same = "a".repeat(4 * CHUNK);
         let (old, new) = (format!("{same}x{same}"), format!("{same}y{same}"));
-        let run = |late_at: usize| {
-            let asked = std::cell::Cell::new(0);
-            let edit = minimal_edit_by(&old, &new, &|| {
-                asked.set(asked.get() + 1);
-                asked.get() == late_at
-            });
-            (edit, asked.get())
+        let changed = Edit {
+            start: same.len(),
+            end: same.len() + 1,
+            insert: "y".into(),
         };
-        let (edit, asked) = run(0);
-        assert_eq!(edit, Some(minimal_edit(&old, &new)));
-        assert_eq!(asked, 8);
-        for late_at in 1..=asked {
-            assert_eq!(run(late_at), (None, late_at));
+        for (old, new, edit, checks) in [(&old, &new, Some(changed), 8), (&same, &same, None, 4)] {
+            let run = |late_at: usize| {
+                let asked = std::cell::Cell::new(0);
+                let edit = minimal_edit_by(old, new, &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() == late_at
+                });
+                (edit, asked.get())
+            };
+            assert_eq!(run(0), (Some(edit), checks));
+            for late_at in 1..=checks {
+                assert_eq!(run(late_at), (None, late_at));
+            }
         }
     }
 
