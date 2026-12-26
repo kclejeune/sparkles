@@ -944,7 +944,7 @@ async fn encrypted_fastcdc_uses_epoch_keys_for_capture_copy_and_restore() {
     let db = temp.path().join("db");
     fixture::make_db(&db);
     {
-        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let store = Store::open(&db, fixture::flat_options()).unwrap();
         let mut seed = 541_987_u64;
         for index in 0..26 {
             let literal: String = (0..1 << 20)
