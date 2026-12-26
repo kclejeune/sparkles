@@ -1190,9 +1190,10 @@ Phase 2 (§14.2) is available, and its benchmark has not run.
   rows a group returns is bounded by the parents times the window. The rows and the memory
   of the windows count against the request's budgets. Groups under query-time reasoning
   read whole lists and are cut afterwards.
-- **Nested connections.** Each list of nodes has a field `<name>Connection` with `edges`,
-  `nodes`, `pageInfo` and a `totalCount` per parent. A cursor names its parent, field,
-  arguments, position and commit.
+- **Nested connections.** Each list of nodes of a mapped type has a field
+  `<name>Connection` with `edges`, `nodes`, `pageInfo` and a `totalCount` per parent.
+  Lists of `Node` and of unions have none. A cursor names its parent, field, arguments,
+  position and commit.
 - **Stored queries.** C16's catalog holds GraphQL documents, which run by name on both
   routes, in the CLI and as MCP tools. `persistedOnly` admits the definitions that the
   whole dataset sees. A schema change that breaks one is refused unless it is forced.

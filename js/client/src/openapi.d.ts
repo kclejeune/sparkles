@@ -16055,12 +16055,14 @@ export interface components {
              */
             visibility?: "dataset" | "private";
         };
-        /** @description A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body. */
+        /** @description A stored query or update definition as a PUT sends it, with its text as `query` or `document` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body. */
         StoredQueryInput: {
             /** @description On a PUT: whether a new version was stored. */
             changed?: boolean;
             dataset?: string;
             description?: string;
+            /** @description Another name of `query`, for a GraphQL document. */
+            document?: string;
             /**
              * @description `query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again.
              * @enum {string}
@@ -16092,7 +16094,8 @@ export interface components {
                 /** @description SHACL shapes in Turtle. */
                 shapes?: string;
             }[];
-            query: string;
+            /** @description The SPARQL text or the GraphQL document. A definition has `query` or `document`, not both. */
+            query?: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
             /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
@@ -37795,7 +37798,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The results, or the values of a metric. */
+            /** @description The results, the values of a metric, or a stored GraphQL query's response. */
             200: {
                 headers: {
                     /** @description The digest of the definition run. */
@@ -37807,7 +37810,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MetricResult"];
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["MetricResult"] | {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -37825,16 +37837,81 @@ export interface operations {
                     "text/turtle": string;
                 };
             };
-            400: components["responses"]["BadRequest"];
+            /** @description A parse error, a bad parameter or a malformed body. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
-            408: components["responses"]["Timeout"];
-            409: components["responses"]["Conflict"];
+            /** @description The request ran out of time. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             412: components["responses"]["PreconditionFailed"];
-            422: components["responses"]["Unprocessable"];
-            507: components["responses"]["InsufficientStorage"];
+            /** @description A metric's data does not fit it, or a GraphQL request does not validate. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The request needs more than a budget allows. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["BudgetError"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };
@@ -37952,7 +38029,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description A stored query's results, the values of a metric, or a stored update's statistics with a receipt or a dry run's report when asked. */
+            /** @description A stored query's results, the values of a metric, a stored GraphQL query's response, or a stored update's statistics with a receipt or a dry run's report when asked. */
             200: {
                 headers: {
                     /** @description The branch, when it is not `main`. */
@@ -37972,7 +38049,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["MetricResult"];
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["MetricResult"] | {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -37991,17 +38077,69 @@ export interface operations {
                     "text/turtle": string;
                 };
             };
-            400: components["responses"]["BadRequest"];
+            /** @description A parse error, a bad parameter or a malformed body. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
-            408: components["responses"]["Timeout"];
-            409: components["responses"]["Conflict"];
+            /** @description The request ran out of time. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
-            422: components["responses"]["Unprocessable"];
+            /** @description A metric's data does not fit it, or a GraphQL request does not validate. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Service unavailable. A busy source or full feed returns code `write-backpressure` with `Retry-After: 1`. Other service and memory refusals can also return 503. */
             503: {
                 headers: {
@@ -38019,7 +38157,20 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            507: components["responses"]["InsufficientStorage"];
+            /** @description The request needs more than a budget allows. The body is a GraphQL response in either media type when the stored query is a GraphQL one. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": components["schemas"]["BudgetError"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };

@@ -258,23 +258,34 @@ Delivered on 2026-12-25 under item 37. Subscriptions stay deferred.
   existing batched top-k for `LATERAL` runs it. That kernel gained bodies with grouping
   and optional parts, which the order keys of §7.2 need, so a SPARQL query of the same
   shape gains from it too. The explained text is the SPARQL query that runs.
-- `last` without `first` or a cursor reads the opposite order from its start, so it needs
-  no count. A window whose positions or flags need the count runs the count group first.
+- `last` without `first` or a `before` cursor reads the opposite order from its start, so
+  it reads no more rows than the page has. A connection still runs the count group for it,
+  because the cursors and `hasPreviousPage` need positions from the start of the list.
+- The ids of a seed, the memory of their preparation and the one table that the leaves of
+  a query share are charged to the memory budgets of the request. Preparing the parents,
+  sorting their ids and placing the pages observe the request's deadline and cancellation.
 - A group under query-time reasoning passes its parents as terms and reads whole lists,
   which are cut afterwards. Under RDFS on read the parents are terms as well, and the
   window reads distinct nodes, because one statement may have two derivations there.
 - A single-valued object field has no window. The number of its values decides between an
   answer and `MULTIPLE_VALUES`, whose message counts them, and the budgets bound it.
-- Aliases of one field with the same filter and order share a group, which reads the
-  longest window among them.
+- Aliases of a field of scalar values with the same filter and order share a group, which
+  reads the longest window among them. An object list or a connection has a group per
+  selection, which is known by the identity of its fields in the document, so two aliases
+  run two groups. Types that implement one interface share such a group only when they map
+  the field to the same predicate, direction and target.
+- A list whose target is the `Node` interface or a union has no connection form, since a
+  connection type is generated per mapped type.
 - A nested cursor holds the parent's id as a term next to the hash of §5.4, so a cursor of
-  another parent is `CURSOR_INVALID`. A cursor holds nothing about hidden nodes, and a
+  another parent is `CURSOR_INVALID`. So is a nested cursor without a parent, and a
+  cursor with one at a collection. A cursor holds nothing about hidden nodes, and a
   reader with a narrower view gets a page of its own view.
 - Stored definitions gained `language`, `operationName` and the alias `document`.
   `queries.json` is written as format 4 only when a kept version is GraphQL, and
   `graphql.json` as format 3 only when a kept version sets `persistedOnly`, so a dataset
   that uses neither stays readable by the releases that knew formats 3 and 2.
-- A stored GraphQL query holds no mutation, and takes none of the preconditions, reviews
+- A document with a mutation in any operation is not stored, also when `operationName`
+  picks a query. A stored GraphQL query takes none of the preconditions, reviews
   and metrics of C16. `persistedOnly` refuses the mutations of callers without `admin`,
   because a mutation is a document that no admin stored.
 - The selection of a mutation may use nested connections, but not their `after` and
@@ -296,7 +307,8 @@ Delivered on 2026-12-25 under item 37. Subscriptions stay deferred.
   `schema delete` have `--force`. The facade has `GraphQl::run_stored`, `put_with` and
   `reset_with`.
 - A branch keeps its own `graphql.json` and `queries.json`, so its stored queries are
-  checked against its own schema.
+  checked against its own schema. The MCP tools are listed from `main`, and a call on a
+  branch runs that branch's definition of the name, or fails when the caller sees none.
 
 **Tests.** A second differential test builds random graphs, filters, orders and windows,
 and compares nested lists, nested connections with their counts and flags, and the pages of

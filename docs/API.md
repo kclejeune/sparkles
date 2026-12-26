@@ -6187,7 +6187,8 @@ fetch groups of a request share one deadline and one count of rows produced
 A multi-valued object field such as `knows: [Person!]!` has a second form in the API
 schema, `knowsConnection(filter:, orderBy:, first:, after:, last:, before:, offset:):
 PersonConnection!`, with the same `edges`, `nodes`, `pageInfo` and `totalCount` as a
-collection. `totalCount` counts the parent's nodes that match the filter. A mapping
+collection. `totalCount` counts the parent's nodes that match the filter. A list of the
+`Node` interface or of a union has no connection form. A mapping
 schema that declares a field of that name itself keeps its own field, and the connection
 form of the list is then left out.
 
@@ -6210,7 +6211,8 @@ The next page of one person is a lookup of that person with the cursor, as in
 `person(id: $id) { knowsConnection(first: 5, orderBy: [NAME_ASC], after: $cursor) { … } }`.
 A nested cursor names the parent, the field with its filter and order, the position and
 the commit. A cursor used under another parent, field, filter or order is
-`CURSOR_INVALID`, and so is any nested cursor in a [mutation](#graphql-mutations). The
+`CURSOR_INVALID`, and so are a nested cursor that names no parent, a cursor of a nested
+connection at a collection and any nested cursor in a [mutation](#graphql-mutations). The
 order ends in `ID_ASC`, so the pages of one commit are exact and do not overlap.
 `hasPreviousPage` is true for any page with an `offset`, even past the end of the list.
 
@@ -6223,7 +6225,8 @@ internal ids of the snapshot. `first`, `last` and `offset` of a nested list or c
 are a window per parent that the engine applies, so `allPerson(first: 1000) { nodes {
 knows(first: 10) { name } } }` produces at most 10,000 `knows` rows, however many people
 each person knows. A connection reads one row more per parent when it needs
-`hasNextPage`, and `totalCount` adds one grouped query per level. The rows and the memory of
+`hasNextPage`. `totalCount` adds one grouped query per level, and so does `last` without
+`first` or `before`, whose positions need the count. The rows and the memory of
 every window count against the budgets of the request. The engine still reads every edge
 of each parent to find the window. Under query-time reasoning the lists are read whole and
 cut afterwards. A single-valued object field reads all of its values, since a second one is an error.
@@ -6246,8 +6249,9 @@ has the versions, visibility, permissions and routes of the other stored queries
 `kind`, since `kind` gives the SPARQL form. `operationName` picks the
 operation of a document with several. The parameters are the operation's variables, with
 their GraphQL types and defaults, so the definition has no `parameters` and no `results`.
-It takes no `preconditions`, `review` or `metric`, and its document may not hold a
-[mutation](#graphql-mutations).
+It takes no `preconditions`, `review` or `metric`. A document with a
+[mutation](#graphql-mutations) in any of its operations is refused, also when
+`operationName` picks a query.
 A variable may not have the name of a request parameter of a run, which adds `branch`,
 `explain`, `extensions`, `operationName` and `variables` to the reserved names of stored
 queries.
@@ -6255,8 +6259,8 @@ queries.
 A `PUT` validates the document against the installed schema. An invalid document is `400`,
 and a dataset without a schema answers `409`. Installing a schema that a stored query no
 longer fits, or removing the schema, answers `409` with the names of the queries. With
-`force=true` the change is made, and each run of such a query answers `409` with
-`STORED_QUERY_INVALID` until the query or the schema changes again. A query that was
+`force=true` the change is made, and each run of such a query, by either route below,
+answers `409` with `STORED_QUERY_INVALID` until the query or the schema changes again. A query that was
 already broken does not hold a change back.
 
 There are two ways to run one. Both need `read` through the `graphql` endpoint, answer
@@ -6293,7 +6297,9 @@ manages the configuration of a database directory (see [Usage](USAGE.md#graphql)
 Rust API is the crate `sparkles-graphql`. The MCP server offers `graphql_query` and a tool
 per stored GraphQL query, whose input schema maps `Int` to `integer`, `Float` to
 `number`, `Boolean` to `boolean`, enums to `enum`, input objects to objects, lists to
-arrays and the other scalars to `string`.
+arrays and the other scalars to `string`. The tools are listed from the catalog of `main`.
+A call on another branch runs the definition that the branch has under the same name, with
+its visibility there, and fails with `unknown-query` when the caller sees none.
 
 ### GraphQL mutations
 
@@ -16988,7 +16994,8 @@ is the equivalent HTTP status:
 | `invalid-facts`, `unknown-predicate`, `unknown-class`, `unknown-entity`, `possible-duplicate`, … | 422 | The checks of `assert_facts` failed (see [Memory writes](#memory-writes)). Nothing was written. |
 | `no-such-branch`, `invalid-branch`, `branch-exists`, `unmerged`, `head-moved`, `merge-conflict` | 404, 400, 409, 409, 409, 409 | Branch errors, as over HTTP. |
 | `patch-error` | 400 / 412 | A patch that does not parse (400), or whose `prev` names a commit other than the head (412). |
-| `graphql-error`, `graphql-not-installed` | 400 or 405, 404 | A GraphQL document that does not parse or validate, or a mutation (405). A dataset without a GraphQL schema. |
+| `graphql-error`, `graphql-not-installed` | 400, 403, 405 or 409, 404 | A GraphQL document that does not parse or validate, one that `persistedOnly` refuses (403), a mutation (405) or a stored one that the schema broke (409). A dataset without a GraphQL schema. |
+| `unknown-query` | 404 | The branch of the call has no stored GraphQL query of the tool's name that the caller sees. |
 | `stale-cursor` | 409 / 400 | A schema cursor whose snapshot is gone (409), or a malformed cursor (400). |
 | `unknown-graph`, `too-many-entries` | 404, 413 | Schema discovery errors. `unknown-graph` also covers the `graph` of a validation tool. |
 | `text-disabled` | 400 | `search_text` on a dataset without a full-text index. |

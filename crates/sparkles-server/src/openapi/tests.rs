@@ -884,6 +884,49 @@ fn durable_work_openapi_describes_authorization_and_event_payloads() {
     );
 }
 
+/// A run by name documents the GraphQL response, in both media types and for refusals, and
+/// a definition may hold its text as `document`.
+#[test]
+fn stored_graphql_queries_are_described() {
+    let doc = doc();
+    let graphql = "application/graphql-response+json";
+    let body = &doc["paths"]["/{ds}/graphql"]["post"]["responses"]["200"]["content"][graphql];
+    assert!(body["schema"]["properties"]["errors"].is_object());
+    for method in ["get", "post"] {
+        let responses = &doc["paths"]["/{ds}/queries/{name}"][method]["responses"];
+        for status in ["200", "400", "408", "409", "422", "507"] {
+            let content = &responses[status]["content"];
+            assert_eq!(content[graphql], *body, "{method} {status}");
+            let json = &content["application/json"]["schema"];
+            if status == "200" {
+                assert!(json["anyOf"].as_array().unwrap().contains(&body["schema"]));
+            } else {
+                // the error of the other stored queries keeps its schema
+                assert!(json["$ref"].is_string(), "{method} {status}");
+                let text = responses[status]["description"].as_str().unwrap();
+                assert!(text.contains("GraphQL response"), "{method} {status}");
+            }
+        }
+    }
+    let schemas = &doc["components"]["schemas"];
+    for text in ["query", "document"] {
+        let definition = serde_json::json!({ "language": "graphql", text: "{ __typename }" });
+        let mut errors = Vec::new();
+        schema_errors(
+            schemas,
+            &schemas["StoredQueryInput"],
+            &definition,
+            "",
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert_eq!(
+            schemas["StoredQueryInput"]["properties"][text]["type"],
+            "string"
+        );
+    }
+}
+
 /// A stored update runs through the executor of `/{ds}/update`, so the stored POST run
 /// declares every query parameter that `/{ds}/update` declares.
 #[test]

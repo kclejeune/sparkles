@@ -275,9 +275,10 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         req: ["query"],
         ..members.clone(),
     }};
-    put_obj! { put, "StoredQueryInput", "A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body.", "stored-queries" => {
-        req: ["query"],
+    put_obj! { put, "StoredQueryInput", "A stored query or update definition as a PUT sends it, with its text as `query` or `document` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body.", "stored-queries" => {
         ..members.clone(),
+        "query": string() => "The SPARQL text or the GraphQL document. A definition has `query` or `document`, not both.",
+        "document": string() => "Another name of `query`, for a GraphQL document.",
         "kind": string_enum(&["query", "update", "SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"]) => "`query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again.",
     }};
     let mut brief = members;

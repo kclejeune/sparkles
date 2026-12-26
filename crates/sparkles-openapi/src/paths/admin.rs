@@ -872,7 +872,11 @@ pub(super) fn queries(p: &mut Paths) {
                 );
             let mut content = query_results();
             if let Some(cm) = content.as_object_mut() {
-                cm.insert("application/json".into(), props! { "schema": any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport"), sref("MetricResult")]) });
+                cm.insert("application/json".into(), props! { "schema": any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport"), sref("MetricResult"), graphql_body()]) });
+                cm.insert(
+                    "application/graphql-response+json".into(),
+                    props! { "schema": graphql_body() },
+                );
                 cm.insert(
                     "application/x-sparkles+json".into(),
                     props! { "schema": any_of([sref("SparklesResult"), sref("UpdateResult")]) },
@@ -884,22 +888,27 @@ pub(super) fn queries(p: &mut Paths) {
                 .extra("Sparkles-Query-Version", ver_hdr)
                 .extra("Sparkles-Read-Receipt", super::read_receipt_header());
             o = o
-                .resp_h("200", "A stored query's results, the values of a metric, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
+                .resp_h("200", "A stored query's results, the values of a metric, a stored GraphQL query's response, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
                 .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 507])
+                .pipe(stored_graphql_errors)
                 .pipe(super::write_source);
         } else {
             let mut content = query_results();
             if let Some(cm) = content.as_object_mut() {
                 cm.insert(
                     "application/json".into(),
-                    props! { "schema": sref("MetricResult") },
+                    props! { "schema": any_of([sref("MetricResult"), graphql_body()]) },
+                );
+                cm.insert(
+                    "application/graphql-response+json".into(),
+                    props! { "schema": graphql_body() },
                 );
             }
             o = o
                 .params(&["timeout", "receipt"])
                 .resp_h(
                     "200",
-                    "The results, or the values of a metric.",
+                    "The results, the values of a metric, or a stored GraphQL query's response.",
                     Some(content),
                     headers! {
                         "Sparkles-Query-Digest": digest_hdr,
@@ -907,7 +916,8 @@ pub(super) fn queries(p: &mut Paths) {
                         "Sparkles-Read-Receipt": super::read_receipt_header(),
                     },
                 )
-                .errors(&[400, 403, 404, 405, 408, 409, 412, 422, 507]);
+                .errors(&[400, 403, 404, 405, 408, 409, 412, 422, 507])
+                .pipe(stored_graphql_errors);
         }
         p.add(o);
     }
@@ -974,13 +984,52 @@ pub(super) fn mappings(p: &mut Paths) {
     }}
 }
 
-fn graphql_response() -> J {
-    let schema = obj_schema! {
+/// The body of a GraphQL response, whichever its media type.
+fn graphql_body() -> J {
+    obj_schema! {
         "data": nullable("object"),
         "errors": array(any_obj()),
         "extensions": any_obj(),
     }
-    .desc("A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.");
+    .desc("A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.")
+}
+
+/// The refusals of a stored query's run whose body is a GraphQL response when the query is
+/// a GraphQL one. The schema of `application/json` stays the error of the other queries,
+/// which existing clients are generated from.
+fn stored_graphql_errors(mut o: Op) -> Op {
+    for (status, description) in [
+        ("400", "A parse error, a bad parameter or a malformed body."),
+        ("408", "The request ran out of time."),
+        (
+            "409",
+            "The request conflicts with the current state, or a stored GraphQL query does not fit the installed schema.",
+        ),
+        (
+            "422",
+            "A metric's data does not fit it, or a GraphQL request does not validate.",
+        ),
+        ("507", "The request needs more than a budget allows."),
+    ] {
+        let error = if status == "507" {
+            "BudgetError"
+        } else {
+            "Error"
+        };
+        let content = media_content([
+            ("application/json", sref(error)),
+            ("application/graphql-response+json", graphql_body()),
+        ]);
+        let description = format!(
+            "{description} The body is a GraphQL response in either media type when the stored query is a GraphQL one."
+        );
+        o = o.resp(status, &description, Some(content));
+    }
+    o
+}
+
+fn graphql_response() -> J {
+    let schema = graphql_body();
     media_content([
         ("application/graphql-response+json", schema.clone()),
         ("application/json", schema),
