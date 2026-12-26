@@ -1053,6 +1053,42 @@ async fn fetch_and_apply_settings(
     Ok(())
 }
 
+/// Copy the followed settings, when `tag` differs from the replica's or always without
+/// one, and report the outcome in the follower's status. A failure stays there until a
+/// later copy succeeds. Returns whether the copy succeeded.
+async fn sync_settings(
+    client: &reqwest::Client,
+    spec: &ReplicaSpec,
+    local_ds: &str,
+    dataset: &Arc<Dataset>,
+    tag: Option<&str>,
+    fh: &Arc<FollowerHandle>,
+) -> bool {
+    let r = match tag {
+        Some(tag) => sync_settings_if_changed(client, spec, local_ds, dataset, tag, fh).await,
+        None => fetch_and_apply_settings(client, spec, local_ds, dataset, Some(fh)).await,
+    };
+    // a paused or stopped follower applies nothing, which is neither outcome
+    let halted = *fh.stopped.lock() || *fh.paused.lock();
+    match r {
+        Ok(()) => {
+            if !halted {
+                fh.settings_synced();
+            }
+            true
+        }
+        Err(e) => {
+            if !halted {
+                fh.fail(
+                    ReplicationFailure::SettingsSync,
+                    format_args!("settings sync failed: {e:#}"),
+                );
+            }
+            false
+        }
+    }
+}
+
 /// Online catch-up via a fresh primary capture and `Store::adopt_generation_with_cut`.
 async fn catch_up_via_capture(
     st: &Arc<AppState>,
@@ -1519,18 +1555,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 match bootstrap_dataset(&st, &client, &spec, &ds, &fh).await {
                     Ok((d, primary_head)) => {
                         backoff = Duration::from_secs(1);
-                        *fh.last_error.lock() = None;
+                        fh.recovered();
                         let h = d.store.head_commit().seq;
                         if fh.record_contact_and_state(d.store.dataset_id(), h, primary_head.max(h))
-                            && let Err(e) =
-                                fetch_and_apply_settings(&client, &spec, &ds, &d, Some(&fh)).await
                         {
-                            tracing::warn!(
-                                target: "sparkles::replication",
-                                dataset = %ds,
-                                error = %e,
-                                "initial settings sync after bootstrap failed; will retry on poll"
-                            );
+                            // a failure is retried on the next poll
+                            sync_settings(&client, &spec, &ds, &d, None, &fh).await;
                         }
                         // Re-enter the loop so pause/stop flags and any updated `fh.spec`
                         // are re-checked before issuing the first commits poll.
@@ -1675,15 +1705,14 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
-                    *fh.last_error.lock() = None;
+                    fh.recovered();
                     // Publish verified capture contact and state immediately under the
                     // pause-safe control lock before awaiting the best-effort settings GET
                     // so a stalled settings request cannot age out into `disconnected`.
                     if !fh.record_contact_and_state(dataset.store.dataset_id(), new_seq, new_seq) {
                         continue;
                     }
-                    let _ =
-                        fetch_and_apply_settings(&client, &spec, &ds, &dataset, Some(&fh)).await;
+                    sync_settings(&client, &spec, &ds, &dataset, None, &fh).await;
                 }
                 Err(e) => {
                     if *fh.stopped.lock() || *fh.paused.lock() {
@@ -1766,7 +1795,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 "replica adopted promoted primary lineage"
                             );
                             backoff = Duration::from_secs(1);
-                            *fh.last_error.lock() = None;
+                            fh.recovered();
                             continue;
                         }
                         Ok(Err(CoreError::Diverged(msg))) => {
@@ -1944,7 +1973,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                     Ok(new_seq) => {
                         backoff = Duration::from_secs(1);
-                        *fh.last_error.lock() = None;
+                        fh.recovered();
                         if !fh.record_contact_and_state(
                             dataset.store.dataset_id(),
                             new_seq,
@@ -1953,9 +1982,8 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             continue;
                         }
                         if let Some(tag) = &remote_settings_tag {
-                            let _ =
-                                sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh)
-                                    .await;
+                            sync_settings(&client, &spec, &ds, &dataset, Some(tag.as_str()), &fh)
+                                .await;
                         }
                     }
                     Err(e) => {
@@ -2017,19 +2045,11 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             if *fh.stopped.lock() || *fh.paused.lock() {
                 continue;
             }
-            if let Some(tag) = &remote_settings_tag
-                && let Err(e) =
-                    sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await
-            {
-                tracing::warn!(
-                    target: "sparkles::replication",
-                    dataset = %ds,
-                    error = %e,
-                    "failed to sync followed settings from primary"
-                );
+            fh.recovered();
+            if let Some(tag) = &remote_settings_tag {
+                sync_settings(&client, &spec, &ds, &dataset, Some(tag.as_str()), &fh).await;
             }
             backoff = Duration::from_secs(1);
-            *fh.last_error.lock() = None;
             let cur = dataset.store.head_commit().seq;
             fh.record_contact_and_state(local_id, cur, remote_head);
             continue;
@@ -2315,14 +2335,16 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 paused_or_stopped = true;
                                 break;
                             }
-                            if let Err(e) =
-                                sync_settings_if_changed(&client, &spec, &ds, &dataset, &tag, &fh)
-                                    .await
+                            if !sync_settings(
+                                &client,
+                                &spec,
+                                &ds,
+                                &dataset,
+                                Some(tag.as_str()),
+                                &fh,
+                            )
+                            .await
                             {
-                                fh.fail(
-                                    ReplicationFailure::SettingsSync,
-                                    format_args!("settings sync failed: {e:#}"),
-                                );
                                 apply_failed = true;
                                 break;
                             }
@@ -2449,7 +2471,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             match catch_up_via_capture(&st, &client, &spec, &ds, &dataset, &fh).await {
                 Ok(new_seq) => {
                     backoff = Duration::from_secs(1);
-                    *fh.last_error.lock() = None;
+                    fh.recovered();
                     if !fh.record_contact_and_state(
                         dataset.store.dataset_id(),
                         new_seq,
@@ -2458,8 +2480,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         continue;
                     }
                     if let Some(tag) = &remote_settings_tag {
-                        let _ =
-                            sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await;
+                        sync_settings(&client, &spec, &ds, &dataset, Some(tag.as_str()), &fh).await;
                     }
                 }
                 Err(e) => {
@@ -2478,19 +2499,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         }
 
         // Sync followed settings AFTER commit batch verification and application (P1-9).
-        if let Some(tag) = &remote_settings_tag
-            && let Err(e) = sync_settings_if_changed(&client, &spec, &ds, &dataset, tag, &fh).await
-        {
-            tracing::warn!(
-                target: "sparkles::replication",
-                dataset = %ds,
-                error = %e,
-                "failed to sync followed settings from primary"
-            );
+        fh.recovered();
+        if let Some(tag) = &remote_settings_tag {
+            sync_settings(&client, &spec, &ds, &dataset, Some(tag.as_str()), &fh).await;
         }
 
         backoff = Duration::from_secs(1);
-        *fh.last_error.lock() = None;
         let now_head = dataset.store.head_commit().seq;
         fh.record_contact_and_state(local_id, now_head, remote_head);
     }

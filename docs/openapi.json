@@ -31470,7 +31470,7 @@
             ]
           },
           "lastErrorCode": {
-            "description": "Why the follower last failed: `replica-configuration`, `primary-unreachable`, `primary-auth`, `primary-refused`, `invalid-response`, `bootstrap-failed`, `catch-up-failed`, `apply-failed`, `settings-sync-failed`, `storage-full` or `diverged`. `null` after the last request succeeded.",
+            "description": "Why the follower last failed: `replica-configuration`, `primary-unreachable`, `primary-auth`, `primary-refused`, `invalid-response`, `bootstrap-failed`, `catch-up-failed`, `apply-failed`, `settings-sync-failed`, `storage-full` or `diverged`. `null` after the last request succeeded. `settings-sync-failed` stays until a copy of the settings succeeds.",
             "type": [
               "string",
               "null"

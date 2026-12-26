@@ -4150,6 +4150,8 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     //   1 -> GET /commits returns 410 {"head": 999999} (inflated); captures forward to real primary (head 3)
     let mode = Arc::new(AtomicUsize::new(0));
     let gone_hits = Arc::new(AtomicUsize::new(0));
+    // whether the peer refuses to send its settings
+    let refuse_settings = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let up_url = primary.url.clone();
     let up_client = http_client();
 
@@ -4253,10 +4255,15 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
             get({
                 let up = up_url.clone();
                 let cl = up_client.clone();
+                let refuse = Arc::clone(&refuse_settings);
                 move || {
                     let up = up.clone();
                     let cl = cl.clone();
+                    let refuse = refuse.load(Ordering::SeqCst);
                     async move {
+                        if refuse {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
                         let r = cl
                             .get(format!("{up}/$/replication/ds/settings"))
                             .send()
@@ -4352,8 +4359,21 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
     // Reset synthetic validated head to 2 so mode-1 tests inflated 410 {"head": 999999} with real capture at 3.
     fh.reset_observations();
     fh.note_contact(ds_id, 2, 2);
+    refuse_settings.store(true, Ordering::SeqCst);
     mode.store(1, Ordering::SeqCst);
     fh.wake.notify_one();
+
+    // The capture succeeds and the copy of the settings after it does not, which shows.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while *fh.last_error.lock() != Some(ReplicationFailure::SettingsSync) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a failed settings sync after a capture was not recorded: {:?}",
+            *fh.last_error.lock()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    refuse_settings.store(false, Ordering::SeqCst);
 
     // Wait for verified capture adoption at head 3 and state transition to following.
     let mut st_after = json!({});
@@ -10408,4 +10428,150 @@ fn a_follower_reports_failures_without_their_causes() {
     check("storage-full");
     fh.set_state(FollowerState::Diverged(cause.into()));
     check("diverged");
+}
+
+/// A follower whose polls succeed while the settings do not copy keeps reporting
+/// `settings-sync-failed`, until a copy succeeds.
+#[tokio::test]
+async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (p_dir, r_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let client = http_client();
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    primary.st.create("ds", DbType::Persistent).unwrap();
+    sparql_update(
+        &client,
+        &primary.url,
+        "ds",
+        "INSERT DATA { <http://example.org/s1> <http://example.org/p> \"1\" }",
+    )
+    .await;
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let replica = TestServer::start(
+        r_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::new(cfg, PeerRoster::empty()),
+    )
+    .await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+
+    // a primary with nothing new whose settings have another tag, and which first refuses
+    // to send them
+    let prefixes = BTreeMap::from([("ex".to_string(), "http://example.org/".to_string())]);
+    let tag = sparkles_runtime::replication::primary::compute_followed_settings_tag(
+        &prefixes,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+    );
+    let payload = serde_json::to_value(
+        sparkles_runtime::replication::primary::FollowedSettingsPayload {
+            tag: tag.clone(),
+            prefixes,
+            removed_prefixes: BTreeSet::new(),
+            files: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let refuse = Arc::new(AtomicBool::new(true));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let id = replica.st.get("ds").unwrap().store.dataset_id().to_string();
+    let (refused, polled) = (refuse.clone(), polls.clone());
+    let mock = Router::new()
+        .route(
+            "/$/replication/ds/commits",
+            get(move || {
+                polled.fetch_add(1, Ordering::SeqCst);
+                let (id, tag) = (id.clone(), tag.clone());
+                async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let mut resp = (StatusCode::OK, Vec::<u8>::new()).into_response();
+                    let h = resp.headers_mut();
+                    h.insert(SPARKLES_DATASET_ID, id.parse().unwrap());
+                    h.insert(crate::history::SPARKLES_HEAD, "1".parse().unwrap());
+                    h.insert(
+                        sparkles_runtime::replication::SPARKLES_REPLICATION_NEXT,
+                        "1".parse().unwrap(),
+                    );
+                    h.insert(
+                        sparkles_runtime::replication::SPARKLES_SETTINGS_TAG,
+                        tag.parse().unwrap(),
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/$/replication/ds/settings",
+            get(move || {
+                let (refuse, payload) = (refused.load(Ordering::SeqCst), payload.clone());
+                async move {
+                    if refuse {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "/srv/marker-secret").into_response()
+                    } else {
+                        axum::Json(payload).into_response()
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    let fh = replica.st.replication.follower("ds").unwrap();
+    fh.spec.write().primary = mock_url;
+    fh.wake.notify_one();
+
+    let status = || async {
+        let r = client
+            .get(format!("{}/$/replication/ds", replica.url))
+            .send()
+            .await
+            .unwrap();
+        resp_json(r).await
+    };
+    let wait = async |code: J| {
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = status().await;
+            if st["lastErrorCode"] == code && polls.load(Ordering::SeqCst) > 0 {
+                return st;
+            }
+            assert!(tokio::time::Instant::now() < until, "{code}: {st}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let st = wait(json!("settings-sync-failed")).await;
+    assert_eq!(
+        st["lastError"],
+        ReplicationFailure::SettingsSync.message(),
+        "{st}"
+    );
+    assert!(!st.to_string().contains("marker-secret"), "{st}");
+    // later polls succeed and do not hide it
+    for _ in 0..5 {
+        let before = polls.load(Ordering::SeqCst);
+        while polls.load(Ordering::SeqCst) < before + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let st = status().await;
+        assert_eq!(st["lastErrorCode"], "settings-sync-failed", "{st}");
+        assert_eq!(st["state"], "following", "{st}");
+    }
+    refuse.store(false, Ordering::SeqCst);
+    wait(J::Null).await;
+    mock_task.abort();
 }

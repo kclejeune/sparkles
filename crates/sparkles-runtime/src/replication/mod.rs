@@ -290,6 +290,23 @@ impl FollowerHandle {
         *self.last_error.lock() = Some(failure);
     }
 
+    /// Clear the last failure once the primary's answer was used. A failed copy of the
+    /// settings stays until [`settings_synced`](Self::settings_synced).
+    pub fn recovered(&self) {
+        let mut last = self.last_error.lock();
+        if *last != Some(ReplicationFailure::SettingsSync) {
+            *last = None;
+        }
+    }
+
+    /// Clear a failed copy of the settings, since the replica now has the primary's.
+    pub fn settings_synced(&self) {
+        let mut last = self.last_error.lock();
+        if *last == Some(ReplicationFailure::SettingsSync) {
+            *last = None;
+        }
+    }
+
     pub fn set_state(&self, st: FollowerState) {
         if let FollowerState::Diverged(ref msg) = st {
             *self.diverged.lock() = Some(msg.clone());

@@ -14674,7 +14674,7 @@ export interface components {
             lastContactAgeMs?: number | null;
             /** @description The fixed message of `lastErrorCode`. The server's log holds the cause. */
             lastError?: string | null;
-            /** @description Why the follower last failed: `replica-configuration`, `primary-unreachable`, `primary-auth`, `primary-refused`, `invalid-response`, `bootstrap-failed`, `catch-up-failed`, `apply-failed`, `settings-sync-failed`, `storage-full` or `diverged`. `null` after the last request succeeded. */
+            /** @description Why the follower last failed: `replica-configuration`, `primary-unreachable`, `primary-auth`, `primary-refused`, `invalid-response`, `bootstrap-failed`, `catch-up-failed`, `apply-failed`, `settings-sync-failed`, `storage-full` or `diverged`. `null` after the last request succeeded. `settings-sync-failed` stays until a copy of the settings succeeds. */
             lastErrorCode?: string | null;
             lineage?: components["schemas"]["ReplicationLineageEntry"][];
             maxContactAgeMs?: number | null;
