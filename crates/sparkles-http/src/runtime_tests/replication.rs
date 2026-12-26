@@ -295,9 +295,10 @@ async fn wait_for_replica_seq(
     }
 }
 
-/// Configure validation in the idle database `root`, and give it the files of a
-/// validation record, as a primary that validated its commits has them.
-fn write_validation_record(root: &Path) {
+/// Configure SHACL validation in the idle database `root`. A build without SHACL refuses to
+/// open or synchronize a dataset with this configuration.
+#[cfg(feature = "shacl")]
+fn write_validation_config(root: &Path) {
     use sha2::{Digest, Sha256};
     let shapes = b"@prefix sh: <http://www.w3.org/ns/shacl#> .\n@prefix ex: <http://example.org/> .\nex:S a sh:NodeShape ; sh:targetClass ex:Person .\n";
     let config = json!({
@@ -315,6 +316,13 @@ fn write_validation_record(root: &Path) {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
+}
+
+/// Give the idle database `root` the files of a validation record, as a primary that
+/// validated its commits has them, and the configuration that keeps them.
+fn write_validation_record(root: &Path) {
+    #[cfg(feature = "shacl")]
+    write_validation_config(root);
     for name in sparkles::guard::quality::FILES {
         std::fs::write(
             root.join(name),
@@ -330,9 +338,9 @@ fn assert_no_validation_record(root: &Path) {
     }
 }
 
-/// A replica starts with the Cypher settings and the validation configuration of the
-/// capture, without the record of the primary's validation. A later settings sync copies
-/// the followed settings and leaves the Cypher settings as they were.
+/// A replica starts with the Cypher settings of the capture, and with its validation
+/// configuration when the build has SHACL, but without the validation record.
+/// A later sync copies the followed settings and leaves the Cypher settings as they were.
 #[tokio::test]
 async fn a_replica_inherits_settings_but_no_validation_record() {
     let p_dir = TempDir::new().unwrap();
@@ -368,6 +376,7 @@ async fn a_replica_inherits_settings_but_no_validation_record() {
         std::fs::read(r_root.join("cypher.json")).unwrap(),
         cypher(3)
     );
+    #[cfg(feature = "shacl")]
     assert!(r_root.join("validation.json").exists());
     assert_no_validation_record(&r_root);
 
@@ -443,8 +452,14 @@ async fn a_replica_drops_the_validation_record_of_an_older_primary() {
         .write_to(&dir)
         .unwrap();
     write_validation_record(&dir);
-    for name in ["validation.json", "validation-shapes.ttl"]
-        .into_iter()
+    let config: &[&str] = if cfg!(feature = "shacl") {
+        &["validation.json", "validation-shapes.ttl"]
+    } else {
+        &[]
+    };
+    for name in config
+        .iter()
+        .copied()
         .chain(sparkles::guard::quality::FILES)
     {
         manifest
@@ -496,6 +511,7 @@ async fn a_replica_drops_the_validation_record_of_an_older_primary() {
     )
     .await
     .unwrap();
+    #[cfg(feature = "shacl")]
     assert!(staging.path().join("validation.json").exists());
     assert_no_validation_record(staging.path());
     server.abort();
@@ -2860,6 +2876,7 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
     assert_eq!(r1_ds.store.dataset_id(), p_ds.store.dataset_id());
     assert_eq!(r1_ds.store.head_commit().quads, 5);
     let r1_root = r1_ds.store.root().unwrap();
+    #[cfg(feature = "shacl")]
     assert!(r1_root.join("validation.json").exists());
     assert_no_validation_record(r1_root);
     let bytes_from_primary = r1_st
