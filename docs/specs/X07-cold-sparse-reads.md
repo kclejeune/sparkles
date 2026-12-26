@@ -1140,6 +1140,13 @@ unchanged, and the timed requests of both engines are the same queries as before
   `--no-code-prefault` turns it off, and it does nothing outside Linux 5.14 or later.
   This step now only reads the code into the page cache, as
   [X08](X08-disk-spill-and-server-memory.md#machine-code-in-the-resident-set) describes.
+  In 28 paired first-request rounds on quiet `forge` Intel (`i5-13500`,
+  `CARGO_PROFILE_RELEASE_DEBUG=0`, `e50990dc8` against `aa28c2301`), ready time fell from
+  79 to 83 ms down to 69 to 71 ms. The first `values-star` rose from 4.772 to 5.100 ms
+  (`+0.656 ms`, 95% CI `[+0.120, +0.978]`), while `path-plus` (`3.016` to `3.158 ms`,
+  `+0.244 ms`, 95% CI `[-0.085, +0.447]`) and `count-all` (`2.470` to `2.580 ms`,
+  `+0.056 ms`, 95% CI `[-0.054, +0.256]`) stayed within noise. Item 572 tracks recovery
+  of `values-star` before `v1`.
 
 Only `serve` takes either step, so the embedded library and the other commands are
 unaffected. The time to ready stayed at about 75 ms in every variant below.

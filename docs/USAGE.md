@@ -1145,7 +1145,7 @@ can read data that no query needs.
 With or without `--prewarm`, `serve` shortens the first request in two ways. It runs one
 query on an empty in-memory dataset before reporting ready, which clients never see in
 logs or metrics. It also reads the executable's code into the page cache in the background.
-Only the code that requests run is mapped and counts toward the resident set. The kernel can
+Requests map the code pages they execute, and kernel fault-around can bring neighbouring pages into the resident set as well. The kernel can
 drop the cached pages under memory pressure. The embedded library takes neither step.
 
 #### Query memory pool

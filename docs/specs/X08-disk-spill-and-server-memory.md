@@ -2184,4 +2184,15 @@ and roughly 350 MiB that queries allocate and free. A star join touches about 13
 memory, spread over the response buffer, the sort's input and the index join's tables. The
 purge delay stays at 250 ms. The
 [record](../benchmarks/memory/records/code-read-ahead-atlas-2026-12-26/README.md) holds the runs at 1000, 250, 100 and 50 ms.
-Item 40 keeps the Forge confirmation.
+In 8 shuffled rounds on quiet `forge` Intel (`i5-13500`, `CARGO_PROFILE_RELEASE_DEBUG=0`,
+`e50990dc8` against `aa28c2301`, 16 readers at 10.5M), peak RSS fell from 1,157 to
+1,048 MiB (`-109 MiB`, `-9.4%`, ranges 1,036 to 1,083 and 1,103 to 1,199 MiB), mean RSS
+from 1,101 to 999 MiB (`-102 MiB`), file RSS from 277 to 165 MiB (`-112 MiB`), and idle
+RSS from 299 to 180 MiB (`-119 MiB`, `-39.8%`). Anon RSS stayed at 883 against 884 MiB,
+throughput at 216.2 against 215.8 qps, p50 at 70.0 against 69.6 ms, and p99 at 121.4
+against 121.3 ms. In 28 paired first-request rounds on the same host and builds, ready
+time fell from 79 to 83 ms down to 69 to 71 ms, `values-star` rose from 4.772 to 5.100 ms
+(`+0.656 ms`, 95% CI `[+0.120, +0.978]`), and `path-plus` (`+0.244 ms`, 95% CI
+`[-0.085, +0.447]`) and `count-all` (`+0.056 ms`, 95% CI `[-0.054, +0.256]`) stayed
+within noise. Items 40 and 88 stay open for the remaining anonymous-memory trim below
+QLever's 939 MiB, and item 572 tracks the `values-star` tradeoff.

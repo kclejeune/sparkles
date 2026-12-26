@@ -5,9 +5,12 @@
 ### Resident memory of the server
 
 - `sparkles serve` reads its machine code into the page cache at start and no longer maps
-  all of it. At 10.5M triples on `atlas`, the peak resident set under 16 readers fell from
-  960 to 875 MiB and the idle one from 284 to 156 MiB. The first request after a start
-  takes about 0.1 ms longer.
+  all of it. At 10.5M triples on quiet `forge` Intel (`i5-13500`,
+  `CARGO_PROFILE_RELEASE_DEBUG=0`, `e50990dc8` against `aa28c2301`), the peak resident set
+  under 16 readers fell from 1,157 to 1,048 MiB and the idle resident set from 299 to
+  180 MiB. The first `values-star` request after a start rose from 4.772 to 5.100 ms
+  (paired median difference `+0.656 ms`, 95% CI `+0.120` to `+0.978 ms`), while
+  `path-plus` and `count-all` stayed within noise.
 
 ### Write-only backup repositories
 

@@ -122,6 +122,25 @@ binaries that differ in one byte shows. These figures are separate from the Forg
 | Throughput (q/s) | 189.5 | 193.0 |
 | First `path-plus` after a start | **1.18 ms** | 1.25 ms |
 
+The quiet `forge` Intel A/B (`i5-13500`, `CARGO_PROFILE_RELEASE_DEBUG=0`, `e50990dc8`
+against `aa28c2301`) is reported separately from the `atlas` table above.
+
+| 10.5M triples, quiet `forge`, 8 shuffled rounds | `e50990dc8` | `aa28c2301` |
+|---|---:|---:|
+| Peak RSS (min to max) | 1,157 MiB (1,103 to 1,199) | **1,048 MiB** (1,036 to 1,083) |
+| Mean RSS | 1,101 MiB | **999 MiB** |
+| File RSS | 277 MiB | **165 MiB** |
+| Anon RSS | 883 MiB | 884 MiB |
+| Idle RSS after start | 299 MiB | **180 MiB** |
+| Throughput (q/s) | 216.2 | 215.8 |
+| Latency p50 / p99 | 70.0 / 121.4 ms | 69.6 / 121.3 ms |
+
+In 28 paired first-request rounds on quiet `forge`, ready time fell from 79 to 83 ms down
+to 69 to 71 ms. `path-plus` moved from 3.016 to 3.158 ms (paired median difference
+`+0.244 ms`, 95% CI `-0.085` to `+0.447 ms`) and `count-all` from 2.470 to 2.580 ms
+(`+0.056 ms`, 95% CI `-0.054` to `+0.256 ms`), both within noise. `values-star` moved from
+4.772 to 5.100 ms (`+0.656 ms`, 95% CI `+0.120` to `+0.978 ms`), tracked under item 572.
+
 #### Streaming execution
 
 The [current policy](../../querying/README.md#planning-and-execution) streams reads by
