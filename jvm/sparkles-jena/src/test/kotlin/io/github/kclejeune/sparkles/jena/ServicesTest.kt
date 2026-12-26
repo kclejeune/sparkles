@@ -76,7 +76,7 @@ class ServicesTest {
             val run = jobs.submit("collect", JSON.parse("""{"page":1}"""), "one").getString("run")
             val lease = jobs.claim(listOf("collect"))!!
             assertEquals(run, lease.getString("run"))
-            assertEquals(1, lease.getObj("payload").getInt("page"))
+            assertEquals(1, lease.getObj("payload").getNumber("page").toInt())
             val token = lease.getString("token")
             val version = lease.getNumber("version").toLong()
             val renewed = jobs.renew(run, token, extendMs = 5000, expectedVersion = version)
