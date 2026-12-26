@@ -55,8 +55,8 @@ fn draft_install_and_run() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert_eq!(out(&o).trim(), "version 1");
-    // `--force` has nothing to override until stored queries exist, so it is refused
-    // rather than accepted and ignored
+    // `--force` skips the check of the stored GraphQL queries, and the same schema makes no
+    // new version
     let o = sparkles(
         dir,
         &[
@@ -69,8 +69,8 @@ fn draft_install_and_run() {
             "--force",
         ],
     );
-    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
-    assert!(err(&o).contains("--force"), "{}", err(&o));
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "unchanged at version 1");
 
     let o = with_stdin(
         dir,
