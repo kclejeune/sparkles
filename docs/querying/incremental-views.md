@@ -87,6 +87,7 @@ No reader sees a commit without the view, and the pass adds its time to the writ
 view's plan must be incremental throughout, and its dataset leaves group commit while
 the view exists. `"onFailure": "reject"` refuses a write that the view cannot follow with
 `409 view-maintenance`, where the default publishes the write and suspends the view.
+Opening the dataset brings such views to the head first, so they apply from the first write.
 Such a view does not share its circuit with live queries.
 
 ### Graph views

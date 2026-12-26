@@ -923,6 +923,8 @@ pub struct AppStateBuilder {
 // generation of each configured index type. Pinned generations share it.
 fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::CatalogOptions> {
     let mut options: sparkles::CatalogOptions = store.clone().into();
+    // `prepare_open` starts the views with the server's host
+    options.dataset.defer_views = true;
     if let Some(work) = work {
         #[cfg(feature = "reasoning")]
         let derived_tables = sparkles_reasoner::tables::capacity();
@@ -1620,7 +1622,9 @@ impl AppState {
     /// datasets are only [`attach`](Self::attach)ed, and nothing is ever written besides
     /// the datasets themselves.
     pub fn standalone(store_opts: StoreOptions, default_timeout: std::time::Duration) -> AppState {
-        let catalog = sparkles::Catalog::memory(store_opts.clone().into());
+        let mut options: sparkles::CatalogOptions = store_opts.clone().into();
+        options.dataset.defer_views = true;
+        let catalog = sparkles::Catalog::memory(options);
         AppState {
             data_dir: PathBuf::new(),
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
@@ -1771,6 +1775,7 @@ impl AppState {
             return Ok(d.clone());
         }
         let dataset = main.dataset.branch_with_id(branch, expected_id)?;
+        crate::http::prepare_views(self, &main.name, &dataset);
         let mut cache = main.branches.lock();
         if main.store.branch_id_of(branch)? != expected_id {
             return Err(sparkles::Error::Conflict(format!(
@@ -2102,6 +2107,7 @@ impl AppState {
         self.catalog.set_defaults(sparkles::DatasetOptions {
             store: self.store_opts.clone(),
             closure_cache_triples: self.reason_cache_triples,
+            defer_views: true,
             ..Default::default()
         });
         let dataset = self.catalog.create(
@@ -2157,10 +2163,12 @@ impl AppState {
         self.catalog.set_defaults(sparkles::DatasetOptions {
             store: self.store_opts.clone(),
             closure_cache_triples: self.reason_cache_triples,
+            defer_views: true,
             ..Default::default()
         });
         open()?;
         let dataset = self.get(name).expect("attached");
+        crate::http::prepare_views(self, name, &dataset.dataset);
         if self.data_dir.as_os_str().is_empty()
             && let Some(root) = dataset.store.root()
             && let Err(error) = crate::resources::load::clean_staging(root)
@@ -2187,10 +2195,13 @@ impl AppState {
         self.catalog.set_defaults(sparkles::DatasetOptions {
             store: self.store_opts.clone(),
             closure_cache_triples: self.reason_cache_triples,
+            defer_views: true,
             ..Default::default()
         });
         self.catalog.attach_expected(name, source)?;
-        Ok(self.get(name).expect("attached"))
+        let dataset = self.get(name).expect("attached");
+        crate::http::prepare_views(self, name, &dataset.dataset);
+        Ok(dataset)
     }
 
     /// Whether any dataset is being deleted or renamed now, or has its store swapped

@@ -165,6 +165,16 @@ pub fn declassified(ds: &str, view: &str, def: &sparkles::incr::ViewDef, p: &Pri
     );
 }
 
+/// [`start`] the views of a dataset with views maintained at commit and bring those to
+/// the head, before the dataset serves a write. It can evaluate the views' queries, so it
+/// runs in a thread that opens a dataset or a branch and never under the routing lock.
+pub fn prepare(st: &AppState, name: &str, ds: &sparkles::Dataset) {
+    if ds.inner_state().views.has_commit_views() {
+        start(st, name, ds);
+        ds.prepare_views();
+    }
+}
+
 /// Record a refused view management request (`PUT`, `DELETE` or `POST .../rebuild`) of
 /// a caller who sees dataset `ds`, as `view_access` with `op = "manage"` in the audit
 /// log. `reason` is `level` when the caller's grants do not reach the route's level
@@ -181,4 +191,50 @@ pub fn manage_refused(ds: &str, view: &str, p: &Principal, reason: &str) {
         cached = false,
         principal = p.id().as_str(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::catalog::DatasetKind;
+    use sparkles::incr::{Maintenance, OnFailure, ViewDef, ViewState};
+    use std::time::Duration;
+
+    /// A dataset that the server attaches, and a branch it opens, enforce their persisted
+    /// views from the first write on.
+    #[test]
+    fn a_served_dataset_enforces_its_views_at_once() {
+        let data = |from: usize, n: usize| {
+            let rows: String = (from..from + n)
+                .map(|i| format!("<urn:s{i}> <urn:v> \"value {i}\" . "))
+                .collect();
+            format!("INSERT DATA {{ {rows} }}")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let ds = sparkles::Dataset::open(dir.path()).unwrap();
+            ds.update(&data(0, 5)).unwrap();
+            ds.create_branch("dev", &Default::default()).unwrap();
+            let def = ViewDef {
+                maintenance: Maintenance::Commit,
+                on_failure: Some(OnFailure::Reject),
+                memory_bytes: 1 << 20,
+                branches: vec!["main".into(), "dev".into()],
+                ..ViewDef::table("SELECT ?s ?v WHERE { ?s <urn:v> ?v }")
+            };
+            ds.views().put("guard", def).unwrap();
+        }
+        let st = AppState::standalone(Default::default(), Duration::from_secs(30));
+        let main = st
+            .attach("ds", DatasetKind::Persistent, Some(dir.path()))
+            .unwrap();
+        let dev = st.branch_dataset(&main, "dev").unwrap();
+        for ds in [&main, &dev] {
+            let refused = ds.dataset.update(&data(100, 20_000)).unwrap_err();
+            assert_eq!(refused.code(), "view-maintenance", "{refused}");
+            ds.dataset.update(&data(50, 1)).unwrap();
+            let view = ds.dataset.views().get("guard").unwrap();
+            assert_eq!((view.state, view.rows), (ViewState::Current, 6));
+        }
+    }
 }

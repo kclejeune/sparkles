@@ -1823,7 +1823,13 @@ Item 1296 gives positions to every stream of an ordered SELECT.
   is `N.ORDER`, and a WebSocket message that completes an answer carries the same value
   as `resume`. A resume whose commit and token match gets one positioned diff. A resume
   with another token, or with the commit alone, gets a `reset`, since the client's ties
-  may stand in another order.
+  may stand in another order. An evaluation at the commit the circuit is already at, such
+  as one after a compaction, renews the token when it moves rows and forgets the replay
+  history, since the commit number cannot tell the two orders apart.
+- `coalesceMs` composes two positioned events by reference. It copies the rows once the
+  subscription's budget and the pool have admitted the composed event, which can be larger
+  than its two parts because a diff splits the runs of the event before it. Two events
+  that do not fit are sent one after the other.
 - A rebuild after a failed pass compares its rows with the last published version and
   sends a positioned diff too. The runtime still sends a `reset` when the budget does not
   hold the old rows beside the new ones, when the dataset's inference changes and above
@@ -1844,21 +1850,41 @@ Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
   query at the new commit waits for the lock and then reads the view of that commit. The
   views' versions, replay history and live events are produced after the publication, so
   a commit that fails between its passes and its publication leaves no trace in them.
-  Its circuits drop their state and are evaluated again at the commit that stayed.
+  Its circuits drop their state and are evaluated again at the commit that stayed. A
+  published commit wakes the readers that wait for a view and does not count as a round of
+  the worker, which `settle` waits for.
 - **Group commit.** A dataset with such a view takes the ordinary commit path, which the
   fallback reason `view` counts ([X09](X09-group-commit-by-default.md)). Item 1802 covers
   grouping.
 - **Failure.** A failed pass suspends the view with the reason `pass-failed`, and the
-  write is published. With `onFailure: "reject"` the write fails with
-  `409 view-maintenance`, whose message names the view and the failure's code and leaves
-  the detail to the log. A view that is building, suspended or failed is skipped, so
+  write is published. The suspension takes effect with the publication, so a commit that
+  another view or a hook refuses after the pass suspends nothing. With
+  `onFailure: "reject"` the write fails with `409 view-maintenance`, whose message names
+  the view and the failure's code and leaves the detail to the log. Rejecting views that
+  share a circuit each hold its state to their own `memoryBytes`, and the message names
+  the views whose budget the write would pass. A view that is building, suspended or failed is skipped, so
   neither its first evaluation nor its repair stops writes. A circuit that stays busy for
   the pass timeout, such as one a checkpoint is reading, is skipped or refuses the write
   by the same setting.
 - **Catching up.** A commit first brings a view that is behind to the commit before it,
   from the changes that memory holds. The change feed waits for the writer lock, which the
-  commit holds, so a view that needs older changes, as after a restart, is left to the
-  worker, and commits maintain it again once the worker has brought it to the head.
+  commit holds, so a view that needs older changes is left to the worker, and commits
+  maintain it again once the worker has brought it to the head. A rejecting view that
+  cannot be brought to the commit before refuses the write, and the worker then rebuilds
+  or suspends it.
+- **Opening.** Opening a dataset brings its commit-time views to the head before it
+  returns, so a rejecting view holds from the first write on. The server does the same
+  with its own principals before it serves a dataset or a branch. An open therefore waits
+  for the evaluation of a view without a usable checkpoint, which the pass timeout bounds
+  for each view. Views without commit maintenance still start in the background.
+- **Limits of the writer.** The writer's cancellation and deadline end the wait for a busy
+  circuit, the collection of the net changes and the passes. The write fails with the
+  writer's own error, and no view is suspended for it. The net changes take their memory
+  from the views' pool as they grow, up to the 1,000,000 changes of one pass. Without that
+  memory the views evaluate their queries again.
+- **Memory waiters.** A pass returns memory to the pool while the commit holds the writer
+  lock. The calls to queries that wait for that memory are deferred until the lock is
+  released, also after a refusal or a panic, since such a call may write to the dataset.
 - **Refusal at definition.** The compiler's plan is checked for `recompute` operators and
   the access for inference and data-dependent protections, and the definition fails with
   `400 commit-maintenance`. A later change of the dataset's inference suspends the view

@@ -226,6 +226,16 @@ pub(crate) fn start(state: &Arc<DatasetState>, host: Option<Arc<dyn Host>>) {
     });
 }
 
+/// Bring the views maintained at commit to the head, so that the dataset's first write
+/// already maintains them and a view with `onFailure: reject` can refuse it. Starts the
+/// passes when there are such views and does nothing otherwise.
+pub(crate) fn prepare(state: &Arc<DatasetState>) {
+    if state.views.has_commit_views() {
+        start(state, None);
+        state.views.prepare_commit_views(&state.store);
+    }
+}
+
 /// A store reached through its dataset, which keeps it open for a round.
 struct StoreRef(Arc<DatasetState>);
 
@@ -248,6 +258,15 @@ impl Dataset {
     /// quad.
     pub fn start_views(&self, host: Arc<dyn Host>) {
         start(&self.inner, Some(host));
+    }
+
+    /// Bring the views maintained at commit to the head before the dataset is written to.
+    /// Opening a dataset does it, unless
+    /// [`defer_views`](crate::DatasetOptions::defer_views) leaves it to a server that
+    /// installs its own host first. The caller must not hold the dataset's writer.
+    #[doc(hidden)]
+    pub fn prepare_views(&self) {
+        prepare(&self.inner);
     }
 
     /// Subscribe to `query`, a SELECT, ASK or CONSTRUCT query that a view could be

@@ -810,3 +810,111 @@ fn whole_dataset_changes_keep_a_view_graph() {
     ds.update("CLEAR DEFAULT").unwrap();
     written(&ds, 0);
 }
+
+/// A dataset that is opened again enforces its persisted views from its first write on,
+/// with nothing that starts the views before it, whether the view has a checkpoint at the
+/// head, is behind it or has none.
+#[test]
+fn an_opened_dataset_enforces_its_views_at_once() {
+    use crate::incr::{Maintenance, OnFailure, ViewState};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Left {
+        AtTheHead,
+        Behind,
+        WithoutCheckpoint,
+    }
+    let q = "SELECT ?s ?v WHERE { ?s <urn:v> ?v }";
+    let data = |from: usize, n: usize| {
+        let rows: String = (from..from + n)
+            .map(|i| format!("<urn:s{i}> <urn:v> \"value {i}\" . "))
+            .collect();
+        format!("INSERT DATA {{ {rows} }}")
+    };
+    for left in [Left::AtTheHead, Left::Behind, Left::WithoutCheckpoint] {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&data(0, 20)).unwrap();
+        let def = ViewDef {
+            maintenance: Maintenance::Commit,
+            on_failure: Some(OnFailure::Reject),
+            memory_bytes: 1 << 20,
+            ..ViewDef::table(q)
+        };
+        ds.views().put("guard", def).unwrap();
+        ds.views()
+            .wait_built("guard", Duration::from_secs(10))
+            .unwrap();
+        drop(ds);
+        if left == Left::Behind {
+            // commits that no runtime of the views sees
+            let s = crate::store::Store::open(dir.path(), Default::default()).unwrap();
+            for n in 0..3 {
+                let options = Default::default();
+                crate::sparql::update::update(&s, &data(100 + n, 1), &options).unwrap();
+            }
+        }
+        if left == Left::WithoutCheckpoint {
+            let mut removed = 0;
+            for entry in walk(dir.path()) {
+                let name = entry.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("state-") {
+                    std::fs::remove_file(&entry).unwrap();
+                    removed += 1;
+                }
+            }
+            assert!(removed > 0, "the view had a checkpoint");
+        }
+        let ds = Dataset::open(dir.path()).unwrap();
+        let head = ds.store().snapshot().commit;
+        let refused = ds.update(&data(1000, 20_000)).unwrap_err();
+        assert_eq!(refused.code(), "view-maintenance", "{left:?}: {refused}");
+        assert!(refused.to_string().contains("\"guard\""), "{refused}");
+        assert_eq!(ds.store().snapshot().commit, head);
+        ds.update(&data(500, 1)).unwrap();
+        let rows = ds.views().read("guard").unwrap();
+        assert_eq!(rows.commit, head + 1);
+        let want = if left == Left::Behind { 24 } else { 21 };
+        assert_eq!(rows.rows.len(), want, "{left:?}");
+        assert_eq!(ds.views().get("guard").unwrap().state, ViewState::Current);
+    }
+}
+
+/// The files below `dir`.
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// A server that opens the dataset installs its host first. Nothing is evaluated for it
+/// before that, and the views hold once it has prepared them.
+#[test]
+fn a_deferred_dataset_waits_for_its_host() {
+    use crate::incr::{Maintenance, ViewState};
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let def = ViewDef {
+        maintenance: Maintenance::Commit,
+        ..ViewDef::table("SELECT ?s WHERE { ?s ?p ?o }")
+    };
+    ds.views().put("v", def).unwrap();
+    ds.views().wait_built("v", Duration::from_secs(10)).unwrap();
+    drop(ds);
+    let options = crate::DatasetOptions {
+        defer_views: true,
+        ..Default::default()
+    };
+    let ds = Dataset::open_with(dir.path(), options).unwrap();
+    assert!(!ds.inner.views.has_host());
+    assert!(ds.inner.views_worker.get().is_none());
+    ds.prepare_views();
+    ds.update("INSERT DATA { <urn:a> <urn:p> 1 }").unwrap();
+    assert_eq!(ds.views().get("v").unwrap().state, ViewState::Current);
+}

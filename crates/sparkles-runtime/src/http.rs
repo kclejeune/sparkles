@@ -78,6 +78,6 @@ pub use stream_abort::Abort as StreamAbort;
 pub use tasks_ctx::{redact_json_paths, redact_paths, task_start_check};
 pub use validation_ctx as validation;
 pub use views_ctx as views;
-pub use views_ctx::start as start_views;
+pub use views_ctx::{prepare as prepare_views, start as start_views};
 
 pub type St = State<Arc<AppState>>;

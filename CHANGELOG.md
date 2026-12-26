@@ -8,8 +8,9 @@
   inside each commit, after write-time validation and before the log is written, and is
   published with the commit. A failed pass suspends the view, or refuses the write with
   `409 view-maintenance` under `"onFailure": "reject"`. A dataset with such a view does not
-  use group commit, which the fallback reason `view` counts. These definitions are written
-  as `view.json` format 3.
+  use group commit, which the fallback reason `view` counts. Opening a dataset first brings
+  these views to the head, so they apply to its first write. The definitions are written as
+  `view.json` format 3.
 - **Ordered windows at any offset.** Windows keep their rows in counted blocks, so the cost
   of a pass no longer grows with `LIMIT` and `OFFSET`, and a refill uses the query engine's
   bounded top-k where its rows match the circuit's. A new version of a long ordered view

@@ -100,6 +100,9 @@ impl Dataset {
             )));
         }
         let ds = self.open_branch_store(store, upstream.as_ref().unwrap_or(self))?;
+        if !self.state().defer_views {
+            ds.prepare_views();
+        }
         let mut branches = self.state().branches.lock();
         if self.store().branch_id_of(name)? != expected_id {
             return Err(crate::Error::Conflict(format!(
@@ -218,6 +221,7 @@ impl Dataset {
                 store: self.store().options().clone(),
                 name: self.name().map(str::to_string),
                 closure_cache_triples: self.state().closure_cache_triples,
+                defer_views: self.state().defer_views,
                 views: self.state().views.options(),
                 pool: self.state().pool.clone(),
                 ..Default::default()
@@ -341,13 +345,21 @@ impl Dataset {
             let mut branches = self.state().branches.lock();
             Ok(move || self.cache_branch(&mut branches, name, &ds))
         };
-        if tracking {
+        let info = if tracking {
             self.store()
                 .create_git_tracking_branch_with_memory_init(name, o, prepare)
         } else {
             self.store()
                 .create_branch_with_memory_init(name, o, prepare)
+        }?;
+        // An in-memory branch opens with its creation, which holds locks that an
+        // evaluation must not wait under.
+        if !self.state().defer_views
+            && let Some(ds) = self.cached_branch_by_id(name, info.id)
+        {
+            ds.prepare_views();
         }
+        Ok(info)
     }
 
     /// Relink a persistent linked branch to main's current immutable index without

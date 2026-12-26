@@ -86,9 +86,11 @@ impl AppState {
 
     pub(crate) fn prepare_open(&self, ds: &sparkles::Dataset) -> sparkles::Result<()> {
         crate::governance::enforce_dataset(self, ds)?;
+        let dataset = ds.name().unwrap_or_default().to_owned();
+        crate::http::prepare_views(self, &dataset, ds);
         if self.residency.enabled() {
             for name in ds.store().background_branches()? {
-                ds.branch(&name)?;
+                crate::http::prepare_views(self, &dataset, &ds.branch(&name)?);
             }
         }
         Ok(())

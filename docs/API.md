@@ -5852,10 +5852,15 @@ materialized inferences and principals whose protections depend on the data.
 By default a failed pass, such as one over the view's `memoryBytes`, does not stop the
 write. The view is suspended with the reason `pass-failed` until it is rebuilt. With
 `"onFailure": "reject"` the write is refused with `409 view-maintenance`, nothing is
-written, and the view is evaluated again at the state that stayed. A view that is
-building, suspended or failed runs no pass and refuses no write. The same holds after a
-restart for a view whose checkpoint is older than the head, until the worker has applied
-the commits it missed.
+written, and the view is evaluated again at the state that stayed. Views of the same
+query share their state, and the write is refused when that state would pass the
+`memoryBytes` of any of them that rejects. A view that is building, suspended or failed
+runs no pass and refuses no write. A write that is cancelled or reaches its timeout during
+a pass fails with that error and suspends no view.
+
+A dataset serves writes after a restart only once its views maintained at commit have
+reached the head, so such a view applies to the first write. Opening the dataset takes
+longer when a view has no usable checkpoint, by at most the pass timeout for each view.
 
 Bulk loads that write a new generation evaluate the view at the new generation before it
 is published. Commits that a replica applies and derived facts that a reasoner

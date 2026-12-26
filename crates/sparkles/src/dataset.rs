@@ -184,6 +184,11 @@ pub struct DatasetOptions {
     pub pool: Option<Arc<crate::sparql::pool::QueryPool>>,
     /// the settings of the incremental views and live queries (spec F13)
     pub views: crate::incr::RuntimeOptions,
+    /// Leave the views maintained at commit inactive until
+    /// [`Dataset::start_views`] and [`Dataset::prepare_views`]. A server sets it, since
+    /// its host decides what each view may read.
+    #[doc(hidden)]
+    pub defer_views: bool,
 }
 
 impl DatasetOptions {
@@ -217,6 +222,7 @@ impl Default for DatasetOptions {
             origin: None,
             pool: None,
             views: Default::default(),
+            defer_views: false,
         }
     }
 }
@@ -253,6 +259,8 @@ pub struct DatasetState {
     pub(crate) owner: Option<StateReference>,
     pub(crate) reference: StateReference,
     pub(crate) closure_cache_triples: usize,
+    /// a server starts and prepares the views (see [`DatasetOptions::defer_views`])
+    pub(crate) defer_views: bool,
     pub(crate) pool: Option<Arc<crate::sparql::pool::QueryPool>>,
     pub store: StoreHandle,
     pub name: Option<String>,
@@ -972,6 +980,7 @@ impl Dataset {
             branch_handles: Mutex::new(Vec::new()),
             owner,
             closure_cache_triples: opts.closure_cache_triples,
+            defer_views: opts.defer_views,
             pool: opts.pool,
             name: opts.name,
             queries,
@@ -1019,11 +1028,16 @@ impl Dataset {
         });
         #[cfg(feature = "reasoning")]
         Self::configure_ql_check(&inner, inner.query_reasoning.read().as_ref());
-        Dataset {
+        let ds = Dataset {
             _lifetime: Arc::new(DatasetLifetime(inner.reference.clone())),
             inner,
             alias: None,
+        };
+        // a view with `onFailure: reject` holds from the first write on
+        if !ds.inner.defer_views {
+            ds.prepare_views();
         }
+        ds
     }
 
     /// A dataset around a store others share (a branch's, which its dataset keeps open),
