@@ -905,8 +905,11 @@ The call's deadline and cancellation cover both requests.
 `POST /$/reason/{ds}?dryRun=true`, which answers in the request instead of starting a task.
 The preview waits for the writer lock cancellably, so a client that disconnects or a
 request that times out gives its admission back while another write still holds the lock.
-`maxMemory` and the server's query memory limit bound the derivation, and the
-inferred-triple limit applies as it does to a run. A remote preview without `--profile` or
+A Rust caller's `Control` deadline stops the same waits and every later phase. The preview
+reads the `owl:imports` statements in place and stops between them when it is cancelled.
+`maxMemory` and the server's query memory limit bound that resolution and the derivation,
+and the inferred-triple limit applies as it does to a run. The command sends
+`--max-inferred` whenever it is given, and otherwise the server's limit applies. A remote preview without `--profile` or
 `--rules` uses the endpoint's default, because the command does not read the inputs that
 the server recorded.
 

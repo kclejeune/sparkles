@@ -936,6 +936,25 @@ impl Resolved {
         out.into_iter().collect()
     }
 
+    /// The heap the graphs, imports and warnings take.
+    fn heap_bytes(&self) -> usize {
+        let graph = |g: &GraphRef| match g {
+            GraphRef::Default => 0,
+            GraphRef::Named(name) => name.capacity(),
+        };
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        self.graphs.capacity() * size_of::<GraphRef>()
+            + self.graphs.iter().map(graph).sum::<usize>()
+            + self.imports.capacity() * size_of::<Import>()
+            + self
+                .imports
+                .iter()
+                .map(|i| i.iri.capacity() + text(&i.location) + text(&i.graph))
+                .sum::<usize>()
+            + self.warnings.capacity() * size_of::<String>()
+            + self.warnings.iter().map(String::capacity).sum::<usize>()
+    }
+
     /// The graphs read, sorted: two runs over the same set read the same triples.
     pub fn graph_set(&self) -> Vec<GraphRef> {
         let mut g = self.graphs.clone();
@@ -1648,20 +1667,74 @@ pub fn resolve_closure_admitted(
         targets,
         false,
         &|| check().map_err(Into::into),
-        Some((check, admit)),
+        Some(ClosureAdmission {
+            check,
+            admit,
+            edges: true,
+        }),
     )
 }
 
-type EdgeAdmission<'a> = (
-    &'a dyn Fn() -> sparkles_core::Result<()>,
-    &'a dyn Fn(usize) -> sparkles_core::Result<()>,
-);
+/// [`resolve`] for a run, which may hold the writer lock meanwhile. The statements are
+/// read in place, `check` runs between them, and what they need is charged to `budget`
+/// before it is allocated. The result comes with the charge of what it keeps. An index
+/// that cannot be read fails the run, since inferences without an import would be wrong.
+pub(crate) fn resolve_run(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    budget: &Arc<Budget>,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(Resolved, Held)> {
+    let held = std::cell::RefCell::new(Held::new(budget));
+    // the scans take core errors only, so the run's own error waits here
+    let stopped = std::cell::RefCell::new(None);
+    let stop = |error: anyhow::Error| {
+        stopped.replace(Some(error));
+        sparkles_core::Error::Cancelled
+    };
+    let poll = || check().map_err(stop);
+    let admit = |bytes: usize| {
+        held.borrow_mut()
+            .try_grow(bytes)
+            .map_err(|refused| stop(refused.into()))
+    };
+    let result = closure(
+        snap,
+        inputs,
+        ReadableCheck::ById(&|_: Id| true),
+        &ImportTargets::default(),
+        false,
+        &|| poll().map_err(Into::into),
+        Some(ClosureAdmission {
+            check: &poll,
+            admit: &admit,
+            edges: false,
+        }),
+    );
+    let resolved = match result {
+        Ok((resolved, _)) => resolved,
+        Err(error) => return Err(stopped.take().unwrap_or(error)),
+    };
+    // the admission also covered what the resolution has dropped by now
+    let mut held = held.into_inner();
+    held.shrink(held.bytes().saturating_sub(resolved.heap_bytes()));
+    Ok((resolved, held))
+}
+
+/// The controls of a resolution that charges its work before it does it.
+#[derive(Clone, Copy)]
+struct ClosureAdmission<'a> {
+    check: &'a dyn Fn() -> sparkles_core::Result<()>,
+    admit: &'a dyn Fn(usize) -> sparkles_core::Result<()>,
+    /// collect the edges of the closure, which a run does not read
+    edges: bool,
+}
 
 fn imports_in_admitted(
     snap: &Snapshot,
     graph: Id,
     warnings: &mut Vec<String>,
-    (check, admit): EdgeAdmission<'_>,
+    ClosureAdmission { check, admit, .. }: ClosureAdmission<'_>,
 ) -> sparkles_core::Result<Vec<String>> {
     let Some(predicate) = snap.lookup_iri(OWL_IMPORTS) else {
         return Ok(Vec::new());
@@ -1721,14 +1794,15 @@ fn closure(
     targets: &ImportTargets,
     strict: bool,
     check: &dyn Fn() -> anyhow::Result<()>,
-    admission: Option<EdgeAdmission<'_>>,
+    admission: Option<ClosureAdmission<'_>>,
 ) -> anyhow::Result<(Resolved, Vec<ImportEdge>)> {
     let admit = |bytes: usize| -> anyhow::Result<()> {
-        if let Some((_, admit)) = admission {
-            admit(bytes)?;
+        if let Some(admission) = admission {
+            (admission.admit)(bytes)?;
         }
         Ok(())
     };
+    let with_edges = admission.is_none_or(|admission| admission.edges);
     let present = |g: &GraphRef| -> anyhow::Result<Option<Id>> {
         if strict {
             g.try_id(snap)
@@ -1800,6 +1874,9 @@ fn closure(
             if inputs.skip_imports.contains(&iri) {
                 continue;
             }
+            if !with_edges && (stopped || seen.contains_key(&iri)) {
+                continue;
+            }
             admit(384 + 4 * from.as_str().len() + 8 * iri.len())?;
             if let Some((graphs, via)) = seen.get(&iri) {
                 admit(graphs.iter().map(|g| 48 + g.len()).sum())?;
@@ -1821,6 +1898,9 @@ fn closure(
                 stopped = true;
             }
             if stopped {
+                if !with_edges {
+                    continue;
+                }
                 edges.push(ImportEdge {
                     from: from.clone(),
                     iri,
@@ -1883,6 +1963,9 @@ fn closure(
                 graph: graphs.first().cloned(),
             });
             seen.insert(iri.clone(), (graphs.clone(), via));
+            if !with_edges {
+                continue;
+            }
             edges.push(ImportEdge {
                 from: from.clone(),
                 iri,

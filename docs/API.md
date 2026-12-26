@@ -4989,8 +4989,8 @@ needs. A read-only server refuses it unless started with `--allow-dry-runs`.
 `POST /$/reason/{ds}?dryRun=true` previews a materialization with the same document. The
 run holds the writer lock and answers in the request instead of starting a task. It stops
 when the client disconnects or at the update timeout, also while it waits for the writer
-lock. `maxMemory` in the query string caps the bytes that the derivation may use, at most
-the server's query memory limit. A run that needs more answers `422` with code
+lock. `maxMemory` in the query string caps the bytes that the resolution of its imports and
+the derivation may use, at most the server's query memory limit. A run that needs more answers `422` with code
 `reasoning-budget`, and one that passes `maxInferred` answers `422` with code
 `inferred-limit`. The body is that of the run itself. The flag belongs in the query string
 or the `Sparkles-Dry-Run` header, and `dryRun` in the body is a `400`. Previews use graph

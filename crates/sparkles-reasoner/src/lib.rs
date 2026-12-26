@@ -3236,7 +3236,7 @@ fn materialize_admitted(
     };
     let mut fallback_reason: Option<contract::FallbackReason> = None;
     let mut attempted_telemetry = UpdateTelemetry::default();
-    let (mut txn, raw, resolved, pre_lock_touches) = match lock_with_changes(
+    let (mut txn, raw, resolved, pre_lock_touches, resolved_memory) = match lock_with_changes(
         store,
         inc_for_lock,
         opts,
@@ -3261,15 +3261,28 @@ fn materialize_admitted(
                 fallback_reason = Some(reason);
                 attempted_telemetry.peak_bytes = peak as u64;
                 let txn = begin_run(store, opts)?;
-                let resolved = inputs::resolve(txn.base(), &opts.inputs);
+                let (resolved, memory) = resolve_inputs(txn.base(), opts, &staging)?;
                 laps.lap("lock");
-                (txn, None, resolved, None)
+                (txn, None, resolved, None, memory)
             } else {
                 return Err(e);
             }
         }
     };
     drop(staging);
+    // The budgets of the later phases start without the charge of the inputs, which stay
+    // in memory until the run ends.
+    let within_inputs;
+    let opts = match opts.max_memory {
+        Some(limit) if opts.dry_run => {
+            within_inputs = ReasonOptions {
+                max_memory: Some(limit.saturating_sub(resolved_memory.bytes())),
+                ..opts.clone()
+            };
+            &within_inputs
+        }
+        _ => opts,
+    };
     let snap = txn.worker_snapshot();
     let touches_footprint = match pre_lock_touches {
         Some(t) => Some(t),
@@ -3988,6 +4001,8 @@ type LockedChanges<'s> = (
     Option<Result<maintain::RawChanges, String>>,
     Resolved,
     Option<bool>,
+    // what `Resolved` keeps, charged to the budget of a dry run
+    Held,
 );
 
 /// A maintained `shacl-af` run before its write.
@@ -4281,6 +4296,22 @@ fn begin_run<'s>(
     }
 }
 
+/// Resolve the input graphs of a run in `snap`, stopping when the run does. A dry run
+/// also keeps the resolution within its memory limit. An ordinary run's limit covers its
+/// derivation alone (see [`ReasonOptions::max_memory`]).
+fn resolve_inputs(
+    snap: &sparkles_core::store::Snapshot,
+    opts: &ReasonOptions,
+    budget: &Arc<Budget>,
+) -> anyhow::Result<(Resolved, Held)> {
+    let check = || check_run_controls(opts);
+    if opts.dry_run {
+        inputs::resolve_run(snap, &opts.inputs, budget, &check)
+    } else {
+        inputs::resolve_run(snap, &opts.inputs, &Budget::unlimited(), &check)
+    }
+}
+
 /// Take the writer lock, with the input graphs resolved in the state it locks, and the
 /// changes since `inc.since` up to that state.
 ///
@@ -4298,19 +4329,20 @@ fn lock_with_changes<'s>(
     prior_state: Option<&contract::DerivationStateId>,
     laps: &mut Laps,
 ) -> anyhow::Result<LockedChanges<'s>> {
-    let inputs = &opts.inputs;
-    let locked = |txn: sparkles_core::store::WriteTxn<'s>| {
-        let r = inputs::resolve(txn.base(), inputs);
-        (txn, r)
+    let locked = || -> anyhow::Result<_> {
+        let txn = begin_run(store, opts)?;
+        let (r, memory) = resolve_inputs(txn.base(), opts, budget)?;
+        Ok((txn, r, memory))
     };
     let Some(since) = inc.since else {
-        let (txn, r) = locked(begin_run(store, opts)?);
+        let (txn, r, memory) = locked()?;
         laps.lap("lock");
-        return Ok((txn, None, r, None));
+        return Ok((txn, None, r, None, memory));
     };
     for _ in 0..3 {
         let live = store.snapshot();
-        let graphs = inputs::resolve(&live, inputs).graph_set();
+        let (live_inputs, _live_memory) = resolve_inputs(&live, opts, budget)?;
+        let graphs = live_inputs.graph_set();
         let raw = maintain::changes(
             store,
             since,
@@ -4323,7 +4355,7 @@ fn lock_with_changes<'s>(
         let touches = prior_state
             .and_then(|prev| contract::evaluate_footprint_intersection(store, prev, &live));
         laps.lap("changes");
-        let (txn, r) = locked(begin_run(store, opts)?);
+        let (txn, r, memory) = locked()?;
         laps.lap("lock");
         let (raw, touches) = if r.graph_set() != graphs {
             (
@@ -4347,9 +4379,9 @@ fn lock_with_changes<'s>(
         } else {
             continue;
         };
-        return Ok((txn, Some(raw), r, touches));
+        return Ok((txn, Some(raw), r, touches, memory));
     }
-    let (txn, r) = locked(begin_run(store, opts)?);
+    let (txn, r, memory) = locked()?;
     laps.lap("lock");
     Ok((
         txn,
@@ -4358,6 +4390,7 @@ fn lock_with_changes<'s>(
         )),
         r,
         None,
+        memory,
     ))
 }
 
@@ -11057,6 +11090,9 @@ mod default_geometry_changes_tests {
 
 #[cfg(test)]
 mod finish_warning_tests;
+
+#[cfg(test)]
+mod run_inputs_tests;
 
 #[cfg(test)]
 mod write_full_tests;
