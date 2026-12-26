@@ -598,11 +598,13 @@ fn same_predicate_listing(snap: &std::sync::Arc<sparkles_core::store::Snapshot>)
 
 /// A pattern file of a newer version is not used: the database opens, queries read the
 /// permutations, `check` warns, and the next full compaction writes the current version.
+/// The dataset is `flat`, since a `partitioned` directory records the digest of the file
+/// and a full check reports the edited bytes as damage.
 #[test]
 fn a_newer_pattern_file_is_not_used() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    two_generation_database(&root);
+    two_generation_database(&root, crate::flat_options());
     let s = Store::open(&root, crate::flat_options()).unwrap();
     s.compact().unwrap();
     let gen_dir = s.snapshot().generation.dir.clone().unwrap();
@@ -942,8 +944,8 @@ fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 /// A database with a sealed generation and a current one, each with a headered log.
-fn two_generation_database(root: &Path) {
-    let s = Store::open(root, StoreOptions::default()).unwrap();
+fn two_generation_database(root: &Path, options: StoreOptions) {
+    let s = Store::open(root, options).unwrap();
     update(
         &s,
         "INSERT DATA { <http://e/a> <http://e/p> 1 }",
@@ -973,7 +975,7 @@ fn open_err(root: &Path) -> String {
 fn a_newer_wal_header_with_a_used_tail_is_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    two_generation_database(&root);
+    two_generation_database(&root, StoreOptions::default());
     let wals: Vec<_> = find_files(&root, "wal.log")
         .into_iter()
         .filter(|p| std::fs::read(p).unwrap().first() == Some(&0x89))
@@ -998,7 +1000,7 @@ fn a_newer_wal_header_with_a_used_tail_is_unsupported() {
 fn a_newer_index_meta_in_a_new_shape_is_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("db");
-    two_generation_database(&root);
+    two_generation_database(&root, StoreOptions::default());
     for p in &find_files(&root, "meta.json") {
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
         v["format_version"] = 8.into();
@@ -1024,7 +1026,7 @@ fn an_index_meta_without_a_version_is_corrupt() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("db");
-        two_generation_database(&root);
+        two_generation_database(&root, StoreOptions::default());
         for p in &find_files(&root, "meta.json") {
             let mut v: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
