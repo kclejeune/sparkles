@@ -56,6 +56,11 @@
   UI has a **Stored queries only** setting. `stored::Definition` has the new public fields
   `language` and `operation_name`, and `stored::Kind` the variant `Graphql`.
 
+### Request overhead
+
+- A request no longer copies the whole middleware stack at every layer, which saves about
+  28,500 user-space instructions on a small SPARQL query.
+
 ### Read-only openCypher
 
 - Added `GET` and `POST /{ds}/cypher` and `sparkles cypher`, which run read-only openCypher
@@ -5914,7 +5919,6 @@ retains its two callback arguments but does not certify admission of separate
 captured allocations. This is an unreleased Rust source API change; HTTP and CLI
 wire contracts are unchanged.
 
-
 The adopted HTTP, CLI and public library compatibility policy is documented.
 HTTP descriptions and the standard CLI command tree have compatibility guards against
 a commit-labeled development baseline. No published release baseline exists.
@@ -6153,7 +6157,6 @@ language filter and a scope of the whole graph or an entity list. It sets or rem
 annotation on the entities of a list and moves the listed classes under a new parent or to
 the top, refusing a cycle. Each edit is one previewed commit through the editor's preview
 and undo stack, and an edit of more than 1,000 changes is refused with its count.
-
 
 The server page has a Notifications section (item 46, spec C21 Phase 3). Server
 administrators list, add, edit, test and remove notification channels and routes, see

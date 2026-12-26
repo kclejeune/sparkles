@@ -134,6 +134,8 @@ pub mod auth_test_support;
 #[cfg(test)]
 mod router_tests;
 pub mod sd;
+mod shared_service;
+use shared_service::over;
 pub use sparkles_runtime::http::self_service;
 mod shex;
 mod sparql_diff;
@@ -682,87 +684,89 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app
         // the JSON-LD form that a request selects, next to the handlers so that every
         // other layer sees the finished response
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.clone(),
             jsonld::forms,
-        ))
+        )))
         // replication fencing, minCommit wait and Sparkles-Replication header (inside auth
         // so hidden datasets stay 404)
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.clone(),
             sparkles_runtime::replication::admin::replication_middleware,
-        ))
+        )))
         // a dataset being replaced in place answers 503 (inside the auth layer, so a
         // hidden dataset stays a 404)
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.clone(),
             global_restoring_guard,
-        ))
-        .layer(axum::middleware::from_fn(error_request_id))
+        )))
+        .layer(over(axum::middleware::from_fn(error_request_id)))
         // for extractors without a ceiling of their own (see `limited_body!`)
-        .layer(DefaultBodyLimit::max(
+        .layer(over(DefaultBodyLimit::max(
             state
                 .limits
                 .max_admin_body_bytes
                 .map_or(usize::MAX, |b| b as usize),
-        ))
-        .layer(state.http_compression.layer())
+        )))
+        .layer(over(state.http_compression.layer()))
         // compressed request bodies: marked (outermost), decompressed, then capped
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.limits.max_decompressed_bytes,
             sparkles_runtime::compress::limit_decompressed,
+        )))
+        .layer(over(
+            tower_http::decompression::RequestDecompressionLayer::new(),
         ))
-        .layer(tower_http::decompression::RequestDecompressionLayer::new())
-        .layer(axum::middleware::from_fn(
+        .layer(over(axum::middleware::from_fn(
             sparkles_runtime::compress::mark_encoded,
-        ));
+        )));
     // admission to the query memory pool, inside the rate limiter so that its
     // concurrency caps answer first
-    let app = app.layer(axum::middleware::from_fn_with_state(
+    let app = app.layer(over(axum::middleware::from_fn_with_state(
         state.clone(),
         sparkles_runtime::server_memory::admit,
-    ));
+    )));
     // inside `observe` (limited requests are logged and counted) and CORS (browsers
     // can read the 429); inside the auth layer, which puts the principal in the request
     let app = match &state.rate_limit {
-        Some(rl) => app.layer(axum::middleware::from_fn_with_state(
+        Some(rl) => app.layer(over(axum::middleware::from_fn_with_state(
             rl.clone(),
             sparkles_runtime::ratelimit::limit,
-        )),
+        ))),
         None => app,
     };
     let app: Router = app
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.clone(),
             sparkles_runtime::auth::middleware,
-        ))
-        .layer(axum::Extension(sparkles_runtime::auth::McpEndpointMounted(
-            mcp_mounted,
+        )))
+        .layer(over(axum::Extension(
+            sparkles_runtime::auth::McpEndpointMounted(mcp_mounted),
         )))
         // outside the auth layer: names the client, and charges its failed credential checks
         // to it (an address that failed too often has its password checks refused)
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state.rate_limit.clone(),
             sparkles_runtime::ratelimit::admit,
-        ))
-        .layer(cors)
-        .layer(axum::middleware::from_fn(security_headers))
-        .layer(
+        )))
+        .layer(over(cors))
+        .layer(over(axum::middleware::from_fn(security_headers)))
+        .layer(over(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(sparkles_runtime::obs::MakeSpan)
                 .on_request(())
                 // the access log is written by `obs::observe`
                 .on_response(()),
-        )
-        .layer(axum::middleware::from_fn_with_state(
+        ))
+        .layer(over(axum::middleware::from_fn_with_state(
             state.clone(),
             sparkles_runtime::obs::observe,
-        ))
-        .layer(axum::middleware::map_request(authority_host))
-        .layer(axum::middleware::map_request_with_state(
+        )))
+        .layer(over(axum::middleware::map_request(authority_host)))
+        .layer(over(axum::middleware::map_request_with_state(
             state.clone(),
             sparkles_runtime::scheme::settle,
-        ))
+        )))
         .with_state(state.clone());
     // the branch a request chooses, before the routes above see it: the path form
     // `/{ds}@{branch}/…` is routed as `/{ds}/…` (an outer router sends every request
@@ -770,20 +774,22 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let generation_state = state.clone();
     Router::new()
         .fallback_service(app)
-        .layer(axum::middleware::from_fn_with_state(
+        .layer(over(axum::middleware::from_fn_with_state(
             state,
             branches::select,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
+        )))
+        .layer(over(axum::middleware::from_fn_with_state(
             generation_state,
             sparkles_runtime::reload::generation,
-        ))
+        )))
         // outermost, so that a request counts as active from its first byte to the end
         // of its response body (see `alloc`)
-        .layer(axum::middleware::from_fn(
+        .layer(over(axum::middleware::from_fn(
             sparkles_runtime::resources::manager::no_store,
-        ))
-        .layer(axum::middleware::from_fn(sparkles_runtime::alloc::track))
+        )))
+        .layer(over(axum::middleware::from_fn(
+            sparkles_runtime::alloc::track,
+        )))
 }
 
 /// HTTP/2 requests carry their host as the `:authority` pseudo-header, not `Host`: it is
