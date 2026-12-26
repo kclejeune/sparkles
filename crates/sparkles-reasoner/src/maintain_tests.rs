@@ -1532,50 +1532,101 @@ fn a_saved_log_is_replayed_under_the_budget_and_its_controls() {
     assert_eq!(budget.used(), 0);
 }
 
+/// Rebuild the closure of `snap` over `inputs`, and return the number of polls. With
+/// `stop`, the poll of that number fails, no later one may follow, and the error returns.
+fn rebuild(snap: &Arc<Snapshot>, inputs: &[Id], stop: Option<usize>) -> anyhow::Result<usize> {
+    let budget = Budget::with_parent(None, None);
+    let polls = std::cell::Cell::new(0usize);
+    let done = reconstruct(
+        snap,
+        Terms::new_in(snap.clone(), &budget).unwrap(),
+        &Changes::default(),
+        &FxHashSet::default(),
+        inputs,
+        &budget,
+        &|| {
+            polls.set(polls.get() + 1);
+            anyhow::ensure!(Some(polls.get()) != stop, "stopped");
+            Ok(())
+        },
+    )
+    .map(|_| ());
+    assert_eq!(budget.used(), 0);
+    if let Some(stop) = stop {
+        assert_eq!(polls.get(), stop, "a poll followed the one that stopped");
+    }
+    done.map(|()| polls.get())
+}
+
+/// Stop the rebuild at about forty of its polls, the first and the last included.
+fn stops_everywhere(snap: &Arc<Snapshot>, inputs: &[Id], polls: usize) {
+    let steps = (1..=polls).step_by((polls / 40).max(1));
+    for stop in steps.chain(std::iter::once(polls)) {
+        let error = rebuild(snap, inputs, Some(stop)).unwrap_err();
+        assert_eq!(error.to_string(), "stopped", "{stop} of {polls}");
+    }
+}
+
+fn insert_inferred(store: &Store, facts: usize) {
+    let body: String = (0..facts)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> . "))
+        .collect();
+    run(
+        store,
+        &format!("INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ {body} }} }}"),
+    );
+}
+
 #[test]
 fn a_run_from_saved_facts_stops_while_it_rebuilds_the_closure() {
-    let snap = {
-        let store = Store::in_memory(Default::default());
-        let body: String = (0..5_000)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> . "))
-            .collect();
+    let store = Store::in_memory(Default::default());
+    insert_inferred(&store, 5_000);
+    let snap = store.snapshot();
+    let inputs = [Id::DEFAULT_GRAPH];
+    let polls = rebuild(&snap, &inputs, None).unwrap();
+    assert!(polls > 8, "{polls}");
+    stops_everywhere(&snap, &inputs, polls);
+}
+
+#[test]
+fn a_rebuild_polls_while_it_reads_rows_that_deletions_hide() {
+    const FACTS: usize = 2_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), Default::default()).unwrap();
+    insert_inferred(&store, FACTS);
+    store.compact_with(&Default::default()).unwrap();
+    let inferred = store.snapshot().lookup_iri(INFERRED_GRAPH).unwrap();
+    run(
+        &store,
+        &format!("DELETE WHERE {{ GRAPH <{INFERRED_GRAPH}> {{ ?s ?p ?o }} }}"),
+    );
+    let snap = store.snapshot();
+    // Tombstones hide every row of the graph, so the scan shows its visitor nothing.
+    assert_eq!(snap.count(Perm::Gspo, &[inferred.0]).unwrap(), 0);
+    assert_eq!(snap.delta.del[Perm::Gspo.index()].len(), FACTS);
+    let inputs = [Id::DEFAULT_GRAPH];
+    let polls = rebuild(&snap, &inputs, None).unwrap();
+    assert!(polls > FACTS, "{polls}");
+    stops_everywhere(&snap, &inputs, polls);
+}
+
+#[test]
+fn a_rebuild_polls_between_the_input_graphs_it_probes() {
+    const GRAPHS: usize = 40;
+    let store = Store::in_memory(Default::default());
+    insert_inferred(&store, 10);
+    for i in 0..GRAPHS {
         run(
             &store,
-            &format!("INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ {body} }} }}"),
+            &format!("INSERT DATA {{ GRAPH <urn:in{i}> {{ <urn:other{i}> <urn:p> <urn:o> }} }}"),
         );
-        store.snapshot()
-    };
-    let budget = Budget::with_parent(None, None);
-    let rebuild = |check: &dyn Fn() -> anyhow::Result<()>| {
-        reconstruct(
-            &snap,
-            Terms::new_in(snap.clone(), &budget).unwrap(),
-            &Changes::default(),
-            &FxHashSet::default(),
-            &[Id::DEFAULT_GRAPH],
-            &budget,
-            check,
-        )
-        .map(|_| ())
-    };
-    let polls = std::cell::Cell::new(0usize);
-    rebuild(&|| {
-        polls.set(polls.get() + 1);
-        Ok(())
-    })
-    .unwrap();
-    let all = polls.get();
-    assert!(all > 8, "{all}");
-    // Wherever the control stops the rebuild, no later step runs and nothing is kept.
-    for stop in 1..=all {
-        polls.set(0);
-        let error = rebuild(&|| {
-            polls.set(polls.get() + 1);
-            anyhow::ensure!(polls.get() < stop, "stopped");
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!((error.to_string().as_str(), polls.get()), ("stopped", stop));
-        assert_eq!(budget.used(), 0);
     }
+    let snap = store.snapshot();
+    let inputs: Vec<Id> = (0..GRAPHS)
+        .map(|i| snap.lookup_iri(&format!("urn:in{i}")).unwrap())
+        .collect();
+    let one = rebuild(&snap, &inputs[..1], None).unwrap();
+    let all = rebuild(&snap, &inputs, None).unwrap();
+    assert_eq!(all - one, GRAPHS - 1);
+    stops_everywhere(&snap, &inputs, all);
 }

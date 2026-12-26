@@ -1697,9 +1697,6 @@ fn remap_set(
     Ok(())
 }
 
-/// The facts probed against the input graphs between two polls of a rebuild.
-const PROBE_STEP: usize = 1 << 18;
-
 /// The closure as of the previous run, over the input graphs of `snap` (`inputs`, in the
 /// order the run resolved them): the inferred graph then and the generalized facts, as
 /// its derived tier. A fact the input graphs held then is not a derived fact, so the
@@ -1734,15 +1731,16 @@ fn reconstruct(
     let mut derived: Vec<Triple> = Vec::with_capacity(n);
     if let Some(g) = inferred {
         let skip: FxHashSet<Triple> = ch.inferred_added.iter().copied().collect();
-        let mut stopped = None;
-        let mut rows = 0usize;
-        snap.scan(Perm::Gspo, &[g.0], |c| {
-            let poll = matches!(c, Chunk::Block(..)) || rows.is_multiple_of(1024);
-            rows += 1;
-            if poll && let Err(error) = check() {
-                stopped = Some(error);
-                return Ok(false);
-            }
+        // The scan polls for the rows that deletions hide as well, which the visitor
+        // never sees. It takes an error of the store, so the control's own is kept aside.
+        let stopped = std::cell::RefCell::new(None);
+        let poll = || {
+            check().map_err(|error| {
+                *stopped.borrow_mut() = Some(error);
+                sparkles_core::Error::Cancelled
+            })
+        };
+        let scanned = snap.scan_checked(Perm::Gspo, &[g.0], poll, |c| {
             match c {
                 Chunk::Block(b, s, e) => derived.extend(
                     (s..e)
@@ -1757,10 +1755,11 @@ fn reconstruct(
                 }
             }
             Ok(true)
-        })?;
-        if let Some(error) = stopped {
+        });
+        if let Some(error) = stopped.into_inner() {
             return Err(error);
         }
+        scanned?;
     }
     derived.extend(&ch.inferred_removed);
     derived.sort_unstable();
@@ -1768,11 +1767,7 @@ fn reconstruct(
     check()?;
     // a fact the input graphs held at the previous run is explicit there: one they hold
     // now that was not added since, or one removed since
-    let mut now = Vec::with_capacity(derived.len());
-    for part in derived.chunks(PROBE_STEP) {
-        check()?;
-        now.extend(base.contains_sorted(part)?);
-    }
+    let now = base.contains_sorted_checked(&derived, check)?;
     let added: FxHashSet<Triple> = ch.base_added.iter().copied().collect();
     let removed: FxHashSet<Triple> = ch.base_removed.iter().copied().collect();
     let mut i = 0;

@@ -306,6 +306,10 @@ fn check_segment_reads(named: bool) {
         probes.dedup();
         let want: Vec<bool> = probes.iter().map(|t| have.contains(t)).collect();
         assert_eq!(base.contains_sorted(&probes).unwrap(), want);
+        assert_eq!(
+            base.contains_sorted_checked(&probes, &|| Ok(())).unwrap(),
+            want
+        );
         assert!(snap.cache.misses() > misses, "the probes decoded nothing");
         for (b, m) in gspo.blocks.iter().enumerate() {
             // The cache reports a column that the block's keys prove constant as held,

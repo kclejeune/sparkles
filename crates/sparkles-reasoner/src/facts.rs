@@ -160,6 +160,10 @@ pub(crate) const SAMPLE_ROWS: u64 = 4096;
 /// The fewest sorted triples a task of [`Base::contains_sorted`] searches.
 const SORTED_RUN: usize = 64;
 
+/// The most triples [`Base::contains_sorted_checked`] searches in one graph between two
+/// checks.
+const CHECKED_RUN: usize = 1 << 14;
+
 /// The segment field of a memo slot that holds a whole block.
 const WHOLE: usize = 0;
 
@@ -1310,11 +1314,34 @@ impl Base {
     /// segment that can hold the triple, so a few probes in a block decode a few segments
     /// of it instead of all of it.
     pub fn contains_sorted(&self, ts: &[Triple]) -> anyhow::Result<Vec<bool>> {
-        use rayon::prelude::*;
         let mut found = vec![false; ts.len()];
+        self.contains_in(&self.graphs, ts, &mut found)?;
+        Ok(found)
+    }
+
+    /// [`contains_sorted`](Self::contains_sorted), running `check` on the calling thread
+    /// before each input graph of every [`CHECKED_RUN`] triples.
+    pub fn contains_sorted_checked(
+        &self,
+        ts: &[Triple],
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<bool>> {
+        let mut found = vec![false; ts.len()];
+        for (t, f) in ts.chunks(CHECKED_RUN).zip(found.chunks_mut(CHECKED_RUN)) {
+            for graph in self.graphs.chunks(1) {
+                check()?;
+                self.contains_in(graph, t, f)?;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Search `graphs`, which are among the input graphs, for the triples of `ts` that
+    /// are not `found` yet.
+    fn contains_in(&self, graphs: &[u64], ts: &[Triple], found: &mut [bool]) -> anyhow::Result<()> {
+        use rayon::prelude::*;
         if ts.len() < 2 * SORTED_RUN {
-            self.contains_run(ts, &mut found)?;
-            return Ok(found);
+            return self.contains_run(graphs, ts, found);
         }
         let run = ts
             .len()
@@ -1322,16 +1349,20 @@ impl Base {
             .max(SORTED_RUN);
         ts.par_chunks(run)
             .zip(found.par_chunks_mut(run))
-            .try_for_each(|(t, f)| self.contains_run(t, f))?;
-        Ok(found)
+            .try_for_each(|(t, f)| self.contains_run(graphs, t, f))
     }
 
-    /// One run of [`contains_sorted`](Self::contains_sorted), its answers set in `found`.
-    fn contains_run(&self, ts: &[Triple], found: &mut [bool]) -> anyhow::Result<()> {
+    /// One run of [`contains_in`](Self::contains_in), its answers set in `found`.
+    fn contains_run(
+        &self,
+        graphs: &[u64],
+        ts: &[Triple],
+        found: &mut [bool],
+    ) -> anyhow::Result<()> {
         let snap = &*self.snap;
         let single = self.single().is_some();
         let mut memo = Memo::default();
-        for &g in &self.graphs {
+        for &g in graphs {
             let (perm, key): (Perm, fn(u64, &Triple) -> Key) = if single {
                 (Perm::Gspo, |g, t| [g, t[0], t[1], t[2]])
             } else {
