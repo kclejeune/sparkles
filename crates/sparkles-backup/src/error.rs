@@ -281,6 +281,21 @@ impl BackupError {
         }
     }
 
+    /// `dataset-busy` for an error of the engine or the catalog that keeps the dataset from
+    /// being opened or replaced. The text of an unexpected failure, such as the directory
+    /// and the process of a held lock, is a private cause.
+    pub fn busy(e: sparkles_core::Error) -> BackupError {
+        if e.is_internal() {
+            BackupError::caused(
+                Code::DatasetBusy,
+                "the dataset is in use by another process or its lock changed; retry once it is released",
+                e,
+            )
+        } else {
+            BackupError::new(Code::DatasetBusy, e.to_string())
+        }
+    }
+
     /// Add a field to the error body (`{error, code, <key>: value}`).
     pub fn with(mut self, key: &str, value: impl Into<J>) -> BackupError {
         self.extra
@@ -471,7 +486,7 @@ impl From<sparkles_core::Error> for BackupError {
             E::Conflict(m) if m.starts_with("catalog-lagging") => Code::CatalogLagging,
             E::Invalid(_) => Code::InvalidRequest,
             // another opener holds the dataset or catalog: retry once it is released
-            E::Locked { .. } => Code::DatasetBusy,
+            E::Locked { .. } => return BackupError::busy(e),
             // the temporary copy of an in-memory dataset hit the disk reserve
             E::StorageFull(_) => Code::InsufficientStorage,
             _ => Code::Internal,
@@ -543,6 +558,19 @@ mod tests {
         });
         assert_eq!(e.code(), Code::DatasetBusy);
         assert_eq!(e.http_status(), 409);
+        assert!(
+            e.to_string().contains("directory /data"),
+            "the operator reads the cause: {e}"
+        );
+        let public = e.public();
+        assert_eq!(public.code(), Code::DatasetBusy);
+        for text in [public.body().to_string(), public.to_string()] {
+            assert!(text.contains("in use by another process"), "{text}");
+            assert!(!text.contains("/data") && !text.contains("pid"), "{text}");
+        }
+        // a conflict is written for the caller
+        let e = BackupError::busy(sparkles_core::Error::Conflict("task 7 works on it".into()));
+        assert!(e.public().message().contains("task 7 works on it"));
     }
 
     #[test]

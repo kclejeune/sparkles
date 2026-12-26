@@ -246,6 +246,43 @@ fn task_state_of(st: &AppState, id: &str) -> String {
         .unwrap()
 }
 
+/// A source whose directory another process holds is busy. The answer and the task have a
+/// fixed message, and the directory and the process are only in the log.
+#[tokio::test]
+async fn a_locked_source_is_busy_without_naming_its_directory() {
+    let s = server(Opts::default());
+    let locked = || {
+        sparkles_backup::BackupError::from(sparkles::Error::Locked {
+            path: "/srv/marker-secret/db".into(),
+            pid: Some(424242),
+        })
+    };
+    let public = |text: &str| {
+        assert!(text.contains("in use by another process"), "{text}");
+        for private in ["marker-secret", "424242", "pid"] {
+            assert!(!text.contains(private), "{text}");
+        }
+    };
+
+    let app = Router::new().route(
+        "/locked",
+        axum::routing::get(move || async move {
+            sparkles_runtime::backup::http::error_response(&locked())
+        }),
+    );
+    let r = get(&app, "/locked").await;
+    expect(&r, StatusCode::CONFLICT, "dataset-busy");
+    public(&r.body.to_string());
+
+    let task =
+        s.st.start_task("backup-create", "ds", move |_| Err(locked().into()));
+    assert_eq!(wait_task(&s.st, &task.id).await.state, "failed");
+    let r = get(&s.app, &format!("/$/tasks/{}", task.id)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.to_string().contains("dataset-busy: "), "{}", r.body);
+    public(&r.body.to_string());
+}
+
 // ----------------------------------------------------------- repositories ------
 
 #[tokio::test]

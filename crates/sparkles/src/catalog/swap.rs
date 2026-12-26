@@ -52,6 +52,20 @@ impl SwapError {
         Self::new(Code::Internal, message)
     }
 
+    /// `dataset-busy` for an error that keeps the dataset from being replaced. The text of
+    /// an unexpected failure, such as the directory of a held lock, goes to the log only.
+    fn busy(e: crate::Error) -> Self {
+        if e.is_internal() {
+            tracing::warn!("the dataset cannot be replaced: {e}");
+            Self::new(
+                Code::DatasetBusy,
+                "the dataset is in use by another process or its lock changed; retry once it is released",
+            )
+        } else {
+            Self::new(Code::DatasetBusy, e.to_string())
+        }
+    }
+
     #[cfg(test)]
     fn code(&self) -> Code {
         self.code
@@ -130,8 +144,7 @@ pub fn publish_new(
     st.check_reservation(&reservation)
         .map_err(|e| BackupError::internal(e.to_string()))?;
     // A refused registration must not follow a published directory.
-    st.check_manageable()
-        .map_err(|e| BackupError::new(Code::DatasetBusy, e.to_string()))?;
+    st.check_manageable().map_err(BackupError::busy)?;
     let name = reservation.name().to_string();
     let _span = tracing::info_span!("restore.swap", "db.namespace" = name.as_str()).entered();
     let databases = st
@@ -293,16 +306,14 @@ fn swap(
     } else {
         Some(
             st.reserve(name, ReservationKind::Restore, task)
-                .map_err(|e| BackupError::new(Code::DatasetBusy, e.to_string()))?,
+                .map_err(BackupError::busy)?,
         )
     };
     let t0 = Instant::now();
     while st.get(name).is_some_and(|d| d.in_use_without_self()) && t0.elapsed() < drain {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let detached = st
-        .detach_for_swap(name)
-        .map_err(|e| BackupError::new(Code::DatasetBusy, e.to_string()))?;
+    let detached = st.detach_for_swap(name).map_err(BackupError::busy)?;
     let Some(old) = detached else {
         return Err(match st.get(name) {
             Some(_) => BackupError::new(

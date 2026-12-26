@@ -37,9 +37,7 @@ pub fn replace_in_place(
     task: &str,
     keep: bool,
 ) -> Result<Arc<Dataset>, BackupError> {
-    let r = st
-        .reserve_restore(name, task)
-        .map_err(|e| BackupError::new(Code::DatasetBusy, e.to_string()))?;
+    let r = st.reserve_restore(name, task).map_err(BackupError::busy)?;
     #[cfg(all(any(test, feature = "failpoints"), feature = "otel"))]
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapReserved, name);
