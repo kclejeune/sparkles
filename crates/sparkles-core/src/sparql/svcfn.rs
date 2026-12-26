@@ -121,7 +121,11 @@ pub(super) fn admit(ctx: &Ctx, e: &spargebra::algebra::Expression) -> Result<()>
                 ));
             }
         }
-        Expression::Exists(p) if !ctx.service_cache_mgmt && calls_rm(ctx, p)? => check_rm(ctx)?,
+        Expression::Exists(p)
+            if !ctx.service_cache_mgmt && calls_rm(ctx, super::walk::Algebra::Pattern(p))? =>
+        {
+            check_rm(ctx)?
+        }
         _ => {}
     }
     Ok(())
@@ -132,14 +136,14 @@ pub(super) fn admit(ctx: &Ctx, e: &spargebra::algebra::Expression) -> Result<()>
 /// over the dataset itself. A remote endpoint answers its pattern as it likes, and one
 /// of the process's own endpoints plans it as a query of its own without the right to
 /// remove. The walk keeps its own stack, so a deep pattern does not exhaust the thread's.
-fn calls_rm(ctx: &Ctx, root: &spargebra::algebra::GraphPattern) -> Result<bool> {
+pub(super) fn calls_rm(ctx: &Ctx, root: super::walk::Algebra<'_>) -> Result<bool> {
     use super::walk::{Algebra, Visit, visit_algebra_controlled};
     use spargebra::algebra::{Expression as E, Function, GraphPattern as GP};
     enum Stop {
         Found,
         Err(Error),
     }
-    match visit_algebra_controlled(Algebra::Pattern(root), |item| {
+    match visit_algebra_controlled(root, |item| {
         ctx.check().map_err(Stop::Err)?;
         match item {
             Algebra::Pattern(GP::Service {

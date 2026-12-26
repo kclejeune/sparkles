@@ -1151,7 +1151,11 @@ mod on {
         let mut pushed = Vec::new();
         let mut rest = Vec::new();
         let mut reasons = Vec::new();
-        for e in exprs.iter().cloned().flat_map(Expr::conjuncts) {
+        for e in exprs
+            .iter()
+            .cloned()
+            .flat_map(|e| super::super::exprcache::separable(ctx, e))
+        {
             match atom(&e, w, ctx, &cfg)? {
                 Some(Ok(a)) => {
                     atoms.push(a);

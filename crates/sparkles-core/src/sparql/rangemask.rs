@@ -254,7 +254,11 @@ pub(super) fn mask(
     let Ok(n) = u32::try_from(t.len()) else {
         return Ok(None);
     };
-    let conj: Vec<Expr> = exprs.iter().cloned().flat_map(Expr::conjuncts).collect();
+    let conj: Vec<Expr> = exprs
+        .iter()
+        .cloned()
+        .flat_map(|e| super::exprcache::separable(ctx, e))
+        .collect();
     let atom = |e: &Expr, v: VarId| compare_atom(e, v, ctx, decidable);
     // the variable of the first conjunct that is a comparison with a constant
     let Some((v, c)) = conj.iter().find_map(|e| {

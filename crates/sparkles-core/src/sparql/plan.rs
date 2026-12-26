@@ -2064,9 +2064,14 @@ impl<'a> Planner<'a> {
                 let n = super::lateral::plan(self, l, right, g)?;
                 self.apply_filters(n, top)
             }
-            GP::Filter { expr, inner } if self.ctx.calls_extensions => {
-                // Keep application calls at their algebra operator, including AND
-                // short-circuiting. No sampling, conjunct reordering or pushdown.
+            GP::Filter { expr, inner }
+                if self.ctx.calls_extensions
+                    || (self.ctx.service_cache_mgmt
+                        && super::svcfn::calls_rm(self.ctx, super::walk::Algebra::Expr(expr))?) =>
+            {
+                // Keep application calls and `se:cacheRm` at their algebra operator,
+                // including AND short-circuiting. No sampling, conjunct reordering or
+                // pushdown, which could drop the rows that such a call runs on.
                 let child = self.plan(inner, g, Vec::new())?;
                 let expression = self.compile_in_branch(expr, g)?;
                 // On the checked route the list of one is admitted before it is made.
@@ -9268,7 +9273,10 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
     let mut pushed = Vec::new();
     let mut rest = Vec::new();
     let mut atoms = Vec::new();
-    for e in exprs.into_iter().flat_map(Expr::conjuncts) {
+    for e in exprs
+        .into_iter()
+        .flat_map(|e| super::exprcache::separable(ctx, e))
+    {
         match range_atom_checked(&e, v, ctx)? {
             Some(atom) => {
                 pushed.push(e);

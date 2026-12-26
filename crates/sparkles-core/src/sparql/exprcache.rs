@@ -169,6 +169,17 @@ pub fn impurity(e: &Expr) -> Option<&'static str> {
     impurity_with(e, &|_| Some("EXISTS"))
 }
 
+/// The conjuncts of `e` that may run apart from each other. A conjunction that a query
+/// with the right to remove cached SERVICE results can observe stays whole, so that
+/// `se:cacheRm` runs on every row that the conjuncts before it pass.
+pub(super) fn separable(ctx: &Ctx, e: Expr) -> Vec<Expr> {
+    if ctx.service_cache_mgmt && observable(ctx, &e).is_some() {
+        vec![e]
+    } else {
+        e.conjuncts()
+    }
+}
+
 /// Whether evaluation on the same row can be retried after a handoff.
 pub(super) fn repeatable(e: &Expr) -> bool {
     impurity(e).is_none()
