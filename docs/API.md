@@ -9189,12 +9189,13 @@ that names it needs the same repair. Item
 [1812](ROADMAP-DETAILS.md#tier-3-big-bets) tracks a command for it.
 
 Retrying an interrupted load rehashes the saved prefix for the exact URL and digest and
-continues at its last complete 512 KiB block. Range-capable HTTP servers with a known
+continues at its last complete 512 KiB block. A load starts again when the source has since
+gained or lost its credential or its restricted terms. Range-capable HTTP servers with a known
 length and S3 support up to four concurrent 512 KiB ranges. A redirect is resolved once for
 a transfer, and again when its target expires. `ETag` values detect a file that changes
 during the transfer, which restarts once. A request that answers `429`, `500`, `502`, `503`
-or `504` is tried three times and honours `Retry-After` up to 60 seconds. A response with a
-`Content-Encoding` is refused, because the pinned digest covers the file as published. A
+or `504` is tried three times and honours `Retry-After` up to 60 seconds. An HTTP response
+or S3 object with a `Content-Encoding` is refused, because the pinned digest covers the file as published. A
 slow origin delays only loads of the same distribution, and those share one transfer. The
 [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
 describes the format and recovery rules.

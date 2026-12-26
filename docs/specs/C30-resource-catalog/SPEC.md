@@ -439,8 +439,10 @@ several passes. A crash in between again leaves only orphans.
 
 The first install of a server process and the failure path of an install sweep the store in
 the same way. They remove orphaned chunks, access records without a manifest and unfinished
-access records. No other step deletes a chunk. A manifest that cannot be read refuses the
-sweep and with it new installs, since its chunks could not be told from orphans.
+access records. No other step deletes a chunk. Before a sweep removes anything it reads
+every manifest to its end. A manifest that cannot be read, or whose sizes do not add up,
+refuses the sweep and with it new installs, since its chunks could not be told from orphans.
+Sweeps and evictions stream the list of objects and hold only one candidate for eviction.
 
 `--source-store-bytes` defaults to 128 GiB and bounds the stored bytes of unique chunks
 together with the manifests. Access records are not counted, and each is at most 64 KiB. Neither is the space that the
@@ -484,8 +486,12 @@ request. Reuse makes no claim that every mirror was contacted.
 
 ### Range protocol
 
-A partial file is `.source-partials/<digest>-<SHA-256 of exact URL>.part`, and its length
-is the progress. There are no sparse holes, saved hash states or separate offsets. Each
+A partial file is `.source-partials/<digest>-<SHA-256 of exact URL>.<class>.part`, and its
+length is the progress. The class is `public` when the completed fetch would make the object
+public, and `bound` otherwise. A load whose class has changed since the interruption starts
+its own file, so a prefix fetched with a credential or under restricted terms is never
+published as a public object. The old file stays idle until it is evicted or its class
+returns. There are no sparse holes, saved hash states or separate offsets. Each
 completed block of 512 KiB is synced before the next one is written. A retry hashes the
 saved prefix again. A prefix that is already the whole verified file is installed without
 contacting the origin. Any other prefix is cut back to its last block boundary, so a tail
@@ -508,8 +514,8 @@ of the update and six-hour deadlines stops the transfer.
   retried in the same way.
 * An origin that ignores or refuses ranges gets one plain GET. Other S3 failures keep the
   prefix and end the load.
-* A `Content-Encoding` other than `identity` is refused by name before the body is read,
-  because the pin covers the encoded file and not a transport coding.
+* A `Content-Encoding` other than `identity` on an HTTP response or an S3 object is refused
+  by name before the body is read, because the pin covers the encoded file and not a transport coding.
 * A `206` that does not describe exactly the requested interval ends the load.
 
 The digest stays authoritative whatever the validators say. One transfer owns a partial
@@ -551,6 +557,8 @@ install rate at this size is unmeasured and belongs to the timing in item 1815.
 * Stopping an install after its chunks and stopping an eviction after its manifest each
   leave a readable store, and the next process removes the orphans.
 * Edits in the middle of a file store only the chunks around them.
+* A new process refuses to install beside a manifest with an inflated size, even when the
+  store holds no chunks, and removes nothing.
 * A truncated, swapped or missing chunk and a manifest whose sizes do not add up refuse the
   load without a head advance or a rewrite. The markers 1 and 3, a missing identifier and
   an unknown chunker or encoding refuse without changing any file.
@@ -559,6 +567,8 @@ install rate at this size is unmeasured and belongs to the timing in item 1815.
   refused after its root is withdrawn, and through an HTTP URL.
 * While one origin withholds its response, a hit and another URL load into another dataset.
   Two loads of the withheld distribution make one request.
+* A complete prefix that a credentialed load saved is not resumed by a load without the
+  credential. A reopened prefix counts toward the quota as soon as it is active.
 * A redirecting origin sees one redirect for a transfer until its target expires. A change
   between ranges restarts once. A block that fails once with `503` succeeds without losing
   the prefix, and so does one failed S3 range. A zeroed tail resumes from the last boundary.

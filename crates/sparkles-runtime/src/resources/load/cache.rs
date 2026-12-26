@@ -536,24 +536,57 @@ impl Cache {
         result
     }
 
-    /// Install time and digest of every object, oldest first.
-    fn objects(&self) -> io::Result<BTreeSet<(std::time::SystemTime, String)>> {
-        let mut objects = BTreeSet::new();
-        for entry in fs::read_dir(self.dir.join(OBJECTS))? {
-            let path = entry?.path();
-            if let Some(digest) = entry_digest(&path, MANIFEST) {
-                regular(&path)?;
-                objects.insert((fs::metadata(&path)?.modified()?, digest.to_owned()));
+    /// The digest of every object, in directory order and without holding the list.
+    fn objects(&self) -> io::Result<impl Iterator<Item = io::Result<String>>> {
+        Ok(fs::read_dir(self.dir.join(OBJECTS))?.filter_map(|entry| {
+            entry
+                .map(|e| entry_digest(&e.path(), MANIFEST).map(str::to_owned))
+                .transpose()
+        }))
+    }
+
+    /// The object installed first among those that `pins` does not name.
+    fn oldest(&self, pins: &[String]) -> io::Result<Option<String>> {
+        let mut oldest: Option<(std::time::SystemTime, String)> = None;
+        for digest in self.objects()? {
+            let digest = digest?;
+            if pins.contains(&digest) {
+                continue;
+            }
+            let path = self.object_path(&digest);
+            regular(&path)?;
+            let entry = (fs::metadata(&path)?.modified()?, digest);
+            if oldest.as_ref().is_none_or(|o| entry < *o) {
+                oldest = Some(entry);
             }
         }
-        Ok(objects)
+        Ok(oldest.map(|(_, digest)| digest))
+    }
+
+    /// Read a manifest to its end, which also proves that its sizes add up.
+    fn validate(&self, digest: &str, opts: &WriteOptions) -> ApiResult<()> {
+        regular(&self.object_path(digest)).map_err(fetch_error)?;
+        let mut chunks = self.chunks(digest).map_err(fetch_error)?;
+        let mut n = 0usize;
+        while chunks.next().map_err(fetch_error)?.is_some() {
+            n += 1;
+            if n.is_multiple_of(GROUP) {
+                opts.check()?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove what a crash or a failed install left, which is chunks that no manifest
     /// names, access records without a manifest and unfinished access records. Returns
-    /// the stored bytes that remain. A manifest that cannot be read refuses the sweep,
-    /// since its chunks could not be told from orphans.
+    /// the stored bytes that remain. Every manifest is read to its end before anything is
+    /// removed. One that is damaged refuses the sweep, since its chunks could not be told
+    /// from orphans.
     fn sweep(&self, meter: &Meter, opts: &WriteOptions) -> ApiResult<u64> {
+        for digest in self.objects().map_err(fetch_error)? {
+            opts.check()?;
+            self.validate(&digest.map_err(fetch_error)?, opts)?;
+        }
         let objects = self.dir.join(OBJECTS);
         let mut used = 0;
         for entry in fs::read_dir(&objects).map_err(fetch_error)? {
@@ -647,7 +680,8 @@ impl Cache {
                 }
                 Ok(())
             };
-            for (_, digest) in self.objects().map_err(fetch_error)? {
+            for digest in self.objects().map_err(fetch_error)? {
+                let digest = digest.map_err(fetch_error)?;
                 strike(self.chunks(&digest).map_err(fetch_error)?)?;
             }
             if let Some(path) = pending {
@@ -822,11 +856,9 @@ impl Cache {
         }
         while *used > limit - need {
             context.opts.check()?;
-            let (_, victim) = self
-                .objects()
+            let victim = self
+                .oldest(&config.source_pin)
                 .map_err(fetch_error)?
-                .into_iter()
-                .find(|(_, digest)| !config.source_pin.contains(digest))
                 .ok_or_else(full)?;
             pending.out.flush().map_err(fetch_error)?;
             *used -= self.evict(&victim, &pending.path, context)?;
@@ -838,8 +870,7 @@ impl Cache {
     /// chunks and never an object without its chunks.
     fn evict(&self, digest: &str, pending: &Path, context: &Context<'_>) -> ApiResult<u64> {
         let path = self.object_path(digest);
-        let mut check = self.chunks(digest).map_err(fetch_error)?;
-        while check.next().map_err(fetch_error)?.is_some() {}
+        self.validate(digest, context.opts)?;
         // The open manifest stays readable after its removal.
         let mut chunks = self.chunks(digest).map_err(fetch_error)?;
         let len = fs::metadata(&path).map_err(fetch_error)?.len();

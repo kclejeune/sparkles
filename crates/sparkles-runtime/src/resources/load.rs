@@ -705,7 +705,7 @@ impl Spool<'_> {
                     &resources.transfers,
                     self.data,
                     wanted.digest,
-                    wanted.url,
+                    wanted.grant,
                     config.source_partial_bytes,
                     context.opts,
                 )?;

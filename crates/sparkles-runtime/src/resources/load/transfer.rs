@@ -100,13 +100,22 @@ fn status_error(status: StatusCode) -> crate::http::ApiError {
     fetch_error(format!("source returned HTTP {status}"))
 }
 
-fn check_encoding(response: &Download) -> ApiResult<()> {
-    if response.encoded() {
+fn check_encoding(encoded: bool) -> ApiResult<()> {
+    if encoded {
         return Err(fetch_error(
             "the source sent a Content-Encoding, which its pinned digest does not cover",
         ));
     }
     Ok(())
+}
+
+/// Whether an S3 object declares a content coding other than the identity.
+#[cfg(feature = "backup")]
+fn s3_encoded(response: &object_store::GetResult) -> bool {
+    response
+        .attributes
+        .get(&object_store::Attribute::ContentEncoding)
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"))
 }
 
 /// Pause before attempt `attempt + 1`, or give the failure back. The caller's
@@ -247,7 +256,7 @@ impl Remote {
                     }
                     status => return Err(status_error(status).into()),
                 }
-                check_encoding(&response)?;
+                check_encoding(response.encoded())?;
                 while let Some(frame) = response.chunk().await.map_err(broken)? {
                     opts.check()?;
                     part.append(frame.as_ref(), limit, meter)?;
@@ -264,6 +273,7 @@ impl Remote {
                 if response.range != *span {
                     return Err(fetch_error("invalid S3 source range").into());
                 }
+                check_encoding(s3_encoded(&response))?;
                 let mut frames = response.into_stream();
                 while let Some(frame) = frames.next().await {
                     opts.check()?;
@@ -365,14 +375,14 @@ impl Remote {
                 }
                 let split = match response.status() {
                     StatusCode::OK => {
-                        check_encoding(&response)?;
+                        check_encoding(response.encoded())?;
                         ctx.restart(dest)?;
                         response
                             .range_length()
                             .or_else(|| ctx.expected.filter(|_| response.accepts_ranges()))
                     }
                     StatusCode::PARTIAL_CONTENT if ctx.size > 0 => {
-                        check_encoding(&response)?;
+                        check_encoding(response.encoded())?;
                         let Some(total) = response.suffix_size(ctx.size) else {
                             ctx.restart(dest)?;
                             return Err(fetch_error("invalid source Content-Range").into());
@@ -425,6 +435,7 @@ impl Remote {
                 let mut options = object_store::GetOptions::new();
                 options.if_match = meta.e_tag;
                 let response = store.get_opts(key, options).await.map_err(s3_stop)?;
+                check_encoding(s3_encoded(&response))?;
                 let mut frames = response.into_stream();
                 while let Some(frame) = frames.next().await {
                     dest.append(ctx, &frame.map_err(s3_stop)?)?;

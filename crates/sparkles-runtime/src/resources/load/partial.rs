@@ -1,6 +1,6 @@
 //! Raw prefixes of interrupted downloads. The data directory belongs to one server
 //! process, so the registry of active transfers lives in memory.
-use super::cache::{full, private_dir, regular};
+use super::cache::{Grant, full, private_dir, regular};
 use super::*;
 use std::io::Seek;
 
@@ -13,7 +13,7 @@ const GRANT: u64 = 8 << 20;
 #[derive(Default)]
 pub(in crate::resources) struct Transfers {
     /// The bytes that each active prefix holds or may still write.
-    active: parking_lot::Mutex<BTreeMap<PathBuf, u64>>,
+    pub(super) active: parking_lot::Mutex<BTreeMap<PathBuf, u64>>,
     /// The bytes in each store whose orphans are gone. A store is absent until its first
     /// install in this process, and while an install changes it.
     pub(super) stores: parking_lot::Mutex<BTreeMap<PathBuf, u64>>,
@@ -58,7 +58,7 @@ impl Transfers {
 
 /// A successful write extends a contiguous raw prefix. There is no bitmap
 /// whose progress can get ahead of the bytes it describes. The value owns its
-/// digest and URL until it is dropped.
+/// digest, URL and access class until it is dropped.
 pub(super) struct Partial<'a> {
     pub file: File,
     pub path: PathBuf,
@@ -76,43 +76,42 @@ impl Drop for Owner<'_> {
 }
 
 impl<'a> Partial<'a> {
-    /// Wait for another transfer of the same digest and URL, then own its prefix.
+    /// Wait for another transfer of the same digest, URL and access class, then own its
+    /// prefix. The class is part of the name, so bytes that needed a credential or came
+    /// under restricted terms never continue as a public fetch, or the other way round.
     pub(super) fn open(
         transfers: &'a Transfers,
         data: &Path,
         digest: &str,
-        url: &str,
+        grant: &Grant,
         limit: u64,
         opts: &WriteOptions,
     ) -> ApiResult<Self> {
         let dir = private_dir(data, ".source-partials").map_err(fetch_error)?;
-        let path = dir.join(format!("{digest}-{}.part", recipe::hash(url.as_bytes())));
-        let owner = loop {
-            let mut active = lock_checked(&transfers.active, opts)?;
-            if !active.contains_key(&path) {
-                active.insert(path.clone(), 0);
-                break Owner(transfers, path.clone());
-            }
-            drop(active);
-            std::thread::sleep(poll_interval(opts));
-        };
-        regular(&path).map_err(fetch_error)?;
+        let class = if grant.public { "public" } else { "bound" };
+        let path = dir.join(format!("{digest}-{}.{class}.part", grant.url));
         let mut open = File::options();
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = open
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(fetch_error)?;
+        open.read(true).write(true).create(true).truncate(false);
+        let (file, owner) = loop {
+            let mut active = lock_checked(&transfers.active, opts)?;
+            if !active.contains_key(&path) {
+                // A grant skips active prefixes in its scan, so the bytes this one already
+                // holds must count from the moment it is active.
+                regular(&path).map_err(fetch_error)?;
+                let file = open.open(&path).map_err(fetch_error)?;
+                let len = file.metadata().map_err(fetch_error)?.len();
+                active.insert(path.clone(), len);
+                break (file, Owner(transfers, path.clone()));
+            }
+            drop(active);
+            std::thread::sleep(poll_interval(opts));
+        };
         sparkles::fsutil::sync_dir(&dir).map_err(fetch_error)?;
-        let len = file.metadata().map_err(fetch_error)?.len();
-        transfers.active.lock().insert(path.clone(), len);
         Ok(Self {
             file,
             path,

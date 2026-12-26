@@ -240,6 +240,65 @@ fn eviction_spares_pins_and_shared_chunks_and_refuses_when_nothing_is_left() {
 }
 
 #[test]
+fn eviction_takes_the_oldest_unpinned_objects_whatever_the_directory_order() {
+    let mut f = Fixture::new();
+    let bytes: Vec<_> = (0..12).map(|i| noise(i, 32 << 10)).collect();
+    let digests: Vec<_> = bytes.iter().map(|b| ok(f.install(b, &public()))).collect();
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    for (i, digest) in digests.iter().enumerate() {
+        // Install times run against the order of installation, and pairs share one.
+        let age = Duration::from_secs(1_000 - i as u64 / 2);
+        let object = File::options().write(true).open(f.object(digest)).unwrap();
+        object.set_modified(epoch + age).unwrap();
+    }
+    f.config.source_pin.push(digests[11].clone());
+    f.config.source_store_bytes = f.used();
+    ok(f.install(&noise(99, 60 << 10), &public()));
+    // The new file needs the space of two old ones.
+    let mut pair = digests[8..10].to_vec();
+    pair.sort();
+    let kept: BTreeSet<_> = digests
+        .iter()
+        .filter(|d| f.object(d).exists())
+        .cloned()
+        .collect();
+    // The pin is among the oldest. Equal times fall back to the digest.
+    assert!(kept.contains(&digests[11]));
+    assert!(!kept.contains(&digests[10]));
+    assert!(!kept.contains(&pair[0]));
+    assert!(kept.contains(&pair[1]));
+    assert!(digests[..8].iter().all(|d| kept.contains(d)));
+}
+
+#[test]
+fn a_new_process_validates_every_manifest_before_it_installs() {
+    let mut f = Fixture::new();
+    // An empty file has no chunks, so the store then holds no candidates to strike.
+    for bytes in [Vec::new(), noise(1, 3 * MIB)] {
+        let digest = ok(f.install(&bytes, &public()));
+        let object = f.object(&digest);
+        let good = fs::read_to_string(&object).unwrap();
+        let size = |n: usize| format!(r#""size":{n}"#);
+        let inflated = good.replace(&size(bytes.len()), &size(bytes.len() + 1));
+        assert_ne!(good, inflated);
+        for damaged in [inflated, format!("{good}trailing\n")] {
+            fs::write(&object, damaged).unwrap();
+            // An orphan stays too, since nothing is removed before the check.
+            let orphan = object.with_file_name(format!("{}.access", "0".repeat(64)));
+            fs::write(&orphan, b"{}").unwrap();
+            f.restart();
+            let files = f.files();
+            let error = f.install(b"new", &public()).err().unwrap();
+            assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+            assert_eq!(f.files(), files);
+        }
+        fs::write(&object, good).unwrap();
+        ok(f.install(b"new", &public()));
+        assert_eq!(ok(f.read(&digest, "u")).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn a_crash_leaves_orphans_that_the_next_process_sweeps() {
     let mut f = Fixture::new();
     let bytes = noise(1, 6 * MIB);
@@ -539,6 +598,7 @@ struct Download {
     dir: tempfile::TempDir,
     transfers: Transfers,
     digest: String,
+    grant: Grant,
     meter: Meter,
     limits: crate::state::Limits,
 }
@@ -549,6 +609,7 @@ impl Download {
             dir: tempfile::tempdir().unwrap(),
             transfers: Transfers::default(),
             digest: recipe::hash(bytes),
+            grant: public(),
             meter: Meter::new(4 << 20),
             limits: Default::default(),
         }
@@ -559,7 +620,7 @@ impl Download {
             &self.transfers,
             self.dir.path(),
             &self.digest,
-            "source",
+            &self.grant,
             DOWNLOAD_LIMIT,
             &WriteOptions::default(),
         ))
@@ -882,6 +943,35 @@ async fn a_zeroed_tail_resumes_from_the_last_boundary() {
     ok(d.run(&remote).await.0);
 }
 
+#[tokio::test]
+async fn a_prefix_never_changes_its_access_class() {
+    let bytes = noise(11, 3 * PART as usize);
+    let mut d = Download::new(&bytes);
+    let class = |public| Grant {
+        public,
+        ..bound("source")
+    };
+    for saved in [false, true] {
+        // A crash left the whole verified file, which its own class could install as it is.
+        d.grant = class(saved);
+        fs::write(&d.partial().path, &bytes).unwrap();
+        let whole = d.partial().path.clone();
+        d.grant = class(!saved);
+        let (listener, remote) = origin("/data.nt").await;
+        let server = tokio::spawn(async move {
+            let (mut socket, header) = request(&listener).await;
+            assert!(!header.contains("range: "), "{header}");
+            reply(&mut socket, "401 Unauthorized", "", b"").await;
+        });
+        let (result, prefix) = d.run(&remote).await;
+        assert_eq!(result.err().unwrap().0, StatusCode::BAD_GATEWAY);
+        assert!(prefix.is_empty());
+        server.await.unwrap();
+        assert_eq!(fs::read(&whole).unwrap(), bytes);
+        fs::remove_file(whole).unwrap();
+    }
+}
+
 #[cfg(feature = "backup")]
 mod s3 {
     use super::*;
@@ -923,6 +1013,37 @@ mod s3 {
         ok(result);
         assert_eq!(whole, bytes);
         assert!(d.meter.reserve(4 << 20).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_encoded_object_is_refused_by_name() {
+        use object_store::{Attribute, Attributes};
+        // One object fits a single request, and the other is read in ranges.
+        for len in [100, 3 * PART as usize] {
+            let bytes = noise(12, len);
+            for (coding, accepted) in [("gzip", false), ("Identity", true)] {
+                let store = Arc::new(InMemory::new());
+                let mut attributes = Attributes::new();
+                attributes.insert(Attribute::ContentEncoding, coding.into());
+                store
+                    .put_opts(
+                        &Key::from("folder/data.nt"),
+                        bytes.clone().into(),
+                        PutOptions::from(attributes),
+                    )
+                    .await
+                    .unwrap();
+                let (result, prefix) = Download::new(&bytes).run(&remote(store)).await;
+                if accepted {
+                    ok(result);
+                    assert_eq!(prefix, bytes);
+                } else {
+                    let message = result.err().unwrap().1.to_string();
+                    assert!(message.contains("Content-Encoding"), "{message}");
+                    assert!(prefix.is_empty());
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1108,7 +1229,7 @@ fn partial_quota_evicts_only_inactive_prefixes() {
             &transfers,
             dir.path(),
             &"0".repeat(64),
-            url,
+            &bound(url),
             10,
             &opts,
         ))
@@ -1133,9 +1254,57 @@ fn partial_quota_evicts_only_inactive_prefixes() {
         deadline: Some(Instant::now() + Duration::from_millis(50)),
         ..Default::default()
     };
-    let waiting = Partial::open(&transfers, dir.path(), &"0".repeat(64), "active", 10, &soon);
+    let waiting = Partial::open(
+        &transfers,
+        dir.path(),
+        &"0".repeat(64),
+        &bound("active"),
+        10,
+        &soon,
+    );
     assert_eq!(waiting.err().unwrap().0, StatusCode::REQUEST_TIMEOUT);
     let path = active.path.clone();
     drop(active);
     assert_eq!(open("active").path, path);
+}
+
+#[test]
+fn a_reopened_prefix_counts_from_the_moment_it_is_active() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let transfers = Transfers::default();
+    let opts = WriteOptions::default();
+    let open = |url| {
+        ok(Partial::open(
+            &transfers,
+            dir.path(),
+            &"0".repeat(64),
+            &bound(url),
+            10,
+            &opts,
+        ))
+    };
+    let saved = open("saved");
+    let path = saved.path.clone();
+    fs::write(&path, [1; 8]).unwrap();
+    drop(saved);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let observer = scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                // A grant that runs now would skip the file and count this value.
+                let counted = transfers.active.lock().get(&path).copied();
+                assert!(counted.is_none_or(|n| n == 8), "{counted:?}");
+            }
+        });
+        for _ in 0..200 {
+            drop(open("saved"));
+        }
+        done.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+    });
+    let _saved = open("saved");
+    let refused = open("other").reserve(3, &opts).err().unwrap();
+    assert_eq!(refused.0, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(fs::read(&path).unwrap(), [1; 8]);
 }
