@@ -392,8 +392,8 @@ impl CommitViews for Runtime {
                 let owes =
                     reject && !st.view_limits.is_empty() && cell.discarded.load(Ordering::Acquire);
                 let refused = owes.then(|| {
-                    let why = "the view is not evaluated yet".to_string();
-                    refuse(st.view_limits.keys(), &("view-behind".into(), why))
+                    let why = "the view is not evaluated yet";
+                    refuse(st.view_limits.keys(), "view-behind", &why)
                 });
                 held.pop();
                 if let Some(refused) = refused {
