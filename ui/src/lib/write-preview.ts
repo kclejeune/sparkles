@@ -64,7 +64,7 @@ export async function previewUpload(
           signal,
         }),
   );
-  // a patch that ends in `TA` never reaches the commit that a dry run reports
+  // older servers answer the dry run of a patch that ends in `TA` with an ordinary receipt
   if (patch && (answer.body as { aborted?: unknown } | null)?.aborted === true)
     throw new Error('The patch ends with TA, so it aborts itself and would change nothing.');
   return acceptPreview(target, expected, answer, changes, false);

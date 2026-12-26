@@ -5213,8 +5213,9 @@ Jena, adds new blank nodes and cannot delete existing ones by label.
 The commit's message is `Sparkles-Commit-Message`, or else a `message` header with a
 string. `dryRun=true` previews the patch as [Write previews](#write-previews) describes.
 `If-Match` and `If-None-Match` compare the dataset head, and every condition the request
-gives must hold, including `expect` and an own-dataset `prev`. A patch that ends in `TA`
-answers a dry run like an ordinary aborted patch, without the preview document. Write-time validation, storage quotas and receipts apply as
+gives must hold, including `expect` and an own-dataset `prev`. The preview of a patch that
+ends in `TA` has the outcome `no-change`, or `precondition-failed` when a condition does
+not hold. Write-time validation, storage quotas and receipts apply as
 for any write. The request needs `write`, and the endpoint name `patch` in a grant limited
 to some endpoints. A caller whose grants cover some graphs can change only quads in the
 graphs it writes, and gets `403` for a row in another graph and for any `PA` or `PD`
@@ -5222,8 +5223,7 @@ row.
 
 The default answer is `200` with JSON. `inserted` and `deleted` count the rows that took
 effect, and `rows` counts the rows read. `prevChecked` means an own-dataset `prev` was
-successfully checked against the transaction head. An aborted dry run skips its leading
-check and reports `false`, while a successful late comparison reports `true`. After
+successfully checked against the transaction head. After
 normal writer admission, a plain abort reports the published head and its matching
 message without adding a wait for an independent pending write. An abort that
 successfully checked a pending head waits for its fence and propagates a failure.

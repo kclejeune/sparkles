@@ -141,7 +141,19 @@ describe('previewUpload', () => {
     await expect(read()).rejects.toThrow(/changed/);
   });
 
-  it('says that a patch aborts itself', async () => {
+  it('takes an aborted patch for a preview without a change', async () => {
+    const none = {
+      ...report,
+      wouldCommit: false,
+      outcome: 'no-change',
+      commit: { seq: 3, parent: 2, inserted: 0, deleted: 0 },
+      changes: { total: 0, limit: 200, truncated: false, quads: [] },
+    };
+    answer(none, { headers: { ...headers, 'Sparkles-Dry-Run-Outcome': 'no-change' } });
+    await expect(previewUpload('ds@draft', { files: [patch] }, revision)).resolves.toEqual(none);
+  });
+
+  it('says that a patch aborts itself when an older server sends its receipt', async () => {
     answer({ aborted: true, committed: false }, { headers: identity });
     await expect(previewUpload('ds@draft', { files: [patch] }, revision)).rejects.toThrow(
       /ends with TA/,

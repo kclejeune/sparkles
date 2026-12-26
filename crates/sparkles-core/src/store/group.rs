@@ -1972,6 +1972,19 @@ mod tests {
             assert!(matches!(result, Err(Error::WriterBusy)), "{result:?}");
         } else if waits && fail {
             assert!(matches!(result, Err(Error::Poisoned)), "{result:?}");
+        } else if dry {
+            let Err(Error::DryRun(preview)) = result else {
+                panic!("a dry run ends with a preview: {result:?}");
+            };
+            assert_eq!(preview.outcome(), crate::preview::Outcome::NoChange);
+            assert_eq!(preview.head, s.commit(expected).unwrap());
+            assert!(preview.commit.is_none() && preview.graphs.is_empty());
+            // a later `prev` fails the patch itself instead of being a condition of it
+            assert_eq!(
+                preview.precondition,
+                matches!(check, AbortCheck::Leading).then_some(Ok(()))
+            );
+            assert_eq!(s.snapshot().commit, expected);
         } else {
             let out = result.unwrap();
             let seq = if waits { expected } else { prior.commit.seq };
@@ -1996,7 +2009,7 @@ mod tests {
             );
             assert_eq!(
                 out.prev_checked,
-                matches!(check, AbortCheck::Late) || (!dry && matches!(check, AbortCheck::Leading))
+                matches!(check, AbortCheck::Late | AbortCheck::Leading)
             );
             assert_eq!(
                 (
@@ -2047,8 +2060,8 @@ mod tests {
         precondition_patch_abort_waits_for_success => (Core, false, false, false);
         precondition_patch_abort_propagates_failure => (Core, true, false, false);
         precondition_patch_abort_no_wait_is_busy => (Core, false, true, false);
-        leading_dry_patch_abort_reports_unchecked_after_admission => (Leading, false, false, true);
-        late_dry_patch_abort_reports_checked_after_admission => (Late, false, false, true);
+        leading_dry_patch_abort_previews_after_admission => (Leading, false, false, true);
+        late_dry_patch_abort_previews_after_admission => (Late, false, false, true);
         leading_dry_patch_abort_admission_propagates_failure => (Leading, true, false, true);
         late_dry_patch_abort_admission_propagates_failure => (Late, true, false, true);
         leading_dry_patch_abort_admission_no_wait_is_busy => (Leading, false, true, true);

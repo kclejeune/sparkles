@@ -207,6 +207,6 @@ test('an RDF Patch is previewed and applied by itself', async ({ page, request }
 
   await choose(page, 'abort.rdfp', 'TX .\nA <urn:x> <urn:p> "n" .\nTA .\n');
   await preview(page).click();
-  await expect(drawer(page)).toContainText('The patch ends with TA');
+  await expect(drawer(page)).toContainText('would change nothing');
   await expect(commit(page)).toBeDisabled();
 });

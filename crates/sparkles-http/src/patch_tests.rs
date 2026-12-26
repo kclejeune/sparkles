@@ -335,6 +335,43 @@ async fn leading_prev_dry_run_preserves_precondition_preview() {
     }
 }
 
+/// A dry run of a patch that ends in `TA` answers with a preview, and its conditions count.
+#[tokio::test]
+async fn an_aborted_patch_answers_a_dry_run_with_a_preview() {
+    let s = server();
+    let id = s.ds().store.dataset_id();
+    for (expect, status, outcome) in [
+        (String::new(), StatusCode::OK, "no-change"),
+        (
+            format!("&expect=urn:uuid:{id}%23commit:0"),
+            StatusCode::OK,
+            "no-change",
+        ),
+        (
+            format!("&expect=urn:uuid:{id}%23commit:7"),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        ),
+    ] {
+        let r = call(
+            &s.app,
+            "POST",
+            &format!("/ds/patch?dryRun=true&changes=10{expect}"),
+            &[("content-type", TEXT)],
+            "TX . A <urn:q> <urn:p> \"1\" . TA .",
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.text());
+        let j = r.json();
+        assert_eq!(j["dryRun"], true, "{j}");
+        assert_eq!(j["committed"], false, "{j}");
+        assert_eq!(j["outcome"], outcome, "{j}");
+        assert_eq!(j["head"], 0, "{j}");
+        assert_eq!(s.head(), 0);
+        assert!(!s.ask("ASK { <urn:q> ?p ?o }").await);
+    }
+}
+
 #[tokio::test]
 async fn p5_p6_abort_and_prefix_rows() {
     let s = server();

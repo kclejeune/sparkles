@@ -213,6 +213,64 @@ fn p5_ta_aborts_the_whole_patch() {
     assert!(s.prefixes().is_empty());
 }
 
+/// The preview of an aborted patch is that of a write without a change, whatever its rows
+/// did before `TA`, and it reports the conditions as any preview does.
+#[test]
+fn an_aborted_patch_previews_no_change() {
+    let (_dir, disk) = disk();
+    for s in [mem(), disk] {
+        upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
+        let head = s.head_commit().seq;
+        let id = s.dataset_id();
+        for rows in [
+            // adds alone, then adds and deletes that the transaction already applied
+            "A <urn:q> <urn:p> \"new\" .",
+            "D <urn:a> <urn:p> 1 . A <urn:q> <urn:p> _:b . PA \"ex\" <http://example/> .",
+        ] {
+            for (expected, passed) in [
+                (None, None),
+                (Some(head), Some(true)),
+                (Some(99), Some(false)),
+            ] {
+                let prev = expected.map_or(String::new(), |n| {
+                    format!("H prev <{}> .\n", commit_iri(id, n))
+                });
+                let e = s
+                    .apply_patch(
+                        format!("{prev}TX .\n{rows}\nTA .\n").as_bytes(),
+                        &PatchOptions {
+                            write: sparkles_core::guard::WriteOptions {
+                                dry_run: Some(sparkles_core::preview::DryRun {
+                                    changes: 10,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                let Error::DryRun(p) = e else { panic!("{e}") };
+                assert_eq!(p.head.seq, head);
+                assert!(p.commit.is_none() && p.graphs.is_empty() && p.changes.is_empty());
+                assert_eq!(p.precondition.as_ref().map(Result::is_ok), passed);
+                let outcome = if passed == Some(false) {
+                    sparkles_core::preview::Outcome::PreconditionFailed
+                } else {
+                    sparkles_core::preview::Outcome::NoChange
+                };
+                assert_eq!(p.outcome(), outcome);
+            }
+        }
+        assert_eq!(s.head_commit().seq, head);
+        assert_eq!(s.snapshot().len(), 1);
+        assert!(s.prefixes().is_empty());
+        // the rolled-back terms and blank nodes leave the next write intact
+        assert_eq!(apply(&s, "A <urn:q> <urn:p> _:b .").unwrap().inserted, 1);
+        assert!(ask(&s, "ASK { <urn:q> <urn:p> ?b FILTER isBlank(?b) }"));
+    }
+}
+
 #[test]
 fn p6_prefix_rows_change_the_prefix_map_without_a_commit() {
     let s = mem();

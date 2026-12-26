@@ -466,7 +466,7 @@ The command first reads the server's API description and sends no data to a serv
 does not advertise previews of that write. Several files are previewed together only when
 the server accepts them as one atomic upload. Otherwise preview one file at a time. The
 status is 0 for `commit` and `no-change`, and 1 for a refusal, whose report is still
-printed. A patch that aborts itself has no preview and exits with 1. A read-only server
+printed. The preview of a patch that aborts itself has the outcome `no-change`. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.
 

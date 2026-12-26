@@ -895,8 +895,10 @@ same head. The client reads the report of a refused preview up to 16 MiB, and pr
 only when its status, headers and outcome agree.
 
 The console lists per-graph counts only through the listed changes, not as a separate
-table. A patch that ends in `TA` has no preview, because it never reaches the commit
-boundary that a dry run reports.
+table. The dry run of a patch that ends in `TA` reports the outcome `no-change` for the
+unchanged head, with the result of its preconditions, whatever its rows did before the
+abort. Older servers answer it with the receipt of the aborted patch, which the console
+names as such.
 
 ### Preconditions of stored updates
 

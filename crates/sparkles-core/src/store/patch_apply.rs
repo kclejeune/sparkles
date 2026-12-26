@@ -342,7 +342,13 @@ impl Store {
                 }
             }
         }
-        if aborted {
+        if aborted && txn.opts.dry_run.is_some() {
+            // An aborted patch is a write without a change. Its commit below ends the dry
+            // run with that preview, which also reports the precondition.
+            txn.discard_patch_rows();
+            adds.clear();
+            prefixes.clear();
+        } else if aborted {
             if head_check_ran && self.current.load().commit < txn.guard.head.seq {
                 self.drain_group(&mut txn.guard, Some(&txn.opts))?;
             }
@@ -548,6 +554,18 @@ impl Store {
 }
 
 impl WriteTxn<'_> {
+    /// Forget the quads that the rows of an aborted patch changed. The rows hold no bulk
+    /// batch and stage no prefixes before the patch ends, and a dry run removes the terms
+    /// they added when it drops the transaction.
+    fn discard_patch_rows(&mut self) {
+        self.delta = self.base.delta.clone();
+        self.log.clear();
+        self.net_ins = 0;
+        self.net_del = 0;
+        // the rows of an aborted patch ask for no write
+        self.requested = None;
+    }
+
     /// Capture one published identity while this transaction still owns the writer.
     /// Publication appends metadata before swapping current; catalog newest can be ahead.
     fn published_abort_receipt(&self) -> Result<Receipt> {

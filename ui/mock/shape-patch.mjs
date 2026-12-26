@@ -46,7 +46,10 @@ export function handleShapePatch(
         : { error: 'The patch expects an older head.', code: 'prev-mismatch' },
     );
   }
-  if (/^TA \.$/m.test(body))
+  const aborts = /^TA \.$/m.test(body);
+  if (aborts && dry)
+    return sendPreview(res, ds, ds.store.match(), ds.store, Number(p.get('changes') ?? 50));
+  if (aborts)
     return send(
       res,
       200,

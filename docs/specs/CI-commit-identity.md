@@ -807,9 +807,8 @@ annotation, even while an independent grouped write is waiting for its fence. A 
 abort does not wait for that write. If the patch successfully checked a head
 precondition against a pending prefix, its abort waits for the fence and propagates a
 failed fence instead of reporting an identity that was never published. Dry runs keep
-their admission drain. A leading `H prev` skipped by an aborted dry run reports
-`prevChecked: false`, while a successful late comparison reports `true`. Ordinary
-previews report their precondition result without changing the store.
+their admission drain, and an aborted one previews a write without a change. Previews
+report their precondition result without changing the store.
 
 **Deviations from the spec.**
 
