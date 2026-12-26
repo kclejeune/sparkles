@@ -16,9 +16,10 @@
 //! declarations in order) defines it and the others include it, so a blank-node label
 //! of a triple expression that nothing includes is not kept.
 //!
-//! Writing gives integer and decimal facet bounds with a whole value as canonical
-//! `xsd:integer`s, as ShExJ's JSON numbers become in RDF. The value is always the exact
-//! one, and a double stays an `xsd:double`.
+//! Writing gives numeric facet bounds with a whole value as canonical `xsd:integer`s,
+//! as ShExJ's JSON numbers become in RDF and as the shexTest suite has them. The value is
+//! always the exact one. [`to_text_exact`] keeps a whole double an `xsd:double`, so that the
+//! bound also compares as before.
 
 mod turtle;
 
@@ -90,7 +91,7 @@ pub fn from_text(text: &str, format: RdfFormat, base: Option<&str>) -> Result<Sc
 /// blank nodes; other nodes are fresh blank nodes).
 pub fn to_graph(schema: &Schema) -> Graph {
     let mut g = Graph::new();
-    for t in &Writer::write(schema) {
+    for t in &Writer::write(schema, false) {
         g.insert(t);
     }
     g
@@ -100,7 +101,17 @@ pub fn to_graph(schema: &Schema) -> Graph {
 /// written nested (blank nodes used once in place, RDF lists as collections), in the
 /// schema's order.
 pub fn to_text(schema: &Schema, format: RdfFormat) -> String {
-    let triples = Writer::write(schema);
+    text(schema, format, false)
+}
+
+/// [`to_text`] with whole double bounds as doubles, so that every numeric facet bound reads
+/// back as one that compares alike.
+pub fn to_text_exact(schema: &Schema, format: RdfFormat) -> String {
+    text(schema, format, true)
+}
+
+fn text(schema: &Schema, format: RdfFormat, exact: bool) -> String {
+    let triples = Writer::write(schema, exact);
     let mut prefixes = schema.prefixes.clone();
     if !prefixes.iter().any(|(p, _)| p == "sx") {
         prefixes.push(("sx".to_string(), SX.to_string()));
@@ -867,17 +878,26 @@ fn object_literal(l: &Literal) -> ObjectLiteral {
 
 // ------------------------------------------------------------------- writing ------
 
-/// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole integer or decimal
-/// is a canonical `xsd:integer` (`05.0` is `5`); others keep their lexical form and type. A
-/// double stays one, since a comparison with it rounds the node and one with an integer of
-/// its value does not.
-fn numeric_literal(v: &NumericLiteral) -> Literal {
+/// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole value is a
+/// canonical `xsd:integer` (`05.0` is `5`), and others keep their lexical form and type. With
+/// `exact`, a whole double stays a double, since a comparison with a double rounds the node
+/// and one with an integer does not.
+fn numeric_literal(v: &NumericLiteral, exact: bool) -> Literal {
     let lex = v.lexical();
     let whole = || ExactDecimal::parse(lex).and_then(|d| d.whole());
     let (whole, dt) = match v {
         NumericLiteral::Integer(_) => (whole(), xsd::INTEGER),
         NumericLiteral::Decimal(_) => (whole(), xsd::DECIMAL),
-        NumericLiteral::Double(_) => (None, xsd::DOUBLE),
+        NumericLiteral::Double(_) if exact => (None, xsd::DOUBLE),
+        NumericLiteral::Double(_) => {
+            let whole = lex
+                .parse::<f64>()
+                .ok()
+                // exactly representable whole numbers
+                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                .map(|f| (f as i64).to_string());
+            (whole, xsd::DOUBLE)
+        }
     };
     match whole {
         Some(whole) => Literal::new_typed_literal(whole, xsd::INTEGER),
@@ -890,13 +910,16 @@ struct Writer {
     triples: Vec<Triple>,
     /// the nodes of blank-node labels
     bnodes: FxHashMap<String, BlankNode>,
+    /// whether whole double bounds stay doubles
+    exact: bool,
 }
 
 impl Writer {
-    fn write(schema: &Schema) -> Vec<Triple> {
+    fn write(schema: &Schema, exact: bool) -> Vec<Triple> {
         let mut w = Writer {
             triples: Vec::new(),
             bnodes: FxHashMap::default(),
+            exact,
         };
         w.schema(schema);
         w.triples
@@ -1083,7 +1106,7 @@ impl Writer {
         ];
         for (p, v) in nums {
             if let Some(v) = v {
-                self.add(n, p, numeric_literal(v));
+                self.add(n, p, numeric_literal(v, self.exact));
             }
         }
         if let Some(values) = &nc.values {

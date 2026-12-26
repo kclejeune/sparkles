@@ -1030,9 +1030,12 @@
 
 - **`map convert`** keeps CSV dialects, the JSON Lines and Parquet formulations and each
   `rml:baseIRI`, and refuses a mapping that the target language cannot say.
-- **ShEx numeric bounds** keep their exact value in ShExC and ShExR. ShExJ output, and with
-  it `Schema::to_shexj`, now fails for a bound that no JSON number reads back as. The write guard
-  stores such a schema as ShExC.
+- **ShEx numeric bounds** keep their exact value in every syntax, and `Schema::to_shexj` now
+  fails for a value that no JSON number holds. The standard ShExJ and ShExR forms can turn a
+  double such as `1.5e3` into a decimal or an integer, which compares differently. The new
+  `Schema::to_shexj_exact` refuses such a bound, and `Schema::to_shexr_turtle_exact` keeps it
+  a double. `shex parse` writes these exact forms, and the write guard stores a schema that
+  exact ShExJ refuses as ShExC.
 - **CSV templates** make the row's variables visible to `LET`, `UNFOLD`, `LATERAL`,
   `SEMIJOIN` and `ANTIJOIN`, and refuse `SERVICE` inside `LATERAL` and `EXISTS`. A `BIND`
   or `FILTER` inside a nested group at the start of the WHERE clause no longer sees the

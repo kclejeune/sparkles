@@ -332,11 +332,13 @@ mod enabled {
             }
             match a.out.as_str() {
                 "shexj" => {
-                    let json = schema.to_shexj().with_context(|| f.display().to_string())?;
+                    let json = schema
+                        .to_shexj_exact()
+                        .with_context(|| f.display().to_string())?;
                     serde_json::to_writer_pretty(&mut out, &json)?;
                     writeln!(out)?;
                 }
-                "shexr" => out.write_all(schema.to_shexr_turtle().as_bytes())?,
+                "shexr" => out.write_all(schema.to_shexr_turtle_exact().as_bytes())?,
                 "text" => writeln!(out, "{schema:#?}")?,
                 _ => {
                     let c = schema.to_shexc();

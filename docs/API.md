@@ -14103,9 +14103,9 @@ a timeout or budget error, and with 2 for usage, parse and schema errors.
 
 `sparkles shex parse FILE… [--in shexc|shexj|shexr] [--out shexc|shexj|shexr|text] [--base IRI]`
 prints schemas as ShExC, ShExJ, ShExR (Turtle) or a structural dump. ShExJ output fails
-for a numeric facet bound that no JSON number reads back as, and the other syntaxes keep
-every bound. Such a bound has a value that is neither a 64-bit integer nor a double, or is
-a double such as `1.5e3`, whose JSON number reads back as a decimal. Schema files are read
+for a numeric facet bound that no JSON number reads back as. That is a value that is neither
+a 64-bit integer nor a double, or a double such as `1.5e3`, whose JSON number reads back as a
+decimal. In ShExC and ShExR output every bound compares as it does in the input. Schema files are read
 by extension. `.json` and `.shexj` files are ShExJ. `.ttl`, `.nt`, `.nq`, `.trig`, `.rdf`,
 `.owl` and `.n3` files are ShExR in that RDF syntax. Other files are sniffed as ShExC or
 ShExJ. `--in`/`--schema-format` name the syntax of stdin (`-`) or of a file whose name

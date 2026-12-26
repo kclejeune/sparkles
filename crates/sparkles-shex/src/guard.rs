@@ -1910,11 +1910,14 @@ fn source(text: String, cfg: &SchemaSource, resolver: &dyn Resolver) -> Result<S
     let (file, format, text) = match format {
         SchemaFormat::ShExC if verbatim => (SHEX_SCHEMA_SHEXC_FILE, "shexc", text),
         SchemaFormat::ShExJ if verbatim => (SHEX_SCHEMA_SHEXJ_FILE, "shexj", text),
-        _ if crate::shexj::keeps_bounds(&schema) => {
-            let text = serde_json::to_string(&schema.to_shexj()?)?;
-            (SHEX_SCHEMA_SHEXJ_FILE, "shexj", text)
-        }
-        _ => (SHEX_SCHEMA_SHEXC_FILE, "shexc", exact_shexc(&schema)?),
+        _ => match schema.to_shexj_exact() {
+            Ok(json) => (
+                SHEX_SCHEMA_SHEXJ_FILE,
+                "shexj",
+                serde_json::to_string(&json)?,
+            ),
+            Err(_) => (SHEX_SCHEMA_SHEXC_FILE, "shexc", exact_shexc(&schema)?),
+        },
     };
     check_schema_size(text.len())?;
     Ok(SchemaCopy {

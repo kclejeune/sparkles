@@ -139,11 +139,19 @@ impl Schema {
         shexj::from_shexj_with_base(json, base)
     }
 
-    /// The ShExJ form, with the `@context` of ShEx 2.1. A numeric facet bound that no
-    /// JSON number reads back as is an error: a value that is neither a 64-bit integer nor a
-    /// double, or a double such as `1.5e3`, whose number reads back as a decimal.
+    /// The ShExJ form, with the `@context` of ShEx 2.1. A numeric facet bound whose exact
+    /// value is neither a 64-bit integer nor a double is an error. JSON numbers have no
+    /// datatype, so a double such as `1.5e3` reads back as a decimal of the same value, which
+    /// compares differently with a node of more digits than a double holds. See
+    /// [`Self::to_shexj_exact`].
     pub fn to_shexj(&self) -> Result<serde_json::Value, SchemaError> {
         shexj::to_shexj(self)
+    }
+
+    /// [`Self::to_shexj`] for a schema that is read back to validate with: a numeric facet
+    /// bound that would then compare differently is an error.
+    pub fn to_shexj_exact(&self) -> Result<serde_json::Value, SchemaError> {
+        shexj::to_shexj_exact(self)
     }
 
     /// The ShExC form, pretty-printed with the schema's prefixes.
@@ -160,7 +168,8 @@ impl Schema {
         shexr::from_text(text, format, base)
     }
 
-    /// The ShExR form: a graph in the ShEx vocabulary.
+    /// The ShExR form: a graph in the ShEx vocabulary. A numeric facet bound with a whole
+    /// value is an `xsd:integer`, a double included. See [`Self::to_shexr_turtle_exact`].
     pub fn to_shexr(&self) -> oxrdf::Graph {
         shexr::to_graph(self)
     }
@@ -168,6 +177,12 @@ impl Schema {
     /// The ShExR form as Turtle, with the schema's prefixes.
     pub fn to_shexr_turtle(&self) -> String {
         shexr::to_text(self, sparkles_core::io::RdfFormat::Turtle)
+    }
+
+    /// [`Self::to_shexr_turtle`] for a schema that is read back to validate with: a whole
+    /// double bound stays an `xsd:double`, so every bound compares as before.
+    pub fn to_shexr_turtle_exact(&self) -> String {
+        shexr::to_text_exact(self, sparkles_core::io::RdfFormat::Turtle)
     }
 }
 

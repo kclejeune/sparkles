@@ -3222,7 +3222,7 @@ fn copies_keep_exact_numeric_bounds() {
         "PREFIX ex: <http://ex.org/> IMPORT <http://ex.org/common> ex:Top { ex:t . }".to_string();
     let shexr = crate::Schema::parse_shexc(common, None)
         .unwrap()
-        .to_shexr_turtle();
+        .to_shexr_turtle_exact();
     for (inline, format) in [(importing, "shexc"), (shexr, "shexr")] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");

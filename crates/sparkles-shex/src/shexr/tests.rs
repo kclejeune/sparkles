@@ -387,7 +387,7 @@ fn facet_numbers_round_trip() {
         ] {
             let text = format!("<http://e/S> {{ <http://e/p> {facet} {v} }}");
             let s = Schema::parse_shexc(&text, None).unwrap();
-            let ttl = s.to_shexr_turtle();
+            let ttl = s.to_shexr_turtle_exact();
             let again =
                 from_text(&ttl, RdfFormat::Turtle, None).unwrap_or_else(|e| panic!("{e}\n{ttl}"));
             let c = Schema::parse_shexc(&again.to_shexc(), None).unwrap();
@@ -398,5 +398,43 @@ fn facet_numbers_round_trip() {
                 assert!(a[0].1.same_bound(b[0].1), "{a:?} {b:?}\n{ttl}");
             }
         }
+    }
+}
+
+/// The forms that the shexTest suite gives double bounds, for a run without the suite: the
+/// ShExJ has the bare value, and the ShExR an integer for a whole one. The exact forms keep
+/// the double or refuse it.
+#[test]
+fn double_bounds_have_the_forms_of_the_suite() {
+    // `1decimalMininclusiveDOUBLELeadTrail` and `1decimalMininclusiveDOUBLEintLeadTrail`
+    for (bound, json, rdf) in [
+        (
+            "04.50E0",
+            4.5,
+            Literal::new_typed_literal("04.50E0", xsd::DOUBLE),
+        ),
+        (
+            "05.00E0",
+            5.0,
+            Literal::new_typed_literal("5", xsd::INTEGER),
+        ),
+    ] {
+        let text = format!("<http://e/S> {{ <http://e/p> MININCLUSIVE {bound} }}");
+        let s = Schema::parse_shexc(&text, None).unwrap();
+        let v = s.to_shexj().unwrap();
+        let n = &v["shapes"][0]["expression"]["valueExpr"]["mininclusive"];
+        assert_eq!(n.as_f64(), Some(json), "{v}");
+        let written = |g: &Graph| -> Vec<Term> {
+            g.triples_for_predicate(&sx("mininclusive"))
+                .map(|t| t.object.into_owned())
+                .collect()
+        };
+        assert_eq!(written(&s.to_shexr()), [Term::from(rdf)]);
+        assert_eq!(turtle_graph(&s.to_shexr_turtle()).len(), s.to_shexr().len());
+
+        assert!(s.to_shexj_exact().is_err());
+        let exact = turtle_graph(&s.to_shexr_turtle_exact());
+        let double = Literal::new_typed_literal(bound, xsd::DOUBLE);
+        assert_eq!(written(&exact), [Term::from(double)]);
     }
 }
