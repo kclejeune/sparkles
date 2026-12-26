@@ -1060,7 +1060,9 @@ impl Store {
 
     fn change_role(&self, role: Role, transition: Option<&str>, undo: bool) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
-        let mut w = self.wait_writer_mutex()?;
+        // A failed group commit poisons the writer only once the group is drained, which
+        // this does. It comes before the publish fence, which draining takes itself.
+        let mut w = self.admitted_writer()?;
         if w.poisoned && !undo {
             return Err(Error::Poisoned);
         }
@@ -3551,6 +3553,10 @@ mod tests {
     }
 
     fn insert_test_quad(store: &Store, q: &Quad, msg: Option<&str>) {
+        try_insert_test_quad(store, q, msg).unwrap();
+    }
+
+    fn try_insert_test_quad(store: &Store, q: &Quad, msg: Option<&str>) -> Result<()> {
         let opts = crate::guard::WriteOptions {
             message: msg.map(Arc::from),
             ..Default::default()
@@ -3563,7 +3569,7 @@ mod tests {
             Id::DEFAULT_GRAPH,
         ];
         tx.insert(ids).unwrap();
-        tx.commit().unwrap();
+        tx.commit().map(drop)
     }
 
     /// A replica on disk whose next `replication.json` writes fail while the returned
@@ -3803,6 +3809,49 @@ mod tests {
         }
         assert!(store.role().is_replica());
         assert!(!file.exists(), "a refused restore wrote the file");
+    }
+
+    /// The commit that fails leaves the writer lock before its group synchronizes, so the
+    /// next role change is the first to see the failure under that lock.
+    #[test]
+    fn a_role_change_after_a_failed_group_commit_is_refused() {
+        type Change = fn(&Store) -> Result<()>;
+        let changes: [(&str, Change); 3] = [
+            ("demote", |s| {
+                s.set_role_with_transition(Role::Demoted, Some("demote"))
+            }),
+            ("follow", |s| s.set_primary_ref(test_primary_ref())),
+            ("restore", |s| s.restore_role(Role::Primary)),
+        ];
+        for (name, change) in changes {
+            let tmp = TempDir::new().unwrap();
+            let options = crate::store::StoreOptions {
+                group_commit: true,
+                ..Default::default()
+            };
+            let store = Store::open(tmp.path(), options).unwrap();
+            insert_test_quad(&store, &make_quad("s", "p", "v"), None);
+            let file = tmp.path().join("replication.json");
+            let before = (store.replication_file(), std::fs::read(&file).ok());
+
+            store.fail_next_group_sync();
+            let lost = try_insert_test_quad(&store, &make_quad("s", "p", "lost"), None);
+            assert!(matches!(lost, Err(Error::Poisoned)), "{name}: {lost:?}");
+            assert!(
+                !store.lock_writer_mutex().poisoned,
+                "{name}: nothing has drained the failed group"
+            );
+            let res = change(&store);
+            assert!(matches!(res, Err(Error::Poisoned)), "{name}: {res:?}");
+            let after = (store.replication_file(), std::fs::read(&file).ok());
+            assert_eq!(after, before, "{name}");
+            assert_eq!(store.role(), Role::Primary, "{name}");
+
+            drop(store);
+            let store = Store::open(tmp.path(), Default::default()).unwrap();
+            assert_eq!(store.role(), Role::Primary, "{name}");
+            store.set_role(Role::Demoted).unwrap();
+        }
     }
 
     #[test]
