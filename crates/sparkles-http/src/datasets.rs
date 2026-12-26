@@ -426,6 +426,7 @@ async fn create_dataset_inner(
             ),
         ));
     }
+    sparkles::catalog::check_new_name(&name)?;
     *attempted = Some(name.clone());
     if st.get(&name).is_some() {
         return Err(err(

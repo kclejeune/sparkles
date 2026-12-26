@@ -905,6 +905,9 @@ impl super::Catalog {
         let target = req.target.as_deref().unwrap_or(&manifest.dataset.name);
         super::check_name(target)?;
         let existing = self.get(target);
+        if existing.is_none() {
+            super::check_new_name(target)?;
+        }
         if req.replace {
             let info = self
                 .info(target)

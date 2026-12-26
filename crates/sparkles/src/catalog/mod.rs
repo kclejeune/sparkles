@@ -1273,6 +1273,10 @@ impl Catalog {
     fn available(&self, name: &str, check_directory: bool) -> Result<()> {
         self.require_determinate_registry(name)?;
         check_name(name)?;
+        // a dataset that already has the name keeps it
+        if check_directory {
+            check_new_name(name)?;
+        }
         if self.get(name).is_some() {
             return Err(Error::Conflict(format!("dataset '{name}' already exists")));
         }
@@ -2856,6 +2860,20 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && !name.starts_with('.')
 }
+/// Names that a new dataset cannot take, because a server route has them in the position
+/// of a dataset name (`/$/sources/storage`).
+pub const RESERVED_NAMES: &[&str] = &["storage"];
+
+/// Refuse a reserved name for a dataset that is created, cloned, restored or renamed.
+pub fn check_new_name(name: &str) -> Result<()> {
+    if RESERVED_NAMES.contains(&name) {
+        return Err(Error::invalid(format!(
+            "the dataset name '{name}' is reserved for a server route"
+        )));
+    }
+    Ok(())
+}
+
 fn check_name(name: &str) -> Result<()> {
     if valid_name(name) {
         Ok(())
