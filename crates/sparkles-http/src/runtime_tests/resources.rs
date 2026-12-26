@@ -3380,8 +3380,8 @@ async fn local_sources_stay_behind_the_import_roots_and_fail_alike() {
     let root = input.path().canonicalize().unwrap();
     let file = |name: &str| format!("file://{}", root.join(name).display());
     std::fs::write(root.join("data.nt"), TRIPLE).unwrap();
-    std::fs::create_dir(root.join("dir")).unwrap();
-    std::os::unix::fs::symlink(root.join("data.nt"), root.join("link")).unwrap();
+    std::fs::create_dir(root.join("dir.ttl")).unwrap();
+    std::os::unix::fs::symlink(root.join("data.nt"), root.join("link.nt")).unwrap();
     let open = |roots: Vec<PathBuf>| {
         let mut st = AppState::new(
             data.path(),
@@ -3408,8 +3408,8 @@ async fn local_sources_stay_behind_the_import_roots_and_fail_alike() {
         ("missing", file("missing.nt"), &digest, size),
         ("size", file("data.nt"), &digest, size + 1),
         ("digest", file("data.nt"), &wrong, size),
-        ("directory", file("dir"), &digest, size),
-        ("symlink", file("link"), &digest, size),
+        ("directory", file("dir.ttl"), &digest, size),
+        ("symlink", file("link.nt"), &digest, size),
         ("local", file("data.nt"), &digest, size),
         ("alias", format!("http://{closed}/data.nt"), &digest, size),
         ("outside", outside, &digest, size),

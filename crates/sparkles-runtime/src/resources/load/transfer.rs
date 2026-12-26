@@ -15,7 +15,7 @@ const BACKOFF: Duration = Duration::from_millis(250);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 pub(super) enum Remote {
-    Http(SourceClient),
+    Http(Box<SourceClient>),
     #[cfg(feature = "backup")]
     S3 {
         store: Arc<dyn object_store::ObjectStore>,
@@ -159,11 +159,11 @@ impl Remote {
         deadline: Instant,
     ) -> ApiResult<Self> {
         match location {
-            Location::Http => Ok(Self::Http(
+            Location::Http => Ok(Self::Http(Box::new(
                 policy
                     .source_client(url, deadline, token)
                     .map_err(download_error)?,
-            )),
+            ))),
             #[cfg(feature = "backup")]
             Location::S3 { bucket, key } => {
                 let cfg =
