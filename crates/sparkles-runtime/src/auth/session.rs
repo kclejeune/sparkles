@@ -549,6 +549,13 @@ impl SessionStore {
         }) {
             return self.retry_save().map(|()| 0);
         }
+        self.store_groups(who)
+    }
+
+    /// The part of [`refresh_groups`](Self::refresh_groups) under the authority fence.
+    /// Another refresh may have changed the groups since the caller compared them, and its
+    /// write may have failed, so a store with nothing left to change can still need one.
+    fn store_groups(&self, who: &Identity) -> Result<usize> {
         let _update = self.authority.begin_update();
         let mut map = self.inner.lock();
         let mut n = 0;
@@ -561,7 +568,7 @@ impl SessionStore {
                 n += 1;
             }
         }
-        if n > 0 {
+        if n > 0 || self.unsaved() {
             self.save(&mut map)?;
         }
         Ok(n)
@@ -730,6 +737,31 @@ mod tests {
         assert_eq!(sessions.refresh_groups(&who).unwrap(), 0);
         let reopened = SessionStore::open(path, 110).unwrap();
         assert!(groups(&reopened).is_empty(), "the lost group came back");
+    }
+
+    /// Two refreshes both find the old groups. The first changes them and fails to write,
+    /// and the second, which then finds nothing to change, has to write them.
+    #[test]
+    fn a_concurrent_group_refresh_stores_what_the_other_could_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let sessions = SessionStore::open(path.clone(), 0).unwrap();
+        let mut who = Identity {
+            kind: Kind::Oidc,
+            name: "ana".into(),
+            groups: vec!["admins".into()],
+            display_name: None,
+        };
+        let (_, digest) = sessions
+            .create(Method::Oidc, who.clone(), None, 100, 1000)
+            .unwrap();
+        who.groups.clear();
+        assert!(unwritable(&path, || sessions.store_groups(&who)).is_err());
+        assert!(unwritable(&path, || sessions.store_groups(&who)).is_err());
+        assert_eq!(sessions.store_groups(&who).unwrap(), 0);
+        let reopened = SessionStore::open(path, 110).unwrap();
+        let stored = reopened.get(&digest, 110, None).unwrap();
+        assert!(stored.principal.groups.is_empty());
     }
 
     #[test]
