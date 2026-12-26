@@ -220,24 +220,21 @@ pub fn decode_message(
     message: &[u8],
     charge: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Structure, DecodeError> {
-    let mut d = Decoder {
-        rest: message,
-        owed: 0,
-        charge,
-    };
-    let Some(&marker @ 0xB0..=0xBF) = message.first() else {
-        return Err(if message.is_empty() {
-            DecodeError::Truncated
-        } else {
-            DecodeError::NotAMessage
-        });
-    };
-    d.rest = &message[1..];
+    let (mut d, marker) = Decoder::new(message, charge)?;
     let out = d.structure(marker, 0)?;
-    if !d.rest.is_empty() {
-        return Err(DecodeError::Trailing);
-    }
+    d.end()?;
     Ok(out)
+}
+
+/// Make the same checks and charges as [`decode_message`] without allocating anything.
+/// Only a key that occurs twice is not noticed.
+pub fn measure_message(
+    message: &[u8],
+    charge: &mut dyn FnMut(usize) -> bool,
+) -> Result<(), DecodeError> {
+    let (mut d, marker) = Decoder::new(message, charge)?;
+    d.skip_structure(marker, 0)?;
+    d.end()
 }
 
 struct Decoder<'a, 'c> {
@@ -247,7 +244,30 @@ struct Decoder<'a, 'c> {
     charge: &'c mut dyn FnMut(usize) -> bool,
 }
 
-impl<'a> Decoder<'a, '_> {
+impl<'a, 'c> Decoder<'a, 'c> {
+    /// A decoder of a message and the marker of its structure.
+    fn new(
+        message: &'a [u8],
+        charge: &'c mut dyn FnMut(usize) -> bool,
+    ) -> Result<(Self, u8), DecodeError> {
+        match message {
+            [marker @ 0xB0..=0xBF, rest @ ..] => {
+                let owed = 0;
+                Ok((Decoder { rest, owed, charge }, *marker))
+            }
+            [] => Err(DecodeError::Truncated),
+            _ => Err(DecodeError::NotAMessage),
+        }
+    }
+
+    fn end(&self) -> Result<(), DecodeError> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::Trailing)
+        }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let (head, rest) = self
             .rest
@@ -315,9 +335,7 @@ impl<'a> Decoder<'a, '_> {
             0xCB => Value::Integer(i64::from_be_bytes(self.array()?)),
             0xCC..=0xCE => {
                 let n = self.size(marker - 0xCC)?;
-                let bytes = self.take(n)?;
-                self.admit(n, 1)?;
-                Value::Bytes(bytes.to_vec())
+                Value::Bytes(self.open_bytes(n)?.to_vec())
             }
             0xD0..=0xD2 => {
                 let n = self.size(marker - 0xD0)?;
@@ -335,19 +353,143 @@ impl<'a> Decoder<'a, '_> {
         })
     }
 
-    fn text(&mut self, n: usize) -> Result<Arc<str>, DecodeError> {
+    /// Read past a value with the checks and charges of [`Decoder::value`].
+    fn skip(&mut self, level: u32) -> Result<(), DecodeError> {
+        let [marker] = self.array()?;
+        match marker {
+            0x00..=0x7F | 0xF0..=0xFF | 0xC0 | 0xC2 | 0xC3 => {}
+            0x80..=0x8F => {
+                self.open_text(usize::from(marker & 0x0F))?;
+            }
+            0x90..=0x9F => self.skip_list(usize::from(marker & 0x0F), level)?,
+            0xA0..=0xAF => self.skip_dictionary(usize::from(marker & 0x0F), level)?,
+            0xB0..=0xBF => self.skip_structure(marker, level + 1)?,
+            0xC8 => {
+                self.array::<1>()?;
+            }
+            0xC9 => {
+                self.array::<2>()?;
+            }
+            0xCA => {
+                self.array::<4>()?;
+            }
+            0xC1 | 0xCB => {
+                self.array::<8>()?;
+            }
+            0xCC..=0xCE => {
+                let n = self.size(marker - 0xCC)?;
+                self.open_bytes(n)?;
+            }
+            0xD0..=0xD2 => {
+                let n = self.size(marker - 0xD0)?;
+                self.open_text(n)?;
+            }
+            0xD4..=0xD6 => {
+                let n = self.size(marker - 0xD4)?;
+                self.skip_list(n, level)?;
+            }
+            0xD8..=0xDA => {
+                let n = self.size(marker - 0xD8)?;
+                self.skip_dictionary(n, level)?;
+            }
+            m => return Err(DecodeError::Marker(m)),
+        }
+        Ok(())
+    }
+
+    fn skip_list(&mut self, n: usize, level: u32) -> Result<(), DecodeError> {
+        self.open_list(n, level)?;
+        for _ in 0..n {
+            self.owed -= 1;
+            self.skip(level + 1)?;
+        }
+        Ok(())
+    }
+
+    fn skip_dictionary(&mut self, n: usize, level: u32) -> Result<(), DecodeError> {
+        self.open_dictionary(n, level)?;
+        for _ in 0..n {
+            self.owed -= 2;
+            self.open_key()?;
+            self.skip(level + 1)?;
+        }
+        Ok(())
+    }
+
+    fn skip_structure(&mut self, marker: u8, level: u32) -> Result<(), DecodeError> {
+        let (_, n) = self.open_structure(marker, level)?;
+        for _ in 0..n {
+            self.owed -= 1;
+            self.skip(level)?;
+        }
+        Ok(())
+    }
+
+    // Each `open_` function checks and charges a value before anything is allocated for
+    // it, whether the value is then kept or only measured.
+
+    fn open_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let bytes = self.take(n)?;
+        self.admit(n, 1)?;
+        Ok(bytes)
+    }
+
+    fn open_text(&mut self, n: usize) -> Result<&'a str, DecodeError> {
         let text = std::str::from_utf8(self.take(n)?).map_err(|_| DecodeError::Utf8)?;
         // the text and the counts of its owners
         self.admit(1, n + 2 * size_of::<usize>())?;
-        Ok(text.into())
+        Ok(text)
     }
 
-    fn list(&mut self, n: usize, level: u32) -> Result<Value, DecodeError> {
+    fn open_key(&mut self) -> Result<&'a str, DecodeError> {
+        let [marker] = self.array()?;
+        let n = match marker {
+            0x80..=0x8F => usize::from(marker & 0x0F),
+            0xD0..=0xD2 => self.size(marker - 0xD0)?,
+            _ => return Err(DecodeError::Key),
+        };
+        self.open_text(n)
+    }
+
+    fn open_list(&mut self, n: usize, level: u32) -> Result<(), DecodeError> {
         if level >= MAX_NESTING {
             return Err(DecodeError::Depth);
         }
         self.open(n, 1)?;
+        self.admit(n, size_of::<Value>())
+    }
+
+    fn open_dictionary(&mut self, n: usize, level: u32) -> Result<(), DecodeError> {
+        if level >= MAX_NESTING {
+            return Err(DecodeError::Depth);
+        }
+        self.open(n, 2)?;
+        self.admit(n, size_of::<(Arc<str>, Value)>())?;
+        if n > FEW {
+            // the table of its keys
+            self.admit(n, 2 * (size_of::<Arc<str>>() + 1))?;
+        }
+        Ok(())
+    }
+
+    /// The tag and the number of fields of a structure.
+    fn open_structure(&mut self, marker: u8, level: u32) -> Result<(u8, usize), DecodeError> {
+        if level > MAX_NESTING {
+            return Err(DecodeError::Depth);
+        }
+        let n = usize::from(marker & 0x0F);
+        let [tag] = self.array()?;
+        self.open(n, 1)?;
         self.admit(n, size_of::<Value>())?;
+        Ok((tag, n))
+    }
+
+    fn text(&mut self, n: usize) -> Result<Arc<str>, DecodeError> {
+        Ok(self.open_text(n)?.into())
+    }
+
+    fn list(&mut self, n: usize, level: u32) -> Result<Value, DecodeError> {
+        self.open_list(n, level)?;
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             self.owed -= 1;
@@ -357,26 +499,15 @@ impl<'a> Decoder<'a, '_> {
     }
 
     fn dictionary(&mut self, n: usize, level: u32) -> Result<Value, DecodeError> {
-        if level >= MAX_NESTING {
-            return Err(DecodeError::Depth);
-        }
-        self.open(n, 2)?;
-        self.admit(n, size_of::<(Arc<str>, Value)>())?;
+        self.open_dictionary(n, level)?;
         let mut out: Vec<(Arc<str>, Value)> = Vec::with_capacity(n);
         let mut seen = HashSet::new();
         if n > FEW {
-            self.admit(n, 2 * (size_of::<Arc<str>>() + 1))?;
             seen.reserve(n);
         }
         for _ in 0..n {
             self.owed -= 2;
-            let [marker] = self.array()?;
-            let len = match marker {
-                0x80..=0x8F => usize::from(marker & 0x0F),
-                0xD0..=0xD2 => self.size(marker - 0xD0)?,
-                _ => return Err(DecodeError::Key),
-            };
-            let key = self.text(len)?;
+            let key: Arc<str> = self.open_key()?.into();
             let twice = if n > FEW {
                 !seen.insert(key.clone())
             } else {
@@ -392,13 +523,7 @@ impl<'a> Decoder<'a, '_> {
 
     /// The structure of a marker already read. `level` is that of its fields.
     fn structure(&mut self, marker: u8, level: u32) -> Result<Structure, DecodeError> {
-        if level > MAX_NESTING {
-            return Err(DecodeError::Depth);
-        }
-        let n = usize::from(marker & 0x0F);
-        let [tag] = self.array()?;
-        self.open(n, 1)?;
-        self.admit(n, size_of::<Value>())?;
+        let (tag, n) = self.open_structure(marker, level)?;
         let mut fields = Vec::with_capacity(n);
         for _ in 0..n {
             self.owed -= 1;
@@ -615,6 +740,30 @@ mod tests {
         assert_eq!(charged(&nulls, 10_000).0, Err(DecodeError::Memory));
     }
 
+    /// Measuring a message finds the errors and the memory of decoding it.
+    fn measured_as_decoded(message: &[u8]) {
+        let (mut decoded, mut measured) = (0, 0);
+        let out = decode_message(message, &mut |n| {
+            decoded += n;
+            true
+        });
+        let measure = measure_message(message, &mut |n| {
+            measured += n;
+            true
+        });
+        if out != Err(DecodeError::Duplicate) {
+            assert_eq!((measure, measured), (out.map(|_| ()), decoded));
+        }
+    }
+
+    #[test]
+    fn a_long_dictionary_is_measured_as_decoded() {
+        let entries = (0..100).map(|i| (Arc::from(i.to_string()), Value::Null));
+        let mut message = vec![0xB1, 0x01];
+        Value::Dictionary(entries.collect()).encode(&mut message);
+        measured_as_decoded(&message);
+    }
+
     fn value() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
@@ -642,13 +791,15 @@ mod tests {
     proptest! {
         #[test]
         fn every_value_survives_a_round_trip(v in value()) {
-            prop_assert_eq!(decoded(&encoded(&v)).unwrap(), v);
+            let bytes = encoded(&v);
+            measured_as_decoded(&[&[0xB1, 0x01], &bytes[..]].concat());
+            prop_assert_eq!(decoded(&bytes).unwrap(), v);
         }
 
         #[test]
         fn no_input_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
-            let _ = decode_message(&bytes, &mut |_| true);
-            let _ = decoded(&bytes);
+            measured_as_decoded(&bytes);
+            measured_as_decoded(&[&[0xB1, 0x01], &bytes[..]].concat());
         }
     }
 }

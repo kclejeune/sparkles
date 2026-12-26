@@ -6,7 +6,7 @@
 
 use crate::handshake::Version;
 use crate::message::{Kind, Request};
-use crate::packstream::{DecodeError, decode_message};
+use crate::packstream::{DecodeError, decode_message, measure_message};
 use crate::status::{Failure, Status};
 use std::collections::BTreeSet;
 
@@ -159,17 +159,23 @@ impl Machine {
         let decoded = match decoded {
             Ok(s) => s,
             Err(DecodeError::Memory) => {
-                let failure = if needed > most {
-                    // a client must not send it again
-                    Failure::new(
-                        Status::OutOfMemory,
-                        "the message needs more memory than the server has for the input of clients",
-                    )
-                } else {
-                    Failure::new(
+                // the refused value may not be the last one, so the whole message decides
+                // whether a client can send it again
+                let mut needed = 0u64;
+                let alone = measure_message(message, &mut |n| {
+                    needed = needed.saturating_add(n as u64);
+                    needed <= most
+                });
+                let failure = match alone {
+                    Ok(()) => Failure::new(
                         Status::MemoryPool,
                         "the server has no memory for this message now",
-                    )
+                    ),
+                    Err(DecodeError::Memory) => Failure::new(
+                        Status::OutOfMemory,
+                        "the message needs more memory than the server has for the input of clients",
+                    ),
+                    Err(e) => Failure::new(Status::InvalidFormat, e.to_string()),
                 };
                 return self.refuse(failure, true);
             }
@@ -620,6 +626,7 @@ mod tests {
         for (most, free, status) in [
             (size, false, Status::MemoryPool),
             (size - 1, true, Status::OutOfMemory),
+            (size - 1, false, Status::OutOfMemory),
             (0, false, Status::OutOfMemory),
         ] {
             let mut m = at(State::Ready);
@@ -630,6 +637,13 @@ mod tests {
             assert_eq!((failure.status, close), (status, true));
             assert_eq!(m.state(), State::Defunct);
         }
+        // a malformed message fails again as well
+        let cut = &run[..run.len() - 1];
+        let step = at(State::Ready).accept(cut, size, &mut |_| false);
+        let Step::Refuse { failure, .. } = step else {
+            panic!("{step:?}")
+        };
+        assert_eq!(failure.status, Status::InvalidFormat);
         assert_eq!(Status::OutOfMemory.classification(), "CLIENT_ERROR");
         assert_eq!(Status::MemoryPool.classification(), "TRANSIENT_ERROR");
     }
