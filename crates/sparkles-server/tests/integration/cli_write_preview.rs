@@ -1092,3 +1092,108 @@ fn guard_rejection_and_bypass_keep_c15_preview_and_real_write_statuses() {
     assert_eq!(store.head_commit().seq, 1);
     assert!(!dump(&store).contains("<urn:invalid>"));
 }
+
+/// Previews of `infer` against a running server.
+#[cfg(all(feature = "auth", feature = "reasoning"))]
+mod remote_infer {
+    use super::*;
+
+    const DATA: &str = "<urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .\n\
+                        <urn:x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:C> .\n";
+
+    #[test]
+    fn an_inference_preview_leaves_the_server_unreasoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // the `review` branch of `db` is one commit ahead
+        let _ = seed(d, true);
+        fs::write(d.join("a.nt"), DATA).unwrap();
+        let (_child, port) = crate::common::ServerProcess::start(
+            crate::common::serve()
+                .arg("--data")
+                .arg(d.join("data"))
+                .arg("--loc")
+                .arg(format!("ds={}", d.join("db").display())),
+            &d.join("server.log"),
+        );
+        crate::common::wait_ready(port);
+        let base = format!("http://127.0.0.1:{port}");
+        let call = |command: &str, dataset: &str, args: &[&str]| {
+            let target = &[command, "--server", &base, "--dataset", dataset];
+            let output = invoke(d, &[target.as_slice(), args].concat());
+            expect(&output, 0);
+            output.stdout
+        };
+        for (dataset, branch) in [("ds", "main"), ("ds@review", "review")] {
+            call("load", dataset, &["a.nt"]);
+            let preview = || -> Value {
+                let args = ["--dry-run", "--profile", "rdfs"];
+                serde_json::from_slice(&call("infer", dataset, &args)).unwrap()
+            };
+            let r = preview();
+            assert_eq!(r["outcome"], "commit", "{r}");
+            assert_eq!(r["branch"], branch, "{r}");
+            assert_eq!(r["commit"]["kind"], "reason", "{r}");
+            assert_eq!(r["graphs"].as_array().unwrap().len(), 1, "{r}");
+            assert!(r["graphs"][0]["inserted"].as_u64().unwrap() > 0, "{r}");
+            assert!(r["version"].is_number(), "{r}");
+            // a published run would have moved the head and left nothing to infer
+            let again = preview();
+            assert_eq!(
+                (&again["head"], &again["outcome"]),
+                (&r["head"], &r["outcome"])
+            );
+        }
+    }
+
+    /// What a remote target does not take fails before the server is asked.
+    #[test]
+    fn remote_inference_options_are_checked_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, status, what) in [
+            (&["--dry-run", "--loc", "db"][..], 2, "--loc"),
+            (&[], 2, "--dry-run"),
+            (&["--dry-run", "--storage", "layer"], 1, "graph storage"),
+            (&["--dry-run", "--refresh-imports"], 1, "imports"),
+            (&["--dry-run", "--imports", "fetch"], 1, "imports"),
+            (&["--dry-run", "--max-inferred", "0"], 1, "--max-inferred"),
+            (&["--dry-run", "--status"], 1, "materialization"),
+        ] {
+            let target = &["infer", "--server", "http://127.0.0.1:1", "--dataset", "ds"];
+            let output = invoke(dir.path(), &[target.as_slice(), args].concat());
+            let stderr = expect(&output, status);
+            assert!(stderr.contains(what), "{args:?}: {stderr}");
+        }
+    }
+
+    /// An older server ignores the flag and materializes, so nothing is sent to one.
+    #[test]
+    fn a_server_without_reasoning_previews_receives_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        for discovery in [
+            r#"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"name":"ds"}]}}}}"#,
+            r#"{"paths":{}}"#,
+        ] {
+            let probe = HttpProbe::new(Some(("200 OK", discovery)));
+            let args = [
+                "infer",
+                "--server",
+                &probe.url,
+                "--dataset",
+                "ds",
+                "--dry-run",
+            ];
+            let output = invoke(dir.path(), &args);
+            assert!(expect(&output, 1).contains("does not advertise"));
+            assert!(output.stdout.is_empty());
+            let requests = probe.finish();
+            assert!(!requests.is_empty());
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.line.starts_with("GET /$/openapi.json ")),
+                "{requests:?}"
+            );
+        }
+    }
+}

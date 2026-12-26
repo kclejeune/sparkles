@@ -30,12 +30,43 @@ pub struct InferCommandArgs {
     pub cmd: Option<InferCmd>,
     #[command(flatten)]
     pub args: Box<InferArgs>,
+    #[command(flatten)]
+    pub remote: RemotePreviewArgs,
+}
+
+/// The server that `infer --dry-run` previews on. `sparkles reason` shares the other
+/// options and has its own `--server`, so these are apart from [`InferRunArgs`].
+#[derive(clap::Args, Default)]
+pub struct RemotePreviewArgs {
+    /// A server to preview the run on instead of a local database (with --dataset and
+    /// --dry-run)
+    #[arg(long, requires_all = ["dataset", "dry_run"], conflicts_with = "loc")]
+    pub server: Option<String>,
+    /// The dataset on --server
+    #[arg(long, requires = "server")]
+    pub dataset: Option<String>,
+    /// Allow plain http to a --server other than localhost
+    #[arg(long, requires = "server")]
+    pub insecure_http: bool,
+}
+
+/// `--server` takes the place of the `--loc` that a materialization needs.
+pub fn remote_options(cmd: clap::Command) -> clap::Command {
+    cmd.mut_arg("loc", |a| {
+        a.required(false).required_unless_present("server")
+    })
 }
 
 #[derive(Subcommand)]
 pub enum InferCmd {
     /// Materialize inferences, optionally checking for inconsistencies afterward
-    Run(Box<InferRunArgs>),
+    #[command(defer(remote_options))]
+    Run {
+        #[command(flatten)]
+        run: Box<InferRunArgs>,
+        #[command(flatten)]
+        remote: RemotePreviewArgs,
+    },
     /// Compute derived counts or stream derived N-Triples without writing to the database
     Export(Box<InferExportArgs>),
 }
@@ -194,7 +225,7 @@ pub enum StorageArg {
 
 #[derive(clap::Args)]
 pub struct InferRunArgs {
-    /// Preview the inferred graph change without publishing data or reasoning settings.
+    /// Preview the inferred graph change without publishing data or reasoning settings
     #[arg(long)]
     pub dry_run: bool,
     /// Keep derived facts in the stored graph or a disposable layer
@@ -292,7 +323,7 @@ pub fn run(_args: InferCommandArgs, _opts: StoreOptions, _no_validate: bool) -> 
 
 #[cfg(feature = "reasoning")]
 pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
-    let InferCommandArgs { cmd, args } = cmd_args;
+    let InferCommandArgs { cmd, args, remote } = cmd_args;
     let InferArgs {
         run,
         clear,
@@ -313,11 +344,16 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     if let Some(InferCmd::Export(export_args)) = cmd {
         return export_cli(*export_args, opts);
     }
-    let (explicit_run, run) = match cmd {
-        Some(InferCmd::Run(args)) => (true, *args),
+    let (explicit_run, run, remote) = match cmd {
+        Some(InferCmd::Run { run, remote }) => (true, *run, remote),
         Some(InferCmd::Export(_)) => unreachable!("handled above"),
-        None => (false, run),
+        None => (false, run, remote),
     };
+    let RemotePreviewArgs {
+        server,
+        dataset,
+        insecure_http,
+    } = remote;
     let InferRunArgs {
         dry_run,
         storage,
@@ -348,7 +384,6 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         quiet,
         outbound,
     } = run;
-    let loc = loc.context("--loc is required")?;
     if ont_policy.is_some()
         && (count_only
             || export.is_some()
@@ -374,6 +409,48 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     {
         bail!("--dry-run applies to inference materialization only");
     }
+    if let Some(server) = server {
+        if no_validate {
+            bail!("--no-validate requires --loc");
+        }
+        if matches!(storage, Some(StorageArg::Layer)) {
+            bail!("--dry-run requires graph storage");
+        }
+        if refresh_imports || imports.as_deref() == Some("fetch") {
+            bail!("--dry-run cannot fetch or refresh imports");
+        }
+        let inputs = cli_inputs(
+            &data_graphs,
+            &ontology_graphs,
+            imports.as_deref(),
+            location_mapping.as_deref(),
+            ont_policy.as_deref(),
+        )?;
+        let request = remote_request(
+            profile,
+            rules.as_deref(),
+            vocab,
+            geo_default_geometry,
+            full,
+            inputs,
+            threads,
+            max_inferred,
+        )?;
+        let ds = crate::cli::common::remote_dataset("infer", Some(&server), dataset.as_deref())?;
+        #[cfg(feature = "auth")]
+        return super::update::print_preview(&mut crate::remote::client::preview_reasoning(
+            &server,
+            insecure_http,
+            &ds,
+            &request,
+        )?);
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = request;
+            return crate::cli::common::no_remote(&ds, insecure_http);
+        }
+    }
+    let loc = loc.context("--loc is required")?;
     if count_only || export.is_some() {
         return export_cli(
             InferExportArgs {
@@ -806,6 +883,56 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         diagnostics::ReportStatus::ViolationsFound => 1,
         diagnostics::ReportStatus::Incomplete => 2,
     });
+}
+
+/// The body of `POST /$/reason/{ds}` for the options of a remote preview. An option that
+/// was not given is left out, so that the server's own default applies.
+#[cfg(feature = "reasoning")]
+#[allow(clippy::too_many_arguments)]
+fn remote_request(
+    profile: Option<String>,
+    rules: Option<&std::path::Path>,
+    vocab: Vec<String>,
+    geo_default_geometry: bool,
+    full: bool,
+    inputs: Option<sparkles_reasoner::Inputs>,
+    threads: Option<usize>,
+    max_inferred: usize,
+) -> Result<serde_json::Value> {
+    let mut request = match inputs {
+        Some(inputs) => {
+            inputs.validate()?;
+            serde_json::to_value(&inputs)?
+        }
+        None => serde_json::json!({}),
+    };
+    if let Some(file) = rules {
+        request["profile"] = "rules".into();
+        request["rules"] = std::fs::read_to_string(file)
+            .with_context(|| format!("reading {}", file.display()))?
+            .into();
+    } else if let Some(profile) = profile {
+        request["profile"] = profile.into();
+    }
+    if !vocab.is_empty() {
+        request["vocabularies"] = vocab.into();
+    }
+    if geo_default_geometry {
+        request["geoDefaultGeometry"] = true.into();
+    }
+    if full {
+        request["full"] = true.into();
+    }
+    if let Some(threads) = threads {
+        request["threads"] = threads.into();
+    }
+    if max_inferred == 0 {
+        bail!("--max-inferred 0 removes the limit of a local run only");
+    }
+    if max_inferred != state::DEFAULT_REASON_MAX_INFERRED {
+        request["maxInferred"] = max_inferred.into();
+    }
+    Ok(request)
 }
 
 /// The input graphs that `sparkles infer` was given, or `None` when it was given none of
@@ -1527,7 +1654,10 @@ mod infer_cli_tests {
                 ])
                 .unwrap();
                 assert!(matches!(legacy.log_format, LogFormat::Json));
-                let Cmd::Infer(InferCommandArgs { cmd: None, args }) = legacy.cmd else {
+                let Cmd::Infer(InferCommandArgs {
+                    cmd: None, args, ..
+                }) = legacy.cmd
+                else {
                     panic!("expected legacy inference");
                 };
                 assert_eq!(args.run.loc, Some(PathBuf::from("run")));
@@ -1554,7 +1684,7 @@ mod infer_cli_tests {
                 assert!(explicit.store.no_validate);
                 assert!(matches!(explicit.log_format, LogFormat::Json));
                 let Cmd::Infer(InferCommandArgs {
-                    cmd: Some(InferCmd::Run(run)),
+                    cmd: Some(InferCmd::Run { run, .. }),
                     ..
                 }) = explicit.cmd
                 else {
@@ -1604,7 +1734,10 @@ mod infer_cli_tests {
                     "-",
                 ])
                 .unwrap();
-                let Cmd::Infer(InferCommandArgs { cmd: None, args }) = flag_export.cmd else {
+                let Cmd::Infer(InferCommandArgs {
+                    cmd: None, args, ..
+                }) = flag_export.cmd
+                else {
                     panic!("expected flag-based export");
                 };
                 assert_eq!(args.export, Some(PathBuf::from("-")));

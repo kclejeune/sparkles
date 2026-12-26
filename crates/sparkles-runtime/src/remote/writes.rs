@@ -26,17 +26,23 @@ fn document(mut response: Response) -> Result<J> {
     serde_json::from_slice(&bytes).context("invalid JSON reply")
 }
 
-fn advertises(remote: &Remote, route: &str, media: &str) -> Result<bool> {
+/// The `POST` operation of `route` in the server's OpenAPI description, `Null` when the
+/// server describes none.
+fn advertised(remote: &Remote, route: &str) -> Result<J> {
     let response = remote.req(Method::GET, "/$/openapi.json").send()?;
     if matches!(
         response.status(),
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
     ) {
-        return Ok(false);
+        return Ok(J::Null);
     }
-    let doc = document(remote.check(Ok(response), None)?)?;
+    let mut doc = document(remote.check(Ok(response), None)?)?;
     ensure!(doc["paths"].is_object(), "invalid OpenAPI description");
-    Ok(doc["paths"][route]["post"]["requestBody"]["content"][media].is_object())
+    Ok(doc["paths"][route]["post"].take())
+}
+
+fn advertises(remote: &Remote, route: &str, media: &str) -> Result<bool> {
+    Ok(advertised(remote, route)?["requestBody"]["content"][media].is_object())
 }
 
 #[derive(Deserialize)]
@@ -85,7 +91,65 @@ pub fn preview_update(
                 .to_string()
                 .replace('&', r"\u0026"),
         );
-    let response = with_message(req, message).send()?;
+    let (doc, preview, admitted) = read_preview(&remote, with_message(req, message), ds)?;
+    let (name, branch) = ds.split_once('@').unwrap_or((ds, "main"));
+    let mut out = std::io::stdout().lock();
+    if as_json {
+        writeln!(out, "{doc}")?;
+    } else {
+        writeln!(
+            out,
+            "{} /{name} @ {branch} · head {} · {} (dry run)",
+            remote.base, preview.head, preview.outcome
+        )?;
+        for change in preview.graphs {
+            writeln!(
+                out,
+                "{} · inserted {} · deleted {}",
+                change.graph.as_str().unwrap_or("default graph"),
+                change.inserted,
+                change.deleted
+            )?;
+        }
+        if let Some(error) = doc["error"].as_str() {
+            writeln!(out, "{error}")?;
+        }
+    }
+    out.flush()?;
+    Ok(admitted)
+}
+
+/// Preview `POST /$/reason/{ds}` with `request` as its body, and return the server's
+/// preview document. A server that does not advertise the dry run would materialize the
+/// inferences, so nothing is sent to one.
+pub fn preview_reasoning(server: &str, insecure: bool, dataset: &str, request: &J) -> Result<J> {
+    let remote = Remote::open(Some(server), insecure)?;
+    ensure!(
+        advertised(&remote, "/$/reason/{ds}")?["parameters"]
+            .as_array()
+            .is_some_and(|params| params
+                .iter()
+                .any(|p| p["$ref"] == "#/components/parameters/dryRun" || p["name"] == "dryRun")),
+        "server does not advertise reasoning previews"
+    );
+    let (name, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
+    let mut path = format!("/$/reason/{}?dryRun=true", ds_path(name));
+    if branch != "main" {
+        path.push_str(&format!("&branch={}", ds_path(branch)));
+    }
+    let req = remote
+        .req(Method::POST, &path)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .header("sparkles-dry-run", "true")
+        .body(request.to_string());
+    Ok(read_preview(&remote, req, dataset)?.0)
+}
+
+/// Send a dry run and check that its answer is one: the marker, the target, and an
+/// outcome that agrees with the status. The flag tells whether the write was admitted.
+fn read_preview(remote: &Remote, req: RequestBuilder, ds: &str) -> Result<(J, Preview, bool)> {
+    let response = req.send()?;
     if !response
         .headers()
         .get("sparkles-dry-run")
@@ -128,30 +192,7 @@ pub fn preview_update(
                 .all(|g| g.graph.is_null() || g.graph.is_string()),
         "invalid preview summary"
     );
-    let mut out = std::io::stdout().lock();
-    if as_json {
-        writeln!(out, "{doc}")?;
-    } else {
-        writeln!(
-            out,
-            "{} /{name} @ {branch} · head {} · {} (dry run)",
-            remote.base, preview.head, preview.outcome
-        )?;
-        for change in preview.graphs {
-            writeln!(
-                out,
-                "{} · inserted {} · deleted {}",
-                change.graph.as_str().unwrap_or("default graph"),
-                change.inserted,
-                change.deleted
-            )?;
-        }
-        if let Some(error) = doc["error"].as_str() {
-            writeln!(out, "{error}")?;
-        }
-    }
-    out.flush()?;
-    Ok(status.is_success())
+    Ok((doc, preview, status.is_success()))
 }
 
 struct Input<'a> {

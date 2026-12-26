@@ -899,6 +899,15 @@ write, a patch or an upload, it reads the OpenAPI document and refuses the call 
 write's own route does not list `dryRun`, because such a server would commit the write.
 The call's deadline and cancellation cover both requests.
 
+`sparkles infer --dry-run --server` previews a materialization through
+`POST /$/reason/{ds}?dryRun=true`, which answers in the request instead of starting a task.
+The preview waits for the writer lock cancellably, so a client that disconnects or a
+request that times out gives its admission back while another write still holds the lock.
+`maxMemory` and the server's query memory limit bound the derivation, and the
+inferred-triple limit applies as it does to a run. A remote preview without `--profile` or
+`--rules` uses the endpoint's default, because the command does not read the inputs that
+the server recorded.
+
 The console lists per-graph counts only through the listed changes, not as a separate
 table. The dry run of a patch that ends in `TA` reports the outcome `no-change` for the
 unchanged head, with the result of its preconditions, whatever its rows did before the

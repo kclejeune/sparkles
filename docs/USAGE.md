@@ -452,21 +452,24 @@ a candidate receipt. A false value accompanies the unchanged head receipt. Read
 `outcome` for the admission result. `--commit-digests` conflicts with `--dry-run`. Remote update previews require
 the server's preview-only update representation.
 
-`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report. A patch
-preview takes one file. Inference previews need an existing local database, use graph
-storage and cannot fetch or refresh imports. `load` and `patch` also preview against a
-server:
+`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report for an
+existing local database, or for a dataset on a server. A patch preview takes one file.
+Inference previews use graph storage and cannot fetch or refresh imports.
 
 ```sh
 sparkles load --server http://localhost:3030 --dataset ds --dry-run people.ttl
 sparkles patch --server http://localhost:3030 --dataset ds --dry-run change.rdfp
+sparkles infer --server http://localhost:3030 --dataset ds --dry-run --profile rdfs
 ```
 
 The command first reads the server's API description and sends no data to a server that
 does not advertise previews of that write. Several files are previewed together only when
 the server accepts them as one atomic upload. Otherwise preview one file at a time. The
 status is 0 for `commit` and `no-change`, and 1 for a refusal, whose report is still
-printed. The preview of a patch that aborts itself has the outcome `no-change`. A read-only server
+printed. The preview of a patch that aborts itself has the outcome `no-change`. An
+inference preview on a server without `--profile` or `--rules` uses the endpoint's default
+rather than the inputs of the last run. `infer --server` only previews, and
+`POST /$/reason/{ds}` starts a materialization there. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.
 
@@ -1920,7 +1923,7 @@ of a nonzero status depends on the command.
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
-| `update`, `load` and `patch` with `--dry-run` | `0`, `1` | An admitted or no-change write uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
+| `update`, `load`, `patch` and `infer` with `--dry-run` | `0`, `1` | An admitted or no-change write uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
 | Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
 | Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |

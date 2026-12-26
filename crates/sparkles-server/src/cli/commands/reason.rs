@@ -355,7 +355,11 @@ impl ReasonCmd {
                 args
             }
         };
-        Ok(Cmd::Infer(InferCommandArgs { cmd: None, args }))
+        Ok(Cmd::Infer(InferCommandArgs {
+            cmd: None,
+            args,
+            remote: Default::default(),
+        }))
     }
 }
 

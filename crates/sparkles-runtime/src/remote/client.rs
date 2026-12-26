@@ -508,7 +508,7 @@ pub fn load(
 
 #[path = "writes.rs"]
 mod writes;
-pub use writes::{load_sources, preview_update};
+pub use writes::{load_sources, preview_reasoning, preview_update};
 
 /// `sparkles patch --server URL --dataset DS FILES…`: each patch sent to the dataset's
 /// patch endpoint, one commit per file.

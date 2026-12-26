@@ -602,7 +602,11 @@ pub(crate) enum Cmd {
     },
     /// Materialize inferences (rdfs, rdfs-simple, owl-rl or a Jena rules file), show
     /// their status, or check the data for OWL 2 RL inconsistencies
-    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_negates_reqs = true,
+        defer(commands::infer::remote_options)
+    )]
     Infer(commands::infer::InferCommandArgs),
     /// Print the schema of a database (or data files): classes and predicates with exact
     /// counts and their RDFS/OWL declarations; exits with status 2 when a budget is exceeded

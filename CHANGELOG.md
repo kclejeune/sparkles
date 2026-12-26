@@ -780,8 +780,9 @@
   the changes, inferences and shape results of the write, and **Commit** makes it only
   while the branch is still at the previewed head.
 - The **Upload data** panel accepts an RDF Patch (`.rdfp` or `.trp`).
-- `sparkles load --dry-run` and `sparkles patch --dry-run` work with `--server`. They send
-  nothing to a server that does not advertise previews of the write.
+- `sparkles load --dry-run`, `sparkles patch --dry-run` and `sparkles infer --dry-run` work
+  with `--server`. They send nothing to a server that does not advertise previews of the
+  write.
 - `POST /$/reason/{ds}?dryRun=true` previews a materialization. It stops with its request,
   also while it waits for another write, and `maxMemory` bounds its derivation.
 - The Rust client checks the server's API description before every dry run, and refuses the

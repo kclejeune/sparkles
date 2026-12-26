@@ -233,7 +233,7 @@ informational log messages in both cases unless `RUST_LOG` asks for them.
 |---|---|---|---|
 | [`reason`](../reasoning/README.md#reasoning-from-the-command-line) | Materialize, classify, query, explain, diagnose, diff or clear inferences. | `--profile`, `--loc`, `--server --dataset`, ontology or data files. | Matches underlying `infer`, `ontology` or `query`. |
 | `ontology` | OWL 2 summaries, axioms, profiles, edits and classifications. | `--loc`, `--server --dataset`, or file; `--graph`, `--no-imports`, `--mode lenient\|strict` (`lenient`), `--iri-mode strict\|lenient` (`strict`, `SPARKLES_IRI_MODE`). | Local lock, read-only file or HTTP. |
-| `infer` | Materialize (`rdfs`, `rdfs-simple`, `owl-rl`, Jena rules), export, status or `--check`. | `--loc PATH`, `--no-validate`. | Local lock. |
+| `infer` | Materialize (`rdfs`, `rdfs-simple`, `owl-rl`, Jena rules), export, status or `--check`. | `--loc PATH`, `--dry-run`, `--no-validate`; `--server --dataset` only with `--dry-run`. | Local lock or HTTP preview. |
 | `schema` | Classes, predicates, counts and RDFS/OWL declarations. | `--loc PATH` or `--data FILE`. | Local lock on `--loc` only. |
 | `shacl` | `validate` data or `parse` shapes. | `--loc` or `--data FILE`, `--shapes FILE`. | Local lock on `--loc` only. |
 | `shex` | `validate` data or `parse` schemas. | `--loc` or `--data FILE`, `--schema FILE`, `--shex-max-imports 64`, `--shex-max-import-mb 16`. | Local lock on `--loc` only. |
@@ -288,7 +288,7 @@ separate usage errors, negative findings, conflicts and failures.
 | `fmt --check`, `lint` | `1`, `2` | `1` for changes or findings; `2` on tool error. |
 | `merge`, `revert`, `cherry-pick` | `2` | Branch conflicts prevented completion. |
 | `merge` | `1` | A required gate suite refused the merge or its dry run. The verdict is on stdout. |
-| `update`, `load` and `patch` with `--dry-run` | `0`, `1` | `0` admitted/no-change; `1` refusal (stdout) or error (stderr). |
+| `update`, `load`, `patch` and `infer` with `--dry-run` | `0`, `1` | `0` admitted/no-change; `1` refusal (stdout) or error (stderr). |
 | Local `update`/`load` guard refusal | `3` | Validation guard rejected commit; findings on stderr. |
 | Remote `update`, `load`, `patch` refusal | `1` | Server refused write; HTTP status on stderr. |
 | `memory` | `3`, `75` | `3` partial; `75` server unreachable. |

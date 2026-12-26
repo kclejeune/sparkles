@@ -359,12 +359,18 @@ pub(super) fn local_preview(
         0,
         false,
     );
+    print_preview(&mut doc)
+}
+
+/// Print a C15 preview document as one line of JSON. A refused write fails the command
+/// after its preview is printed, whether the preview ran here or on a server.
+pub(super) fn print_preview(doc: &mut serde_json::Value) -> Result<()> {
     doc["version"] = crate::cli::report::VERSION.into();
-    println!("{}", serde_json::to_string(&doc)?);
-    if !matches!(preview.outcome(), Outcome::Commit | Outcome::NoChange) {
-        bail!("preview outcome: {}", preview.outcome().name());
+    println!("{}", serde_json::to_string(doc)?);
+    match doc["outcome"].as_str() {
+        Some("commit" | "no-change") => Ok(()),
+        outcome => bail!("preview outcome: {}", outcome.unwrap_or("unknown")),
     }
-    Ok(())
 }
 
 fn write_preview(out: &mut impl Write, loc: &Path, branch: &str, p: &Preview) -> io::Result<()> {
