@@ -62,7 +62,7 @@ pub struct RunArgs {
     format: String,
     /// Stop after this many seconds
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
-    timeout: Option<Duration>,
+    timeout: Option<f64>,
     /// Write the results to this graph in batched commits
     #[arg(long, value_name = "IRI")]
     write_graph: Option<String>,
@@ -118,7 +118,7 @@ pub struct ExportArgs {
     at: Option<String>,
     /// Stop after this many seconds
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
-    timeout: Option<Duration>,
+    timeout: Option<f64>,
 }
 
 #[derive(clap::Subcommand)]
@@ -274,12 +274,15 @@ fn export_request(a: &ExportArgs) -> ExportRequest {
     }
 }
 
-/// The value of `--timeout`.
-fn seconds(text: &str) -> Result<Duration, String> {
+/// The value of `--timeout`, which `Duration::from_secs_f64` accepts. It stays a number, as
+/// the CLI contract of the API baseline records it.
+fn seconds(text: &str) -> Result<f64, String> {
     text.parse()
         .ok()
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-        .filter(|&timeout| Instant::now().checked_add(timeout).is_some())
+        .filter(|&seconds| {
+            Duration::try_from_secs_f64(seconds)
+                .is_ok_and(|timeout| Instant::now().checked_add(timeout).is_some())
+        })
         .ok_or_else(|| "expected a finite, representable number of nonnegative seconds".into())
 }
 
@@ -289,7 +292,7 @@ fn export(a: &ExportArgs, opts: StoreOptions, out: &mut impl Write) -> Result<()
     let at: Option<At> = a.at.as_deref().map(str::parse).transpose()?;
     let ds = open_dataset(&a.loc, opts)?;
     let qopts = QueryOptions {
-        timeout: a.timeout,
+        timeout: a.timeout.map(Duration::from_secs_f64),
         ..Default::default()
     };
     let mut qopts = ds.with_query_defaults(&qopts).into_owned();
@@ -323,7 +326,7 @@ pub fn run(cmd: AlgoCmd, opts: StoreOptions) -> Result<()> {
             let req = request(&a)?;
             let ds = open_dataset(&a.loc, opts)?;
             let qopts = QueryOptions {
-                timeout: a.timeout,
+                timeout: a.timeout.map(Duration::from_secs_f64),
                 ..Default::default()
             };
             let algo = ds.algorithms();
