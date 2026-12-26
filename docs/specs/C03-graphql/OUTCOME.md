@@ -309,6 +309,8 @@ Delivered on 2026-12-25 under item 37. Subscriptions stay deferred.
 - A branch keeps its own `graphql.json` and `queries.json`, so its stored queries are
   checked against its own schema. The MCP tools are listed from `main`, and a call on a
   branch runs that branch's definition of the name, or fails when the caller sees none.
+  The call resolves the name of the branch once, so a branch that takes the name in the
+  meantime does not run the document.
 
 **Tests.** A second differential test builds random graphs, filters, orders and windows,
 and compares nested lists, nested connections with their counts and flags, and the pages of

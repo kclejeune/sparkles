@@ -161,7 +161,7 @@ impl Tools<'_> {
     /// `tool`, which is listed from the catalog of `main`, as the branch of the call defines
     /// it. Each branch has a catalog and a schema of its own, so a definition and its
     /// visibility on `main` say nothing about another branch.
-    fn on_called_branch(&self, tool: &StoredTool) -> Result<StoredTool, ToolError> {
+    pub(super) fn on_called_branch(&self, tool: &StoredTool) -> Result<StoredTool, ToolError> {
         let ds = self.dataset(Some(&tool.dataset.name))?;
         if Arc::ptr_eq(&ds, &tool.dataset) {
             return Ok(tool.clone());
@@ -194,13 +194,23 @@ impl Tools<'_> {
         })
     }
 
-    /// Run the stored GraphQL query of `tool` with the variables in `args`.
+    /// Run the stored GraphQL query of `tool`, as the branch of the call defines it, with
+    /// the variables in `args`.
     pub(super) fn stored_graphql(
+        &self,
+        tool: &StoredTool,
+        args: Map<String, Value>,
+    ) -> Result<Outcome, ToolError> {
+        self.resolved_graphql(&self.on_called_branch(tool)?, args)
+    }
+
+    /// Run the definition of `tool` on its own dataset. The name of the branch is not
+    /// resolved again, since another branch may have taken it in the meantime.
+    pub(super) fn resolved_graphql(
         &self,
         tool: &StoredTool,
         mut args: Map<String, Value>,
     ) -> Result<Outcome, ToolError> {
-        let tool = &self.on_called_branch(tool)?;
         let schema = tool
             .dataset
             .dataset
@@ -242,7 +252,10 @@ impl Tools<'_> {
             cfg.max_bytes as u64,
         )?;
         let timeout = self.timeout(a.timeout_seconds)?;
-        let ds = self.dataset(a.dataset.as_deref())?;
+        let ds = match stored {
+            Some(t) => t.dataset.clone(),
+            None => self.dataset(a.dataset.as_deref())?,
+        };
         let compiled = ds
             .dataset
             .graphql()
@@ -264,13 +277,7 @@ impl Tools<'_> {
         let deadline = self.call.arrived + timeout;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let opts = self
-            .query_options(
-                &ds.name,
-                Endpoint::Graphql,
-                reasoning,
-                deadline,
-                &prefix_map,
-            )
+            .dataset_query_options(&ds, Endpoint::Graphql, reasoning, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
         let Some(query) = a.query else {
             return Ok(Outcome::Text(compiled.api_sdl.clone()));

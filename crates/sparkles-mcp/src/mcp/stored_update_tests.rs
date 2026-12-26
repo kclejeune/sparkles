@@ -884,3 +884,77 @@ async fn a_stored_graphql_tool_runs_the_definition_of_its_branch() {
     assert!(out["data"]["allPerson"].get("nodes").is_none(), "{out}");
     assert!(call(json!({"min": 0, "branch": "dev"})).await.is_err());
 }
+
+/// A stored GraphQL tool runs on the branch whose definition it resolved, even when
+/// another branch takes the name of that branch before the document runs.
+#[cfg(feature = "graphql")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_graphql_tool_keeps_the_branch_it_resolved() {
+    let s = writable();
+    let main = s.state.get("t").unwrap();
+    let sdl = "extend schema @rdf(vocab: \"http://ex.org/\")\ntype Person { age: Int }\n";
+    let define = |ds: &Dataset, query: &str, persisted_only: bool| {
+        let mut config = sparkles_graphql::Config::new(sdl.to_string());
+        config.persisted_only = persisted_only;
+        ds.graphql
+            .put(config, Default::default(), &|_, _, _| true)
+            .unwrap();
+        ds.queries
+            .put(
+                "people",
+                serde_json::from_value(json!({"language": "graphql", "query": query})).unwrap(),
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
+            .unwrap();
+    };
+    let document = "{ allPerson { totalCount } }";
+    define(&main, document, false);
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    define(&dev, document, false);
+
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    let listed = s.stored_tool(&reader, "t__people").unwrap();
+    let call = call_for(reader.on_branch(Some("dev")));
+    let tools = tools::Tools {
+        server: &s,
+        call: &call,
+    };
+    let resolved = tools.on_called_branch(&listed).unwrap();
+    assert!(Arc::ptr_eq(&resolved.dataset, &dev));
+
+    // another branch takes the name, with other data and a schema that admits stored
+    // queries only
+    main.store.rename_branch("dev", "old").unwrap();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let replacement = s.state.branch_dataset(&main, "dev").unwrap();
+    assert!(!Arc::ptr_eq(&replacement, &dev));
+    load(
+        &replacement,
+        "@prefix ex: <http://ex.org/> . ex:carol a ex:Person ; ex:age 40 .",
+    );
+    define(&replacement, "{ allPerson { nodes { age } } }", true);
+
+    let count = |tool: &stored::StoredTool| {
+        let Ok(Outcome::Text(t)) = tools.resolved_graphql(tool, Default::default()) else {
+            panic!("a response")
+        };
+        let out: Value = serde_json::from_str(&t).unwrap();
+        out["data"]["allPerson"]["totalCount"].clone()
+    };
+    assert_eq!(count(&resolved), 2, "the branch that defines the document");
+    // a new call takes the document and the data of the branch that has the name now
+    let now = tools.on_called_branch(&listed).unwrap();
+    assert!(Arc::ptr_eq(&now.dataset, &replacement));
+    let Ok(Outcome::Text(t)) = tools.stored_graphql(&listed, Default::default()) else {
+        panic!("a response")
+    };
+    let out: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(
+        out["data"]["allPerson"]["nodes"].as_array().unwrap().len(),
+        3,
+        "{out}"
+    );
+}
