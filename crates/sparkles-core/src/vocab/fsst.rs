@@ -41,6 +41,57 @@ const MAX_SYMBOLS: usize = 255;
 /// 16 KiB of what it is given.
 pub const TRAIN_BYTES: usize = 256 << 10;
 
+/// The room of eight symbols, which the decoders fill at once.
+const WINDOW: usize = 64;
+
+/// The length of a symbol. The type bounds it, so the compiler knows that the `n`th symbol
+/// of a window starts at most `8 * n` bytes in and drops the bounds checks of the stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Len {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+    L5,
+    L6,
+    L7,
+    L8,
+}
+
+impl Len {
+    const ALL: [Len; 9] = [
+        Len::L0,
+        Len::L1,
+        Len::L2,
+        Len::L3,
+        Len::L4,
+        Len::L5,
+        Len::L6,
+        Len::L7,
+        Len::L8,
+    ];
+}
+
+/// The high bit of each byte of `word` that is an escape code. A byte above the first
+/// escape can be marked without being one.
+#[inline(always)]
+fn escapes(word: u64) -> u64 {
+    let x = !word;
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// Append `N` zeroes to `out` and return them, for a decoder to overwrite. The caller has
+/// checked that the capacity holds them, so that the buffer does not grow, and cuts off
+/// what it leaves unused. The zeroes are a few vector stores.
+#[inline(always)]
+fn open_window<const N: usize>(out: &mut Vec<u8>) -> &mut [u8; N] {
+    debug_assert!(out.capacity() - out.len() >= N);
+    out.extend_from_slice(&[0; N]);
+    out.last_chunk_mut().expect("the window was just appended")
+}
+
 /// One symbol table, for decoding.
 #[derive(Clone)]
 pub struct Table {
@@ -48,7 +99,7 @@ pub struct Table {
     /// code, stays empty, so that [`Table::decode_at`] can pad a short sequence with it
     syms: [[u8; 8]; MAX_SYMBOLS + 1],
     /// the length of each symbol, 1 to 8, and 0 for a code without a symbol
-    lens: [u8; MAX_SYMBOLS + 1],
+    lens: [Len; MAX_SYMBOLS + 1],
     n: u8,
 }
 
@@ -56,7 +107,7 @@ impl Default for Table {
     fn default() -> Self {
         Table {
             syms: [[0; 8]; MAX_SYMBOLS + 1],
-            lens: [0; MAX_SYMBOLS + 1],
+            lens: [Len::L0; MAX_SYMBOLS + 1],
             n: 0,
         }
     }
@@ -106,7 +157,7 @@ impl Table {
             if code == ESCAPE {
                 return Ok(codes.get(index + 1).copied());
             }
-            if self.lens[code as usize] != 0 {
+            if self.lens[code as usize] != Len::L0 {
                 return Ok(Some(self.syms[code as usize][0]));
             }
             index += 1;
@@ -120,44 +171,48 @@ impl Table {
         self.n as usize
     }
 
+    /// Store the symbol of `code` as one 8-byte word at `at` and return where it ends.
+    #[inline(always)]
+    fn put(&self, room: &mut [u8], at: usize, code: u8) -> usize {
+        room[at..at + 8].copy_from_slice(&self.syms[code as usize]);
+        at + self.lens[code as usize] as usize
+    }
+
+    /// Decode the four low codes of `word`, none of which escapes a byte, and return the
+    /// number of bytes. The escape code itself stands for no bytes here.
+    #[inline(always)]
+    fn four(&self, room: &mut [u8; WINDOW / 2], word: u64) -> usize {
+        let [a, b, c, d, ..] = word.to_le_bytes();
+        let at = self.put(room, 0, a);
+        let at = self.put(room, at, b);
+        let at = self.put(room, at, c);
+        self.put(room, at, d)
+    }
+
+    /// [`Table::four`] for all eight codes of `word`.
+    #[inline(always)]
+    fn eight(&self, room: &mut [u8; WINDOW], word: u64) -> usize {
+        // written out, since the compiler bounds `at` step by step and not over a loop
+        let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
+        let at = self.put(room, 0, a);
+        let at = self.put(room, at, b);
+        let at = self.put(room, at, c);
+        let at = self.put(room, at, d);
+        let at = self.put(room, at, e);
+        let at = self.put(room, at, f);
+        let at = self.put(room, at, g);
+        self.put(room, at, h)
+    }
+
     /// Append the bytes that `codes` stand for to `out`. Codes without a symbol add
     /// nothing, and an escape at the end adds nothing, so damaged data decodes to a wrong
     /// key and not to a panic (`sparkles check` finds it).
     #[inline]
     pub fn decode_into(&self, codes: &[u8], out: &mut Vec<u8>) {
-        // Every code adds at most 8 bytes. With that room reserved, each symbol is stored
-        // as one unaligned 8-byte word and the length then advanced by the symbol's own
-        // length, which is FSST's decoding loop and several times faster than a copy of
-        // a variable length.
-        out.reserve(codes.len() * 8);
-        let base = out.as_mut_ptr();
-        let mut len = out.len();
-        let mut i = 0;
-        while i < codes.len() {
-            let c = codes[i];
-            if c == ESCAPE {
-                if let Some(&b) = codes.get(i + 1) {
-                    // SAFETY: `len` < the capacity reserved above: at most 8 bytes were
-                    // written per code before this one, and this code has 8 reserved.
-                    unsafe { base.add(len).write(b) };
-                    len += 1;
-                }
-                i += 2;
-            } else {
-                // SAFETY: as above, `len + 8` is within the reserved capacity, and the
-                // write is unaligned.
-                unsafe {
-                    base.add(len)
-                        .cast::<[u8; 8]>()
-                        .write_unaligned(self.syms[c as usize])
-                };
-                len += self.lens[c as usize] as usize;
-                i += 1;
-            }
-        }
-        // SAFETY: the bytes up to `len` were written above (or were there before), and
-        // `len` is within the capacity.
-        unsafe { out.set_len(len) };
+        // Every code adds at most 8 bytes, and the window past them keeps the whole
+        // decode on the fast path of `decode_upto`.
+        out.reserve(codes.len().saturating_mul(8).saturating_add(WINDOW));
+        self.decode_upto(codes, usize::MAX, out);
     }
 
     /// Append what `codes` stand for without reserving more than that (see
@@ -174,62 +229,104 @@ impl Table {
     /// a decode stops at the capacity, so damaged codes cut the key short instead of
     /// writing past it.
     ///
-    /// Each symbol is written as one unaligned 8-byte store while 8 bytes of capacity
-    /// remain, as in [`Table::decode_into`], and copied by its length near the end of the
-    /// room. Decoding a prefix lets a front-coded block skip the bytes of a key that no
-    /// later key takes, which is most of each key but the one asked for.
+    /// Eight codes are decoded at once into a zeroed window of 64 bytes, each symbol as one
+    /// 8-byte store with the position then advanced by the symbol's own length, which is
+    /// FSST's decoding loop. An escape ends such a run early. Where less than a window of
+    /// room is left, the run is decoded on the stack and copied, and the last codes
+    /// around an escape are decoded one by one. Decoding a prefix lets a front-coded block
+    /// skip the bytes of a key that no later key takes, which is most of each key but the
+    /// one asked for.
     #[inline]
     pub fn decode_upto(&self, codes: &[u8], max: usize, out: &mut Vec<u8>) {
         let cap = out.capacity();
         let limit = out.len().saturating_add(max).min(cap);
-        let base = out.as_mut_ptr();
-        let mut len = out.len();
-        let mut i = 0;
-        while i < codes.len() && len < limit {
-            let c = codes[i];
-            if c == ESCAPE {
-                if let Some(&b) = codes.get(i + 1) {
-                    // SAFETY: `len` < `limit` <= the capacity.
-                    unsafe { base.add(len).write(b) };
-                    len += 1;
-                }
-                i += 2;
+        let mut rest = codes;
+        while let Some((chunk, after)) = rest.split_first_chunk::<8>()
+            && out.len() < limit
+            && cap - out.len() >= WINDOW
+        {
+            let word = u64::from_le_bytes(*chunk);
+            let begin = out.len();
+            let room = open_window(out);
+            let escape = escapes(word);
+            let end = if escape == 0 {
+                rest = after;
+                self.eight(room, word)
             } else {
-                let l = self.lens[c as usize] as usize;
-                if len + 8 <= cap {
-                    // SAFETY: 8 bytes from `len` are within the capacity, and the write
-                    // is unaligned.
-                    unsafe {
-                        base.add(len)
-                            .cast::<[u8; 8]>()
-                            .write_unaligned(self.syms[c as usize])
-                    };
+                // the codes before the escape, padded with the empty escape symbol, which
+                // leaves at least 8 bytes of the window for the escaped byte
+                let bits = escape.trailing_zeros() & !7;
+                let end = self.eight(room, word | u64::MAX << bits);
+                rest = &rest[bits as usize / 8 + 1..];
+                if let Some((&byte, after)) = rest.split_first() {
+                    rest = after;
+                    if let Some(slot) = room.get_mut(end) {
+                        *slot = byte;
+                    }
+                    end + 1
                 } else {
-                    let n = l.min(cap - len);
-                    // SAFETY: `n` bytes from `len` are within the capacity, and the
-                    // symbol holds at least `n` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.syms[c as usize].as_ptr(),
-                            base.add(len),
-                            n,
-                        )
-                    };
+                    end
                 }
-                len += l;
-                i += 1;
+            };
+            out.truncate(begin + end);
+        }
+        while !rest.is_empty() && out.len() < limit {
+            // the next codes, padded with escapes
+            let n = rest.len().min(8);
+            let word = if let Some(chunk) = rest.first_chunk::<8>() {
+                u64::from_le_bytes(*chunk)
+            } else if let Some(last) = codes.last_chunk::<8>() {
+                let read = 8 * (8 - n);
+                u64::from_le_bytes(*last) >> read | !(u64::MAX >> read)
+            } else {
+                break;
+            };
+            if escapes(word & u64::MAX >> (64 - 8 * n)) != 0 {
+                break;
+            }
+            let begin = out.len();
+            if cap - begin >= WINDOW {
+                let end = self.eight(open_window(out), word);
+                out.truncate(begin + end);
+            } else {
+                let mut room = [0; WINDOW];
+                let end = self.eight(&mut room, word);
+                out.extend_from_slice(&room[..end.min(limit - begin)]);
+            }
+            rest = &rest[n..];
+        }
+        while let Some((&code, after)) = rest.split_first()
+            && out.len() < limit
+        {
+            rest = after;
+            if code == ESCAPE {
+                if let Some((&byte, after)) = rest.split_first() {
+                    rest = after;
+                    out.push(byte);
+                }
+                continue;
+            }
+            let (sym, len) = (&self.syms[code as usize], self.lens[code as usize] as usize);
+            let begin = out.len();
+            if cap - begin >= sym.len() {
+                out.extend_from_slice(sym);
+                out.truncate(begin + len);
+            } else {
+                out.extend_from_slice(&sym[..len.min(cap - begin)]);
             }
         }
-        // SAFETY: the bytes up to `limit` were written above (or were there before), and
-        // `limit` is within the capacity. A symbol that crossed `limit` is cut there.
-        unsafe { out.set_len(len.min(limit)) };
+        // a symbol that crossed `limit` is cut there
+        out.truncate(limit);
     }
 
     /// [`Table::decode_upto`] after reserving the room, for decodes that do not account
     /// for their buffer.
     #[inline]
     pub fn decode_prefix_into(&self, codes: &[u8], max: usize, out: &mut Vec<u8>) {
-        out.reserve(max.min(codes.len() * 8).saturating_add(8));
+        out.reserve(
+            max.min(codes.len().saturating_mul(8))
+                .saturating_add(WINDOW),
+        );
         self.decode_upto(codes, max, out);
     }
 
@@ -258,34 +355,25 @@ impl Table {
             && let Some(word) = data.get(start..start + 8)
         {
             if grow {
-                out.reserve(64);
+                out.reserve(WINDOW);
             }
-            if out.capacity() - out.len() >= 64 {
+            if out.capacity() - out.len() >= WINDOW {
                 let w = u64::from_le_bytes(word.try_into().unwrap());
                 let valid = if len == 8 {
                     u64::MAX
                 } else {
                     (1u64 << (8 * len)) - 1
                 };
-                // a zero byte of `x` within the sequence is an escape there
-                let x = !w | !valid;
-                if x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0 {
+                if escapes(w & valid) == 0 {
                     let codes = w | !valid;
                     let begin = out.len();
-                    let base = out.as_mut_ptr();
-                    let mut at = begin;
-                    let steps = if len <= 4 { 4 } else { 8 };
-                    for k in 0..steps {
-                        let c = (codes >> (8 * k)) as u8 as usize;
-                        // SAFETY: each step writes 8 bytes and advances by at most 8,
-                        // so every write stays within the 64 bytes of room checked
-                        // above, and the write is unaligned.
-                        unsafe { base.add(at).cast::<[u8; 8]>().write_unaligned(self.syms[c]) };
-                        at += self.lens[c] as usize;
-                    }
-                    // SAFETY: the bytes up to `at` were written above, within the
-                    // capacity; a prefix keeps the first `max` of them.
-                    unsafe { out.set_len(at.min(begin.saturating_add(max))) };
+                    let end = if len <= 4 {
+                        self.four(open_window(out), codes)
+                    } else {
+                        self.eight(open_window(out), codes)
+                    };
+                    // a prefix keeps the first `max` bytes
+                    out.truncate(begin + end.min(max));
                     return;
                 }
             }
@@ -546,11 +634,11 @@ impl Table {
             ..Table::default()
         };
         for (i, (&s, &l)) in syms.iter().zip(lens).enumerate() {
-            if !(1..=8).contains(&l) {
-                return Err(bad("symbol length"));
-            }
+            t.lens[i] = match Len::ALL.get(usize::from(l)) {
+                Some(&len) if len != Len::L0 => len,
+                _ => return Err(bad("symbol length")),
+            };
             t.syms[i] = s.to_le_bytes();
-            t.lens[i] = l;
         }
         Ok(t)
     }
@@ -560,7 +648,7 @@ impl Table {
         for s in &self.syms[..self.n as usize] {
             out.extend_from_slice(s);
         }
-        out.extend_from_slice(&self.lens[..self.n as usize]);
+        out.extend(self.lens[..self.n as usize].iter().map(|&l| l as u8));
     }
 
     fn read(buf: &[u8], pos: &mut usize) -> Result<Table> {
@@ -889,6 +977,96 @@ mod tests {
                 crate::test_alloc::record_alloc_stats(|| t.cmp_with_lcp(&damaged, probe));
             assert_eq!(got, (decoded.as_slice().cmp(probe), lcp(&decoded, probe)));
             assert_eq!(stats.total_alloc, 0);
+        }
+    }
+
+    /// What `codes` decode to, one byte at a time.
+    fn reference(t: &Table, codes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut codes = codes.iter();
+        while let Some(&c) = codes.next() {
+            if c == ESCAPE {
+                out.extend(codes.next());
+            } else {
+                out.extend(&t.syms[c as usize][..t.lens[c as usize] as usize]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn damaged_codes_and_short_room_decode_as_the_reference() {
+        // symbols of every length, and codes from 16 on without a symbol
+        let syms: Vec<u64> = (0..16u64)
+            .map(|i| 0x0807_0605_0403_0201 + i * 0x1010_1010_1010_1010)
+            .collect();
+        let lens: Vec<u8> = (0..16).map(|i| i % 8 + 1).collect();
+        let t = Table::from_parts(&syms, &lens).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..4000usize {
+            let len = if round % 2 == 0 {
+                round % 10
+            } else {
+                round % 90
+            };
+            let codes: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    match x % 8 {
+                        0 => ESCAPE,
+                        1 => (x >> 8) as u8,
+                        // the longest symbols, which fill a window exactly
+                        2 | 3 => 7,
+                        _ => (x >> 8) as u8 % 16,
+                    }
+                })
+                .collect();
+            // an escape ends every seventh sequence
+            let codes = if round % 7 == 0 {
+                [&codes[..], &[ESCAPE]].concat()
+            } else {
+                codes
+            };
+            let whole = reference(&t, &codes);
+            let len = whole.len();
+            let mut out = b"pre".to_vec();
+            t.decode_into(&codes, &mut out);
+            assert_eq!(&out[..3], b"pre");
+            assert_eq!(&out[3..], whole);
+            for max in [0, 1, 7, 8, 9, 63, 64, 65, len / 2, len, usize::MAX] {
+                let want = &whole[..len.min(max)];
+                let mut out = b"pre".to_vec();
+                t.decode_prefix_into(&codes, max, &mut out);
+                assert_eq!(&out[3..], want, "{codes:?} max {max}");
+                // the capacity cuts the key short and never grows
+                for room in [0, 1, 7, 8, 63, 64, 65, len / 2, len, len + 7, len + 64] {
+                    let mut out = Vec::with_capacity(3 + room);
+                    out.extend_from_slice(b"pre");
+                    let cap = out.capacity();
+                    t.decode_upto(&codes, max, &mut out);
+                    assert_eq!(out.capacity(), cap);
+                    assert_eq!(&out[..3], b"pre");
+                    assert_eq!(&out[3..], &want[..want.len().min(cap - 3)]);
+                    // with and without the bytes that the fixed steps read
+                    for tail in [&[][..], &[7; 8][..], &[ESCAPE; 8][..]] {
+                        let data = [b"xy", &codes[..], tail].concat();
+                        for grow in [false, true] {
+                            let mut out = Vec::with_capacity(3 + room);
+                            out.extend_from_slice(b"pre");
+                            t.decode_at(&data, 2, codes.len(), max, &mut out, grow);
+                            let kept = if grow {
+                                want.len()
+                            } else {
+                                want.len().min(cap - 3)
+                            };
+                            assert_eq!(&out[..3], b"pre");
+                            assert_eq!(&out[3..], &want[..kept]);
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -47,6 +47,13 @@
 - Added `--hsts-max-age SECS`, which sends `Strict-Transport-Security` on every response of
   the HTTPS listener. It is off by default.
 
+### Column and vocabulary decoding without unsafe code
+
+- The decoders of FSST-coded vocabulary suffixes and of the experimental BP128 columns are
+  now safe Rust. The stored formats and the decoded results are unchanged, and codes that
+  are damaged or cut short still decode to a shorter or wrong key that `sparkles check`
+  finds.
+
 ### Connection limits
 
 - `sparkles serve` now limits its connections before any request is read. It keeps at most
