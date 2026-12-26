@@ -75,7 +75,8 @@ impl Probe {
         control.progress = Progress::new(move |fraction, message| {
             forward.report(fraction, message);
             let at_boundary = if mode == "batch2" {
-                message.starts_with("writing batch 2 of ")
+                // the count is of finished batches, so this is the start of the second
+                message.starts_with("writing batches · 1 of ")
             } else {
                 message == "done"
             };

@@ -282,7 +282,12 @@ mod tests {
     fn cancellation_after_first_batch_keeps_only_committed_rows() {
         let ds = dataset();
         let error = ds
-            .algorithm_run_write(write(), opts(), None, cancelling_on("writing batch 2 of "))
+            .algorithm_run_write(
+                write(),
+                opts(),
+                None,
+                cancelling_on("writing batches · 1 of "),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert!(output_count(&ds).starts_with("\"2\""));
