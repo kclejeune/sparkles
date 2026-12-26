@@ -586,11 +586,11 @@
   them at once instead of one page fault at a time.
 - In a store whose quads all lie in one graph, the block cache fills the graph column
   instead of reading it.
-- `sparkles serve` checks the planner statistics on a background thread as it starts, and
+- `sparkles serve` checks the planner statistics on a background thread once it is ready, and
   a compaction checks the ones it writes, so the first join query no longer waits while
   `stats.bin` is read and hashed.
-- On atlas, cold outlink queries over 41.5M triples took 24% to 56% less time after these
-  three changes. The effect on resident memory and on Intel hosts is not measured yet.
+- On atlas, cold outlink queries over 41.5M triples took 31% to 56% less time after these
+  three changes when they arrived a second after the server was ready. The effect on resident memory and on Intel hosts is not measured yet.
 
 ### Query extensions
 

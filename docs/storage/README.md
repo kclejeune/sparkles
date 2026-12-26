@@ -156,7 +156,7 @@ configured via `--max-dataset-mb`, `sparkles quota`, or
 For [cold reads](../specs/X07-cold-sparse-reads.md), Sparkles batches vocabulary
 prefetches, grows read-ahead from 1 MiB to 4 MiB, and decodes join columns in parallel.
 The hints apply to `flat` and `partitioned` stores alike. `sparkles serve` checks the
-checksum of the planner statistics in the background as it starts, and an embedded
+checksum of the planner statistics in the background once it is ready, and an embedded
 dataset checks them in its first query that plans a join.
 [Point lookups](../internals/OPTIMIZATIONS.md#cold-reads) decode 2,048-row frames; wider
 joins decode full blocks.

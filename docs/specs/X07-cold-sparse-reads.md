@@ -1311,23 +1311,30 @@ of a `flat` permutation or vocabulary, which a partitioned one does not have, so
 probe and term waited for its own page fault. The hints now resolve the range or
 vocabulary partition that holds the block. The read-ahead of a pass counts offsets over
 the files laid end to end, so its window and its bridged gaps of at most 64 KiB keep their
-bounds, and no request crosses a file. A range in the cold tier is never fetched for a
-hint. When the first and last keys of `gspo` agree on the graph, the block cache also fills
-the graph column instead of reading it, so a probe reads one frame less. A damaged graph
-frame in such a store fails `sparkles check` and no longer fails a query.
+bounds, and no request crosses a file. A hint takes a mapping that a reader holds or maps
+the generation's own file, under the lock that a transfer to the cold tier takes to remove
+that file. It never waits, downloads a range or verifies a copied file, which are left to the
+reader. Scattered hints of a sorted pass over a vocabulary list their blocks on the stack in
+batches of 512, since the key buffer of the pass can use up the caller's memory charge.
+
+When a generation holds one graph, the block cache fills the graph column instead of reading
+it, so a probe reads one frame less. The quads per graph of the statistics must name one graph
+with every quad, and the first and last keys of `gspo` must agree with it, since opening a
+`flat` store does not verify its fences. A damaged graph frame in such a store fails `sparkles
+check` and no longer fails a query.
 
 The first query that planned a join also read and hashed the whole of `stats.bin`, 13 MB
 in this store, since Reader 17 moved the characteristic sets out of `stats.json`. That
-took about 16 of the 20 ms of planning, of which the hash alone is 7 ms. `serve` now starts
-this check on a background thread before it reports ready, and a compaction checks the
-file it publishes before the switch. A query that arrives during the check waits for it, as
-it did before. The rule against reads before readiness covers quads and terms, which stay
-cold. The planner's sets were read at every open while `stats.json` held them. The cost is
-the file's pages in the resident set, which the kernel can reclaim, and each
-family keeps at most 32,768 sets. The embedded library still checks on first
-use.
+took about 16 of the 20 ms of planning, of which the hash alone is 7 ms. `serve` now runs
+this check on a background thread once it is ready, and a compaction checks the file it
+publishes before the switch. Nothing is read before readiness. A query that arrives during
+the check waits for it, as it did before, so a join sent right at readiness still pays for
+most of it. A drain ends the check within 256 KiB of hashing, and the shutdown waits for the
+thread. The cost is the file's pages in the resident set, which the kernel can reclaim, and
+each family keeps at most 32,768 sets. The embedded library still checks on first use.
 
-The base is `e50990dc8`. Both slim release builds ran in interleaved rounds of fresh
+The base is `e50990dc8`. The new build started the check before readiness, so its rows at
+readiness are not measurements of the current code, which starts it after. Both slim release builds ran in interleaved rounds of fresh
 servers on evicted files, with equal answers. Other builds ran on the host, with a load
 average of 4.5 to 6, so the ranges are wide.
 
