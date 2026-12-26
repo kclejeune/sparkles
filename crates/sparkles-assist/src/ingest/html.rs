@@ -26,6 +26,8 @@ pub enum Stop {
 const CHECK_EVERY: usize = 1 << 16;
 /// What a token costs besides its bytes.
 const TOKEN_COST: usize = 64;
+/// How many bytes a scan by character reads between two charges for them.
+const SCAN: usize = 1 << 12;
 
 /// The limits of one conversion.
 struct Work<'a> {
@@ -37,17 +39,54 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Account for one step that reads or writes `bytes`. The throttle is in here, so
-    /// loops call this for every token, row or block.
+    /// Account for one step that handles a token, row or block and writes `bytes`. The
+    /// throttle is in [`spend`](Self::spend), so loops call this every time.
     fn step(&mut self, bytes: usize) -> Result<(), Stop> {
-        match self.left.checked_sub(bytes.saturating_add(TOKEN_COST)) {
-            Some(left) => self.left = left,
-            None => {
-                self.left = CHECK_EVERY;
-                (self.check)()?;
+        self.spend(bytes.saturating_add(TOKEN_COST))
+    }
+
+    /// Account for `bytes` read or written, and check once they add up to [`CHECK_EVERY`].
+    fn spend(&mut self, bytes: usize) -> Result<(), Stop> {
+        if bytes < self.left {
+            self.left -= bytes;
+            return Ok(());
+        }
+        self.left = CHECK_EVERY;
+        (self.check)()
+    }
+
+    /// `s.find(needle)`, in parts, so that a long search checks as it goes.
+    fn find(&mut self, s: &str, needle: &str) -> Result<Option<usize>, Stop> {
+        let mut at = 0;
+        while at < s.len() {
+            let end = ceil_char(s, at + CHECK_EVERY);
+            // a match that starts in this part can end in the next
+            let to = ceil_char(s, end + needle.len() - 1);
+            if let Some(n) = s[at..to].find(needle) {
+                self.spend(n + needle.len())?;
+                return Ok(Some(at + n));
+            }
+            self.spend(end - at)?;
+            at = end;
+        }
+        Ok(None)
+    }
+
+    /// The length of the longest prefix of `s` whose characters all pass `keep`.
+    fn run(&mut self, s: &str, mut keep: impl FnMut(char) -> bool) -> Result<usize, Stop> {
+        let mut read = 0;
+        for (i, c) in s.char_indices() {
+            if i - read >= SCAN {
+                self.spend(i - read)?;
+                read = i;
+            }
+            if !keep(c) {
+                self.spend(i - read)?;
+                return Ok(i);
             }
         }
-        Ok(())
+        self.spend(s.len() - read)?;
+        Ok(s.len())
     }
 
     /// Refuse Markdown of `bytes` in all, before it is written.
@@ -57,6 +96,14 @@ impl Work<'_> {
         }
         Ok(())
     }
+}
+
+/// `at`, or the end of the character it falls inside, or the end of `s`.
+fn ceil_char(s: &str, mut at: usize) -> usize {
+    while at < s.len() && !s.is_char_boundary(at) {
+        at += 1;
+    }
+    at.min(s.len())
 }
 
 /// Elements whose content is never text.
@@ -103,13 +150,12 @@ enum Token {
 }
 
 impl Token {
-    /// The work of reading this token again, for [`Work::step`]: the bytes of a text, and
-    /// for a tag its attributes, which [`hidden`] looks through.
+    /// The work of looking at this token, for [`Work::step`]: that of a tag's attributes,
+    /// which [`hidden`] looks through. The text of a token is charged where it is read.
     fn cost(&self) -> usize {
         match self {
-            Token::Text(s) => s.len(),
             Token::Open { attrs, .. } => attrs.len().saturating_mul(TOKEN_COST),
-            Token::Close(_) => 0,
+            Token::Close(_) | Token::Text(_) => 0,
         }
     }
 }
@@ -121,48 +167,40 @@ fn tokens(html: &str, work: &mut Work) -> Result<Vec<Token>, Stop> {
     let mut out = Vec::new();
     let b = html.as_bytes();
     let mut i = 0;
-    let mut read = 0;
     let mut text = String::new();
-    let flush = |text: &mut String, out: &mut Vec<Token>| {
-        if !text.is_empty() {
-            out.push(Token::Text(decode(text)));
-            text.clear();
-        }
-    };
     while i < b.len() {
-        work.step(i - read)?;
-        read = i;
+        work.step(0)?;
         if b[i] != b'<' {
-            let next = html[i..].find('<').map_or(b.len(), |n| i + n);
+            let next = work.find(&html[i..], "<")?.map_or(b.len(), |n| i + n);
             text.push_str(&html[i..next]);
             i = next;
             continue;
         }
         let rest = &html[i..];
         if rest.starts_with("<!--") {
-            flush(&mut text, &mut out);
-            i += rest.find("-->").map_or(rest.len(), |n| n + 3);
+            flush(&mut text, &mut out, work)?;
+            i += work.find(rest, "-->")?.map_or(rest.len(), |n| n + 3);
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
-            flush(&mut text, &mut out);
-            i += rest.find('>').map_or(rest.len(), |n| n + 1);
+            flush(&mut text, &mut out, work)?;
+            i += work.find(rest, ">")?.map_or(rest.len(), |n| n + 1);
             continue;
         }
         let close = rest.starts_with("</");
         let start = if close { 2 } else { 1 };
-        let name_len = rest[start..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
-            .unwrap_or(rest.len() - start);
+        let name_len = work.run(&rest[start..], |c| {
+            c.is_ascii_alphanumeric() || c == '-' || c == ':'
+        })?;
         if name_len == 0 || !rest.as_bytes()[start].is_ascii_alphabetic() {
             // a lone `<` is text
             text.push('<');
             i += 1;
             continue;
         }
-        flush(&mut text, &mut out);
+        flush(&mut text, &mut out, work)?;
         let name = rest[start..start + name_len].to_ascii_lowercase();
-        let Some(end) = tag_end(&rest[start + name_len..]) else {
+        let Some(end) = tag_end(&rest[start + name_len..], work)? else {
             break;
         };
         let inner = &rest[start + name_len..start + name_len + end];
@@ -174,121 +212,119 @@ fn tokens(html: &str, work: &mut Work) -> Result<Vec<Token>, Stop> {
         let closed = inner.trim_end().ends_with('/');
         out.push(Token::Open {
             name: name.clone(),
-            attrs: attributes(inner.trim_end().trim_end_matches('/')),
+            attrs: attributes(inner.trim_end().trim_end_matches('/'), work)?,
             closed,
         });
         // raw text elements end at their own end tag only
         if matches!(name.as_str(), "script" | "style" | "textarea" | "title") && !closed {
-            let n = raw_text_len(&html[i..], &name);
+            let n = raw_text_len(&html[i..], &name, work)?;
             let raw = &html[i..i + n];
             if !raw.is_empty() {
                 out.push(Token::Text(if name == "title" || name == "textarea" {
-                    decode(raw)
+                    decode(raw, work)?
                 } else {
                     raw.to_string()
                 }));
             }
             i += n;
             if i < b.len() {
-                i += html[i..].find('>').map_or(html.len() - i, |n| n + 1);
+                i += work
+                    .find(&html[i..], ">")?
+                    .map_or(html.len() - i, |n| n + 1);
             }
             out.push(Token::Close(name));
         }
     }
-    flush(&mut text, &mut out);
+    flush(&mut text, &mut out, work)?;
     Ok(out)
+}
+
+/// Move the text read so far, if any, to a token of its own.
+fn flush(text: &mut String, out: &mut Vec<Token>, work: &mut Work) -> Result<(), Stop> {
+    if !text.is_empty() {
+        out.push(Token::Text(decode(text, work)?));
+        text.clear();
+    }
+    Ok(())
 }
 
 /// The length of the raw text that `s` starts with, up to the end tag of `name` in any
 /// case, or all of `s` without one.
-fn raw_text_len(s: &str, name: &str) -> usize {
-    s.match_indices("</")
-        .map(|(at, _)| at)
-        .find(|at| {
-            s.as_bytes()[at + 2..]
-                .get(..name.len())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
-        })
-        .unwrap_or(s.len())
+fn raw_text_len(s: &str, name: &str, work: &mut Work) -> Result<usize, Stop> {
+    let mut at = 0;
+    while let Some(n) = work.find(&s[at..], "</")? {
+        at += n;
+        if s.as_bytes()[at + 2..]
+            .get(..name.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+        {
+            return Ok(at);
+        }
+        at += 2;
+    }
+    Ok(s.len())
 }
 
 /// The position of the `>` that ends a tag, skipping quoted attribute values.
-fn tag_end(s: &str) -> Option<usize> {
+fn tag_end(s: &str, work: &mut Work) -> Result<Option<usize>, Stop> {
     let mut quote: Option<char> = None;
-    for (i, c) in s.char_indices() {
+    let end = work.run(s, |c| {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return Some(i),
+            (None, '>') => return false,
             _ => {}
         }
-    }
-    None
+        true
+    })?;
+    Ok((end < s.len()).then_some(end))
 }
 
-fn attributes(s: &str) -> Vec<(String, String)> {
+fn attributes(s: &str, work: &mut Work) -> Result<Vec<(String, String)>, Stop> {
     let mut out = Vec::new();
-    let c: Vec<char> = s.chars().collect();
     let mut i = 0;
-    while i < c.len() {
-        while i < c.len() && c[i].is_whitespace() {
-            i += 1;
-        }
+    while i < s.len() {
+        work.step(0)?;
+        i += work.run(&s[i..], char::is_whitespace)?;
         let a = i;
-        while i < c.len() && !c[i].is_whitespace() && c[i] != '=' {
-            i += 1;
-        }
+        i += work.run(&s[i..], |c| !c.is_whitespace() && c != '=')?;
         if a == i {
+            // a `=` without a name, or the end
             i += 1;
             continue;
         }
-        let name: String = c[a..i].iter().collect::<String>().to_ascii_lowercase();
-        while i < c.len() && c[i].is_whitespace() {
+        let name = s[a..i].to_ascii_lowercase();
+        i += work.run(&s[i..], char::is_whitespace)?;
+        let mut value = "";
+        if s[i..].starts_with('=') {
             i += 1;
-        }
-        let mut value = String::new();
-        if i < c.len() && c[i] == '=' {
-            i += 1;
-            while i < c.len() && c[i].is_whitespace() {
+            i += work.run(&s[i..], char::is_whitespace)?;
+            if let Some(q @ ('"' | '\'')) = s[i..].chars().next() {
                 i += 1;
-            }
-            if i < c.len() && (c[i] == '"' || c[i] == '\'') {
-                let q = c[i];
-                i += 1;
-                let v = i;
-                while i < c.len() && c[i] != q {
-                    i += 1;
-                }
-                value = c[v..i].iter().collect();
-                i += 1;
+                let n = work.run(&s[i..], |c| c != q)?;
+                value = &s[i..i + n];
+                i += n + 1;
             } else {
-                let v = i;
-                while i < c.len() && !c[i].is_whitespace() {
-                    i += 1;
-                }
-                value = c[v..i].iter().collect();
+                let n = work.run(&s[i..], |c| !c.is_whitespace())?;
+                value = &s[i..i + n];
+                i += n;
             }
         }
-        out.push((name, decode(&value)));
+        out.push((name, decode(value, work)?));
     }
-    out
+    Ok(out)
 }
 
 /// Decode character references: the numeric ones and the named ones that occur in
 /// ordinary prose. An unknown name stays as written.
-pub fn decode(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
+fn decode(s: &str, work: &mut Work) -> Result<String, Stop> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find('&') {
+    while let Some(i) = work.find(rest, "&")? {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let end = rest[1..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
-            .map_or(rest.len(), |n| n + 1);
+        let end = 1 + work.run(&rest[1..], |c| c.is_ascii_alphanumeric() || c == '#')?;
         let name = &rest[1..end];
         let semi = rest[end..].starts_with(';');
         let ch = if let Some(num) = name.strip_prefix('#') {
@@ -312,7 +348,7 @@ pub fn decode(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 fn named(n: &str) -> Option<char> {
@@ -401,16 +437,15 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn text(&mut self, t: &str) {
+    fn text(&mut self, t: &str) -> Result<(), Stop> {
         if let Some(c) = &mut self.cell {
-            push_inline(c, t);
-            return;
+            return push_inline(c, t, &mut self.work);
         }
         if self.pre > 0 {
             self.line.push_str(t);
-            return;
+            return self.work.spend(t.len());
         }
-        push_inline(&mut self.line, t);
+        push_inline(&mut self.line, t, &mut self.work)
     }
 
     /// Write the current block, if any, with the quote's prefix.
@@ -442,7 +477,6 @@ impl Writer<'_> {
             size = size.saturating_add((lines - 1).saturating_mul(2 * self.lists.len()));
         }
         self.work.fits(self.out.len().saturating_add(size))?;
-        self.work.step(size)?;
         let prefix = "> ".repeat(self.quote);
         let indent = "  ".repeat(self.lists.len().saturating_sub(1));
         if in_list {
@@ -457,6 +491,7 @@ impl Writer<'_> {
             }
         }
         for (i, l) in text.lines().enumerate() {
+            self.work.step(prefix.len() + indent.len() + l.len())?;
             if i > 0 {
                 self.out.push('\n');
             }
@@ -490,8 +525,8 @@ impl Writer<'_> {
 }
 
 /// Append inline text, collapsing whitespace as HTML does.
-fn push_inline(s: &mut String, t: &str) {
-    for c in t.chars() {
+fn push_inline(s: &mut String, t: &str, work: &mut Work) -> Result<(), Stop> {
+    work.run(t, |c| {
         if c.is_whitespace() && c != '\u{a0}' {
             if !s.is_empty() && !s.ends_with(' ') && !s.ends_with('\n') {
                 s.push(' ');
@@ -499,7 +534,25 @@ fn push_inline(s: &mut String, t: &str) {
         } else {
             s.push(c);
         }
+        true
+    })?;
+    Ok(())
+}
+
+/// The words of `s`, separated by single spaces.
+fn words(s: &str, work: &mut Work) -> Result<String, Stop> {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        i += work.run(&s[i..], char::is_whitespace)?;
+        let n = work.run(&s[i..], |c| !c.is_whitespace())?;
+        if n > 0 && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&s[i..i + n]);
+        i += n;
     }
+    Ok(out)
 }
 
 /// For each token that opens an element, the index of its end tag, or the number of tokens
@@ -552,12 +605,12 @@ fn dropped(t: &Token) -> bool {
 fn title(toks: &[Token], work: &mut Work) -> Result<Option<String>, Stop> {
     let mut in_title = false;
     for t in toks {
-        work.step(if in_title { t.cost() } else { 0 })?;
+        work.step(0)?;
         match t {
             Token::Open { name, .. } if name == "title" => in_title = true,
             Token::Close(name) if name == "title" => in_title = false,
             Token::Text(s) if in_title => {
-                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                let s = words(s, work)?;
                 if !s.is_empty() {
                     return Ok(Some(s));
                 }
@@ -579,10 +632,7 @@ fn title(toks: &[Token], work: &mut Work) -> Result<Option<String>, Stop> {
 fn content(toks: &[Token], ends: &[usize], work: &mut Work) -> Result<(usize, usize), Stop> {
     let mut i = 0;
     while i < toks.len() {
-        work.step(match &toks[i] {
-            Token::Text(_) => 0,
-            t => t.cost(),
-        })?;
+        work.step(toks[i].cost())?;
         if let Token::Open {
             name,
             attrs,
@@ -605,8 +655,8 @@ fn content(toks: &[Token], ends: &[usize], work: &mut Work) -> Result<(usize, us
 }
 
 /// Convert a page to Markdown of at most `max` bytes. `check` says when to stop, because
-/// of a deadline or a cancel. It is called at the start and then after every
-/// [`CHECK_EVERY`] bytes of work.
+/// of a deadline or a cancel. It is called at the start, then after every [`CHECK_EVERY`]
+/// bytes of work, also inside a long token, and at the end.
 pub fn to_markdown(
     html: &str,
     max: usize,
@@ -622,7 +672,9 @@ pub fn to_markdown(
     let ends = end_tags(&toks, &mut work)?;
     let title = title(&toks, &mut work)?;
     let range = content(&toks, &ends, &mut work)?;
-    render(&toks, &ends, range, title, work)
+    let page = render(&toks, &ends, range, title, work)?;
+    check()?;
+    Ok(page)
 }
 
 /// The Markdown of the tokens in `range`.
@@ -654,7 +706,7 @@ fn render(
         }
         i += 1;
         match t {
-            Token::Text(s) => w.text(s),
+            Token::Text(s) => w.text(s)?,
             Token::Open { name, attrs, .. } => {
                 let n = name.as_str();
                 match n {
@@ -680,9 +732,9 @@ fn render(
                         w.pre += 1;
                         w.line = "```\n".into();
                     }
-                    "code" if w.pre == 0 => w.text("`"),
-                    "strong" | "b" => w.text("**"),
-                    "em" | "i" => w.text("*"),
+                    "code" if w.pre == 0 => w.text("`")?,
+                    "strong" | "b" => w.text("**")?,
+                    "em" | "i" => w.text("*")?,
                     "blockquote" => {
                         w.end_block()?;
                         w.quote += 1;
@@ -727,7 +779,7 @@ fn render(
                         if let Some((_, alt)) = attrs.iter().find(|(k, _)| k == "alt")
                             && !alt.trim().is_empty()
                         {
-                            w.text(&format!("[{}]", alt.trim()));
+                            w.text(&format!("[{}]", alt.trim()))?;
                         }
                     }
                     _ if BLOCK.contains(&n) => w.end_block()?,
@@ -746,9 +798,9 @@ fn render(
                     w.end_block()?;
                     w.pre -= 1;
                 }
-                "code" if w.pre == 0 => w.text("`"),
-                "strong" | "b" => w.text("**"),
-                "em" | "i" => w.text("*"),
+                "code" if w.pre == 0 => w.text("`")?,
+                "strong" | "b" => w.text("**")?,
+                "em" | "i" => w.text("*")?,
                 "blockquote" => {
                     w.end_block()?;
                     w.quote = w.quote.saturating_sub(1);
@@ -920,11 +972,11 @@ mod tests {
                 }
                 sum += checks;
             }
-            // a whole conversion runs all of them, with one more check at its start; the
-            // work left over from a stage carries into the next
+            // a whole conversion runs all of them, with one more check at its start and
+            // one at its end; the work left over from a stage carries into the next
             let (done, checks) = counted(&page, usize::MAX, 0);
             assert_eq!(done.unwrap().markdown.len(), markdown);
-            assert!(checks > sum && checks <= sum + 5, "{checks} checks, {sum}");
+            assert!(checks > sum && checks <= sum + 6, "{checks} checks, {sum}");
             for stop_at in [1, 2, checks] {
                 let stopped = counted(&page, usize::MAX, stop_at);
                 assert_eq!(stopped, (Err(Stop::Cancelled), stop_at));
@@ -942,6 +994,86 @@ mod tests {
         let text = format!("<title>{}</title>", "x".repeat(CHECK_EVERY));
         let toks = stage(0, |mut w| tokens(&text, &mut w)).0.unwrap();
         assert_eq!(stage(0, |mut w| title(&toks, &mut w)).1, 1);
+    }
+
+    /// A long token stops at any check while it is read, whatever it is, also as the last
+    /// one of the page.
+    #[test]
+    fn a_cancel_stops_inside_a_long_token() {
+        let parts = 4;
+        let long = "x".repeat(parts * CHECK_EVERY);
+        for html in [
+            format!("<p>a</p><!--{long}-->"),
+            format!("<p>a</p><!--{long}"),
+            format!("<p>a</p><!doctype {long}>"),
+            format!("<p>a</p><script>{long}</script>"),
+            format!("<p>a</p><style>{long}"),
+            format!("<p>a</p>{long}"),
+            format!("<p>a</p><{long}>"),
+            format!("<p>a</p><p title=\"{long}\">"),
+            format!("<p>a</p><p title={long}>"),
+            format!("<p>a</p><p {long}>"),
+            format!("<p>a</p><p{}>", " ".repeat(long.len())),
+            format!("<p>a</p><p>{}", "&amp;".repeat(long.len() / 5)),
+            format!("<p>a</p><p>&{long};"),
+            format!("<title>{long}</title>"),
+        ] {
+            let label = &html[..20];
+            let (_, read) = stage(0, |mut w| tokens(&html, &mut w));
+            assert!(read >= parts - 1, "{label}: {read} checks");
+            for stop_at in 1..=read {
+                let (stopped, calls) = stage(stop_at, |mut w| tokens(&html, &mut w));
+                assert_eq!((stopped, calls), (Err(Stop::Cancelled), stop_at), "{label}");
+            }
+            // the check at the start is the first, and one inside the token the second
+            let (_, all) = counted(&html, usize::MAX, 0);
+            assert!(all >= 2 + read, "{label}: {all} checks");
+            for stop_at in [2, all] {
+                let (page, calls) = counted(&html, usize::MAX, stop_at);
+                assert_eq!((page, calls), (Err(Stop::Cancelled), stop_at), "{label}");
+            }
+        }
+    }
+
+    /// A search in parts finds what one search does, also across the parts and beside
+    /// characters of several bytes.
+    #[test]
+    fn a_search_in_parts_finds_the_first_match() {
+        for at in CHECK_EVERY - 4..CHECK_EVERY + 4 {
+            for fill in ["x", "é"] {
+                let head = fill.repeat(at / fill.len());
+                let s = format!("{head}--><b>-->");
+                for needle in ["-->", "<", "&"] {
+                    let found = stage(0, |mut w| w.find(&s, needle)).0;
+                    assert_eq!(found, Ok(s.find(needle)), "{needle} after {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attributes_are_read_as_written() {
+        let read = |s: &str| {
+            let attrs = stage(0, |mut w| attributes(s, &mut w)).0.unwrap();
+            attrs
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+        };
+        for (s, want) in [
+            ("", vec![]),
+            (" = ", vec![]),
+            (" Hidden ", vec!["hidden:"]),
+            (
+                r#" a = "x y" B='é"' c=d&amp;e f"#,
+                vec!["a:x y", "b:é\"", "c:d&e", "f:"],
+            ),
+            (r#"a="b"c=d"#, vec!["a:b", "c:d"]),
+            ("a=", vec!["a:"]),
+            ("a='open", vec!["a:open"]),
+        ] {
+            assert_eq!(read(s), want, "{s}");
+        }
     }
 
     /// Each closing link copies the text of the links inside it. The checks follow the
@@ -967,7 +1099,8 @@ mod tests {
             ("no end </scrip", "script", 14),
             ("</", "title", 2),
         ] {
-            assert_eq!(raw_text_len(text, name), len, "{text}");
+            let (found, _) = stage(0, |mut w| raw_text_len(text, name, &mut w));
+            assert_eq!(found, Ok(len), "{text}");
         }
         // each search stops at the first end tag, so many elements are one pass
         let html = "<script></script>".repeat(300_000);

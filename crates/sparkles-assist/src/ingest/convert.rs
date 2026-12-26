@@ -466,7 +466,7 @@ pub fn convert(bytes: &[u8], format: Format, o: &Options) -> Result<Converted, R
         Format::Html => {
             let page = html(utf8(bytes)?, o)?;
             Converted {
-                text: normalize(&page.markdown),
+                text: page.markdown,
                 media_type: format.media_type().into(),
                 title: page.title,
                 ..Default::default()
@@ -507,8 +507,34 @@ pub fn convert(bytes: &[u8], format: Format, o: &Options) -> Result<Converted, R
 /// become the two of U+0390.
 const NORMALIZED_SHRINK: usize = 4;
 
-/// A page as Markdown, within the deadline, until the cancel and up to a size that
-/// normalization could still bring under the limit.
+/// The least text that [`normalize_by`] normalizes between two checks, in bytes.
+const NORMALIZED_PART: usize = 1 << 16;
+
+/// [`normalize`] in parts, with `check` before each part and at the end. A part ends before
+/// an ASCII character or a common ideograph, which NFC never joins to what precedes it, and
+/// not inside a `\r\n`. A text without such a character is one part.
+fn normalize_by<E>(text: &str, check: impl Fn() -> Result<(), E>) -> Result<String, E> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        check()?;
+        let mut from = NORMALIZED_PART.min(rest.len());
+        while !rest.is_char_boundary(from) {
+            from += 1;
+        }
+        let end = rest[from..]
+            .find(|c: char| (c.is_ascii() && c != '\n') || ('\u{4e00}'..='\u{9fff}').contains(&c))
+            .map_or(rest.len(), |n| from + n);
+        let (part, tail) = rest.split_at(end);
+        out.push_str(&normalize(part));
+        rest = tail;
+    }
+    check()?;
+    Ok(out)
+}
+
+/// A page as normalized Markdown, within the deadline, until the cancel and up to a size
+/// that normalization could still bring under the limit.
 fn html(text: &str, o: &Options) -> Result<super::html::Page, Refusal> {
     use super::html::Stop;
     let check = || {
@@ -521,7 +547,13 @@ fn html(text: &str, o: &Options) -> Result<super::html::Page, Refusal> {
         Ok(())
     };
     let max = o.max_text.saturating_mul(NORMALIZED_SHRINK);
-    super::html::to_markdown(text, max, &check).map_err(|stop| match stop {
+    let page = super::html::to_markdown(text, max, &check).and_then(|page| {
+        Ok(super::html::Page {
+            markdown: normalize_by(&page.markdown, check)?,
+            ..page
+        })
+    });
+    page.map_err(|stop| match stop {
         Stop::Cancelled => Refusal::new("cancelled", 503, "the ingestion was cancelled"),
         Stop::Timeout => Refusal::new(
             "conversion-timeout",
@@ -671,6 +703,43 @@ mod tests {
         let c = convert(page.as_bytes(), Format::Html, &options(later, 201)).unwrap();
         assert_eq!(c.text.len(), 201);
         assert_eq!(code(&page, &options(later, 200)), Err(("too-large", 413)));
+    }
+
+    /// Normalizing in parts gives what normalizing at once does, wherever a part would
+    /// end, and stops at each of its checks.
+    #[test]
+    fn normalizing_in_parts_checks_between_them() {
+        use std::cell::Cell;
+        for tail in [
+            "e\u{301}\r\n\u{301}x",
+            "\r\n\r\r\n",
+            "\u{1100}\u{1161}\u{11a8}中",
+        ] {
+            for pad in NORMALIZED_PART - 12..=NORMALIZED_PART {
+                let text = format!("{}{}", "a".repeat(pad), tail.repeat(8));
+                let parts = normalize_by(&text, || Ok::<(), ()>(()));
+                assert_eq!(parts, Ok(normalize(&text)), "{pad} {tail:?}");
+            }
+        }
+        let text = "e\u{301} ".repeat(NORMALIZED_PART);
+        let run = |stop_at| {
+            let calls = Cell::new(0);
+            let done = normalize_by(&text, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop_at {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+            (done.is_ok(), calls.get())
+        };
+        // four parts of four bytes a word, and the end
+        let (done, all) = run(0);
+        assert!(done && all >= 4, "{all} checks");
+        for stop_at in 1..=all {
+            assert_eq!(run(stop_at), (false, stop_at));
+        }
     }
 
     #[test]
