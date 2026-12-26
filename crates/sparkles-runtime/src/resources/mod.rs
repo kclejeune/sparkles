@@ -825,6 +825,7 @@ fn same_catalog_file(a: &Metadata, b: &Metadata) -> bool {
 /// The catalog of a server: its file, or memory for a server without a data directory.
 pub struct Resources {
     loads: load::MemoryManifests,
+    transfers: load::Transfers,
     manifest_cache: Mutex<load::ExportManifestCache>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path: Option<PathBuf>,
@@ -848,6 +849,7 @@ impl Resources {
     pub fn at_dir(dir: &Path) -> Resources {
         Resources {
             loads: Default::default(),
+            transfers: Default::default(),
             manifest_cache: Mutex::new(load::ExportManifestCache::default()),
             stop: Default::default(),
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),

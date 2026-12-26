@@ -2078,10 +2078,13 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
     assert_eq!(reloaded["receipt"]["commit"]["seq"], seq + 1);
     assert_eq!(reloaded["manifest"]["reloadedFrom"], seq);
     assert_eq!(ds.store.snapshot().len(), 1);
-    let blob = dir.path().join(".source-store").join(format!(
-        "{}.zst",
-        recipe::hash(b"<urn:a> <urn:p> <urn:b> .\n")
-    ));
+    // A file shorter than the smallest chunk is one chunk with the file's own digest.
+    let digest = recipe::hash(b"<urn:a> <urn:p> <urn:b> .\n");
+    let blob = dir
+        .path()
+        .join(".source-store/chunks")
+        .join(&digest[..2])
+        .join(format!("{digest}.zst"));
     let original = std::fs::read(&blob).unwrap();
     assert!(original.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
     std::fs::write(&blob, &original[..original.len() - 1]).unwrap();
@@ -2789,7 +2792,10 @@ fn provision_token(dir: &Path, url: &str) {
 #[tokio::test]
 async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    const BODY: &[u8] = b"<urn:s> <urn:p> <urn:o> .\n";
+    // Prefixes are kept in whole blocks of 512 KiB.
+    const BLOCK: usize = 512 << 10;
+    static BODY: LazyLock<Vec<u8>> =
+        LazyLock::new(|| b"<urn:s> <urn:p> <urn:o> .\n".repeat(BLOCK / 26 + 8));
     #[derive(Clone, Copy, PartialEq)]
     enum Reply {
         Resume,
@@ -2814,7 +2820,10 @@ async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
                 if attempt == 0 {
                     assert!(!request.contains("range:"));
                 } else {
-                    assert!(request.contains("range: bytes=10-\r\n"), "{request}");
+                    assert!(
+                        request.contains(&format!("range: bytes={BLOCK}-\r\n")),
+                        "{request}"
+                    );
                 }
                 if attempt == 0 || reply == Restart {
                     let headers = format!(
@@ -2822,7 +2831,7 @@ async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
                         BODY.len()
                     );
                     socket.write_all(headers.as_bytes()).await.unwrap();
-                    let len = if attempt == 0 { 10 } else { BODY.len() };
+                    let len = if attempt == 0 { BLOCK + 10 } else { BODY.len() };
                     socket.write_all(&BODY[..len]).await.unwrap();
                 } else if reply == Redirect {
                     socket
@@ -2832,11 +2841,15 @@ async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
                         .await
                         .unwrap();
                 } else {
-                    let mut suffix = BODY[10..].to_vec();
+                    let mut suffix = BODY[BLOCK..].to_vec();
                     if reply == Changed {
                         suffix[1] = b'x';
                     }
-                    let first = if reply == WrongRange { 9 } else { 10 };
+                    let first = if reply == WrongRange {
+                        BLOCK - 1
+                    } else {
+                        BLOCK
+                    };
                     let headers = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         BODY.len() - 1,
@@ -2855,7 +2868,7 @@ async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
         let ds = st.attach("ds", DbType::Persistent, None).unwrap();
         let app = crate::router(Arc::new(st));
         let item = json!({"id":"terms","kind":"source","title":"Terms","license":"CC-BY-NC-4.0",
-            "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(BODY),"byteSize":BODY.len()}]}]});
+            "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(&BODY),"byteSize":BODY.len()}]}]});
         assert_eq!(
             send(&app, req("POST", "/$/resources", Some(item)))
                 .await
@@ -2974,8 +2987,9 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
     let addr = listener.local_addr().unwrap();
     let bytes = b"<urn:s> <urn:p> <urn:o> .\n";
     let served = tokio::spawn(async move {
-        // Two URLs and two datasets share one raw digest, even after reopen.
-        {
+        // Two URLs and two datasets share one raw digest, even after reopen. The open
+        // source fetches its own copy, since the first one was restricted.
+        for _ in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -3188,44 +3202,237 @@ async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
     assert_eq!(mint().await.status, StatusCode::CONFLICT);
 }
 
+const TRIPLE: &[u8] = b"<urn:a> <urn:p> <urn:b> .\n";
+
+/// Register a source with one distribution that is pinned to `digest`.
+async fn register(app: &Router, id: &str, url: &str, license: &str, digest: &str, size: usize) {
+    let item = json!({"id":id,"kind":"source","title":id,"license":license,
+        "versions":[{"version":"1","distributions":[{"url":url,"sha256":digest,"byteSize":size}]}]});
+    let r = send(app, req("POST", "/$/resources", Some(item))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}
+
+async fn load_into(app: &Router, dataset: &str, id: &str) -> Resp {
+    let recipe = json!({"format":1,"kind":"recipe","inputs":[{
+        "source":{"resource":id,"version":"1"},"graph":format!("urn:{id}")
+    }]});
+    let path = format!("/$/sources/{dataset}/load");
+    send(app, req("POST", &path, Some(recipe))).await
+}
+
+/// An origin that answers every request with `body`, once `release` has a permit for a
+/// path that starts with `/slow`. It counts the requests of each path.
+async fn counting_origin(
+    body: &'static [u8],
+    release: Arc<tokio::sync::Semaphore>,
+) -> (
+    String,
+    Arc<Mutex<BTreeMap<String, usize>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(BTreeMap::new()));
+    let counts = seen.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (counts, release) = (counts.clone(), release.clone());
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                *counts.lock().entry(path.clone()).or_default() += 1;
+                if path.starts_with("/slow") {
+                    release.acquire().await.unwrap().forget();
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            });
+        }
+    });
+    (base, seen, task)
+}
+
+#[tokio::test]
+async fn a_stalled_origin_delays_only_its_own_distribution() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (slow, slow_seen, slow_origin) = counting_origin(TRIPLE, release.clone()).await;
+    const OTHER: &[u8] = b"<urn:c> <urn:p> <urn:d> .\n";
+    let (fast, fast_seen, fast_origin) = counting_origin(OTHER, release.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(60)).unwrap();
+    st.outbound.allow_private = true;
+    for name in ["a", "b", "c"] {
+        st.attach(name, DbType::Persistent, None).unwrap();
+    }
+    let app = crate::router(Arc::new(st));
+    let digest = recipe::hash(TRIPLE);
+    register(
+        &app,
+        "slow",
+        &format!("{slow}/slow.nt"),
+        "CC0-1.0",
+        &digest,
+        TRIPLE.len(),
+    )
+    .await;
+    let other = recipe::hash(OTHER);
+    for id in ["cached", "new"] {
+        // One is a cache hit below and the other a download of different bytes.
+        let (url, digest, size) = if id == "cached" {
+            (format!("{fast}/cached.nt"), &other, OTHER.len())
+        } else {
+            (format!("{slow}/new.nt"), &digest, TRIPLE.len())
+        };
+        register(&app, id, &url, "CC0-1.0", digest, size).await;
+    }
+    let r = load_into(&app, "c", "cached").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let stalled = ["a", "b"].map(|dataset| {
+        let app = app.clone();
+        tokio::spawn(async move { load_into(&app, dataset, "slow").await })
+    });
+    while slow_seen.lock().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The origin holds the first transfer. A cache hit and another URL still finish.
+    for id in ["cached", "new"] {
+        let r = tokio::time::timeout(Duration::from_secs(20), load_into(&app, "c", id))
+            .await
+            .expect("a stalled origin blocked an unrelated load");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    assert!(stalled.iter().all(|load| !load.is_finished()));
+    // A second request of the slow URL would be answered too, and counted.
+    release.add_permits(2);
+    for load in stalled {
+        let r = load.await.unwrap();
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    assert_eq!(slow_seen.lock()["/slow.nt"], 1);
+    assert_eq!(slow_seen.lock()["/new.nt"], 1);
+    assert_eq!(fast_seen.lock()["/cached.nt"], 1);
+    slow_origin.abort();
+    fast_origin.abort();
+}
+
+#[tokio::test]
+async fn only_bytes_that_anyone_can_fetch_serve_another_url() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, seen, origin) = counting_origin(TRIPLE, release).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(15)).unwrap();
+    st.outbound.allow_private = true;
+    st.attach("ds", DbType::Persistent, None).unwrap();
+    let app = crate::router(Arc::new(st));
+    let digest = recipe::hash(TRIPLE);
+    for (id, terms) in [
+        ("restricted", "CC-BY-NC-4.0"),
+        ("credentialed", "CC0-1.0"),
+        ("open", "CC0-1.0"),
+        ("alias", "CC0-1.0"),
+    ] {
+        let url = format!("{base}/{id}.nt");
+        register(&app, id, &url, terms, &digest, TRIPLE.len()).await;
+        if matches!(id, "restricted" | "credentialed") {
+            provision_token(dir.path(), &url);
+        }
+    }
+    let r = send(
+        &app,
+        req("POST", "/$/resources/restricted/acceptance", None),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    // No URL here can reuse the bytes that an earlier one fetched, up to the open one.
+    for id in ["restricted", "credentialed", "open"] {
+        let r = load_into(&app, "ds", id).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(seen.lock()[&format!("/{id}.nt")], 1, "{id}");
+    }
+    origin.abort();
+    let _ = origin.await;
+    // The bytes are public now, and each URL can also be loaded again.
+    for id in ["alias", "restricted", "credentialed", "open"] {
+        let r = load_into(&app, "ds", id).await;
+        assert_eq!(r.status, StatusCode::OK, "{id}: {}", r.text());
+    }
+    assert_eq!(seen.lock().len(), 3);
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn file_load_checks_the_allowlist_before_reusing_a_cached_digest() {
+async fn local_sources_stay_behind_the_import_roots_and_fail_alike() {
     let data = tempfile::tempdir().unwrap();
     let input = tempfile::tempdir().unwrap();
     let root = input.path().canonicalize().unwrap();
-    let source = root.join("data.nt");
-    let bytes = b"<urn:a> <urn:p> <urn:b> .\n";
-    std::fs::write(&source, bytes).unwrap();
-    let mut st = AppState::new(
-        data.path(),
-        StoreOptions::default(),
-        Duration::from_secs(10),
-    )
-    .unwrap();
-    st.source_store.source_file_root.push(root);
-    let ds = st.attach("ds", DbType::Persistent, None).unwrap();
-    let app = crate::router(Arc::new(st));
-    for (id, path) in [("local", source), ("outside", data.path().join("data.nt"))] {
-        let item = json!({
-            "id":id, "kind":"source", "title":id, "license":"CC0-1.0",
-            "versions":[{"version":"1", "distributions":[{
-                "url":format!("file://{}",path.display()), "sha256":recipe::hash(bytes)
-            }]}]
-        });
-        let result = send(&app, req("POST", "/$/resources", Some(item))).await;
-        assert_eq!(result.status, StatusCode::CREATED, "{}", result.text());
-        let document = json!({"format":1,"kind":"recipe","inputs":[{
-            "source":{"resource":id,"version":"1"},"graph":"urn:graph"
-        }]});
-        let head = ds.store.head_commit().seq;
-        let result = send(&app, req("POST", "/$/sources/ds/load", Some(document))).await;
-        if id == "local" {
-            assert_eq!(result.status, StatusCode::OK, "{}", result.text());
-            assert_eq!(ds.store.snapshot().len(), 1);
-        } else {
-            assert_eq!(result.status, StatusCode::FORBIDDEN, "{}", result.text());
-            assert_eq!(ds.store.head_commit().seq, head);
-        }
+    let file = |name: &str| format!("file://{}", root.join(name).display());
+    std::fs::write(root.join("data.nt"), TRIPLE).unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink(root.join("data.nt"), root.join("link")).unwrap();
+    let open = |roots: Vec<PathBuf>| {
+        let mut st = AppState::new(
+            data.path(),
+            StoreOptions::default(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        st.outbound.allow_private = true;
+        st.source_store.source_file_root = roots;
+        st.attach("ds", DbType::Persistent, None).unwrap();
+        crate::router(Arc::new(st))
+    };
+    let app = open(vec![root.clone()]);
+    let digest = recipe::hash(TRIPLE);
+    let wrong = recipe::hash(b"other");
+    let size = TRIPLE.len();
+    // A port that was free a moment ago refuses connections.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let outside = format!("file://{}", data.path().join("data.nt").display());
+    for (id, url, digest, size) in [
+        ("missing", file("missing.nt"), &digest, size),
+        ("size", file("data.nt"), &digest, size + 1),
+        ("digest", file("data.nt"), &wrong, size),
+        ("directory", file("dir"), &digest, size),
+        ("symlink", file("link"), &digest, size),
+        ("local", file("data.nt"), &digest, size),
+        ("alias", format!("http://{closed}/data.nt"), &digest, size),
+        ("outside", outside, &digest, size),
+    ] {
+        register(&app, id, &url, "CC0-1.0", digest, size).await;
     }
+    // The answers do not tell which files exist or how large they are.
+    let mut answers = BTreeSet::new();
+    for id in ["missing", "size", "digest", "directory", "symlink"] {
+        let r = load_into(&app, "ds", id).await;
+        assert_eq!(r.code(), "source-fetch-failed", "{id}: {}", r.text());
+        answers.insert((r.status, r.json()["error"].to_string()));
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let r = load_into(&app, "ds", "local").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The cached copy of a local file serves neither another URL nor a withdrawn root.
+    let r = load_into(&app, "ds", "alias").await;
+    assert_eq!(r.code(), "source-fetch-failed", "{}", r.text());
+    let r = load_into(&app, "ds", "outside").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    drop(app);
+    let app = open(Vec::new());
+    let r = load_into(&app, "ds", "local").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }

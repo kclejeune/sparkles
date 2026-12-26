@@ -1,27 +1,58 @@
 //! Up to four requests in flight. Only a contiguous prefix reaches disk, so
 //! cancelling the future never leaves holes or detached download workers.
-use super::cache::Partial;
+use super::partial::{PART, Partial};
 use super::*;
 use futures_util::{StreamExt, stream};
+use sparkles::outbound::{Download, SourceClient, SourceTarget};
 #[cfg(feature = "backup")]
 use sparkles_backup::object_store::{self, ObjectStoreExt};
 use std::ops::Range;
 
-const PART: u64 = 512 << 10;
 const PARALLEL: usize = 4;
+const ATTEMPTS: u32 = 3;
+const BACKOFF: Duration = Duration::from_millis(250);
+/// A server that asks for a longer pause ends the load, which keeps the prefix.
+const MAX_WAIT: Duration = Duration::from_secs(60);
 
-pub(super) enum Remote<'a> {
-    Http {
-        policy: &'a OutboundPolicy,
-        url: &'a str,
-        token: Option<&'a str>,
-        deadline: Instant,
-    },
+pub(super) enum Remote {
+    Http(SourceClient),
     #[cfg(feature = "backup")]
     S3 {
         store: Arc<dyn object_store::ObjectStore>,
         key: object_store::path::Path,
     },
+}
+
+/// The representation that the ranges of one attempt belong to.
+enum Target {
+    Http(SourceTarget),
+    #[cfg(feature = "backup")]
+    S3(Option<String>),
+}
+
+/// Why an attempt ended before the last byte.
+enum Stop {
+    /// The origin serves the file but not its ranges.
+    Unsupported,
+    /// The origin now serves other bytes, so the prefix is worthless.
+    Changed,
+    /// The URL behind a redirect stopped answering, and the prefix is still good.
+    Expired,
+    /// A transient failure, with the pause that the origin asked for.
+    Retry(crate::http::ApiError, Option<Duration>),
+    Failed(crate::http::ApiError),
+}
+
+impl From<crate::http::ApiError> for Stop {
+    fn from(e: crate::http::ApiError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<sparkles::Error> for Stop {
+    fn from(e: sparkles::Error) -> Self {
+        Self::Failed(e.into())
+    }
 }
 
 struct Chunk {
@@ -40,21 +71,90 @@ impl Chunk {
     }
 }
 
-impl<'a> Remote<'a> {
+/// A connection that broke can work again. A deadline cannot.
+fn broken(e: sparkles::Error) -> Stop {
+    match e {
+        sparkles::Error::Timeout => Stop::Failed(e.into()),
+        other => Stop::Retry(fetch_error(other), None),
+    }
+}
+
+/// `429` and the transient `5xx` statuses, with the origin's `Retry-After`.
+fn transient(response: &Download) -> Option<Stop> {
+    let status = response.status();
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504).then(|| {
+        let after = response.header("retry-after").and_then(|value| {
+            value.parse().map(Duration::from_secs).ok().or_else(|| {
+                let at = httpdate::parse_http_date(value).ok()?;
+                Some(
+                    at.duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default(),
+                )
+            })
+        });
+        Stop::Retry(status_error(status), after)
+    })
+}
+
+fn status_error(status: StatusCode) -> crate::http::ApiError {
+    fetch_error(format!("source returned HTTP {status}"))
+}
+
+fn check_encoding(response: &Download) -> ApiResult<()> {
+    if response.encoded() {
+        return Err(fetch_error(
+            "the source sent a Content-Encoding, which its pinned digest does not cover",
+        ));
+    }
+    Ok(())
+}
+
+/// Pause before attempt `attempt + 1`, or give the failure back. The caller's
+/// cancellation and deadline end the pause early.
+async fn back_off(
+    attempt: u32,
+    error: crate::http::ApiError,
+    after: Option<Duration>,
+) -> ApiResult<()> {
+    let delay = after.unwrap_or(BACKOFF * 4u32.pow(attempt - 1));
+    if attempt >= ATTEMPTS || delay > MAX_WAIT {
+        return Err(error);
+    }
+    tokio::time::sleep(delay).await;
+    Ok(())
+}
+
+#[cfg(feature = "backup")]
+fn s3_stop(e: object_store::Error) -> Stop {
+    use object_store::Error;
+    let failed = || fetch_error("S3 source read failed");
+    match e {
+        Error::NotSupported { .. } | Error::NotImplemented { .. } => Stop::Unsupported,
+        Error::Precondition { .. } => Stop::Changed,
+        // Some S3-compatible stores answer a ranged GET with 200. The client reports
+        // that only as this text of a generic error.
+        Error::Generic { ref source, .. } if source.to_string().contains("non-partial") => {
+            Stop::Unsupported
+        }
+        Error::Generic { .. } => Stop::Retry(failed(), None),
+        _ => Stop::Failed(failed()),
+    }
+}
+
+impl Remote {
     pub(super) fn new(
         location: Location,
-        policy: &'a OutboundPolicy,
-        url: &'a str,
-        token: Option<&'a str>,
+        policy: &OutboundPolicy,
+        url: &str,
+        token: Option<&str>,
         deadline: Instant,
     ) -> ApiResult<Self> {
         match location {
-            Location::Http => Ok(Self::Http {
-                policy,
-                url,
-                token,
-                deadline,
-            }),
+            Location::Http => Ok(Self::Http(
+                policy
+                    .source_client(url, deadline, token)
+                    .map_err(download_error)?,
+            )),
             #[cfg(feature = "backup")]
             Location::S3 { bucket, key } => {
                 let cfg =
@@ -70,155 +170,228 @@ impl<'a> Remote<'a> {
         }
     }
 
-    /// None means that the backend requires an ordinary full GET.
+    /// Read one block, retrying transient failures while its neighbours proceed.
     async fn range(
         &self,
+        target: &Target,
         span: Range<u64>,
         total: u64,
         meter: &Meter,
         opts: &WriteOptions,
-    ) -> ApiResult<Option<Chunk>> {
-        opts.check()?;
+    ) -> Result<Chunk, Stop> {
         let limit = (span.end - span.start) as usize;
         let mut part = Chunk {
             _credit: meter.reserve(limit).map_err(|_| staging_busy())?,
             bytes: Vec::with_capacity(limit),
         };
-        match self {
-            Self::Http {
-                policy,
-                url,
-                token,
-                deadline,
-            } => {
-                let end = Some(span.end - 1);
-                let mut response = policy
-                    .open_source_range(url, *deadline, span.start, end, *token)
+        let mut attempt = 0;
+        loop {
+            opts.check()?;
+            part.bytes.clear();
+            attempt += 1;
+            match self
+                .read_range(target, &span, total, &mut part, meter, opts)
+                .await
+            {
+                Ok(()) => return Ok(part),
+                Err(Stop::Retry(error, after)) => back_off(attempt, error, after).await?,
+                Err(stop) => return Err(stop),
+            }
+        }
+    }
+
+    async fn read_range(
+        &self,
+        target: &Target,
+        span: &Range<u64>,
+        total: u64,
+        part: &mut Chunk,
+        meter: &Meter,
+        opts: &WriteOptions,
+    ) -> Result<(), Stop> {
+        let limit = (span.end - span.start) as usize;
+        match (self, target) {
+            (Self::Http(client), Target::Http(target)) => {
+                let last = span.end - 1;
+                let mut response = client
+                    .range(target, span.start, last)
                     .await
-                    .map_err(download_error)?;
+                    .map_err(broken)?;
+                if !response.answered_by(target) {
+                    return Err(Stop::Expired);
+                }
+                if let Some(stop) = transient(&response) {
+                    return Err(stop);
+                }
                 match response.status() {
+                    StatusCode::PARTIAL_CONTENT => {
+                        let Some(size) = response.range_size(span.start, Some(last)) else {
+                            return Err(fetch_error("invalid source range response").into());
+                        };
+                        if size != total || response.differs(target) {
+                            return Err(Stop::Changed);
+                        }
+                    }
+                    StatusCode::OK if response.differs(target) => return Err(Stop::Changed),
+                    StatusCode::PRECONDITION_FAILED => return Err(Stop::Changed),
                     StatusCode::OK
                     | StatusCode::RANGE_NOT_SATISFIABLE
-                    | StatusCode::NOT_IMPLEMENTED => return Ok(None),
-                    StatusCode::PARTIAL_CONTENT
-                        if response.range_size(span.start, end) == Some(total) => {}
-                    _ => return Err(fetch_error("invalid source range response")),
+                    | StatusCode::NOT_IMPLEMENTED => return Err(Stop::Unsupported),
+                    StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::GONE
+                        if client.redirected(target) =>
+                    {
+                        return Err(Stop::Expired);
+                    }
+                    status => return Err(status_error(status).into()),
                 }
-                while let Some(frame) = response.chunk().await.map_err(download_error)? {
+                check_encoding(&response)?;
+                while let Some(frame) = response.chunk().await.map_err(broken)? {
                     opts.check()?;
                     part.append(frame.as_ref(), limit, meter)?;
                 }
             }
             #[cfg(feature = "backup")]
-            Self::S3 { store, key } => {
-                let options = object_store::GetOptions::new().with_range(Some(span.clone()));
-                // Some S3-compatible stores return 200 to a ranged GET. The
-                // object_store client reports that as a get_opts error.
-                let Ok(response) = store.get_opts(key, options).await else {
-                    return Ok(None);
-                };
-                if response.range != span || response.meta.size != total {
-                    return Err(fetch_error("invalid S3 source range"));
+            (Self::S3 { store, key }, Target::S3(etag)) => {
+                let mut options = object_store::GetOptions::new().with_range(Some(span.clone()));
+                options.if_match.clone_from(etag);
+                let response = store.get_opts(key, options).await.map_err(s3_stop)?;
+                if response.meta.size != total {
+                    return Err(Stop::Changed);
+                }
+                if response.range != *span {
+                    return Err(fetch_error("invalid S3 source range").into());
                 }
                 let mut frames = response.into_stream();
                 while let Some(frame) = frames.next().await {
                     opts.check()?;
-                    part.append(
-                        &frame.map_err(|_| fetch_error("S3 source read failed"))?,
-                        limit,
-                        meter,
-                    )?;
+                    part.append(&frame.map_err(s3_stop)?, limit, meter)?;
                 }
             }
+            #[cfg(feature = "backup")]
+            _ => unreachable!("a transfer keeps its transport"),
         }
         if part.bytes.len() != limit {
-            return Err(fetch_error("truncated source range"));
+            return Err(Stop::Retry(fetch_error("truncated source range"), None));
         }
-        Ok(Some(part))
+        Ok(())
     }
 
     async fn ranges(
         &self,
-        dest: &mut Partial,
+        target: &Target,
+        dest: &mut Partial<'_>,
         ctx: &mut Context<'_>,
         total: u64,
-    ) -> ApiResult<bool> {
-        ctx.expect(total)?;
+    ) -> Result<(), Stop> {
         let meter = ctx.meter;
         let opts = ctx.opts;
         let spans = (ctx.size..total)
             .step_by(PART as usize)
             .map(|start| start..(start + PART).min(total));
         let mut chunks = stream::iter(spans)
-            .map(|span| self.range(span, total, meter, opts))
+            .map(|span| self.range(target, span, total, meter, opts))
             .buffered(PARALLEL);
-        while let Some(result) = chunks.next().await {
-            let Some(chunk) = result? else {
-                return Ok(false);
-            };
-            dest.append(ctx, &chunk.bytes)?;
-            dest.file.sync_data().map_err(fetch_error)?;
+        while let Some(chunk) = chunks.next().await {
+            dest.append(ctx, &chunk?.bytes)?;
         }
-        Ok(true)
+        Ok(())
     }
 
+    /// Extend the saved prefix to the whole file. An origin that changes, a redirect
+    /// target that expires and an origin without ranges each get one more attempt.
     pub(super) async fn download(
         &self,
-        dest: &mut Partial,
+        dest: &mut Partial<'_>,
         ctx: &mut Context<'_>,
         digest: &str,
     ) -> ApiResult<()> {
-        let offset = dest.file.metadata().map_err(fetch_error)?.len();
-        if offset > DOWNLOAD_LIMIT || ctx.expected.is_some_and(|n| offset > n) {
-            dest.reset()?;
-        } else if offset > 0 {
-            ctx.copy(&mut dest.file, None)?;
-            // A crash between verification and install needs no second GET.
-            if ctx.verify(digest).is_ok() {
-                return Ok(());
-            }
-            if ctx.expected == Some(offset) || offset == DOWNLOAD_LIMIT {
-                ctx.restart(dest)?;
-            }
+        if ctx.resume(dest, digest)? {
+            return Ok(());
         }
+        let mut seen = None;
+        let (mut parallel, mut changed, mut expired) = (true, false, false);
+        loop {
+            match self.attempt(dest, ctx, parallel, &mut seen).await {
+                Ok(()) => {
+                    dest.file.sync_data().map_err(fetch_error)?;
+                    return Ok(());
+                }
+                Err(Stop::Unsupported) if parallel => parallel = false,
+                Err(Stop::Changed) if !changed => changed = true,
+                Err(Stop::Expired) if !expired => {
+                    expired = true;
+                    continue;
+                }
+                Err(Stop::Failed(e) | Stop::Retry(e, _)) => return Err(e),
+                Err(Stop::Changed) => {
+                    ctx.restart(dest)?;
+                    return Err(fetch_error("the source kept changing during the transfer"));
+                }
+                Err(Stop::Unsupported | Stop::Expired) => {
+                    return Err(fetch_error("the source stopped answering the transfer"));
+                }
+            }
+            seen = None;
+            ctx.restart(dest)?;
+        }
+    }
+
+    async fn attempt(
+        &self,
+        dest: &mut Partial<'_>,
+        ctx: &mut Context<'_>,
+        parallel: bool,
+        seen: &mut Option<SourceTarget>,
+    ) -> Result<(), Stop> {
         match self {
-            Self::Http {
-                policy,
-                url,
-                token,
-                deadline,
-            } => {
-                let get = |offset| policy.open_source_download(url, *deadline, offset, *token);
-                let mut response = get(ctx.size).await.map_err(download_error)?;
-                if ctx.size > 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-                    response = get(0).await.map_err(download_error)?;
+            Self::Http(client) => {
+                let mut tries = 0;
+                let mut response = loop {
+                    tries += 1;
+                    let response = client.get(ctx.size).await.map_err(download_error)?;
+                    match transient(&response) {
+                        Some(Stop::Retry(e, after)) => back_off(tries, e, after).await?,
+                        _ => break response,
+                    }
+                };
+                if ctx.size > 0
+                    && (response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+                        || seen.as_ref().is_some_and(|t| response.differs(t)))
+                {
+                    return Err(Stop::Changed);
                 }
                 let split = match response.status() {
                     StatusCode::OK => {
+                        check_encoding(&response)?;
                         ctx.restart(dest)?;
                         response
                             .range_length()
                             .or_else(|| ctx.expected.filter(|_| response.accepts_ranges()))
                     }
                     StatusCode::PARTIAL_CONTENT if ctx.size > 0 => {
+                        check_encoding(&response)?;
                         let Some(total) = response.suffix_size(ctx.size) else {
-                            dest.reset()?;
-                            return Err(fetch_error("invalid source Content-Range"));
+                            ctx.restart(dest)?;
+                            return Err(fetch_error("invalid source Content-Range").into());
                         };
-                        ctx.expect(total)?;
                         Some(total)
                     }
-                    status => return Err(fetch_error(format!("source returned HTTP {status}"))),
+                    status => return Err(status_error(status).into()),
                 };
+                let target = response.target();
+                *seen = Some(target.clone());
                 if let Some(total) = split {
                     ctx.expect(total)?;
-                    if total - ctx.size > PART {
+                    if parallel && total - ctx.size > PART {
                         // Keep the first block from the capability response.
                         let first_end = ctx.size + PART;
                         while ctx.size < first_end {
                             let Some(frame) = response.chunk().await.map_err(download_error)?
                             else {
-                                return Err(fetch_error("truncated source response"));
+                                return Err(fetch_error("truncated source response").into());
                             };
                             let bytes = frame.as_ref();
                             let take = bytes.len().min((first_end - ctx.size) as usize);
@@ -229,15 +402,7 @@ impl<'a> Remote<'a> {
                             dest.append(ctx, &bytes[..take])?;
                         }
                         drop(response);
-                        dest.file.sync_data().map_err(fetch_error)?;
-                        if self.ranges(dest, ctx, total).await? {
-                            return Ok(());
-                        }
-                        response = get(0).await.map_err(download_error)?;
-                        if response.status() != StatusCode::OK {
-                            return Err(fetch_error("source refused full download"));
-                        }
-                        ctx.restart(dest)?;
+                        return self.ranges(&Target::Http(target), dest, ctx, total).await;
                     }
                 }
                 while let Some(frame) = response.chunk().await.map_err(download_error)? {
@@ -246,66 +411,24 @@ impl<'a> Remote<'a> {
             }
             #[cfg(feature = "backup")]
             Self::S3 { store, key } => {
-                let total = match ctx.expected {
-                    Some(n) => Some(n),
-                    None => store.head(key).await.ok().map(|meta| meta.size),
-                };
-                if let Some(n) = total
-                    && ctx.size < n
-                    && (ctx.size > 0 || n > PART)
-                    && self.ranges(dest, ctx, n).await?
-                {
-                    return Ok(());
+                let meta = store.head(key).await.map_err(s3_stop)?;
+                if ctx.size > meta.size {
+                    return Err(Stop::Changed);
                 }
-                let response = store
-                    .get(key)
-                    .await
-                    .map_err(|_| fetch_error("S3 source fetch failed"))?;
+                ctx.expect(meta.size)?;
+                if parallel && (ctx.size > 0 || meta.size > PART) {
+                    let target = Target::S3(meta.e_tag);
+                    return self.ranges(&target, dest, ctx, meta.size).await;
+                }
                 ctx.restart(dest)?;
-                ctx.expect(response.meta.size)?;
+                ctx.expect(meta.size)?;
+                let mut options = object_store::GetOptions::new();
+                options.if_match = meta.e_tag;
+                let response = store.get_opts(key, options).await.map_err(s3_stop)?;
                 let mut frames = response.into_stream();
                 while let Some(frame) = frames.next().await {
-                    dest.append(
-                        ctx,
-                        &frame.map_err(|_| fetch_error("S3 source read failed"))?,
-                    )?;
+                    dest.append(ctx, &frame.map_err(s3_stop)?)?;
                 }
-            }
-        }
-        dest.file.sync_data().map_err(fetch_error)?;
-        Ok(())
-    }
-}
-
-impl Partial {
-    fn append(&mut self, ctx: &mut Context<'_>, bytes: &[u8]) -> ApiResult<()> {
-        ctx.opts.check()?;
-        self.reserve(bytes.len() as u64, ctx.opts)?;
-        ctx.stage(bytes, &mut self.file)
-    }
-}
-
-impl Context<'_> {
-    fn expect(&mut self, n: u64) -> ApiResult<()> {
-        if self.expected.is_some_and(|pinned| n != pinned) || n < self.size {
-            return Err(fetch_error("source did not match its pinned size"));
-        }
-        self.check_size(n)?;
-        self.expected = Some(n);
-        Ok(())
-    }
-
-    fn restart(&mut self, dest: &mut Partial) -> ApiResult<()> {
-        if self.size != 0 {
-            dest.reset()?;
-            self.digest = Sha256::new();
-            self.size = 0;
-            self.disk = BodyBudget::new(self.limits);
-            let mut prior = DOWNLOAD_LIMIT - self.remaining;
-            while prior > 0 {
-                let n = prior.min(usize::MAX as u64);
-                self.disk.read(n as usize)?;
-                prior -= n;
             }
         }
         Ok(())

@@ -536,11 +536,13 @@ fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String
 
 mod cache;
 mod location;
+mod partial;
 #[cfg(test)]
 mod store_tests;
 mod transfer;
 pub(super) use location::Location;
 pub use location::SourceConfig;
+pub(super) use partial::Transfers;
 
 struct Context<'a> {
     opts: &'a WriteOptions,
@@ -549,6 +551,9 @@ struct Context<'a> {
     limits: &'a crate::state::Limits,
     disk: BodyBudget,
     remaining: u64,
+    /// The size in the catalog, which every length has to match.
+    pinned: Option<u64>,
+    /// The pinned size, or the one the origin reported.
     expected: Option<u64>,
     size: u64,
     digest: Sha256,
@@ -612,6 +617,171 @@ impl Context<'_> {
     }
 }
 
+/// A source read with the server's own authority fails in one way, so that a catalog
+/// writer cannot test which files or objects exist. The log keeps the reason.
+fn scoped_failure(url: &str, e: crate::http::ApiError) -> crate::http::ApiError {
+    if !matches!(
+        e.status(),
+        StatusCode::BAD_GATEWAY
+            | StatusCode::FORBIDDEN
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::INSUFFICIENT_STORAGE
+    ) {
+        return e;
+    }
+    tracing::warn!(target: "sparkles::resources", url, reason = %e.1, "a scoped source failed");
+    fetch_error("the source could not be read or did not match its pinned size and checksum")
+}
+
+/// What one request's distributions share.
+struct Spool<'a> {
+    st: &'a AppState,
+    data: &'a Path,
+    dir: &'a Path,
+    policy: &'a OutboundPolicy,
+    deadline: Instant,
+}
+
+/// One distribution of the plan, after its location and credential checks.
+struct Wanted<'a> {
+    url: &'a str,
+    digest: &'a str,
+    token: Option<&'a str>,
+    grant: &'a cache::Grant,
+}
+
+impl Spool<'_> {
+    /// Put the verified raw bytes at `path`. Returns whether any URL may reuse them.
+    ///
+    /// The store is locked only to read a hit and to install. A transfer holds its own
+    /// partial file, so a slow origin delays nothing but loads of the same distribution.
+    fn stage(
+        &self,
+        location: Location,
+        wanted: &Wanted<'_>,
+        path: &Path,
+        context: &mut Context<'_>,
+    ) -> ApiResult<bool> {
+        let scoped = location.scoped();
+        let guard = |e| {
+            if scoped {
+                scoped_failure(wanted.url, e)
+            } else {
+                e
+            }
+        };
+        let cache = cache::Cache::open(self.data, self.dir)?;
+        if let Some(public) = self.hit(&cache, wanted, path, context).map_err(guard)? {
+            return Ok(public);
+        }
+        let resources = &self.st.resources;
+        let config = &self.st.source_store;
+        let install = |raw: &Path, context: &mut Context<'_>| {
+            cache.install(
+                &resources.transfers,
+                wanted.digest,
+                raw,
+                wanted.grant,
+                config,
+                context,
+            )
+        };
+        match location {
+            #[cfg(unix)]
+            Location::File(local) => {
+                location::open_local(&local)
+                    .and_then(|file| {
+                        let mut dest = File::create_new(path).map_err(fetch_error)?;
+                        context.copy(file, Some(&mut dest))?;
+                        context.verify(wanted.digest)
+                    })
+                    .map_err(guard)?;
+                install(path, context)?;
+            }
+            #[cfg(not(unix))]
+            Location::File(_) => return Err(forbidden("local sources require Unix")),
+            remote => {
+                let mut partial = partial::Partial::open(
+                    &resources.transfers,
+                    self.data,
+                    wanted.digest,
+                    wanted.url,
+                    config.source_partial_bytes,
+                    context.opts,
+                )?;
+                // Another load can have finished this distribution during the wait.
+                let empty = partial.file.metadata().is_ok_and(|m| m.len() == 0);
+                if empty
+                    && let Some(public) = self.hit(&cache, wanted, path, context).map_err(guard)?
+                {
+                    partial.discard()?;
+                    return Ok(public);
+                }
+                let result = self
+                    .download(remote, wanted, &mut partial, context)
+                    .and_then(|()| context.verify(wanted.digest).map_err(|e| (e, true)));
+                if let Err((e, wrong)) = result {
+                    if wrong || partial.file.metadata().is_ok_and(|m| m.len() == 0) {
+                        partial.discard()?;
+                    }
+                    return Err(guard(e));
+                }
+                install(&partial.path, context)?;
+                fs::rename(&partial.path, path).map_err(fetch_error)?;
+            }
+        }
+        Ok(wanted.grant.public)
+    }
+
+    fn hit(
+        &self,
+        cache: &cache::Cache,
+        wanted: &Wanted<'_>,
+        path: &Path,
+        context: &mut Context<'_>,
+    ) -> ApiResult<Option<bool>> {
+        let url = &wanted.grant.url;
+        let Some(mut reader) = cache.reader(wanted.digest, url, context.meter, context.opts)?
+        else {
+            return Ok(None);
+        };
+        let mut dest = File::create_new(path).map_err(fetch_error)?;
+        context.copy(&mut reader, Some(&mut dest))?;
+        context.verify(wanted.digest)?;
+        Ok(Some(reader.public))
+    }
+
+    /// An error says whether the saved prefix is known to be wrong.
+    fn download(
+        &self,
+        location: Location,
+        wanted: &Wanted<'_>,
+        partial: &mut partial::Partial<'_>,
+        context: &mut Context<'_>,
+    ) -> Result<(), (crate::http::ApiError, bool)> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            let e = unreadable("the source download runtime is unavailable");
+            (e, false)
+        })?;
+        let opts = context.opts;
+        let remote = transfer::Remote::new(
+            location,
+            self.policy,
+            wanted.url,
+            wanted.token,
+            self.deadline,
+        )
+        .map_err(|e| (e, false))?;
+        runtime
+            .block_on(until_cancelled(
+                remote.download(partial, context, wanted.digest),
+                opts,
+            ))
+            .map_err(|e| (crate::http::ApiError::from(e), false))?
+            .map_err(|e| (e, false))
+    }
+}
+
 fn spool(
     st: &AppState,
     plan: &Plan,
@@ -636,36 +806,49 @@ fn spool(
         ..opts.clone()
     };
     opts.check()?;
-    let runtime = tokio::runtime::Handle::try_current()
-        .map_err(|_| unreadable("the source download runtime is unavailable"))?;
+    let spool = Spool {
+        st,
+        data,
+        dir,
+        policy: &policy,
+        deadline,
+    };
+    let datasets = st.open_datasets();
     let mut disk = BodyBudget::new(&st.limits);
     disk.disk(dir, 0)?;
     let mut remaining = policy.max_request_bytes;
     let mut sources = Vec::with_capacity(plan.files.len());
-    let mut staged = BTreeMap::new();
+    // Bytes staged under a digest serve another URL only on the terms of the store. An
+    // empty URL stands for all of them.
+    let mut staged: BTreeMap<(String, String), (u64, PathBuf)> = BTreeMap::new();
     for file in &plan.files {
         opts.check()?;
         let location = Location::parse(&file.url)?;
         location.authorize(&st.source_store)?;
-        let token = if matches!(location, Location::Http) {
-            let token = credential(
-                data,
-                &recipe::hash(file.url.as_bytes()),
-                restricted.contains(&file.source),
-            )?;
+        location.outside(
+            std::iter::once(data).chain(datasets.iter().filter_map(|(_, ds)| ds.store.root())),
+        )?;
+        let scoped = location.scoped();
+        let limited = restricted.contains(&file.source);
+        let url = recipe::hash(file.url.as_bytes());
+        let token = if scoped {
+            None
+        } else {
+            let token = credential(data, &url, limited)?;
             policy
                 .check_source_url(&file.url, token.is_some())
                 .map_err(download_error)?;
             token
-        } else {
-            None
         };
         let digest = file.sha256.to_ascii_lowercase();
-        let path = dir.join(&digest);
-        let size = if let Some(size) = staged.get(&digest) {
-            *size
+        let known = [url.as_str(), ""]
+            .into_iter()
+            .find_map(|url| staged.get(&(digest.clone(), url.to_owned())))
+            .cloned();
+        let (size, path) = if let Some(known) = known {
+            known
         } else {
-            let cache = cache::Cache::open(data, dir, opts)?;
+            let path = dir.join(format!("source-{}", sources.len()));
             let mut context = Context {
                 opts,
                 meter: st.admission.decoded_meter(),
@@ -673,71 +856,29 @@ fn spool(
                 disk,
                 remaining,
                 limits: &st.limits,
+                pinned: file.byte_size,
                 expected: file.byte_size,
                 size: 0,
                 digest: Sha256::new(),
             };
             context.check_size(file.byte_size.unwrap_or(0))?;
-            if let Some((reader, _credit)) = cache.reader(&digest, context.meter)? {
-                context.copy(
-                    reader,
-                    Some(&mut File::create_new(&path).map_err(fetch_error)?),
-                )?;
-                context.verify(&digest)?;
-            } else {
-                match location {
-                    #[cfg(unix)]
-                    Location::File(local) => {
-                        context.copy(
-                            location::open_local(&local)?,
-                            Some(&mut File::create_new(&path).map_err(fetch_error)?),
-                        )?;
-                        context.verify(&digest)?;
-                        cache.install(&digest, &path, &st.source_store, &mut context)?;
-                    }
-                    #[cfg(not(unix))]
-                    Location::File(_) => return Err(forbidden("local sources require Unix")),
-                    remote => {
-                        let mut partial = cache::Partial::open(
-                            data,
-                            &digest,
-                            &file.url,
-                            st.source_store.source_partial_bytes,
-                            opts,
-                        )?;
-                        let remote = transfer::Remote::new(
-                            remote,
-                            &policy,
-                            &file.url,
-                            token.as_deref(),
-                            deadline,
-                        )?;
-                        let result = runtime
-                            .block_on(until_cancelled(
-                                remote.download(&mut partial, &mut context, &digest),
-                                opts,
-                            ))
-                            .and_then(|result| result);
-                        drop(partial.file);
-                        if let Err(e) = result {
-                            if fs::metadata(&partial.path).is_ok_and(|m| m.len() == 0) {
-                                fs::remove_file(partial.path).map_err(fetch_error)?;
-                            }
-                            return Err(e);
-                        }
-                        if let Err(e) = context.verify(&digest) {
-                            fs::remove_file(partial.path).map_err(fetch_error)?;
-                            return Err(e);
-                        }
-                        cache.install(&digest, &partial.path, &st.source_store, &mut context)?;
-                        fs::rename(partial.path, &path).map_err(fetch_error)?;
-                    }
-                }
-            }
+            let grant = cache::Grant {
+                public: !scoped && !limited && token.is_none(),
+                url,
+            };
+            let wanted = Wanted {
+                url: &file.url,
+                digest: &digest,
+                token: token.as_deref(),
+                grant: &grant,
+            };
+            let public = spool.stage(location, &wanted, &path, &mut context)?;
             disk = context.disk;
             remaining -= context.size;
-            staged.insert(digest, context.size);
-            context.size
+            let key = if public { String::new() } else { grant.url };
+            let entry = (context.size, path);
+            staged.insert((digest, key), entry.clone());
+            entry
         };
         if file.byte_size.is_some_and(|expected| size != expected) {
             return Err(fetch_error(format!(

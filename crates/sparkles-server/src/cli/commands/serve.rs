@@ -1113,6 +1113,13 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     sparkles::text::dict::set_dir(text_dicts.unwrap_or_else(|| data.join("text-dicts")));
     #[cfg(not(feature = "text-cjk-dict"))]
     let _ = text_dicts;
+    let attached = loc
+        .iter()
+        .filter_map(|l| l.split_once('='))
+        .map(|(_, path)| std::path::Path::new(path));
+    source_store
+        .check_roots(std::iter::once(data.as_path()).chain(attached))
+        .map_err(anyhow::Error::msg)?;
     let fuseki = prepared.map(fuseki_config::Prepared::install).transpose()?;
     let mut config_direct = Vec::new();
     if let Some(f) = &fuseki {

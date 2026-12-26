@@ -726,6 +726,47 @@ impl Download {
         self.0.content_length().filter(|_| self.accepts_ranges())
     }
 
+    /// The value of a header that occurs exactly once as visible ASCII.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut values = self.0.headers().get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    }
+
+    /// The content coding of the body when it is not the identity that was asked for.
+    pub fn encoded(&self) -> bool {
+        self.0
+            .headers()
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
+    }
+
+    /// What later ranges of this transfer ask for: the URL that answered after any
+    /// redirects, and the representation it served.
+    pub fn target(&self) -> SourceTarget {
+        SourceTarget {
+            url: self.0.url().clone(),
+            etag: self
+                .header("etag")
+                .filter(|tag| strong_etag(tag))
+                .map(str::to_owned),
+        }
+    }
+
+    /// Whether `target` itself answered, rather than somewhere it now redirects to.
+    pub fn answered_by(&self, target: &SourceTarget) -> bool {
+        *self.0.url() == target.url
+    }
+
+    /// Whether this response certainly describes another representation than `target`.
+    pub fn differs(&self, target: &SourceTarget) -> bool {
+        target.etag.is_some()
+            && self
+                .header("etag")
+                .is_some_and(|tag| target.etag.as_deref() != Some(tag))
+    }
+
     pub async fn chunk(&mut self) -> crate::Result<Option<impl AsRef<[u8]>>> {
         match self.0.chunk().await {
             Ok(chunk) => Ok(chunk),
@@ -735,6 +776,119 @@ impl Download {
                 "the download body could not be read",
                 &e,
             ))),
+        }
+    }
+}
+
+/// `If-Range` compares strongly, so a weak validator cannot guard a range.
+fn strong_etag(tag: &str) -> bool {
+    tag.len() <= 1024
+        && tag
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
+/// The representation that one transfer reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceTarget {
+    url: Url,
+    etag: Option<String>,
+}
+
+/// One client for all the requests of a source transfer, so its ranges share
+/// connections and only the first request walks the redirects of the catalog URL.
+pub struct SourceClient {
+    policy: OutboundPolicy,
+    url: Url,
+    bearer: Option<String>,
+    deadline: Instant,
+    client: reqwest::Client,
+    failed: Arc<Mutex<Option<Failure>>>,
+}
+
+impl SourceClient {
+    /// Fetch the catalog URL from `offset`, following redirects as the policy allows.
+    pub async fn get(&self, offset: u64) -> crate::Result<Download> {
+        let range = (offset != 0).then(|| format!("bytes={offset}-"));
+        self.send(self.url.clone(), range, None).await
+    }
+
+    /// Fetch the inclusive range from the URL that answered the first request. A server
+    /// whose representation has changed answers with a full response.
+    pub async fn range(
+        &self,
+        target: &SourceTarget,
+        start: u64,
+        end: u64,
+    ) -> crate::Result<Download> {
+        self.policy
+            .check_parsed(&target.url)
+            .map_err(|f| crate::Error::Invalid(f.to_string()))?;
+        let range = Some(format!("bytes={start}-{end}"));
+        self.send(target.url.clone(), range, target.etag.as_deref())
+            .await
+    }
+
+    /// Whether `target` was reached through a redirect, so resolving it again can help.
+    pub fn redirected(&self, target: &SourceTarget) -> bool {
+        target.url != self.url
+    }
+
+    async fn send(
+        &self,
+        url: Url,
+        range: Option<String>,
+        if_range: Option<&str>,
+    ) -> crate::Result<Download> {
+        #[cfg(any(test, feature = "failpoints"))]
+        if probe::intercept(url.as_str()) {
+            return Err(crate::Error::invalid("owned test refused outbound send"));
+        }
+        let mut request = self
+            .client
+            .get(url)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity");
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        if let Some(tag) = if_range {
+            request = request.header(reqwest::header::IF_RANGE, tag);
+        }
+        if let Some(token) = &self.bearer {
+            request = request.bearer_auth(token);
+        }
+        if let Some(hook) = HOOK.get() {
+            let mut headers = Vec::new();
+            hook(&mut |k, v| headers.push((k.to_string(), v.to_string())));
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+        }
+        let remaining = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.policy.timeout);
+        if remaining.is_zero() {
+            return Err(crate::Error::Timeout);
+        }
+        match request.timeout(remaining).send().await {
+            Ok(response) => Ok(Download(response)),
+            Err(e) => {
+                if let Some(f) = self.failed.lock().take() {
+                    return Err(crate::Error::Invalid(f.to_string()));
+                }
+                if e.is_timeout() || Instant::now() >= self.deadline {
+                    return Err(crate::Error::Timeout);
+                }
+                let what = if e.is_redirect() {
+                    "the download redirect failed"
+                } else {
+                    "the download request failed"
+                };
+                Err(crate::Error::Invalid(hidden(self.url.as_str(), what, &e)))
+            }
         }
     }
 }
@@ -1298,8 +1452,7 @@ impl OutboundPolicy {
         offset: u64,
         bearer: Option<&str>,
     ) -> crate::Result<Download> {
-        self.open_source_range(url, deadline, offset, None, bearer)
-            .await
+        self.source_client(url, deadline, bearer)?.get(offset).await
     }
 
     /// Static destination and credential checks also apply to local cache hits.
@@ -1321,65 +1474,23 @@ impl OutboundPolicy {
         Ok(u)
     }
 
-    /// Fetch a bounded byte range under the same credential and redirect policy.
-    pub async fn open_source_range(
+    /// Check the catalog URL and build the client that one transfer keeps.
+    pub fn source_client(
         &self,
         url: &str,
         deadline: Instant,
-        offset: u64,
-        end: Option<u64>,
         bearer: Option<&str>,
-    ) -> crate::Result<Download> {
-        #[cfg(any(test, feature = "failpoints"))]
-        if probe::intercept(url) {
-            return Err(crate::Error::invalid("owned test refused outbound send"));
-        }
-        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
-        let u = self.check_source_url(url, bearer.is_some())?;
+    ) -> crate::Result<SourceClient> {
+        let checked = self.check_source_url(url, bearer.is_some())?;
         let failed = Arc::new(Mutex::new(None));
-        let client = self.async_client(bearer.is_some(), url, deadline, &failed)?;
-        let mut request = client
-            .get(u)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity");
-        if let Some(end) = end {
-            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-{end}"));
-        } else if offset != 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-        }
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
-        if let Some(hook) = HOOK.get() {
-            let mut headers = Vec::new();
-            hook(&mut |k, v| headers.push((k.to_string(), v.to_string())));
-            for (name, value) in headers {
-                request = request.header(name, value);
-            }
-        }
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .min(self.timeout);
-        if remaining.is_zero() {
-            return Err(crate::Error::Timeout);
-        }
-        match request.timeout(remaining).send().await {
-            Ok(response) => Ok(Download(response)),
-            Err(e) => {
-                if let Some(f) = failed.lock().take() {
-                    return Err(failure(f));
-                }
-                if e.is_timeout() || Instant::now() >= deadline {
-                    return Err(crate::Error::Timeout);
-                }
-                let what = if e.is_redirect() {
-                    "the download redirect failed"
-                } else {
-                    "the download request failed"
-                };
-                Err(crate::Error::Invalid(hidden(url, what, &e)))
-            }
-        }
+        Ok(SourceClient {
+            policy: self.clone(),
+            url: checked,
+            bearer: bearer.map(str::to_owned),
+            deadline,
+            client: self.async_client(bearer.is_some(), url, deadline, &failed)?,
+            failed,
+        })
     }
 }
 

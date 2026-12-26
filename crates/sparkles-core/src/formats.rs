@@ -735,6 +735,17 @@ pub const BACKUP_RECIPIENTS: FileKind = FileKind {
     reads: &[1],
 };
 
+/// The catalog's source store, whose entries can all be fetched again. Its object
+/// manifests and access records carry a `format` of their own.
+pub const SOURCE_STORE: FileKind = FileKind {
+    id: "source-store",
+    files: ".source-store/ of the server data directory",
+    marker: "`sparkles-source-store N` in .source-store/FORMAT; another version refuses source loads and is left untouched",
+    class: Class::Derived,
+    writes: 2,
+    reads: &[2],
+};
+
 /// Outer framing for backup manifests whose JSON exceeds 16 MiB.
 /// Requires an SPKM v1 reader in addition to the inner dataset or run
 /// reader. At most 32 pages of 4 MiB are allowed, with a 192 MiB stored
@@ -983,6 +994,7 @@ pub const KINDS: &[&FileKind] = &[
     &ANNOTATIONS,
     &SOURCE_MANIFEST,
     &CURRENT_SOURCES,
+    &SOURCE_STORE,
     &LINK,
     &CATALOG,
     &MIGRATION_STATE,
@@ -2000,6 +2012,8 @@ mod tests {
         assert_eq!(VIEW_STATE.writes, crate::view_contract::persist::FORMAT);
         assert_eq!(VIEW_STATE.reads, crate::view_contract::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
+        let sources = kind("source-store").expect("the source store must be registered");
+        assert_eq!((sources.writes, sources.reads), (2, &[2][..]));
         let kept = kind("kept-classification").expect("kept-classification must be registered");
         assert_eq!(kept.writes, 2);
         assert_eq!(kept.reads, [1, 2]);

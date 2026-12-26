@@ -691,3 +691,32 @@ fn a_segment_tier_opens_with_the_server() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("tier.toml"), "{err}");
 }
+
+/// A source import root must not expose the server's own files (spec C30, Phase 3A).
+#[cfg(unix)]
+#[test]
+fn unsafe_source_roots_stop_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let data = base.join("data");
+    let attached = base.join("attached");
+    let inside = data.join("imports");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir(&attached).unwrap();
+    for root in [Path::new("/"), &base, &data, &inside, &attached] {
+        let out = Command::new(BIN)
+            .args(["serve", "--port", "0", "--data"])
+            .arg(&data)
+            .arg("--loc")
+            .arg(format!("ds={}", attached.join("db").display()))
+            .arg("--source-file-root")
+            .arg(root)
+            .env_remove("SPARKLES_AUTH_CONFIG")
+            .env_remove("SPARKLES_BACKUP_CONFIG")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{root:?} was accepted");
+        assert!(error.contains("source-file-root"), "{root:?}: {error}");
+    }
+}

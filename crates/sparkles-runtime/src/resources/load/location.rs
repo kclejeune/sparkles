@@ -8,7 +8,8 @@ const STORE_BYTES: u64 = 128 << 30;
 #[derive(Clone, Debug, clap::Args)]
 #[group(skip)]
 pub struct SourceConfig {
-    /// Maximum compressed catalog bytes. Evict oldest unpinned entries first.
+    /// Maximum stored catalog source bytes, counting shared chunks once. The unpinned
+    /// source installed first is evicted first.
     #[arg(long, default_value_t = STORE_BYTES)]
     pub source_store_bytes: u64,
     /// Maximum raw bytes held for resumable transfers, including the active file.
@@ -17,7 +18,8 @@ pub struct SourceConfig {
     /// Keep this raw SHA-256 digest in the source store. Repeat for several pins.
     #[arg(long, value_parser = pin)]
     pub source_pin: Vec<String>,
-    /// Permit file:/// distributions beneath this canonical absolute directory.
+    /// Permit file:/// distributions beneath this canonical absolute directory, which
+    /// must not contain the data directory or a dataset, or lie inside one.
     #[arg(long, value_parser = root)]
     pub source_file_root: Vec<PathBuf>,
     /// Permit reads from this S3 bucket using the server's AWS configuration.
@@ -39,6 +41,50 @@ impl Default for SourceConfig {
     }
 }
 
+impl SourceConfig {
+    /// Refuse import roots that would expose the server's own files, such as source
+    /// credentials, tokens and other datasets.
+    pub fn check_roots<'a>(
+        &self,
+        locations: impl IntoIterator<Item = &'a Path>,
+    ) -> std::result::Result<(), String> {
+        if self.source_file_root.is_empty() {
+            return Ok(());
+        }
+        for location in locations {
+            let location = resolve(location);
+            if let Some(root) = self
+                .source_file_root
+                .iter()
+                .find(|r| r.starts_with(&location) || location.starts_with(r))
+            {
+                return Err(format!(
+                    "--source-file-root {} overlaps the server's directory {}",
+                    root.display(),
+                    location.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The canonical form of a path whose last components may not exist yet.
+fn resolve(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for base in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (base.canonicalize(), path.strip_prefix(base)) {
+            // Joining an empty rest would add a trailing separator.
+            return if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            };
+        }
+    }
+    path
+}
+
 fn pin(value: &str) -> std::result::Result<String, String> {
     if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(value.to_ascii_lowercase())
@@ -51,12 +97,13 @@ fn root(value: &str) -> std::result::Result<PathBuf, String> {
     let path = Path::new(value);
     if cfg!(unix)
         && path.is_absolute()
+        && path.parent().is_some()
         && path.is_dir()
         && path.canonicalize().is_ok_and(|p| p == path)
     {
         Ok(path.to_owned())
     } else {
-        Err("expected a canonical absolute directory on Unix".into())
+        Err("expected a canonical absolute directory other than / on Unix".into())
     }
 }
 
@@ -128,6 +175,24 @@ impl Location {
         }
     }
 
+    /// Whether the source reads with the server's own authority.
+    pub(super) fn scoped(&self) -> bool {
+        !matches!(self, Self::Http)
+    }
+
+    /// A dataset attached after startup can lie beneath an import root.
+    pub(super) fn outside<'a>(
+        &self,
+        locations: impl IntoIterator<Item = &'a Path>,
+    ) -> ApiResult<()> {
+        match self {
+            Self::File(path) if locations.into_iter().any(|l| path.starts_with(resolve(l))) => {
+                Err(not_enabled())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn authorize(&self, config: &SourceConfig) -> ApiResult<()> {
         match self {
             Self::Http => Ok(()),
@@ -142,11 +207,13 @@ impl Location {
             }
             #[cfg(feature = "backup")]
             Self::S3 { bucket, .. } if config.source_s3_bucket.contains(bucket) => Ok(()),
-            _ => Err(forbidden(
-                "the source location is not enabled by the operator",
-            )),
+            _ => Err(not_enabled()),
         }
     }
+}
+
+fn not_enabled() -> crate::http::ApiError {
+    forbidden("the source location is not enabled by the operator")
 }
 
 /// Open every component, including the configured root, relative to its pinned
