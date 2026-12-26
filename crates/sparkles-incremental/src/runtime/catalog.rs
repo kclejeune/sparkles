@@ -457,7 +457,10 @@ impl Runtime {
                 reason: why.clone(),
             };
         } else if let Some(err) = &e.error {
-            v.state = ViewState::Failed { error: err.clone() };
+            v.state = ViewState::Failed {
+                code: super::round::VIEW_FAILED.into(),
+                error: err.clone(),
+            };
         }
         let Some(i) = snapshot else {
             return v;
@@ -497,7 +500,10 @@ impl Runtime {
             Status::Failed { code, message } if code != "view-failed" => ViewState::Suspended {
                 reason: format!("{code}: {message}"),
             },
-            Status::Failed { message, .. } => ViewState::Failed { error: message },
+            Status::Failed { code, message } => ViewState::Failed {
+                code,
+                error: message,
+            },
         };
         // a graph view is as current as its graph, which the round writes last
         if v.output_graph.is_some()

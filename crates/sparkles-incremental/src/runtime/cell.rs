@@ -469,6 +469,10 @@ impl Slot {
                 self.recompute_local_limit();
                 let retired = self.circuit.drain_retired();
                 let (code, message) = super::round::failure(&e);
+                tracing::warn!(
+                    target: "sparkles::incr::runtime",
+                    "a live query failed ({code}): {e}"
+                );
                 (
                     crate::live::QueuedEvent::new(LiveEvent::Error { code, message }, None),
                     retired,

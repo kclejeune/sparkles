@@ -553,6 +553,7 @@ impl Recovery {
             pending_config: None,
             format_version: crate::text::TEXT_INDEX_FORMAT,
             last_rebuild: None,
+            code: failed.map(|_| super::index_health::INDEX_FAILED_CODE.into()),
             message,
         }
     }
@@ -1452,7 +1453,12 @@ mod tests {
         update(&store, r#"INSERT DATA { <urn:b> <urn:p> "fox" }"#);
         let stale = store.text_status().unwrap();
         assert_eq!(stale.state, "stale");
-        assert!(stale.message.unwrap().contains("injected"));
+        assert_eq!(stale.code.as_deref(), Some("index-failed"));
+        assert_eq!(
+            stale.message.as_deref(),
+            Some(super::super::index_health::INDEX_UPDATE_FAILED),
+            "the cause is only in the log"
+        );
         let rebuilt = store.rebuild_text().unwrap();
         assert_eq!(rebuilt.config.max_hits, 8);
         assert!(store.text_status().unwrap().message.is_none());

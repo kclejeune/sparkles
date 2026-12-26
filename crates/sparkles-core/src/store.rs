@@ -82,7 +82,7 @@ pub(crate) use history_limited::SnapshotCharge;
 #[cfg_attr(not(feature = "geo"), allow(dead_code))]
 pub(crate) mod append_vec;
 mod history_query;
-mod index_health;
+pub(crate) mod index_health;
 pub use index_health::{AuxiliaryIndex, DegradedIndex};
 mod index_settings;
 pub use index_settings::{INDEX_SETTINGS_FILE, IndexSettings, IndexSettingsSource};

@@ -368,7 +368,7 @@ impl ViewPrincipal {
             ViewState::Suspended { reason } if !self.details_visible(caller, &|| true) => {
                 *reason = "rebuild required".into();
             }
-            ViewState::Failed { error } if !self.details_visible(caller, &|| true) => {
+            ViewState::Failed { error, .. } if !self.details_visible(caller, &|| true) => {
                 *error = "attachment failed".into();
             }
             _ => {}

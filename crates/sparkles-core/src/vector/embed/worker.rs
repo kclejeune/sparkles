@@ -692,10 +692,18 @@ impl Work {
             .map_or(head, |s| s.saturating_sub(1).min(head))
     }
 
-    pub fn error(&mut self, message: String, subject: Option<String>) {
+    /// Record that `what` failed with `e` in the store. The status keeps the text of an
+    /// error that a caller can act on, and only the log holds that of any other.
+    pub fn store_error(&mut self, kind: FailureKind, what: &str, e: &crate::Error) {
+        self.error(kind, format!("{what}: {}", e.public_message()), None);
+    }
+
+    /// Record a failure. `message` is shown to callers.
+    pub fn error(&mut self, kind: FailureKind, message: String, subject: Option<String>) {
         tracing::warn!(target: "sparkles::embed", "vector index {}: {message}", self.name);
         self.stats.last_error = Some(EmbeddingError {
             at: crate::commit::rfc3339_ms(crate::commit::now_ms()),
+            code: kind.name().into(),
             message,
             subject,
         });

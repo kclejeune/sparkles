@@ -1355,3 +1355,93 @@ async fn provenance_json_charges_large_support_before_encoding() {
         resp.status
     );
 }
+
+/// A view and a vector index that fail on unreadable data show a stable code and a fixed
+/// message in every status route, and only the log names the cause.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_views_and_vector_indexes_show_no_causes() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        // the index builder, whose files the damage below hits
+        bulk_threshold: 0,
+        build: sparkles::builder::BuildOptions::default()
+            .with_index_format(sparkles::builder::IndexFormat::Flat),
+        ..Default::default()
+    };
+    let open =
+        || Arc::new(AppState::new(dir.path(), opts.clone(), Duration::from_secs(30)).unwrap());
+    let st = open();
+    let ds = st.create("ds", DbType::Persistent).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            br#"<urn:a> <urn:v> "[1,2]"^^<urn:x-sparkles:vector> ; <urn:p> <urn:b> ."#.to_vec(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let root = dir.path().join("databases/ds");
+    drop((ds, st));
+    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    for index in ["spo", "sop", "pso", "pos", "osp", "ops"] {
+        let path = root.join(current.trim()).join(format!("{index}.dat"));
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.write_all_at(&[255; 4], 0).unwrap();
+    }
+
+    let st = open();
+    let app = router(st.clone());
+    let private = |doc: &J| {
+        let text = doc.to_string();
+        for cause in [
+            root.to_str().unwrap(),
+            "gen-0001/",
+            ".dat",
+            "corrupt",
+            "os error",
+        ] {
+            assert!(!text.contains(cause), "{cause}: {text}");
+        }
+    };
+
+    let body = serde_json::json!({ "query": "SELECT ?s ?o { ?s <urn:p> ?o }" }).to_string();
+    let r = send(&app, req("PUT", "/$/views/ds/broken", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let task = wait_task(&st, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "failed", "{task:?}");
+    let one = get_json(&app, "/$/views/ds/broken").await;
+    let all = get_json(&app, "/$/views/ds").await;
+    for view in [&one, &all["views"][0]] {
+        assert_eq!(view["state"], "failed", "{view}");
+        assert_eq!(view["code"], "view-failed", "{view}");
+        assert_eq!(
+            view["error"],
+            "the view could not be evaluated; the server's log holds the details"
+        );
+        private(view);
+    }
+
+    let body = serde_json::json!({ "predicate": "urn:v", "dimension": 2 }).to_string();
+    let r = send(&app, req("PUT", "/$/vector/ds/broken", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let task = wait_task(&st, r.json()["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(task.state, "failed", "{task:?}");
+    let one = get_json(&app, "/$/vector/ds/broken").await;
+    let all = get_json(&app, "/$/vector/ds").await;
+    for index in [&one, &all["indexes"][0]] {
+        assert_eq!(index["state"], "failed", "{index}");
+        assert_eq!(index["code"], "index-failed", "{index}");
+        assert_eq!(
+            index["message"],
+            "the index could not be built; the server's log holds the details"
+        );
+        private(index);
+    }
+    // an administrator reads the same reason in the diagnostics of degraded indexes
+    assert_eq!(all["degradedIndexes"][0]["reason"], one["message"], "{all}");
+    let listed = get_json(&app, "/$/datasets/ds").await;
+    assert_eq!(listed["degradedIndexes"], all["degradedIndexes"]);
+    private(&listed["degradedIndexes"]);
+}

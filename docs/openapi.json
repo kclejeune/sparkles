@@ -15851,6 +15851,10 @@
           },
           {
             "properties": {
+              "code": {
+                "description": "With `failed`: `index-failed`. With `over-budget`: `over-budget`.",
+                "type": "string"
+              },
               "commit": {
                 "type": "integer"
               },
@@ -15936,6 +15940,7 @@
                 "type": "object"
               },
               "message": {
+                "description": "What `code` means. The server's log holds the cause of a failure.",
                 "type": "string"
               },
               "progress": {
@@ -37825,6 +37830,10 @@
           },
           {
             "properties": {
+              "code": {
+                "description": "`index-failed` when a build or an update of the index failed.",
+                "type": "string"
+              },
               "config": {
                 "$ref": "#/components/schemas/TextConfig"
               },
@@ -39746,6 +39755,10 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#vector-indexes"
         },
         "properties": {
+          "code": {
+            "description": "With `failed`: `index-failed`. With `over-budget`: `over-budget`.",
+            "type": "string"
+          },
           "dimension": {
             "type": "integer"
           },
@@ -39892,6 +39905,18 @@
               "lastError": {
                 "properties": {
                   "at": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "enum": [
+                      "transient",
+                      "auth",
+                      "refused",
+                      "fatal",
+                      "rejected",
+                      "read",
+                      "write"
+                    ],
                     "type": "string"
                   },
                   "message": {
@@ -40051,6 +40076,7 @@
             "type": "object"
           },
           "message": {
+            "description": "What `code` means. The server's log holds the cause of a failed build.",
             "type": "string"
           },
           "metric": {
@@ -40254,6 +40280,10 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
         },
         "properties": {
+          "code": {
+            "description": "With `failed`: `view-failed`.",
+            "type": "string"
+          },
           "columns": {
             "items": {
               "type": "string"
@@ -40275,7 +40305,7 @@
             "$ref": "#/components/schemas/ViewDefinition"
           },
           "error": {
-            "description": "With `failed`: why.",
+            "description": "With `failed`: why. An unexpected failure has a fixed message, and the server's log holds its cause.",
             "type": "string"
           },
           "evaluation": {
@@ -40524,6 +40554,10 @@
           "views": {
             "items": {
               "properties": {
+                "code": {
+                  "description": "With `failed`: `view-failed`.",
+                  "type": "string"
+                },
                 "columns": {
                   "items": {
                     "type": "string"
@@ -40545,7 +40579,7 @@
                   "$ref": "#/components/schemas/ViewDefinition"
                 },
                 "error": {
-                  "description": "With `failed`: why.",
+                  "description": "With `failed`: why. An unexpected failure has a fixed message, and the server's log holds its cause.",
                   "type": "string"
                 },
                 "evaluation": {

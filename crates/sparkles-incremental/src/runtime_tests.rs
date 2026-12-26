@@ -1842,7 +1842,7 @@ fn unsupported_options_on_disk_do_not_run() {
     // before any round, the listing already shows the failure
     for (name, _) in &bad {
         match rt.get(&s, name).unwrap().state {
-            ViewState::Failed { error } => {
+            ViewState::Failed { error, .. } => {
                 assert!(error.starts_with("unsupported-option"), "{name}: {error}")
             }
             other => panic!("{name}: {other:?} before the first round"),
@@ -1858,7 +1858,7 @@ fn unsupported_options_on_disk_do_not_run() {
     );
     for (name, _) in &bad {
         match rt.get(&s, name).unwrap().state {
-            ViewState::Failed { error } => {
+            ViewState::Failed { error, .. } => {
                 assert!(error.starts_with("unsupported-option"), "{name}: {error}")
             }
             other => panic!("{name}: {other:?}"),
@@ -1950,7 +1950,7 @@ fn later_members_in_format_1_fail_only_their_view() {
     );
     for (name, .., why) in &bad {
         match rt.get(&s, name).unwrap().state {
-            ViewState::Failed { error } => {
+            ViewState::Failed { error, .. } => {
                 assert!(error.contains(why), "{name}: {error}")
             }
             other => panic!("{name}: {other:?}"),

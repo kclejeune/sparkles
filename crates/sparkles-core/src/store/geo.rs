@@ -32,6 +32,8 @@ use crate::id::Id;
 use std::sync::Arc;
 
 #[cfg(feature = "geo")]
+use super::index_health::{INDEX_BUILD_FAILED, INDEX_UPDATE_FAILED};
+#[cfg(feature = "geo")]
 use crate::geo::column::Reuse;
 #[cfg(feature = "geo")]
 use crate::geo::index::{
@@ -325,7 +327,7 @@ impl Store {
                 };
                 if let Some(m) = failure {
                     tracing::error!(target: "sparkles::store::geo", "spatial index update failed, queries run without it: {m}");
-                    idx.note(format!("update failed: {m}; rebuild the index"));
+                    idx.note(INDEX_UPDATE_FAILED.into());
                     v = v.without_rows(ViewState::Failed);
                 } else if v.bytes() > idx.budget
                     || ((!Arc::ptr_eq(&v.overlay, &prev.overlay)
@@ -739,7 +741,7 @@ impl Store {
             });
         if let Err(e) = spawned {
             tracing::error!(target: "sparkles::store::geo", "cannot start the spatial index build: {e}");
-            failed.finish(epoch, Some(format!("build failed: {e}")), None);
+            failed.finish(epoch, Some(INDEX_BUILD_FAILED.into()), None);
         }
     }
 }
@@ -858,7 +860,7 @@ fn finish_view(
             tracing::error!(target: "sparkles::store::geo", "spatial index build failed: {e}");
             return (
                 pending(ViewState::Failed),
-                Some(format!("build failed: {e}")),
+                Some(INDEX_BUILD_FAILED.into()),
                 None,
             );
         }
@@ -867,7 +869,7 @@ fn finish_view(
             tracing::error!(target: "sparkles::store::geo", "spatial index build failed: {m}");
             return (
                 pending(ViewState::Failed),
-                Some(format!("build failed: {m}")),
+                Some(INDEX_BUILD_FAILED.into()),
                 None,
             );
         }
@@ -887,10 +889,16 @@ fn finish_view(
                 None,
             );
         }
-        _ => {
+        overlay => {
+            let why = match overlay {
+                Ok(Err(e)) => e.to_string(),
+                Err(p) => panic_message(&*p),
+                Ok(Ok(_)) => unreachable!("matched above"),
+            };
+            tracing::error!(target: "sparkles::store::geo", "spatial index overlay failed: {why}");
             return (
                 pending(ViewState::Failed),
-                Some("build failed: the overlay could not be built".into()),
+                Some(INDEX_BUILD_FAILED.into()),
                 None,
             );
         }
@@ -1319,7 +1327,8 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         let s = ds.geo_status().unwrap();
         assert_eq!(s.state, "failed");
         let m = s.message.unwrap();
-        assert!(m.contains("injected"), "{m}");
+        assert_eq!(s.code.as_deref(), Some("index-failed"));
+        assert_eq!(m, INDEX_UPDATE_FAILED, "the cause is only in the log");
         let (rows, st, _) = window(ds.snapshot(), NEAR, GraphFilter::All);
         assert!(st.fallback);
         assert_eq!(rows, names(&["gA", "g1", "g5"]));

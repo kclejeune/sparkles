@@ -270,17 +270,13 @@ pub enum ViewState {
     /// at the head commit
     Current,
     /// maintained, this many commits behind the head
-    Behind {
-        commits: u64,
-    },
+    Behind { commits: u64 },
     /// not maintained until a rebuild (`over-budget`, `pass-timeout`, `cancelled`,
     /// `declassify-required`)
-    Suspended {
-        reason: String,
-    },
-    Failed {
-        error: String,
-    },
+    Suspended { reason: String },
+    /// not maintained: `code` is `view-failed`, and `error` is written for callers, so
+    /// the text of an unexpected failure is only in the log
+    Failed { code: String, error: String },
 }
 
 /// A view as `GET /$/views/{ds}` lists it.

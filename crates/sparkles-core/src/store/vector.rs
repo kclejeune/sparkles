@@ -25,6 +25,7 @@
 //!   building it. Files that are missing, damaged or made for another configuration or
 //!   generation are removed and built again.
 
+use super::index_health::{INDEX_BUILD_FAILED, failure_code};
 use super::{AuxiliaryIndex, DegradedIndex, Snapshot, Store};
 use crate::error::{Error, Result};
 use crate::vector::config::{
@@ -809,6 +810,7 @@ impl Store {
             state: state.into(),
             progress: (state == "building")
                 .then(|| f32::from_bits(e.progress.load(Ordering::Relaxed))),
+            code: failure_code(state),
             message: info.message.clone(),
             generation: snap.generation.name.clone(),
             rows: built.as_ref().map_or(0, |b| b.segment.rows() as u64),
@@ -1314,7 +1316,7 @@ impl Store {
                     }
                     Ok(Err(e)) => {
                         tracing::error!(target: "sparkles::store::vector", "vector index {} build failed: {e}", entry.name);
-                        entry.finish(epoch, "failed", Some(format!("build failed: {e}")), None);
+                        entry.finish(epoch, "failed", Some(INDEX_BUILD_FAILED.into()), None);
                     }
                     Err(p) => {
                         let m = p
@@ -1323,13 +1325,13 @@ impl Store {
                             .or_else(|| p.downcast_ref::<String>().cloned())
                             .unwrap_or_else(|| "panic".into());
                         tracing::error!(target: "sparkles::store::vector", "vector index {} build failed: {m}", entry.name);
-                        entry.finish(epoch, "failed", Some(format!("build failed: {m}")), None);
+                        entry.finish(epoch, "failed", Some(INDEX_BUILD_FAILED.into()), None);
                     }
                 }
             });
         if let Err(e) = spawned {
             tracing::error!(target: "sparkles::store::vector", "cannot start the vector index build: {e}");
-            failed.finish(epoch, "failed", Some(format!("build failed: {e}")), None);
+            failed.finish(epoch, "failed", Some(INDEX_BUILD_FAILED.into()), None);
         }
     }
 }

@@ -299,9 +299,8 @@ fn build_task(
                 built => built?,
             };
             match &v.state {
-                sparkles::incr::ViewState::Failed { error } => {
-                    // the evaluation's own error can name files, so only the log holds it
-                    sparkles::error::report_internal(format_args!("view {name}: {error}"));
+                // the runtime logged the cause
+                sparkles::incr::ViewState::Failed { .. } => {
                     Err(sparkles_runtime::state::TaskFailure::error(format!(
                         "view {name} could not be evaluated; GET /$/views/{}/{name} shows its state",
                         followed.name

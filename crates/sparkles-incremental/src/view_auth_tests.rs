@@ -1155,7 +1155,7 @@ fn detached_read_resolves_the_policy_again_before_returning_attached_rows() {
     assert!(!failure.to_string().contains("no principal"));
     assert!(
         matches!(rt.get_readable(&s, "teams", Some(&caller)).unwrap().0.state,
-        crate::ViewState::Failed { error } if !error.contains("no principal"))
+        crate::ViewState::Failed { error, .. } if !error.contains("no principal"))
     );
     rt.rebuild("teams").unwrap();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);

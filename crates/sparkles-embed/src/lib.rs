@@ -70,6 +70,20 @@ pub enum Error {
     Stopped,
 }
 
+impl Error {
+    /// The text for the status of a model and for remote callers. The text of a snapshot
+    /// that does not load and of a model that fails can name files, so the caller of the
+    /// runtime logs the error itself.
+    pub fn public_message(&self) -> String {
+        match self {
+            Error::Snapshot(_) | Error::Model(_) => {
+                "the local embedding model could not be loaded or run; the server's log holds the details".into()
+            }
+            e => e.to_string(),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The element type of the weights in memory.
@@ -605,7 +619,7 @@ fn dispatch(
                         let mut s = shared.status.lock();
                         s.state = State::Unloaded;
                         s.failures += 1;
-                        s.last_error = Some(e.to_string());
+                        s.last_error = Some(e.public_message());
                     }
                     finish(&shared, job, Err(e));
                     continue;
@@ -651,7 +665,7 @@ fn dispatch(
             {
                 let mut s = shared.status.lock();
                 s.failures += 1;
-                s.last_error = Some(e.to_string());
+                s.last_error = Some(e.public_message());
             }
             finish(&shared, job, Err(e));
         } else if job.done == job.texts.len() {

@@ -204,6 +204,11 @@ pub struct EmbeddingScan {
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddingError {
     pub at: String,
+    /// the kind of the failure: `transient`, `auth`, `refused`, `fatal`, `rejected`,
+    /// `read` or `write`
+    #[serde(default)]
+    pub code: String,
+    /// what failed, without the text of an unexpected failure, which the log holds
     pub message: String,
     /// the subject whose input failed, when one did
     #[serde(default, skip_serializing_if = "Option::is_none")]

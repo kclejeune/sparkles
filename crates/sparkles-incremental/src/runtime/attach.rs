@@ -506,7 +506,7 @@ impl Runtime {
                 if let Err(e) = self.attach(store, &mut reg, &name, &mut deferred.retired) {
                     tracing::warn!(target: "sparkles::incr::runtime", "view {name}: {e}");
                     if let Some(entry) = reg.views.get_mut(&name) {
-                        entry.error = Some(e.to_string());
+                        entry.error = Some(super::round::public_failure(&e));
                     }
                 }
             }

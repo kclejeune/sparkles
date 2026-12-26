@@ -246,6 +246,10 @@ pub struct GeoStatus {
     /// build progress (0–1) while `building`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
+    /// why the index is `failed` (`index-failed`) or `over-budget` (`over-budget`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// what `code` means, without the cause of a failure, which the log holds
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// the generation the base was built for
@@ -491,6 +495,7 @@ mod tests {
             enabled: true,
             state: IndexState::OverBudget.as_str().into(),
             progress: None,
+            code: None,
             message: None,
             generation: "gen-0001".into(),
             commit: 3,

@@ -263,11 +263,7 @@ fn start_wait(
                 return Err(TaskFailure::error(format!("vector index {name}: {why}")));
             }
             if s.state == "failed" {
-                // the build's own error can name files, so only the log holds it
-                sparkles::error::report_internal(format_args!(
-                    "vector index {name}: {}",
-                    s.message.as_deref().unwrap_or("failed")
-                ));
+                // the store logged the cause
                 return Err(TaskFailure::error(format!(
                     "vector index {name} could not be built; GET /$/vector/{}/{name} shows its state",
                     ds.name

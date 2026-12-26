@@ -117,13 +117,31 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The code of a view that cannot be evaluated.
+pub(super) const VIEW_FAILED: &str = "view-failed";
+
+/// The message of a view whose evaluation failed for a reason that only the log holds.
+const VIEW_FAILED_MESSAGE: &str =
+    "the view could not be evaluated; the server's log holds the details";
+
+/// The code and the public message of `e`, which the caller logs.
 pub(super) fn failure(e: &Error) -> (String, String) {
     let code = match e {
         Error::Timeout | Error::Cancelled => "pass-timeout",
         Error::BudgetExceeded(_) => "over-budget",
-        _ => "view-failed",
+        _ => VIEW_FAILED,
     };
-    (code.to_string(), e.to_string())
+    (code.to_string(), public_failure(e))
+}
+
+/// The text of `e` for the status of a view and its readers. An unexpected failure has a
+/// fixed message, since its text can name files, and the caller of this function logs it.
+pub(super) fn public_failure(e: &Error) -> String {
+    if e.is_internal() {
+        VIEW_FAILED_MESSAGE.into()
+    } else {
+        e.to_string()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -477,7 +495,7 @@ impl Runtime {
         let (code, message) = failure(e);
         tracing::warn!(
             target: "sparkles::incr::runtime",
-            "a view circuit failed ({code}): {message}"
+            "a view circuit failed ({code}): {e}"
         );
         st.fail_live_subs(e, deferred);
         st.clear_history();
@@ -1455,4 +1473,26 @@ fn aligned_retainers_share_a_transition_and_lagged_readers_replay_their_suffix()
     assert_eq!(two.delta.removed, again.delta.removed);
     assert!(matches!(b.lock().step(at + 2), ReplayStep::Next(_)));
     assert!(matches!(b.lock().step(at + 3), ReplayStep::Done));
+}
+
+/// The status of a view keeps the text of an error that a caller can act on. The text of
+/// an unexpected failure can name files, so it is only in the log.
+#[test]
+fn unexpected_failures_have_a_fixed_message() {
+    let marker = "/srv/marker-secret/gen-0001/pos.dat: Permission denied (os error 13)";
+    for e in [
+        Error::Io(std::io::Error::other(marker)),
+        Error::Corrupt(marker.into()),
+        crate::error("view-failed", marker),
+    ] {
+        let (code, message) = failure(&e);
+        assert_eq!(code, "view-failed");
+        assert_eq!(
+            message,
+            "the view could not be evaluated; the server's log holds the details"
+        );
+    }
+    let (code, message) = failure(&Error::NotFound("no principal team".into()));
+    assert_eq!(code, "view-failed");
+    assert!(message.contains("no principal team"), "{message}");
 }

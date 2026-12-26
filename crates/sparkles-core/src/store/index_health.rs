@@ -37,7 +37,31 @@ impl std::fmt::Display for AuxiliaryIndex {
     }
 }
 
-/// The reason a configured auxiliary index is unavailable. Reasons can name paths.
+/// The code of a derived index whose build or update failed.
+pub(crate) const INDEX_FAILED_CODE: &str = "index-failed";
+
+/// The message of a derived index whose build failed. The cause can name files, so only
+/// the log holds it.
+pub(crate) const INDEX_BUILD_FAILED: &str =
+    "the index could not be built; the server's log holds the details";
+
+/// The message of a derived index that a commit could not update. Only the log holds the
+/// cause.
+#[cfg(any(feature = "geo", feature = "text"))]
+pub(crate) const INDEX_UPDATE_FAILED: &str =
+    "the index could not be updated; rebuild it. The server's log holds the details";
+
+/// The code of a derived index's status in `state`, for a state that is a failure.
+pub(crate) fn failure_code(state: &str) -> Option<String> {
+    match state {
+        "failed" => Some(INDEX_FAILED_CODE.into()),
+        "over-budget" => Some("over-budget".into()),
+        _ => None,
+    }
+}
+
+/// The reason a configured auxiliary index is unavailable. It is written for remote
+/// callers, and the log holds the cause of an unexpected failure.
 #[derive(Clone, Debug)]
 pub struct DegradedIndex {
     pub index: AuxiliaryIndex,
@@ -120,9 +144,14 @@ impl Store {
     /// Called only during open, before background snapshot publishers start.
     pub(super) fn index_open_failed(&self, index: AuxiliaryIndex, error: Error) {
         tracing::error!(target: "sparkles::store", root = ?self.root, %index, %error, "opening without auxiliary index");
+        let reason = if error.is_internal() {
+            "the index settings could not be read; the server's log holds the details".into()
+        } else {
+            error.to_string()
+        };
         let mut snap = (*self.snapshot()).clone();
         Arc::make_mut(snap.index_failures.get_or_insert_with(Default::default))
-            .push(DegradedIndex::new(index, error.to_string()));
+            .push(DegradedIndex::new(index, reason));
         self.current.store(Arc::new(snap));
     }
 

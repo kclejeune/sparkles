@@ -83,7 +83,7 @@ impl Store {
                 Err(e @ Error::Unsupported(_)) => Some(e.to_string()),
                 _ => None,
             };
-            let unreadable = parsed.as_ref().err().map(unreadable);
+            let unreadable = parsed.as_ref().err().map(|e| unreadable(&file.path, e));
             let def = if file.kind == FAILED_VIEW {
                 parsed
                     .ok()
@@ -329,12 +329,16 @@ pub struct StoredView {
     pub file: DefinitionFile,
 }
 
-/// Why a view whose definition failed to parse with `e` does not run.
-fn unreadable(e: &Error) -> String {
+/// Why a view whose definition at `path` failed to parse with `e` does not run. Callers
+/// of the server read it in the view's status, so it leaves out the file, which the log
+/// names.
+fn unreadable(path: &str, e: &Error) -> String {
+    tracing::warn!(target: "sparkles::store::definitions", "view definition {path}: {e}");
+    let file = format!("{path}: ");
     match e {
         // its display speaks of a corrupt index
-        Error::Corrupt(m) => format!("invalid-view: {m}"),
-        e => format!("{}: {e}", e.code()),
+        Error::Corrupt(m) => format!("invalid-view: {}", m.replace(&file, "")),
+        e => format!("{}: {}", e.code(), e.to_string().replace(&file, "")),
     }
 }
 
@@ -415,7 +419,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
                 if matches!(err, Error::Unsupported(_)) {
                     newer = Some(err.to_string());
                 }
-                reason = Some(unreadable(&err));
+                reason = Some(unreadable(&path, &err));
                 (views::ViewDef::default(), None)
             }
         };

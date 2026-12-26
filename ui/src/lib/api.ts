@@ -3287,7 +3287,7 @@ export type EmbeddingStatus = {
   embedded: number;
   requests: number;
   failed: number;
-  lastError?: { at: string; message: string; subject?: string };
+  lastError?: { at: string; code?: string; message: string; subject?: string };
   /** When the worker tries again, in backoff. */
   retryAt?: string;
   lastBatch?: { at: string; inputs: number; ms: number };

@@ -664,7 +664,7 @@ impl Runtime {
         let (code, message) = super::round::failure(e);
         tracing::warn!(
             target: "sparkles::incr::runtime",
-            "internal circuit {} failed ({code}): {message}",
+            "internal circuit {} failed ({code}): {e}",
             cell.spec.id
         );
         // Clear both circuit state and retained tally storage so a failed handle never

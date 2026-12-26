@@ -504,7 +504,10 @@ impl Adapter {
             sparkles_embed::Error::Busy => {
                 CallError::Transient(e.to_string(), Some(Duration::from_secs(1)))
             }
-            e => CallError::Fatal(e.to_string()),
+            e => {
+                tracing::error!(target: "sparkles::model_store", "local embedding failed: {e}");
+                CallError::Fatal(e.public_message())
+            }
         })?;
         if let Some(d) = dimension {
             let renorm = self.0.info().normalize;

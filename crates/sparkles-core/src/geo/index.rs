@@ -1449,6 +1449,17 @@ impl GeoIndex {
     pub(crate) fn status(&self, snap: &Snapshot) -> GeoStatus {
         let view = snap.geo.as_deref();
         let state = view.map_or(IndexState::Building(0.0), GeoView::state);
+        let progress = match state {
+            IndexState::Building(p) => Some(p),
+            _ => None,
+        };
+        let state: String = match state {
+            // a snapshot's own states never reach the live status
+            IndexState::Txn | IndexState::Historical | IndexState::Off => IndexState::Failed,
+            s => s,
+        }
+        .as_str()
+        .into();
         let info = self.info.lock();
         let base = view.and_then(|v| v.base.as_ref());
         let counts = base.map(|b| b.column.counts()).unwrap_or_default();
@@ -1467,17 +1478,9 @@ impl GeoIndex {
         } = counts;
         GeoStatus {
             enabled: true,
-            state: match state {
-                // a snapshot's own states never reach the live status
-                IndexState::Txn | IndexState::Historical | IndexState::Off => {
-                    IndexState::Failed.as_str().into()
-                }
-                s => s.as_str().into(),
-            },
-            progress: match state {
-                IndexState::Building(p) => Some(p),
-                _ => None,
-            },
+            code: crate::store::index_health::failure_code(&state),
+            state,
+            progress,
             message: info.message.clone(),
             generation: base
                 .map(|b| b.generation_name.clone())

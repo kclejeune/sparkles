@@ -9796,6 +9796,8 @@ export interface components {
             enabled: false;
             state?: string;
         } | {
+            /** @description With `failed`: `index-failed`. With `over-budget`: `over-budget`. */
+            code?: string;
             commit: number;
             config: components["schemas"]["GeoConfig"];
             /** @description Literals per CRS IRI. */
@@ -9823,6 +9825,7 @@ export interface components {
                 overlayBytes: number;
                 treeBytes: number;
             };
+            /** @description What `code` means. The server's log holds the cause of a failure. */
             message?: string;
             progress?: number;
             rows: {
@@ -16554,6 +16557,8 @@ export interface components {
             enabled: false;
             state?: string;
         } | {
+            /** @description `index-failed` when a build or an update of the index failed. */
+            code?: string;
             config: components["schemas"]["TextConfig"];
             diskBytes: number;
             docs: number;
@@ -17112,6 +17117,8 @@ export interface components {
         };
         /** @description One vector index: its configuration and state. */
         VectorIndexStatus: {
+            /** @description With `failed`: `index-failed`. With `over-budget`: `over-budget`. */
+            code?: string;
             dimension: number;
             embedding?: {
                 appliedSeq: number;
@@ -17159,6 +17166,8 @@ export interface components {
                 };
                 lastError?: {
                     at: string;
+                    /** @enum {string} */
+                    code?: "transient" | "auth" | "refused" | "fatal" | "rejected" | "read" | "write";
                     message: string;
                     subject?: string;
                 };
@@ -17201,6 +17210,7 @@ export interface components {
                 residency: "heap" | "mmap";
                 segmentBytes: number;
             };
+            /** @description What `code` means. The server's log holds the cause of a failed build. */
             message?: string;
             /** @enum {string} */
             metric: "cosine" | "dot" | "euclidean";
@@ -17253,6 +17263,8 @@ export interface components {
         };
         /** @description A view with its state. */
         View: {
+            /** @description With `failed`: `view-failed`. */
+            code?: string;
             columns?: string[];
             /** @description The commit its rows reflect. */
             commit?: number;
@@ -17260,7 +17272,7 @@ export interface components {
             commits?: number;
             dataset?: string;
             definition: components["schemas"]["ViewDefinition"];
-            /** @description With `failed`: why. */
+            /** @description With `failed`: why. An unexpected failure has a fixed message, and the server's log holds its cause. */
             error?: string;
             /**
              * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.
@@ -17353,6 +17365,8 @@ export interface components {
         ViewList: {
             dataset: string;
             views: {
+                /** @description With `failed`: `view-failed`. */
+                code?: string;
                 columns?: string[];
                 /** @description The commit its rows reflect. */
                 commit?: number;
@@ -17360,7 +17374,7 @@ export interface components {
                 commits?: number;
                 dataset?: string;
                 definition?: components["schemas"]["ViewDefinition"];
-                /** @description With `failed`: why. */
+                /** @description With `failed`: why. An unexpected failure has a fixed message, and the server's log holds its cause. */
                 error?: string;
                 /**
                  * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.

@@ -597,6 +597,10 @@ pub struct TextStatus {
     pub format_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_rebuild: Option<RebuildInfo>,
+    /// `index-failed` when an update or a build of the index failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// why the index is not ready, without the cause of a failure, which the log holds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -1515,7 +1519,7 @@ mod imp {
         live: Mutex<Live>,
         epoch: AtomicU64,
         /// set when an update's text maintenance failed: queries get 503 until a rebuild
-        stale: Mutex<Option<String>>,
+        stale: Mutex<Option<&'static str>>,
         last_rebuild: Mutex<Option<RebuildInfo>>,
         fail_next_commit: AtomicBool,
         /// the tick seals and checkpoints (off only in tests)
@@ -4477,7 +4481,7 @@ mod imp {
             live.staged = 0;
             live.removed.clear();
             live.removed_since = None;
-            *self.stale.lock() = Some(e.to_string());
+            *self.stale.lock() = Some(crate::store::index_health::INDEX_UPDATE_FAILED);
         }
 
         /// Bring the index to `snap` given the quads changed since its commit, each with
@@ -5053,7 +5057,7 @@ mod imp {
                 self.fail_locked(&mut live, &e);
             }
             let searcher = live.reader.searcher();
-            let stale = self.stale.lock().clone();
+            let stale = *self.stale.lock();
             let seq = view.map_or(0, |v| v.seq);
             let state = match view.map(|v| &v.source) {
                 Some(ViewSource::Unavailable(state)) => state.name(),
@@ -5076,7 +5080,8 @@ mod imp {
                 pending_config: None,
                 format_version: FORMAT,
                 last_rebuild: self.last_rebuild.lock().clone(),
-                message: stale,
+                code: stale.map(|_| crate::store::index_health::INDEX_FAILED_CODE.into()),
+                message: stale.map(str::to_owned),
             }
         }
 
@@ -5873,7 +5878,12 @@ mod imp {
             assert!(!root.path().join("text.pending.json").exists());
             let status = store.text_status().unwrap();
             assert_eq!(status.state, "stale");
-            assert!(status.message.unwrap().contains("retirement repair probe"));
+            assert_eq!(status.code.as_deref(), Some("index-failed"));
+            assert_eq!(
+                status.message.as_deref(),
+                Some(crate::store::index_health::INDEX_UPDATE_FAILED),
+                "the cause is only in the log"
+            );
             crate::sparql::update::update(
                 &store,
                 r#"INSERT DATA { <urn:after> <urn:p> "repair after retirement" }"#,

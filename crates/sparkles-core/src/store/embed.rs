@@ -952,7 +952,7 @@ impl Store {
                 w.last_pass = Some(now);
             }
             Err(e) => {
-                w.error(format!("full pass: {e}"), None);
+                w.store_error(FailureKind::Read, "full pass", &e);
                 w.retry_at = Some(backoff_until(BACKOFF));
             }
         }
@@ -1005,7 +1005,7 @@ impl Store {
             // the pass starts again after the backoff: it took over the queued pairs
             // its snapshot covers, and its commit is not reconciled yet
             pass.restart();
-            w.error(format!("full pass: {e}"), None);
+            w.store_error(FailureKind::Read, "full pass", &e);
             w.retry_at = Some(backoff_until(BACKOFF));
             return;
         }
@@ -1076,7 +1076,7 @@ impl Store {
                 Err(e) => {
                     w.stats.failed += 1;
                     w.stats.fail(FailureKind::Read, 1);
-                    w.error(format!("reading the text: {e}"), None);
+                    w.store_error(FailureKind::Read, "reading the text", &e);
                 }
                 Ok((inputs, n_vectors, subject)) => {
                     let h = if inputs.is_empty() {
@@ -1151,23 +1151,21 @@ impl Store {
             match vectors {
                 Ok(v) => v,
                 Err(e) => {
-                    w.stats.fail(
-                        match &e {
-                            CallError::Transient(..) => FailureKind::Transient,
-                            CallError::Auth(_) => FailureKind::Auth,
-                            CallError::Refused(_) => FailureKind::Refused,
-                            CallError::Fatal(_) => FailureKind::Fatal,
-                            CallError::Rejected(_) => FailureKind::Rejected,
-                        },
-                        1,
-                    );
+                    let kind = match &e {
+                        CallError::Transient(..) => FailureKind::Transient,
+                        CallError::Auth(_) => FailureKind::Auth,
+                        CallError::Refused(_) => FailureKind::Refused,
+                        CallError::Fatal(_) => FailureKind::Fatal,
+                        CallError::Rejected(_) => FailureKind::Rejected,
+                    };
+                    w.stats.fail(kind, 1);
                     let wait = match &e {
                         CallError::Auth(_) | CallError::Fatal(_) | CallError::Refused(_) => {
                             AUTH_BACKOFF
                         }
                         _ => BACKOFF,
                     };
-                    w.error(e.to_string(), None);
+                    w.error(kind, e.to_string(), None);
                     w.retry_at = Some(backoff_until(wait));
                     w.in_flight = None;
                     // the batch goes back to the front, in its order, or to a pass
@@ -1222,7 +1220,7 @@ impl Store {
                             w.failed.insert(ph, h);
                             w.stats.failed += n;
                             w.stats.fail(FailureKind::Rejected, n);
-                            w.error(msg, Some(subject));
+                            w.error(FailureKind::Rejected, msg, Some(subject));
                         }
                         Outcome::Skipped => {}
                     }
@@ -1234,7 +1232,7 @@ impl Store {
                     e,
                     Error::Rejected(_) | Error::Invalid(_) | Error::NotPermitted(_)
                 );
-                w.error(format!("writing the vectors: {e}"), None);
+                w.store_error(FailureKind::Write, "writing the vectors", &e);
                 w.stats.fail(FailureKind::Write, 1);
                 if permanent {
                     for it in &batch.items {
