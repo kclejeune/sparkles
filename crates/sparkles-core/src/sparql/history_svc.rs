@@ -703,7 +703,7 @@ fn lookup_periods(
         }
         Ok(())
     };
-    let found = log.periods(q, &ctx.snap, Some(&admit))?;
+    let found = log.periods(q, q, &ctx.snap, Some(&admit))?;
     ctx.check_rows(found.periods.len())?;
     let mut t = Table::new(vars.to_vec());
     let rows = RowMaker::new(spec, vars);

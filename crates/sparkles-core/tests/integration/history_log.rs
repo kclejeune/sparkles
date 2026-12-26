@@ -2712,6 +2712,37 @@ fn periods_charge_what_they_hold_before_it_grows() {
 }
 
 #[test]
+fn periods_charge_a_large_filter_that_matches_nothing() {
+    for persistent in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let small = StoreOptions {
+            history_cache_bytes: 1 << 20,
+            ..opts()
+        };
+        let s = match persistent {
+            true => Store::open(&dir.path().join("db"), small).unwrap(),
+            false => Store::in_memory(small),
+        };
+        upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
+        let iri = |i: usize| NamedNode::new(format!("urn:absent{i}")).unwrap();
+        let of = |role: &str, n: usize| {
+            let mut q = HistoryQuery::default();
+            match role {
+                "subject" => q.subjects = (0..n).map(|i| iri(i).into()).collect(),
+                "predicate" => q.predicates = (0..n).map(iri).collect(),
+                "object" => q.objects = (0..n).map(|i| iri(i).into()).collect(),
+                _ => q.graphs = (0..n).map(|i| iri(i).into()).collect(),
+            }
+            s.history_periods(&q)
+        };
+        for role in ["subject", "predicate", "object", "graph"] {
+            assert!(of(role, 100).unwrap().periods.is_empty(), "{role}");
+            assert!(budget_exceeded(of(role, 40_000)), "{role}");
+        }
+    }
+}
+
+#[test]
 fn a_history_query_waits_for_a_writer_under_its_controls() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

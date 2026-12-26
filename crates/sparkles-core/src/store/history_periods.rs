@@ -13,7 +13,7 @@ use super::changelog::{
 use super::diff::{Keys, QuadKey, key_id, key_quad, sort_checked_with, visible_key};
 use super::history_query::check_history_access;
 use super::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 /// What the terms read from the state may take before they are dropped and read again.
 const STATE_TERMS_BYTES: u64 = 8 << 20;
@@ -163,58 +163,64 @@ fn fold(
     }
 }
 
-/// The ids that a list of constants has in the state (`None`: no constants).
-fn ids(snap: &Snapshot, keys: &Option<Vec<Vec<u8>>>) -> Option<FxHashSet<Id>> {
-    keys.as_ref()
-        .map(|keys| keys.iter().filter_map(|k| key_id(snap, k)).collect())
+/// The ids that a list of constants has in the state, ascending (`None`: no constants),
+/// charged to `held` before the list grows.
+fn ids(
+    snap: &Snapshot,
+    keys: &Option<Vec<Vec<u8>>>,
+    check: &dyn Fn() -> Result<()>,
+    held: &mut BudgetGuard<'_>,
+) -> Result<Option<Vec<u64>>> {
+    let Some(keys) = keys else { return Ok(None) };
+    let mut ids: Vec<u64> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        if i & 0xFF == 0 {
+            check()?;
+        }
+        if let Some(id) = key_id(snap, k) {
+            held.push(&mut ids, id.0)?;
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(ids))
 }
 
 /// Visit the quads of the state that match, in index order, until `f` returns `false`.
+/// The ids of the filter's constants are charged to `held`. The prefixes scanned are made
+/// from them one at a time.
 fn state_quads(
     snap: &Snapshot,
     filter: &LogFilter,
     check: &dyn Fn() -> Result<()>,
+    held: &mut BudgetGuard<'_>,
     f: &mut dyn FnMut([Id; 4]) -> Result<bool>,
 ) -> Result<()> {
-    let [g, s, p, o] = [0, 1, 2, 3].map(|i| ids(snap, &filter.keys[i]));
+    let g = ids(snap, &filter.keys[0], check, held)?;
+    let s = ids(snap, &filter.keys[1], check, held)?;
+    let p = ids(snap, &filter.keys[2], check, held)?;
+    let o = ids(snap, &filter.keys[3], check, held)?;
     if [&g, &s, &p, &o]
         .into_iter()
-        .any(|l| l.as_ref().is_some_and(FxHashSet::is_empty))
+        .any(|l| l.as_ref().is_some_and(Vec::is_empty))
     {
         return Ok(());
     }
-    let sorted = |l: &FxHashSet<Id>| {
-        let mut v: Vec<u64> = l.iter().map(|i| i.0).collect();
-        v.sort_unstable();
-        v
+    // the index, and the constants of its first and second columns
+    let (perm, first, second) = match (&s, &p, &o, &g) {
+        (Some(s), Some(p), ..) => (Perm::Spo, Some(s), Some(p)),
+        (Some(s), None, Some(o), _) => (Perm::Sop, Some(s), Some(o)),
+        (None, Some(p), Some(o), _) => (Perm::Pos, Some(p), Some(o)),
+        (Some(s), None, None, _) => (Perm::Spo, Some(s), None),
+        (None, Some(p), None, _) => (Perm::Pso, Some(p), None),
+        (None, None, Some(o), _) => (Perm::Osp, Some(o), None),
+        (None, None, None, Some(g)) => (Perm::Gspo, Some(g), None),
+        (None, None, None, None) => (Perm::Spo, None, None),
     };
-    let one = |perm: Perm, a: &FxHashSet<Id>| -> (Perm, Vec<Vec<u64>>) {
-        (perm, sorted(a).into_iter().map(|a| vec![a]).collect())
-    };
-    let two = |perm: Perm, a: &FxHashSet<Id>, b: &FxHashSet<Id>| -> (Perm, Vec<Vec<u64>>) {
-        if a.len().saturating_mul(b.len()) > MAX_PREFIXES {
-            return one(perm, a);
-        }
-        let b = sorted(b);
-        (
-            perm,
-            sorted(a)
-                .into_iter()
-                .flat_map(|a| b.iter().map(move |b| vec![a, *b]))
-                .collect(),
-        )
-    };
-    let (perm, prefixes) = match (&s, &p, &o, &g) {
-        (Some(s), Some(p), ..) => two(Perm::Spo, s, p),
-        (Some(s), None, Some(o), _) => two(Perm::Sop, s, o),
-        (None, Some(p), Some(o), _) => two(Perm::Pos, p, o),
-        (Some(s), None, None, _) => one(Perm::Spo, s),
-        (None, Some(p), None, _) => one(Perm::Pso, p),
-        (None, None, Some(o), _) => one(Perm::Osp, o),
-        (None, None, None, Some(g)) => one(Perm::Gspo, g),
-        (None, None, None, None) => (Perm::Spo, vec![Vec::new()]),
-    };
-    let has = |l: &Option<FxHashSet<Id>>, id: Id| l.as_ref().is_none_or(|l| l.contains(&id));
+    let pairs = |b: &Vec<u64>| first.map_or(0, |a| a.len().saturating_mul(b.len()));
+    let second = second.filter(|b| pairs(b) <= MAX_PREFIXES);
+    let has =
+        |l: &Option<Vec<u64>>, id: Id| l.as_ref().is_none_or(|l| l.binary_search(&id.0).is_ok());
     let mut visit = |key: &Key| -> Result<bool> {
         let q = perm.to_quad(key);
         if has(&s, q[0]) && has(&p, q[1]) && has(&o, q[2]) && has(&g, q[3]) {
@@ -222,9 +228,9 @@ fn state_quads(
         }
         Ok(true)
     };
-    let mut more = true;
-    for prefix in &prefixes {
+    let mut scan = |prefix: &[u64]| -> Result<bool> {
         check()?;
+        let mut more = true;
         snap.scan_checked(perm, prefix, check, |c| {
             match c {
                 Chunk::Block(b, start, end) => {
@@ -242,8 +248,26 @@ fn state_quads(
             }
             Ok(more)
         })?;
-        if !more {
-            break;
+        Ok(more)
+    };
+    let Some(first) = first else {
+        scan(&[])?;
+        return Ok(());
+    };
+    for &a in first {
+        match second {
+            None => {
+                if !scan(&[a])? {
+                    return Ok(());
+                }
+            }
+            Some(second) => {
+                for &b in second {
+                    if !scan(&[a, b])? {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -252,6 +276,8 @@ fn state_quads(
 /// The memory a query for periods holds, by what holds it. Everything is charged before
 /// it is allocated.
 struct Charges<'a> {
+    /// the keys of the query's constants, their hashes and their ids in the state
+    filter: BudgetGuard<'a>,
     /// the recorded changes by quad: the table, the keys and their lists
     events: BudgetGuard<'a>,
     /// the graphs the caller may read, as looked up
@@ -317,8 +343,10 @@ impl Listing<'_> {
 }
 
 impl ChangeLog {
-    /// The periods of the quads that match `q`, up to the state of `snap`. Bounds given
-    /// as [`HistoryBound::At`] must already be resolved.
+    /// The periods of the quads that match `q`, up to the state of `snap`. The range is
+    /// that of `range`, which is `q` or holds the bounds of `q` alone, so that resolving
+    /// them copies no constants. Bounds given as [`HistoryBound::At`] must already be
+    /// resolved.
     ///
     /// A query keeps the matching changes of the whole log in memory until it ends. What
     /// it holds must fit the capacity of the store's history cache, and `admit`, such as
@@ -328,6 +356,7 @@ impl ChangeLog {
     pub(crate) fn periods(
         &self,
         q: &HistoryQuery,
+        range: &HistoryQuery,
         snap: &Arc<Snapshot>,
         admit: Option<&dyn Fn(u64) -> Result<()>>,
     ) -> Result<HistoryPeriods> {
@@ -342,15 +371,16 @@ impl ChangeLog {
         let budget = MemoryBudget::new(self.history_cache_bytes()).admitted_by(admit);
         let upto = self.prepare_unflushed(q, head, Some(&check))?;
         self.flush_with(false, &controls, Some(&budget))?;
-        let (from, to) = self.bounds(q, head, &check, Some(&budget))?;
-        let filter = q.filter();
+        let (from, to) = self.bounds(range, head, &check, Some(&budget))?;
         let access = q.access.as_ref().filter(|a| !a.reads_everything());
         let mut held = Charges {
+            filter: budget.guard(),
             events: budget.guard(),
             memo: budget.guard(),
             lists: budget.guard(),
             result: budget.guard(),
         };
+        let filter = q.filter_within(&mut held.filter)?;
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
         let mut events: FxHashMap<QuadKey, Vec<(u64, bool)>> = FxHashMap::default();
         let mut unrecorded = self.scan_with_control(
@@ -439,7 +469,7 @@ impl ChangeLog {
             let terms = std::cell::RefCell::new(budget.guard());
             let admit = |bytes: u64| terms.borrow_mut().grow(bytes);
             let mut keys = Keys::with_admission(&state.generation, Some(&admit));
-            state_quads(&state, &filter, &check, &mut |ids| {
+            state_quads(&state, &filter, &check, &mut held.filter, &mut |ids| {
                 if terms.borrow().held() > STATE_TERMS_BYTES {
                     keys = Keys::with_admission(&state.generation, Some(&admit));
                     terms.borrow_mut().resize(0)?;
@@ -487,7 +517,13 @@ impl Store {
                 "this store has no change log".into(),
             ));
         };
-        log.periods(&self.resolve_bounds(q, head, &controls)?, &snap, None)
+        let range = HistoryQuery {
+            from: q.from.clone(),
+            to: q.to.clone(),
+            ..Default::default()
+        };
+        let range = self.resolve_bounds(&range, head, &controls)?;
+        log.periods(q, &range, &snap, None)
     }
 }
 
@@ -592,6 +628,30 @@ mod tests {
         );
         assert!(matches!(cancelled, Err(Error::Cancelled)));
         assert!(listed > 0 && listed < 2_000, "{listed}");
+    }
+
+    /// Integers have an id in every state, so each constant is held although none matches.
+    #[test]
+    fn the_ids_of_a_filter_are_charged_when_nothing_matches() {
+        let s = Store::in_memory(StoreOptions::default());
+        let snap = s.snapshot();
+        let filter = HistoryQuery {
+            objects: (0..2_000)
+                .map(|i| Term::from(oxrdf::Literal::from(i64::from(i))))
+                .collect(),
+            ..Default::default()
+        }
+        .filter();
+        let run = |bytes: u64| {
+            let budget = MemoryBudget::new(bytes);
+            let mut held = budget.guard();
+            state_quads(&snap, &filter, &|| Ok(()), &mut held, &mut |_| {
+                panic!("the store is empty")
+            })
+            .map(|()| held.held())
+        };
+        assert!(run(1 << 20).unwrap() >= 16_000);
+        assert!(matches!(run(8_000), Err(Error::BudgetExceeded(_))));
     }
 
     #[test]

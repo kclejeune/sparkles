@@ -1960,8 +1960,8 @@ query to decide which quads still hold. `SERVICE hist:periods`, `GET /{ds}/histo
 period splits it into one with an unknown end and one with an unknown start, since the
 quad can have been removed and added again. A quad that no record mentions is listed from
 the state with an unknown start when the log does not reach back to the first commit. The
-fold holds the matching changes of the whole log in memory. The records being decoded, the
-changes by quad, the remembered graph permissions, the unrecorded ranges, the sorted quads,
+fold holds the matching changes of the whole log in memory. The keys and ids of the query's
+constants, the records being decoded, the changes by quad, the remembered graph permissions, the unrecorded ranges, the sorted quads,
 the terms read from the state and the periods share one budget, and each is charged before
 it grows. The query is refused past the history cache's capacity, and through SPARQL also
 past the query's own memory limit. Cancellation and deadlines end the wait for a writer or

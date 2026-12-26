@@ -9,7 +9,7 @@
 //! index of subjects, predicates, objects and graphs, so it reads only the records that
 //! may match.
 
-use super::changelog::{LogFilter, Unrecorded};
+use super::changelog::{BudgetGuard, LogFilter, Unrecorded};
 use super::diff::{QuadKey, key_quad, visible_key};
 use super::*;
 use rustc_hash::FxHashMap;
@@ -140,7 +140,9 @@ fn filter_key(t: &Term) -> Vec<u8> {
         id::write_literal_key(&l, &mut k);
         return k;
     }
-    id::term_key(t)
+    let mut k = Vec::with_capacity(id::term_key_len(t.as_ref()).unwrap_or_default());
+    id::write_term_ref_key(t.as_ref(), &mut k);
+    k
 }
 
 fn graph_filter_key(g: &GraphName) -> Vec<u8> {
@@ -167,6 +169,62 @@ impl HistoryQuery {
                 list(self.objects.iter().map(filter_key).collect()),
             ],
         }
+    }
+
+    /// [`filter`](Self::filter) under a budget: the keys, and the hashes that a scan makes
+    /// of them, are charged to `held` before they are made.
+    pub(super) fn filter_within(&self, held: &mut BudgetGuard<'_>) -> Result<LogFilter> {
+        let term = |t: &Term| id::term_key_len(t.as_ref());
+        Ok(LogFilter {
+            keys: [
+                self.keys_within(
+                    held,
+                    &self.graphs,
+                    |g| match g {
+                        GraphName::DefaultGraph => Some(0),
+                        GraphName::NamedNode(n) => n.as_str().len().checked_add(1),
+                        // nine bytes, in a buffer that grows to sixteen
+                        GraphName::BlankNode(_) => Some(16),
+                    },
+                    graph_filter_key,
+                )?,
+                self.keys_within(held, &self.subjects, term, filter_key)?,
+                self.keys_within(
+                    held,
+                    &self.predicates,
+                    |p| p.as_str().len().checked_add(1),
+                    |p| id::iri_key(p.as_str()),
+                )?,
+                self.keys_within(held, &self.objects, term, filter_key)?,
+            ],
+        })
+    }
+
+    /// The keys of one role's constants (`None`: no constants), of `len` bytes each.
+    fn keys_within<T>(
+        &self,
+        held: &mut BudgetGuard<'_>,
+        constants: &[T],
+        len: impl Fn(&T) -> Option<usize>,
+        key: impl Fn(&T) -> Vec<u8>,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        if constants.is_empty() {
+            return Ok(None);
+        }
+        // the hashes, one list of them per role
+        let hashes = (constants.len() as u64).saturating_mul(size_of::<u64>() as u64);
+        held.grow(hashes.saturating_add(size_of::<Vec<u64>>() as u64))?;
+        let mut keys = Vec::new();
+        held.reserve(&mut keys, constants.len())?;
+        for (i, c) in constants.iter().enumerate() {
+            if i & 0xFF == 0 {
+                self.check()?;
+            }
+            let bytes = len(c).ok_or_else(|| Error::invalid("a term of the query is too long"))?;
+            held.grow(bytes as u64)?;
+            keys.push(key(c));
+        }
+        Ok(Some(keys))
     }
 
     /// The query's cancellation and deadline as the options of a controlled lock wait.
