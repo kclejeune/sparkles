@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 pub(crate) const FEATURE: &str = FASTCDC_2016_1;
 /// Both native captures and copy use this state so a source piece boundary has no
 /// effect on the destination.
-pub(crate) use sparkles_core::chunking::Boundaries;
+pub(crate) type Boundaries = sparkles_core::chunking::Boundaries<sparkles_core::chunking::Backup>;
 
 /// The supported per-file chunker. Its parameters are fixed by its version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
