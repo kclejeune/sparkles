@@ -468,7 +468,8 @@ the server accepts them as one atomic upload. Otherwise preview one file at a ti
 status is 0 for `commit` and `no-change`, and 1 for a refusal, whose report is still
 printed. The preview of a patch that aborts itself has the outcome `no-change`. An
 inference preview on a server without `--profile` or `--rules` uses the endpoint's default
-rather than the inputs of the last run. `infer --server` only previews, and
+rather than the inputs of the last run, and the server's own limit applies unless
+`--max-inferred` is given. `infer --server` only previews, and
 `POST /$/reason/{ds}` starts a materialization there. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.

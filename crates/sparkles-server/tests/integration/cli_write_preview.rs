@@ -1166,6 +1166,47 @@ mod remote_infer {
         }
     }
 
+    /// A limit that was given is sent, also when it is the default of a local run, and an
+    /// omitted one leaves the server's own.
+    #[test]
+    fn a_remote_preview_sends_the_limit_it_was_given() {
+        const DISCOVERY: &str = r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
+        let dir = tempfile::tempdir().unwrap();
+        for (limit, sent) in [
+            (None, Value::Null),
+            (Some("50000000"), json!(50_000_000)),
+            (Some("7"), json!(7)),
+        ] {
+            // the answer to the run is no preview, which fails the command after the request
+            let probe = HttpProbe::responses(
+                |n| Some(("200 OK", if n == 0 { DISCOVERY } else { "{}" })),
+                "application/json",
+            );
+            let mut args = vec![
+                "infer",
+                "--server",
+                &probe.url,
+                "--dataset",
+                "ds",
+                "--dry-run",
+            ];
+            if let Some(limit) = limit {
+                args.extend(["--max-inferred", limit]);
+            }
+            expect(&invoke(dir.path(), &args), 1);
+            let requests = probe.finish();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert!(
+                requests[1]
+                    .line
+                    .starts_with("POST /$/reason/ds?dryRun=true "),
+                "{requests:?}"
+            );
+            let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(body["maxInferred"], sent, "{body}");
+        }
+    }
+
     /// An older server ignores the flag and materializes, so nothing is sent to one.
     #[test]
     fn a_server_without_reasoning_previews_receives_no_run() {

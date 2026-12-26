@@ -306,9 +306,10 @@ pub struct InferRunArgs {
     /// Threads that the run evaluates rules on (default: all cores)
     #[arg(long, value_name = "N")]
     pub threads: Option<usize>,
-    /// The derived triples the run may produce before it fails (0: no limit)
-    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
-    pub max_inferred: usize,
+    /// The derived triples the run may produce before it fails (0: no limit; default:
+    /// 50000000, or the server's own limit with --server)
+    #[arg(long, value_name = "N")]
+    pub max_inferred: Option<usize>,
     #[command(flatten)]
     pub quiet: QuietArg,
     // where fetched imports may come from
@@ -451,6 +452,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         }
     }
     let loc = loc.context("--loc is required")?;
+    let max_inferred = max_inferred.unwrap_or(state::DEFAULT_REASON_MAX_INFERRED);
     if count_only || export.is_some() {
         return export_cli(
             InferExportArgs {
@@ -897,7 +899,7 @@ fn remote_request(
     full: bool,
     inputs: Option<sparkles_reasoner::Inputs>,
     threads: Option<usize>,
-    max_inferred: usize,
+    max_inferred: Option<usize>,
 ) -> Result<serde_json::Value> {
     let mut request = match inputs {
         Some(inputs) => {
@@ -926,11 +928,13 @@ fn remote_request(
     if let Some(threads) = threads {
         request["threads"] = threads.into();
     }
-    if max_inferred == 0 {
-        bail!("--max-inferred 0 removes the limit of a local run only");
-    }
-    if max_inferred != state::DEFAULT_REASON_MAX_INFERRED {
-        request["maxInferred"] = max_inferred.into();
+    // a limit that was given is sent even when it is the default of a local run, since
+    // the server's own may be higher
+    if let Some(limit) = max_inferred {
+        if limit == 0 {
+            bail!("--max-inferred 0 removes the limit of a local run only");
+        }
+        request["maxInferred"] = limit.into();
     }
     Ok(request)
 }
