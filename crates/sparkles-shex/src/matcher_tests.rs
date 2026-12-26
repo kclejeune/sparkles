@@ -842,6 +842,22 @@ fn flow_vs_backtrack_semantic_actions_and_rollback() {
     assert!(rec_back.log.is_empty());
 }
 
+/// The most bytes that `memory` admits now. The root's own setup counts against the limit
+/// without being in its live bytes, and its size depends on the features of the build, so
+/// this asks for reservations instead.
+fn admissible(memory: &OutputBudget, limit: u64) -> u64 {
+    let (mut fits, mut refused) = (0, limit + 1);
+    while refused - fits > 1 {
+        let bytes = fits + (refused - fits) / 2;
+        if memory.reserve(bytes).is_ok() {
+            fits = bytes;
+        } else {
+            refused = bytes;
+        }
+    }
+    fits
+}
+
 #[test]
 fn flow_network_pre_admits_memory_budget() {
     use sparkles_core::sparql::QueryOptions;
@@ -864,8 +880,8 @@ fn flow_network_pre_admits_memory_budget() {
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
 
-    // Tight remaining memory budget: reserve what the root leaves of the 64 KiB budget but
-    // 1 KiB, smaller than FlowNet's ~2.5 KiB buffer requirement.
+    // Tight remaining memory budget: leave 2 KiB of the 64 KiB budget, which holds the
+    // ~1 KiB of candidate classes and is smaller than FlowNet's ~2.4 KiB buffers.
     let limit = 64 * 1024;
     let tight_opts = crate::ValidateOptions {
         selector_query: Some(QueryOptions {
@@ -875,8 +891,8 @@ fn flow_network_pre_admits_memory_budget() {
         ..Default::default()
     };
     let tight_root = crate::shapemap::output_root(&snap, &tight_opts, None).unwrap();
-    let free = limit - tight_root.budget().live_bytes();
-    let _held = tight_root.budget().reserve(free - 1024).unwrap();
+    let free = admissible(tight_root.budget(), limit);
+    let _held = tight_root.budget().reserve(free - 2048).unwrap();
     let mut budget = Budget::new(Some(100));
     let err = matches_with_memory(
         &s,
@@ -905,7 +921,7 @@ fn flow_network_pre_admits_memory_budget() {
         ..Default::default()
     };
     let ample_root = crate::shapemap::output_root(&snap, &ample_opts, None).unwrap();
-    let before = ample_root.budget().live_bytes();
+    let before = admissible(ample_root.budget(), limit);
     let mut budget = Budget::new(Some(100));
     let got = matches_with_memory(
         &s,
@@ -918,9 +934,11 @@ fn flow_network_pre_admits_memory_budget() {
     .unwrap();
     assert_eq!(got, Tri::False);
     // Reservation must have been released once the flow solver returned.
-    assert_eq!(ample_root.budget().live_bytes(), before);
-    let probe = ample_root.budget().reserve(free - 1024);
-    assert!(probe.is_ok(), "flow network leaked memory reservation");
+    assert_eq!(
+        admissible(ample_root.budget(), limit),
+        before,
+        "flow network leaked memory reservation"
+    );
 }
 
 #[test]
