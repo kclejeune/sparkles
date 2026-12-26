@@ -32,16 +32,28 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
     let mut slots = plan.workers;
     let mut count = 0;
     for src in sources.iter().take(plan.workers) {
-        if src.parse_mode == crate::io::ParseMode::Buffered
-            || src.format.rdf().is_none()
-            || !match &src.data {
-                SourceData::Bytes(_) => true,
-                // Never open a FIFO ahead of its turn.
-                SourceData::File(path) => path.is_file(),
-                SourceData::Reader(_) => false,
-            }
-        {
+        if src.parse_mode == crate::io::ParseMode::Buffered || src.format.rdf().is_none() {
             break;
+        }
+        match &src.data {
+            SourceData::Reader(_) => break,
+            SourceData::Bytes(_) => {}
+            SourceData::File(path) => {
+                // Never open a FIFO ahead of its turn.
+                let Ok(meta) = path.metadata() else { break };
+                if !meta.is_file() {
+                    break;
+                }
+                // Inside a document window each file runs inline on a Rayon
+                // worker. Give a large line file the whole parser pool once
+                // it has at least one 2 MiB chunk per worker even on disk.
+                if line_based(src)
+                    && src.parse_mode == crate::io::ParseMode::Auto
+                    && meta.len() >= (plan.workers * 2 * MIB) as u64
+                {
+                    break;
+                }
+            }
         }
         if line_based(src) {
             slots = slots.min(plan.share(128) / line_slot(plan));
@@ -110,6 +122,17 @@ pub(super) fn parse<S: LineSink>(
     let Some(limit) = stream_limit(src, plan)? else {
         return sparkles_io::io::parse_source_ref(&input, workers, || SinkAdapter(make_sink()));
     };
+    // One-shot readers retain their per-read limit checks. Files and
+    // byte slices can check records while splitting each decoded chunk.
+    if src.lenient
+        && src.parse_mode == crate::io::ParseMode::Auto
+        && !matches!(src.data, SourceData::Reader(_))
+    {
+        sparkles_io::io::parse_lenient_lines_ref(&input, workers, limit, exceeded, || {
+            SinkAdapter(make_sink())
+        })?;
+        return Ok(BTreeMap::new());
+    }
     if workers > 1
         && !src.lenient
         && src.parse_mode == crate::io::ParseMode::Auto
@@ -1154,6 +1177,30 @@ mod tests {
         assert!(store.load(&inputs[..5]).is_err());
         assert!(store.snapshot().is_empty());
         assert_eq!(store.load(&inputs[..4]).unwrap(), 4);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn large_auto_line_files_get_the_parser_pool_under_a_14_gib_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions::default().with_threads(11);
+        let plan = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
+        let sources = (0..6)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.nt.zst"));
+                let file = File::create(&path).unwrap();
+                if i == 2 {
+                    file.set_len((plan.workers * 2 * MIB) as u64).unwrap();
+                }
+                let mut src = Source::from_path(&path, None).unwrap();
+                src.lenient = true;
+                src
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(document_window(&sources, plan), 2);
+        assert_eq!(document_window(&sources[2..], plan), 1);
+        assert_eq!(document_window(&sources[3..], plan), 3);
+        assert!(line_slot(plan) * 3 <= plan.share(128));
     }
 
     #[test]

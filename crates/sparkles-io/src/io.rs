@@ -2197,6 +2197,7 @@ enum CarryBuffer {
 /// after all worker tasks have drained (`worker_bytes == 0 && active_workers == 0`).
 struct StreamCoordinator<E> {
     lenient: bool,
+    record_limit: Option<RecordLimit<E>>,
     chunk_bytes: usize,
     max_in_flight: usize,
     max_workers: usize,
@@ -2219,6 +2220,7 @@ impl<E> StreamCoordinator<E> {
         let max_spare = (max_in_flight / chunk_bytes).clamp(2, 32);
         StreamCoordinator {
             lenient: false,
+            record_limit: None,
             chunk_bytes,
             max_in_flight,
             max_workers,
@@ -2461,6 +2463,25 @@ pub enum Lexeme {
 }
 
 impl Lexeme {
+    // Skip the bodies of IRIs, literals and comments. A span without a
+    // delimiter leaves the state intact for the next read.
+    fn next_record(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
+            i += match self {
+                Self::Iri => memchr::memchr(b'>', &bytes[i..])?,
+                Self::Literal => memchr::memchr2(b'"', b'\\', &bytes[i..])?,
+                Self::Comment => memchr::memchr2(b'\r', b'\n', &bytes[i..])?,
+                _ => 0,
+            };
+            if self.ends_record(bytes[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub fn ends_record(&mut self, byte: u8) -> bool {
         use Lexeme::*;
         *self = match (*self, byte) {
@@ -2482,6 +2503,9 @@ impl Lexeme {
     }
 }
 
+// The builder supplies its own typed memory error.
+type RecordLimit<E> = (usize, fn(usize, usize) -> E);
+
 /// The prefix already searched without finding a split in this chunk.
 #[derive(Default)]
 struct LineSplit {
@@ -2499,34 +2523,48 @@ impl LineSplit {
 
     /// Search only newly filled bytes. A trailing CR must wait for the next byte
     /// so a CRLF pair stays together. A successful split starts a new buffer.
-    fn find(&mut self, buf: &[u8]) -> Option<usize> {
-        let end = buf.len() - usize::from(buf.last() == Some(&b'\r'));
+    fn find<E>(
+        &mut self,
+        buf: &[u8],
+        eof: bool,
+        limit: Option<RecordLimit<E>>,
+    ) -> std::result::Result<Option<usize>, E> {
+        let end = buf.len() - usize::from(!eof && buf.last() == Some(&b'\r'));
         let window = &buf[self.searched..end];
         #[cfg(test)]
         SPLIT_SEARCH_BYTES.with(|n| n.set(n.get() + window.len()));
-        let boundary = if let Some(state) = &mut self.state {
-            let mut last = None;
-            for (i, &byte) in window.iter().enumerate() {
-                if state.ends_record(byte) {
-                    last = Some(i);
+        let cut = if let Some(state) = &mut self.state {
+            // Until the first boundary the record includes the prefix
+            // searched on earlier reads. After a split the suffix is copied
+            // to the start of the next buffer and scanned from Outside.
+            let mut start = 0;
+            let mut from = self.searched;
+            while let Some(n) = state.next_record(&buf[from..end]) {
+                let at = from + n;
+                if let Some((max, error)) = limit
+                    && at - start > max
+                {
+                    return Err(error(max, at - start));
                 }
+                start = at + 1;
+                from = start;
             }
-            if last.is_some() {
-                // The unconsumed suffix is carried into the next chunk.
+            if let Some((max, error)) = limit
+                && end - start > max
+            {
+                return Err(error(max, end - start));
+            }
+            if start != 0 {
                 *state = Lexeme::Outside;
+                Some(start)
+            } else {
+                None
             }
-            last
         } else {
-            memchr::memrchr2(b'\n', b'\r', window)
+            memchr::memrchr2(b'\n', b'\r', window).map(|i| self.searched + i + 1)
         };
-        if let Some(i) = boundary {
-            let cut = self.searched + i + 1;
-            self.searched = 0;
-            Some(cut)
-        } else {
-            self.searched = end;
-            None
-        }
+        self.searched = if cut.is_some() { 0 } else { end };
+        Ok(cut)
     }
 }
 
@@ -2588,6 +2626,7 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
     mut cut: usize,
     mut filled: usize,
     chunk_bytes: usize,
+    record_limit: Option<RecordLimit<E>>,
     mut sink: S,
 ) -> std::result::Result<(), E> {
     let mut offset = 0u64;
@@ -2638,7 +2677,7 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
                     Err(e) => return Err(E::from_io_error(e)),
                 }
             }
-            match split.find(&buf[..filled]) {
+            match split.find(&buf[..filled], eof, record_limit)? {
                 _ if eof => break filled,
                 Some(pos) => break pos,
                 None => target = filled.saturating_add(chunk_bytes),
@@ -2675,6 +2714,7 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         parallelism,
         chunk_bytes,
         max_in_flight_bytes,
+        None,
         make_sink,
     )
 }
@@ -2790,11 +2830,41 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
         parallelism,
         STREAM_CHUNK_BYTES,
         stream_in_flight_limit(parallelism.max(1), STREAM_CHUNK_BYTES),
+        None,
         make_sink,
     )?;
     Ok(BTreeMap::new())
 }
 
+/// Parse an automatic lenient line stream, enforcing the builder's decoded
+/// record budget in the same lexical pass that finds safe chunk boundaries.
+#[doc(hidden)]
+pub fn parse_lenient_lines_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &SourceRef<'_>,
+    parallelism: usize,
+    limit: usize,
+    exceeded: fn(usize, usize) -> E,
+    make_sink: F,
+) -> std::result::Result<(), E> {
+    if !src.lenient
+        || src.parse_mode != ParseMode::Auto
+        || !matches!(src.rdf_format()?, RdfFormat::NTriples | RdfFormat::NQuads)
+    {
+        return Err(Error::invalid("expected an automatic lenient line stream").into());
+    }
+    parse_decoded_stream(
+        src,
+        source_parser(src)?,
+        open_stream_reader::<E>(src, src.codec::<E>()?)?,
+        parallelism,
+        STREAM_CHUNK_BYTES,
+        stream_in_flight_limit(parallelism, STREAM_CHUNK_BYTES),
+        Some((limit, exceeded)),
+        make_sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     src: &SourceRef<'_>,
     parser: RdfParser,
@@ -2802,6 +2872,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     parallelism: usize,
     chunk_bytes: usize,
     max_in_flight_bytes: usize,
+    record_limit: Option<RecordLimit<E>>,
     make_sink: F,
 ) -> std::result::Result<(), E> {
     let format = src.rdf_format()?;
@@ -2838,7 +2909,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                 Err(e) => return Err(E::from_io_error(e)),
             }
         }
-        match split.find(&buf[..filled]) {
+        match split.find(&buf[..filled], eof, record_limit)? {
             _ if eof => break filled,
             Some(pos) => break pos,
             None => {
@@ -2861,7 +2932,18 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     // the Rayon pool has at most one thread, parse remaining chunks inline on the caller.
     if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
         let sink = make_sink();
-        return parse_stream_inline(src, format, &parser, r, buf, cut, filled, chunk_bytes, sink);
+        return parse_stream_inline(
+            src,
+            format,
+            &parser,
+            r,
+            buf,
+            cut,
+            filled,
+            chunk_bytes,
+            record_limit,
+            sink,
+        );
     }
 
     let first_reserved = target;
@@ -2902,6 +2984,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         chunk0.reserved.saturating_add(next_reserved),
     );
     coord.lenient = src.lenient;
+    coord.record_limit = record_limit;
     let sink_pool: Mutex<Vec<S>> = Mutex::new(Vec::with_capacity(workers));
 
     // Use `in_place_scope` so the reader/dispatcher stays on the calling non-Rayon OS
@@ -3056,7 +3139,7 @@ fn read_and_dispatch_chunks<E: FromIoError>(
         if coord.is_cancelled() {
             return Ok(());
         }
-        let cut = match split.find(&active[..filled]) {
+        let cut = match split.find(&active[..filled], eof, coord.record_limit)? {
             _ if eof => filled,
             Some(pos) => pos,
             // a line longer than a chunk: reserve extra budget and read on
@@ -4154,8 +4237,44 @@ mod tests {
     }
 
     #[test]
+    fn lenient_split_counts_lexical_records_across_reads_and_at_eof() {
+        fn exceeded(max: usize, actual: usize) -> (usize, usize) {
+            (max, actual)
+        }
+        let row = b"<urn:s#x\n> <urn:p> <<( <urn:s> <urn:p> \"a\\\"\nb\r#c\" )>> .";
+        let mut bytes = row.to_vec();
+        bytes.extend_from_slice(b"\r\n# \"<ignored>\n");
+        bytes.extend_from_slice(row);
+        // Exercise every seam, including an escape and the CRLF pair.
+        for seam in 0..=bytes.len() {
+            let mut split = LineSplit::new(true);
+            let limit: Option<RecordLimit<_>> = Some((row.len(), exceeded));
+            let cut = split
+                .find(&bytes[..seam], false, limit)
+                .unwrap()
+                .unwrap_or(0);
+            let last = bytes.len() - row.len();
+            assert!([0, row.len() + 2, last].contains(&cut));
+            let next = split.find(&bytes[cut..], true, limit).unwrap().unwrap_or(0);
+            assert_eq!(cut + next, last);
+        }
+        for tail in [b"\n".as_slice(), b"\r", b""] {
+            let mut split = LineSplit::new(true);
+            let limit: Option<RecordLimit<_>> = Some((row.len() - 1, exceeded));
+            assert_eq!(split.find(&row[..row.len() - 1], false, limit), Ok(None));
+            let mut full = row.to_vec();
+            full.extend_from_slice(tail);
+            assert_eq!(
+                split.find(&full, true, limit),
+                Err((row.len() - 1, row.len()))
+            );
+        }
+    }
+
+    #[test]
     fn find_line_split_handles_lf_crlf_and_bare_cr() {
-        let find_line_split = |buf: &[u8]| LineSplit::default().find(buf);
+        let find_line_split =
+            |buf: &[u8]| LineSplit::default().find::<()>(buf, false, None).unwrap();
         assert_eq!(find_line_split(b""), None);
         assert_eq!(find_line_split(b"no-eol"), None);
         assert_eq!(find_line_split(b"a\nb\n"), Some(4));

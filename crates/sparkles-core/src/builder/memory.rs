@@ -663,6 +663,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn parse_and_sort_limits_under_a_14_gib_cap() {
+        // Twelve available CPUs give eleven offline workers unless overridden.
+        for workers in [11, 12] {
+            let mut opts = BuildOptions::default().with_threads(workers);
+            let p = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
+            assert_eq!(p.bytes, 7 << 30);
+            assert_eq!(p.workers, workers);
+            assert_eq!(p.batch_quads, 1 << 21);
+            assert_eq!(p.batch_key_bytes, 64 * MIB);
+            assert_eq!(p.sort_mem_quads, p.share(1792) / 32);
+            assert!(p.batch_quads < p.sort_mem_quads);
+            assert!(p.entries * 120 * workers <= p.bytes / 2);
+            assert!(p.remappers * (8 * p.entries + 2 * 65536) <= p.share(192));
+            assert!(p.key_bytes * 32 <= p.share(1280));
+            assert!(
+                workers * (p.entries * 120 + p.flush_group * 8 * MIB)
+                    + p.share(512 + 320 + 96 + 128)
+                    + p.change_tap_bytes()
+                    <= p.bytes
+            );
+        }
+    }
+
+    #[test]
     fn large_batches_fit_parser_slots_and_simultaneous_map_reads() {
         for threads in [1, 4, 12, 32] {
             let mut opts = BuildOptions {
