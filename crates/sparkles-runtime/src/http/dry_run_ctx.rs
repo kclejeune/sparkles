@@ -68,6 +68,30 @@ pub fn format(headers: &HeaderMap) -> Format {
     }
 }
 
+/// The memory a preview may use for its reasoning: the request's `maxMemory`, at most the
+/// server's limit of one query.
+pub fn max_memory(st: &AppState, params: &Params) -> ApiResult<Option<u64>> {
+    let asked = params
+        .get("maxMemory")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        "maxMemory must be a positive number of bytes",
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(match (asked, st.limits.query_memory_bytes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
 /// Whether the request representation itself requires a preview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -141,25 +165,7 @@ pub(super) fn parse_with_mode(
             "entailments requires a JSON preview response",
         ));
     }
-    let memory = params
-        .get("maxMemory")
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| {
-                    err(
-                        StatusCode::BAD_REQUEST,
-                        "maxMemory must be a positive number of bytes",
-                    )
-                })
-        })
-        .transpose()?;
-    let memory = match (memory, st.limits.query_memory_bytes) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let memory = max_memory(st, params)?;
     let changes = match params.get("changes") {
         Some(v) => v
             .trim()

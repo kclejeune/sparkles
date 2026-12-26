@@ -1134,6 +1134,186 @@ async fn dry_runs_leave_inferences_fresh() {
     assert_eq!(st.tasks.lock().len(), 1);
 }
 
+/// `dryRun=true` on a run answers with the change of the inferred graph, before and after
+/// a materialization, and leaves the data, the record and the tasks alone.
+#[tokio::test]
+async fn a_reasoning_run_can_be_previewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    let app = router(st.clone());
+    let head = || st.get("t").unwrap().store.head_commit().seq;
+    let preview = "/$/reason/t?dryRun=true&changes=10";
+
+    let before = head();
+    let r = post_json(&app, preview, r#"{"profile":"rdfs"}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let first = r.json();
+    assert_eq!(first["dryRun"], true);
+    assert_eq!(first["outcome"], "commit");
+    assert_eq!(first["head"], before);
+    assert_eq!(first["commit"]["kind"], "reason");
+    assert!(first["changes"]["total"].as_u64().unwrap() > 0);
+    assert_eq!(head(), before);
+    assert_eq!(st.tasks.lock().len(), 0);
+    assert_eq!(
+        get_json(&app, "/$/reason/t").await["reasoning"],
+        J::Null,
+        "a preview records nothing"
+    );
+
+    let r = post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    wait_tasks(&st).await;
+    assert_eq!(head(), before + 1);
+    let made = st.get("t").unwrap().store.head_commit();
+    assert_eq!(first["commit"]["inserted"], made.inserted);
+
+    // an incremental preview after a write, then one that finds nothing to change
+    update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
+    let status = get_json(&app, "/$/reason/t").await;
+    let r = post_json(&app, preview, r#"{"rerun":true}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["outcome"], "commit");
+    assert_eq!(get_json(&app, "/$/reason/t").await, status);
+    post_json(&app, "/$/reason/t", r#"{"rerun":true}"#).await;
+    wait_tasks(&st).await;
+    assert_eq!(b_instances(&app, "t").await.0.len(), 2);
+    let r = post_json(&app, preview, r#"{"rerun":true}"#).await;
+    assert_eq!(r.json()["outcome"], "no-change", "{}", r.text());
+
+    // nothing here may start a run
+    let (at, tasks) = (head(), st.tasks.lock().len());
+    for (path, body, status) in [
+        ("/$/reason/t", r#"{"dryRun":true}"#, 400),
+        ("/$/reason/t?dryRun=yes", "{}", 400),
+        ("/$/reason/t?dryRun=true&entailments=true", "{}", 400),
+        ("/$/reason/t?dryRun=true", r#"{"storage":"layer"}"#, 400),
+        ("/$/reason/t?dryRun=true", r#"{"imports":"fetch"}"#, 400),
+        ("/$/reason/t?dryRun=true", r#"{"refreshImports":true}"#, 400),
+        (
+            "/$/reason/t?dryRun=true",
+            r#"{"profile":"rdfs","full":true,"maxInferred":1}"#,
+            422,
+        ),
+    ] {
+        let r = post_json(&app, path, body).await;
+        assert_eq!(r.status.as_u16(), status, "{path} {body}: {}", r.text());
+    }
+    assert_eq!((head(), st.tasks.lock().len()), (at, tasks));
+}
+
+/// A preview that times out, or whose client disconnects, gives up its place while another
+/// write still holds the writer lock: before a first run and for an incremental one.
+#[tokio::test]
+async fn a_reasoning_preview_stops_waiting_for_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    let app = router(st.clone());
+    let ds = st.get("t").unwrap();
+    let store = &ds.store;
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    for incremental in [false, true] {
+        if incremental {
+            post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+            wait_tasks(&st).await;
+            update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
+        }
+        let writer = store.write();
+        let r = post_json(
+            &app,
+            "/$/reason/t?dryRun=true&timeout=0.2",
+            r#"{"profile":"rdfs"}"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+        until("the timed-out preview still waits", || {
+            store.writers_waiting() == 0
+        })
+        .await;
+
+        let gone = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                post_json(&app, "/$/reason/t?dryRun=true", r#"{"profile":"rdfs"}"#).await
+            })
+        };
+        until("the preview never waited", || store.writers_waiting() == 1).await;
+        gone.abort();
+        until("the abandoned preview still waits", || {
+            store.writers_waiting() == 0
+        })
+        .await;
+        drop(writer);
+
+        let r = post_json(&app, "/$/reason/t?dryRun=true", r#"{"profile":"rdfs"}"#).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+}
+
+/// A preview derives within the request's `maxMemory` and the server's limit of one query,
+/// whichever is lower.
+#[tokio::test]
+async fn a_reasoning_preview_keeps_to_its_memory_ceiling() {
+    for (server, asked, status) in [
+        (None, "", 200),
+        (None, "&maxMemory=1", 422),
+        (Some(1), "", 422),
+        (Some(1), "&maxMemory=1000000000", 422),
+        (Some(1 << 30), "&maxMemory=1", 422),
+        (None, "&maxMemory=0", 400),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let st = open_app_state(dir.path(), StoreOptions::default(), |st| {
+            st.limits.query_memory_bytes = server;
+        });
+        st.create("t", DbType::Mem).unwrap();
+        load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+        let app = router(st.clone());
+        let r = post_json(&app, &format!("/$/reason/t?dryRun=true{asked}"), "{}").await;
+        assert_eq!(
+            r.status.as_u16(),
+            status,
+            "{server:?} {asked}: {}",
+            r.text()
+        );
+        if status == 422 {
+            assert_eq!(r.json()["code"], "reasoning-budget");
+        }
+    }
+}
+
+/// A read-only server previews a run only with `--allow-dry-runs`, and never makes one.
+#[tokio::test]
+async fn read_only_servers_preview_runs_only_when_allowed() {
+    for allowed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let st = open(dir.path(), None, false);
+            st.create("t", DbType::Persistent).unwrap();
+            load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+        }
+        let st = open_app_state(dir.path(), StoreOptions::default(), |st| {
+            st.read_only = true;
+            st.allow_dry_runs = allowed;
+        });
+        let app = router(st.clone());
+        let r = post_json(&app, "/$/reason/t?dryRun=true", "{}").await;
+        assert_eq!(r.status == StatusCode::OK, allowed, "{}", r.text());
+        let r = post_json(&app, "/$/reason/t", "{}").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+}
+
 /// The service description names the entailment regime of the materialized
 /// inferences, and leaves the default graph's count out, since the inferences are part
 /// of it.

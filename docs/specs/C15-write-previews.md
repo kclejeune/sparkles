@@ -69,7 +69,7 @@ The report holds:
 * Multi-request transactions. Sparkles still has one request per transaction. Interactive
   multi-request transactions over HTTP are outside the design of this spec, and
   [ROADMAP](../ROADMAP.md) item 465 plans them in this spec's Roadmap follow-ups.
-* Previews of admin operations such as compaction, reasoning runs, clones and restores.
+* Previews of admin operations such as compaction, clones and restores.
 * A `--dry-run` for the local CLI commands. The library API of §2.7 makes one easy to add.
 
 ## 2. User-visible behaviour

@@ -6,6 +6,8 @@
 use super::*;
 use sparkles::preview::{DryRun, Outcome, Preview};
 
+#[cfg(feature = "reasoning")]
+pub(super) use sparkles_runtime::http::dry_run_ctx::max_memory;
 #[cfg(any(test, feature = "reasoning"))]
 pub use sparkles_runtime::http::dry_run_ctx::{ANALYSIS_JSON_CONTROLS, ANALYSIS_TEXT_CONTROLS};
 pub use sparkles_runtime::http::dry_run_ctx::{

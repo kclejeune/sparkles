@@ -67681,6 +67681,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
+        "description": "Starts a task that materializes the inferences. With `dryRun`, the request derives them under the writer lock, rolls the write back and answers with the change of the inferred graph instead of a task. A dry run stops with the client's connection or at `timeout`, and cannot fetch or refresh imports or use layer storage.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -67688,6 +67689,26 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/dryRun"
+          },
+          {
+            "$ref": "#/components/parameters/changes"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/dryRunHeader"
+          },
+          {
+            "description": "The most bytes a dry run may use to derive the inferences, capped at the server's query memory limit. More is `422` with code `reasoning-budget`.",
+            "in": "query",
+            "name": "maxMemory",
+            "schema": {
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -67707,6 +67728,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunReport"
+                }
+              }
+            },
+            "description": "The preview of a dry run."
+          },
           "202": {
             "$ref": "#/components/responses/TaskStarted"
           },
@@ -67722,8 +67753,20 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           },
           "default": {
             "$ref": "#/components/responses/Error"

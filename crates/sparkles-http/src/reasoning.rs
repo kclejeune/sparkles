@@ -11,13 +11,24 @@ pub(super) async fn reason(
     headers: HeaderMap,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
-    if st.read_only {
+    let query = Params::from_query(&uri);
+    let dry = dry_run::parse(&st, &query, &headers)?;
+    if st.read_only && !(dry.is_some() && st.allow_dry_runs) {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
     let revision = ds.dataset.query_config_revision();
-    let query = Params::from_query(&uri);
     let bad = |m: String| err(StatusCode::BAD_REQUEST, m);
+    // a flag that the run would ignore must not turn a preview into a materialization
+    let misplaced = || {
+        bad(
+            "give dryRun in the query string or the Sparkles-Dry-Run header, not in the body"
+                .into(),
+        )
+    };
+    if query.has("entailments") {
+        return Err(bad("entailments does not apply to a reasoning run".into()));
+    }
     // the input graphs the request names, if any
     let mut asked_inputs: Option<sparkles_reasoner::Inputs> = None;
     let mut policy = None;
@@ -62,6 +73,9 @@ pub(super) async fn reason(
     ) = if content_type(&headers) == "application/json" && !body.is_empty() {
         let v: J = serde_json::from_slice(&body)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if v.get("dryRun").is_some() {
+            return Err(misplaced());
+        }
         if let Some(value) = v.get("storage") {
             storage = Some(storage_of(value.as_str().unwrap_or(""))?);
         }
@@ -134,6 +148,9 @@ pub(super) async fn reason(
     } else {
         let mut p = Params::default();
         p.extend_form(&body);
+        if p.has("dryRun") {
+            return Err(misplaced());
+        }
         if let Some(s) = p.get("storage") {
             storage = Some(storage_of(s)?);
         }
@@ -259,6 +276,23 @@ pub(super) async fn reason(
         sparkles_reasoner::refuse_query_only(p)
             .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string()))?;
     }
+    if let Some(dry) = dry {
+        let request = sparkles::reasoning::ReasonRequest {
+            storage: storage.unwrap_or_default(),
+            profile_request: Some(profile_request),
+            promotion_ceiling,
+            extras,
+            inputs,
+            incremental: !full,
+            refresh_imports: refresh,
+            threads,
+            max_memory: dry_run::max_memory(&st, &query)?
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
+            max_inferred: Some(max_inferred.unwrap_or(limit)),
+            ..Default::default()
+        };
+        return preview(&st, ds, request, dry, &headers, update_timeout(&st, &query)).await;
+    }
     task_start_check(&st, None, &name)?;
     let task = sparkles_runtime::reasoning::start_checked(
         &st,
@@ -277,6 +311,52 @@ pub(super) async fn reason(
         Some(principal),
     );
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
+
+/// `POST /$/reason/{ds}?dryRun=true`: what the run would change in the inferred graph.
+/// It answers the request itself instead of starting a task, so that a client that
+/// disconnects stops it, and it holds the writer lock no longer than an update may run.
+#[cfg(feature = "reasoning")]
+async fn preview(
+    st: &AppState,
+    ds: Arc<Dataset>,
+    request: sparkles::reasoning::ReasonRequest,
+    dry: sparkles::preview::DryRun,
+    headers: &HeaderMap,
+    timeout: Option<Duration>,
+) -> ApiResult {
+    let respond = dry_run::Request::new(st, headers, &dry, false);
+    let (cancel, cancel_on_drop) = cancel_on_drop();
+    let work = blocking(move || {
+        let control = sparkles::task::Control::with_cancel(cancel);
+        match ds.dataset.reasoning().preview(&request, dry, &control) {
+            Ok(preview) => Ok(respond.respond(&ds, &preview)),
+            Err(Error::Component(c)) if c.code == sparkles::reasoning::run::INFERRED_LIMIT => {
+                Err(ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "error": c.message,
+                        "code": c.code,
+                        "maxInferred": request.max_inferred,
+                    }),
+                ))
+            }
+            Err(e) => Err(write_error(e, false)),
+        }
+    });
+    let Some(limit) = timeout else {
+        let result = work.await;
+        drop(cancel_on_drop);
+        return result;
+    };
+    match tokio::time::timeout(limit, work).await {
+        Ok(result) => result,
+        Err(_) => {
+            // the run stops at its next check and rolls back
+            drop(cancel_on_drop);
+            Err(with_timeout(Error::Timeout.into(), timeout))
+        }
+    }
 }
 
 #[cfg(feature = "reasoning")]

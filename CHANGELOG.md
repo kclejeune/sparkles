@@ -782,6 +782,8 @@
 - The **Upload data** panel accepts an RDF Patch (`.rdfp` or `.trp`).
 - `sparkles load --dry-run` and `sparkles patch --dry-run` work with `--server`. They send
   nothing to a server that does not advertise previews of the write.
+- `POST /$/reason/{ds}?dryRun=true` previews a materialization. It stops with its request,
+  also while it waits for another write, and `maxMemory` bounds its derivation.
 - The Rust client checks the server's API description before every dry run, and refuses the
   call when the server does not advertise it. Such a server would have committed the write.
 - The dry run of an RDF Patch that ends in `TA` answers with a `no-change` preview and the

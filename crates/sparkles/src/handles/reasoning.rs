@@ -64,6 +64,21 @@ impl Reasoning {
         crate::reasoning::run::run(&self.ds, req, ctl)
     }
 
+    /// Preview what [`run`](Self::run) would change in the inferred graph (see
+    /// [`preview`](crate::preview)). The run derives under the writer lock and rolls back,
+    /// so the data, the reasoning record and the kept closure stay as they are. A
+    /// request that fetches or refreshes imports, or that stores its inferences in a
+    /// layer, is refused.
+    #[cfg(feature = "reasoning")]
+    pub fn preview(
+        &self,
+        req: &crate::reasoning::ReasonRequest,
+        dry: crate::preview::DryRun,
+        ctl: &crate::task::Control,
+    ) -> Result<crate::preview::Preview> {
+        crate::reasoning::run::preview(&self.ds, req, dry, ctl)
+    }
+
     /// Inconsistency checks over the data, and over the inferences when `opts` reads
     /// them.
     #[cfg(feature = "reasoning")]

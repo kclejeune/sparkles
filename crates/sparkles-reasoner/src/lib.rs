@@ -278,6 +278,9 @@ pub enum ChaseMode {
 pub struct ReasonOptions {
     /// Return the inferred graph change through the store's dry-run result.
     pub dry_run: bool,
+    /// What a dry run lists and the limits of that listing. It is read only when
+    /// [`dry_run`](Self::dry_run) is set.
+    pub preview: sparkles_core::preview::DryRun,
     /// Store inferred triples in the ordinary graph or a disposable canonical layer.
     pub storage: Storage,
     /// Request-local controls for isolated entailment analyses. Ordinary runs leave this absent.
@@ -401,6 +404,7 @@ impl Default for ReasonOptions {
     fn default() -> Self {
         ReasonOptions {
             dry_run: false,
+            preview: Default::default(),
             storage: Storage::Graph,
             analysis: None,
             max_iterations: 10_000,
@@ -3256,10 +3260,7 @@ fn materialize_admitted(
                 tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
                 fallback_reason = Some(reason);
                 attempted_telemetry.peak_bytes = peak as u64;
-                let txn = store.write_admitted(
-                    sparkles_core::commit::CommitKind::Reason,
-                    reason_write_options(opts),
-                )?;
+                let txn = begin_run(store, opts)?;
                 let resolved = inputs::resolve(txn.base(), &opts.inputs);
                 laps.lap("lock");
                 (txn, None, resolved, None)
@@ -4259,9 +4260,24 @@ fn maintain_shacl_af(
 
 fn reason_write_options(opts: &ReasonOptions) -> sparkles_core::guard::WriteOptions {
     sparkles_core::guard::WriteOptions {
-        dry_run: opts.dry_run.then(Default::default),
+        dry_run: opts.dry_run.then(|| opts.preview.clone()),
         cancel: opts.cancel.clone(),
         ..Default::default()
+    }
+}
+
+/// Open the write of a run. A dry run answers a request that may stop at any time, so it
+/// stops waiting for the writer lock once it is cancelled.
+fn begin_run<'s>(
+    store: &'s Store,
+    opts: &ReasonOptions,
+) -> sparkles_core::Result<sparkles_core::store::WriteTxn<'s>> {
+    let kind = sparkles_core::commit::CommitKind::Reason;
+    let write = reason_write_options(opts);
+    if opts.dry_run {
+        store.try_write_with(kind, write)
+    } else {
+        store.write_admitted(kind, write)
     }
 }
 
@@ -4288,10 +4304,7 @@ fn lock_with_changes<'s>(
         (txn, r)
     };
     let Some(since) = inc.since else {
-        let (txn, r) = locked(store.write_admitted(
-            sparkles_core::commit::CommitKind::Reason,
-            reason_write_options(opts),
-        )?);
+        let (txn, r) = locked(begin_run(store, opts)?);
         laps.lap("lock");
         return Ok((txn, None, r, None));
     };
@@ -4310,10 +4323,7 @@ fn lock_with_changes<'s>(
         let touches = prior_state
             .and_then(|prev| contract::evaluate_footprint_intersection(store, prev, &live));
         laps.lap("changes");
-        let (txn, r) = locked(store.write_admitted(
-            sparkles_core::commit::CommitKind::Reason,
-            reason_write_options(opts),
-        )?);
+        let (txn, r) = locked(begin_run(store, opts)?);
         laps.lap("lock");
         let (raw, touches) = if r.graph_set() != graphs {
             (
@@ -4339,10 +4349,7 @@ fn lock_with_changes<'s>(
         };
         return Ok((txn, Some(raw), r, touches));
     }
-    let (txn, r) = locked(store.write_admitted(
-        sparkles_core::commit::CommitKind::Reason,
-        reason_write_options(opts),
-    )?);
+    let (txn, r) = locked(begin_run(store, opts)?);
     laps.lap("lock");
     Ok((
         txn,

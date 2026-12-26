@@ -2881,7 +2881,10 @@ export interface paths {
          */
         get: operations["getReasoning"];
         put?: never;
-        /** Materialize inferences */
+        /**
+         * Materialize inferences
+         * @description Starts a task that materializes the inferences. With `dryRun`, the request derives them under the writer lock, rolls the write back and answers with the change of the inferred graph instead of a task. A dry run stops with the client's connection or at `timeout`, and cannot fetch or refresh imports or use layer storage.
+         */
         post: operations["reason"];
         /** Drop materialized inferences */
         delete: operations["clearReasoning"];
@@ -28978,8 +28981,20 @@ export interface operations {
     };
     reason: {
         parameters: {
-            query?: never;
-            header?: never;
+            query?: {
+                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
+                dryRun?: components["parameters"]["dryRun"];
+                /** @description With `dryRun`: list up to this many changed quads. */
+                changes?: components["parameters"]["changes"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description The most bytes a dry run may use to derive the inferences, capped at the server's query memory limit. More is `422` with code `reasoning-budget`. */
+                maxMemory?: number;
+            };
+            header?: {
+                /** @description `true` runs the write as a preview. */
+                "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -28994,12 +29009,25 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The preview of a dry run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DryRunReport"];
+                };
+            };
             202: components["responses"]["TaskStarted"];
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["Unprocessable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

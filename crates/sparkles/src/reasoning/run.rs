@@ -404,15 +404,7 @@ pub fn run_guarded_with_support(
             ))));
         }
         Err(_) if ctl.cancel.is_cancelled() => return Err(Error::Cancelled),
-        Err(e) => {
-            if let Some(l) = e.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>() {
-                return Err(Error::Component(Box::new(
-                    ComponentError::new("reasoner", INFERRED_LIMIT, l.to_string())
-                        .with_source(l.clone()),
-                )));
-            }
-            return Err(from_anyhow(e));
-        }
+        Err(e) => return Err(run_error(e)),
     };
     drop(initial);
     drop(fetched);
@@ -459,6 +451,89 @@ pub fn run_guarded_with_support(
         record: outcome,
         writer_hold_ns: sample.load(Ordering::Acquire),
     })
+}
+
+/// The error of a failed run, with the code [`INFERRED_LIMIT`] when it derived too much.
+fn run_error(e: anyhow::Error) -> Error {
+    match e.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>() {
+        Some(l) => Error::Component(Box::new(
+            ComponentError::new("reasoner", INFERRED_LIMIT, l.to_string()).with_source(l.clone()),
+        )),
+        None => from_anyhow(e),
+    }
+}
+
+/// Preview the inferred graph change of `req` without publishing data, a record or a
+/// closure (see [`Reasoning::preview`](crate::handles::Reasoning::preview)).
+pub fn preview(
+    ds: &Dataset,
+    req: &ReasonRequest,
+    dry: crate::preview::DryRun,
+    ctl: &Control,
+) -> Result<crate::preview::Preview> {
+    ctl.check()?;
+    if req.inputs.imports == ImportMode::Fetch || req.refresh_imports {
+        return Err(Error::invalid(
+            "a dry run cannot fetch or refresh imports, which are writes of their own",
+        ));
+    }
+    if req.storage == sparkles_reasoner::Storage::Layer {
+        return Err(Error::invalid("a dry run requires graph storage"));
+    }
+    let state = ds.state();
+    let store: &Store = &state.store;
+    let (threads, workers) = super::reason_workers(req.threads);
+    let progress = ctl.progress.clone();
+    let opts = sparkles_reasoner::ReasonOptions {
+        dry_run: true,
+        preview: dry.clone(),
+        storage: req.storage,
+        progress: Some(Arc::new(move |f, msg: &str| progress.report(f, msg))),
+        cancel: Some(ctl.cancel.flag()),
+        inputs: req.inputs.clone(),
+        threads,
+        max_memory: req.max_memory,
+        memory_parent: state.pool.as_ref().map(|p| p.work_parent()),
+        max_inferred: req
+            .max_inferred
+            .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
+        pool: workers,
+        promotion_ceiling: req.promotion_ceiling.clone(),
+        ..Default::default()
+    };
+    let since = if req.incremental {
+        incremental_since(state.read_reasoning().as_ref(), store)
+    } else {
+        None
+    };
+    // The kept closure belongs to the published state. A preview reads the saved one
+    // instead, so that its candidate closure never replaces it.
+    let result = sparkles_reasoner::materialize_request_incremental(
+        store,
+        &req.effective_profile_request(),
+        &req.extras,
+        sparkles_reasoner::Incremental { since, cache: None },
+        &opts,
+    );
+    match result {
+        // An incremental run without a change can finish without opening a write.
+        Ok(_) => store
+            .try_write_with(
+                crate::commit::CommitKind::Reason,
+                crate::guard::WriteOptions {
+                    cancel: Some(ctl.cancel.flag()),
+                    deadline: ctl.deadline,
+                    ..Default::default()
+                },
+            )?
+            .preview(dry),
+        Err(_) if ctl.cancel.is_cancelled() => Err(Error::Cancelled),
+        // the limit is the request's, so passing it is no malformed request
+        Err(e) => match e.downcast_ref::<sparkles_reasoner::MemoryLimitExceeded>() {
+            Some(limit) => Err(super::analysis::budget(limit.to_string())),
+            None => crate::preview::catch::<()>(Err(run_error(e))),
+        },
+    }
 }
 
 struct PreparedRecordStrings {
@@ -1104,6 +1179,57 @@ mod tests {
             let outcome = ds.reasoning().run(&req).unwrap();
             assert_eq!(outcome.record.fetched_imports, ["urn:doc"]);
             assert!(outcome.writer_hold_ns > 0);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_preview_leaves_the_queue_of_a_held_writer() {
+        let ds = Dataset::memory();
+        ds.update(
+            "INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . \
+             <urn:x> a <urn:C> }",
+        )
+        .unwrap();
+        let req = ReasonRequest::default();
+        // before a first run, for an update of its closure, and for one without a change
+        for step in 0..3 {
+            if step > 0 {
+                ds.reasoning().run(&req).unwrap();
+            }
+            if step == 1 {
+                ds.update("INSERT DATA { <urn:y> a <urn:C> }").unwrap();
+            }
+            let head = ds.snapshot().commit;
+            let mut writer = Some(ds.store().write());
+            std::thread::scope(|scope| {
+                let ctl = Control::none();
+                let preview = {
+                    let ctl = ctl.clone();
+                    let (ds, req) = (&ds, &req);
+                    scope.spawn(move || ds.reasoning().preview(req, Default::default(), &ctl))
+                };
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                while ds.store().writers_waiting() == 0 && !preview.is_finished() {
+                    assert!(std::time::Instant::now() < end, "the preview never waited");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                ctl.cancel.cancel();
+                while !preview.is_finished() {
+                    if std::time::Instant::now() >= end {
+                        // the scope joins the preview, which ends once the lock is free
+                        drop(writer.take());
+                        panic!("the cancelled preview still waits for the writer");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let result = preview.join().unwrap();
+                assert!(
+                    matches!(result, Err(Error::Cancelled)),
+                    "{step}: {result:?}"
+                );
+            });
+            drop(writer);
+            assert_eq!(ds.snapshot().commit, head);
         }
     }
 

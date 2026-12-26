@@ -563,13 +563,17 @@ pub(super) fn admin(p: &mut Paths) {
             .ok("The status.", "ReasoningStatus");
 
         POST "/$/reason/{ds}" => "reason", "Materialize inferences"
+            .doc("Starts a task that materializes the inferences. With `dryRun`, the request derives them under the writer lock, rolls the write back and answers with the change of the inferred graph instead of a task. A dry run stops with the client's connection or at `timeout`, and cannot fetch or refresh imports or use layer storage.")
             .see("datasets-admin")
+            .params(&["dryRun", "changes", "timeout", "dryRunHeader"])
+            .q_int("maxMemory", "The most bytes a dry run may use to derive the inferences, capped at the server's query memory limit. More is `422` with code `reasoning-budget`.")
             .body(true, "The profile and its inputs.", media_content([
                 ("application/json", sref("ReasonRequest")),
                 ("application/x-www-form-urlencoded", any_obj()),
             ]))
             .task()
-            .errors(&[400, 409]);
+            .ok("The preview of a dry run.", "DryRunReport")
+            .errors(&[400, 403, 408, 409, 413, 422, 507]);
 
         DELETE "/$/reason/{ds}" => "clearReasoning", "Drop materialized inferences"
             .see("datasets-admin")
