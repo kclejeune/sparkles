@@ -240,7 +240,8 @@ impl Seed {
         if variable.as_str() != self.var {
             return Ok(None);
         }
-        ctx.check_output(self.len(), 1)?;
+        // the rows count for each placeholder, and the memory once, in `admit`
+        ctx.check_output_rows(self.len())?;
         let var = ctx.var(&self.var);
         let table = ctx.seed_table(|| self.admit(ctx, var))?;
         let est = table.len() as f64;

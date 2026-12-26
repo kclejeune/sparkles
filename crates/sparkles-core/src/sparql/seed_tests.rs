@@ -188,8 +188,15 @@ fn the_ids_of_a_seed_are_admitted_and_given_back() {
         .collect();
     assert!(tables.iter().all(|t| Arc::ptr_eq(t, &tables[0])));
     assert_eq!(ctx.budget_bytes() - before, id_bytes(s.len()) + held);
+    // a budget that the one table fills serves every placeholder, and a byte less none
+    let need = id_bytes(s.len()) + held;
     ctx = Ctx::new(snap.clone());
-    ctx.mem_limit = held + 1024;
+    ctx.mem_limit = ctx.budget_bytes() + need;
+    for _ in 0..20 {
+        assert!(s.leaf(&ctx, &var).unwrap().is_some());
+    }
+    ctx = Ctx::new(snap.clone());
+    ctx.mem_limit = ctx.budget_bytes() + need - 1;
     let e = s.leaf(&ctx, &var).err().unwrap();
     assert!(matches!(e, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
 

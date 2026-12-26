@@ -385,13 +385,16 @@ fn edge_of(field: &FieldMap) -> Edge {
     (field.predicate.clone(), field.inverse, target)
 }
 
-/// The identity of a connection field in the hash of its cursors. Fields of one name on
-/// two types may read different predicates.
+/// The identity of a connection field in the hash of its cursors, which tells apart what
+/// [`edge_of`] does. Fields of one name on two types may read different predicates or
+/// have different targets.
 fn connection_id(name: &str, field: &FieldMap) -> String {
+    let (predicate, inverse, target) = edge_of(field);
     format!(
-        "{name}\0{}{}",
-        if field.inverse { "^" } else { "" },
-        field.predicate.as_str()
+        "{name}\0{}{}\0{}",
+        if inverse { "^" } else { "" },
+        predicate.as_str(),
+        target.as_deref().unwrap_or_default()
     )
 }
 

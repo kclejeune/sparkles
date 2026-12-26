@@ -1732,6 +1732,58 @@ ex:d a ex:Item ; ex:name "D" . ex:e a ex:Item ; ex:name "E" ."#
     }
 }
 
+/// Two types may read one predicate into different target types. The cursor of each pages
+/// its own list where the parent is known by its id alone.
+#[test]
+fn a_cursor_tells_the_targets_of_one_predicate_apart() {
+    let c = compiled(
+        r#"
+extend schema @rdf(vocab: "http://example.org/") @prefix(name: "ex", iri: "http://example.org/")
+type Shop { items: [Product!]! @rdf(iri: "ex:item") }
+type Library { items: [Book!]! @rdf(iri: "ex:item") }
+type Product { name: String }
+type Book { name: String }
+"#,
+    );
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        br#"@prefix ex: <http://example.org/> .
+ex:shop a ex:Shop ; ex:item ex:a , ex:b .
+ex:library a ex:Library ; ex:item ex:c , ex:d .
+ex:a a ex:Product ; ex:name "A" . ex:b a ex:Product ; ex:name "B" .
+ex:c a ex:Book ; ex:name "C" . ex:d a ex:Book ; ex:name "D" ."#
+            .to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let page = |id: &str, args: &str| {
+        let part =
+            format!("itemsConnection({args}) {{ nodes {{ name }} pageInfo {{ endCursor }} }}");
+        run(
+            &c,
+            &s,
+            &format!(
+                r#"{{ node(id: "{id}") {{ ... on Shop {{ {part} }} ... on Library {{ {part} }} }} }}"#
+            ),
+        )
+    };
+    for (id, other, first, second) in [
+        ("ex:shop", "ex:library", "A", "B"),
+        ("ex:library", "ex:shop", "C", "D"),
+    ] {
+        let b = page(id, "first: 1");
+        let list = &data(&b)["node"]["itemsConnection"];
+        assert_eq!(list["nodes"], json!([{ "name": first }]), "{b:#}");
+        let at = list["pageInfo"]["endCursor"].as_str().unwrap();
+        let args = format!(r#"first: 1, after: "{at}""#);
+        let b = page(id, &args);
+        let list = &data(&b)["node"]["itemsConnection"];
+        assert_eq!(list["nodes"], json!([{ "name": second }]), "{b:#}");
+        assert_eq!(codes(&page(other, &args)), ["CURSOR_INVALID"]);
+    }
+}
+
 /// Blank nodes are parents and values like IRIs, which the seed carries as ids.
 #[test]
 fn blank_nodes_have_nested_connections() {
