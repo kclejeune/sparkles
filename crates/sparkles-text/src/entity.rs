@@ -3762,18 +3762,17 @@ mod index_impl {
                 return Ok(None);
             };
             let final_query = self.build_search_query(&searcher, query, opts)?;
-            // Tantivy's boolean query seeks its scorer to the document wherever the scorer
-            // stands, and a scorer must not seek backwards, so a document that does not
-            // match is found here.
+            // Tantivy seeks backwards for a document that the query does not match, so such
+            // a document is found here. The optional clauses check it for themselves.
             let weight = final_query
                 .weight(EnableScoring::enabled_from_searcher(&searcher))
                 .map_err(tantivy_err)?;
             let segment = searcher.segment_reader(addr.segment_ord);
-            let mut scorer = weight.scorer(segment, 1.0).map_err(tantivy_err)?;
-            if scorer.doc() > addr.doc_id || scorer.seek(addr.doc_id) != addr.doc_id {
+            if !crate::explain::matches(weight.as_ref(), segment, addr.doc_id)
+                .map_err(tantivy_err)?
+            {
                 return Ok(None);
             }
-            drop(scorer);
             explained(weight.explain(segment, addr.doc_id))
         }
 
@@ -4139,7 +4138,27 @@ mod index_impl {
             assert!(explain("base").is_none());
             assert!(explain("acid AND base").is_none());
             assert!(explain("acid OR base").is_some());
-            assert!(explain("acid OR (base AND salt)").is_some());
+            for unmatched in [
+                "(base AND salt)",
+                "(base AND salt)^2",
+                "(base OR (salt AND lime))",
+                "(base OR salt OR lime)",
+                "\"base salt\"",
+                "\"base sal\"*",
+                "base*",
+                "/bas./",
+                "[base TO salt]",
+            ] {
+                assert!(explain(unmatched).is_none(), "{unmatched}");
+                for q in [
+                    format!("acid OR {unmatched}"),
+                    format!("{unmatched} OR acid"),
+                    format!("+acid {unmatched}"),
+                    format!("acid OR (salt OR (acid OR {unmatched}))"),
+                ] {
+                    assert!(explain(&q).is_some(), "{q}");
+                }
+            }
             let failed = tantivy::TantivyError::SystemError("a read failed".into());
             assert!(explained(Err(failed)).is_err());
         }

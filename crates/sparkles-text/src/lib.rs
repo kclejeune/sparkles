@@ -16,6 +16,8 @@ pub mod entity;
 #[cfg(feature = "text")]
 mod entity_control;
 #[cfg(feature = "text")]
+mod explain;
+#[cfg(feature = "text")]
 pub mod filters;
 #[cfg(feature = "text")]
 #[rustfmt::skip]

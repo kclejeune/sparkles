@@ -1394,12 +1394,25 @@ impl MultiFieldBuilder<'_> {
         }
     }
 
+    /// A clause of a boolean query. An optional one can miss a document that the query
+    /// matches, and Tantivy still asks for its explanation.
+    fn explainable((occur, q): (Occur, Box<dyn Query>)) -> (Occur, Box<dyn Query>) {
+        // the explanation of a word checks that the document matches
+        if occur != Occur::Should || q.is::<super::bm25f::Bm25fTermQuery>() {
+            return (occur, q);
+        }
+        (occur, Box::new(super::explain::Optional(q)))
+    }
+
     fn combine_disjunction(mut parts: Vec<Box<dyn Query>>) -> Option<Box<dyn Query>> {
         match parts.len() {
             0 => None,
             1 => parts.pop(),
             _ => Some(Box::new(BooleanQuery::new(
-                parts.into_iter().map(|q| (Occur::Should, q)).collect(),
+                parts
+                    .into_iter()
+                    .map(|q| Self::explainable((Occur::Should, q)))
+                    .collect(),
             ))),
         }
     }
@@ -1448,7 +1461,8 @@ impl MultiFieldBuilder<'_> {
             ))));
         }
         Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
-            out, min,
+            out.into_iter().map(Self::explainable).collect(),
+            min,
         ))))
     }
 
