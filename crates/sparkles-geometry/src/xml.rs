@@ -99,11 +99,21 @@ fn element(e: &BytesStart<'_>, at: usize) -> Result<El, GeomError> {
     })
 }
 
+/// Forgets the white space that the open element has before a child element.
+fn drop_indentation(stack: &mut [El]) {
+    if let Some(el) = stack.last_mut()
+        && el.text.trim_ascii_start().is_empty()
+    {
+        el.text.clear();
+    }
+}
+
 /// The root element of an XML fragment (offsets in errors are into `lex`).
 fn read(lex: &str) -> Result<El, GeomError> {
     let mut r = quick_xml::Reader::from_str(lex);
     // the raw text read since the last markup and where it starts: quick-xml gives each
-    // reference as an event of its own, and only the ends of the whole run are trimmed
+    // reference as an event of its own. A comment or a CDATA section also splits the text of
+    // an element, so its ends are trimmed only when the element closes
     let mut run = String::new();
     let mut run_at = 0;
     let mut stack: Vec<El> = Vec::new();
@@ -143,9 +153,8 @@ fn read(lex: &str) -> Result<El, GeomError> {
             }
             _ => {}
         }
-        let text = run.trim_ascii();
-        if !text.is_empty() {
-            let s = unescape(text)
+        if !run.is_empty() {
+            let s = unescape(&run)
                 .map_err(|e| GeomError::at(run_at, format!("invalid XML text: {e}")))?;
             match stack.last_mut() {
                 Some(el) => el.text.push_str(&s),
@@ -165,16 +174,22 @@ fn read(lex: &str) -> Result<El, GeomError> {
                 if root.is_some() {
                     return Err(GeomError::at(at, "more than one root element"));
                 }
+                drop_indentation(&mut stack);
                 stack.push(element(&e, at)?);
             }
             Event::Empty(e) => {
                 let el = element(&e, at)?;
+                drop_indentation(&mut stack);
                 attach(el, &mut stack, &mut root, at)?;
             }
             Event::End(_) => {
-                let el = stack
+                let mut el = stack
                     .pop()
                     .ok_or_else(|| GeomError::at(at, "unbalanced end tag"))?;
+                let text = el.text.trim_ascii();
+                if text.len() < el.text.len() {
+                    el.text = text.to_owned();
+                }
                 attach(el, &mut stack, &mut root, at)?;
             }
             Event::CData(t) => {

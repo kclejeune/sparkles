@@ -519,6 +519,10 @@ fn references_and_comments_in_coordinates() {
         "1&#x30; 2&#x30;",
         "\n 10 &#50;0 \n",
         "10 <!-- c -->20",
+        "10<!-- c --> 20",
+        "10<![CDATA[ ]]>20",
+        " <!-- c --> 10 <![CDATA[20]]> <?p?> ",
+        "1<!-- c -->0 20",
     ] {
         let g = gml(&format!("<gml:Point><gml:pos>{pos}</gml:pos></gml:Point>"));
         assert_eq!(wkt(&g), wkt(&plain), "{pos:?}");
