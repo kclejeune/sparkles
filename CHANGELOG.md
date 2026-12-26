@@ -5640,6 +5640,11 @@ object and a GraphQL response, which a stored GraphQL query answers with (item 3
 errors of stored SPARQL queries and updates keep their members, but a client generated
 from the description has to tell the two apart.
 
+`ReportScope.graph` of the `sparkles` crate is now an `Option<String>`, and
+`within.reports.graph` is optional in the graph overview types of the HTTP API, the
+JavaScript engine and the web UI. An overview that is refused for lack of access leaves the
+graph's name out, so every such refusal reads the same.
+
 `sparkles --version` keeps its one-line output. `sparkles version --verbose`
 and `sparkles version --format json` report the build and supported file
 versions. The server information response includes the commit and target

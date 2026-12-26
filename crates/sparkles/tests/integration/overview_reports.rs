@@ -509,6 +509,16 @@ fn withheld_reports_say_nothing_of_their_graph() {
                 "{body}: {a}"
             );
             let text = a.to_string();
+            if why == "access" {
+                // the same as for a graph that is not withheld, whether it exists or not
+                let absent = json!({
+                    "by": { "reports": { "graph": "urn:x-sparkles:graphrag:absent" } }
+                });
+                for other in [body.clone(), absent] {
+                    let denied = ds.graph().groups(&req(other.clone()), &opts).unwrap();
+                    assert_eq!(denied.to_string(), text, "{body}, {other}");
+                }
+            }
             for secret in [REPORTS, id, "Team", "urn:c:", "urn:r:"] {
                 assert!(!text.contains(secret), "{body} names {secret}: {text}");
             }

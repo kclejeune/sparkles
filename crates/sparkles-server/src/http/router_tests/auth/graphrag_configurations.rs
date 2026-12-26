@@ -485,6 +485,92 @@ async fn a_migration_keeps_reports_state_and_charges() {
     assert_eq!(t.state, "done", "{t:?}");
 }
 
+/// The overview's reason for withheld reports follows the caller's coverage of the graph that
+/// the default configuration names, not of the built-in one, and a caller without coverage
+/// cannot tell a withheld graph from any other that is closed to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_overview_follows_the_coverage_of_its_own_graph() {
+    const BUILT_IN: &str = "urn:x-sparkles:graphrag:reports";
+    const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    const ABSENT: &str = "urn:x-sparkles:graphrag:absent";
+    let top = || json!({ "by": { "reports": {} } });
+    let named = |graph: &str| json!({ "by": { "reports": { "graph": graph } } });
+    // the default configuration has a graph of its own, and the other one the built-in graph;
+    // `tpub` is proven for the reports of `external` only, and `tint` for both
+    for (default, other, own, reason) in [
+        ("internal", "external", INTERNAL, "access"),
+        ("external", "internal", EXTERNAL, "none"),
+    ] {
+        let f = Rag::new();
+        let mut v = configurations(default);
+        v["configurations"][other]["reportsGraph"] = json!(BUILT_IN);
+        f.configure(v).await;
+        for what in ["build".to_string(), format!("build?config={other}")] {
+            let (t, _) = f.run(&what).await;
+            assert_eq!(t.state, "done", "{default}, {what}: {t:?}");
+        }
+        let ds = f.s.state.get("rag").unwrap();
+        let write = |text: String| {
+            sparkles::sparql::update::update(&ds.store, &text, &Default::default()).unwrap();
+        };
+        let ask = |user: &'static str, body: Value| {
+            let f = &f;
+            async move {
+                f.json(user, "POST", "/$/graph/rag/groups", Some(body))
+                    .await
+            }
+        };
+        write(format!("COPY <{own}> TO <{KEPT}>"));
+        // which graphs each of the two is proven for
+        for (user, body, shown) in [
+            ("tint", top(), true),
+            ("tint", named(BUILT_IN), true),
+            ("tpub", top(), reason == "none"),
+            ("tpub", named(BUILT_IN), reason == "access"),
+        ] {
+            let a = ask(user, body.clone()).await;
+            assert_eq!(a["available"], shown, "{default}, {user}, {body}: {a}");
+        }
+        let id = ask("tint", top()).await["groups"][0]["id"].clone();
+        assert!(id.is_string());
+
+        // a record of another owner withholds the graph and leaves its footprints covered
+        write(format!(
+            "INSERT DATA {{ GRAPH <{own}> {{ <urn:somebody> <{}> \"{}\" }} }}",
+            crate::graphrag::guard::gr("reportConfiguration"),
+            "6f1f3c1e-5d0b-4c39-9a55-0d7a6e1c2b3f"
+        ));
+        let requests = [top(), named(own), json!({ "within": { "group": id } })];
+        for (user, expected) in [("tadmin", "none"), ("tint", "none"), ("tpub", reason)] {
+            for body in &requests {
+                let a = ask(user, body.clone()).await;
+                let at = format!("{default}, {user}, {body}: {a}");
+                assert_eq!(a["available"], false, "{at}");
+                assert_eq!(a["unavailable"], expected, "{at}");
+                assert_eq!(
+                    a["within"],
+                    json!({ "reports": { "level": 0 }, "size": 0 }),
+                    "{at}"
+                );
+                assert!(!a.to_string().contains(own), "{at}");
+            }
+        }
+        // the copy is not covered by a footprint, and the last graph does not exist
+        let mut closed = vec![named(KEPT), named(ABSENT)];
+        if reason == "access" {
+            closed.extend(requests);
+        } else {
+            closed.push(named(BUILT_IN));
+        }
+        let first = ask("tpub", closed[0].clone()).await;
+        assert_eq!(first["unavailable"], "access", "{default}: {first}");
+        for body in &closed[1..] {
+            let a = ask("tpub", body.clone()).await;
+            assert_eq!(a.to_string(), first.to_string(), "{default}, {body}");
+        }
+    }
+}
+
 /// The interfaces that take no configuration yet read the default one, and refuse a
 /// `config` instead of ignoring it.
 #[tokio::test(flavor = "multi_thread")]

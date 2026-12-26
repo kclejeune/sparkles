@@ -677,38 +677,50 @@ pub fn selected_at(st: &AppState, ds: &Dataset, snap: &Snapshot) -> GraphragSett
     document_at(st, ds, snap).select(None).unwrap_or_default()
 }
 
-/// The graph `named`, or the default configuration's without one, when its reports in `snap`
-/// may be shown to whoever the guard proves the graph for. `None` when the settings cannot be
-/// used, when the graph's configuration does not own all of it, and when a graph that no
-/// configuration names holds the reports of several or a record that names no configuration.
-/// A graph that the settings no longer name stays readable while it has one owner.
+/// The reports graph that a request reads, and whether its reports may be shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportsGraph {
+    /// The graph on whose coverage the guard decides, also when its reports are withheld. An
+    /// answer without the reports does not name it.
+    pub graph: String,
+    /// Whether whoever the guard proves the graph for may see its reports.
+    pub available: bool,
+}
+
+/// The graph `named`, or the default configuration's without one, and whether its reports in
+/// `snap` are available. They are not when the settings cannot be used, when the graph's
+/// configuration does not own all of it, and when a graph that no configuration names holds
+/// the reports of several or a record that names no configuration. A graph that the settings
+/// no longer name stays readable while it has one owner. Settings that cannot be used name no
+/// graph, and the built-in one stands for it.
 pub fn reports_graph_at(
     st: &AppState,
     ds: &Dataset,
     snap: &Snapshot,
     named: Option<&str>,
-) -> Option<String> {
+) -> ReportsGraph {
     let doc = document_at(st, ds, snap);
-    if doc.invalid().is_some() {
-        return None;
-    }
-    let configured = match named {
-        None => doc.select(None),
-        Some(g) => doc.all().into_iter().find(|s| s.reports_graph == g),
+    let (graph, configured) = match named {
+        None => {
+            let s = doc.select(None).unwrap_or_default();
+            (s.reports_graph.clone(), Some(s))
+        }
+        Some(g) => (
+            g.to_string(),
+            doc.all().into_iter().find(|s| s.reports_graph == g),
+        ),
     };
-    if let Some(s) = configured {
-        return s
-            .identity
-            .graph_conflict
-            .is_none()
-            .then_some(s.reports_graph);
-    }
-    let graph = named?;
-    let one_owner = match snap.lookup_iri(graph) {
-        None => true,
-        Some(g) => owners_of(snap).is_ok_and(|o| o.get(&g).is_none_or(is_one_configuration)),
+    let owned = match &configured {
+        Some(s) => s.identity.graph_conflict.is_none(),
+        None => match snap.lookup_iri(&graph) {
+            None => true,
+            Some(g) => owners_of(snap).is_ok_and(|o| o.get(&g).is_none_or(is_one_configuration)),
+        },
     };
-    one_owner.then(|| graph.to_string())
+    ReportsGraph {
+        available: owned && doc.invalid().is_none(),
+        graph,
+    }
 }
 
 /// Whether the owners that a graph shows are one configuration. A record that is not the id

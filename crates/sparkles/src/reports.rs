@@ -46,7 +46,8 @@ pub struct ReportLevel {
 
 #[derive(Debug, Deserialize)]
 pub struct ReportScope {
-    pub graph: String,
+    /// `None` when the reports are not available to the caller.
+    pub graph: Option<String>,
     pub level: u32,
 }
 

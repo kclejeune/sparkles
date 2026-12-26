@@ -1869,14 +1869,14 @@ members in the default graph and in the named graphs outside the GraphRAG namesp
 The grouping reads the reports graph only when the caller's view proves it by the
 coverage rule of the [GraphRAG routes](#graphrag), checked against the state that the
 request reads. A caller without coverage gets `available: false`, `unavailable: "access"`
-and a `reason`, with no groups, no counts and nothing that tells whether reports exist. A
-caller with coverage gets `unavailable: "none"` when the graph holds no communities. A
-graph whose reports are unavailable under the
+and a `reason`, with no groups, no counts, no `within.reports.graph` and nothing that
+tells whether reports exist. A caller with coverage gets `unavailable: "none"` when the
+graph holds no communities. A graph whose reports are unavailable under the
 [report configurations](#report-configurations) answers in the same way without being
-read, and the answer leaves out `within.reports.graph`. This holds for a request that
-names the graph in `graph` or in a group id. The grouping reads main, where reports are
-built, so `?branch=` naming another branch is a `400`, and `at` reads the reports as they
-were at that point of main.
+read, and `within.reports.graph` is then absent for every caller. This holds for a request
+that names the graph in `graph` or in a group id. The grouping reads main, where reports
+are built, so `?branch=` naming another branch is a `400`, and `at` reads the reports as
+they were at that point of main.
 
 ### Facets
 

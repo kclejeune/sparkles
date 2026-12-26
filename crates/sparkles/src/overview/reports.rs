@@ -308,8 +308,9 @@ fn lit(t: Option<&Term>) -> Option<String> {
 }
 
 /// The answer when the caller may not read the reports graph or it holds no
-/// communities: nothing of the graph but the reason. A server that withholds the graph
-/// leaves out its name.
+/// communities: nothing of the graph but the reason. Only a reader of a graph that holds no
+/// communities gets its name back. Every refusal of access reads the same, so that it does
+/// not tell a graph that the server withholds from one that is absent or not proven.
 fn unavailable(graph: Option<&str>, level: u32, access: bool) -> J {
     let (code, reason) = if access {
         (
@@ -399,7 +400,7 @@ pub(super) fn withheld(
 pub(super) fn answer(run: &Run<'_>, req: &GroupsRequest) -> Result<J> {
     let (set, group) = requested(req)?;
     if !readable(&run.snap, run.opts, &set.graph) {
-        return Ok(unavailable(Some(&set.graph), set.level, true));
+        return Ok(unavailable(None, set.level, true));
     }
     let levels = run.levels(&set.graph)?;
     if levels.is_empty() {

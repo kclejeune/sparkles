@@ -283,7 +283,9 @@ without a query. Unusable settings withhold every graph. A graph that no configu
 stays readable while it holds the reports of one configuration, so that a group of an
 earlier answer still opens after the settings moved. An owner record that is not a non-nil
 UUID names no configuration and withholds the graph, and reports without a record belong to
-the default identity.
+the default identity. The reason of a withheld answer follows the caller's coverage of the
+graph that was asked for, or of the default configuration's graph. A caller without coverage
+gets the same answer for a withheld, an unproven and an absent graph.
 
 A refresh writes a report again when the language of its text is not the configured one,
 because no fact shows that change. The levels, the resolution and the smallest community

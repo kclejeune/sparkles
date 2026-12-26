@@ -235,8 +235,9 @@ type GroupsAnswer = {
 - **Access to the reports.** The route reads the reports graph only when the caller's
   view proves that graph by the coverage rule of C22 §6.3, which is the check of the
   GraphRAG routes. Otherwise the answer has `available: false`, `unavailable: "access"`
-  and a reason, and holds nothing from the reports, whether or not they exist. A reader
-  who may read them gets `unavailable: "none"` when the graph holds no communities. The
+  and a reason, and holds nothing from the reports, whether or not they exist. It does not
+  name the graph either, so every refusal of access at one commit and level is the same. A
+  reader who may read them gets `unavailable: "none"` when the graph holds no communities. The
   grouping reads main, where the reports are built, and refuses another branch with a
   `400`. A request with `at` reads the reports as they were at that point of main.
 

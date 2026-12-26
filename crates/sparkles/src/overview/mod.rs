@@ -340,7 +340,9 @@ pub fn groups_at(snap: Arc<Snapshot>, req: &GroupsRequest, opts: &QueryOptions) 
 /// The answer to `req`, which reads GraphRAG reports, when a server withholds the reports
 /// graph that it asks for, such as one whose settings are invalid. It has the form of an
 /// answer without communities, reads no graph, and names neither the graph nor the group.
-/// `unavailable` is `access` when the view of `opts` does not prove the graph anyway.
+/// When the view of `opts` does not prove the graph, it is the answer that [`groups_at`]
+/// gives such a view. The caller fills in the graph of its settings with
+/// [`GroupsRequest::default_reports_graph`] first, since the coverage of that graph decides.
 pub fn withheld_groups(
     snap: &Arc<Snapshot>,
     req: &GroupsRequest,

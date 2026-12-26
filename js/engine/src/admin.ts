@@ -240,8 +240,11 @@ export interface GroupsAnswer {
     class?: string;
     group?: string;
     size: number;
-    /** The reports graph of a GraphRAG grouping and the level it started at. */
-    reports?: { graph: string; level: number };
+    /**
+     * The reports graph of a GraphRAG grouping, absent when the caller may not read it, and
+     * the level it started at.
+     */
+    reports?: { graph?: string; level: number };
     community?: string;
     level?: number;
     title?: string;

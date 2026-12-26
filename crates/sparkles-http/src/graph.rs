@@ -107,12 +107,12 @@ pub(super) async fn groups(
             // C22b), judged in the snapshot that is read. This comes before the cache, whose
             // key does not hold the settings, and a withheld graph is not queried at all.
             let named = req.named_reports_graph()?;
-            match configurations::reports_graph_at(&st, &ds, &snap, named.as_deref()) {
-                Some(graph) => req.default_reports_graph(&graph),
-                None => {
-                    let answer = sparkles::overview::withheld_groups(&snap, &req, &opts)?;
-                    return Ok(Json(answer).into_response());
-                }
+            let reports = configurations::reports_graph_at(&st, &ds, &snap, named.as_deref());
+            // also for a withheld graph, whose coverage decides on the reason that is given
+            req.default_reports_graph(&reports.graph);
+            if !reports.available {
+                let answer = sparkles::overview::withheld_groups(&snap, &req, &opts)?;
+                return Ok(Json(answer).into_response());
             }
         }
         let ev_key = snap.evidence_visibility_key();
