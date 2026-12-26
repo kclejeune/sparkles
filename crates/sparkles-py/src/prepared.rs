@@ -7,7 +7,8 @@
 //! preparation time so eager and cursor modes evaluate the same resolved IRIs.
 
 use crate::dataset::{
-    PyDataset, QueryArgs, apply_defaults, one_attempt, query_args, query_options, query_snapshot, result_to_py,
+    PyDataset, QueryArgs, apply_defaults, one_attempt, query_args, query_options, query_snapshot,
+    result_to_py,
 };
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;

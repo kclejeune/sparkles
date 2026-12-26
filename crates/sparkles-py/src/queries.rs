@@ -92,9 +92,7 @@ impl PyStoredQueries {
                 .transpose()?
                 .unwrap_or_default(),
             review,
-            metric: metric
-                .map(|m| admin::from_py(m, "metric"))
-                .transpose()?,
+            metric: metric.map(|m| admin::from_py(m, "metric")).transpose()?,
         };
         let change = sparkles::stored::Change {
             author: author.clone(),

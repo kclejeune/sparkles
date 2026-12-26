@@ -2921,7 +2921,11 @@ mod deadline_tests {
             .unwrap_err();
         assert!(failure.reason.contains("QueryTimeoutError"));
         s.add_permits(1);
-        assert!(permit_until(s.clone(), &v, &flag, deadline, || false).await.is_err());
+        assert!(
+            permit_until(s.clone(), &v, &flag, deadline, || false)
+                .await
+                .is_err()
+        );
         assert_eq!(s.available_permits(), 1);
         assert!(matches!(
             query_options(&v, Arc::default(), deadline),

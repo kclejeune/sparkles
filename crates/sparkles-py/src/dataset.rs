@@ -339,10 +339,7 @@ fn describe_request<'py>(
         }
         let rest = d.copy()?;
         rest.del_item("handler")?;
-        return Ok((
-            describe_options(base, Some(rest.as_any()))?,
-            Some(handler),
-        ));
+        return Ok((describe_options(base, Some(rest.as_any()))?, Some(handler)));
     }
     if ob.is_callable() {
         return Ok((base, Some(ob.clone())));
@@ -363,13 +360,12 @@ pub fn apply_base(
         opts.pool = defaults.pool.clone();
     }
     opts.algo_projections = defaults.algo_projections.clone();
-    let (describe, callable) =
-        describe_request(defaults.describe.clone(), args.describe.as_ref())?;
+    let (describe, callable) = describe_request(defaults.describe.clone(), args.describe.as_ref())?;
     opts.describe = describe;
     opts.describe_handler = None;
     if let Some(callable) = callable {
-        let handler = crate::describe::handler(&callable, opts.prefixes.clone())
-            .py(callable.py())?;
+        let handler =
+            crate::describe::handler(&callable, opts.prefixes.clone()).py(callable.py())?;
         opts.describe.mode = handler.mode();
         opts.describe_handler = Some(Arc::new(handler));
     }

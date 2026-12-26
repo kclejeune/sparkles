@@ -12,7 +12,7 @@ cd "$tmp"
 piv_auth=2.16.840.1.101.3.2.1.3.13
 medium_hardware=2.16.840.1.101.2.1.11.9
 
-cat >ext.cnf <<CNF
+cat > ext.cnf << CNF
 [ca]
 basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign,cRLSign
@@ -59,28 +59,28 @@ p384=(-algorithm EC -pkeyopt ec_paramgen_curve:P-384)
 
 # self_signed NAME SUBJECT KEY-OPTIONS...
 self_signed() {
-	openssl genpkey "${@:3}" -out "$1-key.pem"
-	openssl req -x509 -new -key "$1-key.pem" -subj "$2" -days 36500 \
-		-config ext.cnf -extensions ca -out "$1.pem"
+  openssl genpkey "${@:3}" -out "$1-key.pem"
+  openssl req -x509 -new -key "$1-key.pem" -subj "$2" -days 36500 \
+    -config ext.cnf -extensions ca -out "$1.pem"
 }
 
 # signed NAME ISSUER SECTION SUBJECT KEY-OPTIONS...
 signed() {
-	openssl genpkey "${@:5}" -out "$1-key.pem"
-	openssl req -new -key "$1-key.pem" -subj "$4" -config req.cnf -out "$1.csr"
-	# ML-DSA takes no separate digest
-	local digest=(-sha384)
-	case $2 in ml-dsa-*) digest=() ;; esac
-	openssl x509 -req -in "$1.csr" "${digest[@]}" -CA "$2.pem" -CAkey "$2-key.pem" -days 36500 \
-		-extfile ext.cnf -extensions "$3" -out "$1.pem"
+  openssl genpkey "${@:5}" -out "$1-key.pem"
+  openssl req -new -key "$1-key.pem" -subj "$4" -config req.cnf -out "$1.csr"
+  # ML-DSA takes no separate digest
+  local digest=(-sha384)
+  case $2 in ml-dsa-*) digest=() ;; esac
+  openssl x509 -req -in "$1.csr" "${digest[@]}" -CA "$2.pem" -CAkey "$2-key.pem" -days 36500 \
+    -extfile ext.cnf -extensions "$3" -out "$1.pem"
 }
 
 # crl NAME ISSUER LAST-UPDATE NEXT-UPDATE [REVOKED]
 crl() {
-	mkdir -p "$1.db"
-	: >"$1.db/index"
-	echo 01 >"$1.db/number"
-	cat >"$1.db/cnf" <<CNF
+  mkdir -p "$1.db"
+  : > "$1.db/index"
+  echo 01 > "$1.db/number"
+  cat > "$1.db/cnf" << CNF
 [ca]
 default_ca=db
 [db]
@@ -90,21 +90,21 @@ default_md=sha384
 certificate=$2.pem
 private_key=$2-key.pem
 CNF
-	if [ $# -gt 4 ]; then
-		openssl ca -config "$1.db/cnf" -revoke "$5.pem"
-	fi
-	openssl ca -config "$1.db/cnf" -gencrl -crl_lastupdate "$3" -crl_nextupdate "$4" \
-		-out "$1.crl"
+  if [ $# -gt 4 ]; then
+    openssl ca -config "$1.db/cnf" -revoke "$5.pem"
+  fi
+  openssl ca -config "$1.db/cnf" -gencrl -crl_lastupdate "$3" -crl_nextupdate "$4" \
+    -out "$1.crl"
 }
 
-printf '[req]\ndistinguished_name=dn\n[dn]\n' >req.cnf
-cat req.cnf >>ext.cnf
+printf '[req]\ndistinguished_name=dn\n[dn]\n' > req.cnf
+cat req.cnf >> ext.cnf
 
 self_signed ca "/O=Example/CN=Example Root CA" "${p384[@]}"
 signed issuing ca issuing "/O=Example/CN=Example Issuing CA" "${p384[@]}"
 signed server ca server "/CN=localhost" "${p256[@]}"
 signed card issuing card \
-	"/C=US/O=U.S. Government/OU=DoD/OU=PKI/CN=DOE.JANE.Q.1234567890" "${p256[@]}"
+  "/C=US/O=U.S. Government/OU=DoD/OU=PKI/CN=DOE.JANE.Q.1234567890" "${p256[@]}"
 signed software issuing software "/CN=jane" "${p256[@]}"
 signed ambiguous issuing ambiguous "/CN=jane" "${p256[@]}"
 signed no-usage issuing no_usage "/CN=jane" "${p256[@]}"
@@ -122,10 +122,10 @@ crl expired issuing 20240101000000Z 20240201000000Z
 
 cp ca.pem ml-dsa-ca.pem issuing.pem root.crl current.crl revoked.crl expired.crl "$out"
 for name in server ml-dsa-server; do
-	cp "$name.pem" "$name-key.pem" "$out"
+  cp "$name.pem" "$name-key.pem" "$out"
 done
 # an identity file holds the certificate, the CA that issued it and the key
 for name in card software ambiguous no-usage rsa2048 rsa3072; do
-	cat "$name.pem" issuing.pem "$name-key.pem" >"$out/$name.pem"
+  cat "$name.pem" issuing.pem "$name-key.pem" > "$out/$name.pem"
 done
-cat ml-dsa-client.pem ml-dsa-client-key.pem >"$out/ml-dsa-client.pem"
+cat ml-dsa-client.pem ml-dsa-client-key.pem > "$out/ml-dsa-client.pem"
