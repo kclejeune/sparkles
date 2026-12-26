@@ -242,27 +242,31 @@ impl LocalModels {
                 return if p.is_dir() {
                     Ok(p.clone())
                 } else {
-                    Err(CallError::Fatal(format!(
-                        "the model directory {} does not exist",
-                        p.display()
-                    )))
+                    tracing::error!(target: "sparkles::model_store", "the model directory {} does not exist", p.display());
+                    Err(CallError::Fatal(
+                        "the directory of the local model does not exist; the server's log holds the details".into(),
+                    ))
                 };
             }
             Source::Store(id) => id,
         };
-        if let Some(s) = self
-            .store
-            .get(id)
-            .map_err(|e| CallError::Fatal(e.to_string()))?
-        {
+        if let Some(s) = self.store.get(id).map_err(|e| {
+            tracing::error!(target: "sparkles::model_store", "cannot read the model store: {e}");
+            CallError::Fatal(
+                "the model store could not be read; the server's log holds the details".into(),
+            )
+        })? {
             return Ok(s.dir);
         }
         let label = format!("{}@{}", id.repo, id.revision);
         if self.download == Download::Off {
-            return Err(CallError::Fatal(format!(
-                "the model {label} is not in the store {}; run `sparkles models pull {label} --dir {}`, or start the server with --models-download on",
-                self.store.root().display(),
+            tracing::warn!(
+                target: "sparkles::model_store",
+                "the model {label} is not in the store {}",
                 self.store.root().display()
+            );
+            return Err(CallError::Fatal(format!(
+                "the model {label} is not in the server's model store; run `sparkles models pull {label}` for that store, or start the server with --models-download on"
             )));
         }
         let mut pulls = self.pulls.lock();
@@ -274,7 +278,12 @@ impl LocalModels {
             std::thread::Builder::new()
                 .name("sparkles-model-pull".into())
                 .spawn(move || me.pull(id))
-                .map_err(|e| CallError::Fatal(format!("cannot start a download: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!(target: "sparkles::model_store", "cannot start a download: {e}");
+                    CallError::Fatal(
+                        "the download of the model could not start; the server's log holds the details".into(),
+                    )
+                })?;
         }
         Err(CallError::Transient(
             format!("the model {label} is being downloaded"),
@@ -315,7 +324,14 @@ impl LocalModels {
             }
             Err(e) => {
                 tracing::error!(target: "sparkles::model_store", "cannot download the model {label}: {e}");
-                pulls.1.insert(id, e.to_string());
+                let public = match e {
+                    sparkles_modelstore::Error::Status { status, .. } => {
+                        format!("the model hub answered HTTP status {status}")
+                    }
+                    _ => "the model could not be downloaded; the server's log holds the details"
+                        .into(),
+                };
+                pulls.1.insert(id, public);
             }
         }
     }
@@ -358,7 +374,10 @@ impl LocalModels {
         };
         let e = Arc::new(
             sparkles_embed::Embedder::new(ms, opts)
-                .map_err(|e| CallError::Fatal(format!("{provider}/{model}: {e}")))?,
+                .map_err(|e| {
+                    tracing::error!(target: "sparkles::model_store", "cannot start {provider}/{model}: {e}");
+                    CallError::Fatal(format!("{provider}/{model}: {}", e.public_message()))
+                })?,
         );
         self.running.lock().insert(
             key,
@@ -684,6 +703,7 @@ mod tests {
         let m = e(p.resolve("emb", "minilm"));
         if cfg!(feature = "embed-local") {
             assert!(m.contains("sparkles models pull org/minilm@"), "{m}");
+            assert!(!m.contains(tmp.path().to_str().unwrap()), "{m}");
         } else {
             assert!(m.contains("embed-local"), "{m}");
         }
@@ -776,5 +796,42 @@ mod tests {
             m.embed(&["hello".into()], false, None).unwrap()[0].len(),
             16
         );
+    }
+
+    /// A local model that does not start names its provider and model. The directory and
+    /// the cause are in the log.
+    #[cfg(feature = "embed-local")]
+    #[test]
+    fn a_local_model_that_does_not_start_names_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, p) = setup(tmp.path());
+        let dir = tmp.path().join("marker-secret");
+        let cfg = ModelsConfig::parse(
+            &json!({ "providers": { "emb": { "kind": "local", "models": {
+                "tiny": { "path": dir.display().to_string(), "threads": 1 }
+            } } } })
+            .to_string(),
+        )
+        .unwrap();
+        st.set_models(Some(Arc::new(Models::new(
+            cfg,
+            Default::default(),
+            OutboundPolicy::default(),
+        ))));
+        let failure = || match p.resolve("emb", "tiny") {
+            Err(CallError::Fatal(m)) => {
+                assert!(m.contains("the server's log holds the details"), "{m}");
+                for private in ["marker-secret", "config.json", "os error"] {
+                    assert!(!m.contains(private), "{m}");
+                }
+                m
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("resolved"),
+        };
+        assert!(failure().contains("directory of the local model"));
+        // a directory without a snapshot fails when the runtime starts
+        std::fs::create_dir(&dir).unwrap();
+        assert!(failure().contains("emb/tiny"));
     }
 }

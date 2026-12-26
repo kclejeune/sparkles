@@ -227,7 +227,11 @@ fn outages_back_off_and_writes_go_on() {
     assert_eq!(st.state, "backoff");
     assert_eq!(st.backlog, 1);
     assert!(st.retry_at.is_some());
-    assert!(st.last_error.unwrap().message.contains("503"));
+    let e = st.last_error.unwrap();
+    assert_eq!(e.code, "transient");
+    assert!(e.message.contains("503"), "{}", e.message);
+    // the provider's own words are in the log only
+    assert!(!e.message.contains("the mock is failing"), "{}", e.message);
     // writes are not held up
     run(&s, "INSERT DATA { ex:b rdfs:label \"beta\" }");
     assert_eq!(s.embedding_status("docs").unwrap().backlog, 2);
@@ -279,10 +283,11 @@ fn rejected_inputs_fail_alone() {
     assert_eq!(m.failures[FailureKind::Rejected as usize], 1, "{m:?}");
     assert_eq!(m.failures.iter().sum::<u64>(), 1, "{m:?}");
     assert_eq!(m.vectors, 3, "{m:?}");
-    assert_eq!(
-        st.last_error.unwrap().subject.as_deref(),
-        Some("<http://example.org/b>")
-    );
+    let e = st.last_error.unwrap();
+    assert_eq!(e.subject.as_deref(), Some("<http://example.org/b>"));
+    assert_eq!(e.code, "rejected");
+    assert!(e.message.contains("400"), "{}", e.message);
+    assert!(!e.message.contains("input rejected"), "{}", e.message);
     // not tried again until its text changes
     let before = mock.state().requests;
     embed(&s);
@@ -430,6 +435,7 @@ fn searches_with_text() {
         panic!("no error")
     };
     assert!(matches!(e, sparkles_core::Error::Service(_)), "{e:?}");
+    assert!(!e.to_string().contains("the mock is failing"), "{e}");
 }
 
 #[test]
@@ -560,6 +566,27 @@ fn secrets_and_the_outbound_policy() {
         .unwrap()
         .message;
     assert!(err.contains("no embedding secret named \"mock\""), "{err}");
+
+    // a secret whose file cannot be read is named, and its file is not
+    let mut e = env();
+    e.secrets.insert(
+        "mock".into(),
+        SecretSource::File(dir.path().join("marker-secret")),
+    );
+    s.set_embedding_environment(Some(e));
+    s.retry_embedding();
+    assert!(s.embed_until_idle(Duration::from_secs(1)).is_err());
+    let e = s.embedding_status("docs").unwrap().last_error.unwrap();
+    assert_eq!(e.code, "fatal");
+    assert!(
+        e.message
+            .contains("the embedding secret \"mock\" cannot be read"),
+        "{}",
+        e.message
+    );
+    for private in ["marker-secret", "os error", dir.path().to_str().unwrap()] {
+        assert!(!e.message.contains(private), "{}", e.message);
+    }
 
     // the default policy refuses loopback: nothing is sent
     let refused = MockProvider::start(DIM);

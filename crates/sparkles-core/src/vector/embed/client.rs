@@ -5,7 +5,9 @@ use super::config::{ApiKey, EmbeddingConfig};
 use super::{Environment, SecretSource};
 use std::time::{Duration, Instant};
 
-/// Why a request produced no vectors.
+/// Why a request produced no vectors. An index keeps the text in its status and a search
+/// answers with it, so it never holds a cause that can name files or repeat a provider's
+/// answer. Whoever builds the error writes such a cause to the log.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallError {
     /// worth retrying: a network error, a timeout, `429` or `5xx` (with the provider's
@@ -34,21 +36,28 @@ impl std::fmt::Display for CallError {
     }
 }
 
-/// The bearer token of `key`, read now.
+/// The bearer token of `key`, read now. The error names a secret by its name, and the log
+/// names the file or variable that holds it.
 pub(crate) fn resolve_key(env: &Environment, key: &ApiKey) -> Result<String, String> {
-    let read_env =
-        |v: &str| std::env::var(v).map_err(|_| format!("the environment variable {v} is not set"));
-    let read_file = |p: &std::path::Path| {
+    let read_file = |p: &std::path::Path, what: &str| {
         std::fs::read_to_string(p)
             .map(|s| s.trim().to_string())
-            .map_err(|e| format!("cannot read the API key file {}: {e}", p.display()))
+            .map_err(|e| {
+                tracing::warn!(target: "sparkles::embed", "cannot read the API key file {}: {e}", p.display());
+                format!("{what} cannot be read; the server's log holds the details")
+            })
     };
     let k = match key {
-        ApiKey::Env(v) => read_env(v)?,
-        ApiKey::File(p) => read_file(std::path::Path::new(p))?,
+        ApiKey::Env(v) => {
+            std::env::var(v).map_err(|_| format!("the environment variable {v} is not set"))?
+        }
+        ApiKey::File(p) => read_file(std::path::Path::new(p), "the API key file")?,
         ApiKey::Secret(n) => match env.secrets.get(n) {
-            Some(SecretSource::Env(v)) => read_env(v)?,
-            Some(SecretSource::File(p)) => read_file(p)?,
+            Some(SecretSource::Env(v)) => std::env::var(v).map_err(|_| {
+                tracing::warn!(target: "sparkles::embed", "the environment variable {v} is not set");
+                format!("the embedding secret {n:?} cannot be read; the server's log holds the details")
+            })?,
+            Some(SecretSource::File(p)) => read_file(p, &format!("the embedding secret {n:?}"))?,
             None => return Err(format!("no embedding secret named {n:?} is defined")),
         },
     };
@@ -159,12 +168,25 @@ fn request(
         crate::outbound::Failure::Refused(m) => {
             CallError::Refused(format!("{}: {m}", cfg.endpoint()))
         }
-        f => CallError::Transient(format!("{}: {f}", cfg.endpoint()), None),
+        f => {
+            tracing::warn!(target: "sparkles::embed", "{}: {f}", cfg.endpoint());
+            CallError::Transient(
+                format!(
+                    "{} gave no usable answer; the server's log holds the details",
+                    cfg.endpoint()
+                ),
+                None,
+            )
+        }
     })?;
     let status = posted.status.as_u16();
     if !(200..300).contains(&status) {
+        let m = format!("{} answered {}", cfg.endpoint(), posted.status);
+        // the provider's own words can repeat a text or a part of the key
         let detail = provider_message(&posted.body);
-        let m = format!("{} answered {}{detail}", cfg.endpoint(), posted.status);
+        if !detail.is_empty() {
+            tracing::warn!(target: "sparkles::embed", "{m}{detail}");
+        }
         return Err(match status {
             401 | 403 => CallError::Auth(m),
             408 | 409 | 425 | 429 | 500..=599 => {

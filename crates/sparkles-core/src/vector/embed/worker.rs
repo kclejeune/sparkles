@@ -698,7 +698,7 @@ impl Work {
         self.error(kind, format!("{what}: {}", e.public_message()), None);
     }
 
-    /// Record a failure. `message` is shown to callers.
+    /// Record a failure. `message` is shown to callers, so it holds no private cause.
     pub fn error(&mut self, kind: FailureKind, message: String, subject: Option<String>) {
         tracing::warn!(target: "sparkles::embed", "vector index {}: {message}", self.name);
         self.stats.last_error = Some(EmbeddingError {
