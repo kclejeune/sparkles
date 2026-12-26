@@ -1085,6 +1085,17 @@ pub fn resolve(snap: &Snapshot, inputs: &Inputs) -> Resolved {
     resolve_readable(snap, inputs, &|_| true)
 }
 
+/// [`resolve`] for a caller that must read every input graph: an index error is an error
+/// rather than a missing graph or import (see [`try_resolve_closure`]).
+pub fn try_resolve(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Resolved> {
+    try_resolve_closure(snap, inputs, &|_| true, &ImportTargets::default(), check)
+        .map(|(resolved, _)| resolved)
+}
+
 /// [`resolve`] for a caller who reads only the graphs `readable` admits. Imports are
 /// followed only through readable graphs, a graph the caller cannot read counts as
 /// absent, and no warning names what such a graph holds.

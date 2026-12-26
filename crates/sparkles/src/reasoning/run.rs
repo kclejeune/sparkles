@@ -279,7 +279,10 @@ pub fn run_guarded_with_support(
     if let Some(base) = &pinned {
         if effective_req.is_auto() {
             use sparkles_reasoner::router::{RouteIntent, RouteOptions, route_request_with_memory};
-            let inputs = sparkles_reasoner::inputs::resolve(base, &req.inputs);
+            // a graph left out here could choose a profile that the run then keeps
+            let inputs =
+                sparkles_reasoner::inputs::try_resolve(base, &req.inputs, &|| Ok(ctl.check()?))
+                    .map_err(from_anyhow)?;
             let decision = route_request_with_memory(
                 base,
                 &inputs,

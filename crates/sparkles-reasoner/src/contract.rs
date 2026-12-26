@@ -2550,13 +2550,7 @@ fn compute_reference_triples(
     Option<Held>,
 )> {
     // the run read every one of its graphs, so the reference must not lose one either
-    let (resolved, _) = crate::inputs::try_resolve_closure(
-        snap,
-        inputs,
-        &|_| true,
-        &crate::inputs::ImportTargets::default(),
-        &|| Ok(()),
-    )?;
+    let resolved = crate::inputs::try_resolve(snap, inputs, &|| Ok(()))?;
     let mut graph_held = Held::new(ref_budget);
     let mut graphs = Vec::new();
     for g in resolved.watched() {

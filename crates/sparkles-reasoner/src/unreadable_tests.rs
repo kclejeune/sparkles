@@ -10,7 +10,7 @@ use crate::facts::{Base, Memo};
 use crate::graph::{Graph, Triple};
 use crate::incremental::tests::{compiled, limits};
 use crate::incremental::{Closure, Plans, revive_overdeleted};
-use crate::inputs::{Inputs, Resolved, resolve_ids_controlled, resolve_run};
+use crate::inputs::{Inputs, Resolved, resolve_ids_controlled, resolve_run, try_resolve};
 use crate::maintain::recorded_derivation;
 use crate::terms::Terms;
 use crate::witness::Witnesses;
@@ -88,6 +88,26 @@ fn resolved(store: &Store) -> anyhow::Result<Resolved> {
         .map(|(resolved, _)| resolved)
 }
 
+/// The errors of the reads that take a snapshot: the resolution of a pinned profile
+/// choice, the inferences of a query or an export, and the reference of a parity check.
+fn snapshot_errors(store: &Store) -> Vec<anyhow::Error> {
+    let snap = || store.snapshot();
+    let (rdfs, extras) = (Profile::Rdfs, Extras::default());
+    let opts = ReasonOptions::default();
+    let budget = Budget::unlimited();
+    let ids = try_resolve(&snap(), &Inputs::default(), &|| Ok(()))
+        .and_then(|resolved| resolved.try_ids(&snap()));
+    [
+        ids.map(drop),
+        crate::infer_with_extras(snap(), &rdfs, &extras, &opts).map(drop),
+        infer_compressed(snap(), &rdfs, &opts).map(drop),
+        crate::infer_set_with_extras(snap(), &rdfs, &extras, &opts, &budget).map(drop),
+    ]
+    .into_iter()
+    .map(Result::unwrap_err)
+    .collect()
+}
+
 #[test]
 fn an_unreadable_imported_graph_is_not_a_missing_one() {
     let data = "<urn:o> owl:imports <urn:import> .
@@ -99,7 +119,9 @@ fn an_unreadable_imported_graph_is_not_a_missing_one() {
     );
     let (_dir, store) = damaged_store(data, &["gspo"]);
     let run = crate::materialize(&store, &Profile::Rdfs, &ReasonOptions::default());
-    for error in [resolved(&store).map(drop), run.map(drop)].map(Result::unwrap_err) {
+    let mut errors = snapshot_errors(&store);
+    errors.extend([resolved(&store).map(drop), run.map(drop)].map(Result::unwrap_err));
+    for error in errors {
         assert!(
             format!("{error:#}").contains("testing the graph <urn:import> for quads"),
             "{error:#}"
@@ -153,7 +175,8 @@ fn an_imported_graph_with_an_unreadable_last_block_fails_the_run() {
             errors.push(run.map(drop));
         }
     }
-    for error in errors.into_iter().map(Result::unwrap_err) {
+    let runs = errors.into_iter().map(Result::unwrap_err);
+    for error in runs.chain(snapshot_errors(&store)) {
         assert!(
             format!("{error:#}").contains("testing the graph <urn:import> for quads"),
             "{error:#}"

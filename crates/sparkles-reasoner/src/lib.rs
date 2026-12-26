@@ -6921,8 +6921,8 @@ pub(crate) fn infer_with_exec(
         );
     }
     opts.inputs.validate()?;
-    let resolved = inputs::resolve(&snap, &opts.inputs);
-    let ids = resolved.ids(&snap);
+    let resolved = inputs::try_resolve(&snap, &opts.inputs, &|| check_run_controls(opts))?;
+    let ids = resolved.try_ids(&snap)?;
     let d = derive(exec, snap, profile, extras, &ids, opts)?;
     if d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components() {
         let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
@@ -7015,8 +7015,8 @@ pub(crate) fn infer_set_with_exec(
         );
     }
     opts.inputs.validate()?;
-    let resolved = inputs::resolve(&snap, &opts.inputs);
-    let ids = resolved.ids(&snap);
+    let resolved = inputs::try_resolve(&snap, &opts.inputs, &|| check_run_controls(opts))?;
+    let ids = resolved.try_ids(&snap)?;
     let d = derive_with_budget(exec, snap, profile, extras, &ids, opts, budget.clone())?;
     if d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components() {
         let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
@@ -7183,8 +7183,8 @@ pub fn infer_compressed_request_with(
     admitted(opts, |exec| {
         let t0 = Instant::now();
         opts.inputs.validate()?;
-        let resolved = inputs::resolve(&snap, &opts.inputs);
-        let ids = resolved.ids(&snap);
+        let resolved = inputs::try_resolve(&snap, &opts.inputs, &|| check_run_controls(opts))?;
+        let ids = resolved.try_ids(&snap)?;
         let (profile_owned, decision) = if let Some(resolver) = &opts.resolve_profile {
             let d = resolver(&snap, &resolved)?;
             (d.resolved_profile.clone(), Some(d))
@@ -7298,8 +7298,8 @@ pub fn bench_derive(
     derived: &dyn Fn(),
 ) -> anyhow::Result<(usize, usize, u64, u64)> {
     opts.inputs.validate()?;
-    let resolved = inputs::resolve(&snap, &opts.inputs);
-    let ids = resolved.ids(&snap);
+    let resolved = inputs::try_resolve(&snap, &opts.inputs, &|| check_run_controls(opts))?;
+    let ids = resolved.try_ids(&snap)?;
     let d = admitted(opts, |exec| {
         derive(exec, snap, profile, &Extras::default(), &ids, opts)
     })?;

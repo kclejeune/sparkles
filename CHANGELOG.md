@@ -790,7 +790,8 @@
   call when the server does not advertise it. Such a server would have committed the write.
 - A materialization reads its `owl:imports` statements without collecting them first, and
   can be cancelled while it does. It fails when the index holding them or an imported
-  graph cannot be read, where it skipped the imports before.
+  graph cannot be read, where it skipped the imports before. Inferences computed
+  without a materialization and the parity check fail in the same way.
 - The dry run of an RDF Patch that ends in `TA` answers with a `no-change` preview and the
   result of its preconditions. It answered with the receipt of an aborted patch.
 - A read-only server started with `--allow-dry-runs` previews stored updates.
