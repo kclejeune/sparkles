@@ -1302,7 +1302,7 @@ impl Parts {
 
     fn intersection(&self, o: &Parts) -> Parts {
         let mut out = Parts {
-            areas: self.areas.intersection(&o.areas),
+            areas: intersect_areas(&self.areas, &o.areas),
             ..Parts::default()
         };
         // curves against the other's areas and curves
@@ -1356,7 +1356,7 @@ impl Parts {
     /// `self` minus `o`: removing a lower-dimension part changes nothing (the result is
     /// closed), so only parts of the same or a higher dimension subtract.
     fn difference(&self, o: &Parts) -> Parts {
-        let areas = if o.areas.0.is_empty() {
+        let areas = if self.areas.0.is_empty() || o.areas.0.is_empty() {
             self.areas.clone()
         } else {
             self.areas.difference(&o.areas)
@@ -1492,6 +1492,15 @@ fn union_all(polys: Vec<Polygon<f64>>) -> MultiPolygon<f64> {
         1 => MultiPolygon(polys),
         _ => unary_union(&polys),
     }
+}
+
+/// The areas in both. The boolean operations refuse coordinates past 2^500, so they run
+/// only where both sides have areas.
+fn intersect_areas(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    if a.0.is_empty() || b.0.is_empty() {
+        return MultiPolygon(vec![]);
+    }
+    a.intersection(b)
 }
 
 /// The parts of the segments inside (`invert`: outside) the areas.
@@ -1827,7 +1836,11 @@ mod tests {
 
     fn oracle_parts_intersection(a: &Parts, b: &Parts) -> Parts {
         let mut out = Parts {
-            areas: a.areas.intersection(&b.areas),
+            areas: if a.areas.0.is_empty() || b.areas.0.is_empty() {
+                MultiPolygon(vec![])
+            } else {
+                a.areas.intersection(&b.areas)
+            },
             ..Parts::default()
         };
         out.lines.extend(clip(&a.lines, &b.areas, false));
@@ -1865,7 +1878,7 @@ mod tests {
     }
 
     fn oracle_parts_difference(a: &Parts, b: &Parts) -> Parts {
-        let areas = if b.areas.0.is_empty() {
+        let areas = if a.areas.0.is_empty() || b.areas.0.is_empty() {
             a.areas.clone()
         } else {
             a.areas.difference(&b.areas)
