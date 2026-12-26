@@ -4454,8 +4454,23 @@ fn has_files(dir: &Path) -> bool {
     })
 }
 
-/// Take the exclusive process lock of a database directory.
+/// Take the exclusive process lock of a database directory and record its holder.
 fn lock_dir(root: &Path) -> Result<ProcessLock> {
+    let lock = acquire_dir(root)?;
+    record_holder(&lock)?;
+    Ok(lock)
+}
+
+/// Write this process's ID to the lock file that it holds.
+fn record_holder(lock: &ProcessLock) -> Result<()> {
+    lock.set_len(0)?;
+    writeln!(&**lock, "{}", std::process::id())?;
+    Ok(())
+}
+
+/// Take the exclusive process lock of a database directory. An existing lock file keeps its
+/// content until [`record_holder`], so an open that is refused first changes nothing.
+fn acquire_dir(root: &Path) -> Result<ProcessLock> {
     let path = root.join("sparkles.lock");
     if let Some(meta) = reject_symlink_if_exists(&path, "database lock file")?
         && !meta.file_type().is_file()
@@ -4494,10 +4509,8 @@ fn lock_dir(root: &Path) -> Result<ProcessLock> {
         Ok(()) => {
             let f = ProcessLock::from_locked_file(f);
             // Verify that the locked file is still the real lock file at `root` before
-            // truncating or writing the holder PID.
+            // anything truncates it or writes the holder PID.
             verify_database_lock(root, &f)?;
-            f.set_len(0)?;
-            writeln!(&*f, "{}", std::process::id())?;
             #[cfg(test)]
             lock_tests::after_acquire(&f);
             Ok(f)
@@ -4541,6 +4554,57 @@ pub(crate) const WAL_REC: usize = 1 + 32;
 enum OpenMode {
     Create,
     Existing(Option<uuid::Uuid>),
+}
+
+/// Every refusal that an open makes from the files in `root` before it changes one. It
+/// returns the dataset's managed-graph registry, which a branch takes from its family.
+///
+/// It checks primary metadata in active and retained branches too. Unlike
+/// `migrate --check`, an open leaves text.json and text.pending.json to the full-text
+/// reader, so only that index degrades.
+fn preflight_open(root: &Path, branch: bool) -> Result<Option<crate::managed::ManagedState>> {
+    let state = if branch {
+        commit::check_dataset_compatibility(root)?;
+        crate::formats::check_primary_settings(root)?;
+        None
+    } else {
+        crate::formats::check_dataset_tree(root)?;
+        // the dataset's managed-graph registry, which its branches share
+        let state = managed::load_dir(root);
+        // An activated family cannot fall back to legacy absence of its
+        // registry or of its history root, before anything is written.
+        managed_history::check_activated_registry(root, state.as_ref())?;
+        crate::replication::read_replication_file(root)?;
+        state
+    };
+    // Check any staged prefix recovery file's format version before WAL tail repair,
+    // catalog opening, or generation creation so an unsupported version never modifies
+    // any file on disk.
+    // Each branch checks its own CURRENT before performing recovery.
+    // A damaged branch can still be isolated from the main dataset.
+    if root.join("CURRENT").try_exists()? {
+        let dir = root.join(validate_current_generation(root)?);
+        let base = match link::read_link(&dir)? {
+            Some(file) if branch => {
+                let dataset = link::dataset_root_of(root)?;
+                let mut control = crate::budgeted::Unlimited;
+                let first = &file.segments[0];
+                let base = cold::segment_dir(first, &dataset, &mut control)?.value;
+                cold::check_segment_identity(first, &base, &mut control)?;
+                if link::read_link(&base)?.is_some() {
+                    return Err(Error::Corrupt(
+                        "linked first segment is not a physical base".into(),
+                    ));
+                }
+                base
+            }
+            Some(_) => return Err(Error::Corrupt("linked generation outside a branch".into())),
+            None => dir,
+        };
+        crate::format6::runs::preflight(root, &base)?;
+    }
+    preflight_staged_prefixes(root)?;
+    Ok(state)
 }
 
 fn check_existing_root(
@@ -5094,7 +5158,12 @@ impl Store {
             OpenMode::Create => std::fs::create_dir_all(root)?,
             OpenMode::Existing(expected) => check_existing_root(root, expected, ctx.is_some())?,
         }
-        let lock = Arc::new(lock_dir(root)?);
+        // A refused open leaves the directory as it was, so it does not create the lock file
+        // either. The same checks run again under the lock, which decides.
+        if reject_symlink_if_exists(&root.join("sparkles.lock"), "database lock file")?.is_none() {
+            preflight_open(root, ctx.is_some())?;
+        }
+        let lock = Arc::new(acquire_dir(root)?);
         if ctx.is_none() {
             crate::migrate::check_not_pending(root)?;
         }
@@ -5123,52 +5192,16 @@ impl Store {
             || family::Family::new(Some(lock.clone())),
             |c| c.family.clone(),
         );
-        // Check primary metadata in active and retained branches before any root
-        // writer runs. Unlike migrate --check, open leaves text.json and
-        // text.pending.json to the full-text reader so only that index degrades.
+        // Every check before any root writer runs, the holder of the lock included.
+        let state = preflight_open(root, ctx.is_some())?;
         if ctx.is_none() {
-            crate::formats::check_dataset_tree(root)?;
             *family.index_settings.runtime.lock() = index_settings::read(root)?;
             *family.index_settings.source.write() = index_settings_source;
-            // the dataset's managed-graph registry, which its branches share
-            let state = managed::load_dir(root);
-            // An activated family cannot fall back to legacy absence of its
-            // registry or of its history root, before anything is written.
-            managed_history::check_activated_registry(root, state.as_ref())?;
             if let Some(state) = state {
                 family.store_managed(Some(Arc::new(state)));
             }
-        } else {
-            commit::check_dataset_compatibility(root)?;
-            crate::formats::check_primary_settings(root)?;
         }
-        // Check any staged prefix recovery file's format version before WAL tail repair,
-        // catalog opening, or generation creation so an unsupported version never modifies
-        // any file on disk.
-        // Each branch checks its own CURRENT before performing recovery.
-        // A damaged branch can still be isolated from the main dataset.
-        if root.join("CURRENT").try_exists()? {
-            let dir = root.join(validate_current_generation(root)?);
-            let base = match link::read_link(&dir)? {
-                Some(file) if ctx.is_some() => {
-                    let dataset = link::dataset_root_of(root)?;
-                    let mut control = crate::budgeted::Unlimited;
-                    let first = &file.segments[0];
-                    let base = cold::segment_dir(first, &dataset, &mut control)?.value;
-                    cold::check_segment_identity(first, &base, &mut control)?;
-                    if link::read_link(&base)?.is_some() {
-                        return Err(Error::Corrupt(
-                            "linked first segment is not a physical base".into(),
-                        ));
-                    }
-                    base
-                }
-                Some(_) => return Err(Error::Corrupt("linked generation outside a branch".into())),
-                None => dir,
-            };
-            crate::format6::runs::preflight(root, &base)?;
-        }
-        preflight_staged_prefixes(root)?;
+        record_holder(&lock)?;
         // Validate `replication.json` version BEFORE modifying any file on disk, clean up
         // incomplete `.seed-*` staging directories, and finish any interrupted promotion
         // idempotently (spec F10 §5.3, §6).

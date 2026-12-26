@@ -1697,7 +1697,7 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
         }
         let generation = entry.path();
         let wal = generation.join("wal.log");
-        let mut header = [0u8; 12];
+        let mut header = [0u8; crate::store::WAL_REC];
         match std::fs::File::open(&wal) {
             Ok(file) => {
                 let mut read = 0;
@@ -1708,9 +1708,12 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                         n => read += n,
                     }
                 }
-                if read == header.len() && header[..8] == crate::store::wal::MAGIC {
+                if read >= 12 && header[..8] == crate::store::wal::MAGIC {
                     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-                    if version > crate::store::wal::PLAIN_VERSION {
+                    // A torn header may end in zeros, and its log is empty. A complete one
+                    // that records version 0 is refused like any other unknown version.
+                    let torn = version == 0 && read < header.len();
+                    if version != crate::store::wal::PLAIN_VERSION && !torn {
                         let what = wal.display().to_string();
                         WAL.check(&what, version, None)?;
                         match &admits {
@@ -1734,7 +1737,7 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                 if let Some(format) = serde_json::from_slice::<serde_json::Value>(&bytes)
                     .ok()
                     .and_then(|value| value.get("format").and_then(serde_json::Value::as_u64))
-                    && format >= 2
+                    && format != 1
                 {
                     let version = u32::try_from(format).unwrap_or(u32::MAX);
                     let what = commit.display().to_string();

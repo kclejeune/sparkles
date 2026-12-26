@@ -431,9 +431,10 @@ fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// A dataset or a log of an ordered family belongs to a later release. Opening it is
-/// refused before any file is created, repaired or removed, whether or not the dataset
-/// records configuration history.
+/// A dataset or a log of an ordered family belongs to a later release, and no release wrote
+/// version 0 in a marker. Opening either is refused before any file is created, repaired or
+/// removed, whether or not the dataset records configuration history. That holds for the
+/// lock file too, whether another process held it last or it does not exist.
 #[test]
 fn family_preflight_is_read_only() {
     for activated in [false, true] {
@@ -452,35 +453,62 @@ fn family_preflight_is_read_only() {
         let wal = current(&root).join("wal.log");
         let commit = current(&root).join("commit.json");
         let dataset = root.join("dataset.json");
-        let mut log = std::fs::read(&wal).unwrap();
-        log[8..12].copy_from_slice(&sparkles_core::formats::WAL_FAMILY_VERSION.to_le_bytes());
-        let mut base = json(&commit);
-        base["format"] = 3.into();
+        let lock = root.join("sparkles.lock");
+        let log_of = |version: u32| {
+            let mut log = std::fs::read(&wal).unwrap();
+            log[8..12].copy_from_slice(&version.to_le_bytes());
+            log
+        };
+        let commit_of = |format: u32| {
+            let mut base = json(&commit);
+            base["format"] = format.into();
+            serde_json::to_vec(&base).unwrap()
+        };
+        let replication = root.join("replication.json");
         let mut newer = json(&dataset);
         newer["minimumReader"] = sparkles_core::formats::FAMILY_READER.into();
         for (path, bytes) in [
-            (&wal, log),
-            (&commit, serde_json::to_vec(&base).unwrap()),
+            (&wal, log_of(sparkles_core::formats::WAL_FAMILY_VERSION)),
+            (&wal, log_of(0)),
+            (&commit, commit_of(3)),
+            (&commit, commit_of(0)),
             (&dataset, serde_json::to_vec(&newer).unwrap()),
+            (&replication, br#"{"format":3}"#.to_vec()),
         ] {
-            let original = std::fs::read(path).unwrap();
+            let original = std::fs::read(path).ok();
             std::fs::write(path, bytes).unwrap();
-            let before = tree(&root);
-            let refused = Store::open(&root, StoreOptions::default()).err();
-            assert!(
-                matches!(refused, Some(sparkles_core::Error::Unsupported(_))),
-                "activated {activated}, {}: {refused:?}",
-                path.display()
-            );
-            let after = tree(&root);
-            assert_eq!(
-                before.keys().collect::<Vec<_>>(),
-                after.keys().collect::<Vec<_>>()
-            );
-            assert!(before == after, "a refused open changed a file");
-            std::fs::write(path, original).unwrap();
+            for holder in [Some("999999999\n"), None] {
+                match holder {
+                    Some(pid) => std::fs::write(&lock, pid).unwrap(),
+                    None => std::fs::remove_file(&lock).unwrap(),
+                }
+                let before = tree(&root);
+                assert_eq!(before.contains_key(&lock), holder.is_some());
+                let refused = Store::open(&root, StoreOptions::default()).err();
+                assert!(
+                    matches!(refused, Some(sparkles_core::Error::Unsupported(_))),
+                    "activated {activated}, holder {holder:?}, {}: {refused:?}",
+                    path.display()
+                );
+                let after = tree(&root);
+                assert_eq!(
+                    before.keys().collect::<Vec<_>>(),
+                    after.keys().collect::<Vec<_>>()
+                );
+                assert!(before == after, "a refused open changed a file");
+            }
+            match original {
+                Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                None => std::fs::remove_file(path).unwrap(),
+            }
         }
-        Store::open(&root, StoreOptions::default()).unwrap();
+        // an open that goes ahead records its process in the lock file
+        let store = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        drop(store);
         assert!(!seed.exists());
     }
 }

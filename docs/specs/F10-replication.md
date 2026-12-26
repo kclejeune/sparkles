@@ -3487,7 +3487,8 @@ through every schedule and crash. A simulation runs 32 seeds over three real sto
 exchange format 1 records and mirrors them as format 2 records.
 
 No store selects the ordered formats. This release refuses reader 22 and `wal.log` version 4
-before it changes a file. The store's commit, recovery, compaction, capture and adoption
+before it changes a file, the lock file included, and it refuses version 0 in a `wal.log`
+header or a generation's `commit.json` in the same way. The store's commit, recovery, compaction, capture and adoption
 paths, the enabling operation, and the format 2 stream and captures over HTTP remain for
 [item 66](../ROADMAP-DETAILS.md).
 

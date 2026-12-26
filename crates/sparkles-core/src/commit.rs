@@ -3429,6 +3429,35 @@ mod tests {
         );
     }
 
+    /// Version 0 in a marker is refused before an open changes anything, as the readers of
+    /// both files refuse it. A header that a crash cut short still reads as an empty log.
+    #[test]
+    fn generation_preflight_refuses_an_explicit_version_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plain = dataset_file_bytes(uuid::Uuid::new_v4(), "create", 0);
+        std::fs::write(root.join("dataset.json"), &plain).unwrap();
+        let generation = root.join("gen-0001");
+        std::fs::create_dir(&generation).unwrap();
+        let check = || crate::formats::check_configuration_versions(root);
+        let (wal, commit) = (generation.join("wal.log"), generation.join("commit.json"));
+
+        let zero = crate::store::wal::header_record_of(0);
+        std::fs::write(&wal, zero).unwrap();
+        assert!(matches!(check(), Err(Error::Unsupported(_))));
+        std::fs::write(&wal, [&zero[..], &[0; 33]].concat()).unwrap();
+        assert!(matches!(check(), Err(Error::Unsupported(_))));
+        std::fs::write(&wal, &zero[..zero.len() - 1]).unwrap();
+        check().unwrap();
+        std::fs::write(&wal, crate::store::wal::header_record_of(1)).unwrap();
+        check().unwrap();
+
+        std::fs::write(&commit, br#"{"format":0}"#).unwrap();
+        assert!(matches!(check(), Err(Error::Unsupported(_))));
+        std::fs::write(&commit, br#"{"format":1}"#).unwrap();
+        check().unwrap();
+    }
+
     #[test]
     fn controlled_dataset_reidentification_refuses_source_versions_owner_and_receiving_controls() {
         use crate::{access::Preparation, task::Control};
