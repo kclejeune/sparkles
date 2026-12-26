@@ -206,3 +206,64 @@ pub(crate) fn pieces(
 
 #[cfg(test)]
 mod gate;
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// Fixed values from an independent HKDF and chunker implementation. A change
+    /// here orphans every chunk that existing repositories hold.
+    #[test]
+    fn the_gear_table_and_cut_points_never_change() {
+        let gear = gear(Uuid::from_u128(1755), &Default::default()).unwrap();
+        let mut digest = Sha256::new();
+        for word in gear.iter() {
+            digest.update(word.to_le_bytes());
+        }
+        let hex: String = digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "826fe82dde1d953d148727116a7fbdb3142c1ae8dd3fcfa42261f53fe7738d25"
+        );
+
+        // SplitMix64 from seed 1755, as little-endian words.
+        let mut state = 1755_u64;
+        let mut input = Vec::with_capacity(64 << 20);
+        while input.len() < 64 << 20 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            input.extend((z ^ (z >> 31)).to_le_bytes());
+        }
+        // Boundaries must not depend on how the input is split.
+        for split in [input.len(), 1_000_003] {
+            let mut boundaries = Boundaries::default();
+            let mut cuts = Vec::new();
+            let mut pos = 0;
+            for mut part in input.chunks(split) {
+                while !part.is_empty() {
+                    let (n, cut) = boundaries.take(part, &gear);
+                    pos += n;
+                    part = &part[n..];
+                    if cut {
+                        cuts.push(pos);
+                    }
+                }
+            }
+            assert_eq!(
+                cuts,
+                [
+                    6_895_115, 13_013_538, 17_767_743, 23_363_523, 24_681_077, 29_163_977,
+                    34_664_998, 40_661_153, 45_819_431, 50_872_221, 52_131_434, 57_714_008,
+                    62_142_115, 66_964_860,
+                ]
+            );
+        }
+    }
+}
