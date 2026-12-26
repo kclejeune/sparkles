@@ -116,6 +116,7 @@ mod mem_history_tests;
 mod memory_branch_tests;
 mod merge;
 pub mod merge_requests;
+mod overlay;
 #[cfg(test)]
 mod par_blocks_tests;
 mod partial;
@@ -247,6 +248,9 @@ pub(crate) const RDF_REIFIES_UNRESOLVED: u64 = u64::MAX;
 /// Quads a load encodes one by one between two reports to its progress.
 const TRACK_QUADS: usize = 1 << 16;
 
+/// The ill-typed literals of a base vocabulary, and whether the scan covered all of it.
+type IllTypedLiterals = (Arc<[Id]>, bool);
+
 /// Immutable base index generation.
 pub struct Generation {
     /// unique within the process: two openings of one directory differ
@@ -262,6 +266,8 @@ pub struct Generation {
     _tmp: Option<tempfile::TempDir>,
     /// A memory branch retains its immutable base mappings and temporary owner.
     _base: Option<Arc<Generation>>,
+    /// the entries of the delta vocabulary shared with `_base`
+    forked_at: u64,
     /// packed vectors of the base index, built on first search
     pub vectors: crate::vector::GenerationVectors,
     /// the spatial index's geometry column and base tree for this generation
@@ -281,7 +287,8 @@ pub struct Generation {
     /// complete. The diagnostics fill it on first use and bound its length, and it lives
     /// as long as the generation. The lock is held while the list is built, so a second
     /// first use waits for the first instead of reading the vocabulary again.
-    pub ill_typed_literals: Mutex<Option<(Arc<[Id]>, bool)>>,
+    /// A private fork over the same base vocabulary shares it.
+    pub ill_typed_literals: Arc<Mutex<Option<IllTypedLiterals>>>,
     /// where commits end in this generation's write-ahead log (`None` until built)
     pub(crate) wal_index: Mutex<Option<wal::WalIndex>>,
     /// a branch's linked generation: the upstream files it reads and its base delta
@@ -303,6 +310,7 @@ impl Generation {
             dvocab,
             _tmp: None,
             _base: None,
+            forked_at: 0,
             vectors: Default::default(),
             geo: Default::default(),
             counts: Default::default(),
@@ -310,7 +318,7 @@ impl Generation {
             patterns: Default::default(),
             reifiers: crate::reifiers::Loaded::empty(),
             rdf_reifies: AtomicU64::new(Id::UNDEF.0),
-            ill_typed_literals: Mutex::new(None),
+            ill_typed_literals: Default::default(),
             wal_index: Mutex::new(None),
             link: None,
             cold_bytes: 0,
@@ -318,17 +326,22 @@ impl Generation {
     }
 
     fn memory_branch(base: &Arc<Generation>, vocab_len: u64) -> Generation {
-        let dvocab = base.dvocab.fork_memory(vocab_len);
+        Self::memory_fork(base, base.dvocab.fork_memory(vocab_len), vocab_len)
+    }
+
+    /// A private generation that shares the immutable base index of `base` and names the
+    /// terms added since through `dvocab`, a fork of `base`'s delta vocabulary whose
+    /// first `forked_at` entries are those of `base`.
+    fn memory_fork(base: &Arc<Generation>, dvocab: DeltaVocab, forked_at: u64) -> Generation {
         let raw = base.rdf_reifies.load(Ordering::Acquire);
-        let rdf_reifies = if raw == RDF_REIFIES_UNRESOLVED {
-            RDF_REIFIES_UNRESOLVED
+        // The fork's own dictionary decides an id outside the base vocabulary: `base` may
+        // since have given the id of a rolled-back term to another one.
+        let rdf_reifies = if raw == RDF_REIFIES_UNRESOLVED || Id(raw).tag() == Tag::Vocab {
+            raw
         } else {
-            let base_reifies = Id(raw);
-            match base_reifies.tag() {
-                Tag::Vocab => base_reifies.0,
-                Tag::Delta if base_reifies.payload() < vocab_len => base_reifies.0,
-                _ => Id::UNDEF.0,
-            }
+            dvocab
+                .find(crate::reifiers::RDF_REIFIES_KEY)
+                .map_or(Id::UNDEF.0, |id| Id::delta(id).0)
         };
         Generation {
             uid: crate::index::next_uid(),
@@ -341,6 +354,7 @@ impl Generation {
             dvocab,
             _tmp: None,
             _base: Some(base.clone()),
+            forked_at,
             vectors: Default::default(),
             geo: Default::default(),
             counts: Default::default(),
@@ -348,7 +362,7 @@ impl Generation {
             patterns: base.patterns.clone(),
             reifiers: base.reifiers.clone(),
             rdf_reifies: AtomicU64::new(rdf_reifies),
-            ill_typed_literals: Mutex::new(None),
+            ill_typed_literals: base.ill_typed_literals.clone(),
             wal_index: Mutex::new(None),
             link: None,
             cold_bytes: 0,
@@ -4148,6 +4162,9 @@ pub struct Store {
     imported_opening: Option<Arc<configuration_history::ImportedRetained>>,
     /// Private stores used for reasoning keep their storage credit through teardown.
     private_memory: Option<Mutex<sparkles_budget::LiveCredit>>,
+    /// Bytes of an isolated overlay that belong to the state it shares, which its own
+    /// memory limit and credit leave out.
+    shared_bytes: u64,
     /// Keep exclusion through Drop and every other owned field's destructor.
     /// Fields drop in declaration order. Only the family root lease follows this.
     _lock: Option<Arc<ProcessLock>>,
@@ -4780,7 +4797,9 @@ impl Store {
     fn admit_private_storage(&self, bytes: u64) -> Result<()> {
         if let Some(memory) = &self.private_memory {
             let mut memory = memory.lock();
-            let target = bytes.saturating_add(16 << 10);
+            let target = bytes
+                .saturating_sub(self.shared_bytes)
+                .saturating_add(16 << 10);
             let growth = target.saturating_sub(memory.live());
             memory
                 .try_add(growth)
@@ -4900,6 +4919,7 @@ impl Store {
             family: family.clone(),
             _close_complete: Arc::new(()),
             private_memory: None,
+            shared_bytes: 0,
             dataset_id: ArcSwap::from_pointee(dataset_id),
             role: Arc::new(parking_lot::RwLock::new(crate::replication::Role::Primary)),
             lineage: parking_lot::RwLock::new(Vec::new()),
@@ -5713,6 +5733,7 @@ impl Store {
             family: family.clone(),
             _close_complete: Arc::new(()),
             private_memory: None,
+            shared_bytes: 0,
             dataset_id: ArcSwap::from_pointee(dataset_id),
             role: Arc::new(parking_lot::RwLock::new(initial_role)),
             lineage: parking_lot::RwLock::new(commit::read_dataset_lineage(root)?),
@@ -10200,6 +10221,7 @@ impl Store {
     /// `size` bytes, would pass its limit.
     fn check_memory_total(&self, size: u64) -> Result<()> {
         self.admit_private_storage(size)?;
+        let size = size.saturating_sub(self.shared_bytes);
         match self.opts.max_memory_bytes {
             Some(max) if self.root.is_none() && size > max => {
                 let h = crate::error::human_bytes;
@@ -15354,13 +15376,30 @@ impl WriteTxn<'_> {
                 && self.bulk_drop_graphs.is_empty());
         let span_store = self.store;
         let prior_layer = self.base.derived.is_some();
-        let commit = || self.commit_inner(&mut observation.sample, hook, required_prefixes);
+        let mut candidate = None;
+        let commit = || {
+            self.commit_inner(
+                &mut observation.sample,
+                &mut candidate,
+                hook,
+                required_prefixes,
+            )
+        };
         let r = if rebuilding {
             crate::sparql::pool::QueryPool::with_deferred_release_wakes(commit)
         } else {
             commit()
         };
         drop(observation);
+        // The consumed transaction has rolled back and released the writer. Only now is
+        // the candidate of a dry run given the dictionary it keeps.
+        let r = match (r, candidate) {
+            (Err(Error::DryRun(mut preview)), Some(candidate)) => {
+                preview.states = Some(candidate.detach(span_store)?);
+                Err(Error::DryRun(preview))
+            }
+            (r, _) => r,
+        };
         if let Ok((receipt, snap)) = &r
             && receipt.committed
             && let Some(root) = span_store.root()
@@ -15388,6 +15427,7 @@ impl WriteTxn<'_> {
     fn commit_inner(
         mut self,
         sync: &mut Option<(SyncPath, std::time::Duration)>,
+        candidate: &mut Option<overlay::PendingCandidate>,
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
@@ -15472,7 +15512,9 @@ impl WriteTxn<'_> {
                 if self.net_ins == 0 && self.net_del == 0 && !self.force {
                     self.check_protected_prefixes()?;
                 }
-                return Err(Error::DryRun(Box::new(self.preview_log(&dr)?)));
+                let preview = self.preview_log(&dr)?;
+                *candidate = dr.retain_states.then(|| self.pending_candidate(&dr));
+                return Err(Error::DryRun(Box::new(preview)));
             }
             if self.net_ins == 0 && self.net_del == 0 && !self.force {
                 if self.control_staged() {

@@ -239,18 +239,6 @@ impl Store {
         self.copy_private_view(view, options, &write, next, parent, keep)
     }
 
-    /// The writer already holds admission while freezing a rollback candidate.
-    pub(super) fn copy_view_with_allocator(
-        &self,
-        view: &Snapshot,
-        options: StoreOptions,
-        control: &WriteOptions,
-        next: u64,
-        keep: impl FnMut(&[Id; 4]) -> Result<bool>,
-    ) -> Result<Store> {
-        self.copy_private_view(view, options, control, next, None, keep)
-    }
-
     fn copy_private_view(
         &self,
         view: &Snapshot,

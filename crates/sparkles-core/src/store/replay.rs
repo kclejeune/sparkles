@@ -489,6 +489,12 @@ impl Store {
                 {
                     let _publish_gate = target.check_publish_gated(&txn.opts)?;
                 }
+                let candidate = dry.retain_states.then(|| txn.pending_candidate(dry));
+                // roll back and release the writer before the candidate is detached
+                drop(txn);
+                if let Some(candidate) = candidate {
+                    preview.states = Some(candidate.detach(target)?);
+                }
                 return Err(Error::DryRun(Box::new(preview)));
             }
             if target.root.is_some() {

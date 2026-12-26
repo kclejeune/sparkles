@@ -584,17 +584,93 @@ impl DeltaVocab {
             }
             let offset = copy.prefix_len();
             for k in v.keys.iter().take((len as usize).saturating_sub(offset)) {
-                let id = copy.len();
-                copy.key_bytes += k.len();
-                copy.note_key(k);
-                copy.keys.push(k.clone());
-                copy.map.entry(k.clone()).or_insert(id);
+                copy.append_shared(k.clone());
             }
         });
         DeltaVocab {
             inner: Arc::new(RwLock::new(copy)),
             file: None,
         }
+    }
+
+    /// The keys of the entries from `from` on, shared rather than copied. The cost is
+    /// that of the entries returned, not of the vocabulary.
+    pub(crate) fn tail(&self, from: u64) -> Vec<Arc<[u8]>> {
+        self.with(|v| v.tail(from))
+    }
+
+    /// Heap bytes that [`fork_with_tail`](Self::fork_with_tail) allocates for the first
+    /// `len` entries and `tail`. Key bodies are shared, except those of `tail`, which a
+    /// rollback leaves to the fork alone.
+    pub(crate) fn fork_with_tail_bytes(&self, len: u64, tail: &[Arc<[u8]>]) -> u64 {
+        let shared = self.with(|v| len.saturating_sub(v.prefix_len() as u64));
+        let entries = usize::try_from(shared)
+            .unwrap_or(usize::MAX)
+            .saturating_add(tail.len());
+        let bodies = tail.iter().fold(0u64, |n, k| {
+            n.saturating_add(k.len() as u64)
+                .saturating_add(super::APPEND_VOCAB_ARC_OVERHEAD)
+        });
+        super::append_vocab_index_bytes(entries).saturating_add(bodies)
+    }
+
+    /// A private in-memory copy of the first `len` entries followed by `tail`. The
+    /// caller guarantees that no rollback removes those entries meanwhile. The read lock
+    /// is released and `check` runs between bounded chunks, so that a writer adding terms
+    /// to this vocabulary never waits for the whole copy.
+    pub(crate) fn fork_with_tail(
+        &self,
+        len: u64,
+        tail: &[Arc<[u8]>],
+        check: impl Fn() -> Result<()>,
+    ) -> Result<DeltaVocab> {
+        const CHUNK: usize = 4096;
+        let mut copy = AppendVocab::default();
+        let missing = || Error::Corrupt("a delta vocabulary lost entries while forked".into());
+        self.with(|v| {
+            if v.len() < len {
+                return Err(missing());
+            }
+            if let Some(mut prefix) = v.prefix.clone() {
+                prefix.truncate(len as usize);
+                copy.key_bytes = prefix.payload();
+                copy.prefix = Some(prefix);
+                // Both flags are conservative upper bounds after truncation.
+                copy.max_key_len = v.max_key_len;
+                copy.has_triples = v.has_triples;
+            }
+            Ok(())
+        })?;
+        let entries = (len as usize - copy.prefix_len()).saturating_add(tail.len());
+        copy.keys.reserve_exact(entries);
+        copy.map.reserve(entries);
+        let mut chunk: Vec<Arc<[u8]>> = Vec::with_capacity(CHUNK.min(entries));
+        while copy.len() < len {
+            check()?;
+            let from = copy.len();
+            let to = len.min(from + CHUNK as u64);
+            self.with(|v| {
+                let offset = v.prefix_len();
+                let keys = (from as usize)
+                    .checked_sub(offset)
+                    .and_then(|from| v.keys.get(from..to as usize - offset));
+                chunk.extend_from_slice(keys.ok_or_else(missing)?);
+                Ok::<_, Error>(())
+            })?;
+            for key in chunk.drain(..) {
+                copy.append_shared(key);
+            }
+        }
+        for keys in tail.chunks(CHUNK) {
+            check()?;
+            for key in keys {
+                copy.append_shared(key.clone());
+            }
+        }
+        Ok(DeltaVocab {
+            inner: Arc::new(RwLock::new(copy)),
+            file: None,
+        })
     }
 
     pub fn in_memory() -> DeltaVocab {

@@ -4024,6 +4024,16 @@ fn append_vocab_hashtable_bytes<T>(buckets: usize) -> Option<u64> {
         .checked_add(APPEND_VOCAB_HASH_GROUP_WIDTH as u64)
 }
 
+/// Heap bytes of the pointer vector and hash table of a dictionary built with room for
+/// `entries` entries, without their key bodies.
+fn append_vocab_index_bytes(entries: usize) -> u64 {
+    let keys = (entries as u64).saturating_mul(std::mem::size_of::<Arc<[u8]>>() as u64);
+    let map =
+        append_vocab_hashtable_bytes::<(Arc<[u8]>, u64)>(append_vocab_hashtable_buckets(entries))
+            .unwrap_or(u64::MAX);
+    keys.saturating_add(map)
+}
+
 fn compare_prepared_prefix<E>(
     left: &[u8],
     right: &[u8],
@@ -4060,6 +4070,27 @@ impl AppendVocab {
             len.saturating_sub(self.prefix_len() as u64)
                 .saturating_mul(384),
         )
+    }
+
+    /// Append `key` at the next position, sharing its body. A key that an earlier entry
+    /// has keeps that entry's id for lookups.
+    fn append_shared(&mut self, key: Arc<[u8]>) {
+        let id = self.len();
+        self.key_bytes += key.len();
+        self.note_key(&key);
+        self.keys.push(key.clone());
+        self.map.entry(key).or_insert(id);
+    }
+
+    /// The entries from `from` on, sharing the bodies that this dictionary owns.
+    fn tail(&self, from: u64) -> Vec<Arc<[u8]>> {
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        let offset = self.prefix_len();
+        let mut out: Vec<Arc<[u8]>> = (from..offset)
+            .filter_map(|id| self.get(id as u64).map(Arc::from))
+            .collect();
+        out.extend_from_slice(self.keys.get(from.max(offset) - offset..).unwrap_or(&[]));
+        out
     }
 
     fn suffix_payload(&self) -> usize {
