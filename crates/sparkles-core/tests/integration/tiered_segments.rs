@@ -428,9 +428,10 @@ fn identical_cold_members_check_and_clone_to_distinct_files() {
     let backend = Backend::new(&root);
     let tier = SegmentTier::open(&tmp.path().join("cache"), backend, 1 << 20).unwrap();
     let store = Store::open(&root, opts(&tier)).unwrap();
+    // the quad in a named graph keeps the GSPO files, which a base without one omits
     update(
         &store,
-        "INSERT DATA { <urn:a> <urn:a> <urn:a> }",
+        "INSERT DATA { <urn:a> <urn:a> <urn:a> . GRAPH <urn:a> { <urn:a> <urn:a> <urn:a> } }",
         &Default::default(),
     )
     .unwrap();
@@ -456,7 +457,7 @@ fn identical_cold_members_check_and_clone_to_distinct_files() {
             .unwrap()
             .snapshot()
             .len(),
-        1
+        2
     );
     let paths = files(&current(&dst), "dat");
     for (i, path) in paths.iter().enumerate() {
@@ -476,7 +477,8 @@ fn geo_recovery_rebuilds_from_resident_spo() {
     let mut options = opts(&tier);
     options.geo_files = false;
     let store = Store::open(&root, options.clone()).unwrap();
-    update(&store, r#"INSERT DATA { <urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(1 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> }"#, &Default::default()).unwrap();
+    // the quad in a named graph keeps the GSPO files, which a base without one omits
+    update(&store, r#"INSERT DATA { <urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(1 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> . GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> } }"#, &Default::default()).unwrap();
     store.compact_with(&compact()).unwrap();
     assert_eq!(files(&current(&root), "tier").len(), 6);
     store.enable_geo(Default::default()).unwrap();

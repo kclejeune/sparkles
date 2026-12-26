@@ -88,7 +88,15 @@ fn enable_evidence(store: &Store) {
 fn ordinary(root: &Path) -> Store {
     let store = Store::open(root, StoreOptions::default()).unwrap();
     enable_evidence(&store);
-    insert(&store, 1);
+    // A base with only default-graph quads omits its GSPO files and raises the reader for
+    // that. A quad in a named graph keeps them, so that the versions here depend on the
+    // configuration history alone.
+    update(
+        &store,
+        "INSERT DATA { <urn:s1> <urn:p> 1 . GRAPH <urn:g> { <urn:s1> <urn:p> 1 } }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
     store.compact().unwrap();
     insert(&store, 2);
     store
