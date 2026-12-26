@@ -4,15 +4,24 @@
 #[path = "../build.rs"]
 mod build;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Whether `name` is a variable of Git. Windows ignores the case of variable names, so Git
+/// reads `Git_Dir` as `GIT_DIR` there.
+fn is_git_variable(name: &OsStr) -> bool {
+    name.to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("GIT_")
+}
 
 /// Run Git in `root` without the caller's Git environment and configuration, so that a
 /// `GIT_DIR` of a hook or a shell cannot send a fixture's commit to another repository.
 fn git(root: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
+        if is_git_variable(&name) {
             command.env_remove(name);
         }
     }
@@ -111,26 +120,39 @@ fn git_variables_of_the_caller_select_no_other_repository() {
     )
     .unwrap();
     let git_dir = other.join(".git");
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
+    let variables = [
+        ("GIT_DIR", "Git_Dir", git_dir.clone()),
+        ("GIT_COMMON_DIR", "Git_Common_Dir", git_dir.clone()),
+        ("GIT_WORK_TREE", "Git_Work_Tree", other.to_path_buf()),
+        ("GIT_INDEX_FILE", "Git_Index_File", git_dir.join("index")),
+        (
+            "GIT_OBJECT_DIRECTORY",
+            "Git_Object_Directory",
+            git_dir.join("objects"),
+        ),
+        ("GIT_CONFIG_GLOBAL", "Git_Config_Global", config),
+    ];
+    // Git reads the mixed-case names on Windows only, so the match is also checked by itself.
+    for mixed_case in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
             "--exact",
             "a_checkout_reports_its_commit",
             "a_source_distribution_in_an_unrelated_repository_has_no_commit",
             "a_source_distribution_in_a_sparkles_checkout_has_no_commit",
-        ])
-        .env("GIT_DIR", &git_dir)
-        .env("GIT_COMMON_DIR", &git_dir)
-        .env("GIT_WORK_TREE", other)
-        .env("GIT_INDEX_FILE", git_dir.join("index"))
-        .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"))
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("3 passed"),
-        "{output:?}"
-    );
+        ]);
+        for (upper, mixed, value) in &variables {
+            let name = if mixed_case { mixed } else { upper };
+            assert!(is_git_variable(OsStr::new(name)), "{name}");
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("3 passed"),
+            "{output:?}"
+        );
+    }
     assert_eq!(git(other, &["rev-parse", "HEAD"]), commit);
     assert_eq!(git(other, &["for-each-ref"]), refs);
 }
