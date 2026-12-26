@@ -1296,12 +1296,71 @@ still reads and verifies every frame. Compaction verifies the data it rewrites, 
 compaction of a Format 6 generation reuses the ranges that no edit touches without reading
 their frames, so it is no substitute for the check.
 
-Neither change has been timed. Readers of one predicate now meet on the reference count and
+Neither change has been timed on Forge. Readers of one predicate now meet on the reference count and
 the cache shard of one column, which may cost warm throughput with many clients. Item 1779
 holds the measurements on Forge, and item 40 the memory.
 
+### Partitioned stores and the statistics check
+
+Two costs of a cold query were found with `profile=io` on atlas, on a synthetic store of
+41,537,515 quads whose default `partitioned` layout has five ranges per quad order. The
+queries have the shape of `outlink-classes-2`, with 60, 150, 300 and 600 outlinks.
+
+The read hints did nothing on a partitioned store. Every hint looked for the one data file
+of a `flat` permutation or vocabulary, which a partitioned one does not have, so each cold
+probe and term waited for its own page fault. The hints now resolve the range or
+vocabulary partition that holds the block. The read-ahead of a pass counts offsets over
+the files laid end to end, so its window and its bridged gaps of at most 64 KiB keep their
+bounds, and no request crosses a file. A range in the cold tier is never fetched for a
+hint. When the first and last keys of `gspo` agree on the graph, the block cache also fills
+the graph column instead of reading it, so a probe reads one frame less. A damaged graph
+frame in such a store fails `sparkles check` and no longer fails a query.
+
+The first query that planned a join also read and hashed the whole of `stats.bin`, 13 MB
+in this store, since Reader 17 moved the characteristic sets out of `stats.json`. That
+took about 16 of the 20 ms of planning, of which the hash alone is 7 ms. `serve` now starts
+this check on a background thread before it reports ready, and a compaction checks the
+file it publishes before the switch. A query that arrives during the check waits for it, as
+it did before. The rule against reads before readiness covers quads and terms, which stay
+cold. The planner's sets were read at every open while `stats.json` held them. The cost is
+the file's pages in the resident set, which the kernel can reclaim, and each
+family keeps at most 32,768 sets. The embedded library still checks on first
+use.
+
+The base is `e50990dc8`. Both slim release builds ran in interleaved rounds of fresh
+servers on evicted files, with equal answers. Other builds ran on the host, with a load
+average of 4.5 to 6, so the ranges are wide.
+
+| Cold, atlas, median ms (min to max) | Base | New |
+|---|---:|---:|
+| 60 outlinks, at readiness | 29.2 (27.3 to 51.6) | 20.3 (6.8 to 38.2) |
+| 150 outlinks, at readiness | 35.3 (33.3 to 53.3) | 26.8 (18.6 to 48.0) |
+| 300 outlinks, at readiness | 61.3 (40.9 to 84.9) | 31.1 (20.2 to 70.7) |
+| 600 outlinks, at readiness | 68.7 (56.3 to 81.7) | 43.3 (32.2 to 59.8) |
+| 60 outlinks, after 1 s | 32.8 (27.5 to 130.6) | 16.7 (6.9 to 46.1) |
+| 150 outlinks, after 1 s | 45.9 (33.8 to 239.9) | 20.1 (10.2 to 72.0) |
+| 300 outlinks, after 1 s | 79.9 (45.4 to 136.0) | 41.7 (14.3 to 90.2) |
+| 600 outlinks, after 1 s | 81.3 (60.0 to 149.9) | 55.9 (24.5 to 88.7) |
+| `count-all` at 1.05M, at readiness | 0.98 (0.51 to 4.49) | 0.68 (0.51 to 11.27) |
+| `count-all` at 1.05M, after 1 s | 1.06 (0.89 to 1.99) | 1.12 (0.90 to 49.77) |
+
+Major page faults per cold query fell from between 250 and 2,003 to at most 7. `count-all`
+reads no file in either build, since the change under
+[Plan-time lookup and constant columns](#plan-time-lookup-and-constant-columns) already
+removed its one read, and its two builds do not differ beyond the noise.
+
+Warm, the median request took 1.9% to 3.1% longer than the base for 60 to 600 outlinks,
+and 16 clients had 0.4% to 2.7% less throughput. With the hints off in both builds the
+requests still took 1.0% to 2.4% longer, and the base against itself differed by up to
+2.1%, so this host cannot tell a small warm cost from noise. Item 1779 settles it.
+
+These runs do not show whether the targets on the 1.24B DBpedia store are met. That store
+does not fit on atlas, and the published 43.8 ms predates both `stats.bin` and the
+partitioned default, so it held neither cost. Items 1776 and 572 stay open for that run.
+
 ### Not done
 
+Numeric columns of a vocabulary with several partitions still get no read hints.
 The first query after an idle start, dense exports at 1.01B and the warm cost of the
 build that added the warm-up are roadmap items 572 to 574. The full
 counter-cost gate A2 is not isolated. The rest of the follow-ups from the earlier phases

@@ -581,7 +581,16 @@
 - `sparkles serve` returns freed pages to the system after about 250 ms while requests run,
   instead of mimalloc's one second. `MIMALLOC_PURGE_DELAY` still overrides the delay. The
   shorter delay trades page faults for memory.
-- The effects on time and resident memory are not measured yet.
+- Read hints now reach the files of `partitioned` stores, the default format, where they did
+  nothing before. A query that probes a few hundred scattered keys on a cold server reads
+  them at once instead of one page fault at a time.
+- In a store whose quads all lie in one graph, the block cache fills the graph column
+  instead of reading it.
+- `sparkles serve` checks the planner statistics on a background thread as it starts, and
+  a compaction checks the ones it writes, so the first join query no longer waits while
+  `stats.bin` is read and hashed.
+- On atlas, cold outlink queries over 41.5M triples took 24% to 56% less time after these
+  three changes. The effect on resident memory and on Intel hosts is not measured yet.
 
 ### Query extensions
 
