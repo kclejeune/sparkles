@@ -731,7 +731,8 @@ async fn run_update(
             ),
         ));
     }
-    if st.read_only {
+    // the update itself refuses a request that is not a dry run
+    if st.read_only && !st.allow_dry_runs {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     super::history::reject_at(&params)?;

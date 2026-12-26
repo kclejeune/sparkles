@@ -2432,6 +2432,43 @@ async fn read_only_preview_opt_in_never_admits_an_update() {
     }
 }
 
+/// A read-only server with dry runs previews a stored update and refuses to run it.
+#[tokio::test]
+async fn read_only_servers_preview_stored_updates_only_when_allowed() {
+    for allowed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.read_only = true;
+        st.allow_dry_runs = allowed;
+        let st = Arc::new(st);
+        st.attach("d", DbType::Persistent, None).unwrap();
+        let add = r#"{"kind":"update","query":"INSERT DATA { <urn:a> <urn:p> 1 }"}"#;
+        st.get("d")
+            .unwrap()
+            .dataset
+            .queries()
+            .put(
+                "add",
+                serde_json::from_str(add).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        let app = router(st.clone());
+        let json = &[("content-type", "application/json")];
+        let dry = call(&app, "POST", "/d/queries/add?dryRun=true", json, "{}").await;
+        let wet = call(&app, "POST", "/d/queries/add", json, "{}").await;
+        assert_eq!(wet.status, StatusCode::FORBIDDEN, "{}", wet.text());
+        if allowed {
+            assert_eq!(dry.status, StatusCode::OK, "{}", dry.text());
+            assert_eq!(dry.json()["commit"]["inserted"], 1);
+        } else {
+            assert_eq!(dry.status, StatusCode::FORBIDDEN, "{}", dry.text());
+        }
+        assert!(st.get("d").unwrap().store.snapshot().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn read_only_servers_refuse_dry_runs() {
     let dir = tempfile::tempdir().unwrap();

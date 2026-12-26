@@ -789,6 +789,7 @@
   call when the server does not advertise it. Such a server would have committed the write.
 - The dry run of an RDF Patch that ends in `TA` answers with a `no-change` preview and the
   result of its preconditions. It answered with the receipt of an aborted patch.
+- A read-only server started with `--allow-dry-runs` previews stored updates.
 - RDF Patches now evaluate `If-Match` and `If-None-Match`, and SPARQL updates evaluate
   `If-None-Match`. A stored update checks `If-Match` together with `ifHead`. Every
   write with one of these conditions, or with a patch's `expect`, also refuses a branch
