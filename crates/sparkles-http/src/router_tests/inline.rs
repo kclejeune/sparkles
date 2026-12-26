@@ -280,6 +280,59 @@ async fn small_data_updates_run_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_data_updates_use_the_pool_before_parsing_and_recover_in_order() {
+    use sparkles_runtime::http::probe::{CURRENT, Gate, Probe};
+
+    let s = server_with_type(DbType::Persistent);
+    let ds = s.state.get("ds").unwrap();
+    let root = ds.store.root().unwrap().to_owned();
+    let initial = ds.store.snapshot().len();
+    let mut seq = ds.store.snapshot().commit;
+    // The no_wait path seals its own group without joining the normal queue.
+    let stages = ["group-appended", "group-synced", "group-published"];
+    let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    for stage in stages {
+        let observed = observed.clone();
+        ds.store
+            .set_failpoint(stage, Some(Arc::new(move |_| observed.lock().push(stage))));
+    }
+    for text in [
+        "INSERT DATA { <urn:serial> <urn:p> 1, 2 }",
+        "DELETE DATA { <urn:serial> <urn:p> 1 }",
+    ] {
+        let gate = Arc::new(Gate::default());
+        let probe = Probe {
+            blocking: Some(gate.clone()),
+            ..Default::default()
+        };
+        let request = CURRENT.scope(
+            probe,
+            sparql_update(&s.app, text, Some("application/x-sparkles+json")),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            _ = &mut request => panic!("persistent update bypassed the blocking pool"),
+        }
+        assert_eq!(parses(text), 0);
+        assert_eq!(ds.store.snapshot().commit, seq);
+        gate.release();
+        let (r, h) = request.await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(parses(text), 1);
+        assert_eq!(std::mem::take(&mut *observed.lock()), stages);
+        seq += 1;
+        assert_eq!(commit_header(&h), seq);
+        assert_eq!(r.json()["commit"]["seq"], seq);
+        assert_eq!(ds.store.snapshot().commit, seq);
+    }
+    drop((ds, s.app, s.state));
+    let reopened = sparkles::store::Store::open(&root, Default::default()).unwrap();
+    assert_eq!(reopened.snapshot().commit, seq);
+    assert_eq!(reopened.snapshot().len(), initial + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_data_update_waits_for_a_busy_writer_on_the_blocking_pool() {
     let s = server();
     let ds = s.state.get("ds").unwrap();

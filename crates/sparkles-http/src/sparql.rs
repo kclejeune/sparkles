@@ -1068,11 +1068,12 @@ async fn execute_update_with_mode(
     // A feed must never block a receiving thread on a durability fence. Hand its
     // source permit to the worker, which can outlive a disconnected HTTP client.
     let feed = sparkles_runtime::server_memory::feed::admit(&st, &ds, &p, &headers)?;
-    // A small update is parsed here, once: the parse tells whether it only inserts or
-    // deletes data, and the same parse runs in place and, when the writer is busy, on the
-    // blocking pool. A larger update, and a stored update whose list bindings the parse
-    // expands into each operation, is parsed on the blocking pool.
+    // Even an uncontended persistent write can spend a whole durability fence in
+    // block_in_place, handing Tokio's worker to another thread. Send the parse,
+    // commit and response to the pool together, without a no_wait attempt first.
+    // Only small in-memory updates and dry runs need a parse here to classify them.
     if feed.is_some()
+        || (ds.store.is_persistent() && opts.write.dry_run.is_none())
         || !may_inline
         || update.len() > inline::QUICK_UPDATE_BYTES
         || !opts.list_bindings.is_empty()
@@ -1133,7 +1134,7 @@ fn update_response(
     wanted: bool,
     restricted: bool,
 ) -> Response {
-    let receipt = stats.commit.clone().expect("update receipts");
+    let receipt = stats.commit.as_ref().expect("update receipts");
     let report = RequestReport {
         operation: Some(Op::Update),
         rows: Some(stats.inserted + stats.deleted),
@@ -1147,7 +1148,7 @@ fn update_response(
         source,
         StatusCode::OK,
         Some(body),
-        &receipt,
+        receipt,
         wanted,
         restricted,
     ))

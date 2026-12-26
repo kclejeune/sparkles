@@ -13,11 +13,12 @@
 //! bounded run there. Those are a query whose last run with the same text took less
 //! than [`QUICK_QUERY_MS`], the first run of a query text the server has not seen when
 //! the request has a timeout and the server has been idle for [`FIRST_RUN_QUIET`], and a
-//! small update that only inserts or deletes data and
-//! finds the writer lock free. A first run gives up cancellation on disconnect, but its
-//! timeout still stops it. A text whose run was slow or failed uses the blocking pool
-//! until a later run of it is quick again, and so does a text that may call a SERVICE.
-//! Timeouts apply either way.
+//! small in-memory update or dry run that only inserts or deletes data and finds the
+//! writer lock free. Persistent writes use the blocking pool even when the writer is
+//! idle, since they still have to wait for durability. A first query run gives up
+//! cancellation on disconnect, but its timeout still stops it. A text whose run was
+//! slow or failed uses the blocking pool until a later run of it is quick again, and
+//! so does a text that may call a SERVICE. Timeouts apply either way.
 //!
 //! Every query runs through the one cursor executor (X14 stage 6), so the history of a text
 //! keeps only how long its last run took, which chooses between the receiving worker and
