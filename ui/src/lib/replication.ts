@@ -52,6 +52,7 @@ export type ReplicationStatus = {
   settingsTag?: string | null;
   authPolicyDigest?: string;
   lastError?: string | null;
+  lastErrorCode?: string | null;
   followers?: ReplicationFollower[];
   captures?: { id: string; commit: number; expires: string; files: number }[];
   holds?: string[];

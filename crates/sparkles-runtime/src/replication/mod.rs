@@ -89,10 +89,94 @@ impl FollowerState {
         matches!(self, FollowerState::Diverged(_))
     }
 
-    pub fn detail(&self) -> Option<&str> {
+    /// The failure that this state itself reports.
+    fn failure(&self) -> Option<ReplicationFailure> {
         match self {
-            FollowerState::Stalled(m) | FollowerState::Diverged(m) => Some(m.as_str()),
+            FollowerState::Stalled(_) => Some(ReplicationFailure::StorageFull),
+            FollowerState::Diverged(_) => Some(ReplicationFailure::Diverged),
             _ => None,
+        }
+    }
+}
+
+/// Why a follower last failed, as its status reports it. The cause can name files, hosts
+/// and what the primary answered, so [`FollowerHandle::fail`] writes it to the log only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicationFailure {
+    /// the replica's own settings, such as its primary URL, credentials or certificates
+    ReplicaConfiguration,
+    /// no answer, or one that broke off
+    PrimaryUnreachable,
+    /// `401` or `403`
+    PrimaryAuth,
+    /// another status that is no success
+    PrimaryRefused,
+    /// an answer that is not a valid part of the commit stream
+    InvalidResponse,
+    /// the first copy of the dataset
+    Bootstrap,
+    /// a copy of a capture in place of commits
+    CatchUp,
+    Apply,
+    SettingsSync,
+    StorageFull,
+    Diverged,
+}
+
+impl ReplicationFailure {
+    /// The `lastErrorCode` of the status.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReplicaConfiguration => "replica-configuration",
+            Self::PrimaryUnreachable => "primary-unreachable",
+            Self::PrimaryAuth => "primary-auth",
+            Self::PrimaryRefused => "primary-refused",
+            Self::InvalidResponse => "invalid-response",
+            Self::Bootstrap => "bootstrap-failed",
+            Self::CatchUp => "catch-up-failed",
+            Self::Apply => "apply-failed",
+            Self::SettingsSync => "settings-sync-failed",
+            Self::StorageFull => "storage-full",
+            Self::Diverged => "diverged",
+        }
+    }
+
+    /// The `lastError` of the status.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReplicaConfiguration => {
+                "the replica cannot connect with its primary URL, credentials or TLS settings; the server's log holds the details"
+            }
+            Self::PrimaryUnreachable => {
+                "the primary did not answer or its answer broke off; the server's log holds the details"
+            }
+            Self::PrimaryAuth => {
+                "the primary refused the replica's credentials; the server's log holds the details"
+            }
+            Self::PrimaryRefused => {
+                "the primary refused the request for commits; the server's log holds the details"
+            }
+            Self::InvalidResponse => {
+                "the primary's answer is not a valid commit stream; the server's log holds the details"
+            }
+            Self::Bootstrap => {
+                "the first copy of the dataset from the primary failed; the server's log holds the details"
+            }
+            Self::CatchUp => {
+                "the copy of a capture from the primary failed; the server's log holds the details"
+            }
+            Self::Apply => {
+                "commits of the primary could not be applied; the server's log holds the details"
+            }
+            Self::SettingsSync => {
+                "the settings of the primary could not be applied; the server's log holds the details"
+            }
+            Self::StorageFull => {
+                "the replica has too little free disk space for the next commits; the server's log holds the details"
+            }
+            Self::Diverged => {
+                "the replica diverged from its primary and needs a reseed; the server's log holds the details"
+            }
         }
     }
 }
@@ -118,6 +202,8 @@ pub struct FollowerSnapshot {
     pub settings_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
 }
 
 #[cfg(any(test, feature = "failpoints"))]
@@ -135,7 +221,7 @@ pub struct FollowerHandle {
     /// cleared to `None` once caught up (`applied >= primary_head`; spec F10 §13.3, P2-2).
     pub lag_since_boottime_ms: Mutex<Option<u64>>,
     pub last_contact_boottime_ms: Mutex<Option<u64>>,
-    pub last_error: Mutex<Option<String>>,
+    pub last_error: Mutex<Option<ReplicationFailure>>,
     /// Sticky divergence reason preserved independently of the operator's `paused` flag
     /// until the follower handle is replaced by a successful reseed or role transition.
     pub diverged: Mutex<Option<String>>,
@@ -191,6 +277,17 @@ impl FollowerHandle {
         if let Some(h) = hook {
             h(phase);
         }
+    }
+
+    /// Report `failure` in the status and write its `cause` to the log.
+    pub fn fail(&self, failure: ReplicationFailure, cause: impl std::fmt::Display) {
+        tracing::warn!(
+            target: "sparkles::replication",
+            dataset = %self.dataset,
+            code = failure.code(),
+            "replication failed: {cause}"
+        );
+        *self.last_error.lock() = Some(failure);
     }
 
     pub fn set_state(&self, st: FollowerState) {
@@ -403,10 +500,7 @@ impl FollowerHandle {
             lag_since.map(|t0| now_boot.saturating_sub(t0))
         };
 
-        let last_error = state
-            .detail()
-            .map(str::to_string)
-            .or_else(|| self.last_error.lock().clone());
+        let last_error = state.failure().or_else(|| *self.last_error.lock());
 
         FollowerSnapshot {
             state: state.as_str().into(),
@@ -423,7 +517,8 @@ impl FollowerHandle {
             max_lag_seconds: spec.max_lag_seconds,
             max_contact_age_ms,
             settings_tag,
-            last_error,
+            last_error: last_error.map(|f| f.message().into()),
+            last_error_code: last_error.map(|f| f.code().into()),
         }
     }
 

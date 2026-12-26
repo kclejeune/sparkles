@@ -13,8 +13,8 @@ use super::primary::{
     is_allowed_followed_settings_path,
 };
 use super::{
-    FollowerHandle, FollowerState, SPARKLES_REPLICATION_NEXT, SPARKLES_REPLICATION_PREV_HASH,
-    SPARKLES_SETTINGS_TAG,
+    FollowerHandle, FollowerState, ReplicationFailure, SPARKLES_REPLICATION_NEXT,
+    SPARKLES_REPLICATION_PREV_HASH, SPARKLES_SETTINGS_TAG,
 };
 use crate::http::SPARKLES_DATASET_ID;
 use crate::state::{AppState, Dataset, DbType, Lookup};
@@ -1355,7 +1355,7 @@ fn latch_if_diverged<T>(
     res: std::result::Result<T, CoreError>,
 ) -> std::result::Result<T, CoreError> {
     if let Err(CoreError::Diverged(ref msg)) = res {
-        *fh.last_error.lock() = Some(msg.clone());
+        fh.fail(ReplicationFailure::Diverged, msg);
         fh.set_state(FollowerState::Diverged(msg.clone()));
     }
     res
@@ -1461,7 +1461,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("{e:#}");
-                *fh.last_error.lock() = Some(msg);
+                fh.fail(ReplicationFailure::ReplicaConfiguration, &msg);
                 fh.set_state(FollowerState::Disconnected);
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_other.fetch_add(1, Ordering::Relaxed);
@@ -1538,13 +1538,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     }
                     Err(e) => {
                         let msg = format!("bootstrap failed: {e:#}");
-                        tracing::warn!(
-                            target: "sparkles::replication",
-                            dataset = %ds,
-                            error = %msg,
-                            "replica bootstrap attempt failed"
-                        );
-                        *fh.last_error.lock() = Some(msg);
+                        fh.fail(ReplicationFailure::Bootstrap, &msg);
                         st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                             m.errors_network.fetch_add(1, Ordering::Relaxed);
                         });
@@ -1577,7 +1571,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         ) {
             Ok(u) => u,
             Err(e) => {
-                *fh.last_error.lock() = Some(format!("invalid primary URL: {e:#}"));
+                fh.fail(
+                    ReplicationFailure::ReplicaConfiguration,
+                    format_args!("invalid primary URL: {e:#}"),
+                );
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                 });
@@ -1591,7 +1588,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             Ok(h) => h,
             Err(e) => {
                 let msg = format!("{e:#}");
-                *fh.last_error.lock() = Some(msg);
+                fh.fail(ReplicationFailure::ReplicaConfiguration, &msg);
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_auth.fetch_add(1, Ordering::Relaxed);
                 });
@@ -1633,7 +1630,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("primary poll failed: {e}");
-                    *fh.last_error.lock() = Some(msg);
+                    fh.fail(ReplicationFailure::PrimaryUnreachable, &msg);
                     st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                         m.errors_network.fetch_add(1, Ordering::Relaxed);
                     });
@@ -1655,7 +1652,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         // Auth failure (401/403).
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             let body = read_bounded_error(resp).await;
-            *fh.last_error.lock() = Some(format!("primary refused auth ({status}): {body}"));
+            fh.fail(
+                ReplicationFailure::PrimaryAuth,
+                format_args!("primary refused auth ({status}): {body}"),
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_auth.fetch_add(1, Ordering::Relaxed);
             });
@@ -1689,7 +1689,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     if *fh.stopped.lock() || *fh.paused.lock() {
                         continue;
                     }
-                    *fh.last_error.lock() = Some(format!("410 catch-up failed: {e:#}"));
+                    fh.fail(
+                        ReplicationFailure::CatchUp,
+                        format_args!("410 catch-up failed: {e:#}"),
+                    );
                     sleep_or_wake(&fh.wake, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
@@ -1773,7 +1776,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 error = %msg,
                                 "replica diverged from primary lineage; reseed required"
                             );
-                            *fh.last_error.lock() = Some(msg.clone());
+                            *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                             fh.set_state(FollowerState::Diverged(msg));
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -1781,24 +1784,32 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             continue;
                         }
                         Ok(Err(e)) => {
-                            *fh.last_error.lock() = Some(format!("adopt_lineage failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("adopt_lineage failed: {e}"),
+                            );
                         }
                         Err(e) => {
-                            *fh.last_error.lock() = Some(format!("adopt_lineage task failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("adopt_lineage task failed: {e}"),
+                            );
                         }
                     }
                 }
             } else if code == "ahead-of-primary" {
                 let msg = format!("replica commit {local_head} is ahead of primary head: {body}");
-                *fh.last_error.lock() = Some(msg.clone());
+                fh.fail(ReplicationFailure::Diverged, &msg);
                 fh.set_state(FollowerState::Diverged(msg));
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_diverged.fetch_add(1, Ordering::Relaxed);
                 });
                 continue;
             } else {
-                *fh.last_error.lock() =
-                    Some(format!("unrecognized 409 conflict from primary: {body}"));
+                fh.fail(
+                    ReplicationFailure::PrimaryRefused,
+                    format_args!("unrecognized 409 conflict from primary: {body}"),
+                );
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                 });
@@ -1810,7 +1821,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
 
         if !status.is_success() {
             let body = read_bounded_error(resp).await;
-            *fh.last_error.lock() = Some(format!("primary returned {status}: {body}"));
+            fh.fail(
+                ReplicationFailure::PrimaryRefused,
+                format_args!("primary returned {status}: {body}"),
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_network.fetch_add(1, Ordering::Relaxed);
             });
@@ -1826,8 +1840,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
         else {
-            *fh.last_error.lock() =
-                Some("primary 200 response missing valid Sparkles-Dataset-Id header".into());
+            fh.fail(
+                ReplicationFailure::InvalidResponse,
+                "primary 200 response missing valid Sparkles-Dataset-Id header",
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_other.fetch_add(1, Ordering::Relaxed);
             });
@@ -1836,9 +1852,12 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             continue;
         };
         if remote_ds_id != local_id {
-            *fh.last_error.lock() = Some(format!(
-                "primary 200 response dataset id {remote_ds_id} does not match local {local_id}"
-            ));
+            fh.fail(
+                ReplicationFailure::InvalidResponse,
+                format_args!(
+                    "primary 200 response dataset id {remote_ds_id} does not match local {local_id}"
+                ),
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_other.fetch_add(1, Ordering::Relaxed);
             });
@@ -1851,8 +1870,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
         else {
-            *fh.last_error.lock() =
-                Some("primary 200 response missing valid Sparkles-Head header".into());
+            fh.fail(
+                ReplicationFailure::InvalidResponse,
+                "primary 200 response missing valid Sparkles-Head header",
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_other.fetch_add(1, Ordering::Relaxed);
             });
@@ -1865,8 +1886,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
         else {
-            *fh.last_error.lock() =
-                Some("primary 200 response missing valid Sparkles-Replication-Next header".into());
+            fh.fail(
+                ReplicationFailure::InvalidResponse,
+                "primary 200 response missing valid Sparkles-Replication-Next header",
+            );
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                 m.errors_other.fetch_add(1, Ordering::Relaxed);
             });
@@ -1875,7 +1898,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             continue;
         };
         if remote_head < local_head || remote_next < local_head || remote_next > remote_head {
-            *fh.last_error.lock() = Some(format!(
+            fh.fail(ReplicationFailure::InvalidResponse, format_args!(
                 "incoherent primary 200 headers: local_head={local_head}, Sparkles-Replication-Next={remote_next}, Sparkles-Head={remote_head}"
             ));
             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
@@ -1939,8 +1962,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         if *fh.stopped.lock() || *fh.paused.lock() {
                             continue;
                         }
-                        *fh.last_error.lock() =
-                            Some(format!("oversized-commit capture fallback failed: {e:#}"));
+                        fh.fail(
+                            ReplicationFailure::CatchUp,
+                            format_args!("oversized-commit capture fallback failed: {e:#}"),
+                        );
                         sleep_or_wake(&fh.wake, backoff).await;
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
@@ -1948,7 +1973,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 continue;
             }
             Err(ReadBoundedError::TooLarge(msg)) => {
-                *fh.last_error.lock() = Some(format!(
+                fh.fail(ReplicationFailure::InvalidResponse, format_args!(
                     "oversized primary response with no forward progress (next={remote_next}, local={local_head}): {msg}"
                 ));
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
@@ -1959,7 +1984,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                 continue;
             }
             Err(ReadBoundedError::Other(e)) => {
-                *fh.last_error.lock() = Some(format!("reading primary stream body failed: {e:#}"));
+                fh.fail(
+                    ReplicationFailure::PrimaryUnreachable,
+                    format_args!("reading primary stream body failed: {e:#}"),
+                );
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_network.fetch_add(1, Ordering::Relaxed);
                 });
@@ -1976,7 +2004,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
 
         if body_bytes.is_empty() {
             if remote_next != local_head {
-                *fh.last_error.lock() = Some(format!(
+                fh.fail(ReplicationFailure::InvalidResponse, format_args!(
                     "empty primary stream response had Sparkles-Replication-Next={remote_next} != local head {local_head}"
                 ));
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
@@ -2014,7 +2042,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         let envelopes = match read_envelopes(&body_bytes[..], is_binary, local_id) {
             Ok(envs) => envs,
             Err(CoreError::Diverged(msg)) => {
-                *fh.last_error.lock() = Some(msg.clone());
+                fh.fail(ReplicationFailure::Diverged, &msg);
                 fh.set_state(FollowerState::Diverged(msg));
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2023,7 +2051,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             }
             Err(e) => {
                 let msg = format!("decoding replication stream failed: {e}");
-                *fh.last_error.lock() = Some(msg);
+                fh.fail(ReplicationFailure::InvalidResponse, &msg);
                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                 });
@@ -2037,7 +2065,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         // Sparkles-Replication-Next (P1-7, P2-2).
         if remote_next <= local_head || envelopes.last().map(|e| e.stream_pos) != Some(remote_next)
         {
-            *fh.last_error.lock() = Some(format!(
+            fh.fail(ReplicationFailure::InvalidResponse, format_args!(
                 "truncated replication stream: last envelope pos {:?} != Sparkles-Replication-Next {remote_next} (local head {local_head})",
                 envelopes.last().map(|e| e.stream_pos)
             ));
@@ -2089,7 +2117,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 });
                             }
                             Ok(Err(CoreError::Diverged(msg))) => {
-                                *fh.last_error.lock() = Some(msg.clone());
+                                *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                                 fh.set_state(FollowerState::Diverged(msg));
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2098,7 +2126,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Ok(Err(CoreError::StorageFull(msg))) => {
-                                *fh.last_error.lock() = Some(msg.clone());
+                                fh.fail(ReplicationFailure::StorageFull, &msg);
                                 fh.set_state(FollowerState::Stalled(msg));
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_storage.fetch_add(1, Ordering::Relaxed);
@@ -2107,7 +2135,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Ok(Err(e)) => {
-                                *fh.last_error.lock() = Some(format!("apply failed: {e}"));
+                                fh.fail(
+                                    ReplicationFailure::Apply,
+                                    format_args!("apply failed: {e}"),
+                                );
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                                 });
@@ -2115,7 +2146,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Err(e) => {
-                                *fh.last_error.lock() = Some(format!("apply task failed: {e}"));
+                                fh.fail(
+                                    ReplicationFailure::Apply,
+                                    format_args!("apply task failed: {e}"),
+                                );
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                                 });
@@ -2155,7 +2189,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 });
                             }
                             Ok(Err(CoreError::Diverged(msg))) => {
-                                *fh.last_error.lock() = Some(msg.clone());
+                                *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                                 fh.set_state(FollowerState::Diverged(msg));
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2164,7 +2198,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Ok(Err(CoreError::StorageFull(msg))) => {
-                                *fh.last_error.lock() = Some(msg.clone());
+                                fh.fail(ReplicationFailure::StorageFull, &msg);
                                 fh.set_state(FollowerState::Stalled(msg));
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_storage.fetch_add(1, Ordering::Relaxed);
@@ -2173,7 +2207,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Ok(Err(e)) => {
-                                *fh.last_error.lock() = Some(format!("apply failed: {e}"));
+                                fh.fail(
+                                    ReplicationFailure::Apply,
+                                    format_args!("apply failed: {e}"),
+                                );
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                                 });
@@ -2181,7 +2218,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 break;
                             }
                             Err(e) => {
-                                *fh.last_error.lock() = Some(format!("apply task failed: {e}"));
+                                fh.fail(
+                                    ReplicationFailure::Apply,
+                                    format_args!("apply task failed: {e}"),
+                                );
                                 st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                     m.errors_other.fetch_add(1, Ordering::Relaxed);
                                 });
@@ -2215,7 +2255,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             break;
                         }
                         Ok(Err(CoreError::Diverged(msg))) => {
-                            *fh.last_error.lock() = Some(msg.clone());
+                            *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                             fh.set_state(FollowerState::Diverged(msg));
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2224,8 +2264,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             break;
                         }
                         Ok(Err(e)) => {
-                            *fh.last_error.lock() =
-                                Some(format!("BulkCopy validation failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("BulkCopy validation failed: {e}"),
+                            );
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_other.fetch_add(1, Ordering::Relaxed);
                             });
@@ -2233,8 +2275,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             break;
                         }
                         Err(e) => {
-                            *fh.last_error.lock() =
-                                Some(format!("BulkCopy validation task failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("BulkCopy validation task failed: {e}"),
+                            );
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_other.fetch_add(1, Ordering::Relaxed);
                             });
@@ -2275,14 +2319,16 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                                 sync_settings_if_changed(&client, &spec, &ds, &dataset, &tag, &fh)
                                     .await
                             {
-                                *fh.last_error.lock() =
-                                    Some(format!("settings sync failed: {e:#}"));
+                                fh.fail(
+                                    ReplicationFailure::SettingsSync,
+                                    format_args!("settings sync failed: {e:#}"),
+                                );
                                 apply_failed = true;
                                 break;
                             }
                         }
                         Ok(Err(CoreError::Diverged(msg))) => {
-                            *fh.last_error.lock() = Some(msg.clone());
+                            *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                             fh.set_state(FollowerState::Diverged(msg));
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2291,8 +2337,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             break;
                         }
                         Ok(Err(e)) => {
-                            *fh.last_error.lock() =
-                                Some(format!("settings envelope apply failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("settings envelope apply failed: {e}"),
+                            );
                             st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                                 m.errors_other.fetch_add(1, Ordering::Relaxed);
                             });
@@ -2300,8 +2348,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                             break;
                         }
                         Err(e) => {
-                            *fh.last_error.lock() =
-                                Some(format!("settings envelope task failed: {e}"));
+                            fh.fail(
+                                ReplicationFailure::Apply,
+                                format_args!("settings envelope task failed: {e}"),
+                            );
                             apply_failed = true;
                             break;
                         }
@@ -2336,7 +2386,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         });
                     }
                     Ok(Err(CoreError::Diverged(msg))) => {
-                        *fh.last_error.lock() = Some(msg.clone());
+                        *fh.last_error.lock() = Some(ReplicationFailure::Diverged);
                         fh.set_state(FollowerState::Diverged(msg));
                         st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                             m.errors_diverged.fetch_add(1, Ordering::Relaxed);
@@ -2344,7 +2394,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         diverged = true;
                     }
                     Ok(Err(CoreError::StorageFull(msg))) => {
-                        *fh.last_error.lock() = Some(msg.clone());
+                        fh.fail(ReplicationFailure::StorageFull, &msg);
                         fh.set_state(FollowerState::Stalled(msg));
                         st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                             m.errors_storage.fetch_add(1, Ordering::Relaxed);
@@ -2352,14 +2402,17 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         stalled = true;
                     }
                     Ok(Err(e)) => {
-                        *fh.last_error.lock() = Some(format!("apply failed: {e}"));
+                        fh.fail(ReplicationFailure::Apply, format_args!("apply failed: {e}"));
                         st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                             m.errors_other.fetch_add(1, Ordering::Relaxed);
                         });
                         apply_failed = true;
                     }
                     Err(e) => {
-                        *fh.last_error.lock() = Some(format!("apply task failed: {e}"));
+                        fh.fail(
+                            ReplicationFailure::Apply,
+                            format_args!("apply task failed: {e}"),
+                        );
                         st.replication.metrics.with_dataset(&st.metrics, &ds, |m| {
                             m.errors_other.fetch_add(1, Ordering::Relaxed);
                         });
@@ -2413,7 +2466,10 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     if *fh.stopped.lock() || *fh.paused.lock() {
                         continue;
                     }
-                    *fh.last_error.lock() = Some(format!("bulk copy catch-up failed: {e:#}"));
+                    fh.fail(
+                        ReplicationFailure::CatchUp,
+                        format_args!("bulk copy catch-up failed: {e:#}"),
+                    );
                     sleep_or_wake(&fh.wake, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }

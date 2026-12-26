@@ -390,6 +390,7 @@ pub async fn status(
                         "maxLagSeconds": snap.max_lag_seconds,
                         "maxContactAgeMs": snap.max_contact_age_ms,
                         "lastError": snap.last_error,
+                        "lastErrorCode": snap.last_error_code,
                     })),
                 )
                     .into_response());
@@ -476,6 +477,7 @@ pub async fn status(
                 "maxContactAgeMs": snap.as_ref().map(|s| s.max_contact_age_ms),
                 "settingsTag": rep_file.settings_tag,
                 "lastError": snap.as_ref().and_then(|s| s.last_error.clone()),
+                "lastErrorCode": snap.as_ref().and_then(|s| s.last_error_code.clone()),
                 "followers": followers,
                 "captures": captures,
                 "holds": holds,

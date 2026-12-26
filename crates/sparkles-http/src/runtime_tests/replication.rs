@@ -9,7 +9,9 @@ use sparkles_runtime::replication::cli::{offline_promote, offline_status};
 #[cfg(all(feature = "auth", feature = "tls"))]
 use sparkles_runtime::replication::config::StaticPeer;
 use sparkles_runtime::replication::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig};
-use sparkles_runtime::replication::{FollowerState, ReplicationManager, SPARKLES_REPLICATION};
+use sparkles_runtime::replication::{
+    FollowerState, ReplicationFailure, ReplicationManager, SPARKLES_REPLICATION,
+};
 use sparkles_runtime::state::{AppState, DbType};
 #[cfg(all(feature = "auth", feature = "tls"))]
 use sparkles_runtime::transport;
@@ -3975,7 +3977,7 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
             async move {
                 match m {
                     0 => {
-                        (StatusCode::CONFLICT, axum::Json(json!({"code": "bogus"}))).into_response()
+                        (StatusCode::CONFLICT, axum::Json(json!({"code": "bogus", "error": "open /srv/marker-secret/db: Permission denied (os error 13)"}))).into_response()
                     }
                     1 => (StatusCode::GONE, axum::Json(json!({"head": 5}))).into_response(),
                     _ => {
@@ -4037,9 +4039,9 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
     // Exercise all 3 hostile modes; NONE may refresh `last_contact_boottime_ms`.
     // Wait for the follower-side error from each hostile response rather than a fixed sleep.
     for (target_mode, expected_err) in [
-        (0usize, "unrecognized 409 conflict from primary:"),
-        (1, "410 catch-up failed:"),
-        (2, "incoherent primary 200 headers:"),
+        (0usize, ReplicationFailure::PrimaryRefused),
+        (1, ReplicationFailure::CatchUp),
+        (2, ReplicationFailure::InvalidResponse),
     ] {
         *fh.last_error.lock() = None;
         mode.store(target_mode, Ordering::SeqCst);
@@ -4048,8 +4050,8 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
         let mut observed_err = None;
         for _ in 0..160 {
             if hits.load(Ordering::SeqCst) > before_hits {
-                let err = fh.last_error.lock().clone();
-                if err.as_deref().is_some_and(|m| m.starts_with(expected_err)) {
+                let err = *fh.last_error.lock();
+                if err == Some(expected_err) {
                     observed_err = err;
                     break;
                 }
@@ -4058,9 +4060,20 @@ async fn p2_2_readiness_ignores_unvalidated_conflict_gone_and_incoherent_head() 
         }
         assert!(
             observed_err.is_some(),
-            "mode {target_mode} must process hostile response and record `{expected_err}`, got {:?}",
+            "mode {target_mode} must process hostile response and record {expected_err:?}, got {:?}",
             *fh.last_error.lock()
         );
+        let status = client
+            .get(format!("{}/$/replication/ds", replica.url))
+            .send()
+            .await
+            .unwrap();
+        let status = resp_json(status).await;
+        assert_eq!(status["lastErrorCode"], expected_err.code(), "{status}");
+        assert_eq!(status["lastError"], expected_err.message(), "{status}");
+        for private in ["marker-secret", "os error", "bogus"] {
+            assert!(!status.to_string().contains(private), "{status}");
+        }
         assert_eq!(
             *fh.last_contact_boottime_ms.lock(),
             Some(old_ts),
@@ -10369,4 +10382,30 @@ async fn commits_resume_reconstructs_uncached_parent_hash_with_one_wal_walk_per_
     assert_eq!(stats.whole_log_scans, 0, "{stats:?}");
     assert_eq!(stats.walks_opened, 1, "{stats:?}");
     assert_eq!(stats.walk_transactions, head, "{stats:?}");
+}
+
+/// The status of a follower names the kind of its last failure and has a fixed message.
+/// The cause can name files and hosts, and only the log holds it.
+#[test]
+fn a_follower_reports_failures_without_their_causes() {
+    let fh = sparkles_runtime::replication::FollowerHandle::new(
+        "ds".into(),
+        replica_spec("ds", "http://127.0.0.1:9"),
+        FollowerState::CatchingUp,
+    );
+    let cause = "write /srv/marker-secret/wal.log: No space left on device (os error 28)";
+    let check = |code: &str| {
+        let status = serde_json::to_value(fh.snapshot(None, 0, None)).unwrap();
+        assert_eq!(status["lastErrorCode"], code, "{status}");
+        let message = status["lastError"].as_str().unwrap();
+        assert!(message.contains("the server's log"), "{status}");
+        assert!(!status.to_string().contains("marker-secret"), "{status}");
+        assert!(!status.to_string().contains("os error"), "{status}");
+    };
+    fh.fail(ReplicationFailure::Apply, cause);
+    check("apply-failed");
+    fh.set_state(FollowerState::Stalled(cause.into()));
+    check("storage-full");
+    fh.set_state(FollowerState::Diverged(cause.into()));
+    check("diverged");
 }

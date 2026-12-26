@@ -51,6 +51,7 @@ function status(ds) {
       maxContactAgeMs: 15000,
       settingsTag: null,
       lastError: null,
+      lastErrorCode: null,
     };
   const seen = new Date(Date.now() - 2000).toISOString();
   const follower = (name, address, behind) => ({

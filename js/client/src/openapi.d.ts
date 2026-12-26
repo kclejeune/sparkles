@@ -14669,7 +14669,10 @@ export interface components {
             lagCommits?: number | null;
             lagMs?: number | null;
             lastContactAgeMs?: number | null;
+            /** @description The fixed message of `lastErrorCode`. The server's log holds the cause. */
             lastError?: string | null;
+            /** @description Why the follower last failed: `replica-configuration`, `primary-unreachable`, `primary-auth`, `primary-refused`, `invalid-response`, `bootstrap-failed`, `catch-up-failed`, `apply-failed`, `settings-sync-failed`, `storage-full` or `diverged`. `null` after the last request succeeded. */
+            lastErrorCode?: string | null;
             lineage?: components["schemas"]["ReplicationLineageEntry"][];
             maxContactAgeMs?: number | null;
             maxLagCommits?: number | null;
