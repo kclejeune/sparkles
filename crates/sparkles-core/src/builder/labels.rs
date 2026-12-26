@@ -5,7 +5,7 @@
 use super::positional::Positioned;
 use super::{KeySet, ParseDisk};
 use crate::error::{Error, Result};
-use crate::id::{Id, Tag};
+use crate::id::Id;
 use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
 use std::fs::File;
@@ -28,8 +28,8 @@ pub struct LabelScope {
     disk: ParseDisk,
 }
 
-/// The blank nodes issued before a build: those of an ordinal below `ordinals`, up to
-/// the first node of the build in its own range.
+/// The blank nodes issued before a build: those before `first` in the build's own range,
+/// and those of the other ranges with an ordinal below `ordinals`.
 #[derive(Clone, Copy)]
 pub(super) struct IssuedNodes {
     pub ordinals: u64,
@@ -40,14 +40,17 @@ impl IssuedNodes {
     /// The payload of `id` when it is one of these nodes, by the rule of
     /// `WriteTxn::bnode_allocated`.
     fn check(self, id: Id) -> Result<u64> {
-        if id.tag() != Tag::BNode || id.payload() & Id::LOCAL_BNODE_BIT != 0 {
-            return Err(crate::store::unallocated_lookup());
-        }
+        crate::store::check_stored_kind(id)?;
         let id = id.payload();
         let ordinal = crate::branch::bnode_ordinal(id);
-        if ordinal >= self.ordinals
-            || (ordinal == crate::branch::bnode_ordinal(self.first) && id >= self.first)
-        {
+        // An in-memory store has no branch registry, so `ordinals` is 0 there and only
+        // the comparison in the build's own range can tell its nodes.
+        let issued = if ordinal == crate::branch::bnode_ordinal(self.first) {
+            id < self.first
+        } else {
+            ordinal < self.ordinals
+        };
+        if !issued {
             return Err(crate::store::unallocated_lookup());
         }
         Ok(id)

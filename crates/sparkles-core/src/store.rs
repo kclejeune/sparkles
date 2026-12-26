@@ -3004,6 +3004,15 @@ pub(crate) fn unallocated_lookup() -> Error {
     Error::invalid("the lookup blank node is no longer allocated")
 }
 
+/// Refuse a lookup's id that is no blank node of a store: another kind of term, or a
+/// node that a query minted.
+pub(crate) fn check_stored_kind(id: Id) -> Result<()> {
+    if id.tag() != crate::id::Tag::BNode || id.payload() & Id::LOCAL_BNODE_BIT != 0 {
+        return Err(unallocated_lookup());
+    }
+    Ok(())
+}
+
 // ===================================================================================
 // Store
 // ===================================================================================
@@ -11157,12 +11166,20 @@ impl Store {
                         if s.skip_dump_record(&q) {
                             return o.check();
                         }
+                        // An id of another kind is refused here, before the quad can be
+                        // inserted with it. Whether the store issued a node is known
+                        // only under the writer lock, so that is checked at the end.
+                        let mut kinds = Ok(());
                         s.link_stored(&mut q, |label, id| {
+                            if kinds.is_ok() {
+                                kinds = check_stored_kind(id);
+                            }
                             stored.insert(id);
                             if !labels[n].contains_key(label) {
                                 labels[n].insert(label.to_owned(), id);
                             }
                         });
+                        kinds?;
                         parsed = parsed
                             .checked_add(1)
                             .ok_or_else(|| Error::invalid("load input count overflow"))?;
