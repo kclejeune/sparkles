@@ -412,16 +412,6 @@ impl IndexMeta {
         self.has_feature(FEATURE_DEFAULT_GSPO)
     }
 
-    /// Whether a partitioned build that replaces this generation prefers virtual GSPO.
-    /// A partitioned base keeps the layout it has, unless a process-wide writer switch
-    /// converts it, so that no dataset has its reader floor raised by a later release.
-    pub(crate) fn prefer_virtual_gspo(&self) -> bool {
-        self.virtual_gspo()
-            || *crate::format6::WRITE_DEFAULT_GSPO
-            || *crate::format6::runs::WRITE
-            || (self.directory.is_none() && crate::format6::new_base_prefers_virtual_gspo())
-    }
-
     /// Physical generation floor. Additional dataset requirements are monotonic
     /// and stay in dataset.json when this barrier is installed.
     #[doc(hidden)]

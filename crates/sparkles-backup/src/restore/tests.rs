@@ -1513,7 +1513,21 @@ async fn format6_repository_roundtrip() {
     let repo = fixture::memory_repo().await;
     let mut full = Vec::new();
     db.dump_nquads(&mut full).unwrap();
-    let floor = db.snapshot().generation.meta.required_reader(true);
+    // The writer profile decides what the generation needs. The source was a flat dataset
+    // at reader 17, which only a writer switch converts to virtual GSPO.
+    let on = |name: &str| std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"));
+    let runs = on("SPARKLES_FORMAT7_LSM");
+    let virtual_gspo = runs || on("SPARKLES_FORMAT6_DEFAULT_GSPO");
+    let floor = if runs {
+        20
+    } else if virtual_gspo {
+        19
+    } else if on("SPARKLES_FORMAT6_BP128") {
+        18
+    } else {
+        17
+    };
+    assert_eq!(db.snapshot().generation.meta.required_reader(true), floor);
     repo.create(
         db.backup_capture("full").unwrap().into(),
         &crate::CreateOptions {
@@ -1545,7 +1559,7 @@ async fn format6_repository_roundtrip() {
     .unwrap();
     drop(db);
     let m = repo.manifest("format6").await.unwrap();
-    if floor == 20 {
+    if runs {
         assert_eq!(m.index_format, 7);
         assert!(m.requires.iter().any(|f| f == "delta-runs/1"));
         assert!(m.files.iter().any(|f| f.path.contains("/run-")));
@@ -1603,16 +1617,17 @@ async fn format6_repository_roundtrip() {
     repo.restore("format6", &dest, &RestoreOptions::default())
         .await
         .unwrap();
-    if floor >= 19 {
-        assert!(m.index_features.iter().any(|f| f == "default-gspo-v1"));
-        assert_eq!(
-            sparkles_core::commit::read_dataset_versions(&dest)
-                .unwrap()
-                .unwrap()
-                .minimum_reader,
-            floor
-        );
-    }
+    assert_eq!(
+        m.index_features.iter().any(|f| f == "default-gspo-v1"),
+        virtual_gspo
+    );
+    assert_eq!(
+        sparkles_core::commit::read_dataset_versions(&dest)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        floor
+    );
     assert_eq!(nquads(&root), nquads(&dest));
 }
 

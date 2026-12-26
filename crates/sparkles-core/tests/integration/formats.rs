@@ -117,8 +117,13 @@ fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
             .unwrap();
         let packed = format6 && packed_writer();
         assert_eq!(packed_generation(&store), packed);
-        // the dataset holds only the default graph, so a new `partitioned` base omits GSPO
-        let expected = if virtual_gspo(&store) {
+        // The dataset holds only the default graph, so a new `partitioned` base omits GSPO
+        // unless the writer setting turns that off.
+        let virtual_base = format6
+            && std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
+                != Some(std::ffi::OsStr::new("0"));
+        assert_eq!(virtual_gspo(&store), virtual_base);
+        let expected = if virtual_base {
             19
         } else if packed {
             18
@@ -126,7 +131,6 @@ fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
             17
         };
         assert_eq!(versions.minimum_reader, expected);
-        assert!(format6 || !virtual_gspo(&store));
         drop(store);
         assert_eq!(
             Store::open(root, crate::flat_options())
@@ -161,7 +165,9 @@ fn packed_writer() -> bool {
 #[test]
 fn format6_codec_transition_across_partial_compaction() {
     use sparkles_core::store::{CompactOptions, PartialMode};
+    const TEST: &str = "formats::format6_codec_transition_across_partial_compaction";
     const CHILD_ROOT: &str = "SPARKLES_TEST_FORMAT6_TRANSITION_ROOT";
+    const CASE: &str = "SPARKLES_TEST_FORMAT6_TRANSITION_READER";
     let options = CompactOptions {
         format6: true,
         partial: Some(PartialMode::Always),
@@ -182,6 +188,26 @@ fn format6_codec_transition_across_partial_compaction() {
         assert_eq!(store.compact_with(&options).unwrap().mode, "partial");
         return;
     }
+    // Physical GSPO shows the floor that the packed columns alone need, which the higher
+    // one of virtual GSPO covers. Each case starts with and without packed columns.
+    let Some(expected_reader) = std::env::var_os(CASE) else {
+        for (default_gspo, reader) in [("0", "18"), ("1", "19")] {
+            for packed in ["0", "1"] {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST])
+                    .env(CASE, reader)
+                    .env("SPARKLES_FORMAT6_DEFAULT_GSPO", default_gspo)
+                    .env("SPARKLES_FORMAT6_BP128", packed)
+                    .env_remove("SPARKLES_FORMAT7_LSM")
+                    .env_remove("SPARKLES_INDEX_FORMAT")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "gspo={default_gspo} packed={packed}");
+            }
+        }
+        return;
+    };
+    let expected_reader: u32 = expected_reader.to_str().unwrap().parse().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let store = Store::open(root, crate::flat_options()).unwrap();
@@ -195,10 +221,7 @@ fn format6_codec_transition_across_partial_compaction() {
     assert_eq!(packed_generation(&store), packed_writer());
     drop(store);
     let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "formats::format6_codec_transition_across_partial_compaction",
-        ])
+        .args(["--exact", TEST])
         .env(CHILD_ROOT, root)
         .env(
             "SPARKLES_FORMAT6_BP128",
@@ -211,13 +234,14 @@ fn format6_codec_transition_across_partial_compaction() {
     let store = Store::open(root, crate::flat_options()).unwrap();
     assert_eq!(store.snapshot().len(), 2);
     assert_ne!(packed_generation(&store), packed_writer());
+    assert_eq!(virtual_gspo(&store), expected_reader == 19);
     // The dataset still protects any retained generation in the older history.
     assert_eq!(
         sparkles_core::commit::read_dataset_versions(root)
             .unwrap()
             .unwrap()
             .minimum_reader,
-        if virtual_gspo(&store) { 19 } else { 18 }
+        expected_reader
     );
 }
 

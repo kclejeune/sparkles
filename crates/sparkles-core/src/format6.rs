@@ -29,7 +29,8 @@ pub const VERSION: u32 = 6;
 /// ([`DEFAULT_GSPO_READER`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DefaultGspo {
-    /// The first partitioned build of a dataset. Later builds keep its choice.
+    /// The first partitioned build of a new dataset. Later builds keep its choice, and a
+    /// dataset that a reader of partitioned bases before 19 may open stays readable by it.
     New,
     /// Every build, which also converts partitioned bases with physical GSPO.
     Always,

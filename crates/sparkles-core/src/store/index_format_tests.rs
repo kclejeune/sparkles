@@ -137,9 +137,9 @@ fn a_new_dataset_is_partitioned_by_bulk_load_and_by_compaction() {
     }
 }
 
-/// The first partitioned build of a dataset without named graphs leaves GSPO to SPO, by
-/// a load, a compaction, a conversion and an import. A partial compaction keeps that, the
-/// first named graph writes GSPO, and a dataset that has it keeps it.
+/// The first partitioned build of a new dataset without named graphs leaves GSPO to SPO,
+/// by a load, a compaction and an import. A partial compaction keeps that, the first named
+/// graph writes GSPO, and a dataset that has it keeps it.
 #[test]
 fn a_default_graph_dataset_omits_gspo_until_it_holds_a_named_graph() {
     if !default_writer() {
@@ -156,23 +156,14 @@ fn a_default_graph_dataset_omits_gspo_until_it_holds_a_named_graph() {
             })
             .count()
     };
-    for by in ["load", "compact", "convert", "import"] {
+    for by in ["load", "compact", "import"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
-        let start = (by == "convert").then_some(IndexFormat::Flat);
-        let mut s = Store::open(&root, bulk(start)).unwrap();
+        let mut s = Store::open(&root, bulk(None)).unwrap();
         match by {
             "compact" => {
                 insert(&s, "urn:first");
                 s.compact().unwrap();
-            }
-            "convert" => {
-                s.load(&[source(only_default)]).unwrap();
-                insert(&s, "urn:flat");
-                s.compact().unwrap();
-                assert_eq!(format(&s), 5, "the default does not convert a flat base");
-                s.compact_with(&CompactOptions::new().with_format6(true))
-                    .unwrap();
             }
             _ => {
                 s.load(&[source(only_default)]).unwrap();
@@ -271,6 +262,101 @@ fn a_physical_gspo_base_is_not_converted() {
     assert_eq!(reader(&root), floor);
     let expected = dump(&s);
     drop(s);
+    sound(&root, &expected);
+}
+
+/// A flat dataset that needs reader 17 still needs no later one once it is converted.
+#[test]
+fn a_converted_flat_dataset_keeps_its_reader_floor() {
+    if !default_writer() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Flat))).unwrap();
+    s.load(&[source("<urn:a> <urn:p> <urn:b> .\n")]).unwrap();
+    assert_eq!(reader(dir.path()), crate::builder::binary::READER);
+    s.compact_with(&CompactOptions::new().with_format6(true))
+        .unwrap();
+    assert_eq!(format(&s), 6);
+    assert!(!s.snapshot().generation.meta.virtual_gspo());
+    assert_eq!(reader(dir.path()), crate::builder::binary::READER);
+    let expected = dump(&s);
+    drop(s);
+    sound(dir.path(), &expected);
+}
+
+/// A branch can stay linked to the empty flat generation of a dataset whose main line an
+/// earlier writer built with physical GSPO. The first build of the branch keeps the
+/// readers of that family, and only the conversion switch raises them.
+#[test]
+fn a_branch_of_an_empty_base_keeps_the_reader_floor_of_its_family() {
+    const ROOT: &str = "SPARKLES_TEST_PHYSICAL_FAMILY_ROOT";
+    const PHASE: &str = "SPARKLES_TEST_PHYSICAL_FAMILY_PHASE";
+    let physical = crate::builder::binary::READER;
+    let branches = ["compacted", "loaded", "converted"];
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = Path::new(&root);
+        let s = Store::open(root, bulk(None)).unwrap();
+        if std::env::var(PHASE).unwrap() == "build" {
+            for name in branches {
+                s.create_branch(name, &Default::default()).unwrap();
+            }
+            s.load(&[source("<urn:a> <urn:p> <urn:b> .\n")]).unwrap();
+            assert_eq!(format(&s), 6);
+            assert!(!s.snapshot().generation.meta.virtual_gspo());
+        } else {
+            let b = s.branch("converted").unwrap();
+            insert(&b, "urn:converted");
+            b.compact().unwrap();
+            assert!(b.snapshot().generation.meta.virtual_gspo());
+        }
+        return;
+    }
+    if !default_writer() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let child = |phase: &str, setting: &str| {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(ROOT, &root)
+            .env(PHASE, phase)
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", setting)
+            .env("SPARKLES_FORMAT6_BP128", "0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{phase}");
+    };
+    child("build", "0");
+    assert_eq!(reader(&root), physical);
+    let s = Store::open(&root, bulk(None)).unwrap();
+    for name in &branches[..2] {
+        let b = s.branch(name).unwrap();
+        let base = b.snapshot().generation.meta.clone();
+        assert!(base.directory.is_none() && base.quads == 0, "{name}");
+        // the branch's own file does not show what its family needs
+        assert!(reader(b.root().unwrap()) < crate::format6::READER, "{name}");
+        if *name == "loaded" {
+            b.load(&[source("<urn:c> <urn:p> <urn:d> .\n")]).unwrap();
+        } else {
+            insert(&b, "urn:first");
+            b.compact().unwrap();
+        }
+        assert_eq!(format(&b), 6, "{name}");
+        assert!(!b.snapshot().generation.meta.virtual_gspo(), "{name}");
+        assert_eq!(b.snapshot().len(), 1, "{name}");
+        // later builds of the branch keep it too
+        insert(&b, "urn:later");
+        b.compact().unwrap();
+        assert!(!b.snapshot().generation.meta.virtual_gspo(), "{name}");
+        assert_eq!(reader(b.root().unwrap()), physical, "{name}");
+        assert_eq!(reader(&root), physical, "{name}");
+    }
+    let expected = dump(&s);
+    drop(s);
+    child("convert", "1");
+    assert_eq!(reader(&root), crate::format6::DEFAULT_GSPO_READER);
     sound(&root, &expected);
 }
 

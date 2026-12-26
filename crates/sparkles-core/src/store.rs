@@ -12704,10 +12704,13 @@ impl Store {
             }
             builder.add_prefixes(self.prefixes());
             let meta = if self.root.is_some() && self.builds_partitioned(&snap.generation, None) {
+                let prefer_virtual = self
+                    .prefers_virtual_gspo(&snap.generation)
+                    .map_err(SparqlLoadError::Store)?;
                 builder.finish_partitioned(
                     self.dataset_id(),
                     commit::generation_number(&name),
-                    snap.generation.meta.prefer_virtual_gspo(),
+                    prefer_virtual,
                 )
             } else {
                 builder.finish()
@@ -12874,7 +12877,7 @@ impl Store {
             Some((dataset, generation)) => builder.finish_partitioned(
                 dataset,
                 generation,
-                snap.generation.meta.prefer_virtual_gspo(),
+                self.prefers_virtual_gspo(&snap.generation)?,
             ),
             None => builder.finish(),
         }

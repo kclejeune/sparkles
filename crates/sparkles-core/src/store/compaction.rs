@@ -2565,6 +2565,35 @@ impl Store {
             && (meta.directory.is_some() || (empty && self.default_partitioned()))
     }
 
+    /// Whether a partitioned build that replaces `base` prefers virtual GSPO, which needs
+    /// dataset reader 19. A partitioned base keeps the layout it has. A flat base says
+    /// nothing about its family, since a branch can stay linked to the empty first
+    /// generation while the main line builds physical GSPO. The family's reader floor
+    /// decides there: from the first reader of partitioned bases on, releases that cannot
+    /// project GSPO may open the dataset, and the default does not lock them out. The
+    /// process-wide writer switches convert either kind of base.
+    pub(super) fn prefers_virtual_gspo(&self, base: &Generation) -> Result<bool> {
+        use crate::format6::{DEFAULT_GSPO_READER, READER, WRITE_DEFAULT_GSPO, runs};
+        let meta = &base.meta;
+        if meta.virtual_gspo() || *WRITE_DEFAULT_GSPO || *runs::WRITE {
+            return Ok(true);
+        }
+        if meta.directory.is_some() || !crate::format6::new_base_prefers_virtual_gspo() {
+            return Ok(false);
+        }
+        for root in [self.managed_root(), self.root.clone()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(versions) = commit::read_dataset_versions(&root)?
+                && (READER..DEFAULT_GSPO_READER).contains(&versions.minimum_reader)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether a new persistent dataset starts with a partitioned base (`partitioned` or
     /// `lsm`).
     pub(super) fn default_partitioned(&self) -> bool {
@@ -2625,7 +2654,7 @@ impl Store {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
             (self.dataset_id(), commit::generation_number(name))
         });
-        let prefer_virtual = o.format6 && snap.generation.meta.prefer_virtual_gspo();
+        let prefer_virtual = o.format6 && self.prefers_virtual_gspo(&snap.generation)?;
         let meta = builder.finish_with_prefixes_of(self, origin, prefer_virtual)?;
         if o.format6 {
             self.require_generation_reader(meta.required_reader(false))?;

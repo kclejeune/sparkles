@@ -42,12 +42,14 @@ Two writer settings change a `partitioned` base.
 | Setting | Reader floor | Effect |
 |---|---|---|
 | `SPARKLES_FORMAT6_BP128=1` | Reader 18 (`bp128-columns`) | Packs the columns of new ranges with BP128 where that applies. It is off by default and can enlarge an index. |
-| `SPARKLES_FORMAT6_DEFAULT_GSPO` | Reader 19 (`default-gspo-v1`) | Controls virtual GSPO, which omits that order on bases that hold only the default graph and projects it from SPO. It is on for new datasets. `0` writes GSPO, and `1` also converts existing bases. |
+| `SPARKLES_FORMAT6_DEFAULT_GSPO` | Reader 19 (`default-gspo-v1`) | Controls virtual GSPO, which omits that order on bases that hold only the default graph and projects it from SPO. It is on for new datasets. `0` writes GSPO but keeps bases that omit it already, and `1` also converts existing bases. |
 
-Virtual GSPO applies to the first partitioned build of a dataset, by a bulk load, a
-compaction, a conversion or an archive import. Later builds keep the choice of the base
-they replace, so a dataset with physical GSPO keeps it and its reader floor does not rise.
-On the 10.5M-triple synthetic dataset the omitted order is about 17% of the index.
+Virtual GSPO applies to the first partitioned build of a new dataset, by a bulk load, a
+compaction or an archive import. Later builds keep the choice of the base they replace, so a
+dataset with physical GSPO keeps it. A dataset whose reader floor is already between 15 and
+18, such as a converted `flat` dataset or a branch of an older one, also gets physical GSPO,
+so its floor does not rise to 19. The 10.5M-triple synthetic dataset takes 254.16 MiB with
+virtual GSPO and 298.50 MiB as `flat`, which is 14.85% less.
 
 The format is chosen when a dataset builds its first index, by a bulk load, a compaction,
 an archive import or a rebuilt clone of an in-memory dataset. Library callers choose

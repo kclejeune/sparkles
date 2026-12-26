@@ -615,8 +615,9 @@ No code from another project is copied.
 
 ## Outcome
 
-The `partitioned` format supports the opt-in `default-gspo-v1` feature at dataset reader
-19. The writer checks the default graph while emitting SPO. It omits GSPO
+The `partitioned` format supports the `default-gspo-v1` feature at dataset reader
+19, which [new datasets without named graphs](#partitioned-as-the-default-index-format)
+use by default. The writer checks the default graph while emitting SPO. It omits GSPO
 ranges and derives the graph count from the deduplicated row count. Readers
 rotate block and segment fences into logical order and resolve column offsets
 in physical order. Full verification checks the graph on every projected row
@@ -1270,17 +1271,28 @@ the dataset's reader floor before `CURRENT` moves, as an explicit conversion doe
 
 Virtual GSPO joined the default because physical GSPO repeats the SPO frames of a dataset
 without named graphs. A synthetic index of 10,527,319 quads took 298.5 MiB as `flat`, and
-254.2 MiB as `partitioned` with virtual GSPO, on `atlas`. The frames, their row boundaries
+254.2 MiB as `partitioned` with virtual GSPO, which is 14.85% less, on `atlas`. Both
+were written at `04f10c776`. The saving against `partitioned` with physical GSPO is not
+measured. The frames, their row boundaries
 and the block directory of the projected order are those of SPO, so a scan decodes the same
 bytes. New default-graph datasets therefore need Reader 19 instead of 15 or 17. The choice
 belongs to the first partitioned build. A partitioned base with physical GSPO keeps it, also
 after its named graphs are dropped, so that upgrading Sparkles neither raises the floor of
-an existing dataset nor turns its next partial compaction into a full one.
-`SPARKLES_FORMAT6_DEFAULT_GSPO=0` writes physical GSPO, and `1` also converts existing
+an existing dataset nor turns its next partial compaction into a full one. A flat base does
+not show whether its dataset is new, because a branch can stay linked to the empty first
+generation while the main line builds physical GSPO. A build that replaces a flat base
+therefore writes physical GSPO when the dataset or its branch records a floor from Reader 15
+to 18. This includes the conversion of a flat dataset with `stats.bin`, which stays at
+Reader 17.
+
+`SPARKLES_FORMAT6_DEFAULT_GSPO=0` writes physical GSPO in the first partitioned build and
+preserves virtual GSPO on a base that has it already. The value `1` also converts existing
 bases. A compaction limited to less than 128 MiB writes `flat` from a base with virtual GSPO
-as it does from any other partitioned base. The `lsm` writer chooses virtual GSPO
-for every base that holds only the default graph, whatever the setting. Its run files store
-each change once, and GSPO adds only a 4-byte row number per change.
+as it does from any other partitioned base. A full build of the `lsm`
+writer chooses virtual GSPO when the dataset holds only the default graph, whatever the
+setting. A partial flush links the ranges of its base and so inherits physical GSPO where
+the base has it. Run files store each change once, and GSPO adds only a 4-byte row number
+per change.
 
 BP128 columns stay opt-in. With virtual GSPO, the same index took 375.5 MiB with them,
 since SPO and SOP doubled in size.
