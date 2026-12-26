@@ -3150,6 +3150,7 @@ dependencies = [
  "flate2",
  "fsst-rs",
  "hashbrown 0.16.1",
+ "iana-time-zone",
  "icu_normalizer",
  "ipnet",
  "json-event-parser",

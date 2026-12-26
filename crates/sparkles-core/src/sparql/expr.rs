@@ -4149,10 +4149,12 @@ fn extension_charged<'c>(
                 drop(format_arg);
                 finish_charged_string(ctx, None, out, out_scratch)
             }
-            "system-timezone" => v(Value::DayTime(DayTimeDuration::new(fnlib::local_offset()))),
+            "system-timezone" => v(Value::DayTime(DayTimeDuration::new(
+                super::localtz::local_offset(),
+            ))),
             "nowtz" => v(fnlib::adjust(
                 &Value::DateTime(ctx.now()),
-                fnlib::TzArg::Offset(DayTimeDuration::new(fnlib::local_offset())),
+                fnlib::TzArg::Offset(DayTimeDuration::new(super::localtz::local_offset())),
                 None,
             )?),
             "version" => Ok(ChargedVal::uncharged(s(env!("CARGO_PKG_VERSION")))),

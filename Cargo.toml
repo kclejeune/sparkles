@@ -107,6 +107,7 @@ liblzma = { version = "0.4", default-features = false, features = ["static"] }
 zstd = { version = "0.14", features = ["zstdmt"] }
 brotli = "9"
 chrono = "0.4"
+iana-time-zone = "0.1"
 # backup repositories (crates/sparkles-backup)
 object_store = { version = "0.14.2", default-features = false }
 croner = "4"

@@ -73,6 +73,8 @@ windows-sys.workspace = true
 
 # statvfs: the free disk space a store keeps
 [target.'cfg(unix)'.dependencies]
+# the name of the system's timezone, for `afn:system-timezone` (already built for chrono)
+iana-time-zone.workspace = true
 libc.workspace = true
 nix.workspace = true
 rustix.workspace = true

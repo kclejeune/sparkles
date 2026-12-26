@@ -52,6 +52,15 @@ mod keyfilter;
 mod keyprobe;
 pub mod lateral;
 mod lateral_batch;
+#[cfg(unix)]
+mod localtz;
+#[cfg(not(unix))]
+mod localtz {
+    /// The local timezone is read on Unix only, and is UTC elsewhere.
+    pub fn local_offset() -> i64 {
+        0
+    }
+}
 pub mod output;
 mod path_tc;
 pub mod pathsearch;

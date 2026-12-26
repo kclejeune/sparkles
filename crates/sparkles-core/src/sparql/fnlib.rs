@@ -336,23 +336,6 @@ pub fn java_substring(s: &str, start: i64, end: Option<i64>) -> EvalResult<Strin
         .collect())
 }
 
-/// The local system timezone's offset from UTC, in seconds (UTC where it is unknown).
-///
-/// `TZ` names the zone and `/etc/localtime` holds it when `TZ` is unset. An empty `TZ` is
-/// UTC. A `TZ` that `chrono` cannot read, such as a daylight saving rule without its
-/// transition dates, falls back to the system's zone, and to UTC when that does not load.
-pub fn local_offset() -> i64 {
-    #[cfg(unix)]
-    {
-        // `chrono` panics on an offset of a day or more, which a valid `TZ` can imply: the
-        // daylight saving time of `AAA-23BBB,J1/0,J365/24` is 24 hours ahead of UTC.
-        std::panic::catch_unwind(|| chrono::Local::now().offset().local_minus_utc())
-            .map_or(0, i64::from)
-    }
-    #[cfg(not(unix))]
-    0
-}
-
 /// Exact byte length of [`base64_mime`] output for `len` input bytes, including the
 /// 2-byte CRLF line breaks inserted after every 76 Base64 characters.
 pub fn base64_mime_len(len: usize) -> usize {
@@ -576,74 +559,6 @@ pub fn split_xml(iri: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// [`local_offset`] in a child process that runs the test below with this `TZ`, since the
-    /// variable is process-wide.
-    #[cfg(unix)]
-    fn offset_under(tz: Option<&str>) -> i64 {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "sparql::fnlib::tests::local_offset_follows_tz",
-                "--nocapture",
-            ])
-            .env("SPARKLES_TEST_LOCAL_OFFSET", "1")
-            .env_remove("TZ");
-        if let Some(tz) = tz {
-            child.env("TZ", tz);
-        }
-        let output = child.output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let offset = stdout
-            .split_once("local_offset=")
-            .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok());
-        match offset {
-            Some(offset) if output.status.success() => offset,
-            _ => panic!(
-                "TZ={tz:?}\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn local_offset_follows_tz() {
-        if std::env::var_os("SPARKLES_TEST_LOCAL_OFFSET").is_some() {
-            println!("local_offset={}", local_offset());
-            return;
-        }
-        let mut cases = vec![
-            ("", 0),
-            ("UTC0", 0),
-            ("EST5", -18_000),
-            ("IST-5:30", 19_800),
-            ("<+0545>-5:45", 20_700),
-        ];
-        // The named zones need the system's time zone database.
-        if ["/usr/share/zoneinfo", "/etc/zoneinfo"]
-            .iter()
-            .any(|dir| std::path::Path::new(dir).join("Asia/Kolkata").exists())
-        {
-            cases.extend([("Asia/Kolkata", 19_800), (":Asia/Kolkata", 19_800)]);
-        }
-        for (tz, expected) in cases {
-            assert_eq!(offset_under(Some(tz)), expected, "TZ={tz:?}");
-        }
-
-        // An offset of 24 hours is out of range and reads as UTC. This rule's standard time
-        // of 23 hours still applies for the first hour of 31 December in UTC.
-        let offset = offset_under(Some("AAA-23BBB,J1/0,J365/24"));
-        assert!([0, 82_800].contains(&offset), "{offset}");
-
-        // Neither is readable, so the system's zone applies, or UTC where it does not load.
-        let system = offset_under(None);
-        for tz in ["Not/AZone", "AAA5BBB4"] {
-            let offset = offset_under(Some(tz));
-            assert!([0, system].contains(&offset), "TZ={tz:?}: {offset}");
-        }
-    }
 
     #[test]
     fn splits_iris_as_jena() {
