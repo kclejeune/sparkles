@@ -1,23 +1,19 @@
 //! Opt-in FastCDC for immutable vocabulary files (F11 §6).
 
 use crate::{BackupError, Result};
-#[cfg(feature = "encryption")]
-use aws_lc_rs::hkdf::HKDF_SHA384;
-use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use serde::{Deserialize, Serialize};
+use sparkles_core::chunking::{AVG, FASTCDC_2016_1, HKDF_SHA256, MAX, MIN, gear_table};
+#[cfg(test)]
+use sparkles_core::chunking::{MASK_LARGE, MASK_SMALL};
 use sparkles_core::store::{CapturedFile, FileKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub(crate) const FEATURE: &str = "fastcdc-2016/1";
-const MIN: usize = 1 << 20;
-const AVG: usize = 4 << 20;
-const MAX: usize = 16 << 20;
-// The masks spread their 24 and 20 bits across 48 positions so older bytes
-// contribute to a cut. The relaxed mask is a subset of the tight mask.
-const MASK_SMALL: u64 = 0x0000_a5a5_a5a5_a5a5;
-const MASK_LARGE: u64 = 0x0000_2525_a525_a525;
+pub(crate) const FEATURE: &str = FASTCDC_2016_1;
+/// Both native captures and copy use this state so a source piece boundary has no
+/// effect on the destination.
+pub(crate) use sparkles_core::chunking::Boundaries;
 
 /// The supported per-file chunker. Its parameters are fixed by its version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,14 +96,6 @@ pub(crate) fn valid_sizes(blobs: &[crate::BlobRef]) -> bool {
             .all(|b| (MIN as u64..=MAX as u64).contains(&b.size))
 }
 
-struct GearLength;
-
-impl KeyType for GearLength {
-    fn len(&self) -> usize {
-        256 * 8
-    }
-}
-
 pub(crate) fn gear(
     repository: Uuid,
     security: &crate::security::Security,
@@ -118,54 +106,18 @@ pub(crate) fn gear(
     if let Some(keys) = &security.sealed {
         seed = keys.active().chunker.as_ref();
         if keys.active().scheme == crate::crypto::objects::Scheme::V2 {
-            algorithm = HKDF_SHA384;
+            algorithm = sparkles_core::chunking::HKDF_SHA384;
         }
     }
     #[cfg(not(feature = "encryption"))]
     let _ = (&mut seed, &mut algorithm, security);
-    let salt = Salt::new(algorithm, repository.as_bytes());
-    let prk = salt.extract(seed);
-    let mut bytes = Zeroizing::new([0u8; 256 * 8]);
-    prk.expand(&[b"sparkles/f11/fastcdc-2016/1/gear"], GearLength)
-        .and_then(|okm| okm.fill(bytes.as_mut()))
-        .map_err(|_| BackupError::internal("cannot derive the vocabulary chunking table"))?;
-    let mut table = Zeroizing::new([0u64; 256]);
-    let (words, _) = bytes.as_chunks::<8>();
-    for (word, bytes) in table.iter_mut().zip(words) {
-        *word = u64::from_le_bytes(*bytes);
-    }
-    Ok(table)
-}
-
-/// The rolling state of one vocabulary stream. Both native captures and copy use
-/// this state so a source piece boundary has no effect on the destination.
-#[derive(Default)]
-pub(crate) struct Boundaries {
-    hash: u64,
-    len: usize,
-}
-
-impl Boundaries {
-    /// Consume through the next cut, or through the end of `bytes`.
-    pub(crate) fn take(&mut self, bytes: &[u8], gear: &[u64; 256]) -> (usize, bool) {
-        for (index, &byte) in bytes.iter().enumerate() {
-            self.len += 1;
-            if self.len < MIN {
-                continue;
-            }
-            self.hash = (self.hash << 1).wrapping_add(gear[byte as usize]);
-            let mask = if self.len < AVG {
-                MASK_SMALL
-            } else {
-                MASK_LARGE
-            };
-            if self.len == MAX || (self.hash & mask) == 0 {
-                *self = Self::default();
-                return (index + 1, true);
-            }
-        }
-        (bytes.len(), false)
-    }
+    gear_table(
+        algorithm,
+        repository.as_bytes(),
+        seed,
+        b"sparkles/f11/fastcdc-2016/1/gear",
+    )
+    .map_err(|_| BackupError::internal("cannot derive the vocabulary chunking table"))
 }
 
 pub(crate) fn pieces(

@@ -8,6 +8,7 @@ pub mod branch;
 pub(crate) mod budgeted;
 pub mod builder;
 pub mod check;
+pub mod chunking;
 pub mod codec;
 pub mod commit;
 pub mod control;
