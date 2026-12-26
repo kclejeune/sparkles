@@ -155,7 +155,7 @@ sparkles infer --loc db --why 'ex:alice a ex:Employee'
 
 ![Explore graph highlighting inferred edges with a derivation tree tracing Alice Ng from ex:Manager through ex:Employee to ex:Person](../images/explore-why.png)
 
-Entailment diffs compare commits or branches under one program, including write and merge previews in the [consequence drawer](../USAGE.md#review-the-consequences-of-a-write) ([API](../API.md#entailment-diffs)). Minimal justifications explain inconsistencies and unsatisfiable classes ([API](../API.md#minimal-justifications)).
+Entailment diffs compare commits or branches under one program, including write and merge previews in the [consequence drawer](../USAGE.md#review-the-consequences-of-a-write) ([API](../API.md#entailment-diffs)). A fresh materialization of the first state lets a comparison evaluate the rules over the changes alone. Minimal justifications explain inconsistencies and unsatisfiable classes ([API](../API.md#minimal-justifications)).
 
 `ReasonOptions::witnesses` retains minimal input-quad witnesses at added runtime cost ([benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)). Memory accounting includes spare slots and hash buckets; growth fits both allocations, and budgeted incremental runs reserve a working copy for rollback. Under the Rust `reviewedOnly` evidence contract, each inferred fact needs a complete proof over visible live accepted leaves (missing/truncated proofs or hidden SWRL rules hide dependent facts).
 

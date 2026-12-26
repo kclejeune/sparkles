@@ -741,8 +741,8 @@ witness identity across unchanged states without changing ordinary reasoning sem
 Stored generalized datatype summaries are read under the same controls. Missing exact
 summaries leave the datatype check incomplete rather than recomputing volatile values.
 
-The general comparison uses full private materializations when the existing incremental
-API cannot safely preserve the required program or term semantics. It streams source
+The general comparison uses full private materializations when the incremental
+comparison below cannot safely preserve the required program or term semantics. It streams source
 quads into private views, then retains the two closures and bounded result structures.
 This trades memory and repeated reasoning work for isolation. Retained state, witness,
 summary and result bounds refuse oversized analyses. No speed claim is made for this
@@ -786,6 +786,83 @@ for a fast-forward under a named program. In every other case the drawer labels 
 inspection of the source. Which stored answers a write changes stays unknown, since no
 route reports it. That needs the executable answer contracts for merges listed under the
 roadmap's [delivery checks](../ROADMAP-DETAILS.md#delivery-checks).
+
+### Incremental comparison, 2026-12-25
+
+§5.2 is implemented for a first state whose materialization is fresh for the selected
+program. `reasoning/analysis/overlay.rs` builds a private in-memory store with
+`Store::overlay_change_with_parent`. The store shares the base index of the first state
+and holds the changes of the input graphs as its delta. The reasoner then runs its C08
+maintenance on that store from a cache seeded with the stored materialization
+(`Cache::for_overlay`). The facts that this run adds to or removes from the inferred
+graph are the diff, less those that either state asserts. A removed fact with another
+derivation stays in the overlay's inferred graph, so it is not reported. The dataset's
+kept closure, its record and its head are only read.
+
+The comparison selects one of three paths.
+
+- **Incremental.** Both states read the same named input graphs in full, the stored
+  materialization has its generalized facts in the kept closure or in the dataset's
+  files, and the maintenance supports the program.
+- **Stored first state.** The states read different graphs, the second state has a
+  restricted reader, or the generalized facts are gone. The first closure is read from
+  the store when its datatype summary is available, and the second is computed in full.
+- **Two closures.** The first state has no fresh materialization of the program, its
+  reader is restricted, or its inferred graph was written after the run. Programs with
+  `noValue`, `now`, `makeTemp`, `makeSkolem`, blank nodes in rule heads or head actions
+  also take this path, because their stored facts can differ from those of a new run.
+
+The warnings of a materialized first state are those its run recorded. An in-memory
+dataset keeps generalized facts only with its kept closure. A run that is large enough to
+rebuild the index keeps none, so comparisons derive both closures until the next run.
+
+A fresh materialization of the second state alone does not shorten a comparison. The
+closures of two states that are both materialized are read from the store, as before.
+
+Two states with one base index are compared by their deltas. States on either side of a
+compaction, and persistent branches with their own index, have different term ids, so
+their input graphs are scanned and compared by term without evaluating rules. The
+incremental run also reads the stored closure into memory, and the diagnostics of
+`newFindings` run over both states. The time of a comparison therefore still grows with
+the store, although rule evaluation follows the change. A program or budget condition
+that ends the maintenance makes the reasoner run in full inside the overlay, with the
+same result.
+
+A write preview that retains its candidate no longer copies the state while it holds the
+writer lock. The transaction records its delta, its new dictionary entries and its graph
+changes, releases the lock, and then builds a snapshot over the shared base index. The
+work under the lock follows the transaction. The work after it copies the index of the
+delta dictionary, which in an in-memory store holds every term. A retained candidate
+keeps the base generation of its predecessor open until the preview is dropped, so a
+compaction in that time holds two generations in memory or on disk. `state_max_memory`
+bounds the memory that the candidate adds and excludes the shared index.
+
+The following medians come from test builds on one 20-core development host, with two
+arms in one process, and show scaling rather than release speed. The change deletes 100
+and inserts 100 type assertions under RDFS with a chain of 13 classes.
+
+| Instances | Incremental, in memory | Two closures, in memory | Incremental, on disk | Two closures, on disk |
+|---|---|---|---|---|
+| 5,000 | 313 ms | 751 ms | 318 ms | 751 ms |
+| 20,000 | 1,030 ms | 2,806 ms | 1,023 ms | 2,806 ms |
+| 80,000 | 3,797 ms | 15,811 ms | 3,781 ms | 15,869 ms |
+
+For a preview that inserts 100 quads, the time from the start of the update to the release
+of the writer lock was 0.41 ms at 20,000 quads and 0.56 ms at 400,000 in memory, and 0.41
+and 0.45 ms on disk. Building the candidate afterwards took 0.8 and 20.6 ms in memory,
+where it copies the index of the delta dictionary, and 0.02 ms on disk.
+
+`reasoning/diff_incremental_tests.rs` compares the paths with the two-closure reference
+over random insertions and deletions under RDFS, RDFS simple, OWL 2 RL and Jena rules, in
+memory, on disk and with a union default graph. It also covers alternative support, facts
+that move between asserted and derived, several input graphs, branches, compaction, stale
+and edited materializations, access grants, limits, cancellation and shared memory
+credit. They exposed a C08 defect. Saved generalized facts with an inline literal, such as
+an integer, or a blank node were read back under other term ids, so an incremental run
+without the kept closure could miss their joins and deletions. `maintain::previous` now
+decodes those keys, and `maintain_tests.rs` covers each kind of term. `store/overlay_tests.rs` checks that a candidate equals the committed state, that
+another writer can commit before the candidate is built, and that the work recorded under
+the lock is equal for stores of 100 and 5,000 quads.
 
 ### U10 Phase 3, 2026-10-24
 

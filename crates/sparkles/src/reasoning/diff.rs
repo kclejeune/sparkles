@@ -293,35 +293,36 @@ pub fn diff_admitted(dataset: &Dataset, request: &DiffRequest) -> Result<Admitte
         &to.snapshot,
         request,
         &control,
-        from.materialization.zip(to.materialization),
+        (from.materialization, to.materialization),
     )
 }
 
-/// A record proves freshness only for the handle retained with the resolved view.
+/// The record of a materialization of `program` that is fresh for `snapshot`. A record
+/// proves freshness only for the handle retained with the resolved view.
 fn selected_materialization(
     dataset: &Dataset,
     snapshot: &Snapshot,
     program: &analysis::AnalysisProgram,
     options: &AnalysisOptions,
     control: &AnalysisControl,
-) -> Result<bool> {
+) -> Result<Option<super::ReasoningRecord>> {
     if !snapshot.cacheable
         || options
             .access
             .as_ref()
             .is_some_and(|access| !access.reads_everything())
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(record) = dataset.reasoning_record_with(&|| control.check())? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Ok(profile), Ok(extras), Ok(inputs)) =
         (record.profile(), record.extras(), record.run_inputs())
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(profile == program.profile
+    let fresh = profile == program.profile
         && extras == program.extras
         && inputs == program.inputs
         && super::freshness::checked_snapshot_freshness(
@@ -331,10 +332,13 @@ fn selected_materialization(
             &|| control.check(),
         )?
         .stale
-            == Some(false))
+            == Some(false);
+    Ok(fresh.then_some(record))
 }
 
 /// Compare actual retained candidates; no reconstruction from a truncated preview patch.
+/// The dataset's own materialization serves the first state when it is fresh for exactly
+/// that view.
 pub(crate) fn compare(
     dataset: &Dataset,
     from: &Arc<Snapshot>,
@@ -342,7 +346,14 @@ pub(crate) fn compare(
     request: &DiffRequest,
     control: &AnalysisControl,
 ) -> Result<AdmittedEntailmentDiff> {
-    compare_resolved(dataset, from, to, request, control, None)
+    compare_resolved(
+        dataset,
+        from,
+        to,
+        request,
+        control,
+        (Some(dataset.clone()), None),
+    )
 }
 
 fn compare_resolved(
@@ -351,48 +362,57 @@ fn compare_resolved(
     to: &Arc<Snapshot>,
     request: &DiffRequest,
     control: &AnalysisControl,
-    pinned: Option<(Dataset, Dataset)>,
+    (from_dataset, to_dataset): (Option<Dataset>, Option<Dataset>),
 ) -> Result<AdmittedEntailmentDiff> {
     let program = analysis::program(dataset, &request.analysis)?;
     let mut from_options = request.analysis.clone();
     from_options.access = request.from_access.clone().or(from_options.access);
     let mut to_options = request.analysis.clone();
     to_options.access = request.to_access.clone().or(to_options.access);
-    let materialized = match pinned {
-        Some((a, b))
-            if selected_materialization(&a, from, &program, &from_options, control)?
-                && selected_materialization(&b, to, &program, &to_options, control)? =>
-        {
+    let selected = |dataset: Option<Dataset>, snapshot, options| -> Result<_> {
+        let Some(dataset) = dataset else {
+            return Ok(None);
+        };
+        let record = selected_materialization(&dataset, snapshot, &program, options, control)?;
+        Ok(record.map(|record| (dataset, record)))
+    };
+    let from_stored = selected(from_dataset, from, &from_options)?;
+    let to_stored = match &from_stored {
+        Some(_) => selected(to_dataset, to, &to_options)?,
+        None => None,
+    };
+    let states = match (from_stored, to_stored) {
+        // Both sides are read as they are stored, with their own generated terms.
+        (Some((from_dataset, _)), Some((to_dataset, _))) => {
+            let stored = |dataset: &Dataset, snapshot, options, retained| {
+                analysis::stored(
+                    dataset, snapshot, None, &program, options, control, retained,
+                )
+                .map(|state| state.expect("a state read without a reuse condition"))
+            };
+            let a = stored(&from_dataset, from, &from_options, 0)?;
+            let b = stored(&to_dataset, to, &to_options, a.bytes)?;
             Some((a, b))
         }
+        (Some((from_dataset, record)), None) => from_materialization(
+            dataset,
+            (&from_dataset, &record),
+            (from, to),
+            &program,
+            (&from_options, &to_options),
+            control,
+        )?,
         _ => None,
     };
-    let (a, b) = if let Some((from_dataset, to_dataset)) = materialized {
-        let a = analysis::stored(&from_dataset, from, &program, &from_options, control, 0)?;
-        let b = analysis::stored(&to_dataset, to, &program, &to_options, control, a.bytes)?;
-        (a, b)
-    } else {
-        let a = analysis::analyze(analysis::AnalyzeRequest {
+    let (a, b) = match states {
+        Some(states) => states,
+        None => two_closures(
             dataset,
-            snapshot: from,
-            program: &program,
-            options: &from_options,
+            (from, to),
+            &program,
+            (&from_options, &to_options),
             control,
-            retained: 0,
-            subset: None,
-            checks: &[],
-        })?;
-        let b = analysis::analyze(analysis::AnalyzeRequest {
-            dataset,
-            snapshot: to,
-            program: &program,
-            options: &to_options,
-            control,
-            retained: a.bytes,
-            subset: None,
-            checks: &[],
-        })?;
-        (a, b)
+        )?,
     };
     delta(
         a,
@@ -402,6 +422,101 @@ fn compare_resolved(
         control,
         dataset.pool().map(|pool| pool.work_parent()),
     )
+}
+
+/// Derive the closure of one state on a private copy.
+fn closure_of(
+    dataset: &Dataset,
+    snapshot: &Arc<Snapshot>,
+    program: &analysis::AnalysisProgram,
+    options: &AnalysisOptions,
+    control: &AnalysisControl,
+    retained: usize,
+) -> Result<State> {
+    analysis::analyze(analysis::AnalyzeRequest {
+        dataset,
+        snapshot,
+        program,
+        options,
+        control,
+        retained,
+        subset: None,
+        checks: &[],
+    })
+}
+
+/// The definition of the diff: both closures in full, each on its own copy.
+fn two_closures(
+    dataset: &Dataset,
+    (from, to): (&Arc<Snapshot>, &Arc<Snapshot>),
+    program: &analysis::AnalysisProgram,
+    (from_options, to_options): (&AnalysisOptions, &AnalysisOptions),
+    control: &AnalysisControl,
+) -> Result<(State, State)> {
+    let a = closure_of(dataset, from, program, from_options, control, 0)?;
+    let b = closure_of(dataset, to, program, to_options, control, a.bytes)?;
+    Ok((a, b))
+}
+
+/// Both states from the materialization that `from` still holds, whose `record` is fresh.
+/// The change is maintained incrementally when both sides read the same graphs in full,
+/// and otherwise the stored closure stands for the first state beside a full closure of
+/// the second. `None` when a new run could give the first state other terms or complete
+/// other checks than the store has.
+fn from_materialization(
+    dataset: &Dataset,
+    (owner, record): (&Dataset, &super::ReasoningRecord),
+    (from, to): (&Arc<Snapshot>, &Arc<Snapshot>),
+    program: &analysis::AnalysisProgram,
+    (from_options, to_options): (&AnalysisOptions, &AnalysisOptions),
+    control: &AnalysisControl,
+) -> Result<Option<(State, State)>> {
+    use analysis::overlay;
+    let Some(reusable) = overlay::reusable(owner, from, record, program, from_options, control)?
+    else {
+        return Ok(None);
+    };
+    let whole = to_options
+        .access
+        .as_ref()
+        .is_none_or(|access| access.reads_everything());
+    if whole
+        && let Some(states) = overlay::change(overlay::Change {
+            dataset,
+            owner,
+            from,
+            reusable: &reusable,
+            to,
+            program,
+            options: from_options,
+            control,
+        })?
+    {
+        return Ok(Some(states));
+    }
+    let Some(a) = analysis::stored(
+        owner,
+        from,
+        Some(&reusable),
+        program,
+        from_options,
+        control,
+        0,
+    )?
+    else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    REUSED.with(|count| count.set(count.get() + 1));
+    let b = closure_of(dataset, to, program, to_options, control, a.bytes)?;
+    Ok(Some((a, b)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Comparisons of this thread that read the first state from the store and derived the
+    /// second in full.
+    static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn delta(
@@ -641,6 +756,10 @@ pub fn preview_admitted(
     let control = AnalysisControl::new(&request.analysis)?;
     compare(dataset, &states.before, &states.after, request, &control)
 }
+
+#[cfg(test)]
+#[path = "diff_incremental_tests.rs"]
+mod incremental_tests;
 
 #[cfg(test)]
 mod review_regressions {
@@ -998,7 +1117,7 @@ mod review_regressions {
             &to,
             &request,
             &control,
-            from_state.materialization.zip(to_state.materialization),
+            (from_state.materialization, to_state.materialization),
         )
         .unwrap();
         assert_eq!((diff.added, diff.removed), (1, 0));

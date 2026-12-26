@@ -1150,6 +1150,14 @@
 
 ### Reasoning previews
 
+- **Incremental entailment diffs (F18 §5.2).** Entailment diffs and write previews with
+  `entailments=true` maintain a fresh base materialization over the change in a private
+  overlay instead of deriving both closures. The stored base closure is reused when only
+  the second state needs a full run, and programs with generated terms or `noValue` keep
+  the two-closure comparison.
+- **Shorter writer lock in previews.** A preview that retains its candidate state records
+  its changes under the writer lock and builds the state after releasing it, over the
+  shared base index, instead of copying the whole store under the lock.
 - **Saved generalized facts.** An incremental run that starts from the saved state of a
   dataset, such as the first one after a restart, now matches generalized facts whose
   terms are inline literals or blank nodes. It could previously keep an inference that

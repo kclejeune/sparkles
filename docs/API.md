@@ -12551,6 +12551,15 @@ retained states. A selector is a commit number, `head`, a branch name or `branch
 The caller needs query read permission on both selected branches. Graph grants apply
 separately to each state. The comparison never changes either state or its materialization.
 
+When `from` has a fresh materialization of the selected program, the comparison starts
+from it. The changes between the two states are maintained in a private overlay that
+shares the index of `from`, so the rules run over the change instead of over both states.
+The result equals the difference of two full closures. A program that generates blank
+nodes, reads the clock or uses `noValue`, a materialization whose inferred graph was
+edited, and a caller whose grants hide graphs of `from` use two full closures. When only
+`to` is restricted, or the two states have different input graphs, the stored closure
+serves `from` and the closure of `to` is computed in full.
+
 Both sides use one program. Omit the program to use the dataset's recorded profile,
 rules, extras and inputs. With no recorded program an explicit program is required.
 Use profile=rules with empty rules for an asserted-only comparison.

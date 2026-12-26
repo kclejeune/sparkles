@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod overlay;
+
 /// The same program is applied to every compared or minimized state.
 #[derive(Clone, Debug)]
 pub struct AnalysisProgram {
@@ -365,14 +367,19 @@ pub(crate) fn hold(limit: Option<usize>, bytes: &mut usize, additional: usize) -
 /// Read exact stored terms when the caller has proved both materializations fresh.
 /// Optional closure caching only controls whether generalized diagnostics need a
 /// private recomputation; it never changes the stored graph being compared.
+///
+/// `reusable` names the materialization of a state that is compared with a new run. Such
+/// a state needs the complete diagnostics that a run would give, so the result is `None`
+/// when the generalized summary is gone.
 pub(crate) fn stored(
     dataset: &Dataset,
     snapshot: &Arc<Snapshot>,
+    reusable: Option<&overlay::Reusable>,
     program: &AnalysisProgram,
     options: &AnalysisOptions,
     control: &AnalysisControl,
     retained: usize,
-) -> Result<State> {
+) -> Result<Option<State>> {
     use sparkles_reasoner::diagnostics::{DiagnoseOptions, DiagnosticControls, MAX_LIMIT};
     let pool = dataset.state().pool.clone();
     let parent = pool
@@ -388,7 +395,7 @@ pub(crate) fn stored(
     });
     let typings = sparkles_reasoner::literal_typings_controlled_guarded(
         dataset.store(),
-        snapshot.commit,
+        reusable.map_or(snapshot.commit, |r| r.commit),
         Some(cache),
         &DiagnosticControls {
             deadline: control.deadline,
@@ -400,6 +407,9 @@ pub(crate) fn stored(
     )
     .map_err(|error| materialization_error(control, error))?;
     let summary_complete = typings.is_some();
+    if reusable.is_some() && !summary_complete {
+        return Ok(None);
+    }
     let typings = typings.unwrap_or_default();
     let mut asserted = Facts::new();
     let mut closure = Facts::new();
@@ -467,9 +477,12 @@ pub(crate) fn stored(
             }
         }
     }
+    // The rules read the named inputs alone, so the checks do not read a union either.
+    let mut plain = (**snapshot).clone();
+    plain.union_default_graph = false;
     let (mut diagnostics, diagnostics_memory) =
         sparkles_reasoner::diagnostics::diagnose_controlled_guarded(
-            snapshot.clone(),
+            Arc::new(plain),
             &DiagnoseOptions {
                 graphs: names,
                 inferences: true,
@@ -506,15 +519,19 @@ pub(crate) fn stored(
         hold(share, &mut bytes, diagnostic_bytes(finding))?;
     }
     drop(typings);
-    Ok(State {
+    let warnings = reusable.map_or_else(Vec::new, |r| r.warnings.clone());
+    for warning in &warnings {
+        hold(share, &mut bytes, 48 + warning.len())?;
+    }
+    Ok(Some(State {
         asserted,
         closure,
         diagnostics,
         bytes: bytes - typings_bytes,
-        warnings: Vec::new(),
+        warnings,
         _memory: memory,
         _diagnostics_memory: diagnostics_memory,
-    })
+    }))
 }
 
 fn materialization_error(control: &AnalysisControl, error: anyhow::Error) -> Error {
@@ -555,6 +572,67 @@ pub(crate) struct AnalyzeRequest<'a> {
     pub(crate) retained: usize,
     pub(crate) subset: Option<&'a QuadFilter<'a>>,
     pub(crate) checks: &'a [String],
+}
+
+/// The witness names and generalized diagnostics of one closure of the request.
+fn analysis_context(
+    program: &AnalysisProgram,
+    control: &AnalysisControl,
+    share: Option<usize>,
+    ordinal: u16,
+    parent: Option<sparkles_reasoner::ParentHandle>,
+) -> Result<Arc<sparkles_reasoner::analysis::AnalysisContext>> {
+    let witnesses = control
+        .witnesses
+        .get_or_init(|| {
+            sparkles_reasoner::analysis::WitnessMap::with_memory_parent(
+                ordinal,
+                control.witness_memory,
+                parent,
+                control.cancel.clone(),
+                control.deadline,
+            )
+        })
+        .clone();
+    sparkles_reasoner::analysis::AnalysisContext::new(
+        witnesses,
+        share,
+        format!(
+            "{}\n{:?}\n{:?}",
+            program.profile.text(),
+            program.extras,
+            program.inputs
+        ),
+    )
+    .map_err(|error| materialization_error(control, error))
+}
+
+/// The run of one closure over the graphs `selected` under the request's controls.
+fn reason_options(
+    options: &AnalysisOptions,
+    control: &AnalysisControl,
+    selected: Vec<sparkles_reasoner::GraphRef>,
+    share: Option<usize>,
+    parent: Option<sparkles_reasoner::ParentHandle>,
+) -> sparkles_reasoner::ReasonOptions {
+    let (threads, workers) = super::reason_workers(options.threads);
+    sparkles_reasoner::ReasonOptions {
+        inputs: Inputs {
+            data_graphs: selected,
+            ontology_graphs: Vec::new(),
+            imports: sparkles_reasoner::ImportMode::None,
+            ..Default::default()
+        },
+        max_memory: share,
+        memory_parent: parent,
+        max_inferred: options
+            .max_inferred
+            .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
+        threads,
+        cancel: Some(control.cancel.clone()),
+        pool: workers,
+        ..Default::default()
+    }
 }
 
 /// Full-closure fallback on a private writable copy. Data and blank identities come
@@ -649,7 +727,7 @@ fn analyze_with_cache_limit(
         subset,
         checks,
     } = req;
-    use sparkles_reasoner::{GraphRef, ImportMode};
+    use sparkles_reasoner::GraphRef;
     control.check()?;
     let snapshot = view(snapshot, options)?;
     let available = control.available(options, retained)?;
@@ -702,29 +780,7 @@ fn analyze_with_cache_limit(
             .reserve_simulation_blank_range(control.witnesses.get().map(|map| map.ordinal()))?;
         (Arc::new(copied), None, ordinal)
     };
-    let witnesses = control
-        .witnesses
-        .get_or_init(|| {
-            sparkles_reasoner::analysis::WitnessMap::with_memory_parent(
-                ordinal,
-                control.witness_memory,
-                pool.as_ref().map(|p| p.work_parent()),
-                control.cancel.clone(),
-                control.deadline,
-            )
-        })
-        .clone();
-    let context = sparkles_reasoner::analysis::AnalysisContext::new(
-        witnesses,
-        share,
-        format!(
-            "{}\n{:?}\n{:?}",
-            program.profile.text(),
-            program.extras,
-            program.inputs
-        ),
-    )
-    .map_err(|error| materialization_error(control, error))?;
+    let context = analysis_context(program, control, share, ordinal, parent.clone())?;
     let copied = Dataset::from_store_with(
         copied,
         crate::DatasetOptions {
@@ -778,25 +834,8 @@ fn analyze_with_cache_limit(
         )?;
         input_names.push(name.to_string());
     }
-    let (threads, workers) = super::reason_workers(options.threads);
-    let request = sparkles_reasoner::ReasonOptions {
-        analysis: Some(context.clone()),
-        inputs: Inputs {
-            data_graphs: selected,
-            ontology_graphs: Vec::new(),
-            imports: ImportMode::None,
-            ..Default::default()
-        },
-        max_memory: share,
-        memory_parent: pool.as_ref().map(|p| p.work_parent()),
-        max_inferred: options
-            .max_inferred
-            .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
-        threads,
-        cancel: Some(control.cancel.clone()),
-        pool: workers,
-        ..Default::default()
-    };
+    let mut request = reason_options(options, control, selected, share, parent.clone());
+    request.analysis = Some(context.clone());
     let outcome = sparkles_reasoner::materialize_incremental(
         copied.store(),
         &program.profile,
