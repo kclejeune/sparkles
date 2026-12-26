@@ -502,7 +502,6 @@ fn caller_visible_changed(
         graphs: graphs.clone(),
         deadline: Some(ctrl.deadline),
         cancel: Some(ctrl.cancel.clone()),
-        cancellation: None,
     };
     match ds.store.changes(from, &c_opts) {
         Ok(page)

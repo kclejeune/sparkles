@@ -83,7 +83,9 @@ impl Replay {
         })))
     }
 
-    fn step(&mut self, from: u64) -> ReplayStep {
+    /// The changes after commit `from`. A cancellation or a deadline of `control` fails
+    /// only this reader's step, and another reader can go on.
+    fn step(&mut self, from: u64, control: &Control) -> ReplayStep {
         if let Some(last) = &self.last
             && last.delta.after == from
         {
@@ -96,8 +98,9 @@ impl Replay {
             return ReplayStep::Failed;
         }
         self.last = None;
-        match self.steps.next() {
+        match self.steps.next_with(control) {
             None => ReplayStep::Done,
+            Some(Err(Error::Cancelled | Error::Timeout)) => ReplayStep::Failed,
             Some(Err(_)) => {
                 self.failed = true;
                 ReplayStep::Failed
@@ -791,7 +794,7 @@ impl Runtime {
             };
             loop {
                 let at = st.circuit.applied;
-                let next = replay.lock().step(at);
+                let next = replay.lock().step(at, &self.control_inside(inside));
                 match next {
                     ReplayStep::Done => break,
                     ReplayStep::Lagged => {
@@ -1681,27 +1684,39 @@ fn aligned_retainers_share_a_transition_and_lagged_readers_replay_their_suffix()
     let cache = Deltas::default();
     let a = Replay::open(&store, at, &Control::none(), &cache).unwrap();
     let b = Replay::open(&store, at, &Control::none(), &cache).unwrap();
-    let ReplayStep::Next(one) = a.lock().step(at) else {
+    let ReplayStep::Next(one) = a.lock().step(at, &Control::none()) else {
         panic!()
     };
-    let ReplayStep::Next(shared) = b.lock().step(at) else {
+    let ReplayStep::Next(shared) = b.lock().step(at, &Control::none()) else {
         panic!()
     };
     assert!(Arc::ptr_eq(&one, &shared));
     assert_eq!(one.delta.added.len(), 1);
-    let ReplayStep::Next(two) = a.lock().step(at + 1) else {
+    let ReplayStep::Next(two) = a.lock().step(at + 1, &Control::none()) else {
         panic!()
     };
     assert_eq!(two.delta.removed.len(), 1);
-    assert!(matches!(a.lock().step(at + 2), ReplayStep::Next(_)));
-    assert!(matches!(b.lock().step(at + 1), ReplayStep::Lagged));
+    assert!(matches!(
+        a.lock().step(at + 2, &Control::none()),
+        ReplayStep::Next(_)
+    ));
+    assert!(matches!(
+        b.lock().step(at + 1, &Control::none()),
+        ReplayStep::Lagged
+    ));
     let b = Replay::read(&store, at + 1, &Control::none()).unwrap();
-    let ReplayStep::Next(again) = b.lock().step(at + 1) else {
+    let ReplayStep::Next(again) = b.lock().step(at + 1, &Control::none()) else {
         panic!()
     };
     assert_eq!(two.delta.removed, again.delta.removed);
-    assert!(matches!(b.lock().step(at + 2), ReplayStep::Next(_)));
-    assert!(matches!(b.lock().step(at + 3), ReplayStep::Done));
+    assert!(matches!(
+        b.lock().step(at + 2, &Control::none()),
+        ReplayStep::Next(_)
+    ));
+    assert!(matches!(
+        b.lock().step(at + 3, &Control::none()),
+        ReplayStep::Done
+    ));
 }
 
 /// The status of a view keeps the text of an error that a caller can act on. The text of

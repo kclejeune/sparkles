@@ -35,8 +35,6 @@ pub struct ChangesOptions {
     /// listed without them.
     pub max_quads: u64,
     pub cancel: Option<Arc<AtomicBool>>,
-    /// Additional cancellation sources, intersected with `cancel`.
-    pub cancellation: Option<crate::task::Cancellation>,
     pub deadline: Option<Instant>,
     /// The graphs the caller may read (`None`: every graph). Each commit lists only its
     /// changes in these graphs, and they alone count against `max_quads`.
@@ -49,7 +47,6 @@ impl Default for ChangesOptions {
             max_commits: 100,
             max_quads: 0,
             cancel: None,
-            cancellation: None,
             deadline: None,
             graphs: None,
         }
@@ -320,10 +317,44 @@ impl ChangesOptions {
             graph: graph.cloned(),
             max_quads,
             cancel: self.cancel.clone(),
-            cancellation: self.cancellation.clone(),
+            cancellation: None,
             deadline: self.deadline,
             graphs: self.graphs.clone(),
             terms: None,
+        }
+    }
+}
+
+/// Options with the further cancellation sources of a caller inside the engine, which
+/// [`ChangesOptions`] has no field for.
+pub(super) struct Controlled<'o> {
+    pub(super) options: &'o ChangesOptions,
+    pub(super) cancellation: Option<&'o crate::task::Cancellation>,
+}
+
+impl Controlled<'_> {
+    pub(super) fn check(&self) -> Result<()> {
+        self.diff_options(0).check()
+    }
+
+    fn diff_options(&self, max_quads: u64) -> DiffOptions {
+        self.diff_options_in(max_quads, None)
+    }
+
+    fn diff_options_in(&self, max_quads: u64, graph: Option<&GraphName>) -> DiffOptions {
+        DiffOptions {
+            cancellation: self.cancellation.cloned(),
+            ..self.options.diff_options_in(max_quads, graph)
+        }
+    }
+
+    /// The controls for waits and reads under the store's own locks.
+    pub(super) fn write_options(&self) -> crate::guard::WriteOptions {
+        crate::guard::WriteOptions {
+            cancel: self.options.cancel.clone(),
+            cancellation: self.cancellation.cloned(),
+            deadline: self.options.deadline,
+            ..Default::default()
         }
     }
 }
@@ -394,15 +425,26 @@ impl Store {
     /// ends early where one source does, so the next page reads from the other or
     /// reports the commit that cannot be read.
     pub fn changes(&self, after: u64, o: &ChangesOptions) -> Result<ChangePage> {
+        self.changes_controlled(
+            after,
+            &Controlled {
+                options: o,
+                cancellation: None,
+            },
+        )
+    }
+
+    /// [`changes`](Self::changes) that also ends with the sources of `controlled`.
+    pub(super) fn changes_controlled(
+        &self,
+        after: u64,
+        controlled: &Controlled<'_>,
+    ) -> Result<ChangePage> {
+        let o = controlled.options;
         Self::check_change_feed_triple_admission(o)?;
         // Bound the upper commit BEFORE checking family evidence admission so raw log
         // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
-        let wo = crate::guard::WriteOptions {
-            cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
-            deadline: o.deadline,
-            ..Default::default()
-        };
+        let wo = controlled.write_options();
         let head = self.head_commit_until(&wo)?;
         self.failpoint("changes-after-head");
         self.check_change_feed_evidence_admission(o)?;
@@ -412,7 +454,7 @@ impl Store {
                 head.seq
             )));
         }
-        self.changes_in(after, o, head, &wo, None)
+        self.changes_in(after, controlled, head, &wo, None)
     }
 
     /// The changes of the commits after `after` in one graph: a page of at most
@@ -436,7 +478,6 @@ impl Store {
         Self::check_change_feed_triple_admission(o)?;
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -487,6 +528,10 @@ impl Store {
                     .unwrap_or(usize::MAX)
                     .min(1_000),
                 ..o.clone()
+            };
+            let some = Controlled {
+                options: &some,
+                cancellation: None,
             };
             let part = match self.changes_in(read, &some, head, &wo, Some(graph)) {
                 Ok(part) => part,
@@ -632,11 +677,12 @@ impl Store {
     fn changes_in(
         &self,
         after: u64,
-        o: &ChangesOptions,
+        controlled: &Controlled<'_>,
         head: CommitInfo,
         wo: &crate::guard::WriteOptions,
         graph: Option<&GraphName>,
     ) -> Result<ChangePage> {
+        let o = controlled.options;
         let scope = graph.map(graph_key);
         let outside = |k: &QuadKey| scope.as_ref().is_some_and(|g| k[0][..] != g[..]);
         let mut page = match graph {
@@ -659,12 +705,12 @@ impl Store {
                 let d = match self.diff(
                     &At::Commit(s - 1),
                     &At::Commit(s),
-                    &o.diff_options_in(0, graph),
+                    &controlled.diff_options_in(0, graph),
                 ) {
                     Ok(d) => d,
                     Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                     Err(e) if page.commits.is_empty() => {
-                        return match self.changes_from_log(after, last, head, o, graph)? {
+                        return match self.changes_from_log(after, last, head, controlled, graph)? {
                             Some(p) => Ok(p),
                             None => Err(e),
                         };
@@ -683,7 +729,7 @@ impl Store {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 // the write-ahead logs no longer hold the next commit: the change log may
-                if let Some(p) = self.changes_from_log(after, last, head, o, graph)? {
+                if let Some(p) = self.changes_from_log(after, last, head, controlled, graph)? {
                     return Ok(p);
                 }
                 let info = self.commit_until(seq, wo)?;
@@ -711,7 +757,7 @@ impl Store {
                             )));
                         };
                         if seq > a && seq <= through {
-                            let ddo = o.diff_options(0);
+                            let ddo = controlled.diff_options(0);
                             ddo.check()?;
                             local.clear();
                             for d in txn.as_chunks::<WAL_REC>().0 {
@@ -751,7 +797,7 @@ impl Store {
                 }
                 OpenedStep::Compare { a, b } => {
                     // a single bulk commit (b == a + 1): compare its two states
-                    let c = match self.bulk_commit_changes(meta(b)?, o, graph) {
+                    let c = match self.bulk_commit_changes(meta(b)?, controlled, graph) {
                         Err(Error::BudgetExceeded(_)) => CommitChanges::counts_only(meta(b)?),
                         c => c?,
                     };
@@ -775,19 +821,20 @@ impl Store {
     fn bulk_commit_changes(
         &self,
         commit: CommitInfo,
-        o: &ChangesOptions,
+        controlled: &Controlled<'_>,
         graph: Option<&GraphName>,
     ) -> Result<CommitChanges> {
+        let max = controlled.options.max_quads;
         let seq = commit.seq;
         if graph.is_some() {
             let counted =
-                self.count_commit_changes(seq, o.max_quads, &o.diff_options_in(0, graph))?;
+                self.count_commit_changes(seq, max, &controlled.diff_options_in(0, graph))?;
             return Ok(CommitChanges::from_counted(commit, counted));
         }
         self.diff(
             &At::Commit(seq - 1),
             &At::Commit(seq),
-            &o.diff_options(o.max_quads),
+            &controlled.diff_options(max),
         )
         .map(CommitChanges::from_diff)
     }
@@ -806,7 +853,6 @@ impl Store {
         o.check()?;
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -941,7 +987,6 @@ impl Store {
         };
         let wo = crate::guard::WriteOptions {
             cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
             deadline: o.deadline,
             ..Default::default()
         };
@@ -1030,20 +1075,16 @@ impl Store {
         after: u64,
         last: u64,
         head: CommitInfo,
-        o: &ChangesOptions,
+        controlled: &Controlled<'_>,
         graph: Option<&GraphName>,
     ) -> Result<Option<ChangePage>> {
+        let o = controlled.options;
         let scope = graph.map(graph_key);
         let outside = |k: &QuadKey| scope.as_ref().is_some_and(|g| k[0][..] != g[..]);
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
             return Ok(None);
         };
-        let wo = crate::guard::WriteOptions {
-            cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
-            deadline: o.deadline,
-            ..Default::default()
-        };
+        let wo = controlled.write_options();
         log.flush_until(false, &wo)?;
         let mut page = match graph {
             Some(_) => Page::of_graph(o),
@@ -1051,7 +1092,7 @@ impl Store {
         };
         let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
-        let ddo = o.diff_options(0);
+        let ddo = controlled.diff_options(0);
         let meta = |c: &ChangeCommit| -> Result<CommitInfo> {
             Ok(self.commit_until(c.seq, &wo)?.unwrap_or_else(|| c.info()))
         };
@@ -1086,7 +1127,7 @@ impl Store {
             let Some(c) = summary else {
                 break;
             };
-            let cc = match self.bulk_commit_changes(meta(&c)?, o, graph) {
+            let cc = match self.bulk_commit_changes(meta(&c)?, controlled, graph) {
                 Ok(c) => c,
                 Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                 Err(_) => CommitChanges::counts_only(meta(&c)?),

@@ -45,7 +45,24 @@ pub struct DeltaSet {
     /// `false` when some commit's changes are not known (a large bulk commit, a gap the
     /// change feed cannot bridge, terms the generation lacks): passes evaluate again
     pub complete: bool,
-    old: OnceLock<std::result::Result<Arc<Snapshot>, String>>,
+    old: OldSnapshot,
+}
+
+/// The snapshot before a set's changes, built by the first reader that needs it.
+#[derive(Default)]
+struct OldSnapshot {
+    made: OnceLock<std::result::Result<Arc<Snapshot>, String>>,
+    /// held by the reader that builds it, so that the others wait instead of building too
+    making: parking_lot::Mutex<()>,
+}
+
+impl From<Arc<Snapshot>> for OldSnapshot {
+    fn from(snapshot: Arc<Snapshot>) -> OldSnapshot {
+        OldSnapshot {
+            made: OnceLock::from(Ok(snapshot)),
+            making: Default::default(),
+        }
+    }
 }
 
 /// Checks a control on every 1024th change that a loop collects, so that a cancelled
@@ -78,7 +95,7 @@ impl DeltaSet {
             added: Vec::new(),
             removed: Vec::new(),
             complete: true,
-            old: OnceLock::new(),
+            old: OldSnapshot::default(),
         };
         if after >= snap.commit {
             return d;
@@ -89,13 +106,10 @@ impl DeltaSet {
         let o = ChangesOptions {
             max_commits: 1000,
             max_quads: MAX_PASS_CHANGES as u64,
-            cancel: Some(control.cancel.flag()),
-            cancellation: control.cancel.sources().cloned(),
-            deadline: control.deadline,
             ..Default::default()
         };
         'pages: while at < snap.commit {
-            let page = match store.commit_deltas(at, &o) {
+            let page = match store.commit_deltas_with(at, &o, control) {
                 Ok(p) => p,
                 Err(_) => {
                     d.complete = false;
@@ -173,15 +187,12 @@ impl DeltaSet {
         let o = ChangesOptions {
             max_commits: 1000,
             max_quads: MAX_PASS_CHANGES as u64,
-            cancel: Some(control.cancel.flag()),
-            cancellation: control.cancel.sources().cloned(),
-            deadline: control.deadline,
             ..Default::default()
         };
         let mut at = after;
         let mut listed = 0usize;
         while at < snap.commit {
-            let page = store.commit_deltas(at, &o).ok()?;
+            let page = store.commit_deltas_with(at, &o, control).ok()?;
             if page.snapshot.generation.uid != snap.generation.uid || page.commits.is_empty() {
                 return None;
             }
@@ -222,7 +233,10 @@ impl DeltaSet {
         let start = if commits.is_empty() {
             snap.clone()
         } else {
-            Arc::new(snap.before_changes(&added, &removed, after).ok()?)
+            Arc::new(
+                snap.before_changes_with(&added, &removed, after, control)
+                    .ok()?,
+            )
         };
         Some(Steps {
             head: snap,
@@ -240,7 +254,7 @@ impl DeltaSet {
             added: Vec::new(),
             removed: Vec::new(),
             complete: true,
-            old: OnceLock::new(),
+            old: OldSnapshot::default(),
         }
     }
 
@@ -261,21 +275,42 @@ impl DeltaSet {
             added,
             removed,
             complete,
-            old: OnceLock::from(Ok(c.base.clone())),
+            old: c.base.clone().into(),
         })
     }
 
     /// The snapshot before the changes, built on first use.
     pub fn old(&self) -> Result<Arc<Snapshot>> {
-        self.old
-            .get_or_init(|| {
-                self.snapshot
-                    .before_changes(&self.added, &self.removed, self.after)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
-            .map_err(Error::Corrupt)
+        self.old_with(&Control::none())
+    }
+
+    /// [`old`](Self::old) that ends with the cancellation or the deadline of `control`. The
+    /// set is as before then, and the next reader builds the snapshot.
+    pub(crate) fn old_with(&self, control: &Control) -> Result<Arc<Snapshot>> {
+        let made =
+            |old: &std::result::Result<Arc<Snapshot>, String>| old.clone().map_err(Error::Corrupt);
+        if let Some(old) = self.old.made.get() {
+            return made(old);
+        }
+        let _making = loop {
+            control.check()?;
+            let wait = std::time::Duration::from_millis(10);
+            if let Some(making) = self.old.making.try_lock_for(wait) {
+                break making;
+            }
+        };
+        if let Some(old) = self.old.made.get() {
+            return made(old);
+        }
+        let old =
+            match self
+                .snapshot
+                .before_changes_with(&self.added, &self.removed, self.after, control)
+            {
+                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                old => old.map(Arc::new).map_err(|e| e.to_string()),
+            };
+        made(self.old.made.get_or_init(|| old))
     }
 }
 
@@ -302,26 +337,34 @@ impl Steps {
     /// The next commit's changes, leading from the previous set's snapshot to its own.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Result<DeltaSet>> {
-        let c = self.commits.pop_front()?;
+        self.next_with(&Control::none())
+    }
+
+    /// [`next`](Self::next) that ends with the cancellation or the deadline of `control`.
+    /// The commit is still the next one then.
+    pub(crate) fn next_with(&mut self, control: &Control) -> Option<Result<DeltaSet>> {
+        let c = self.commits.front()?;
         // a commit's additions and removals applied forward: the snapshot that the
         // reversal of the opposite changes would give
-        let snapshot = if self.commits.is_empty() {
+        let snapshot = if self.commits.len() == 1 {
             self.head.clone()
         } else {
-            match self.prev.before_changes(&c.removed, &c.added, c.seq) {
+            let made = self
+                .prev
+                .before_changes_with(&c.removed, &c.added, c.seq, control);
+            match made {
                 Ok(s) => Arc::new(s),
                 Err(e) => return Some(Err(e)),
             }
         };
-        let old = OnceLock::new();
-        let _ = old.set(Ok(self.prev.clone()));
+        let c = self.commits.pop_front()?;
         let d = DeltaSet {
             after: self.prev_seq,
             snapshot: snapshot.clone(),
             added: c.added,
             removed: c.removed,
             complete: true,
-            old,
+            old: self.prev.clone().into(),
         };
         self.prev = snapshot;
         self.prev_seq = c.seq;
@@ -3102,7 +3145,7 @@ impl Circuit {
             if skip {
                 return self.skip_to(snap);
             }
-            let old = d.old()?;
+            let old = d.old_with(control)?;
             let (mut p, root) =
                 self.pass(eval_snap, Some(old), &d.added, &d.removed, &vis, control)?;
             p.full = true;
@@ -3176,7 +3219,7 @@ impl Circuit {
         if !touched && !check_union {
             return self.skip_to(snap);
         }
-        let old = d.old()?;
+        let old = d.old_with(control)?;
         let (mut p, root) = self.pass(eval_snap, Some(old), &added, &removed, &vis, control)?;
         let res = Self::run_delta(root, &mut p);
         let (stats, paths_logged) = (p.stats, p.paths_logged);

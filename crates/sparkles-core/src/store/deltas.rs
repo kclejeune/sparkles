@@ -10,7 +10,7 @@
 //! ([`Store::changes`]), whose vocabulary keys are mapped to the ids of the current
 //! generation.
 
-use super::changes::Detail;
+use super::changes::{Controlled, Detail};
 use super::diff::QuadKey;
 use super::*;
 use rustc_hash::FxHashMap;
@@ -178,7 +178,7 @@ impl DeltaPage {
 }
 
 /// The net effect of a log of changes: `true` adds the quad.
-fn net(log: &[(u8, [Id; 4])], o: &ChangesOptions) -> Result<FxHashMap<[Id; 4], bool>> {
+fn net(log: &[(u8, [Id; 4])], o: &Controlled<'_>) -> Result<FxHashMap<[Id; 4], bool>> {
     let mut m: FxHashMap<[Id; 4], bool> = FxHashMap::default();
     for (i, (op, q)) in log.iter().enumerate() {
         if i.is_multiple_of(1024) {
@@ -273,7 +273,48 @@ impl Store {
     /// a reader then compares states instead. Graph-restricted reads use the change
     /// feed so that visibility is checked before applying the quad limit.
     pub fn commit_deltas(&self, after: u64, o: &ChangesOptions) -> Result<DeltaPage> {
-        o.check()?;
+        self.read_commit_deltas(
+            after,
+            &Controlled {
+                options: o,
+                cancellation: None,
+            },
+        )
+    }
+
+    /// [`commit_deltas`](Self::commit_deltas) that also ends with every cancellation source
+    /// and the deadline of `control`.
+    #[doc(hidden)]
+    pub fn commit_deltas_with(
+        &self,
+        after: u64,
+        o: &ChangesOptions,
+        control: &crate::task::Control,
+    ) -> Result<DeltaPage> {
+        let flag = crate::task::Cancellation::from_flags([control.cancel.flag()]);
+        let cancellation = match control.cancel.sources() {
+            Some(sources) => flag.combine(sources),
+            None => flag,
+        };
+        let options = ChangesOptions {
+            deadline: match (o.deadline, control.deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            ..o.clone()
+        };
+        self.read_commit_deltas(
+            after,
+            &Controlled {
+                options: &options,
+                cancellation: Some(&cancellation),
+            },
+        )
+    }
+
+    fn read_commit_deltas(&self, after: u64, controlled: &Controlled<'_>) -> Result<DeltaPage> {
+        let o = controlled.options;
+        controlled.check()?;
         let snap = self.snapshot();
         let head = snap.commit;
         let mut page = DeltaPage {
@@ -294,12 +335,7 @@ impl Store {
             // Pin only a contiguous prefix. No decoding, cancellation callbacks
             // or dictionary lookups may block a publisher on the ring mutex.
             let entries: Vec<_> = {
-                let wo = crate::guard::WriteOptions {
-                    cancel: o.cancel.clone(),
-                    cancellation: o.cancellation.clone(),
-                    deadline: o.deadline,
-                    ..Default::default()
-                };
+                let wo = controlled.write_options();
                 let inner = crate::budgeted::Control::lock(&wo, &self.deltas.inner)?;
                 let start = inner.entries.partition_point(|e| e.seq <= after);
                 inner
@@ -314,8 +350,8 @@ impl Store {
             };
             let mut listed = 0;
             for e in entries {
-                o.check()?;
-                let changes = net(&e.changes, o)?;
+                controlled.check()?;
+                let changes = net(&e.changes, controlled)?;
                 let count = changes.len() as u64;
                 let complete = match o.detail(listed, count) {
                     Detail::Full => true,
@@ -332,7 +368,7 @@ impl Store {
                     listed += count;
                     for (i, (q, add)) in changes.into_iter().enumerate() {
                         if i.is_multiple_of(1024) {
-                            o.check()?;
+                            controlled.check()?;
                         }
                         let q = if e.generation.uid == snap.generation.uid {
                             Some(q)
@@ -359,7 +395,7 @@ impl Store {
         if !page.commits.is_empty() {
             return Ok(page);
         }
-        let changes = self.changes(after, o)?;
+        let changes = self.changes_controlled(after, controlled)?;
         for c in changes.commits {
             if c.commit.seq > head {
                 break;
@@ -372,7 +408,7 @@ impl Store {
             };
             for (i, (k, op)) in c.keys().enumerate() {
                 if i.is_multiple_of(1024) {
-                    o.check()?;
+                    controlled.check()?;
                 }
                 match key_quad(&snap, k) {
                     Some(q) if op == DiffOp::Add => d.added.push(q),
@@ -398,9 +434,25 @@ impl Snapshot {
         removed: &[[Id; 4]],
         commit: u64,
     ) -> Result<Snapshot> {
+        self.before_changes_with(added, removed, commit, &crate::task::Control::none())
+    }
+
+    /// [`before_changes`](Self::before_changes) that ends with the cancellation or the
+    /// deadline of `control`, which it checks on every 1024th change.
+    #[doc(hidden)]
+    pub fn before_changes_with(
+        &self,
+        added: &[[Id; 4]],
+        removed: &[[Id; 4]],
+        commit: u64,
+        control: &crate::task::Control,
+    ) -> Result<Snapshot> {
         let mut delta = self.delta.clone();
         let spo = Perm::Spo.index();
-        for q in added {
+        for (i, q) in added.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                control.check()?;
+            }
             let k = Perm::Spo.to_key(q);
             if delta.ins[spo].contains(&k) {
                 apply(&self.generation, &mut delta, q, false, false);
@@ -410,7 +462,10 @@ impl Snapshot {
                 apply(&self.generation, &mut delta, q, false, true);
             }
         }
-        for q in removed {
+        for (i, q) in removed.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                control.check()?;
+            }
             let k = Perm::Spo.to_key(q);
             if delta.del[spo].contains(&k) {
                 apply(&self.generation, &mut delta, q, true, true);
@@ -491,15 +546,36 @@ mod tests {
                 store.commit_deltas(0, &cancelled),
                 Err(Error::Cancelled)
             ));
-            let source = ChangesOptions {
-                cancellation: Some(crate::task::Cancellation::from_check(|| true)),
-                ..Default::default()
+            let mut source = crate::task::Control::none();
+            source.cancel = source
+                .cancel
+                .with_sources(crate::task::Cancellation::from_check(|| true));
+            let flag = crate::task::Control::none();
+            flag.cancel.cancel();
+            for control in [&source, &flag] {
+                assert!(matches!(
+                    store.commit_deltas_with(0, &Default::default(), control),
+                    Err(Error::Cancelled)
+                ));
+                let controlled = Controlled {
+                    options: &Default::default(),
+                    cancellation: control.cancel.sources(),
+                };
+                if controlled.cancellation.is_some() {
+                    assert!(matches!(
+                        store.changes_controlled(0, &controlled),
+                        Err(Error::Cancelled)
+                    ));
+                }
+            }
+            let late = crate::task::Control {
+                deadline: Some(std::time::Instant::now()),
+                ..crate::task::Control::none()
             };
             assert!(matches!(
-                store.commit_deltas(0, &source),
-                Err(Error::Cancelled)
+                store.commit_deltas_with(0, &Default::default(), &late),
+                Err(Error::Timeout)
             ));
-            assert!(matches!(store.changes(0, &source), Err(Error::Cancelled)));
             let expired = ChangesOptions {
                 deadline: Some(std::time::Instant::now()),
                 ..Default::default()

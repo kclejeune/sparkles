@@ -908,7 +908,7 @@ impl Runtime {
             Self::record_lost(circuit, &tally, dirty, from + 1, snap.commit)?;
             return Ok(());
         };
-        while let Some(d) = steps.next() {
+        while let Some(d) = steps.next_with(control) {
             let d = d?;
             let at = d.snapshot.commit;
             match circuit.advance_charged(&d, control)? {

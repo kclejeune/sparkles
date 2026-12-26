@@ -521,10 +521,10 @@ fn a_cancelled_writer_collects_no_changes() {
     let (control, checks) = cancelled_at(usize::MAX);
     let options = sparkles_core::store::ChangesOptions {
         max_commits: 1000,
-        cancellation: control.cancel.sources().cloned(),
         ..Default::default()
     };
-    assert_eq!(s.commit_deltas(0, &options).unwrap().commits.len(), 2);
+    let page = s.commit_deltas_with(0, &options, &control).unwrap();
+    assert_eq!(page.commits.len(), 2);
     let reader = checks.load(Ordering::SeqCst);
     assert!(reader > 0);
 
@@ -556,6 +556,63 @@ fn a_cancelled_writer_collects_no_changes() {
             let asked = checks.load(Ordering::SeqCst);
             assert!(asked <= at + 2, "{what}: {asked} checks after check {at}");
         }
+    }
+}
+
+/// The snapshots that a catch-up reconstructs, before net changes and of each commit of a
+/// run, end with the control's cancellation at every check and with its deadline. Neither
+/// is kept, so the next reader gets the snapshot.
+#[test]
+fn a_cancelled_reconstruction_leaves_the_changes_usable() {
+    let s = Store::in_memory(StoreOptions::default());
+    let _recent = s.subscribe_deltas();
+    for from in [0, 3000, 6000] {
+        insert(&s, from, 3000).unwrap();
+    }
+    let late = Control {
+        deadline: Some(Instant::now()),
+        ..Control::none()
+    };
+    let rows = |snap: &Arc<Snapshot>| {
+        sparkles_core::sparql::query(snap.clone(), ROWS, &QueryOptions::default())
+            .unwrap()
+            .test_application_rows()
+            .len()
+    };
+
+    let set = || DeltaSet::read(&s, 1, &Control::none());
+    let (control, checks) = cancelled_at(usize::MAX);
+    set().old_with(&control).unwrap();
+    let all = checks.load(Ordering::SeqCst);
+    assert!(all >= 6, "6000 changes have only {all} checks");
+    for at in 0..all {
+        let d = set();
+        let stopped = d.old_with(&cancelled_at(at).0);
+        assert!(matches!(stopped, Err(Error::Cancelled)), "net, check {at}");
+        assert!(matches!(d.old_with(&late), Err(Error::Timeout)));
+        assert_eq!(rows(&d.old().unwrap()), 3000);
+    }
+
+    let steps = || DeltaSet::steps(&s, 0, &Control::none()).unwrap();
+    let (control, checks) = cancelled_at(usize::MAX);
+    steps().next_with(&control).unwrap().unwrap();
+    let all = checks.load(Ordering::SeqCst);
+    assert!(all >= 3, "3000 changes have only {all} checks");
+    for at in 0..all {
+        let mut run = steps();
+        let stopped = run.next_with(&cancelled_at(at).0);
+        assert!(
+            matches!(stopped, Some(Err(Error::Cancelled))),
+            "stepped, check {at}"
+        );
+        assert!(matches!(run.next_with(&late), Some(Err(Error::Timeout))));
+        assert_eq!(run.len(), 3, "the commit is still the next one");
+        for commit in 1..=3 {
+            let step = run.next().unwrap().unwrap();
+            assert_eq!(step.snapshot.commit, commit);
+            assert_eq!(rows(&step.snapshot), 3000 * commit as usize);
+        }
+        assert!(run.next().is_none());
     }
 }
 
