@@ -1,0 +1,24 @@
+"""How much of the executable's mapped code requests really touch: clear the referenced bits, run every query + 16-reader load, read Referenced."""
+import subprocess,os,re,glob,http.client,urllib.parse,threading,time,shutil
+os.chdir('w10');shutil.rmtree('hot',ignore_errors=True)
+p=subprocess.Popen(['../bin/base','--result-cache-mb','0','serve','--data','hot','--loc','bench=sparkles.db','--port','4971','--no-access-log'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def x():
+    r=0;f=0;on=False
+    for l in open(f'/proc/{p.pid}/smaps'):
+        if re.match(r'^[0-9a-f]+-',l):on='r-xp' in l and 'bin/base' in l
+        elif on and l.startswith('Rss:'):r+=int(l.split()[1])
+        elif on and l.startswith('Referenced:'):f+=int(l.split()[1])
+    return f'code rss {r/1024:.1f} referenced {f/1024:.1f} MiB'
+def q(c,s):
+    c.request('POST','/bench/sparql',urllib.parse.urlencode({'query':s}),{'Content-Type':'application/x-www-form-urlencoded','Accept':'text/tab-separated-values'});r=c.getresponse();r.read();assert r.status==200
+try:
+    time.sleep(4);print('start',x());open(f'/proc/{p.pid}/clear_refs','w').write('1');print('cleared',x())
+    c=http.client.HTTPConnection('127.0.0.1',4971);Q={f:open(f).read() for f in glob.glob('queries/*.rq') if '/_' not in f}
+    s=Q['queries/star-join.rq'];q(c,s);print('one star',x())
+    for v in Q.values():q(c,v)
+    print('suite',x())
+    def w():
+        c=http.client.HTTPConnection('127.0.0.1',4971)
+        for _ in range(20):q(c,s)
+    T=[threading.Thread(target=w) for _ in range(16)];[t.start() for t in T];[t.join() for t in T];print('load',x())
+finally:p.terminate();p.wait();shutil.rmtree('hot',ignore_errors=True)

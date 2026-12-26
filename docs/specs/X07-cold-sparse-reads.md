@@ -1138,6 +1138,8 @@ unchanged, and the timed requests of both engines are the same queries as before
   resident set, which the kernel can reclaim under memory pressure. An idle server with one
   empty dataset measured 122 MB resident with the mapping and 50 MB without it.
   `--no-code-prefault` turns it off, and it does nothing outside Linux 5.14 or later.
+  This step now only reads the code into the page cache, as
+  [X08](X08-disk-spill-and-server-memory.md#machine-code-in-the-resident-set) describes.
 
 Only `serve` takes either step, so the embedded library and the other commands are
 unaffected. The time to ready stayed at about 75 ms in every variant below.

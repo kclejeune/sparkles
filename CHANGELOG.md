@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Resident memory of the server
+
+- `sparkles serve` reads its machine code into the page cache at start and no longer maps
+  all of it. At 10.5M triples on `atlas`, the peak resident set under 16 readers fell from
+  960 to 875 MiB and the idle one from 284 to 156 MiB. The first request after a start
+  takes about 0.1 ms longer.
+
 ### Write-only backup repositories
 
 - `sparkles repo add --write-only --recipient-file FILE`, or `write_only = true` beside

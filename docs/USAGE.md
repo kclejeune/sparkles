@@ -1144,10 +1144,9 @@ can read data that no query needs.
 
 With or without `--prewarm`, `serve` shortens the first request in two ways. It runs one
 query on an empty in-memory dataset before reporting ready, which clients never see in
-logs or metrics. It also maps the executable's code into memory in the background, which
-adds about 100 MB of shared file pages to the resident set. An idle server with one empty
-dataset measured 122 MB with the mapping and 50 MB without it. The kernel can drop those
-pages under memory pressure. The embedded library takes neither step.
+logs or metrics. It also reads the executable's code into the page cache in the background.
+Only the code that requests run is mapped and counts toward the resident set. The kernel can
+drop the cached pages under memory pressure. The embedded library takes neither step.
 
 #### Query memory pool
 

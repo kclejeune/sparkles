@@ -1622,11 +1622,11 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     }
     let _ = pool.build_global();
     rayon::broadcast(|_| ());
-    // The first request would otherwise fault in the code it runs (see `warm`).
-    // Skip prefaulting on sub-1 GiB containers where shared text pages materially
-    // eat into tight memory limits.
+    // The first request would otherwise read the code it runs from disk (see `warm`).
+    // Skip this below 1 GiB, where the page cache it fills counts against a tight
+    // container limit.
     if server_memory::available_memory().is_none_or(|m| m >= 1 << 30) {
-        warm::spawn_prefault();
+        warm::spawn_code_read_ahead();
     }
     if let Some(h) = &hybrid {
         let placement = cpus::Placement::new(h, cpus::physical_cores(&h.performance));

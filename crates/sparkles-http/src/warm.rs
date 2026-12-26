@@ -4,18 +4,18 @@
 //! A new process has none of its code mapped and none of its one-time state built. On
 //! forge at 10.5M triples, the first `path-plus` after a restart spent about 2.4 ms in the
 //! server, of which parsing, planning, execution and serialization took 0.8 ms. Most of
-//! the rest was page faults on the 100 MB of machine code and the first use of state that
+//! the rest was page faults on the machine code and the first use of state that
 //! is built once, such as compiled regular expressions and the CPU limits read from the
 //! cgroup files. Two steps move that work before readiness:
 //!
-//! * [`spawn_prefault`] maps the executable's code into the process with
-//!   `MADV_POPULATE_READ` on a background thread. The pages come from the page cache, so
-//!   this takes a few milliseconds and adds the code's size to the resident set as shared
-//!   file pages, which the kernel can reclaim. `serve --no-code-prefault` turns it off.
+//! * [`spawn_code_read_ahead`] asks the kernel to read the executable's code into the page
+//!   cache, on a background thread. It does not map the code: a server uses about 11 MiB
+//!   of nearly 200 MiB, and mapping all of it kept the rest in the resident set. Requests
+//!   map the parts they run, which costs a minor fault and no read.
 //! * [`warm_up`] runs one query that reads no data through the query path of the HTTP
 //!   API, on a scratch in-memory dataset that no request can reach. It is not logged or
 //!   counted, and it reads nothing of the served datasets, so their files stay as cold as
-//!   they were. `serve --no-warm-up` turns it off.
+//!   they were. It maps the code that every query runs. `serve --no-warm-up` turns it off.
 //!
 //! Only `serve` runs either step, so the embedded library and the other commands are
 //! unaffected.
@@ -33,38 +33,35 @@ pub const WARM_UP_QUERY: &str = "SELECT (COUNT(*) AS ?c) WHERE { VALUES ?x { 1 }
 /// that it can never be confused with a served one.
 const WARM_UP_DATASET: &str = "$warm-up";
 
-/// Map the code of the running executable into the process on a background thread.
-pub fn spawn_prefault() {
+/// Read the code of the running executable into the page cache on a background thread.
+pub fn spawn_code_read_ahead() {
     let spawned = std::thread::Builder::new()
-        .name("prefault-code".into())
+        .name("read-code".into())
         .spawn(|| {
             let t = Instant::now();
-            match prefault_code() {
+            match read_ahead_code() {
                 Some(bytes) => {
-                    tracing::debug!(target: "sparkles::warm", "mapped {bytes} bytes of code in {:?}", t.elapsed())
+                    tracing::debug!(target: "sparkles::warm", "read ahead {bytes} bytes of code in {:?}", t.elapsed())
                 }
-                None => tracing::debug!(target: "sparkles::warm", "the code was not mapped ahead"),
+                None => tracing::debug!(target: "sparkles::warm", "the code was not read ahead"),
             }
         });
     if let Err(e) = spawned {
-        tracing::debug!(target: "sparkles::warm", "not mapping the code ahead: {e}");
+        tracing::debug!(target: "sparkles::warm", "not reading the code ahead: {e}");
     }
 }
 
-/// Populate the page tables of the executable's code mappings, the ones `/proc/self/maps`
-/// lists as executable with the path of `/proc/self/exe`. Returns the bytes populated, or
-/// `None` where this is not supported: other systems, and Linux before 5.14, which does not
-/// know `MADV_POPULATE_READ`.
+/// Request the pages of the executable's code mappings, the ones `/proc/self/maps` lists
+/// as executable with the path of `/proc/self/exe`. Returns the bytes requested, or `None`
+/// on other systems and when the kernel refuses.
 #[cfg(target_os = "linux")]
-pub fn prefault_code() -> Option<usize> {
+pub fn read_ahead_code() -> Option<usize> {
     let exe = std::fs::read_link("/proc/self/exe").ok()?;
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     let mut bytes = 0;
     for (start, len) in code_ranges(&maps, &exe) {
-        // SAFETY: the range is a mapping of this process, and populating it reads the
-        // file's pages into the page tables without changing any memory
-        if unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_POPULATE_READ) } != 0
-        {
+        // SAFETY: the range is a mapping of this process that stays for its lifetime
+        if !unsafe { read_ahead(start, len) } {
             return (bytes > 0).then_some(bytes);
         }
         bytes += len;
@@ -72,8 +69,33 @@ pub fn prefault_code() -> Option<usize> {
     (bytes > 0).then_some(bytes)
 }
 
+/// Ask the kernel to read the file pages behind `len` mapped bytes at `start`, without
+/// mapping them. Linux drops what a request asks for beyond the device's read-ahead
+/// limit, so the range is requested in windows.
+///
+/// # Safety
+///
+/// The range must be a page-aligned file mapping of this process that no other thread
+/// unmaps during the call.
+#[cfg(target_os = "linux")]
+unsafe fn read_ahead(start: usize, len: usize) -> bool {
+    const WINDOW: usize = 256 << 10;
+    (0..len).step_by(WINDOW).all(|at| {
+        let window = WINDOW.min(len - at);
+        // SAFETY: the window lies in the caller's mapping, and the advice only starts
+        // reads into the page cache, so it changes no memory
+        unsafe {
+            libc::madvise(
+                (start + at) as *mut libc::c_void,
+                window,
+                libc::MADV_WILLNEED,
+            ) == 0
+        }
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
-pub fn prefault_code() -> Option<usize> {
+pub fn read_ahead_code() -> Option<usize> {
     None
 }
 
@@ -181,23 +203,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_test_binary_maps_its_own_code() {
-        // whether this kernel knows MADV_POPULATE_READ, asked of one page of this
-        // function's own code
-        let page = rustix::param::page_size();
-        let here = the_test_binary_maps_its_own_code as fn() as usize & !(page - 1);
-        // SAFETY: the page holds this function's code, and populating it changes no memory
-        let supported = unsafe {
-            libc::madvise(here as *mut libc::c_void, page, libc::MADV_POPULATE_READ) == 0
+    fn the_test_binary_reads_its_own_code_ahead() {
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let code: usize = code_ranges(&maps, &exe).iter().map(|r| r.1).sum();
+        assert!(code > 0);
+        assert_eq!(read_ahead_code(), Some(code));
+    }
+
+    /// Mapping the code ahead kept all of it in the resident set of a server that runs a
+    /// small part of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_ahead_maps_no_page() {
+        use std::os::fd::AsRawFd;
+        // larger than a window, and not a multiple of it
+        let len = (1 << 20) + (64 << 10);
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &vec![7u8; len]).unwrap();
+        // SAFETY: a new private read-only mapping of the whole file, unmapped below
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
         };
-        if !supported {
-            assert_eq!(prefault_code(), None, "a kernel before 5.14 maps nothing");
-            return;
-        }
-        let bytes = prefault_code().expect("a kernel that populates pages maps the code");
-        assert!(bytes > 0);
-        // a second call finds the pages mapped and succeeds again
-        assert_eq!(prefault_code(), Some(bytes));
+        assert_ne!(map, libc::MAP_FAILED);
+        // SAFETY: the mapping above, which only this test knows
+        assert!(unsafe { read_ahead(map as usize, len) });
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let resident = smaps
+            .lines()
+            .skip_while(|l| !l.starts_with(&format!("{:x}-", map as usize)))
+            .find_map(|l| l.strip_prefix("Rss:"))
+            .expect("the mapping is listed");
+        assert_eq!(resident.trim(), "0 kB");
+        // SAFETY: the mapping above, not used again
+        assert_eq!(unsafe { libc::munmap(map, len) }, 0);
     }
 
     #[test]

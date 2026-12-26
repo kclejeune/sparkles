@@ -2168,3 +2168,20 @@ sizing, and pre-v1 simplification S5 (`98d48d9f7`) scaled default cache and pool
 against host memory headroom while keeping explicit operator flags authoritative. Perf
 Recovery #1 (`271186f95`) settled spill frame credit before `ORDER BY` expression
 evaluation and kept vocabulary scratch and term decoding under the live spill frame.
+
+### Machine code in the resident set
+
+On `atlas` at 10.5M, the peak under 16 readers was 960 MiB, of which about 200 MiB was the
+server's own machine code. `serve` mapped all of it at start, a step from when the binary held
+100 MB of code. The query suite and the 16-reader load use about 11 MiB. `serve` now reads the
+code into the page cache without mapping it. In copies of one binary that differ only in that
+request's advice, the peak fell to 875 MiB and the idle resident set from 284 to 156 MiB, with
+no measurable change in throughput or latency. Page-cache use does not change. The first
+request after a start takes about 0.1 ms longer, which item 572 tracks.
+
+The rest of the peak is 292 MiB of cached blocks, about 60 MiB of index and vocabulary pages
+and roughly 350 MiB that queries allocate and free. A star join touches about 13 MiB of fresh
+memory, spread over the response buffer, the sort's input and the index join's tables. The
+purge delay stays at 250 ms. The
+[record](../benchmarks/memory/records/code-read-ahead-atlas-2026-12-26/README.md) holds the runs at 1000, 250, 100 and 50 ms.
+Item 40 keeps the Forge confirmation.

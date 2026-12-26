@@ -1,0 +1,16 @@
+import ctypes,mmap,os
+L=ctypes.CDLL(None,use_errno=True);L.mmap.restype=ctypes.c_void_p;L.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t]+[ctypes.c_int]*3+[ctypes.c_long]
+L.madvise.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int];L.mincore.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_char_p];L.munmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t]
+import time
+N=196<<20;f=os.open('bin/none',os.O_RDONLY)
+def t(name,win):
+    os.posix_fadvise(f,0,0,os.POSIX_FADV_DONTNEED);a=L.mmap(None,N,1,2,f,0x2f0a000)
+    v=ctypes.create_string_buffer(N//4096);L.mincore(a,N,v);b=sum(x&1 for x in v.raw);s=time.time()
+    if win:
+        for o in range(0,N,win):L.madvise(a+o,min(win,N-o),3)
+    e=time.time()-s;time.sleep(2);L.mincore(a,N,v);print(name,'cached before',b*4//1024,'MiB after',sum(x&1 for x in v.raw)*4//1024,'MiB',f'{e*1e3:.1f} ms');s=time.time()
+    if win:
+        for o in range(0,N,win):L.madvise(a+o,min(win,N-o),3)
+        print('  repeat on cached',f'{(time.time()-s)*1e3:.1f} ms')
+    L.munmap(a,N)
+t('single',N);t('256K windows',256<<10)

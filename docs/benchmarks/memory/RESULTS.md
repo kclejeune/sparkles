@@ -109,6 +109,19 @@ cost, while 256 MiB matches 1 GiB speed here because the working set is 378 MiB.
 | 1024 MiB (default) | 724 MiB | 1101 MiB | 851 MiB | 378 MiB | 234 | 1,058 ms |
 | 4096 MiB | 724 MiB | 1121 MiB | 849 MiB | 378 MiB | 231 | **1,056 ms** |
 
+#### Machine code in the resident set
+
+`serve` reads its machine code into the page cache at start and maps only what requests run.
+Mapping all 196 MiB of it raised the peak under 16 readers, as an `atlas` comparison of
+binaries that differ in one byte shows. These figures are separate from the Forge table above.
+
+| 10.5M triples, `atlas`, 16 readers | Code mapped at start | Code read ahead |
+|---|---:|---:|
+| Peak RSS | 960 MiB | **875 MiB** |
+| Idle RSS after start | 284 MiB | **156 MiB** |
+| Throughput (q/s) | 189.5 | 193.0 |
+| First `path-plus` after a start | **1.18 ms** | 1.25 ms |
+
 #### Streaming execution
 
 The [current policy](../../querying/README.md#planning-and-execution) streams reads by
@@ -329,6 +342,7 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 | `merge_pair_conditions` A/B (10.5M) | `atlas` (quiet, 1 Rayon thread) | Merged build (`445a7f11` into `fc7b0bb9`, tree `40c5aaaf`) | [conditional-merge-atlas-445a7f11](records/conditional-merge-atlas-445a7f11/README.md) |
 | Conditional merge automatic admission (10.5M) | `forge` (quiet, CPU 2/4 pinned, binaries built on `wally`) | Release build (`rustc 1.99.1`, `mbx 1.31.0`), 2026-12-01 | [conditional-merge-forge-2026-12-01](records/conditional-merge-forge-2026-12-01/README.md) |
 | DISTINCT set growth and short runs | `forge` (CPU 2/4 pinned, 1 Rayon thread) | Sparkles `2f5906169` vs `26c671fd2`, 8 A,B,B,A rounds | [distinct-hotpath-2026-12-25](records/distinct-hotpath-2026-12-25/README.md) |
+| Machine code in the resident set (10.5M) | `atlas` (shared host, shuffled rounds) | One-byte variants of Sparkles `e50990dc8`, 5 rounds | [code-read-ahead-atlas-2026-12-26](records/code-read-ahead-atlas-2026-12-26/README.md) |
 | Bounded spill probe (4 MiB and 16 MiB) | `forge` (8 threads) | Release-on-finish `8ca35daa` | Inline probe output |
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
 | External sort instruction counts and CPU timings (unbounded and 2 MiB spill) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [atlas-1193-unbounded-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |

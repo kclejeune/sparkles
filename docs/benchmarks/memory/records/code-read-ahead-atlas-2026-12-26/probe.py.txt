@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""probe.py BINARY OUT [--env K=V].. [--args ..] : 16-reader RSS and latency probe.
+Fresh server; each benchmark query once; 2 s idle; HWM reset; 16 keep-alive clients run
+star-join for N requests while /proc status is sampled every 5 ms."""
+import argparse,glob,http.client,json,os,re,shutil,subprocess,sys,threading,time,urllib.parse,statistics as st
+a=argparse.ArgumentParser();a.add_argument('bin');a.add_argument('--env',action='append',default=[]);a.add_argument('--args',default='')
+a.add_argument('--n',type=int,default=640);a.add_argument('--conc',type=int,default=16);a.add_argument('--port',type=int,default=4961)
+a.add_argument('--mix',action='store_true');a.add_argument('--label',default='');a.add_argument('--out');a.add_argument('--db',default='sparkles.db')
+a.add_argument('--suite',type=int,default=0);a.add_argument('--noload',action='store_true');a.add_argument('--smaps',action='store_true')
+o=a.parse_args();W=os.path.dirname(os.path.abspath(__file__))+'/w10';os.chdir(W)
+d=f'srv-{o.port}';shutil.rmtree(d,ignore_errors=True)
+env=dict(os.environ);env.update(e.split('=',1) for e in o.env)
+p=subprocess.Popen([o.bin,'--result-cache-mb','0','serve','--data',d,'--loc',f'bench={W}/{o.db}','--port',str(o.port),'--no-access-log',*o.args.split()],env=env,stdout=open(f'{d}.log','w'),stderr=subprocess.STDOUT)
+def status():
+    t=open(f'/proc/{p.pid}/status').read();return {k:int(re.search(k+r':\s+(\d+)',t)[1])/1024 for k in('VmRSS','VmHWM','RssAnon','RssFile')}
+def conn():return http.client.HTTPConnection('127.0.0.1',o.port,timeout=300)
+def run(c,q):
+    t=time.perf_counter();c.request('POST','/bench/sparql',body=urllib.parse.urlencode({'query':q}),headers={'Accept':'text/tab-separated-values','Content-Type':'application/x-www-form-urlencoded'})
+    r=c.getresponse();b=r.read();assert r.status==200,(r.status,b[:300]);return time.perf_counter()-t,len(b)
+def faults():
+    f=open(f'/proc/{p.pid}/stat').read().rsplit(')',1)[1].split();return int(f[7]),(int(f[11])+int(f[12]))/100
+R={'label':o.label,'load1':os.getloadavg()[0]}
+try:
+    for _ in range(600):
+        try:
+            c=conn();c.request('GET','/$/ready');r=c.getresponse();r.read()
+            if r.status==200:break
+        except OSError:pass
+        assert p.poll() is None;time.sleep(.2)
+    Q={os.path.basename(f)[:-3]:open(f).read() for f in sorted(glob.glob('queries/*.rq')) if '/_' not in f}
+    time.sleep(2);R['idle']=status();c=conn();R['sizes']={}
+    for n,q in Q.items():R['sizes'][n]=run(c,q)[1]
+    R['suite_hwm']=status()['VmHWM'];time.sleep(2);R['after_queries']=status()
+    if o.suite:
+        R['suite_ms']={n:round(st.median(run(c,q)[0] for _ in range(o.suite))*1e3,4) for n,q in Q.items()}
+        time.sleep(2)
+    if not o.noload:
+        open(f'/proc/{p.pid}/clear_refs','w').write('5')
+        jobs=[Q['star-join']]*o.n
+        if o.mix:
+            ks=['star-join','group-avg','optional-count','exists-join','not-exists','minus','star-lookup','values-star','employee-docs','expr-agg-arg','distinct-join','range-topk','subquery-agg','optional-chain']
+            jobs=[Q[ks[i%len(ks)]] for i in range(o.n)]
+        it=iter(jobs);L=threading.Lock();lat=[];stop=False;S=[]
+        def w():
+            c=conn()
+            while True:
+                with L:q=next(it,None)
+                if q is None:return
+                t,_=run(c,q)
+                with L:lat.append(t)
+        def s():
+            while not stop:S.append(status());time.sleep(.005)
+        f0,c0=faults();sm=threading.Thread(target=s);sm.start();t=time.perf_counter()
+        T=[threading.Thread(target=w) for _ in range(o.conc)];[x.start() for x in T]
+        if o.smaps:
+            time.sleep(1);open(f'smaps-{o.label}','w').write(open(f'/proc/{p.pid}/smaps').read())
+        [x.join() for x in T];wall=time.perf_counter()-t;stop=True;sm.join();f1,c1=faults();lat.sort()
+        assert len(lat)==o.n
+        R.update(peak=status()['VmHWM'],peak_anon=max(x['RssAnon'] for x in S),peak_file=max(x['RssFile'] for x in S),mean_rss=st.mean(x['VmRSS'] for x in S),qps=o.n/wall,p50=lat[o.n//2]*1e3,p95=lat[int(o.n*.95)]*1e3,p99=lat[int(o.n*.99)]*1e3,faults=(f1-f0)/o.n,cpu_ms=(c1-c0)*1e3/o.n)
+    c=conn();c.request('GET','/$/stats/bench');R['cache_mib']=json.loads(c.getresponse().read())['cache']['bytes']/2**20
+finally:p.terminate();p.wait();shutil.rmtree(d,ignore_errors=True)
+if o.out:open(o.out,'a').write(json.dumps(R)+'\n')
+R.pop('sizes',0)
+print(json.dumps({k:(round(v,1) if isinstance(v,float) else {a:round(b,1) for a,b in v.items()} if isinstance(v,dict) and k!='suite_ms' else v) for k,v in R.items()}))

@@ -1,0 +1,27 @@
+"""first.py BIN ROUNDS: first-request latency after a start, page cache warm, per prefault mode, interleaved."""
+import subprocess,os,sys,http.client,urllib.parse,time,shutil,statistics as st,re,random,json
+b=os.path.abspath(sys.argv[1]);n=int(sys.argv[2]);os.chdir(os.path.dirname(os.path.abspath(__file__))+'/w10')
+modes=sys.argv[3].split(',');qs=(sys.argv[4].split(',') if len(sys.argv)>4 else ['path-plus','count-all','star-lookup','values-star','star-join']);R={}
+for r in range(n):
+  for q in qs:
+    for m in random.sample(modes,len(modes)):
+      shutil.rmtree('fr',ignore_errors=True)
+      p=subprocess.Popen([os.path.dirname(b)+'/'+m,'--result-cache-mb','0','serve','--data','fr','--loc','bench=sparkles.db','--port','4981','--no-access-log'],env=os.environ,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+      t0=time.perf_counter()
+      while 1:
+        try:
+          c=http.client.HTTPConnection('127.0.0.1',4981);c.request('GET','/$/ready');x=c.getresponse();x.read()
+          if x.status==200:break
+        except OSError:pass
+        time.sleep(.005)
+      ready=time.perf_counter()-t0;time.sleep(.3);s=open(f'queries/{q}.rq').read()
+      def one():
+        t=time.perf_counter();c.request('POST','/bench/sparql',urllib.parse.urlencode({'query':s}),{'Content-Type':'application/x-www-form-urlencoded','Accept':'text/tab-separated-values'});x=c.getresponse();x.read();assert x.status==200;return (time.perf_counter()-t)*1e3
+      a=one();a2=one();rss=int(re.search(r'VmRSS:\s+(\d+)',open(f'/proc/{p.pid}/status').read())[1])/1024
+      p.terminate();p.wait();R.setdefault((q,m),[]).append((a,a2,ready*1e3,rss))
+shutil.rmtree('fr',ignore_errors=True)
+print('query mode first_med first_min second_med ready_med rss')
+for q in qs:
+  for m in modes:
+    v=list(zip(*R[q,m]));print(q,m,f'{st.median(v[0]):.3f} {min(v[0]):.3f} {st.median(v[1]):.3f} {st.median(v[2]):.0f} {st.median(v[3]):.0f}')
+json.dump({f'{q}/{m}':v for (q,m),v in R.items()},open('../first.json','w'))
