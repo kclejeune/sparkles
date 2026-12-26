@@ -111,12 +111,12 @@
   });
 
   function go(change: { tab?: Tab; branch?: string }) {
-    const q = new URLSearchParams(page.url.searchParams);
+    const q = new URLSearchParams(page.url.search);
     if (ds) q.set('ds', ds);
     const set = (k: string, v: string, none: string) => (v === none ? q.delete(k) : q.set(k, v));
     if (change.tab) set('tab', change.tab, 'playground');
     if (change.branch) set('branch', change.branch, MAIN);
-    return goto(`${resolve('/graphql')}?${q}`, { keepFocus: true, noScroll: true });
+    return goto(`${resolve('/graphql')}?${q}`, { reset: false });
   }
 
   let editor: GraphqlEditor | undefined = $state();

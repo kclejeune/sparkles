@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { afterNavigate, goto, replaceState } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
+  import type { ReadonlyURLSearchParams } from '$app/state';
   import { page } from '$app/state';
   import { resolve } from '$app/paths';
+  import { address, replaceAddress } from '$lib/address';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
@@ -267,7 +269,7 @@
   const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
   if (fromUrl || urlParams.has('ds') || urlParams.has('branch')) readScope(urlParams);
 
-  function readScope(params: URLSearchParams) {
+  function readScope(params: ReadonlyURLSearchParams) {
     const urlDs = params.get('ds');
     if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
     app.queryBranch = branchParam(params.get('branch')) ?? '';
@@ -1862,12 +1864,9 @@
 
   /** Remove the fragment from the address without a navigation. */
   function dropFragment() {
-    const url = location.pathname + location.search;
-    try {
-      replaceState(url, page.state);
-    } catch {
-      history.replaceState(history.state, '', url);
-    }
+    const url = address();
+    url.hash = '';
+    replaceAddress(url);
   }
 
   function refuseLink() {
@@ -3058,14 +3057,16 @@
   }
 
   // the slider's state is in the address while the bar is open, so that a link reproduces it
-  // the router takes `replaceState` once the first navigation has finished
+  // the router takes a new address once the first navigation has finished
   let mounted = $state(false);
   // The router reuses this page on Back, Forward and links to other query scopes.
   // Shallow changes from the controls below do not trigger afterNavigate.
   afterNavigate(({ from, to }) => {
     mounted = true;
     if (!to) return;
-    const params = to.url.searchParams;
+    // On Back, `to.url` is the address as the effect below last wrote it, which can already name
+    // the dataset that was opened next. `page.url` is the address the page was opened with.
+    const params = page.url.searchParams;
     const reused = from?.route.id === to.route.id;
     if (reused) {
       readScope(params);
@@ -3079,9 +3080,9 @@
       if (reused && timeOpen) void tick().then(readHistoryLink);
       return;
     }
-    const url = new URL(to.url);
+    const url = new URL(page.url.href);
     url.searchParams.delete('saved');
-    replaceState(url, page.state);
+    replaceAddress(url);
     // Let the scope effect restore the destination tabs before capturing the draft.
     void tick().then(() => openSaved({ name: savedName } as api.StoredQuery));
   });
@@ -3095,7 +3096,8 @@
     const br = branch;
     const name = ds;
     untrack(() => {
-      const url = new URL(location.href);
+      const current = address();
+      const url = new URL(current);
       if (!open || !at || comparing || !temporalInputs(url.searchParams, target))
         clearTemporalInputs(url.searchParams);
       for (const k of ['ds', 'at', 'from', 'against', 'branch']) url.searchParams.delete(k);
@@ -3106,13 +3108,7 @@
         if (comparing && against) url.searchParams.set('against', against);
         if (br) url.searchParams.set('branch', br);
       }
-      const next = url.pathname + url.search + url.hash;
-      if (next === location.pathname + location.search + location.hash) return;
-      try {
-        replaceState(next, page.state);
-      } catch {
-        history.replaceState(history.state, '', next);
-      }
+      if (url.href !== current.href) replaceAddress(url);
     });
   });
 

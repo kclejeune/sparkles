@@ -6,7 +6,8 @@
   // page shows whatever the queries return. The Inbox tab is the review inbox of §8.9.
   import { untrack } from 'svelte';
   import { goto } from '$app/navigation';
-  import { base, resolve } from '$app/paths';
+  import { resolve } from '$app/paths';
+  import { base } from '$lib/base';
   import { page } from '$app/state';
   import * as api from '$lib/api';
   import type { Term } from '$lib/api';
@@ -57,14 +58,13 @@
   let withdrawal = $state.raw<{ ds: string; target: WithdrawalTarget } | null>(null);
 
   function showTab(t: 'overview' | 'inbox') {
-    const q = new URLSearchParams(page.url.searchParams);
+    const q = new URLSearchParams(page.url.search);
     if (t === 'inbox') q.set('tab', 'inbox');
     else q.delete('tab');
     const qs = q.toString();
     return goto(`${resolve('/memory')}${qs ? `?${qs}` : ''}`, {
       // a tab is a step that Back returns to (ROADMAP item 633)
-      keepFocus: true,
-      noScroll: true,
+      reset: false,
     });
   }
   const prefixes = $derived(app.prefixes(ds));

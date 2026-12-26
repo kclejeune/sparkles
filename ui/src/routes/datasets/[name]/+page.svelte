@@ -202,7 +202,7 @@
 
   /** The page's URL with these query parameters changed (null removes one). */
   function withParams(changes: Record<string, string | null>) {
-    const p = new URLSearchParams(page.url.searchParams);
+    const p = new URLSearchParams(page.url.search);
     for (const [k, v] of Object.entries(changes)) {
       if (v == null) p.delete(k);
       else p.set(k, v);
@@ -213,10 +213,7 @@
 
   /** Show another branch. The choice lives in the URL, so a link opens the same branch. */
   function selectBranch(b: string) {
-    goto(withParams({ branch: b === MAIN ? null : b, at: null, task: null }), {
-      keepFocus: true,
-      noScroll: true,
-    });
+    goto(withParams({ branch: b === MAIN ? null : b, at: null, task: null }), { reset: false });
   }
 
   // the open items of the memory review inbox, for a caller who may review them
@@ -234,8 +231,7 @@
   function setTab(t: Tab) {
     goto(withParams({ tab: t === 'overview' ? null : t, at: null, task: null }), {
       // a tab is a step that Back returns to (ROADMAP item 633)
-      keepFocus: true,
-      noScroll: true,
+      reset: false,
     });
   }
   // the command palette (ROADMAP item 631): the tabs and the branches
@@ -329,7 +325,7 @@
     if (!validAt(value)) return;
     const at = normalizeAt(value) ?? '';
     if (at === revision) void loadStats();
-    else void goto(withParams({ at: at || null, task: null }), { keepFocus: true, noScroll: true });
+    else void goto(withParams({ at: at || null, task: null }), { reset: false });
   }
 
   // Only a new target or revision resets the page. Reloading the prefixes must

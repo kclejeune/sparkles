@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
+  import type { ReadonlyURL } from '$app/state';
   import { page } from '$app/state';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
@@ -449,7 +450,7 @@
   // --- the diff graph (docs/specs/U01-time-slider.md, Phase 4) -------------------------
 
   type DiffView = { to: string; from: string; branch: string; group: boolean };
-  const diffOfUrl = (u: URL): DiffView | null => {
+  const diffOfUrl = (u: ReadonlyURL): DiffView | null => {
     const to = u.searchParams.get('diff');
     if (!to) return null;
     return {
@@ -1989,7 +1990,7 @@
       if (exCompare && exFrom) p.set('from', exFrom);
       if (exCompare && exAgainst) p.set('against', exAgainst);
     }
-    goto(`${resolve('/explore')}?${p}`, { replaceState: true, keepFocus: true, noScroll: true });
+    goto(`${resolve('/explore')}?${p}`, { replace: true, reset: false });
   }
 
   function select(id: string | null) {
@@ -2866,7 +2867,7 @@
         <select
           value={overviewBranch ?? 'main'}
           onchange={(event) => {
-            const params = new URLSearchParams(page.url.searchParams);
+            const params = new URLSearchParams(page.url.search);
             const name = event.currentTarget.value;
             if (name === 'main') params.delete('branch');
             else params.set('branch', name);

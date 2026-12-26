@@ -1,3 +1,4 @@
+import type { ReadonlyURL, ReadonlyURLSearchParams } from '$app/state';
 import * as api from './api';
 import { branchParam, onBranch, splitTarget, MAIN } from './branches';
 
@@ -63,7 +64,7 @@ export function temporalBody(s: Selection, at: string) {
 
 // Always share the exact response commit, including for head and moving snapshot names.
 export function temporalLink(
-  url: URL,
+  url: ReadonlyURL,
   target: string,
   s: Selection,
   commit: number,
@@ -109,7 +110,7 @@ const temporalKeys = [
 
 // Use the URL's original scope before a shallow navigation rewrites ds and branch.
 // A slider move changes the recorded coordinate independently of these inputs.
-export function temporalInputs(p: URLSearchParams, target: string | null): string {
+export function temporalInputs(p: ReadonlyURLSearchParams, target: string | null): string {
   if (
     !target ||
     (!p.has('validAt') && !p.has('validBetween')) ||
@@ -129,7 +130,7 @@ export function clearTemporalInputs(p: URLSearchParams) {
   }
 }
 
-export function temporalSelection(p: URLSearchParams): Selection | undefined {
+export function temporalSelection(p: ReadonlyURLSearchParams): Selection | undefined {
   if (!p.has('validAt') && !p.has('validBetween')) return;
   const required = (key: string) => {
     const value = p.get(key);

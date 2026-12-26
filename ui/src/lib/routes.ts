@@ -3,7 +3,7 @@
 // rail, the palette, in-app links and the tests build these addresses here, so moving a
 // page or splitting a merged one changes this module rather than its callers.
 
-import { base } from '$app/paths';
+import { base } from '$lib/base';
 
 export type Params = Record<string, string | null | undefined>;
 

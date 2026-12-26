@@ -2,7 +2,7 @@
   // The answer to a GraphQL request: its status, time and commit, the errors with the place
   // each one names, and the response as JSON, as a table of each list, or as the SPARQL that
   // ran. A mutation shows its commit receipt even when the reads after the commit failed.
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import { fmtInt, fmtMs } from '$lib/format';
   import { cellText, dataTables } from '$lib/graphql';
   import type { Shown } from '$lib/graphql-page.svelte';

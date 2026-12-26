@@ -6,7 +6,7 @@
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import ServerIngestStatus from './ServerIngestStatus.svelte';
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { fmtCount, fmtInt } from '$lib/format';

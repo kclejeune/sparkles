@@ -50,13 +50,12 @@
   const verdict = $derived(board.preview?.gate);
 
   function setParam(key: string, value: string | null) {
-    const q = new URLSearchParams(page.url.searchParams);
+    const q = new URLSearchParams(page.url.search);
     if (value) q.set(key, value);
     else q.delete(key);
     return goto(`${resolve('/datasets/[name]/releases', { name })}?${q}`, {
-      replaceState: true,
-      keepFocus: true,
-      noScroll: true,
+      replace: true,
+      reset: false,
     });
   }
 

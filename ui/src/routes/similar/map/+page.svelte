@@ -170,11 +170,7 @@
       p.set('by', 'leiden');
       leiden.save(p);
     }
-    goto(`${resolve('/similar/map')}?${p}`, {
-      replaceState: true,
-      keepFocus: true,
-      noScroll: true,
-    });
+    goto(`${resolve('/similar/map')}?${p}`, { replace: true, reset: false });
   }
 
   function failure(e: unknown) {

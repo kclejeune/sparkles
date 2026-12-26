@@ -6,7 +6,7 @@
   // review branch and opens its merge page, where the person merges. **Reject selected**
   // retracts them with a message that names the reviewer.
   import { goto } from '$app/navigation';
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { principalName } from '$lib/memory';

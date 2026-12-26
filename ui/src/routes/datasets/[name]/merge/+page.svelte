@@ -89,13 +89,9 @@
   });
 
   function choose(which: 'source' | 'target', value: string) {
-    const q = new URLSearchParams(page.url.searchParams);
+    const q = new URLSearchParams(page.url.search);
     q.set(which, value);
-    goto(`${resolve('/datasets/[name]/merge', { name })}?${q}`, {
-      replaceState: true,
-      keepFocus: true,
-      noScroll: true,
-    });
+    goto(`${resolve('/datasets/[name]/merge', { name })}?${q}`, { replace: true, reset: false });
   }
 
   let readOnly = $state(false);

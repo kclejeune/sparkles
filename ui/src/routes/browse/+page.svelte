@@ -14,7 +14,7 @@
   import { askThread, useAskContext, useAskTarget } from '$lib/ask-thread.svelte';
   import { chipTypeOf } from '$lib/ask-thread';
   import { beforeNavigate, goto } from '$app/navigation';
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import { page } from '$app/state';
   import { onMount, tick, untrack } from 'svelte';
   import { balance } from '$lib/balance';
@@ -859,12 +859,12 @@
   const editorName = $derived(isSkos ? 'Thesaurus' : 'Ontology');
 
   function setEdit(on: boolean) {
-    const u = new URL(page.url);
+    const u = new URL(page.url.href);
     if (on) {
       u.searchParams.set('edit', '1');
       u.searchParams.delete('view');
     } else u.searchParams.delete('edit');
-    void goto(u, { replaceState: true, noScroll: true, keepFocus: true });
+    void goto(u, { replace: true, reset: false });
   }
   /** Whether a form holds a change that is not previewed yet. */
   const unsaved = () =>
@@ -1564,12 +1564,14 @@
             {#snippet actions()}
               {#if !treeKind && !editing}
                 {#if view === 'graph'}
-                  <a class="btn sm" href={hrefOf(iri)} data-sveltekit-noscroll
+                  <a class="btn sm" href={hrefOf(iri)} data-sveltekit-reset="false"
                     ><Icon name="book" size={14} />Page</a
                   >
                 {:else}
-                  <a class="btn sm" href={hrefOf(iri, { view: 'graph' })} data-sveltekit-noscroll
-                    ><Icon name="graph" size={14} />Graph</a
+                  <a
+                    class="btn sm"
+                    href={hrefOf(iri, { view: 'graph' })}
+                    data-sveltekit-reset="false"><Icon name="graph" size={14} />Graph</a
                   >
                 {/if}
               {/if}
@@ -2059,12 +2061,12 @@
                     href={hrefOf(iri)}
                     aria-current={view === 'tree' ? 'true' : undefined}
                     onclick={() => (treeOpen = true)}
-                    data-sveltekit-noscroll>Tree</a
+                    data-sveltekit-reset="false">Tree</a
                   ><a
                     href={hrefOf(iri, { view: 'graph' })}
                     aria-current={view === 'graph' ? 'true' : undefined}
                     onclick={() => (treeOpen = true)}
-                    data-sveltekit-noscroll>Graph</a
+                    data-sveltekit-reset="false">Graph</a
                   >
                 </span>
               {/if}

@@ -126,7 +126,7 @@
         ? `${saved.name} already had this text`
         : `Stored ${saved.name}, version ${saved.version.version}`,
     );
-    if (created) await goto(link({ name: saved.name }), { replaceState: true });
+    if (created) await goto(link({ name: saved.name }), { replace: true });
   }
 
   async function remove() {
@@ -134,7 +134,7 @@
     if (!(await ctrl.remove())) return;
     deleting = false;
     toasts.push('success', `Deleted ${name}`);
-    await goto(link({ name: null }), { replaceState: true });
+    await goto(link({ name: null }), { replace: true });
   }
 
   async function reopen() {
@@ -167,7 +167,7 @@
           onchange={(e) => {
             const select = e.currentTarget;
             const b = select.value === MAIN ? null : select.value;
-            void goto(link({ branch: b, new: isNew ? '1' : null }), { keepFocus: true }).then(
+            void goto(link({ branch: b, new: isNew ? '1' : null }), { reset: false }).then(
               // a refused navigation leaves the old branch selected
               () => (select.value = branch ?? MAIN),
             );

@@ -27,7 +27,7 @@
     if (!cls || !a.focus) return;
     const q = new URLSearchParams({ iri: a.focus });
     if (a.branch && a.branch !== 'main') q.set('branch', a.branch);
-    goto(`${resolve('/datasets/[name]/edit', { name })}?${q}`, { replaceState: true });
+    goto(`${resolve('/datasets/[name]/edit', { name })}?${q}`, { replace: true });
   }
 
   /** Keep the branch the form moved to in the URL, so a reload opens the same one. */
@@ -35,15 +35,11 @@
     const b = branch;
     // a new instance's save moves to the resource with its branch (see `saved`)
     if (cls) return;
-    const q = new URLSearchParams(page.url.searchParams);
+    const q = new URLSearchParams(page.url.search);
     if ((q.get('branch') ?? null) === b) return;
     if (b) q.set('branch', b);
     else q.delete('branch');
-    goto(`${resolve('/datasets/[name]/edit', { name })}?${q}`, {
-      replaceState: true,
-      keepFocus: true,
-      noScroll: true,
-    });
+    goto(`${resolve('/datasets/[name]/edit', { name })}?${q}`, { replace: true, reset: false });
   });
 </script>
 

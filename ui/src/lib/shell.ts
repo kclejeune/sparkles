@@ -1,6 +1,8 @@
 // The app shell's navigation: the pages of the rail and the drawer, in two groups, and
 // how a link carries the open dataset.
 
+import type { ReadonlyURL, ReadonlyURLSearchParams } from '$app/state';
+
 export interface NavLink {
   href: string;
   label: string;
@@ -120,7 +122,7 @@ export function navLink(
   base: string,
   href: string,
   ds: string | null,
-  scope?: URLSearchParams,
+  scope?: ReadonlyURLSearchParams,
 ): string {
   const url = base + href;
   if (!CARRIES_DATASET.has(href) || !ds) return url;
@@ -169,7 +171,7 @@ export function navActive(base: string, href: string, pathname: string, exact = 
  * entity, a graph, a branch). A dataset's own page opens the new dataset's page on the same
  * tab. Any other page stays where it is.
  */
-export function datasetSwitchHref(url: URL, ds: string): string | null {
+export function datasetSwitchHref(url: ReadonlyURL, ds: string): string | null {
   // a dataset's own page names it in the path, and keeps its tab
   const own = /^(.*\/datasets\/)[^/]+$/.exec(url.pathname);
   if (own) {

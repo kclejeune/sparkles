@@ -51,9 +51,9 @@
   onMount(async () => {
     await auth.ensure();
     if (auth.error || !auth.who) return;
-    if (!auth.enabled) await goto(returnTo, { replaceState: true });
+    if (!auth.enabled) await goto(returnTo, { replace: true });
     else if (signedIn(auth.who) && !page.url.searchParams.get('error'))
-      await goto(returnTo, { replaceState: true });
+      await goto(returnTo, { replace: true });
   });
 </script>
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ReadonlyURL } from '$app/state';
   import { untrack } from 'svelte';
   import * as api from '$lib/api';
   import { splitTarget } from '$lib/branches';
@@ -14,7 +15,7 @@
     type Selection,
   } from '$lib/temporal';
 
-  let { target, at, url }: { target: string; at: string; url: URL } = $props();
+  let { target, at, url }: { target: string; at: string; url: ReadonlyURL } = $props();
   // A reused page can receive another link through Back or Forward.
   // Only a change to its projection inputs should reset the editable fields.
   const inputs = $derived(temporalInputs(url.searchParams, target));

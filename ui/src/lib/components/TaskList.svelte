@@ -34,7 +34,7 @@
   const taskId = $derived(page.url.searchParams.get('task'));
   const matches = (t: api.Task) => (!dataset || t.dataset === dataset) && (!filter || filter(t));
   function taskLink(id: string | null) {
-    const url = new URL(page.url);
+    const url = new URL(page.url.href);
     if (id) url.searchParams.set('task', id);
     else url.searchParams.delete('task');
     url.hash = 'tasks';

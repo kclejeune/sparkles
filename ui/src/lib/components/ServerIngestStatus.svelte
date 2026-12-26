@@ -1,7 +1,7 @@
 <script lang="ts">
   // Server-side ingestion status line and admin controls (spec C19 item 77), shared by
   // IngestPanel (dataset page) and IngestSettings (memory page).
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import { toasts } from '$lib/app.svelte';
   import * as askApi from '$lib/ask-api';
   import {

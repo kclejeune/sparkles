@@ -1,4 +1,7 @@
+import { fileURLToPath } from 'node:url';
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import type { ProxyOptions } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { licenses, licensesWorker } from './scripts/licenses.js';
@@ -19,7 +22,25 @@ const proxy: Record<string, ProxyOptions> = {
 
 export default defineConfig({
   // licenses.txt: the license notices of the npm packages in the bundle
-  plugins: [sveltekit(), licenses()],
+  plugins: [
+    sveltekit({
+      preprocess: vitePreprocess(),
+      // The Rust server embeds ui/build and serves it under /ui/ (and redirects / → /ui/).
+      // Dataset endpoints live at the root (/{ds}/sparql), so the UI must stay under a prefix.
+      adapter: adapter({ pages: 'build', assets: 'build', fallback: 'index.html', strict: false }),
+      paths: { base: '/ui', relative: false },
+      // nothing reads `updated`, so an open tab does not poll the server for a new build
+      version: { pollInterval: 0 },
+    }),
+    licenses(),
+  ],
+  // the same aliases are in tsconfig.json
+  resolve: {
+    alias: {
+      $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
+      $components: fileURLToPath(new URL('./src/lib/components', import.meta.url)),
+    },
+  },
   // the workers' packages go into the same notices
   worker: { format: 'es', plugins: () => [licensesWorker()] },
   server: { port: 5173, proxy },

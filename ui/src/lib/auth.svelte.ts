@@ -158,7 +158,7 @@ class AuthStore {
   toLogin() {
     const path = page.url.pathname;
     if (!this.enabled || publicPath(path)) return;
-    void goto(loginHref(path + page.url.search), { replaceState: true });
+    void goto(loginHref(path + page.url.search), { replace: true });
   }
 
   /** After loading: an anonymous caller who can see nothing is sent to sign in. */

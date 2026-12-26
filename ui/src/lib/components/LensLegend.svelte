@@ -6,7 +6,7 @@
    * 390 px it is a strip above the graph that shows the active encodings in one line and
    * opens on a tap.
    */
-  import { base } from '$app/paths';
+  import { base } from '$lib/base';
   import {
     CHANNELS,
     lensSwatch,

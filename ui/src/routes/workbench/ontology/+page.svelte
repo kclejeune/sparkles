@@ -228,7 +228,7 @@
   useAskTarget(() => ({ branch }));
 
   function withParams(over: Record<string, string | null>) {
-    const p = new URLSearchParams(page.url.searchParams);
+    const p = new URLSearchParams(page.url.search);
     if (!p.get('ds') && name) p.set('ds', name);
     for (const [k, v] of Object.entries(over)) {
       if (v == null || v === '') p.delete(k);
@@ -237,7 +237,7 @@
     return routes.ontology(p.get('ds') ?? name, Object.fromEntries(p));
   }
   const nav = (over: Record<string, string | null>, replace = false) =>
-    goto(withParams(over), { replaceState: replace, keepFocus: true, noScroll: true });
+    goto(withParams(over), { replace, reset: false });
 
   $effect(() => {
     if (name && name !== app.current && app.datasets.some((d) => d.name === name))

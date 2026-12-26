@@ -69,14 +69,13 @@
   }
 
   function setTab(t: Tab) {
-    const p = new URLSearchParams(page.url.searchParams);
+    const p = new URLSearchParams(page.url.search);
     if (t === 'backups') p.delete('tab');
     else p.set('tab', t);
     const qs = p.toString();
     return goto(`${resolve('/admin/backups')}${qs ? `?${qs}` : ''}`, {
       // a tab is a step that Back returns to (ROADMAP item 633)
-      keepFocus: true,
-      noScroll: true,
+      reset: false,
     });
   }
 
@@ -84,14 +83,10 @@
   $effect(() => {
     const cur = page.url.searchParams.get('dataset') ?? '';
     if (dataset === cur) return;
-    const p = new URLSearchParams(page.url.searchParams);
+    const p = new URLSearchParams(page.url.search);
     if (dataset) p.set('dataset', dataset);
     else p.delete('dataset');
-    goto(`${resolve('/admin/backups')}?${p}`, {
-      replaceState: true,
-      keepFocus: true,
-      noScroll: true,
-    });
+    goto(`${resolve('/admin/backups')}?${p}`, { replace: true, reset: false });
   });
 
   onMount(() => {

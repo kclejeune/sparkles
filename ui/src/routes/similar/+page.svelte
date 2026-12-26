@@ -431,7 +431,7 @@
     if (metric) p.set('metric', metric);
     if (efValue.ef != null) p.set('ef', String(efValue.ef));
     if (exact) p.set('exact', 'true');
-    goto(`${resolve('/similar')}?${p}`, { replaceState: true, keepFocus: true, noScroll: true });
+    goto(`${resolve('/similar')}?${p}`, { replace: true, reset: false });
   }
 
   async function run(compare = false) {

@@ -55,7 +55,7 @@
     await auth.ensure();
     if (req) name = req.hostname ? `${req.label} on ${req.hostname}` : req.label;
     if (auth.enabled && !interactive(auth.who))
-      await goto(loginHref(page.url.pathname + page.url.search), { replaceState: true });
+      await goto(loginHref(page.url.pathname + page.url.search), { replace: true });
   });
 </script>
 

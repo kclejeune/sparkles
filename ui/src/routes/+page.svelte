@@ -4,6 +4,6 @@
   import { onMount } from 'svelte';
 
   onMount(() => {
-    goto(resolve('/query'), { replaceState: true });
+    goto(resolve('/query'), { replace: true });
   });
 </script>

@@ -2,6 +2,8 @@
 // The UI holds no secrets: it authenticates with the server's HttpOnly session cookie
 // (or a forward-auth proxy), and keeps only the non-secret CSRF token in memory.
 
+import type { ReadonlyURLSearchParams } from '$app/state';
+
 export type Level = 'read' | 'write' | 'admin';
 export type ServerPerm = 'metrics' | 'federate' | 'server-admin';
 export type AuthMethod = 'oidc' | 'token' | 'password' | 'proxy';
@@ -271,7 +273,7 @@ export type CliAuthorize = {
   hostname: string;
 };
 
-export function parseCliAuthorize(p: URLSearchParams): CliAuthorize | null {
+export function parseCliAuthorize(p: ReadonlyURLSearchParams): CliAuthorize | null {
   const port = Number(p.get('port'));
   const state = p.get('state') ?? '';
   const codeChallenge = p.get('code_challenge') ?? '';

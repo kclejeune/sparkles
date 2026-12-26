@@ -64,7 +64,7 @@
     await auth.ensure();
     if (!auth.enabled) return;
     if (!interactive(auth.who)) {
-      await goto(loginHref(page.url.pathname + page.url.search), { replaceState: true });
+      await goto(loginHref(page.url.pathname + page.url.search), { replace: true });
       return;
     }
     if (code) await lookup();

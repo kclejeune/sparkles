@@ -1,9 +1,10 @@
 <script lang="ts">
   import PageActions from '$components/PageActions.svelte';
   import { resolve } from '$app/paths';
-  import { goto, replaceState } from '$app/navigation';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { onMount, untrack } from 'svelte';
+  import { replaceAddress } from '$lib/address';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -51,14 +52,10 @@
     untrack(() => {
       if (demo !== null) openDemo(demo);
       else if (canCreate) createOpen = true;
-      const url = new URL(page.url);
+      const url = new URL(page.url.href);
       url.searchParams.delete('new');
       url.searchParams.delete('demo');
-      try {
-        replaceState(url, page.state);
-      } catch {
-        history.replaceState(history.state, '', url);
-      }
+      replaceAddress(url);
     });
   });
 

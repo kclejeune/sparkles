@@ -275,7 +275,7 @@ depends = ["ui:install", "ui:wasm:refresh"]
 wait_for = ["ui:wasm"]
 dir = "ui"
 run = "pnpm build"
-sources = ["src/**/*", "static/**/*", "scripts/**/*", "svelte.config.js", "vite.config.ts", "package.json", "pnpm-lock.yaml"]
+sources = ["src/**/*", "static/**/*", "scripts/**/*", "tsconfig.json", "vite.config.ts", "package.json", "pnpm-lock.yaml"]
 # not index.html: the server build writes a placeholder one when the UI is missing
 outputs = ["build/_app/version.json"]
 # The output above marks a finished run; the task writes more than it, so the task

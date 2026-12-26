@@ -3,6 +3,7 @@
 // draws. The server keeps the run's result, so the points of a region read it again without
 // another run. Nothing is written to the dataset.
 
+import type { ReadonlyURLSearchParams } from '$app/state';
 import * as api from './api';
 import {
   ALGOS,
@@ -78,7 +79,7 @@ export class CommunityState {
   }
 
   /** Read the settings that `save` wrote to an address. */
-  restore(p: URLSearchParams) {
+  restore(p: ReadonlyURLSearchParams) {
     const r = p.get('relations');
     if (r && isRelations(r)) this.relations = r;
     this.predicates = p.get('predicates') ?? this.predicates;

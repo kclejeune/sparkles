@@ -63,7 +63,7 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      command: `pnpm exec vite dev --host 127.0.0.1 --port ${darkUiPort} --strictPort`,
+      command: `pnpm exec vite dev --bypass-lock --host 127.0.0.1 --port ${darkUiPort} --strictPort`,
       url: `http://127.0.0.1:${darkUiPort}/ui/`,
       env: { SPARKLES_API: `http://127.0.0.1:${darkMockPort}`, VITE_FMT_WASM: 'off' },
       reuseExistingServer: false,
@@ -76,7 +76,7 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      command: `pnpm exec vite dev --host 127.0.0.1 --port ${lightUiPort} --strictPort`,
+      command: `pnpm exec vite dev --bypass-lock --host 127.0.0.1 --port ${lightUiPort} --strictPort`,
       url: `http://127.0.0.1:${lightUiPort}/ui/`,
       env: { SPARKLES_API: `http://127.0.0.1:${lightMockPort}`, VITE_FMT_WASM: 'off' },
       reuseExistingServer: false,
