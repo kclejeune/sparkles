@@ -393,6 +393,46 @@ fn load_with_plans() {
 }
 
 #[test]
+fn bulk_polls_cancel_immediately_and_recheck_shared_disk_pressure_before_handoff() {
+    use crate::Error;
+    use crate::disk::Reservation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let dir = tempfile::tempdir_in(root.path()).unwrap();
+    let path = dir.path();
+    let _disk = crate::disk::fake::install(path, 100);
+    let _sibling = Reservation::new(path, 20, 80).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let opts = WriteOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let poll = store.build_interrupt(&opts, path).unwrap();
+    poll().unwrap();
+    // An external write consumes part of another writer's promise. Even
+    // a load with no floor must see it on its next disk check.
+    std::fs::write(path.join("external"), [0]).unwrap();
+    assert!(matches!(
+        store.check_build_finished(&opts, path),
+        Err(Error::StorageFull(_))
+    ));
+    let other = store.build_interrupt(&opts, path).unwrap();
+    assert!(matches!(other(), Err(Error::StorageFull(_))));
+    for _ in 1..2048 {
+        poll().unwrap();
+    }
+    assert!(matches!(poll(), Err(Error::StorageFull(_))));
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(poll(), Err(Error::Cancelled)));
+    assert!(matches!(
+        store.check_build_finished(&opts, path),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
 fn first_load_refusals_leave_no_quad_or_prefix() {
     let s = store();
     let src = |text: &str| Source::from_bytes(text.as_bytes().to_vec(), RdfFormat::TriG, None);

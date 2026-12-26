@@ -1322,7 +1322,7 @@ impl Store {
         self.failpoint("staged-load-dir-created");
         let dir = staged.path.clone();
         let interrupt = self
-            .build_interrupt(Some(o.clone()), &dir)
+            .build_interrupt(o, &dir)
             .unwrap_or_else(|| Arc::new(|| Ok(())));
         let built = (|| -> Result<IndexMeta> {
             let need = compaction::rebuild_disk_need(
@@ -1368,6 +1368,7 @@ impl Store {
                     &bopts,
                     merge_progress(o),
                 )? {
+                    self.check_build_finished(o, &dir)?;
                     kinds.push(how);
                     return Ok(meta);
                 }
@@ -1376,7 +1377,7 @@ impl Store {
             bopts.first_bnode = stage.end_bnode;
             let builder = Builder::admitted(&dir, bopts, self.bulk_pool())?
                 .with_volume(volume)
-                .with_interrupt(interrupt.clone());
+                .with_interrupt(interrupt);
             #[cfg(test)]
             let _ = LAST_STAGED_BUDGET_FOR_TEST.try_with(|c| {
                 c.set(Some((
@@ -1388,7 +1389,7 @@ impl Store {
             write_snapshot(&builder, &view, None, |_| Ok(true), &[])?;
             builder.add_prefixes(self.prefixes());
             let meta = builder.finish()?;
-            interrupt()?;
+            self.check_build_finished(o, &dir)?;
             Ok(meta)
         })();
         match built {

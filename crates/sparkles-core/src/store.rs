@@ -10183,15 +10183,18 @@ impl Store {
         None
     }
 
-    /// What stops a rebuild into `dir` early: the write's cancellation and deadline, and
-    /// the free disk space the store keeps.
+    /// A generation holds a volume reservation throughout its build. Check
+    /// cancellation and deadlines at every interrupt, but sample external
+    /// disk pressure only on the first and every 2,048th subsequent poll
+    /// (65,536 rows at the encoder's cadence). Growing the reservation still
+    /// checks the ledger immediately, as does the final check before handoff.
     fn build_interrupt(
         &self,
-        o: Option<crate::guard::WriteOptions>,
+        o: &crate::guard::WriteOptions,
         dir: &Path,
     ) -> Option<crate::builder::InterruptFn> {
-        let o =
-            o.filter(|o| o.cancel.is_some() || o.cancellation.is_some() || o.deadline.is_some());
+        let o = (o.cancel.is_some() || o.cancellation.is_some() || o.deadline.is_some())
+            .then(|| o.clone());
         let reserve = self
             .root
             .as_ref()
@@ -10199,16 +10202,28 @@ impl Store {
         if o.is_none() && reserve.is_none() {
             return None;
         }
+        let polls = AtomicUsize::new(0);
         let dir = dir.to_path_buf();
         Some(Arc::new(move || {
             if let Some(o) = &o {
                 o.check()?;
             }
-            match reserve {
-                Some(r) => crate::disk::Reservation::new(&dir, r, 0).map(drop),
-                None => Ok(()),
+            if let Some(floor) = reserve
+                && polls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2048)
+            {
+                drop(crate::disk::Reservation::new(&dir, floor, 0)?);
             }
+            Ok(())
         }))
+    }
+
+    fn check_build_finished(&self, o: &crate::guard::WriteOptions, dir: &Path) -> Result<()> {
+        o.check()?;
+        if self.root.is_some() {
+            let floor = self.opts.min_free_disk_bytes.unwrap_or(0);
+            drop(crate::disk::Reservation::new(dir, floor, 0)?);
+        }
+        Ok(())
     }
 
     fn reserve_disk(&self, need: u64) -> Result<Option<crate::disk::Reservation>> {
@@ -12743,7 +12758,7 @@ impl Store {
             estimate(rows),
         )
         .map_err(SparqlLoadError::Store)?;
-        let interrupt = self.build_interrupt(Some(o.clone()), &dir);
+        let interrupt = self.build_interrupt(o, &dir);
         let mut sourced: Option<Vec<QuadKey>> = None;
         let mut retained_extra: Vec<[Id; 4]> = Vec::new();
         let mut retained_runs: Vec<SortedQuadRuns> = Vec::new();
@@ -12876,10 +12891,9 @@ impl Store {
                 builder.finish()
             }
             .map_err(SparqlLoadError::Store)?;
-            // a write stopped while it was built publishes nothing
-            if let Some(i) = &interrupt {
-                i().map_err(SparqlLoadError::Store)?;
-            }
+            // A write stopped while it was built publishes nothing.
+            self.check_build_finished(o, &dir)
+                .map_err(SparqlLoadError::Store)?;
             Ok(meta)
         })();
         match built {
