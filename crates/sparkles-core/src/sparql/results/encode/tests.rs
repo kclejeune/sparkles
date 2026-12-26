@@ -1248,6 +1248,29 @@ fn xml_escapes_text_and_keeps_bound_whitespace() {
     assert_eq!(got, want);
 }
 
+/// White space that a reader would change is a character reference: a carriage return
+/// anywhere, and a tab or a line feed in an attribute value.
+#[test]
+fn xml_keeps_carriage_returns_and_attribute_whitespace() {
+    let datatype = NamedNode::new_unchecked("http://e/\t\n\r d");
+    let rows = [
+        vec![simple("a\r\nb\rc\td\ne")],
+        vec![Some(NamedNode::new_unchecked("http://e/\r\t").into())],
+        vec![lit("1\r2", datatype)],
+    ];
+    let got = xml(&["v\t\r\nw"], &rows);
+    let tag = "<binding name=\"v&#9;&#13;&#10;w\">";
+    let want = format!(
+        "<?xml version=\"1.0\"?><sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\
+         <head><variable name=\"v&#9;&#13;&#10;w\"/></head><results>\
+         <result>{tag}<literal>a&#13;\nb&#13;c\td\ne</literal></binding></result>\
+         <result>{tag}<uri>http://e/&#13;\t</uri></binding></result>\
+         <result>{tag}<literal datatype=\"http://e/&#9;&#10;&#13; d\">1&#13;2</literal></binding></result>\
+         </results></sparql>"
+    );
+    assert_eq!(got, want);
+}
+
 /// Literals with languages, directions and datatypes in sparesults' attribute order,
 /// xsd:string without its datatype, blank nodes, triple terms, Unicode names, unbound cells
 /// and answers without variables or rows.

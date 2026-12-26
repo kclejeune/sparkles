@@ -424,6 +424,8 @@
   value is read as a space, `\r\n` and `\r` in text are read as `\n`, and text after a
   comment, a processing instruction or a CDATA section belongs to the literal. Such text was
   refused or lost its white space.
+- SPARQL Query Results XML writes a carriage return inside a value, and a tab or a line feed
+  inside an attribute, as a character reference. An XML reader changed them before.
 - RDF/XML and TriX documents may have at most 1,024 namespace declarations in scope at once.
 - Text indexes keep their stems. The language analyzers use the same Snowball stemmers as
   before, although Tantivy 0.27 moved to others, so no index needs a rebuild.

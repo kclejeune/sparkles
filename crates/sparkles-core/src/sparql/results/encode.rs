@@ -1231,9 +1231,9 @@ fn is_turtle_double(value: &str) -> bool {
 
 /// SPARQL Query Results XML, as sparesults writes it with SPARQL 1.2 terms through
 /// quick-xml: no whitespace between elements, attributes in double quotes, text and
-/// attribute values with `<`, `>`, `&`, `'` and `"` escaped, a literal's leading and
-/// trailing tabs, line feeds, carriage returns and spaces as character references, and the
-/// ITS namespace and version on each literal with a direction.
+/// attribute values with `<`, `>`, `&`, `'` and `"` escaped, carriage returns and an
+/// attribute's tabs and line feeds as character references, a literal's leading and
+/// trailing tabs, line feeds and spaces as character references too, and the ITS namespace and version on each literal with a direction.
 pub(super) struct Xml<'a> {
     /// each variable's opening binding tag, `<binding name="name">`, escaped once, so that
     /// a cell copies its tag with one lookup
@@ -1330,7 +1330,7 @@ impl<'a> Xml<'a> {
         out.put(b"<?xml version=\"1.0\"?><sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head>")?;
         for v in variables {
             out.put(b"<variable name=\"")?;
-            xml_text(out, v)?;
+            xml_attribute(out, v)?;
             out.put(b"\"/>")?;
         }
         out.put(b"</head><results>")?;
@@ -1458,7 +1458,7 @@ fn xml_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
             out.write_all(b"<literal")?;
             if let Some(language) = literal.language() {
                 out.write_all(b" xml:lang=\"")?;
-                xml_text(out, language)?;
+                xml_attribute(out, language)?;
                 out.write_all(b"\"")?;
                 if let Some(direction) = literal.direction() {
                     out.write_all(match direction {
@@ -1471,7 +1471,7 @@ fn xml_term(out: &mut impl Write, term: TermRef<'_>) -> Result<()> {
                 }
             } else if literal.datatype() != xsd::STRING {
                 out.write_all(b" datatype=\"")?;
-                xml_text(out, literal.datatype().as_str())?;
+                xml_attribute(out, literal.datatype().as_str())?;
                 out.write_all(b"\"")?;
             }
             out.write_all(b">")?;
@@ -1524,7 +1524,8 @@ impl Write for SizeLimit {
     }
 }
 
-/// The escape quick-xml writes for `b` in text and attribute values.
+/// The escape quick-xml writes for `b` in text. A reader takes a carriage return as it
+/// stands for a line feed, so it is a character reference.
 #[inline]
 fn xml_escape(b: u8) -> Option<&'static [u8]> {
     Some(match b {
@@ -1533,17 +1534,44 @@ fn xml_escape(b: u8) -> Option<&'static [u8]> {
         b'&' => b"&amp;",
         b'\'' => b"&apos;",
         b'"' => b"&quot;",
+        b'\r' => b"&#13;",
         _ => return None,
     })
 }
 
-/// Text or an attribute value, escaped, the runs between escapes copied whole. Only ASCII
-/// bytes are escaped, so a run never splits a character.
+/// The escape quick-xml writes for `b` in an attribute value, where a reader takes a tab
+/// or a line feed as it stands for a space.
+#[inline]
+fn xml_attribute_escape(b: u8) -> Option<&'static [u8]> {
+    match b {
+        b'\t' => Some(b"&#9;"),
+        b'\n' => Some(b"&#10;"),
+        _ => xml_escape(b),
+    }
+}
+
+/// Text, escaped.
 fn xml_text(out: &mut impl Write, s: &str) -> Result<()> {
+    xml_runs(out, s, xml_escape)
+}
+
+/// An attribute value, escaped.
+fn xml_attribute(out: &mut impl Write, s: &str) -> Result<()> {
+    xml_runs(out, s, xml_attribute_escape)
+}
+
+/// `s` with the escapes of `escape`, the runs between them copied whole. Only ASCII bytes
+/// are escaped, so a run never splits a character.
+#[inline]
+fn xml_runs(
+    out: &mut impl Write,
+    s: &str,
+    escape: impl Fn(u8) -> Option<&'static [u8]>,
+) -> Result<()> {
     let bytes = s.as_bytes();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        if let Some(escaped) = xml_escape(b) {
+        if let Some(escaped) = escape(b) {
             out.write_all(&bytes[start..i])?;
             out.write_all(escaped)?;
             start = i + 1;
@@ -1592,14 +1620,14 @@ fn xml_literal_value(out: &mut impl Write, s: &str) -> Result<()> {
 /// The length of `s` escaped by [`xml_escaped`].
 fn xml_escaped_len(s: &str) -> usize {
     s.bytes()
-        .map(|b| xml_escape(b).map_or(1, <[u8]>::len))
+        .map(|b| xml_attribute_escape(b).map_or(1, <[u8]>::len))
         .sum()
 }
 
-/// [`xml_text`] into a vector, for the binding tags escaped once per answer.
+/// [`xml_attribute`] into a vector, for the binding tags escaped once per answer.
 fn xml_escaped(to: &mut Vec<u8>, s: &str) {
     for &b in s.as_bytes() {
-        match xml_escape(b) {
+        match xml_attribute_escape(b) {
             Some(escaped) => to.extend_from_slice(escaped),
             None => to.push(b),
         }
