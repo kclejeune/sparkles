@@ -2,7 +2,7 @@
 //! that starts again, for roadmap item 753.
 //!
 //! ```text
-//! incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] INPUT
+//! incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] [--batch N] [--no-coverage] [--kept-only] [--dump-edits DIR] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax. The classifier runs once over the file, the cold
@@ -11,7 +11,11 @@
 //! axiom back and classifies again. A classifier that starts again over the same
 //! axioms gives the time of a full run after each removal, and with `--check` its
 //! taxonomy and its incomplete classes must equal the kept classifier's after every
-//! run. The output is one JSON
+//! run. With `--batch N` each edit removes N such axioms at once and returns them
+//! together, `--no-coverage` leaves the coverage pass out, and `--kept-only` leaves the
+//! fresh classifiers out, and with them their checks. `--dump-edits DIR` writes the
+//! axioms of each edit to `DIR/edit-N.ofn`, for another reasoner to make the same edits.
+//! The output is one JSON
 //! line: the cold run, the medians and the extremes of the kept and the full runs, how
 //! many kept runs kept contexts, the contexts they cleared, the median time of the
 //! index with the normalization, of the saturation and of the taxonomy in the kept and
@@ -95,14 +99,25 @@ fn main() {
     let mut eager = false;
     let mut check = false;
     let mut abox = false;
+    let mut batch = 1usize;
+    let mut coverage = true;
+    let mut kept_only = false;
+    let mut dump: Option<std::path::PathBuf> = None;
     let mut input = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--dump-edits" {
+            dump = Some(args.next().expect("--dump-edits DIR").into());
+            continue;
+        }
         let mut number = || args.next().and_then(|s| s.parse::<u64>().ok());
         match a.as_str() {
             "--threads" => threads = number().expect("--threads N") as usize,
             "--edits" => edits = number().expect("--edits N") as usize,
             "--seed" => seed = number().expect("--seed N") | 1,
+            "--batch" => batch = (number().expect("--batch N") as usize).max(1),
+            "--kept-only" => kept_only = true,
+            "--no-coverage" => coverage = false,
             "--el-only" => el_only = true,
             "--eager" => eager = true,
             "--check" => check = true,
@@ -118,14 +133,15 @@ fn main() {
         }
     }
     let input = input.expect(
-        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] [--] INPUT",
+        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] [--batch N] [--no-coverage] [--kept-only] [--dump-edits DIR] [--] INPUT",
     );
     let text = std::fs::read_to_string(&input).expect("the input file");
     let doc = ofn_read::parse(&text).expect("functional-style syntax");
-    let mut held: Vec<Axiom> = doc.axioms;
+    let held: Vec<Axiom> = doc.axioms;
     let limits = Limits {
         threads,
         el_only,
+        coverage,
         expansion: if eager {
             sparkles_owl::classify::Expansion::Eager
         } else {
@@ -191,14 +207,26 @@ fn main() {
     // the shape of each removed axiom with the coverage pass of its removal and return
     let mut edit_shapes: Vec<String> = Vec::new();
     let contexts = cold.stats.contexts;
-    for _ in 0..edits {
+    for edit in 0..edits {
         if candidates.is_empty() {
             break;
         }
-        let at = candidates[next() as usize % candidates.len()];
-        let axiom = held[at].clone();
+        let mut at = std::collections::BTreeSet::new();
+        while at.len() < batch.min(candidates.len()) {
+            at.insert(candidates[next() as usize % candidates.len()]);
+        }
+        let edited: Vec<Axiom> = at.iter().map(|&i| held[i].clone()).collect();
+        let axiom = &edited[0];
+        if let Some(dir) = &dump {
+            let text = sparkles_owl::ofn::document(
+                &sparkles_owl::ofn::Renderer::default(),
+                &sparkles_owl::model::Header::default(),
+                &edited,
+            );
+            std::fs::write(dir.join(format!("edit-{edit}.ofn")), text).expect("the edit's file");
+        }
         // the removal
-        kept.remove([&axiom]);
+        kept.remove(&edited);
         reset_peak();
         let before = resident().0;
         let t = Instant::now();
@@ -217,31 +245,33 @@ fn main() {
         }
         memory = memory.max(out.stats.memory);
         peak = peak.max(out.stats.peak_memory);
-        let rest: Vec<Axiom> = held
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != at)
-            .map(|(_, a)| a.clone())
-            .collect();
-        let mut fresh = Classifier::of(&rest);
-        let t = Instant::now();
-        let want = fresh.classify(&limits).expect("the full run");
-        full.push(ms(t.elapsed()));
-        steps(&mut full_steps, &want.stats);
-        if check {
-            assert!(
-                out.taxonomy == want.taxonomy,
-                "the taxonomies differ after a removal"
-            );
-            assert!(
-                out.complete == want.complete && out.incomplete == want.incomplete,
-                "the incomplete classes differ after a removal"
-            );
-            assert!(kept.excluded() == fresh.excluded());
+        if !kept_only {
+            let rest: Vec<Axiom> = held
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !at.contains(i))
+                .map(|(_, a)| a.clone())
+                .collect();
+            let mut fresh = Classifier::of(&rest);
+            let t = Instant::now();
+            let want = fresh.classify(&limits).expect("the full run");
+            full.push(ms(t.elapsed()));
+            steps(&mut full_steps, &want.stats);
+            if check {
+                assert!(
+                    out.taxonomy == want.taxonomy,
+                    "the taxonomies differ after a removal"
+                );
+                assert!(
+                    out.complete == want.complete && out.incomplete == want.incomplete,
+                    "the incomplete classes differ after a removal"
+                );
+                assert!(kept.excluded() == fresh.excluded());
+            }
+            drop(fresh);
         }
-        drop(fresh);
         // the return
-        kept.add([&axiom]);
+        kept.add(&edited);
         let t = Instant::now();
         let out = kept.classify(&limits).expect("the run after a return");
         returns.push(ms(t.elapsed()));
@@ -270,7 +300,6 @@ fn main() {
                 "the incomplete classes differ after a return"
             );
         }
-        held[at] = axiom;
     }
     let (rm, rlo, rhi) = spread(removals);
     let (am, alo, ahi) = spread(returns);
@@ -290,7 +319,7 @@ fn main() {
     let first = first_edit_ms.unwrap_or(0.0);
     let shapes = edit_shapes.join(",");
     println!(
-        "{{\"file\":\"{}\",\"threads\":{threads},\"eager\":{eager},\"tier\":\"{:?}\",\
+        "{{\"file\":\"{}\",\"threads\":{threads},\"batch\":{batch},\"coverage\":{coverage},\"eager\":{eager},\"tier\":\"{:?}\",\
          \"axioms\":{},\"classes\":{},\"contexts\":{contexts},\"cold_ms\":{cold_ms:.2},\
          \"runs\":{runs},\"incremental\":{incremental},\
          \"removal_ms\":[{rm:.3},{rlo:.3},{rhi:.3}],\"return_ms\":[{am:.3},{alo:.3},{ahi:.3}],\
