@@ -1102,13 +1102,26 @@ async fn post_review(
                 new = status.as_str(),
             )
         };
-        // a direct write takes neither lock, so the owner is checked again under the
-        // writer lock, on the state the review is written to
+        // a direct write takes neither lock, so the owner and the report are checked again
+        // under the writer lock, on the state the review is written to. An edit inserts what
+        // it read, and would bring back a report that was dropped since.
         let owned = s.clone();
-        let owner_check = sparkles::guard::Precondition::new(move |head| {
-            match configurations::graph_conflict(head, &owned) {
-                Some(why) => Err(sparkles::Error::PreconditionFailed(why)),
-                None => Ok(()),
+        let (community_term, report_term) = (format!("<{community}>"), rep.to_string());
+        let still_there = sparkles::guard::Precondition::new(move |head| {
+            if let Some(why) = configurations::graph_conflict(head, &owned) {
+                return Err(sparkles::Error::PreconditionFailed(why));
+            }
+            let records = configurations::report_records(head, &owned.reports_graph)?;
+            let linked = records
+                .iter()
+                .any(|[s, p, o]| *s == community_term && p == "report" && *o == report_term);
+            let held = records
+                .iter()
+                .any(|[s, p, _]| *s == report_term && p == "status");
+            if linked && held {
+                Ok(())
+            } else {
+                Err(sparkles::Error::PreconditionFailed("no such report".into()))
             }
         });
         #[cfg(test)]
@@ -1117,7 +1130,7 @@ async fn post_review(
             write: sparkles::guard::WriteOptions {
                 message: Some("GraphRAG review".into()),
                 author: author.clone(),
-                precondition: Some(owner_check),
+                precondition: Some(still_there),
                 ..Default::default()
             },
             ..ds.dataset.query_options()

@@ -681,6 +681,60 @@ pub fn selected_at(st: &AppState, ds: &Dataset, snap: &Snapshot) -> GraphragSett
     document_at(st, ds, snap).select(None).unwrap_or_default()
 }
 
+/// The graph `named`, or the default configuration's without one, when its reports in `snap`
+/// may be shown to whoever the guard proves the graph for. `None` when the settings cannot be
+/// used, when the graph's configuration does not own all of it, and when a graph that no
+/// configuration names holds the reports of several. A graph that the settings no longer name
+/// stays readable while it has one owner.
+pub fn reports_graph_at(
+    st: &AppState,
+    ds: &Dataset,
+    snap: &Snapshot,
+    named: Option<&str>,
+) -> Option<String> {
+    let doc = document_at(st, ds, snap);
+    if doc.invalid().is_some() {
+        return None;
+    }
+    let configured = match named {
+        None => doc.select(None),
+        Some(g) => doc.all().into_iter().find(|s| s.reports_graph == g),
+    };
+    if let Some(s) = configured {
+        return s
+            .identity
+            .graph_conflict
+            .is_none()
+            .then_some(s.reports_graph);
+    }
+    let graph = named?;
+    let one_owner = match snap.lookup_iri(graph) {
+        None => true,
+        Some(g) => owners_of(snap).is_ok_and(|o| o.get(&g).is_none_or(|o| o.len() == 1)),
+    };
+    one_owner.then(|| graph.to_string())
+}
+
+/// The statements by which a reports graph holds its hierarchy: the level and the current
+/// report of each community and the status of each report, as subject, member name of the
+/// `gr:` vocabulary and object. A write that was planned from one state compares them with
+/// the state it is about to change.
+pub fn report_records(snap: &Snapshot, graph: &str) -> sparkles::Result<BTreeSet<[String; 3]>> {
+    let mut out = BTreeSet::new();
+    let Some(graph) = snap.lookup_iri(graph) else {
+        return Ok(out);
+    };
+    let text = |id: Id| snap.term(id).map(|t| t.to_string()).unwrap_or_default();
+    for p in ["level", "report", "status"] {
+        for [s, _, o, g] in with_predicate(snap, &gr(p))? {
+            if g == graph {
+                out.insert([text(s), p.to_string(), text(o)]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// [`selected`] for a reader that holds no snapshot, such as one of an evidence view.
 /// `rows` answers a query of one variable over everything that reader's state holds.
 pub fn selected_from(

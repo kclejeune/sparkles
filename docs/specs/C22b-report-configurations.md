@@ -271,8 +271,16 @@ The owner of a reports graph is checked in the same snapshot that the reports ar
 from. This holds for the routes, the review inbox, the Explore overview, Ask,
 `community_reports`, `recall` and the memory brief, and a reader of an evidence view asks
 that view. A review holds the write lock of the settings and checks the owner once more
-under the writer lock of the store, on the state that it is written to. A direct write that
-mixes the graph right before it therefore refuses the review.
+under the writer lock of the store, on the state that it is written to. It also looks for
+the report and its link from the community there. A direct write that mixes the graph or
+drops the report right before it therefore refuses the review. Each commit of a build
+checks the owner under the same lock, and compares the levels, report links and statuses of
+the graph with those of its last check.
+
+The Explore overview applies the same rules to a graph that a request names and to the
+graph in a group id, before it looks for a cached answer. Unusable settings withhold every
+graph. A graph that no configuration names stays readable while it holds the reports of one
+configuration, so that a group of an earlier answer still opens after the settings moved.
 
 A refresh writes a report again when the language of its text is not the configured one,
 because no fact shows that change. The levels, the resolution and the smallest community
@@ -338,8 +346,9 @@ settings, an empty named form and settings stored without a request.
 Others cover a change of language, both orders of a migration and a build, a reassignment
 during the commit of a first build, settings that change right before an automatic refresh
 is admitted or while its task is listed, direct writes between the check of an owner and
-the read or review of its reports, and a command with `--config` against a server that
-ignores it.
+the read, review or build of its reports, reviews of reports that are dropped meanwhile,
+requests of the overview for unavailable graphs, and a command with `--config` against a
+server that ignores it.
 A6 and A7 rest on the guard of C22, whose tests run per reports graph. A8 is covered as
 the refusal of unknown versions and the single settings replacement, without a
 crash-injection test. The part of A9 about restores waits for the backup work above.

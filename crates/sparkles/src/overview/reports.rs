@@ -60,6 +60,12 @@ pub(super) fn is_reports_id(id: &str) -> bool {
     id.starts_with(ID_PREFIX)
 }
 
+/// The reports graph and the start level that a group id names.
+pub(super) fn graph_of(id: &str) -> Result<(String, u32)> {
+    let set = Set::decode(id).map_err(Error::invalid)?;
+    Ok((set.graph, set.level))
+}
+
 /// Refuse a graph that cannot be a reports graph: one outside the guarded namespace, the
 /// namespace itself, or the graph of footprints.
 pub(super) fn check_graph(g: &str) -> std::result::Result<(), String> {

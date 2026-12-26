@@ -1870,8 +1870,11 @@ The grouping reads the reports graph only when the caller's view proves it by th
 coverage rule of the [GraphRAG routes](#graphrag), checked against the state that the
 request reads. A caller without coverage gets `available: false`, `unavailable: "access"`
 and a `reason`, with no groups, no counts and nothing that tells whether reports exist. A
-caller with coverage gets `unavailable: "none"` when the graph holds no communities. The
-grouping reads main, where reports are built, so `?branch=` naming another branch is a
+caller with coverage gets `unavailable: "none"` when the graph holds no communities. A
+graph whose reports are unavailable under the
+[report configurations](#report-configurations) answers in the same way and is not named
+in the answer. This holds for a request that names the graph in `graph` or in a group id.
+The grouping reads main, where reports are built, so `?branch=` naming another branch is a
 `400`, and `at` reads the reports as they were at that point of main.
 
 ### Facets
@@ -19373,7 +19376,9 @@ restored file does the same, the entry reads as disabled, its reports are unavai
 `build` and `refresh` answer the same `409`. The status names the owner to a dataset admin.
 `DROP GRAPH` by a writer without graph or triple restrictions discards the reports and
 frees the graph. A request reads reports from the state in which it checked their owner,
-and a review is refused when a direct write mixed the graph before the review is written.
+and a review is refused when a direct write mixed the graph or removed the report before
+the review is written. A build likewise fails when a direct write changed the hierarchy or
+the reports in its graph since the build's last check of them.
 
 Settings that cannot be read, and named configurations that do not validate, make all
 reports of the dataset unavailable. An empty `configurations` object is such a named form.

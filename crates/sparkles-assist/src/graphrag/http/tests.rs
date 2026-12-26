@@ -1479,8 +1479,9 @@ async fn an_automatic_refresh_is_admitted_under_automatic_settings_only() {
 }
 
 /// Two built configurations: `external` by default with its own graph, and `old` with the
-/// identity and the graph of the single form.
-async fn two_histories() -> (super::super::build::tests::Fixture, String) {
+/// identity and the graph of the single form. Returns the update that mixes the two
+/// histories in the graph of `external`, and the settings.
+async fn two_histories() -> (super::super::build::tests::Fixture, String, Value) {
     const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
     let f = fixture(4);
     f.allow_rows().await;
@@ -1491,11 +1492,11 @@ async fn two_histories() -> (super::super::build::tests::Fixture, String) {
     v["configurations"]["old"]["reportsGraph"] = json!(REPORTS);
     v["configurations"]["old"]["id"] =
         json!(crate::graphrag::configurations::default_id().to_string());
-    let (s, b) = put(&f.app, v).await;
+    let (s, b) = put(&f.app, v.clone()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     build(&f.app, "").await;
     let mix = format!("ADD <{REPORTS}> TO <{EXTERNAL}>");
-    (f, mix)
+    (f, mix, v)
 }
 
 /// Run `text` as a direct write at `point` of the next request about the dataset.
@@ -1515,7 +1516,7 @@ fn write_at(ds: &std::sync::Arc<crate::state::Dataset>, point: super::ReadPoint,
 async fn a_request_reads_the_state_whose_owner_it_checked() {
     use super::ReadPoint;
     const KEPT: &str = "urn:x-sparkles:graphrag:kept";
-    let (f, mix) = two_histories().await;
+    let (f, mix, _) = two_histories().await;
     let ds = f.st.datasets().get("org").cloned().unwrap();
     let write = |text: &str| {
         sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
@@ -1567,7 +1568,7 @@ async fn a_request_reads_the_state_whose_owner_it_checked() {
 async fn a_review_is_written_only_to_the_reports_of_its_configuration() {
     use super::ReadPoint;
     const KEPT: &str = "urn:x-sparkles:graphrag:kept";
-    let (f, mix) = two_histories().await;
+    let (f, mix, _) = two_histories().await;
     let ds = f.st.datasets().get("org").cloned().unwrap();
     let write = |text: &str| {
         sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
@@ -1592,13 +1593,208 @@ async fn a_review_is_written_only_to_the_reports_of_its_configuration() {
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
+/// A direct write that drops the reports right before a review of one is written leaves
+/// nothing of them: neither a status nor the copy that an edit makes comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_does_not_bring_back_dropped_reports() {
+    use super::ReadPoint;
+    const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    let (f, _, _) = two_histories().await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let write = |text: &str| {
+        sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+    };
+    write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    let first = communities(&f.app, "").await["communities"][0].clone();
+    let rep = first["report"]["iri"].as_str().unwrap().to_string();
+    let community = first["iri"].as_str().unwrap().to_string();
+    let link = format!(
+        "DELETE DATA {{ GRAPH <{EXTERNAL}> {{ <{community}> <{}> <{rep}> }} }}",
+        gr("report")
+    );
+    for review in [
+        json!({ "report": rep, "title": "An edited title" }),
+        json!({ "report": rep, "status": "rejected" }),
+    ] {
+        for (removal, empty) in [
+            (format!("DROP GRAPH <{EXTERNAL}>"), true),
+            (link.clone(), false),
+        ] {
+            let at = format!("{review}, {removal}");
+            let commits = ds.store.snapshot().commit;
+            write_at(&ds, ReadPoint::Publish, &removal);
+            let uri = "/$/graphrag/org/review";
+            let (s, b) = call(&f.app, "POST", uri, Some(review.clone())).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {b}");
+            assert_eq!(triples(&f, EXTERNAL).is_empty(), empty, "{at}");
+            // the removal is the only commit
+            assert_eq!(ds.store.snapshot().commit, commits + 1, "{at}");
+            write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+        }
+        let (s, b) = call(&f.app, "POST", "/$/graphrag/org/review", Some(review)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+    }
+}
+
+/// A direct write right before a build commits refuses the commit: the build neither
+/// writes into a graph that holds another configuration's reports nor over reports that
+/// are not the ones it read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_commits_only_to_the_reports_it_checked() {
+    use super::super::build::{self as builds, BuildHookPoint, Mode, Run, set_build_hook};
+    let (f, mix, _) = two_histories().await;
+    tokio::task::spawn_blocking(move || {
+        const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+        let ds = f.st.datasets().get("org").cloned().unwrap();
+        let write = |text: &str| {
+            sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+        };
+        write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+        let mut mixed = triples(&f, EXTERNAL);
+        mixed.extend(triples(&f, "urn:x-sparkles:graphrag:reports"));
+        mixed.sort();
+        mixed.dedup();
+        let build = |direct: Option<&str>| {
+            let settings = crate::graphrag::configurations::selected(&f.st, &ds);
+            assert!(settings.enabled);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (seen, ds2) = (fired.clone(), ds.clone());
+            let direct = direct.map(str::to_string);
+            let _hook = set_build_hook(move |point, _| {
+                if point == BuildHookPoint::BeforeCommit
+                    && !seen.replace(true)
+                    && let Some(text) = &direct
+                {
+                    sparkles::sparql::update::update(&ds2.store, text, &Default::default())
+                        .unwrap();
+                }
+            });
+            let r = builds::run(&Run {
+                st: &f.st,
+                ds: ds.clone(),
+                settings,
+                mode: Mode::Build,
+                confirmed: true,
+                task: None,
+                task_id: "t1".into(),
+                cancel: Default::default(),
+                limits: Default::default(),
+            });
+            assert!(fired.get(), "the build reached no commit");
+            r
+        };
+        let e = build(Some(&mix)).unwrap_err().to_string();
+        assert!(e.starts_with("report-graph-conflict"), "{e}");
+        assert_eq!(triples(&f, EXTERNAL), mixed);
+        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+
+        let e = build(Some(&format!("DROP GRAPH <{EXTERNAL}>")))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("the reports changed during the run"), "{e}");
+        assert_eq!(triples(&f, EXTERNAL), Vec::<Vec<String>>::new());
+        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+
+        // a direct write elsewhere does not stop a build
+        let elsewhere = "INSERT DATA { GRAPH <urn:elsewhere> { <urn:a> <urn:b> <urn:c> } }";
+        assert_eq!(build(Some(elsewhere)).unwrap().written, 2);
+    })
+    .await
+    .unwrap();
+}
+
+/// The Explore overview shows no reports that the settings make unavailable, whether the
+/// request names their graph, opens a group of an earlier answer, or was answered from the
+/// same commit before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overview_shows_no_unavailable_reports() {
+    const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
+    const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    let (f, mix, v) = two_histories().await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let write = |text: &str| {
+        sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
+    };
+    write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    let groups = |body: Value| {
+        let app = f.app.clone();
+        async move {
+            let (s, b) = call(&app, "POST", "/$/graph/org/groups", Some(body)).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            b
+        }
+    };
+    let named = |graph: &str| json!({ "by": { "reports": { "graph": graph } } });
+    // the requests that read one graph: by its name, and by the ids of its groups
+    let requests = |graph: &'static str, answer: &Value| {
+        let id = answer["groups"][0]["id"].clone();
+        assert!(id.as_str().unwrap().starts_with("r1."), "{answer}");
+        [
+            named(graph),
+            json!({ "within": { "group": id } }),
+            json!({ "within": { "group": id }, "by": "members" }),
+            json!({ "within": { "group": id }, "by": { "reports": { "graph": graph } } }),
+        ]
+    };
+    let mut of = std::collections::BTreeMap::new();
+    for graph in [EXTERNAL, REPORTS, KEPT] {
+        let top = groups(named(graph)).await;
+        assert_eq!(top["available"], true, "{graph}: {top}");
+        of.insert(graph, requests(graph, &top));
+    }
+    let shown = |graph: &'static str, expected: bool, what: &'static str| {
+        let (groups, all) = (&groups, of[graph].clone());
+        async move {
+            for body in all {
+                let at = format!("{what}: {body}");
+                let b = groups(body).await;
+                assert_eq!(b["available"] != false, expected, "{at}: {b}");
+                if !expected {
+                    assert_eq!(b["groups"], json!([]), "{at}: {b}");
+                    assert!(b.get("members").is_none(), "{at}: {b}");
+                    assert!(!b.to_string().contains(graph), "{at}: {b}");
+                }
+            }
+        }
+    };
+    // answered twice, so that the cache holds every answer of this commit
+    for graph in [EXTERNAL, REPORTS, KEPT] {
+        shown(graph, true, "valid").await;
+        shown(graph, true, "valid, again").await;
+    }
+    let mut invalid = v.clone();
+    invalid["defaultConfiguration"] = json!("nobody");
+    store(&f, &invalid);
+    for graph in [EXTERNAL, REPORTS, KEPT] {
+        shown(graph, false, "invalid settings").await;
+    }
+    // each configuration names the other one's graph
+    let mut exchanged = v.clone();
+    exchanged["configurations"]["external"]["reportsGraph"] = json!(REPORTS);
+    exchanged["configurations"]["old"]["reportsGraph"] = json!(EXTERNAL);
+    store(&f, &exchanged);
+    shown(EXTERNAL, false, "exchanged").await;
+    shown(REPORTS, false, "exchanged").await;
+    shown(KEPT, true, "exchanged").await;
+    store(&f, &v);
+    shown(EXTERNAL, true, "valid once more").await;
+
+    write(&mix);
+    shown(EXTERNAL, false, "mixed").await;
+    shown(REPORTS, true, "another graph is mixed").await;
+    // a mixed graph that no configuration names belongs to nobody either
+    write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    shown(KEPT, false, "mixed and not configured").await;
+}
+
 /// The memory brief, `recall` and `community_reports` look at the owner in the state they
 /// read, a snapshot or an evidence view, and not in the head.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_checks_the_owner_in_its_own_state() {
     use super::super::communities::{brief_reports, seed_communities};
     use crate::mcp::memory::Reader;
-    let (f, mix) = two_histories().await;
+    let (f, mix, _) = two_histories().await;
     tokio::task::spawn_blocking(move || {
         let ds = f.st.datasets().get("org").cloned().unwrap();
         let server = crate::mcp::McpServer::new(f.st.clone(), Default::default());

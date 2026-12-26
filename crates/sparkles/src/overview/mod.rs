@@ -226,6 +226,36 @@ impl GroupsRequest {
             || matches!(&self.within, Within::Group(g) if reports::is_reports_id(g))
     }
 
+    /// The reports graph that the request names itself, in `by.reports` or in the id of the
+    /// group it opens. `None` when it leaves the choice to the server's settings or reads no
+    /// reports. A server decides on this graph whether the reports may be shown.
+    pub fn named_reports_graph(&self) -> Result<Option<String>> {
+        match (&self.within, &self.by) {
+            (Within::Group(g), _) if reports::is_reports_id(g) => {
+                reports::graph_of(g).map(|(graph, _)| Some(graph))
+            }
+            (_, By::Reports(r)) => Ok(r.graph.clone()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Turn a request that reads reports into one of `empty`, a graph that holds none, so
+    /// that its answer says that there are no communities and names nothing of the graph or
+    /// the group that was asked for.
+    pub fn withhold_reports(&mut self, empty: &str) -> Result<()> {
+        let level = match (&self.within, &self.by) {
+            (Within::Group(g), _) if reports::is_reports_id(g) => Some(reports::graph_of(g)?.1),
+            (_, By::Reports(r)) => r.level,
+            _ => return Ok(()),
+        };
+        self.within = Within::Dataset;
+        self.by = By::Reports(ReportsBy {
+            graph: Some(empty.to_string()),
+            level,
+        });
+        Ok(())
+    }
+
     /// Refuse a request that reads GraphRAG reports on a branch other than `main`. The
     /// reports belong to main, whose builds wrote them at their build commits (spec C22
     /// §6.5), so on another branch they would group that branch's data by main's

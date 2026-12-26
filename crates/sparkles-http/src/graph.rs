@@ -103,13 +103,14 @@ pub(super) async fn groups(
         let (snap, _) = super::history::snapshot_for(&ds, req.at.as_ref(), &opts)?;
         if req.reads_reports() {
             use sparkles_runtime::graphrag::configurations;
-            // the default report configuration (spec C22b), as the snapshot that is read
-            // has it: a graph with another configuration's reports is not the default one's
-            let settings = configurations::selected_at(&st, &ds, &snap);
-            req.default_reports_graph(match settings.identity.graph_conflict {
-                None => &settings.reports_graph,
-                Some(_) => configurations::NO_REPORTS_GRAPH,
-            });
+            // the graph that the request or the default report configuration names (spec
+            // C22b), judged in the snapshot that is read. This comes before the cache, whose
+            // key does not hold the settings.
+            let named = req.named_reports_graph()?;
+            match configurations::reports_graph_at(&st, &ds, &snap, named.as_deref()) {
+                Some(graph) => req.default_reports_graph(&graph),
+                None => req.withhold_reports(configurations::NO_REPORTS_GRAPH)?,
+            }
         }
         let ev_key = snap.evidence_visibility_key();
         let key = cache::Key {

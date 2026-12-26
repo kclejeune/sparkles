@@ -124,6 +124,9 @@ fn failed(e: impl std::fmt::Display) -> RunError {
     RunError::Failed(sparkles::error::INTERNAL_MESSAGE.into())
 }
 
+const REPORTS_CHANGED: &str =
+    "the reports changed during the run, by a review or another writer; start a new run";
+
 const REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
 /// The UTC day number.
@@ -4306,15 +4309,26 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         )?;
         // a review or another writer changed a report link since the run read it: the
         // run's plan no longer describes the graph, and committing would undo that change
-        let (now, _) = r.existing(&BuildView::Snapshot(r.ds.store.snapshot()))?;
+        let checked = r.ds.store.snapshot();
+        let records = configurations::report_records(&checked, &graph).map_err(failed)?;
+        let (now, _) = r.existing(&BuildView::Snapshot(checked))?;
         let now: BTreeMap<String, Option<String>> =
             now.into_iter().map(|(c, e)| (c, e.report)).collect();
         if now != expected {
-            return Err(RunError::Failed(
-                "the reports changed during the run, by a review or another writer; start a new run"
-                    .into(),
-            ));
+            return Err(RunError::Failed(REPORTS_CHANGED.into()));
         }
+        // a direct write takes neither lock, so the owner and the records are compared
+        // again under the writer lock, on the state the level is written to
+        let (owned, planned) = (r.settings.clone(), graph.clone());
+        let unchanged = sparkles::guard::Precondition::new(move |head| {
+            if let Some(why) = configurations::graph_conflict(head, &owned) {
+                return Err(sparkles::Error::PreconditionFailed(why));
+            }
+            if configurations::report_records(head, &planned)? != records {
+                return Err(sparkles::Error::PreconditionFailed(REPORTS_CHANGED.into()));
+            }
+            Ok(())
+        });
         #[cfg(test)]
         fire_build_hook(BuildHookPoint::BeforeCommit, &r.ds.name);
         let text = commit_text(&graph, &delete, &stale, &quads);
@@ -4323,6 +4337,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                 message: Some(format!("GraphRAG {}: level {depth}", r.mode.as_str()).into()),
                 author: Some(store::WRITER.into()),
                 cancel: Some(r.cancel.clone()),
+                precondition: Some(unchanged),
                 ..Default::default()
             },
             ..Default::default()
