@@ -4,12 +4,28 @@
 use std::path::Path;
 use std::process::Command;
 
+/// The variables that make Git use another repository than the one of its directory. A hook
+/// or a shell may set them. `GIT_CONFIG_*` stays, since it can carry `safe.directory`.
+const REPOSITORY_VARIABLES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+];
+
 fn git(package: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(package)
-        .args(args)
-        .output()
-        .ok()?;
+    let mut command = Command::new("git");
+    command.current_dir(package).args(args);
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
+    let output = command.output().ok()?;
     output
         .status
         .success()
