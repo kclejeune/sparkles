@@ -224,6 +224,20 @@ impl AppState {
             .map_err(|_| crate::http::err(StatusCode::REQUEST_TIMEOUT, "dataset open timed out"))?
     }
 
+    /// [`admit_authorized`](Self::admit_authorized) without a time limit, for a caller that
+    /// bounds the wait by the deadline of its own request.
+    pub async fn admit_resident(
+        self: &Arc<Self>,
+        name: &str,
+        branch: Option<&str>,
+        p: &Principal,
+    ) -> Result<Option<Lease>, ApiError> {
+        if !self.residency.enabled() || self.phase() != crate::obs::Phase::Ready {
+            return Ok(None);
+        }
+        self.admit(name, branch, p).await
+    }
+
     async fn admit(
         self: &Arc<Self>,
         name: &str,

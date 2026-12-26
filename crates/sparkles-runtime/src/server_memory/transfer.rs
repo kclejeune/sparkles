@@ -60,6 +60,11 @@ impl Meter {
         }
     }
 
+    /// The most bytes that all its credits can hold together.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
     fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -139,6 +144,8 @@ pub(super) struct Transfers {
     decoded: Meter,
     decompress: Meter,
     response: Meter,
+    /// what Bolt connections read and what their open requests keep of it
+    bolt: Meter,
 }
 
 pub(super) fn class_limit_for(available: Option<u64>) -> u64 {
@@ -154,6 +161,7 @@ impl Default for Transfers {
             decoded: Meter::new(limit),
             decompress: Meter::new(limit),
             response: Meter::new(limit),
+            bolt: Meter::new(limit),
         }
     }
 }
@@ -166,6 +174,7 @@ impl Transfers {
             "decodedBodyBytes": self.decoded.used(),
             "decompressionBytes": self.decompress.used(),
             "responseBytes": self.response.used(),
+            "boltInputBytes": self.bolt.used(),
         })
     }
 }
@@ -178,6 +187,12 @@ impl Admission {
 
     pub fn response_meter(&self) -> Meter {
         self.transfers.response.clone()
+    }
+
+    /// The input of Bolt connections. A request keeps its input while it waits for a
+    /// query grant, so its input must not come from the same pool.
+    pub fn bolt_meter(&self) -> Meter {
+        self.transfers.bolt.clone()
     }
 }
 
