@@ -1176,22 +1176,23 @@ pub mod evidence_probe {
         pub retained_string_peak: usize,
     }
     thread_local! {
-        static OBSERVATION: Cell<Option<Observation>> = const { Cell::new(None) };
+        // Boxed, since the language bindings have little thread-local storage to spend.
+        static OBSERVATION: Cell<Option<Box<Observation>>> = const { Cell::new(None) };
     }
     pub fn measure<T>(call: impl FnOnce() -> T) -> (T, Observation) {
-        struct Reset(Option<Observation>);
+        struct Reset(Option<Box<Observation>>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                let _ = OBSERVATION.try_with(|state| state.set(self.0));
+                let _ = OBSERVATION.try_with(|state| state.set(self.0.take()));
             }
         }
-        let _reset = Reset(OBSERVATION.with(|state| state.replace(Some(Observation::default()))));
+        let _reset = Reset(OBSERVATION.with(|state| state.replace(Some(Box::default()))));
         let result = call();
-        (result, OBSERVATION.with(Cell::get).unwrap())
+        (result, *OBSERVATION.take().unwrap())
     }
     pub(super) fn formatted(value: &String) {
         OBSERVATION.with(|state| {
-            if let Some(mut observation) = state.get() {
+            if let Some(mut observation) = state.take() {
                 observation.formatted_term_buffers += 1;
                 observation.formatted_term_bytes = observation
                     .formatted_term_bytes
@@ -1215,7 +1216,7 @@ pub mod evidence_probe {
     }
     pub(super) fn retained(mentions: &[Value]) {
         OBSERVATION.with(|state| {
-            if let Some(mut observation) = state.get() {
+            if let Some(mut observation) = state.take() {
                 observation.retained_string_peak = observation
                     .retained_string_peak
                     .max(mentions.iter().map(string_capacity).sum());

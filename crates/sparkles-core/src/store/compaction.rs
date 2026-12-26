@@ -783,38 +783,38 @@ pub struct CompactReport {
     pub total_ms: f64,
 }
 
-thread_local! {
-    static ACTIVE_COMPACTIONS: std::cell::RefCell<Vec<uuid::Uuid>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+/// The threads that run a compaction or one of its callbacks, with the dataset compacted.
+/// Compactions are rare, so one shared list costs less than a thread-local one, whose
+/// storage is scarce in the language bindings.
+static ACTIVE_COMPACTIONS: parking_lot::Mutex<Vec<(std::thread::ThreadId, uuid::Uuid)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// RAII registration of an active compaction on the current thread so same-thread or
 /// worker-thread callbacks (including Rayon build workers) cannot self-deadlock by
 /// force-deleting the branch being compacted.
-struct ActiveCompactionGuard(uuid::Uuid);
+struct ActiveCompactionGuard(std::thread::ThreadId, uuid::Uuid);
 
 impl ActiveCompactionGuard {
     fn enter(id: uuid::Uuid) -> Self {
-        ACTIVE_COMPACTIONS.with(|active| active.borrow_mut().push(id));
-        Self(id)
+        let thread = std::thread::current().id();
+        ACTIVE_COMPACTIONS.lock().push((thread, id));
+        Self(thread, id)
     }
 }
 
 impl Drop for ActiveCompactionGuard {
     fn drop(&mut self) {
-        ACTIVE_COMPACTIONS.with(|active| {
-            let mut active = active.borrow_mut();
-            if let Some(pos) = active.iter().rposition(|id| *id == self.0) {
-                active.remove(pos);
-            }
-        });
+        let mut active = ACTIVE_COMPACTIONS.lock();
+        if let Some(pos) = active.iter().rposition(|a| *a == (self.0, self.1)) {
+            active.remove(pos);
+        }
     }
 }
 
 /// Whether the current thread is actively executing a compaction on `store`.
 pub(super) fn owns_compaction(store: &Store) -> bool {
-    let id = store.dataset_id();
-    ACTIVE_COMPACTIONS.with(|active| active.borrow().contains(&id))
+    let active = (std::thread::current().id(), store.dataset_id());
+    ACTIVE_COMPACTIONS.lock().contains(&active)
 }
 
 /// Undoes what an unfinished compaction set up: the tap, the reserved number, the

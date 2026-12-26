@@ -1304,23 +1304,21 @@ pub fn document<'a>(
     s
 }
 
-thread_local! {
-    static DEFAULT: Renderer = Renderer::default();
-}
+static DEFAULT: std::sync::LazyLock<Renderer> = std::sync::LazyLock::new(Renderer::default);
 
 #[doc(hidden)]
 pub fn write_default_class_expression_polled<E>(
     c: &ClassExpression,
     w: &mut impl PolledWrite<E>,
 ) -> Result<(), E> {
-    DEFAULT.with(|r| r.write_class_expression_polled(c, w))
+    DEFAULT.write_class_expression_polled(c, w)
 }
 
 macro_rules! display {
     ($t:ty, $m:ident) => {
         impl fmt::Display for $t {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                DEFAULT.with(|r| f.write_str(&r.$m(self)))
+                f.write_str(&DEFAULT.$m(self))
             }
         }
     };
@@ -1329,7 +1327,7 @@ macro_rules! display {
 display!(Axiom, axiom);
 impl fmt::Display for ClassExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        DEFAULT.with(|r| r.write_class_expression(self, f))
+        DEFAULT.write_class_expression(self, f)
     }
 }
 display!(DataRange, data_range);
