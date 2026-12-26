@@ -1072,6 +1072,11 @@ pub(super) fn graphql(p: &mut Paths) {
                 .q_str(
                     "extensions",
                     "The extensions as a JSON object, such as a stored query's name.",
+                )
+                .resp(
+                    "409",
+                    "The stored query does not fit the installed schema.",
+                    Some(graphql_response()),
                 );
         } else {
             o = o.body(
@@ -1096,7 +1101,6 @@ pub(super) fn graphql(p: &mut Paths) {
             .resp_h("200", "The response, with or without execution errors.", Some(graphql_response()), commit_headers())
             .resp("400", "A malformed request, or a document that does not parse.", Some(graphql_response()))
             .resp("404", "No such dataset, no schema installed, or no such stored query.", Some(graphql_response()))
-            .resp("409", "The stored query does not fit the installed schema.", Some(graphql_response()))
             .resp("422", "A document that does not validate, or over a limit (`application/graphql-response+json`).", Some(graphql_response()))
             .errors(&[405, 408, 503, 507]);
         p.add(if m == POST { o.errors(&[415]) } else { o });
