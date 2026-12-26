@@ -351,6 +351,39 @@ saturation:
 | ChEBI lite 256 | 1 | **1,222.4 / 1,222.9** | 612.4 / 610.2 | 1.99–2.00× | 13,298.7 / 12,957.0 | **119.1 / 113.5** | 4.63–6.01× |
 | ChEBI lite 256 | 4 | **496.8 / 499.0** | 308.2 / 306.9 | 1.62–1.64× | 4,462.2 / 4,482.2 | **38.7 / 37.9** | 7.61–8.07× |
 
+### Wide intersection probing and sorted edit batches
+
+On a quiet `forge` Intel host (Intel Core i5-13500, Linux 7.3.3, release builds with `CARGO_PROFILE_RELEASE_DEBUG=0`), a 3-round interleaved comparison of `feb6c3357` against `0d298f4c7` and ELK 0.6.0 exercises GO (`go.ofn`, SHA-256 `472e010745089b1c9c8651e9eb1d0fab4c7d1d402973d62323b419e6f31b0318`) and ChEBI lite (`chebi_lite.ofn`, SHA-256 `6a35ae15db3dcb3e75b6b222e68794fb7ed9e3c485d422c109fe815592fceb1b`) across one, four and eight threads and removal batches of 1, 100, 500 and 2,000. All 24 correctness checks passed, and no cell ran slower than `feb6c3357` across all three rounds. Medians are taken over the three rounds for the first removal timing in each cell.
+
+| Cell | Base median (ms) | Tip median (ms) | Delta | ELK 0.6.0 median (ms) | ELK / tip | Step 0 base to tip (ms) | First edit base to tip (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `go-t1-b1` | 23.84 | 23.87 | +0.2% | 17.00 | 0.71× | 13.98 to 14.03 | 60.25 to 60.08 |
+| `go-t1-b100` | 35.01 | 32.88 | −6.1% | 141.01 | 4.29× | 19.21 to 17.82 | 127.74 to 114.52 |
+| `go-t1-b500` | 99.42 | 84.29 | −15.2% | 562.41 | 6.67× | 42.98 to 30.11 | 149.82 to 131.51 |
+| `go-t1-b2000` | 246.24 | 208.31 | −15.4% | 1259.82 | 6.05× | 87.31 to 56.25 | 281.23 to 227.51 |
+| `go-t4-b1` | 25.91 | 26.35 | +1.7% | 17.27 | 0.66× | 15.64 to 16.00 | 49.74 to 48.35 |
+| `go-t4-b100` | 35.33 | 33.38 | −5.5% | 42.79 | 1.28× | 21.54 to 20.12 | 89.53 to 74.03 |
+| `go-t4-b500` | 79.73 | 63.77 | −20.0% | 219.04 | 3.43× | 45.38 to 33.01 | 103.99 to 84.39 |
+| `go-t4-b2000` | 168.94 | 129.56 | −23.3% | 452.75 | 3.49× | 90.57 to 60.98 | 194.99 to 142.19 |
+| `go-t8-b1` | 24.05 | 24.18 | +0.5% | 17.34 | 0.72× | 14.30 to 14.41 | 43.36 to 41.63 |
+| `go-t8-b100` | 32.62 | 30.47 | −6.6% | 42.87 | 1.41× | 19.24 to 18.01 | 75.48 to 62.40 |
+| `go-t8-b500` | 74.65 | 57.79 | −22.6% | 169.28 | 2.93× | 43.81 to 31.50 | 90.43 to 71.30 |
+| `go-t8-b2000` | 152.56 | 116.48 | −23.7% | 385.92 | 3.31× | 89.19 to 58.23 | 174.10 to 122.40 |
+| `chebi_lite-t1-b1` | 97.01 | 97.44 | +0.4% | 57.72 | 0.59× | 53.90 to 53.87 | 427.92 to 427.67 |
+| `chebi_lite-t1-b100` | 119.18 | 118.22 | −0.8% | 366.94 | 3.10× | 71.94 to 72.00 | 452.87 to 448.03 |
+| `chebi_lite-t1-b500` | 155.90 | 155.72 | −0.1% | 363.09 | 2.33× | 83.77 to 83.50 | 513.91 to 510.64 |
+| `chebi_lite-t1-b2000` | 396.07 | 381.48 | −3.7% | 2276.99 | 5.97× | 103.53 to 102.22 | 727.12 to 701.05 |
+| `chebi_lite-t4-b1` | 101.94 | 102.14 | +0.2% | 54.28 | 0.53× | 59.56 to 59.56 | 244.74 to 245.34 |
+| `chebi_lite-t4-b100` | 123.78 | 124.14 | +0.3% | 95.36 | 0.77× | 78.81 to 77.22 | 256.86 to 262.64 |
+| `chebi_lite-t4-b500` | 159.33 | 154.11 | −3.3% | 130.87 | 0.85× | 88.62 to 87.20 | 308.39 to 298.98 |
+| `chebi_lite-t4-b2000` | 362.95 | 353.13 | −2.7% | 837.57 | 2.37× | 111.77 to 107.78 | 489.47 to 466.94 |
+| `chebi_lite-t8-b1` | 96.49 | 95.77 | −0.7% | 48.33 | 0.50× | 54.40 to 54.44 | 233.21 to 220.14 |
+| `chebi_lite-t8-b100` | 118.14 | 134.87 | +14.2% | 61.47 | 0.46× | 73.58 to 72.74 | 239.22 to 237.65 |
+| `chebi_lite-t8-b500` | 150.72 | 151.93 | +0.8% | 113.96 | 0.75× | 87.65 to 83.77 | 275.61 to 280.50 |
+| `chebi_lite-t8-b2000` | 385.17 | 339.67 | −11.8% | 718.95 | 2.12× | 121.78 to 115.66 | 465.14 to 462.12 |
+
+Wide intersection probing lowers step 0 retraction time on large GO batches from 90.57 to 60.98 ms at four threads (`go-t4-b2000`) and from 89.19 to 58.23 ms at eight threads (`go-t8-b2000`), cutting total removal medians by 23.3% and 23.7% respectively. On ChEBI lite batch 2,000, removals improve by 11.8% at eight threads and 3.7% at one thread. Sparkles stays ahead of ELK 0.6.0 on all GO batches of 100 to 2,000 across every thread count, all single-thread cells except `b1`, and ChEBI lite batch 2,000 at every thread count, while ELK 0.6.0 remains faster on `b1` single-axiom edits and on multi-thread ChEBI lite batches of 100 and 500. Two GO batch 2,000 cells remain above the earlier `e50990dc8` baseline of 114.1 ms at four threads and 93.7 ms at eight threads.
+
 ## Rooted classification by default
 
 On Boat (206 readable ORE 2015 DL dev files, 3,040 generated/hand DL cases, 302 EL parity
@@ -871,6 +904,7 @@ The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
 | [Incremental native DL (Atlas)](#atlas-confirmation) | `atlas` (Intel Core i5-13500, 1 or 4 P-cores, both host locks) | Release `incremental_classify` (pinned in run record) | Same three generated workloads (`--edits 10 --seed 7 --check`) | [record.json](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json) |
 | [Incremental EL against ELK](#incremental-classification-against-elk) | Agreement on `stanley` and `atlas`, timing on `atlas` (Intel Core i5-13500, both locks, 12 GiB scope) | Commit `1c2b1bd0`, tree `39be3230`, ELK 0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) | 300-case edit roster (298 ORE 2015 EL, GO `2026-07-26`, ChEBI lite 256), root and per-case SHA-256 manifests | [record.json](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json) |
 | [Rooted classification by default (Boat)](#rooted-classification-by-default) | Boat `bx_azx7qhs7` (8 vCPU, 15 GiB RAM) | Release `el_classify`, commit `65d0e0e2` (tree `4ea2de5d`), Rust 1.99.1, Boxington | ORE 2015 DL dev (207 files), ORE EL (298), `go.ofn`, `chebi_lite.ofn`, 3,040 DL cases (seed `8232026`) | [DL agreement](runs/item-823-rooted-default/ore-dev-hermit-summary.json), [generated cases](runs/item-823-rooted-default/gen3000-report.json), [EL agreement](runs/item-823-rooted-default/el-parity-boat-timing.json) |
+| [Wide intersection probing and sorted edit batches](#wide-intersection-probing-and-sorted-edit-batches) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.3.3, heavy and bench locks) | Release `feb6c3357` (`836555b3`), `0d298f4c7` (`70588c28`), `CARGO_PROFILE_RELEASE_DEBUG=0`, ELK 0.6.0 | `go.ofn` (`472e0107`) and `chebi_lite.ofn` (`6a35ae15`), 24 cells, 3 interleaved rounds | Working measurement |
 | [Rooted default EL timing (Atlas)](#rooted-classification-by-default) | `atlas` (13th Gen Intel Core i5-13500, `.heavy.lock` and `.bench.lock`), built on `wally` | Release `el_classify`, commit `fdf32b0b` (`crates` tree `177b8307`), `rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`, `MBX_LEARNED_INCREMENTAL=false` | Binary SHA-256 `89c2f0f74ecdf4e06b0cf242be61f3104aa4ec96685995ae78baeaa9417a9725`, `go.ofn`, `chebi_lite.ofn`, six largest `ore-el` files | [EL timing](runs/item-823-rooted-default/intel-el-atlas-r3.json) |
 | [Per-holder witness inequalities](#per-holder-witness-inequalities-beside-counted-loops) | Boat `bx_6924hp6p` | Release `el_classify`, `9c8fb439`, Rust 1.99.1, Boxington 1.29.1 | 640 DL fixtures, five ORE 2015 DL dev files, HermiT 1.4.5.519 | Working measurement |
 | [Counting by default](#counting-by-default-on-ore-2015-dl-development-files) | Boat `bx_4xarzecx` | Release `el_classify`, `da4062d4`, Rust 1.99.1, Boxington 1.29.1 | 207 ORE 2015 DL dev files, 3,868 fixtures, Konclude 0.7.0 | Working measurement |
