@@ -44,8 +44,10 @@
 //! facts it has seen.
 //!
 //! One fact can have as many consequences as its context has links, so the walk counts
-//! each entry it reads ([`Work`]) and not each fact, and polls within the lists.
+//! each entry it reads ([`Work`]) and not each fact, and polls within the lists. One count
+//! goes through the whole invalidation, of which the walk is a part.
 
+use super::dl_rules::sort_polled_keys;
 use super::index::{BOTTOM, CompScratch, Ex, Index, NO_ROLE, Node, Role, Roles, TOP};
 use super::{Error, Limits, Marks, POLL_INVALIDATE, Scratch, poll, saturate};
 
@@ -128,12 +130,15 @@ impl<'l> Work<'l> {
         Work { limits, since: 0 }
     }
 
-    /// Counts `units` more entries, and polls once enough are read.
+    /// Counts `units` more entries, and polls once enough are read. The entries past the
+    /// threshold count towards the next poll. A caller counts an entry as it reads it.
+    /// Only a context's short list of subsumers and the rows of a role composition are
+    /// counted as a whole.
     #[inline]
     pub(super) fn tick(&mut self, units: usize) -> Result<(), Error> {
         self.since = self.since.saturating_add(units);
         if self.since >= POLL_INVALIDATE {
-            self.since = 0;
+            self.since %= POLL_INVALIDATE;
             poll(self.limits)?;
         }
         Ok(())
@@ -168,14 +173,76 @@ pub(super) fn compose<'a>(
     )
 }
 
+/// Whether the told subsumers `told` hold `x`.
+pub(super) fn tells(told: &[Ex], x: Ex, work: &mut Work<'_>) -> Result<bool, Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Told);
+    for &t in told {
+        work.tick(1)?;
+        if t == x {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Sorts the removed inclusions and drops the repeated ones.
+pub(super) fn sort_removed(removed: &mut Vec<(Ex, Ex)>, work: &mut Work<'_>) -> Result<(), Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Removed);
+    sort_polled_keys(removed, &mut |n| work.tick(n))?;
+    let mut end = 0;
+    for i in 0..removed.len() {
+        work.tick(1)?;
+        if end == 0 || removed[end - 1] != removed[i] {
+            removed[end] = removed[i];
+            end += 1;
+        }
+    }
+    removed.truncate(end);
+    Ok(())
+}
+
+/// Whether a context's subsumers hold one of `few`, the expressions that `marks` has.
+pub(super) fn meets(
+    subs: &saturate::Subs,
+    few: &[Ex],
+    marks: &Marks,
+    work: &mut Work<'_>,
+) -> Result<bool, Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Subsumers);
+    subs.meets_poll(few, |e| marks.has(e), &mut |n| work.tick(n))
+}
+
+/// The place in `back` of the links by `role`.
+fn bucket(
+    back: &[(Role, saturate::Small<Ex>)],
+    role: Role,
+    work: &mut Work<'_>,
+) -> Result<Option<usize>, Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Buckets);
+    for (at, (r, _)) in back.iter().enumerate() {
+        work.tick(1)?;
+        if *r == role {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
 /// The sources of the links into `st` that keep their state.
 pub(super) fn kept_sources(
     st: &saturate::State,
     gone: &Marks,
     work: &mut Work<'_>,
 ) -> Result<usize, Error> {
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Sources);
     let mut n = 0;
     for (_, srcs) in &st.back {
+        work.tick(1)?;
         for s in srcs.scan() {
             work.tick(1)?;
             n += usize::from(s.is_some_and(|s| !gone.has(s)));
@@ -261,8 +328,11 @@ impl Rooted {
                     work.tick(1)?;
                     budget.push(&mut self.held, t)?;
                 }
+                #[cfg(test)]
+                let _at = probe::enter(probe::At::Candidates);
                 let mut end = at;
                 for i in at..self.held.len() {
+                    work.tick(1)?;
                     let t = self.held[i];
                     if self.seen.insert(t) {
                         self.held[end] = t;
@@ -276,7 +346,11 @@ impl Rooted {
                 work.tick(1)?;
                 self.seen.remove(e);
             }
-            self.held[from..].sort_unstable();
+            {
+                #[cfg(test)]
+                let _at = probe::enter(probe::At::Sorted);
+                sort_polled_keys(&mut self.held[from..], &mut |n| work.tick(n))?;
+            }
             let place = |n: usize| {
                 u32::try_from(n).map_err(|_| Error::Memory {
                     limit: budget.limits.max_memory.unwrap_or(usize::MAX),
@@ -299,6 +373,7 @@ impl Rooted {
 /// Takes away the facts in `queue` and every fact derived from one, and marks the
 /// contexts that lost a fact. The marked contexts are left without what they lost and
 /// must be cleared, also when the walk stops with an error.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn retract(
     ctx: &mut saturate::Contexts,
     nodes: &[Node],
@@ -307,10 +382,10 @@ pub(super) fn retract(
     mut queue: Vec<Lost>,
     touched: &mut Marks,
     budget: &mut Scratch<'_>,
+    work: &mut Work<'_>,
 ) -> Result<Retracted, Error> {
     #[cfg(test)]
     let _at = probe::enter(probe::At::Walk);
-    let mut work = Work::new(budget.limits);
     let roles = &ix.roles;
     let mut comp = CompScratch::default();
     // the intersections among the subsumers of the context last read, since the facts of
@@ -358,7 +433,7 @@ pub(super) fn retract(
                 continue;
             };
             let st = target.st.get_mut();
-            let Some(at) = st.back.iter().position(|(r, _)| *r == role) else {
+            let Some(at) = bucket(&st.back, role, work)? else {
                 continue;
             };
             if !st.back[at].1.contains(&me) {
@@ -383,7 +458,7 @@ pub(super) fn retract(
             // the link as the first of a chain's two
             for &(r2, f) in &st.fwd.list {
                 work.tick(1)?;
-                for &t in compose(roles, role, r2, &mut comp, budget, &mut work)? {
+                for &t in compose(roles, role, r2, &mut comp, budget, work)? {
                     work.tick(1)?;
                     budget.push(&mut queue, Lost::link(me, t, f))?;
                     if roles.is_empty_role(t) {
@@ -399,7 +474,7 @@ pub(super) fn retract(
                 if st.fwd.contains(&(role, to)) {
                     for (r1, srcs) in &st.back {
                         work.tick(1)?;
-                        for &t in compose(roles, *r1, role, &mut comp, budget, &mut work)? {
+                        for &t in compose(roles, *r1, role, &mut comp, budget, work)? {
                             for e in srcs.scan() {
                                 work.tick(1)?;
                                 let Some(e) = e else { continue };
@@ -423,7 +498,7 @@ pub(super) fn retract(
         }
         // An unsatisfiable context stops deriving, so it can lack the facts between its
         // root and this one, by which a later walk would find that this one is lost.
-        if !st.bottom && rooted.derives(me, to, nodes, ix, budget, &mut work)? {
+        if !st.bottom && rooted.derives(me, to, nodes, ix, budget, work)? {
             continue;
         }
         if measured.insert(me) {
@@ -436,6 +511,7 @@ pub(super) fn retract(
         if to == BOTTOM {
             st.bottom = false;
             for (_, srcs) in &st.back {
+                work.tick(1)?;
                 for e in srcs.scan() {
                     work.tick(1)?;
                     if let Some(e) = e {
@@ -540,7 +616,8 @@ pub(super) fn retract(
 }
 
 /// Where in the invalidation the thread is, so that a test can stop a run or refuse its
-/// memory at one place.
+/// memory at one place. A place that names a scan covers its entries alone, so that a poll
+/// seen there comes from the scan and not from a loop around it.
 #[cfg(test)]
 pub(super) mod probe {
     use std::cell::Cell;
@@ -548,10 +625,27 @@ pub(super) mod probe {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::classify) enum At {
         Idle,
+        /// the search of a left side's told subsumers for a removed one
+        Told,
+        /// the sort of the removed inclusions
+        Removed,
+        /// the search of a context's subsumers for a changed left side
+        Subsumers,
+        /// the walk, outside the places below
         Walk,
+        /// the derivation of a context's subsumers from its root, by the lists of the index
         Closure,
+        /// what one subsumer gives there, of which the new ones are kept
+        Candidates,
+        /// the sort of what the root gives
+        Sorted,
+        /// the search of a context's links for those by one role
+        Buckets,
         Compose,
+        /// the pass that clears the contexts
         Reseed,
+        /// the count of the sources that keep a link into a cleared context
+        Sources,
     }
 
     thread_local! {

@@ -25193,9 +25193,11 @@ impl Saturation {
             (ax.subs.len(), ax.disjoint.len())
         };
         for &(a, _) in &ax.subs[..subs] {
+            work.tick(1)?;
             budget.push(&mut stack, a)?;
         }
         for &e in ax.disjoint[..sets].iter().flatten() {
+            work.tick(1)?;
             budget.push(&mut stack, e)?;
         }
         while let Some(e) = stack.pop() {
@@ -25230,15 +25232,14 @@ impl Saturation {
         }
         for &(a, b) in &ax.subs[subs..] {
             work.tick(1)?;
-            if a != b && !ix.told_of(ix.head(a)).contains(&b) {
+            if a != b && !retract::tells(ix.told_of(ix.head(a)), b, &mut work)? {
                 budget.push(&mut removed, (a, b))?;
                 if lefts.insert(a) {
                     budget.push(&mut left, a)?;
                 }
             }
         }
-        removed.sort_unstable();
-        removed.dedup();
+        retract::sort_removed(&mut removed, &mut work)?;
         for &e in ax.disjoint[sets..].iter().flatten() {
             work.tick(1)?;
             if members.insert(e) {
@@ -25256,10 +25257,8 @@ impl Saturation {
             if !st.init {
                 continue;
             }
-            // each test below reads the subsumers once at most
-            work.tick(st.subs.len())?;
             let e = e as Ex;
-            if !few.is_empty() && st.subs.meets(&few, |s| parts.has(s)) {
+            if !few.is_empty() && retract::meets(&st.subs, &few, &parts, &mut work)? {
                 gone.insert(e);
                 if narrow {
                     budget.push(&mut lost, retract::Lost::cleared(e))?;
@@ -25267,8 +25266,8 @@ impl Saturation {
                     budget.push(&mut queue, e)?;
                 }
             }
-            if !left.is_empty() && st.subs.meets(&left, |s| lefts.has(s)) {
-                let mut hold = |a: Ex| -> Result<(), Error> {
+            if !left.is_empty() && retract::meets(&st.subs, &left, &lefts, &mut work)? {
+                let mut hold = |a: Ex, work: &mut retract::Work<'_>| -> Result<(), Error> {
                     let from = removed.partition_point(|&(x, _)| x < a);
                     for &(_, b) in removed[from..].iter().take_while(|&&(x, _)| x == a) {
                         work.tick(1)?;
@@ -25279,25 +25278,36 @@ impl Saturation {
                     Ok(())
                 };
                 if left.len() < st.subs.len() {
-                    for &a in left.iter().filter(|a| st.subs.contains(a)) {
-                        hold(a)?;
+                    for &a in &left {
+                        work.tick(1)?;
+                        if st.subs.contains(&a) {
+                            hold(a, &mut work)?;
+                        }
                     }
                 } else {
-                    for &a in st.subs.iter().filter(|&&a| lefts.has(a)) {
-                        hold(a)?;
+                    for &a in &st.subs {
+                        work.tick(1)?;
+                        if lefts.has(a) {
+                            hold(a, &mut work)?;
+                        }
                     }
                 }
             }
-            if st.bottom && !member.is_empty() && st.subs.meets(&member, |s| members.has(s)) {
+            if st.bottom
+                && !member.is_empty()
+                && retract::meets(&st.subs, &member, &members, &mut work)?
+            {
                 budget.push(&mut lost, retract::Lost::sub(e, index::BOTTOM))?;
             }
         }
         while let Some(e) = queue.pop() {
+            work.tick(1)?;
             let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) else {
                 continue;
             };
             let st = c.st.lock();
             for (_, srcs) in &st.back {
+                work.tick(1)?;
                 for &s in &srcs.list {
                     work.tick(1)?;
                     if gone.insert(s) {
@@ -25338,6 +25348,7 @@ impl Saturation {
                 lost,
                 &mut gone,
                 budget,
+                &mut work,
             )?
         };
         let live = lists + walked.lists;
@@ -25345,7 +25356,14 @@ impl Saturation {
             live <= budget.lists && gone.0.len() == self.ctx.len().div_ceil(64),
             "the invalidation's scratch passed what the budget admitted"
         );
-        let any = gone.0.iter().any(|&w| w != 0);
+        let mut any = false;
+        for &w in &gone.0 {
+            work.tick(1)?;
+            if w != 0 {
+                any = true;
+                break;
+            }
+        }
         if !any && !renumbered {
             #[cfg(test)]
             scratch_audit::record(budget, narrow, live, 0, 0);
@@ -25398,6 +25416,7 @@ impl Saturation {
                 if n > 0 {
                     todo.reserve_exact(n);
                     for (r, srcs) in &old.back {
+                        work.tick(1)?;
                         for s in srcs.scan() {
                             work.tick(1)?;
                             if let Some(s) = s.filter(|&s| !gone.has(s)) {
@@ -25412,6 +25431,7 @@ impl Saturation {
                 let mut drops = false;
                 if any {
                     'links: for (_, srcs) in &st.back {
+                        work.tick(1)?;
                         for &s in &srcs.list {
                             work.tick(1)?;
                             if gone.has(s) {

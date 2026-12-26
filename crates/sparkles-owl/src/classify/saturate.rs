@@ -525,6 +525,39 @@ impl Subs {
         }
     }
 
+    /// [`Subs::meets`], counting the entries it reads with `tick`: those of a hash set one
+    /// by one, and a list, which has at most [`SUBS_LIST`], at once.
+    pub(super) fn meets_poll<E>(
+        &self,
+        few: &[Ex],
+        marked: impl Fn(Ex) -> bool,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        match self {
+            Subs::List(list) => {
+                tick(list.len())?;
+                return Ok(list.iter().any(|&e| marked(e)));
+            }
+            Subs::Set(set) if few.len() * 4 <= set.len() => {
+                for e in few {
+                    tick(1)?;
+                    if set.contains(e) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Subs::Set(set) => {
+                for &e in set {
+                    tick(1)?;
+                    if marked(e) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn iter(&self) -> SubsIter<'_> {
         match self {
             Subs::Set(set) => SubsIter::Set(set.iter()),

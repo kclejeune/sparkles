@@ -470,19 +470,28 @@ fn data_on_the_lattice_keeps_the_coarse_invalidation() {
     }
 }
 
-/// More entries than the walk reads between two polls.
+/// More entries than the invalidation reads between two polls.
 const MANY: usize = POLL_INVALIDATE + 1000;
 
-/// Ontologies whose removal reads more than [`MANY`] entries at one place of the
-/// invalidation for a single context, with the removed axioms.
-fn wide(at: retract::probe::At) -> (String, &'static str) {
+/// An ontology and an edit whose removal reads more than [`POLL_INVALIDATE`] entries
+/// within the scan at one place, so that a poll falls due there wherever the count stood
+/// before it. The loops around the scan do not poll at that place, and where a scan does
+/// not need as many expressions they also run over fewer entries than that.
+fn wide(at: retract::probe::At) -> (String, String) {
     use retract::probe::At;
-    let each = |f: &dyn Fn(usize) -> String| -> String { (0..MANY).map(f).collect() };
+    let each = |n: usize, f: &dyn Fn(usize) -> String| -> String { (0..n).map(f).collect() };
     match at {
-        // the root closure of `X`, over its told superclasses
-        At::Closure => (
-            each(&|i| format!("SubClassOf(:X :C{i})\n")),
-            "SubClassOf(:X :Gone)",
+        // the told superclasses of `X`, which the edit's axiom is looked up in and the
+        // root of `X` derives
+        At::Told | At::Closure | At::Candidates | At::Sorted => (
+            each(MANY, &|i| format!("SubClassOf(:X :C{i})\n")),
+            "SubClassOf(:X :Gone)".into(),
+        ),
+        // more than a quarter as many left sides as `X` has subsumers, none of which is
+        // one, so that all the subsumers of `X` are read
+        At::Removed | At::Subsumers => (
+            each(MANY, &|i| format!("SubClassOf(:X :C{i})\n")),
+            each(MANY / 4 + 200, &|i| format!("SubClassOf(:L{i} :Gone{i})\n")),
         ),
         // the links out of `M` that the lost link into it composes with, each by two
         // rows, whose targets go through the composition's scratch
@@ -494,18 +503,40 @@ fn wide(at: retract::probe::At) -> (String, &'static str) {
                  SubClassOf(ObjectSomeValuesFrom(:t1 :N0) :Q1)
                  SubClassOf(ObjectSomeValuesFrom(:t2 :N1) :Q2)
                  {}",
-                each(&|i| format!("SubClassOf(:M ObjectSomeValuesFrom(:s :N{i}))\n"))
+                each(1500, &|i| format!(
+                    "SubClassOf(:M ObjectSomeValuesFrom(:s :N{i}))\n"
+                ))
             ),
-            "SubClassOf(:A ObjectSomeValuesFrom(:r :M))",
+            "SubClassOf(:A ObjectSomeValuesFrom(:r :M))".into(),
         ),
-        // the sources that keep their links into the cleared `M`
-        At::Reseed => (
+        // `Y` links to `M` by a thousand roles and `A` loses its links by a hundred of
+        // them, whose places add up to 5,050 at least and about 50,000 as they fall
+        At::Buckets => (
+            format!(
+                "SubClassOf(ObjectSomeValuesFrom(:top :M) :Q)
+                 {}",
+                each(1000, &|i| format!(
+                    "SubObjectPropertyOf(:r{i} :top)
+                     SubClassOf(:Y ObjectSomeValuesFrom(:r{i} :M))\n"
+                ))
+            ),
+            each(100, &|i| {
+                format!("SubClassOf(:A ObjectSomeValuesFrom(:r{} :M))\n", 10 * i)
+            }),
+        ),
+        // a hundred sources that keep their links by sixty roles into the cleared `M`
+        At::Reseed | At::Sources => (
             format!(
                 "SubClassOf(ObjectSomeValuesFrom(:r :C) :D)
-                 {}",
-                each(&|i| format!("SubClassOf(:A{i} ObjectSomeValuesFrom(:r :M))\n"))
+                 {}{}",
+                each(60, &|j| format!("SubObjectPropertyOf(:r{j} :r)\n")),
+                each(6000, &|i| format!(
+                    "SubClassOf(:A{} ObjectSomeValuesFrom(:r{} :M))\n",
+                    i / 60,
+                    i % 60
+                ))
             ),
-            "SubClassOf(:M :Old)",
+            "SubClassOf(:M :Old)".into(),
         ),
         At::Idle => unreachable!("no place of the invalidation"),
     }
@@ -515,7 +546,7 @@ fn wide(at: retract::probe::At) -> (String, &'static str) {
 /// checks that the classifier then answers as a fresh one does, also after a later edit.
 fn recovers(at: retract::probe::At, stopped: impl FnOnce(&mut Classifier)) {
     let (rest, edit) = wide(at);
-    let (rest, edit) = (axioms(&rest), axioms(edit));
+    let (rest, edit) = (axioms(&rest), axioms(&edit));
     let mut all = rest.clone();
     all.extend(edit.iter().cloned());
     let mut k = Classifier::of(&all);
@@ -531,21 +562,31 @@ fn recovers(at: retract::probe::At, stopped: impl FnOnce(&mut Classifier)) {
     assert_eq!(got.taxonomy, fresh.taxonomy, "{at:?}: after the return");
 }
 
-/// A long list of one context is read with polls, so that a cancellation inside it stops
-/// the run, and the next run starts again.
+/// Each scan that can be long polls as it reads, so that a cancellation inside it stops
+/// the run, and the next run starts again. A poll of a loop around the scan does not
+/// count, since the place is the scan's alone.
 #[test]
-fn a_cancellation_inside_the_walk_starts_the_next_run_again() {
+fn a_cancellation_inside_a_scan_starts_the_next_run_again() {
     use retract::probe::{At, at as place};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    for at in [At::Closure, At::Walk, At::Reseed] {
+    for at in [
+        At::Told,
+        At::Removed,
+        At::Subsumers,
+        At::Closure,
+        At::Candidates,
+        At::Sorted,
+        At::Buckets,
+        At::Compose,
+        At::Sources,
+    ] {
         recovers(at, |k| {
             let hit = Arc::new(AtomicBool::new(false));
             let seen = hit.clone();
             let stop = Limits {
                 cancelled: Some(Arc::new(move || {
-                    // the walk of links polls inside their composition or beside it
-                    let here = place() == at || at == At::Walk && place() == At::Compose;
+                    let here = place() == at;
                     if here {
                         seen.store(true, Ordering::Relaxed);
                     }
@@ -585,6 +626,28 @@ fn scratch(limits: &Limits) -> Scratch<'_> {
         peak: 0,
         lists: 0,
     }
+}
+
+/// The entries counted past the threshold go to the next poll.
+#[test]
+fn the_count_of_work_carries_over_a_poll() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    let counted = Limits {
+        cancelled: Some(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..limits(1)
+    };
+    let mut work = retract::Work::new(&counted);
+    let each = POLL_INVALIDATE / 2 + 1;
+    for _ in 0..POLL_INVALIDATE {
+        work.tick(each).unwrap();
+    }
+    assert_eq!(polls.load(Ordering::Relaxed), each);
 }
 
 /// A composition over several rows admits its scratch before it grows, counts it among

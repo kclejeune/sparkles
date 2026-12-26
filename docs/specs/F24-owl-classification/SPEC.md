@@ -1458,9 +1458,13 @@ Up to four sets take a bit for each interned expression, and two sets of context
 for each context. The walk also keeps eight bytes for each context. Its queue of lost facts,
 the root derivations of the contexts it visits and the scratch of role compositions have no
 fixed bound and grow with what the removal reaches. The run releases all of it before the
-saturation. The invalidation counts each entry it reads and polls for a deadline or a
-cancellation every 4,096 entries, also within the root derivation, the composition and the
-links of one context. An invalidation that stops with an error leaves no kept contexts, and
+saturation. The invalidation keeps one count of the entries it reads through all its phases
+and polls for a deadline or a cancellation every 4,096 entries. Its searches of told
+subsumers, of a context's subsumers and of its links by role poll within the list, as do the
+root derivation and the sorts. Two reads count a list as a whole before they take it. The
+subsumers of a context that keeps them in a list are at most 12, and a composition over
+several rows counts the targets of each row and the superroles of each target, whose numbers
+the role box bounds. An invalidation that stops with an error leaves no kept contexts, and
 the next run starts again.
 
 A kept run also measures its contexts less often. Their bytes carry over from the last run
