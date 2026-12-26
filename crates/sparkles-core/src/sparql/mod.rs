@@ -116,6 +116,23 @@ pub fn nfc(s: &str) -> String {
         .normalize(s)
         .into_owned()
 }
+
+/// Whether the full canonical decomposition of `c` begins with a starter, a character of
+/// combining class 0. Normalization never moves a mark across such a character, so what
+/// precedes it can change only by composing with it.
+pub fn nfc_starter(c: char) -> bool {
+    use icu_normalizer::properties::{
+        CanonicalCombiningClassMapBorrowed, CanonicalDecompositionBorrowed, Decomposed,
+    };
+    let decomposition = CanonicalDecompositionBorrowed::new();
+    let mut first = c;
+    while let Decomposed::Singleton(d) | Decomposed::Expansion(d, _) =
+        decomposition.decompose(first)
+    {
+        first = d;
+    }
+    CanonicalCombiningClassMapBorrowed::new().get_u8(first) == 0
+}
 #[cfg(test)]
 use oxrdf::BlankNode;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, Triple};

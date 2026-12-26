@@ -511,26 +511,47 @@ const NORMALIZED_SHRINK: usize = 4;
 const NORMALIZED_PART: usize = 1 << 16;
 
 /// [`normalize`] in parts, with `check` before each part and at the end. A part ends before
-/// an ASCII character or a common ideograph, which NFC never joins to what precedes it, and
-/// not inside a `\r\n`. A text without such a character is one part.
+/// a starter that does not compose with the end of the part, in any script, and not inside
+/// a `\r\n`. Only a run of combining marks has no such place, and it stays in one part.
 fn normalize_by<E>(text: &str, check: impl Fn() -> Result<(), E>) -> Result<String, E> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut from = NORMALIZED_PART;
     while !rest.is_empty() {
         check()?;
-        let mut from = NORMALIZED_PART.min(rest.len());
+        from = from.min(rest.len());
         while !rest.is_char_boundary(from) {
             from += 1;
         }
-        let end = rest[from..]
-            .find(|c: char| (c.is_ascii() && c != '\n') || ('\u{4e00}'..='\u{9fff}').contains(&c))
-            .map_or(rest.len(), |n| from + n);
-        let (part, tail) = rest.split_at(end);
-        out.push_str(&normalize(part));
-        rest = tail;
+        let next = rest[from..]
+            .char_indices()
+            .find(|&(_, c)| c != '\n' && sparkles::sparql::nfc_starter(c));
+        let end = next.map_or(rest.len(), |(n, _)| from + n);
+        let part = normalize(&rest[..end]);
+        if let Some((_, c)) = next
+            && composes(&part, c)
+        {
+            // the part has to hold `c` too; only a few starters in a row compose, such as
+            // the three letters of a Hangul syllable, so this repeats a few times at most
+            from = end + c.len_utf8();
+            continue;
+        }
+        out.push_str(&part);
+        rest = &rest[end..];
+        from = NORMALIZED_PART;
     }
     check()?;
     Ok(out)
+}
+
+/// Whether the starter `next` composes with the last character of the normalized `part`.
+fn composes(part: &str, next: char) -> bool {
+    use sparkles::sparql::nfc;
+    let Some(last) = part.chars().next_back() else {
+        return false;
+    };
+    let next = next.to_string();
+    nfc(&format!("{last}{next}")) != format!("{last}{}", nfc(&next))
 }
 
 /// A page as normalized Markdown, within the deadline, until the cancel and up to a size
@@ -714,6 +735,14 @@ mod tests {
             "e\u{301}\r\n\u{301}x",
             "\r\n\r\r\n",
             "\u{1100}\u{1161}\u{11a8}中",
+            // the letters of a syllable, which are starters and compose
+            "\u{1100}\u{1161}\u{11a8}",
+            "\u{ac00}\u{11a8}",
+            "\u{cc6}\u{cc2}\u{cd5}",
+            "\u{9c7}\u{9be}",
+            // a mark that decomposes to two, of which the first moves before the vowel
+            "\u{f40}\u{f72}\u{f73}",
+            "\u{e9}\u{323}",
         ] {
             for pad in NORMALIZED_PART - 12..=NORMALIZED_PART {
                 let text = format!("{}{}", "a".repeat(pad), tail.repeat(8));
@@ -721,24 +750,37 @@ mod tests {
                 assert_eq!(parts, Ok(normalize(&text)), "{pad} {tail:?}");
             }
         }
-        let text = "e\u{301} ".repeat(NORMALIZED_PART);
-        let run = |stop_at| {
-            let calls = Cell::new(0);
-            let done = normalize_by(&text, || {
-                calls.set(calls.get() + 1);
-                if calls.get() == stop_at {
-                    Err(())
-                } else {
-                    Ok(())
-                }
-            });
-            (done.is_ok(), calls.get())
-        };
-        // four parts of four bytes a word, and the end
-        let (done, all) = run(0);
-        assert!(done && all >= 4, "{all} checks");
-        for stop_at in 1..=all {
-            assert_eq!(run(stop_at), (false, stop_at));
+        // no script needs an ASCII character or an ideograph for its checks
+        for unit in [
+            "e\u{301} ",
+            "\u{44f}",
+            "\u{628}",
+            "\u{627}\u{654}",
+            "\u{d55c}",
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{e9}",
+            "\u{1f600}",
+        ] {
+            let text = unit.repeat(4 * NORMALIZED_PART / unit.len());
+            let run = |stop_at| {
+                let calls = Cell::new(0);
+                let done = normalize_by(&text, || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == stop_at {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                });
+                (done, calls.get())
+            };
+            let (done, all) = run(0);
+            assert!(done == Ok(normalize(&text)), "{unit:?}");
+            // four parts and the end
+            assert!(all >= 5, "{unit:?}: {all} checks");
+            for stop_at in 1..=all {
+                assert_eq!(run(stop_at), (Err(()), stop_at), "{unit:?}");
+            }
         }
     }
 
