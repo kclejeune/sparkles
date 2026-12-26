@@ -936,18 +936,27 @@ public class JenaClients {
 
     // ----------------------------------------------------------- direct naming ----
 
+    /**
+     * A request on the graph that {@code graph} names directly. GSP has directGraphName
+     * from a later Jena 6 release on, and the JVM binding compiles this file against Jena
+     * 5.6 too, where it runs only {@link #protocols}, so the method is looked up here.
+     */
+    static GSP direct(String ds, String graph) throws ReflectiveOperationException {
+        return (GSP) GSP.class.getMethod("directGraphName", String.class).invoke(GSP.service(ds), graph);
+    }
+
     static void directNaming(String ds) {
         check("gsp direct naming: PUT/GET/POST/DELETE /jc/graphs/one", () -> {
             String g = ds + "/graphs/one";
-            GSP.service(ds).directGraphName(g).PUT(graph(TRIPLES));
-            expectIso(graph(TRIPLES), GSP.service(ds).directGraphName(g).GET(), "GET after PUT");
+            direct(ds, g).PUT(graph(TRIPLES));
+            expectIso(graph(TRIPLES), direct(ds, g).GET(), "GET after PUT");
             try ( QueryExec qe = QueryExecHTTP.service(ds + "/sparql")
                     .query("ASK { GRAPH <" + g + "> { ?s ?p ?o } }").build() ) {
                 expect(qe.ask(), "the graph is named by the request URL");
             }
-            GSP.service(ds).directGraphName(g).POST(graph(OTHER));
-            expectEq(graph(TRIPLES).size() + graph(OTHER).size(), GSP.service(ds).directGraphName(g).GET().size(), "POST adds");
-            GSP.service(ds).directGraphName(g).DELETE();
+            direct(ds, g).POST(graph(OTHER));
+            expectEq(graph(TRIPLES).size() + graph(OTHER).size(), direct(ds, g).GET().size(), "POST adds");
+            direct(ds, g).DELETE();
             Resp r = get(g);
             expectStatus(404, r, "deleted");
         });
