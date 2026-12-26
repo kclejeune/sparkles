@@ -889,10 +889,12 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         fn accept<A: Account>(
             machine: &mut Machine,
             account: &mut Option<A>,
+            kept: u64,
             message: &[u8],
         ) -> Step {
+            let limit = account.as_ref().map_or(u64::MAX, |a| a.limit());
             let mut total = 0u64;
-            machine.accept(message, &mut |n| {
+            machine.accept(message, limit.saturating_sub(kept), &mut |n| {
                 total += n as u64;
                 account.as_mut().is_none_or(|a| a.resize(total))
             })
@@ -900,8 +902,11 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         if self.decoded.is_none() {
             self.decoded = Some(self.backend.account());
         }
+        // what is held beside the decoded values, even when nobody else sends anything
+        let login = self.login_input.as_ref().map_or(0, |a| a.held());
+        let kept = login + message.capacity() as u64;
         if message.len() < LARGE_MESSAGE {
-            let step = accept(&mut self.machine, &mut self.decoded, &message);
+            let step = accept(&mut self.machine, &mut self.decoded, kept, &message);
             drop(message);
             self.queue.decoded();
             return step;
@@ -909,7 +914,7 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
         let mut machine = std::mem::replace(&mut self.machine, Machine::new(self.version));
         let mut account = self.decoded.take();
         let done = tokio::task::spawn_blocking(move || {
-            let step = accept(&mut machine, &mut account, &message);
+            let step = accept(&mut machine, &mut account, kept, &message);
             drop(message);
             (step, machine, account)
         });
@@ -1028,8 +1033,13 @@ impl<B: Backend, W: AsyncWrite + Unpin + Send> Executor<'_, B, W> {
                 self.login_input = self.decoded.take();
                 self.logon_by = None;
                 self.anonymous = None;
+                // a longer message could not be held even by an idle server
+                let account = self.backend.account();
+                let login = self.login_input.as_ref().map_or(0, |a| a.held());
+                let room = account.limit().saturating_sub(login);
+                let room = usize::try_from(room).unwrap_or(usize::MAX);
                 self.queue
-                    .authenticate(self.config.max_message, self.backend.account());
+                    .authenticate(self.config.max_message.min(room), account);
                 plain(if self.version >= Version::V5_8 {
                     vec![("advertised_address", Value::string(self.advertised(None)))]
                 } else {

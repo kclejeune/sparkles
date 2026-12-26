@@ -64,12 +64,9 @@ pub async fn serve(
     listener: TcpListener,
     transport: Transport,
     default: Option<String>,
-    mut config: Config,
+    config: Config,
     stop: impl Future<Output = ()> + Send,
 ) {
-    // a longer message could never be charged, and a client would send it again and again
-    let most = usize::try_from(st.admission.bolt_meter().limit()).unwrap_or(usize::MAX);
-    config.max_message = config.max_message.min(most);
     let stats = Arc::new(Stats::default());
     let shown = stats.clone();
     let _ = st
@@ -132,6 +129,14 @@ impl Account for Input {
         }
         drop(self.0.split(held - bytes));
         true
+    }
+
+    fn held(&self) -> u64 {
+        self.0.bytes() as u64
+    }
+
+    fn limit(&self) -> u64 {
+        self.0.limit()
     }
 }
 

@@ -1020,7 +1020,8 @@ async fn a_query_fits_a_small_pool() {
     let mut input = server.account();
     assert!(input.resize(1 << 20) && input.resize(1000));
     assert!(!input.resize(1 << 40));
-    assert_eq!((input.0.bytes(), pool.granted()), (1000, 0));
+    assert_eq!((input.held(), pool.granted()), (1000, 0));
+    assert!((4 << 20..=256 << 20).contains(&input.limit()));
 }
 
 /// The time of a request covers the steps before its query.

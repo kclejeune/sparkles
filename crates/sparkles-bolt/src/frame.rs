@@ -42,6 +42,13 @@ impl Dechunker {
                 if n == 0 {
                     return Ok(None);
                 }
+                let need = self.message.len() + n;
+                if need > self.message.capacity() {
+                    // the buffer grows by doubling, but not beyond the longest message
+                    let room = self.message.capacity().saturating_mul(2);
+                    let room = room.min(limit).max(need);
+                    self.message.reserve_exact(room - self.message.len());
+                }
                 self.message.extend_from_slice(&input[..n]);
                 *input = &input[n..];
                 self.left -= n;
@@ -64,7 +71,9 @@ impl Dechunker {
                 self.started = true;
             } else if self.started {
                 self.started = false;
-                return Ok(Some(Event::Message(std::mem::take(&mut self.message))));
+                let mut message = std::mem::take(&mut self.message);
+                message.shrink_to_fit();
+                return Ok(Some(Event::Message(message)));
             } else {
                 return Ok(Some(Event::KeepAlive));
             }
@@ -226,6 +235,26 @@ mod tests {
         let mut d = Dechunker::default();
         assert_eq!(d.next(&mut &[0xFF, 0xFF, 1][..], LIMIT), Ok(None));
         assert!(d.partial() && d.held() < 64);
+    }
+
+    /// The buffer of a message is never longer than the limit, and keeps no spare room.
+    #[test]
+    fn a_buffer_grows_up_to_the_limit() {
+        let size = 50_000;
+        let bytes = chunked(|put| put(&vec![7; size]));
+        let limit = size + 1;
+        let mut d = Dechunker::default();
+        let mut done = None;
+        for mut part in bytes.chunks(777) {
+            while let Some(e) = d.next(&mut part, limit).unwrap() {
+                done = Some(e);
+            }
+            assert!(d.held() <= limit, "{}", d.held());
+        }
+        let Some(Event::Message(m)) = done else {
+            panic!()
+        };
+        assert_eq!((m.len(), m.capacity()), (size, size));
     }
 
     #[test]

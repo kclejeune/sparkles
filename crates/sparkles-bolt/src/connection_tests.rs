@@ -25,6 +25,8 @@ struct Fake {
     produced: Arc<AtomicU64>,
     /// the bytes that all accounts hold
     input: Arc<AtomicU64>,
+    /// the most that they can hold, or 0 for much
+    most: Arc<AtomicU64>,
 }
 
 struct Held(Arc<AtomicI64>);
@@ -55,17 +57,30 @@ struct Cursor {
 struct Metered {
     held: u64,
     total: Arc<AtomicU64>,
+    most: Arc<AtomicU64>,
 }
 
 impl Account for Metered {
     fn resize(&mut self, bytes: u64) -> bool {
-        if bytes >= 1 << 30 {
+        let others = self.total.load(Ordering::SeqCst) - self.held;
+        if bytes > self.held && others + bytes > self.limit() {
             return false;
         }
         self.total.fetch_add(bytes, Ordering::SeqCst);
         self.total.fetch_sub(self.held, Ordering::SeqCst);
         self.held = bytes;
         true
+    }
+
+    fn held(&self) -> u64 {
+        self.held
+    }
+
+    fn limit(&self) -> u64 {
+        match self.most.load(Ordering::SeqCst) {
+            0 => 1 << 30,
+            most => most,
+        }
     }
 }
 
@@ -86,6 +101,7 @@ impl Backend for Fake {
         Metered {
             held: 0,
             total: self.input.clone(),
+            most: self.most.clone(),
         }
     }
 
@@ -1063,6 +1079,38 @@ async fn open_work_keeps_its_input_charged() {
     c.send(&simple(Kind::Logoff)).await;
     c.expect(&[EMPTY]).await;
     assert_eq!(now(), 0);
+}
+
+/// A client can send a message again when others held the memory for it, and not when the
+/// message needs more than there is.
+#[tokio::test]
+async fn a_message_that_never_fits_is_not_transient() {
+    let long = map(&[("text", text(&"x".repeat(40_000)))]);
+    let query = request(Kind::Run, vec![text("rows 1"), long, map(&[])]);
+    // the message and its values take a little more than 80,000 bytes
+    for (most, others, want) in [
+        (30_000, 0, Some(Status::InvalidFormat)),
+        (60_000, 0, Some(Status::OutOfMemory)),
+        (100_000, 30_000, Some(Status::MemoryPool)),
+        (100_000, 0, None),
+    ] {
+        let mut c = Client::negotiated(config(), Version::V5_8).await;
+        c.fake.most.store(most, Ordering::SeqCst);
+        c.send(&[hello(), logon("right")].concat()).await;
+        c.success().await;
+        c.success().await;
+        c.fake.input.fetch_add(others, Ordering::SeqCst);
+        c.send(&query).await;
+        match want {
+            None => {
+                c.success().await;
+            }
+            Some(status) => {
+                assert_eq!(c.answer().await, failure(status), "{most} {others}");
+                assert_eq!(c.next().await, None);
+            }
+        }
+    }
 }
 
 /// A transaction that opens too late is released and not reported as open.

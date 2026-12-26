@@ -6692,7 +6692,9 @@ A failure has the Neo4j code that drivers expect, and on Bolt 5.8 a GQLSTATUS to
 starts with the `code` or the budget of the equal HTTP error and ends with the request id, which
 is in the access log. The [mapping](specs/F29-bolt-protocol/SPEC.md#9-error-and-status-mapping)
 lists all codes. Drivers retry a `TransientError`, which is used for rate limits, a full memory
-pool, datasets that are opening and bookmarks that did not arrive.
+pool or input allowance, datasets that are opening and bookmarks that did not arrive. A message
+whose bytes and values together exceed the whole input allowance fails with
+`Neo.ClientError.General.TransactionOutOfMemoryError`, which drivers do not retry.
 
 ## `application/x-sparkles+json` (UI result format)
 

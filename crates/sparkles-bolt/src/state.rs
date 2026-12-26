@@ -143,18 +143,35 @@ impl Machine {
         self.open.len()
     }
 
-    /// Decide what a message does. `charge` admits the memory of its decoded values.
-    pub fn accept(&mut self, message: &[u8], charge: &mut dyn FnMut(usize) -> bool) -> Step {
-        let decoded = match decode_message(message, charge) {
+    /// Decide what a message does. `charge` admits the memory of its decoded values, of
+    /// which the server can never hold more than `most` bytes.
+    pub fn accept(
+        &mut self,
+        message: &[u8],
+        most: u64,
+        charge: &mut dyn FnMut(usize) -> bool,
+    ) -> Step {
+        let mut needed = 0u64;
+        let decoded = decode_message(message, &mut |n| {
+            needed = needed.saturating_add(n as u64);
+            needed <= most && charge(n)
+        });
+        let decoded = match decoded {
             Ok(s) => s,
             Err(DecodeError::Memory) => {
-                return self.refuse(
+                let failure = if needed > most {
+                    // a client must not send it again
+                    Failure::new(
+                        Status::OutOfMemory,
+                        "the message needs more memory than the server has for the input of clients",
+                    )
+                } else {
                     Failure::new(
                         Status::MemoryPool,
                         "the server has no memory for this message now",
-                    ),
-                    true,
-                );
+                    )
+                };
+                return self.refuse(failure, true);
             }
             Err(e) => {
                 return self.refuse(Failure::new(Status::InvalidFormat, e.to_string()), true);
@@ -352,7 +369,7 @@ mod tests {
     }
 
     fn accept(m: &mut Machine, message: &[u8]) -> Step {
-        m.accept(message, &mut |_| true)
+        m.accept(message, u64::MAX, &mut |_| true)
     }
 
     /// Perform a request that must be accepted.
@@ -586,12 +603,35 @@ mod tests {
             accept(&mut m, &[0xB1, 0x10, 0xDF]),
             Step::Refuse { close: true, .. }
         ));
-        let mut m = at(State::Ready);
-        let step = m.accept(&message(Kind::Run), &mut |_| false);
-        let Step::Refuse { failure, .. } = step else {
-            panic!()
-        };
-        assert_eq!(failure.status, Status::MemoryPool);
+    }
+
+    /// Memory that others hold now can come back, and more than there is cannot.
+    #[test]
+    fn a_message_that_never_fits_is_told_apart() {
+        let run = message(Kind::Run);
+        let mut size = 0;
+        let step = at(State::Ready).accept(&run, u64::MAX, &mut |n| {
+            size += n as u64;
+            true
+        });
+        assert!(matches!(step, Step::Perform { .. }) && size > 0);
+        let step = at(State::Ready).accept(&run, size, &mut |_| true);
+        assert!(matches!(step, Step::Perform { .. }), "{step:?}");
+        for (most, free, status) in [
+            (size, false, Status::MemoryPool),
+            (size - 1, true, Status::OutOfMemory),
+            (0, false, Status::OutOfMemory),
+        ] {
+            let mut m = at(State::Ready);
+            let step = m.accept(&run, most, &mut |_| free);
+            let Step::Refuse { failure, close } = step else {
+                panic!("{step:?}")
+            };
+            assert_eq!((failure.status, close), (status, true));
+            assert_eq!(m.state(), State::Defunct);
+        }
+        assert_eq!(Status::OutOfMemory.classification(), "CLIENT_ERROR");
+        assert_eq!(Status::MemoryPool.classification(), "TRANSIENT_ERROR");
     }
 
     proptest::proptest! {

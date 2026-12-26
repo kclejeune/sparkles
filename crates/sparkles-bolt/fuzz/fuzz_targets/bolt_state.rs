@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(machine.results(), 0);
         }
         let before = machine.state();
-        match machine.accept(message, &mut |_| true) {
+        match machine.accept(message, u64::MAX, &mut |_| true) {
             Step::Perform { .. } => {
                 assert_ne!(before, State::Defunct);
                 match end % 4 {

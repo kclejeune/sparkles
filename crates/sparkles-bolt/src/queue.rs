@@ -283,6 +283,14 @@ mod tests {
         fn resize(&mut self, bytes: u64) -> bool {
             bytes <= self.0
         }
+
+        fn held(&self) -> u64 {
+            0
+        }
+
+        fn limit(&self) -> u64 {
+            self.0
+        }
     }
 
     fn queue() -> Queue<Limit> {
@@ -349,6 +357,14 @@ mod tests {
         fn resize(&mut self, bytes: u64) -> bool {
             self.0.store(bytes, Ordering::Relaxed);
             true
+        }
+
+        fn held(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn limit(&self) -> u64 {
+            u64::MAX
         }
     }
 

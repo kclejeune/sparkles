@@ -60,11 +60,6 @@ impl Meter {
         }
     }
 
-    /// The most bytes that all its credits can hold together.
-    pub fn limit(&self) -> u64 {
-        self.limit
-    }
-
     fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -92,6 +87,11 @@ impl Credit {
 
     pub fn bytes(&self) -> usize {
         self.bytes as usize
+    }
+
+    /// The most bytes that all credits of its meter can hold together.
+    pub fn limit(&self) -> u64 {
+        self.meter.limit
     }
 
     pub fn split(&mut self, bytes: usize) -> Self {

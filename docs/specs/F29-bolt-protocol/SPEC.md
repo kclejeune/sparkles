@@ -624,9 +624,9 @@ used only where the same request can succeed later. Bolt 5.4 and 5.6 receive `co
 | Bookmark not reached in time | `Neo.TransientError.Transaction.BookmarkTimeout` | `08N13` |
 | Server timeout, or a `tx_timeout` lowered to the cap | `Neo.ClientError.Transaction.TransactionTimedOut` | `25N14` |
 | Client's `tx_timeout`, when not lowered to the cap (§7.3) | `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | `25N14` |
-| `memory` budget | `Neo.ClientError.General.TransactionOutOfMemoryError` | `51N73` |
+| `memory` budget, or a message that needs more than the whole input allowance (§11) | `Neo.ClientError.General.TransactionOutOfMemoryError` | `51N73` |
 | Other per-query budgets, transaction idle timeout, administrator cancel | `Neo.ClientError.Transaction.Terminated` | `25N14` |
-| Server memory pool in use | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` | `51N72` |
+| Server memory pool or input allowance in use | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` | `51N72` |
 | Rate limit | `Neo.TransientError.Request.NoThreadsAvailable` | `51N66` |
 | Too many open results in a transaction | `Neo.ClientError.Request.Invalid` | `51N66` |
 | Internal error | `Neo.DatabaseError.General.UnknownError` | `50N42` |
@@ -716,7 +716,10 @@ unauthenticated share keeps peers that never log in from occupying every slot. T
 input of authenticated connections and what open results and transactions keep of it are charged
 to an allowance of one sixteenth of the available memory, from 4 to 256 MiB. This allowance is
 separate from the query memory pool, because a request holds its input while it waits for the
-grant of its query. A message can be no longer than the allowance.
+grant of its query. While a message is decoded, its bytes and its values are held together. A
+message that does not fit beside the credentials of its user, even when nobody else sends
+anything, fails with a `ClientError`, so that drivers do not send it again. When the allowance
+is only in use, the failure is a `TransientError`.
 
 Logs never contain `credentials`, parameter values or `tx_metadata`. A `LOGON` failure
 answers with the same message whether the user or the password was wrong.

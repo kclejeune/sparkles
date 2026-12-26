@@ -17,6 +17,13 @@ use tungstenite::http::{HeaderMap, StatusCode};
 pub trait Account: Send + Sync {
     /// Hold `bytes` in place of what was held. `false` leaves the account as it was.
     fn resize(&mut self, bytes: u64) -> bool;
+
+    /// The bytes held now.
+    fn held(&self) -> u64;
+
+    /// The most bytes that all accounts can hold together. What needs more can never be
+    /// held, however little the others take.
+    fn limit(&self) -> u64;
 }
 
 /// Ends a request. The flag is for the engine's checks, and [`Cancel::cancelled`] for
