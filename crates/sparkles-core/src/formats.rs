@@ -1708,6 +1708,12 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                         n => read += n,
                     }
                 }
+                // A log without a header record is refused as its reader refuses it. A
+                // first record that a crash cut short or left as zeros is an empty log.
+                if crate::store::wal::is_headerless(&header[..read]) {
+                    let what = wal.display().to_string();
+                    WAL.check(&what, crate::store::wal::HEADERLESS_VERSION, None)?;
+                }
                 if read >= 12 && header[..8] == crate::store::wal::MAGIC {
                     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
                     // A torn header may end in zeros, and its log is empty. A complete one

@@ -425,6 +425,14 @@ pub(super) fn zero_header_damage(path: &Path, extent: u64) -> Error {
     ))
 }
 
+/// Whether a log whose first bytes are `first` is the pre-release headerless form: it has
+/// a whole first record, which is neither a header record nor zeros.
+pub(crate) fn is_headerless(first: &[u8]) -> bool {
+    first
+        .get(..WAL_REC)
+        .is_some_and(|rec| rec[0] != WAL_HEADER && !is_zero_record(rec))
+}
+
 /// The version of a log whose first bytes are `first` and whose length is `total`. A
 /// log whose first record is not a header record is the pre-release headerless form,
 /// version 0, and is refused. A header that a crash at the log's creation tore before
@@ -487,7 +495,7 @@ pub fn file_version(path: &Path) -> Result<u32> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, 0),
         Err(e) => return Err(e.into()),
     };
-    if n == WAL_REC && buf[0] != WAL_HEADER && !is_zero_record(&buf) {
+    if is_headerless(&buf[..n]) {
         return Ok(HEADERLESS_VERSION);
     }
     version_at_start(&buf[..n], total, path)

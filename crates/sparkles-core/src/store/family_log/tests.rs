@@ -1,6 +1,6 @@
 use super::*;
 use crate::budgeted::Unlimited;
-use crate::replication::v2::{Body, DataCommit, EventV2, IdentityMap, SettingsUpdate, TermStart};
+use crate::replication::v2::{Body, DataCommit, IdentityMap, SettingsUpdate, TermStart};
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -573,6 +573,31 @@ fn journal_refuses_damage_and_unknown_versions() {
     assert!(parse_journal(&whole[..HEADER], &path).is_err());
     // a declared length past the limit allocates nothing and is no frame
     assert!(sealed_body(&u32::MAX.to_le_bytes()).is_none());
+}
+
+/// A data commit belongs to its member's log. Among the events it is refused wherever it is:
+/// before the cut, next in the order, or after a hole.
+#[test]
+fn recovery_refuses_a_data_commit_among_the_events() {
+    let start = genesis();
+    let settings = settings_after(&start, "a");
+    let cut = start.follow(&settings).unwrap();
+    let bulk = Found::Event(Arc::new(bulk_after(&start)));
+    let mut later = cut.clone();
+    later.stream_pos += 5;
+    let later = Found::Event(Arc::new(bulk_after(&later)));
+    let first = Found::Event(Arc::new(settings));
+    for (cut, sources) in [
+        (&start, vec![vec![bulk.clone()]]),
+        (&cut, vec![vec![bulk]]),
+        (&start, vec![vec![first.clone(), later.clone()]]),
+        (&start, vec![vec![first], vec![later]]),
+    ] {
+        match recover(cut, &sources, 0) {
+            Err(Error::Corrupt(e)) => assert!(e.contains("is not a journal event"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// A term start that rolls the term back is a correctly hashed record, so only the rules of

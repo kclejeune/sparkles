@@ -19,7 +19,9 @@
 use crate::access::Preparation;
 use crate::budgeted::Control;
 use crate::error::{Error, Result};
-use crate::replication::v2::{EnvelopeV2, MAX_EVENT, RecordHeader, RecordStamp, StreamCut};
+use crate::replication::v2::{
+    EnvelopeV2, EventV2, MAX_EVENT, RecordHeader, RecordStamp, StreamCut,
+};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -347,7 +349,7 @@ pub enum Found {
         seq: u64,
         payload_digest: Hash,
     },
-    /// An event of the journal.
+    /// An event of the journal, which is never a data commit.
     Event(Arc<EnvelopeV2>),
 }
 
@@ -381,7 +383,8 @@ const POLL: usize = 1 << 12;
 /// evidence names: a published catalog entry, an applied cut, a selected base, or a later
 /// record written after a completed fence. A hole at or below it, two records at one
 /// position on either side of the hole, a source out of order, and a record that a
-/// follower at the same cut would refuse are corruption, and nothing is repaired. An
+/// follower at the same cut would refuse are corruption, and nothing is repaired. So is a
+/// data commit among the events, wherever it is, because the journal never holds one. An
 /// event that this release does not apply is unsupported.
 ///
 /// `control` cancels the merge and admits what it holds beside the sources: a few words for
@@ -414,6 +417,19 @@ pub(crate) fn recover_with<C: Control>(
     control.check(held + cut.memory())?;
     cut.check()?;
     for s in sources {
+        // Checking a data commit takes memory for each of its quads, which nothing here
+        // admits, so it is refused before any event is checked.
+        for f in s {
+            poll()?;
+            if let Found::Event(e) = f
+                && matches!(e.event, EventV2::DataCommit(_))
+            {
+                return Err(damage(format!(
+                    "the data commit at position {} is not a journal event",
+                    f.pos()
+                )));
+            }
+        }
         for w in s.windows(2) {
             poll()?;
             if w[0].pos() >= w[1].pos() {

@@ -3425,7 +3425,8 @@ can be torn. A damaged frame before a complete one is corruption. So is a damage
 it and the bytes after it are longer than the largest event frame, because no single append
 leaves such a tail. An installation replaces the file atomically, so a damaged checkpoint is
 corruption as well. The file is at most 1 GiB, which the writer enforces when it installs the
-file and when it appends. A data commit is never journaled. A reader holds one frame at a
+file and when it appends. A data commit is never journaled, and recovery refuses one among
+the journal's events before it checks any event. A reader holds one frame at a
 time and decodes it in place. It admits every allocation against its memory limit before it
 makes it, and it can be cancelled.
 
@@ -3492,9 +3493,10 @@ then three members, through every schedule and crash. A simulation runs 32 seeds
 exchange format 1 records and mirrors them as format 2 records.
 
 No store selects the ordered formats. This release refuses reader 22 and `wal.log` version 4
-before it changes a file, the lock file included, and it refuses version 0 in a `wal.log`
-header or a generation's `commit.json` in the same way. The store's commit, recovery, compaction, capture and adoption
-paths, the enabling operation, and the format 2 stream and captures over HTTP remain for
+before it changes a file, the lock file included. It refuses version 0 in a `wal.log`
+header or a generation's `commit.json`, and a `wal.log` without a header, in the same way.
+The store's commit, recovery, compaction, capture and adoption paths, the enabling
+operation, and the format 2 stream and captures over HTTP remain for
 [item 66](../ROADMAP-DETAILS.md).
 
 Format 1 is stricter than before. A replica refuses a data or bulk record whose position is

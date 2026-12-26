@@ -1,12 +1,16 @@
 //! Reading and recovering a family's order stay within the memory that they admit.
 use super::caller_allocations::{measure_caller_moving_realloc, serial};
+use oxrdf::{GraphName, NamedNode, Quad};
 use sparkles_core::{
     Error, Result,
     access::Preparation,
+    commit::{CommitInfo, CommitKind},
+    replication::compute_changes_hash,
     replication::v2::{
-        AnchorKind, Body, EnvelopeV2, EventV2, FormerIdentity, IdentityMap, SettingsUpdate,
-        StreamCut, TermEvidence, TermStart,
+        AnchorKind, Body, DataCommit, EnvelopeV2, EventV2, FormerIdentity, IdentityMap,
+        SettingsUpdate, StreamCut, TermEvidence, TermStart,
     },
+    store::DiffOp,
     store::family_log::{FamilyLog, Found, read_journal, recover},
     task::Control,
 };
@@ -22,9 +26,9 @@ const SLACK: u64 = 64 << 10;
 
 /// Run `operation` under each budget, in MiB. Whether it finishes or is refused, its heap
 /// never grows past the budget. The first `refused` budgets are too small and the rest are
-/// enough.
+/// enough. The caller holds [`serial`] from before its fixtures, whose allocations would
+/// otherwise count in the window of another test.
 fn stays_within<T>(budgets: &[u64], refused: usize, operation: impl Fn(&Preparation) -> Result<T>) {
-    let _lock = serial();
     for (i, budget) in budgets.iter().map(|b| b * MIB).enumerate() {
         let preparation = Preparation::new(Control::none(), budget).unwrap();
         let (result, window) = measure_caller_moving_realloc(|| operation(&preparation));
@@ -106,6 +110,7 @@ fn install(path: &Path, cut: &StreamCut, event: &EnvelopeV2) {
 /// A payload of 4 MiB is held twice, in its frame and decoded.
 #[test]
 fn a_large_journal_event_is_held_twice() {
+    let _lock = serial();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("family.log");
     let content = Some(vec![7; 4 << 20]);
@@ -120,6 +125,7 @@ fn a_large_journal_event_is_held_twice() {
 /// Short entries take far more memory decoded than in their frame.
 #[test]
 fn a_journal_event_of_many_entries_is_admitted_as_it_grows() {
+    let _lock = serial();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("family.log");
     let files = (0..50_000).map(|i| (format!("f{i}"), None)).collect();
@@ -132,6 +138,7 @@ fn a_journal_event_of_many_entries_is_admitted_as_it_grows() {
 /// copy of them.
 #[test]
 fn a_long_ancestry_is_admitted_by_the_journal_and_by_recovery() {
+    let _lock = serial();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("family.log");
     let (cut, term) = long_ancestry(20_000);
@@ -143,4 +150,59 @@ fn a_long_ancestry_is_admitted_by_the_journal_and_by_recovery() {
     stays_within(&[1, 2, 3, 8], 3, |p| recover(&cut, &sources, required, p));
     // the cut alone needs less than the cut and the event
     stays_within(&[1, 3], 1, |p| recover(&cut, &[], 0, p));
+}
+
+/// Checking the quads of a data commit takes memory for each of them. Recovery refuses one
+/// among the events before that, however large it is.
+#[test]
+fn a_data_commit_among_the_events_is_refused_before_its_quads_are_checked() {
+    let _lock = serial();
+    let node = |s: String| NamedNode::new(s).unwrap();
+    let changes: Vec<_> = (0..20_000)
+        .map(|i| {
+            let quad = Quad::new(
+                node(format!("http://example.org/s{i}")),
+                node("http://example.org/p".into()),
+                node("http://example.org/o".into()),
+                GraphName::DefaultGraph,
+            );
+            (DiffOp::Add, quad)
+        })
+        .collect();
+    let cut = genesis();
+    let quads = changes.len() as u64;
+    let event = EventV2::DataCommit(DataCommit {
+        branch_id: cut.dataset_id,
+        commit: CommitInfo {
+            seq: 1,
+            timestamp_ms: 1,
+            kind: CommitKind::Update,
+            inserted: quads,
+            deleted: 0,
+            quads,
+            generation: 0,
+            bulk: false,
+            exact: true,
+            reconstructed: false,
+            default_graph: true,
+            unvalidated: false,
+        },
+        next_bnode: 0,
+        message: None,
+        digest: None,
+        merged_from: None,
+        bnode_map: None,
+        configuration: None,
+        control: None,
+        changes: compute_changes_hash(&changes),
+    });
+    let header = cut.next_header().unwrap();
+    let commit = EnvelopeV2::new(header, event, Body::Changes(changes)).unwrap();
+    let sources = [vec![Found::Event(Arc::new(commit))]];
+    let preparation = Preparation::new(Control::none(), MIB).unwrap();
+    let (result, window) =
+        measure_caller_moving_realloc(|| recover(&cut, &sources, 1, &preparation));
+    assert!(matches!(result, Err(Error::Corrupt(_))), "{result:?}");
+    let peak = window.global_peak_delta as u64;
+    assert!(peak <= SLACK, "{peak} bytes to refuse a data commit");
 }

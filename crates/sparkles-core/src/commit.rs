@@ -3429,8 +3429,8 @@ mod tests {
         );
     }
 
-    /// Version 0 in a marker is refused before an open changes anything, as the readers of
-    /// both files refuse it. A header that a crash cut short still reads as an empty log.
+    /// Version 0 in a marker, or a log without a header, is refused before an open changes
+    /// anything, as the readers of both files refuse it. A header that a crash cut short still reads as an empty log.
     #[test]
     fn generation_preflight_refuses_an_explicit_version_zero() {
         let dir = tempfile::tempdir().unwrap();
@@ -3451,6 +3451,20 @@ mod tests {
         check().unwrap();
         std::fs::write(&wal, crate::store::wal::header_record_of(1)).unwrap();
         check().unwrap();
+
+        // a log of records without a header, whatever its first record is
+        for headerless in [vec![1u8; 33], vec![3; 66], [vec![0; 32], vec![1]].concat()] {
+            std::fs::write(&wal, headerless).unwrap();
+            let refused = check().unwrap_err();
+            assert!(matches!(refused, Error::Unsupported(_)), "{refused}");
+            assert!(refused.to_string().contains("wal version 0"), "{refused}");
+        }
+        // a creation that a crash interrupted left less than a record, or only zeros
+        for torn in [vec![], vec![1u8; 32], vec![0; 32], vec![0; 33], vec![0; 99]] {
+            std::fs::write(&wal, torn).unwrap();
+            check().unwrap();
+        }
+        std::fs::remove_file(&wal).unwrap();
 
         std::fs::write(&commit, br#"{"format":0}"#).unwrap();
         assert!(matches!(check(), Err(Error::Unsupported(_))));

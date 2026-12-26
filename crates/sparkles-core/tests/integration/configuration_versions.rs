@@ -432,9 +432,10 @@ fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// A dataset or a log of an ordered family belongs to a later release, and no release wrote
-/// version 0 in a marker. Opening either is refused before any file is created, repaired or
-/// removed, whether or not the dataset records configuration history. That holds for the
-/// lock file too, whether another process held it last or it does not exist.
+/// version 0 in a marker. A log without a header is the pre-release form. Opening any of them
+/// is refused before any file is created, repaired or removed, whether or not the dataset
+/// records configuration history. That holds for the lock file too, whether another process
+/// held it last or it does not exist.
 #[test]
 fn family_preflight_is_read_only() {
     for activated in [false, true] {
@@ -470,6 +471,7 @@ fn family_preflight_is_read_only() {
         for (path, bytes) in [
             (&wal, log_of(sparkles_core::formats::WAL_FAMILY_VERSION)),
             (&wal, log_of(0)),
+            (&wal, vec![1; 66]),
             (&commit, commit_of(3)),
             (&commit, commit_of(0)),
             (&dataset, serde_json::to_vec(&newer).unwrap()),
