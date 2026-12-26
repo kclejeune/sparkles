@@ -1310,6 +1310,15 @@ pub fn resolved(st: &AppState, ds: &Dataset, kind: &'static Kind) -> Resolved {
         tracing::warn!(target: "sparkles::settings", dataset = %ds.name, "{e:#}");
         Value::Object(Map::new())
     });
+    resolved_with(st, ds, kind, rt)
+}
+
+/// [`resolved`], with the error of a runtime file that cannot be read.
+pub fn try_resolved(st: &AppState, ds: &Dataset, kind: &'static Kind) -> anyhow::Result<Resolved> {
+    Ok(resolved_with(st, ds, kind, runtime(st, ds, kind)?))
+}
+
+fn resolved_with(st: &AppState, ds: &Dataset, kind: &'static Kind, rt: Value) -> Resolved {
     let models = st.models();
     resolve_with_index_codec(
         kind,

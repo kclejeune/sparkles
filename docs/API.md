@@ -19363,15 +19363,18 @@ determines. The settings answer lists every configuration with its `name`, `id`,
 `id` is a rename and keeps its reports, reviews, build state and charges. The `revision`
 is a digest of the entry's content.
 
-A reports graph belongs to the configuration whose build wrote it, and the graph records
-that `id` as `gr:reportConfiguration`. A graph with reports and no such record belongs to
-`default`. A settings change that gives an enabled entry a graph with another
+A reports graph belongs to the configuration whose build wrote it. The graph and each
+community and report in it record that `id` as `gr:reportConfiguration`, and those without
+the record belong to `default`. A graph that a direct write filled from two configurations
+belongs to neither. A settings change that gives an enabled entry a graph with another
 configuration's reports is a `409` with `report-graph-conflict`. This covers a rename
 without the `id` and two entries that exchange their graphs. When the settings file or a
 restored file does the same, the entry reads as disabled, its reports are unavailable, and
 `build` and `refresh` answer the same `409`. The status names the owner to a dataset admin.
 `DROP GRAPH` by a writer without graph or triple restrictions discards the reports and
-frees the graph.
+frees the graph. Settings that cannot be read, and named configurations that do not
+validate, make all reports of the dataset unavailable, and `build` and `refresh` answer
+`400` with `invalid-settings`.
 
 A `refresh` keeps the reports whose facts did not change, except those whose text is in
 another language than `language`, which it writes again as `unreviewed`. A change of

@@ -231,7 +231,8 @@ The `graphrag` settings kind has two forms. The single form is the object that C
 defines, and it reads as one configuration named `default`. The named form holds
 `configurations`, `defaultConfiguration` and the dataset's `budget`. A document that is
 ambiguous is refused when it is written, and one that became ambiguous through the
-settings file reads as disabled. Two configurations with one reports graph are refused
+settings file makes every configuration of the dataset unavailable, also under the name
+`default`. Two configurations with one reports graph are refused
 with `409 report-graph-conflict`, two with the same identity are refused, and a default
 that is missing or disabled is refused.
 
@@ -251,13 +252,17 @@ history. Footprints are named by their content, so two reports graphs may share 
 removing it from one graph keeps it for the other.
 
 A reports graph names the configuration whose reports it holds. Every commit of a build
-writes `<G> gr:reportConfiguration "UUID"` into the graph, together with the reports. The
-identity `default` writes no such statement, so its graph is unchanged, and a graph with
-disclosure links and no owner belongs to it. A settings write that gives an enabled
+writes `<G> gr:reportConfiguration "UUID"` into the graph, together with the reports, and
+the same statement about each community and report. The identity `default` writes no such
+statement, so its graph is unchanged, and communities and reports without one belong to it.
+A graph into which a direct write put two histories therefore shows both owners, and it is
+unavailable under either configuration. A settings write that gives an enabled
 configuration another one's graph is refused with `409 report-graph-conflict`. Settings
 that reach that state without a request, such as through the settings file, read as
 disabled for that configuration, so nothing lists, reviews, answers from or builds over
-the other one's reports. The record is part of the data, so a copy of the reports carries
+the other one's reports. A build holds the write lock of the settings from its last check
+of them to its commit, so a settings request sees the reports of a first build or ends that
+build. The record is part of the data, so a copy of the reports carries
 it. Dropping the graph frees it.
 
 A refresh writes a report again when the language of its text is not the configured one,
@@ -300,7 +305,8 @@ division of the dataset's total. What the single form spent belongs to the confi
 - **One run at a time.** A dataset still runs one GraphRAG task at a time over all of its
   configurations, so no fair scheduler is needed yet.
 - **Automatic refresh follows the default configuration only.** `refresh.mode: auto` on
-  another configuration is refused.
+  another configuration is refused. The task is admitted only while the configuration is
+  still the enabled default with `refresh.mode: auto`.
 
 ### Remaining work
 
@@ -317,9 +323,11 @@ division of the dataset's total. What the single form spent belongs to the confi
 ### Tests
 
 Tests with stub providers cover A1 to A5, and A10 for identities and review histories,
-including renames without an `id`, exchanged graphs and settings stored without a request.
-Others cover a change of language, both orders of a migration and a build, and a command
-with `--config` against a server that ignores it.
+including renames without an `id`, exchanged graphs, graphs with two histories, invalid
+settings and settings stored without a request.
+Others cover a change of language, both orders of a migration and a build, a reassignment
+during the commit of a first build, settings that change right before an automatic refresh
+is admitted, and a command with `--config` against a server that ignores it.
 A6 and A7 rest on the guard of C22, whose tests run per reports graph. A8 is covered as
 the refusal of unknown versions and the single settings replacement, without a
 crash-injection test. The part of A9 about restores waits for the backup work above.

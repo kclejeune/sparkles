@@ -1156,3 +1156,303 @@ async fn a_migration_and_an_admission_take_turns() {
     assert_eq!(t["detail"]["written"], 2, "{t}");
     assert_eq!(t["detail"]["configuration"]["name"], "default", "{t}");
 }
+
+/// The reports of the built-in graph stay hidden while the settings are invalid, whether
+/// a named configuration or the default identity wrote them.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_settings_expose_no_reports() {
+    const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
+    for legacy in [false, true] {
+        let f = fixture(4);
+        f.allow_rows().await;
+        let mut v = two(json!({}), json!({}));
+        v["configurations"]["external"]["reportsGraph"] = json!(REPORTS);
+        if legacy {
+            let id = crate::graphrag::configurations::default_id();
+            v["configurations"]["external"]["id"] = json!(id.to_string());
+        }
+        let (s, b) = put(&f.app, v.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        build(&f.app, "").await;
+        let list = communities(&f.app, "").await;
+        let rep = list["communities"][0]["report"]["iri"].clone();
+        assert!(rep.is_string(), "{list}");
+        let held = triples(&f, REPORTS);
+
+        let mut unknown = v.clone();
+        unknown["defaultConfiguration"] = json!("nobody");
+        let mut aliased = v.clone();
+        aliased["configurations"]["internal"]["reportsGraph"] = json!(REPORTS);
+        let mut missing = v.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("defaultConfiguration");
+        let mut unread = v.clone();
+        unread["configurations"]["external"]["levels"] = json!("many");
+        for (what, bad) in [
+            ("unknown default", &unknown),
+            ("aliased graphs", &aliased),
+            ("no default", &missing),
+            ("unreadable entry", &unread),
+        ] {
+            store(&f, bad);
+            for q in ["", "?config=default"] {
+                let at = format!("{what}, legacy {legacy}, {q:?}");
+                let (_, st) = call(&f.app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+                assert_eq!(st["available"], false, "{at}: {st}");
+                assert_eq!(st["enabled"], false, "{at}: {st}");
+                assert!(st["reports"].is_null(), "{at}: {st}");
+                let why = st["reason"].as_str().unwrap();
+                assert!(why.starts_with("invalid-settings"), "{at}: {why}");
+                let list = communities(&f.app, q).await;
+                assert_eq!(list["available"], false, "{at}: {list}");
+                assert_eq!(list["communities"], json!([]), "{at}: {list}");
+                let review = json!({ "report": rep, "status": "rejected" });
+                let uri = format!("/$/graphrag/org/review{q}");
+                let (s, b) = call(&f.app, "POST", &uri, Some(review)).await;
+                assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {b}");
+                let uri = format!("/$/graphrag/org/build{q}");
+                let (s, b) = call(&f.app, "POST", &uri, None).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{at}: {b}");
+                assert_eq!(b["code"], "invalid-settings", "{at}: {b}");
+            }
+            assert_eq!(triples(&f, REPORTS), held, "{what}");
+        }
+        // the valid settings show them again
+        store(&f, &v);
+        let list = communities(&f.app, "").await;
+        assert_eq!(list["communities"].as_array().unwrap().len(), 2, "{list}");
+    }
+}
+
+/// A direct write that puts two histories into one reports graph leaves it to neither,
+/// although the reports of the single form name no configuration (spec C22b §2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_with_two_histories_belongs_to_neither() {
+    const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
+    let f = fixture(4);
+    f.allow_rows().await;
+    enable(&f.app).await;
+    build(&f.app, "").await;
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["old"] = v["configurations"]["external"].clone();
+    v["configurations"]["old"]["reportsGraph"] = json!(REPORTS);
+    v["configurations"]["old"]["id"] =
+        json!(crate::graphrag::configurations::default_id().to_string());
+    let (s, b) = put(&f.app, v.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    build(&f.app, "").await;
+    let ds = f.st.datasets().get("org").cloned().unwrap();
+    let write = |text: String| {
+        sparkles::sparql::update::update(&ds.store, &text, &Default::default()).unwrap();
+    };
+    let unavailable = |q: &'static str| {
+        let app = f.app.clone();
+        async move {
+            let list = communities(&app, q).await;
+            assert_eq!(list["available"], false, "{q}: {list}");
+            let (_, st) = call(&app, "GET", &format!("/$/graphrag/org{q}"), None).await;
+            let why = st["reason"].as_str().unwrap_or_default();
+            assert!(why.starts_with("report-graph-conflict"), "{q}: {st}");
+            let uri = format!("/$/graphrag/org/build{q}");
+            let (s, b) = call(&app, "POST", &uri, None).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{q}: {b}");
+        }
+    };
+    let rep =
+        communities(&f.app, "?config=external").await["communities"][0]["report"]["iri"].clone();
+    assert!(rep.is_string());
+
+    write(format!(
+        "COPY <{EXTERNAL}> TO <urn:x-sparkles:graphrag:kept>"
+    ));
+    write(format!("ADD <{REPORTS}> TO <{EXTERNAL}>"));
+    unavailable("?config=external").await;
+    let review = json!({ "report": rep, "status": "rejected" });
+    let uri = "/$/graphrag/org/review?config=external";
+    let (s, _) = call(&f.app, "POST", uri, Some(review)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // a settings write refuses the mixed graph too, also under a new name for it
+    let mut edited = v.clone();
+    edited["configurations"]["external"]["language"] = json!("fr");
+    let (s, b) = put(&f.app, edited).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["code"], "report-graph-conflict", "{b}");
+    // the default identity's own graph is untouched
+    let list = communities(&f.app, "?config=old").await;
+    assert_eq!(list["communities"].as_array().unwrap().len(), 2, "{list}");
+
+    // the reports alone, without the graph's own record, are recognized the other way
+    write(format!(
+        "COPY <urn:x-sparkles:graphrag:kept> TO <{EXTERNAL}> ; \
+         DROP GRAPH <urn:x-sparkles:graphrag:kept>"
+    ));
+    let list = communities(&f.app, "?config=external").await;
+    assert_eq!(list["communities"].as_array().unwrap().len(), 2, "{list}");
+    write(format!(
+        "INSERT {{ GRAPH <{REPORTS}> {{ ?s ?p ?o }} }} \
+         WHERE {{ GRAPH <{EXTERNAL}> {{ ?s ?p ?o FILTER(?s != <{EXTERNAL}>) }} }}"
+    ));
+    unavailable("?config=old").await;
+}
+
+/// A settings request that gives the graph of a first build to another configuration waits
+/// for the build's commit and is refused for the reports in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reassignment_waits_for_the_commit_of_a_first_build() {
+    use super::super::build::{self as builds, BuildHookPoint, Mode, Run, set_build_hook};
+    use crate::settings::{GRAPHRAG, http::Op};
+    use std::sync::mpsc;
+    let f = fixture(4);
+    f.allow_rows().await;
+    let both = two(json!({}), json!({}));
+    let (s, b) = put(&f.app, both.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mut next = both;
+    next["configurations"]["external"]["id"] = json!("6f1e4e0c-8f0e-4a53-9a57-0a3f0f6f2f11");
+    let st = f.st.clone();
+    tokio::task::spawn_blocking(move || {
+        let ds = st.datasets().get("org").cloned().unwrap();
+        let settings = crate::graphrag::configurations::selected(&st, &ds);
+        let (tx, rx) = mpsc::channel();
+        let rx = std::rc::Rc::new(rx);
+        let answer = rx.clone();
+        let (st2, ds2) = (st.clone(), ds.clone());
+        let mut fired = false;
+        let _hook = set_build_hook(move |point, _| {
+            if point != BuildHookPoint::BeforeCommit || fired {
+                return;
+            }
+            fired = true;
+            let (st3, ds3, next, tx) = (st2.clone(), ds2.clone(), next.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let r = crate::settings::http::apply(
+                    &st3,
+                    &ds3,
+                    &GRAPHRAG,
+                    Op::Put(next),
+                    None,
+                    None,
+                    None,
+                    "test",
+                );
+                tx.send(r.map(|_| ()).map_err(|e| (e.0, e.1))).unwrap();
+            });
+            let early = rx.recv_timeout(Duration::from_millis(500));
+            assert!(
+                early.is_err(),
+                "the settings changed between the build's last check and its commit: {early:?}"
+            );
+        });
+        let o = builds::run(&Run {
+            st: &st,
+            ds: ds.clone(),
+            settings,
+            mode: Mode::Build,
+            confirmed: true,
+            task: None,
+            task_id: "t1".into(),
+            cancel: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        assert_eq!(o.written, 2, "{o:?}");
+        let (status, body) = answer
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .expect_err("the graph holds the build's reports");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "report-graph-conflict", "{body}");
+        let now = crate::graphrag::configurations::selected(&st, &ds);
+        assert_eq!(now.identity.graph_conflict, None);
+        assert!(now.enabled);
+    })
+    .await
+    .unwrap();
+}
+
+/// Settings that end the automatic refresh between the loop's decision and the admission
+/// of its task admit none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automatic_refresh_is_admitted_under_automatic_settings_only() {
+    use crate::graphrag::refresh::{TickHookPoint, Watch, set_tick_hook, tick_once};
+    let f = fixture(5);
+    f.allow_rows().await;
+    let mut auto = two(json!({}), json!({}));
+    auto["configurations"]["external"]["refresh"] =
+        json!({ "mode": "auto", "debounceSeconds": 1, "minChangedFraction": 0.1 });
+    let (s, b) = put(&f.app, auto.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    build(&f.app, "").await;
+    let mut manual = auto.clone();
+    manual["configurations"]["external"]["refresh"]["mode"] = json!("manual");
+    let mut other = manual.clone();
+    other["defaultConfiguration"] = json!("internal");
+    let mut disabled = other.clone();
+    disabled["configurations"]["external"]["enabled"] = json!(false);
+    let mut removed = other.clone();
+    removed["configurations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("external");
+    let mut t = format!("<{ORG}> {{\n");
+    for i in 0..9 {
+        t.push_str(&format!("<http://ex/x1> <http://ex/note> \"n {i}\" .\n"));
+    }
+    t.push_str("}\n");
+    let ds = f.st.get("org").unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut now = Instant::now();
+        // the loop with `to` stored right before it starts the refresh
+        let mut started = |to: Option<Value>, data: Option<&str>| {
+            store(&f, &auto);
+            let count = || {
+                f.st.tasks
+                    .lock()
+                    .iter()
+                    .filter(|t| t.kind == "graphrag")
+                    .count()
+            };
+            let before = count();
+            let mut w: std::collections::HashMap<String, Watch> = Default::default();
+            tick_once(&f.st, &mut w, now);
+            if let Some(d) = data {
+                ds.store
+                    .load(&[sparkles::io::Source::from_bytes(
+                        d.as_bytes().to_vec(),
+                        sparkles::io::RdfFormat::TriG,
+                        None,
+                    )])
+                    .unwrap();
+            }
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (seen, st, ds2) = (reached.clone(), f.st.clone(), ds.clone());
+            let _hook = set_tick_hook(move |point, _| {
+                if point == TickHookPoint::BeforeSpawn {
+                    seen.set(true);
+                    if let Some(v) = &to {
+                        let kind = &crate::settings::GRAPHRAG;
+                        crate::settings::store_runtime(&st, &ds2, kind, v).unwrap();
+                    }
+                }
+            });
+            for _ in 0..4 {
+                now += Duration::from_secs(1);
+                tick_once(&f.st, &mut w, now);
+                if reached.get() {
+                    break;
+                }
+            }
+            assert!(reached.get(), "the refresh was not due");
+            count() - before
+        };
+        assert_eq!(started(Some(manual), Some(&t)), 0, "manual");
+        assert_eq!(started(Some(other), None), 0, "another default");
+        assert_eq!(started(Some(disabled), None), 0, "disabled");
+        assert_eq!(started(Some(removed), None), 0, "removed");
+        assert_eq!(started(None, None), 1, "unchanged");
+    })
+    .await
+    .unwrap();
+}

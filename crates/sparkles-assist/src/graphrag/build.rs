@@ -23,7 +23,7 @@ use super::identity::{self, Fresh};
 use super::ledger::DatasetLedger;
 use super::projection::{self, Projection};
 use super::report::{self, ChildFinding, ChildReport, EntityInfo, Fact, Rendered};
-use super::settings::GraphragSettings;
+use super::settings::{GraphragSettings, RefreshMode};
 use super::state::{BuildRecord, BuildState, StoredCommunity, StoredPolicy};
 use super::store::{
     self, Activity, Body, CommunityRecord, NewReport, Status, community_quads, report_quads,
@@ -3566,6 +3566,7 @@ pub enum BuildHookPoint {
     PrivatePrepare,
     PrepareAfterCommunity,
     SaveState,
+    BeforeCommit,
 }
 
 #[cfg(test)]
@@ -3631,7 +3632,9 @@ pub fn while_idle<T>(st: &AppState, ds: &Dataset, f: impl FnOnce() -> T) -> Resu
 /// Start a run as a task of kind [`TASK_KIND`], unless a GraphRAG task of the dataset is
 /// queued or running, whose id the error holds. `trigger` names why an automatic
 /// refresh started (§5), and the task's message says so. The run uses the configuration
-/// of `settings` as it is at admission, since a migration may have named it since.
+/// of `settings` as it is at admission, since a migration may have named it since. An
+/// automatic refresh starts only while that configuration is still the default one and
+/// enabled with `refresh.mode` `auto`.
 pub fn spawn(
     st: &Arc<AppState>,
     ds: Arc<Dataset>,
@@ -3649,9 +3652,18 @@ pub fn spawn(
     if let Some(id) = st.active_task(TASK_KIND, &ds.name) {
         return Err(id);
     }
-    let settings = configurations::document(st, &ds)
-        .by_id(settings.identity.id)
-        .unwrap_or(settings);
+    let live = configurations::document(st, &ds).by_id(settings.identity.id);
+    if is_auto
+        && !live.as_ref().is_some_and(|s| {
+            s.enabled && s.identity.is_default && s.refresh.mode == RefreshMode::Auto
+        })
+    {
+        return Err(format!(
+            "the configuration of /{} no longer refreshes by itself",
+            ds.name
+        ));
+    }
+    let settings = live.unwrap_or(settings);
     #[cfg(test)]
     if is_auto {
         fire_build_hook(BuildHookPoint::SpawnPublish, &ds.name);
@@ -4013,8 +4025,10 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         .max(1);
     let graph = r.graph().to_string();
     let mut fp_quads = prep.footprint.quads(&graph);
-    // the graph says whose reports it holds in the commit that writes them
-    fp_quads.extend(configurations::owner_quad(&graph, r.settings.identity.id));
+    // the graph, its communities and its reports say whose they are in the commit that
+    // writes them, so that a graph with two histories shows both
+    let owner = r.settings.identity.id;
+    fp_quads.extend(configurations::owner_quad(&graph, &graph, owner));
     let fp_iri = prep.footprint.iri();
     for depth in (0..depths).rev() {
         r.check()?;
@@ -4042,6 +4056,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                 },
                 &graph,
             ));
+            quads.extend(configurations::owner_quad(&n.iri, &graph, owner));
             let link = |quads: &mut Vec<oxrdf::Quad>, rep: &str| {
                 quads.push(oxrdf::Quad::new(
                     oxrdf::NamedNode::new_unchecked(&n.iri),
@@ -4256,6 +4271,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                 },
                 &graph,
             ));
+            quads.extend(configurations::owner_quad(&iri, &graph, owner));
             links.push((n.iri.clone(), Some(iri.clone())));
             current.insert(i, iri);
         }
@@ -4271,6 +4287,12 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         // builds and reviews of one dataset commit one at a time
         let lock = crate::graphrag::runtime(r.st).lock(&r.ds.name);
         let _held = lock.lock();
+        // no settings request looks at the graph's owner and stores its settings between
+        // the last check of the live ones and the commit
+        let settings_lock =
+            r.st.settings
+                .write_lock(&r.ds.name, &crate::settings::GRAPHRAG);
+        let _settings = settings_lock.lock();
         r.recheck(
             &models,
             &pairs,
@@ -4290,6 +4312,8 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                     .into(),
             ));
         }
+        #[cfg(test)]
+        fire_build_hook(BuildHookPoint::BeforeCommit, &r.ds.name);
         let text = commit_text(&graph, &delete, &stale, &quads);
         let opts = QueryOptions {
             write: sparkles::guard::WriteOptions {

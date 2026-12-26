@@ -389,15 +389,22 @@ pub fn apply(
         }
         return Err(bad(format!("{}: {e}", kind.name)));
     }
-    // no write hands a graph with one configuration's reports to another one
-    if std::ptr::eq(kind, &super::GRAPHRAG)
-        && r.runtime != cur.runtime
-        && let Some(e) = r
-            .typed::<crate::graphrag::configurations::Document>(&ds.name)
-            .conflict_in(&ds.store.snapshot())
-    {
-        let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
-        return Err(err_code(StatusCode::CONFLICT, conflict, e));
+    // no write hands a graph with one configuration's reports to another one. A build holds
+    // the write lock of this kind from its last look at the settings to its commit, so its
+    // reports are either in this snapshot or refused for the settings stored here. The
+    // settings are main's, also when the request names a branch.
+    if std::ptr::eq(kind, &super::GRAPHRAG) && r.runtime != cur.runtime {
+        let next = r.typed::<crate::graphrag::configurations::Document>(&ds.name);
+        let main = ds.main();
+        if let Some(e) = main
+            .as_deref()
+            .into_iter()
+            .chain([ds])
+            .find_map(|d| next.conflict_in(&d.store.snapshot()))
+        {
+            let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
+            return Err(err_code(StatusCode::CONFLICT, conflict, e));
+        }
     }
     if let Some(confirmed) = ingest_confirmation {
         check_ingest_confirmation(&cur, &r, models.as_deref(), confirmed)?;

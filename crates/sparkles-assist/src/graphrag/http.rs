@@ -247,11 +247,12 @@ async fn start(
     let b: BuildBody = body(&b)?;
     let settings = chosen(&st, &ds, &q)?;
     if let Some(why) = &settings.identity.graph_conflict {
-        return Err(err_code(
-            StatusCode::CONFLICT,
-            configurations::REPORT_GRAPH_CONFLICT,
-            why.clone(),
-        ));
+        let (status, code) = if why.starts_with(configurations::REPORT_GRAPH_CONFLICT) {
+            (StatusCode::CONFLICT, configurations::REPORT_GRAPH_CONFLICT)
+        } else {
+            (StatusCode::BAD_REQUEST, configurations::INVALID_SETTINGS)
+        };
+        return Err(err_code(status, code, why.clone()));
     }
     if !settings.enabled {
         return Err(not_enabled());

@@ -635,10 +635,10 @@ fn read_index(
 /// What identifies a committed snapshot's content, for the index cache: its store's
 /// result-cache identity, generation identity, and commit sequence.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CacheKey(sparkles::access::SnapshotContentKey);
+pub(super) struct CacheKey(sparkles::access::SnapshotContentKey);
 
 impl CacheKey {
-    fn of(snap: &Snapshot) -> Option<CacheKey> {
+    pub(super) fn of(snap: &Snapshot) -> Option<CacheKey> {
         sparkles::access::GuardSnapshot::new(snap)
             .content_key()
             .map(CacheKey)
@@ -648,7 +648,7 @@ impl CacheKey {
         snap.content_key().map(CacheKey)
     }
 
-    fn same(&self, o: &CacheKey) -> bool {
+    pub(super) fn same(&self, o: &CacheKey) -> bool {
         self.0 == o.0
     }
 }
