@@ -696,8 +696,10 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let (key, phrase) = (h.join("writer-key"), h.join("phrase"));
+    let second_phrase = h.join("second-phrase");
     private_key(&key, &[65; 32]);
     private_key(&phrase, b"exact writer recovery");
+    private_key(&second_phrase, b"second writer recovery");
     let (identity, recipient) = (h.join("identity"), h.join("recipient"));
     let repo = h.join("encrypted");
     let run = |args: &[&[&str]], code: i32| expect(h, &args.concat(), code);
@@ -723,6 +725,11 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
     run(&[&create, &["--name", "b1"]], 0);
     let slot = ["--passphrase-file", s(&phrase), "--key-label", "offline"];
     run(&[&["repo", "key", "add", "--repo", "enc"], &slot], 0);
+    // This slot has the label that a first identity file would otherwise be given.
+    let second = ["--passphrase-file", s(&second_phrase)];
+    let second_label = ["--key-label", "identity-1"];
+    let add_second = ["repo", "key", "add", "--repo", "enc"];
+    run(&[&add_second, &second, &second_label], 0);
     std::fs::rename(&key, h.join("unavailable-key")).unwrap();
 
     let restored = h.join("restored");
@@ -743,6 +750,10 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
     let refused = run(&[&verify, &phrase, &both, &identity, &label], 1);
     assert!(stderr(&refused).contains("exactly one"));
     run(&[&verify, &identity, &label], 0);
+    let second = ["--repository-passphrase-file", s(&second_phrase)];
+    let second_label = ["--repository-key-label", "identity-1"];
+    run(&[&verify, &second, &identity, &second_label], 0);
+    run(&[&verify, &identity, &second_label], 0);
 }
 
 /// The binary with its home, config and cache directories inside `home`.

@@ -155,9 +155,13 @@ impl NewKeyArgs {
                 },
             });
         }
-        for (i, path) in self.identity_file.iter().enumerate() {
+        // A given label may name another key's slot, so no identity takes it.
+        let identity_labels = (1..)
+            .map(|i| format!("identity-{i}"))
+            .filter(|label| self.key_label.as_ref() != Some(label));
+        for (path, label) in self.identity_file.iter().zip(identity_labels) {
             keys.push(KeyInput {
-                label: format!("identity-{}", i + 1),
+                label,
                 key: KeySource::IdentityFile {
                     path: std::path::absolute(path)?.to_string_lossy().into_owned(),
                 },
