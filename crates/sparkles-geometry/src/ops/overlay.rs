@@ -81,12 +81,17 @@ impl Overlay {
 /// `op(a, b)`, in `a`'s CRS (`b` is transformed into it).
 pub fn overlay(a: &Geom, b: &Geom, op: Overlay) -> Result<Geom, OpError> {
     let b = in_crs(b, &a.crs)?;
-    let (pa, pb) = (Parts::of(&a.g), Parts::of(&b.g));
-    let out = guarded(op.name(), || match op {
-        Overlay::Intersection => pa.intersection(&pb),
-        Overlay::Union => pa.union(pb.clone()),
-        Overlay::Difference => pa.difference(&pb),
-        Overlay::SymDifference => pa.difference(&pb).union(pb.difference(&pa)),
+    // splitting and assembling run area operations too, which can panic on extreme
+    // coordinates
+    let out = guarded(op.name(), || {
+        let (pa, pb) = (Parts::of(&a.g), Parts::of(&b.g));
+        match op {
+            Overlay::Intersection => pa.intersection(&pb),
+            Overlay::Union => pa.union(pb),
+            Overlay::Difference => pa.difference(&pb),
+            Overlay::SymDifference => pa.difference(&pb).union(pb.difference(&pa)),
+        }
+        .assemble()
     })?;
     let (da, db) = (a.dim().max(0), b.dim().max(0));
     let empty_dim = match op {
@@ -94,7 +99,7 @@ pub fn overlay(a: &Geom, b: &Geom, op: Overlay) -> Result<Geom, OpError> {
         Overlay::Difference => da,
         Overlay::Union | Overlay::SymDifference => da.max(db),
     };
-    Ok(match out.assemble() {
+    Ok(match out {
         Some(mut g) => {
             snap_to_inputs(&mut g, &a.g, &b.g);
             made(a, g)
@@ -1486,7 +1491,9 @@ fn intersect_lines(a: &[Line<f64>], b: &[Line<f64>], b_index: &LineIndex, out: &
     }
 }
 
-fn union_all(polys: Vec<Polygon<f64>>) -> MultiPolygon<f64> {
+/// The union of the polygons. An empty polygon has no area and is left out.
+fn union_all(mut polys: Vec<Polygon<f64>>) -> MultiPolygon<f64> {
+    polys.retain(|p| !p.exterior().0.is_empty());
     match polys.len() {
         0 => MultiPolygon(vec![]),
         1 => MultiPolygon(polys),
@@ -2778,6 +2785,67 @@ mod tests {
             "expected POINT(-1e308 0) to survive Difference"
         );
         assert_geom_bits_eq(&diff.g, &pt.g, "extreme_1e308_diff_exact");
+    }
+
+    /// Coordinates past what `geo`'s area operations take are a type error at every stage:
+    /// splitting a multipolygon, combining two areas and clipping curves on assembly.
+    #[test]
+    fn extreme_areas_are_refused_without_a_panic() {
+        let extreme = rect_poly(0.0, 0.0, 1e200, 1e200);
+        let pair = geom_from(Geometry::MultiPolygon(MultiPolygon(vec![
+            extreme.clone(),
+            rect_poly(-2.0, -2.0, -1.0, -1.0),
+        ])));
+        let area = geom_from(Geometry::Polygon(extreme));
+        let small = g(GA);
+        let line = g("LINESTRING(-1 1, 1 1)");
+        let point = g("POINT(-5 -5)");
+        for op in [Intersection, Union, Difference, SymDifference] {
+            for (a, b) in [(&pair, &point), (&point, &pair), (&area, &small)] {
+                assert!(matches!(overlay(a, b, op), Err(OpError::Type(_))), "{op:?}");
+            }
+        }
+        for (a, b) in [(&line, &area), (&area, &line)] {
+            for op in [Union, SymDifference] {
+                assert!(matches!(overlay(a, b, op), Err(OpError::Type(_))), "{op:?}");
+            }
+            assert!(matches!(union_many(&[a, b]), Err(OpError::Type(_))));
+        }
+    }
+
+    /// An empty polygon is no area, so the other side is kept whatever its coordinates.
+    #[test]
+    fn empty_polygons_are_not_areas() {
+        let none = Polygon::new(LineString(vec![]), vec![]);
+        let extreme = rect_poly(0.0, 0.0, 1e200, 1e200);
+        let area = geom_from(Geometry::Polygon(extreme.clone()));
+        let empties = [
+            g("POLYGON EMPTY"),
+            geom_from(Geometry::MultiPolygon(MultiPolygon(vec![
+                none.clone(),
+                none.clone(),
+            ]))),
+        ];
+        for empty in &empties {
+            for (a, b) in [(empty, &area), (&area, empty)] {
+                assert_overlay_parity(a, b, "empty and extreme");
+                assert!(overlay(a, b, Intersection).unwrap().empty);
+                for op in [Union, SymDifference] {
+                    let got = overlay(a, b, op).unwrap();
+                    assert_geom_bits_eq(&got.g, &area.g, "the other side");
+                }
+                let got = union_many(&[a, b]).unwrap().unwrap();
+                assert_geom_bits_eq(&got.g, &area.g, "union_many");
+            }
+            assert!(overlay(empty, &area, Difference).unwrap().empty);
+            let got = overlay(&area, empty, Difference).unwrap();
+            assert_geom_bits_eq(&got.g, &area.g, "nothing removed");
+        }
+        // an empty member beside the extreme one
+        let mixed = geom_from(Geometry::MultiPolygon(MultiPolygon(vec![none, extreme])));
+        let point = g("POINT(-5 -5)");
+        let got = overlay(&point, &mixed, Difference).unwrap();
+        assert_geom_bits_eq(&got.g, &point.g, "point outside");
     }
 
     #[test]

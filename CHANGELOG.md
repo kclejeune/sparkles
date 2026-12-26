@@ -427,8 +427,8 @@
 - SPARQL Query Results XML writes a carriage return inside a value, and a tab or a line feed
   inside an attribute, as a character reference. An XML reader changed them before.
 - RDF/XML and TriX documents may have at most 1,024 namespace declarations in scope at once.
-- An overlay of two areas is refused with a type error where a coordinate is past 2^500,
-  about 3.3e150, which `geo` no longer computes.
+- An overlay that has to combine or clip an area with a coordinate past 2^500 is refused,
+  with a type error. That is about 3.3e150, which `geo` no longer computes.
 - Text indexes keep their stems. The language analyzers use the same Snowball stemmers as
   before, although Tantivy 0.27 moved to others, so no index needs a rebuild.
 
