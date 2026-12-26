@@ -218,8 +218,19 @@ fn a_sample_of_a_delta_stops_at_its_allowance() {
     );
 }
 
+/// The default graph alone, whose GSPO order a new `partitioned` dataset reads from SPO.
 #[test]
 fn segment_reads_match_whole_blocks() {
+    check_segment_reads(false);
+}
+
+/// The default graph beside a named graph, which makes the dataset store GSPO.
+#[test]
+fn segment_reads_match_whole_blocks_beside_a_named_graph() {
+    check_segment_reads(true);
+}
+
+fn check_segment_reads(named: bool) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
     let mut r = 0x9E37_79B9_7F4A_7C15u64;
@@ -229,19 +240,28 @@ fn segment_reads_match_whole_blocks() {
         r ^= r << 17;
         r % n
     };
-    let mut nt = String::new();
+    let mut nq = String::new();
     for _ in 0..90_000 {
         let (s, p, o) = (next(12_000), next(6), next(4_000));
-        nt.push_str(&format!("<urn:s{s}> <urn:p{p}> <urn:o{o}> .\n"));
+        nq.push_str(&format!("<urn:s{s}> <urn:p{p}> <urn:o{o}> .\n"));
+    }
+    if named {
+        for i in 0..100 {
+            nq.push_str(&format!("<urn:s{i}> <urn:p0> <urn:o{i}> <urn:g> .\n"));
+        }
     }
     store
-        .load(&[Source::from_bytes(
-            nt.into_bytes(),
-            RdfFormat::NTriples,
-            None,
-        )])
+        .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
         .unwrap();
     let snap = store.snapshot();
+    let virtual_gspo = snap.generation.meta.has_feature("default-gspo-v1");
+    // these settings select another layout for a dataset without named graphs
+    let default_writer = ["SPARKLES_FORMAT6_DEFAULT_GSPO", "SPARKLES_INDEX_FORMAT"]
+        .iter()
+        .all(|v| std::env::var_os(v).is_none());
+    if named || default_writer {
+        assert_eq!(virtual_gspo, !named);
+    }
     let gspo = snap.perm(Perm::Gspo);
     assert!(gspo.segmented() && gspo.blocks.len() > 1);
     let g = Id::DEFAULT_GRAPH;
@@ -280,8 +300,13 @@ fn segment_reads_match_whole_blocks() {
         let want: Vec<bool> = probes.iter().map(|t| have.contains(t)).collect();
         assert_eq!(base.contains_sorted(&probes).unwrap(), want);
         assert!(snap.cache.misses() > 0, "the probes decoded nothing");
-        for b in 0..gspo.blocks.len() {
-            for c in 0..4 {
+        for (b, m) in gspo.blocks.iter().enumerate() {
+            // The cache makes a column from the block's keys when they prove that it holds
+            // one value, and reports it as held although nothing decoded it. The graph is
+            // such a column in a block of one graph, whether GSPO is stored or not. The
+            // subject varies in every block, so it and the columns after it are checked.
+            assert_ne!(m.first[..2], m.last[..2]);
+            for c in (0..4).filter(|&c| m.first[..=c] != m.last[..=c]) {
                 assert!(
                     !snap.cache.has_cols(gspo, b, 1 << c),
                     "the probes decoded column {c} of block {b} whole"
