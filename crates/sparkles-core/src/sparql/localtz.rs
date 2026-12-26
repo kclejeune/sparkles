@@ -173,7 +173,9 @@ impl<'a> Block<'a> {
         let names = self.names;
         let indicator = |indicators: &[u8], i: usize| indicators.get(i).copied().unwrap_or(0);
         self.types
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .enumerate()
             .map(|(i, record)| {
                 let (offset, rest) = record.split_at(4);
