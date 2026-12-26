@@ -602,6 +602,37 @@ fn a_cancel_interrupts_json_ld_expansion_between_quads() {
     assert!((1..=1024).contains(&callbacks), "{callbacks} callbacks");
 }
 
+/// A cancel stops the checks of the fixes before the next edited document is made, also
+/// when the budget has no room for its expansion.
+#[test]
+fn a_cancel_stops_the_fix_checks_that_the_budget_refuses() {
+    use std::sync::atomic::AtomicBool;
+    // larger than the least budget, so none of its fixes can be checked
+    let doc = format!(
+        r#"{{"@id": "urn:s", "http://x/p": {{"@value": "{}", "@language": "EN"}}}}"#,
+        "a".repeat(2 << 20)
+    );
+    let quads = jsonld_quads_within(&doc, Stop::default()).unwrap().unwrap();
+    let mut found = diags(&doc);
+    found.retain(|d| d.fix.is_some());
+    assert_eq!(found.len(), 1);
+    let run = |found: &mut [Diagnostic], cancelled: bool| {
+        let flag = AtomicBool::new(cancelled);
+        let stop = Stop {
+            deadline: None,
+            cancel: Some(&flag),
+        };
+        jsonld::gate_fixes(&doc, Some(&quads), found, stop, &mut jsonld::Work::new(0))
+    };
+    let mut refused = found.clone();
+    assert_eq!(run(&mut refused, false), Ok(()));
+    assert!(refused[0].fix.is_none());
+    // applying this edit would panic, so the cancelled run does not make the document
+    let edit = &mut found[0].fix.as_mut().unwrap().edits[0];
+    (edit.start, edit.end) = (doc.len() + 1, doc.len() + 1);
+    assert_eq!(run(&mut found, true), Err(LintError::Timeout));
+}
+
 /// With no deadline, linting expands the document once and then only as much as the
 /// probes' work budget lets it. Expansion is the costly step, so counting its bytes
 /// bounds the lint's work on any host, where a wall-clock bound fails on a loaded one.

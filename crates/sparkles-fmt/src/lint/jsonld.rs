@@ -161,7 +161,7 @@ const GATED_FIXES: usize = 256;
 /// safe however the model is wrong: an edit inside a JSON literal, through a context the
 /// model missed, changes the dataset and is dropped. A document that cannot be expanded
 /// here gets no fixes.
-fn gate_fixes(
+pub(super) fn gate_fixes(
     text: &str,
     quads: Option<&[oxrdf::Quad]>,
     found: &mut [super::Diagnostic],
@@ -172,6 +172,8 @@ fn gate_fixes(
     for d in found.iter_mut().filter(|d| d.fix.is_some()) {
         let keep = match quads {
             Some(before) if fixable <= GATED_FIXES => {
+                // a check that the budget refuses copies the document and stops nowhere else
+                super::checked(stop)?;
                 let mut edits = d.fix.as_ref().expect("a fix").edits.clone();
                 edits.sort_by_key(|e| e.start);
                 let edited = super::apply(text, &edits);
@@ -256,6 +258,8 @@ fn query_sites(
         let Some(Some(base)) = base.as_mut() else {
             break;
         };
+        // a probe that the budget refuses copies the document and stops nowhere else
+        super::checked(stop)?;
         if !probe(text, s, q, base, probes, stop, work)? {
             continue;
         }
