@@ -626,6 +626,8 @@ fn a_lookup_error_makes_a_bulk_commit_a_summary() {
         StoreOptions {
             bulk_threshold: 1,
             change_log_bulk_max_quads: 100,
+            // the damaged file below is one of a flat index
+            build: crate::flat_options().build,
             ..opts()
         },
     )

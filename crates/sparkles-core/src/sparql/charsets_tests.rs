@@ -314,7 +314,9 @@ fn gen_dir(root: &std::path::Path) -> std::path::PathBuf {
     gens.pop().expect("a generation")
 }
 
-/// Rewrite the statistics of the store at `root`, then open it again.
+/// Rewrite the statistics of the store at `root`, then open it again. The index
+/// is flat, since a partitioned generation records the digest of its statistics and
+/// refuses rewritten ones.
 fn with_stats(root: &std::path::Path, f: impl FnOnce(&mut serde_json::Value)) -> Store {
     let path = gen_dir(root).join("stats.json");
     let mut stats: crate::builder::Stats =
@@ -323,7 +325,7 @@ fn with_stats(root: &std::path::Path, f: impl FnOnce(&mut serde_json::Value)) ->
     let mut v = serde_json::to_value(stats).unwrap();
     f(&mut v);
     std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
-    Store::open(root, StoreOptions::default()).unwrap()
+    Store::open(root, crate::store::flat_options()).unwrap()
 }
 
 /// A store whose sets all moved into the remainder estimates stars of independent items
@@ -334,7 +336,7 @@ fn stars_are_estimated_from_the_remainder() {
     let root = dir.path().join("db");
     let q = "SELECT * WHERE { ?s ex:b ?b ; ex:c ?c ; ex:d ?d }";
     let (kept, rows) = {
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::store::flat_options()).unwrap();
         s.load_base(&[Source::from_bytes(
             subjects(600).into_bytes(),
             RdfFormat::Turtle,
@@ -399,7 +401,7 @@ fn correlations_of_another_version_are_refused() {
     let root = dir.path().join("db");
     let q = "SELECT * WHERE { ?x ex:d ?y . ?y ex:b ?b }";
     {
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        let s = Store::open(&root, crate::store::flat_options()).unwrap();
         s.load_base(&[Source::from_bytes(
             subjects(300).into_bytes(),
             RdfFormat::Turtle,

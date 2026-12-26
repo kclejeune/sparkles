@@ -613,7 +613,10 @@ fn missing_sorted_suffix_refuses_after_a_real_prefix_and_retires_it() {
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }));
-    let valid = result.inner.table.get(0, 0).payload();
+    // decode_part takes positions in the vocabulary, which a partitioned index keeps
+    // apart from the stored ids
+    let vocab = &ctx.snap.generation.vocab;
+    let valid = vocab.rank(result.inner.table.get(0, 0)).unwrap().0;
     let error = Decoded::decode_part(&result, &[valid, (1 << 60) - 1], &container, false)
         .err()
         .expect("required missing sorted suffix must refuse");
@@ -680,10 +683,14 @@ fn second_payload_refusal_retires_the_real_nonempty_decoded_prefix() {
     )
     .unwrap();
     assert_eq!(result.len(), 2);
-    let mut ids = [result.inner.table.get(0, 0), result.inner.table.get(1, 0)];
+    let ids = [result.inner.table.get(0, 0), result.inner.table.get(1, 0)];
     assert!(ids.iter().all(|id| id.tag() == Tag::Vocab));
-    ids.sort_unstable_by_key(|id| id.payload());
     let ctx = &result.inner.ctx;
+    let ranks = {
+        let mut ranks = ids.map(|id| ctx.snap.generation.vocab.rank(id).unwrap().0);
+        ranks.sort_unstable();
+        ranks
+    };
     let container = ctx
         .charge(2 * std::mem::size_of::<Term>() as u64)
         .unwrap()
@@ -699,7 +706,7 @@ fn second_payload_refusal_retires_the_real_nonempty_decoded_prefix() {
             observed.fetch_add(1, Ordering::SeqCst);
         }
     }));
-    let error = Decoded::decode_part(&result, &ids.map(Id::payload), &container, false)
+    let error = Decoded::decode_part(&result, &ranks, &container, false)
         .err()
         .expect("second physical copy must refuse");
     assert!(
