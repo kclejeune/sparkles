@@ -10,16 +10,22 @@ use crate::facts::{Base, Memo};
 use crate::graph::{Graph, Triple};
 use crate::incremental::tests::{compiled, limits};
 use crate::incremental::{Closure, Plans, revive_overdeleted};
-use crate::inputs::{Inputs, resolve_ids_controlled, resolve_run};
+use crate::inputs::{Inputs, Resolved, resolve_ids_controlled, resolve_run};
 use crate::maintain::recorded_derivation;
 use crate::terms::Terms;
 use crate::witness::Witnesses;
-use crate::{Extras, GraphRef, Profile, ReasonOptions, RunRules, infer_compressed};
+use crate::{
+    Extras, GraphRef, Incremental, Profile, ProfileRequest, ReasonOptions, RunRules,
+    infer_compressed,
+};
 use oxrdf::{NamedNode, Term};
 use sparkles_core::id::Id;
+use sparkles_core::index::{BLOCK_ROWS, Perm, pad};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::store::{Snapshot, Store, StoreOptions};
+use std::fmt::Write;
 use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PREFIXES: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -34,6 +40,26 @@ fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
 
 /// The dataset `trig` on disk, its `damaged` indexes unreadable.
 fn damaged_store(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Store) {
+    let (dir, root) = built(trig);
+    for index in damaged {
+        damage(&root, index, 0, 4);
+    }
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    (dir, s)
+}
+
+/// Overwrite `len` bytes at `at` of an index of the closed dataset at `root`.
+fn damage(root: &Path, index: &str, at: u64, len: usize) {
+    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    let path = root.join(current.trim()).join(format!("{index}.dat"));
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let end = at + len as u64;
+    assert!(f.metadata().unwrap().len() >= end, "{index} holds no block");
+    f.write_all_at(&vec![255; len], at).unwrap();
+}
+
+/// The dataset `trig` on disk, with its index files built, and its directory.
+fn built(trig: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let bulk = StoreOptions {
@@ -53,26 +79,19 @@ fn damaged_store(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Store) {
     )])
     .unwrap();
     drop(s);
-    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
-    for index in damaged {
-        let path = root.join(current.trim()).join(format!("{index}.dat"));
-        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        assert!(f.metadata().unwrap().len() > 4, "{index} holds no block");
-        f.write_all_at(&[255; 4], 0).unwrap();
-    }
-    let s = Store::open(&root, StoreOptions::default()).unwrap();
-    (dir, s)
+    (dir, root)
+}
+
+fn resolved(store: &Store) -> anyhow::Result<Resolved> {
+    let budget = Budget::unlimited();
+    resolve_run(&store.snapshot(), &Inputs::default(), &budget, &|| Ok(()))
+        .map(|(resolved, _)| resolved)
 }
 
 #[test]
 fn an_unreadable_imported_graph_is_not_a_missing_one() {
     let data = "<urn:o> owl:imports <urn:import> .
 <urn:import> { <urn:x> a <urn:C> . }";
-    let resolved = |store: &Store| {
-        let budget = Budget::unlimited();
-        resolve_run(&store.snapshot(), &Inputs::default(), &budget, &|| Ok(()))
-            .map(|(resolved, _)| resolved)
-    };
     let (_dir, readable) = damaged_store(data, &[]);
     assert_eq!(
         resolved(&readable).unwrap().graphs,
@@ -81,6 +100,60 @@ fn an_unreadable_imported_graph_is_not_a_missing_one() {
     let (_dir, store) = damaged_store(data, &["gspo"]);
     let run = crate::materialize(&store, &Profile::Rdfs, &ReasonOptions::default());
     for error in [resolved(&store).map(drop), run.map(drop)].map(Result::unwrap_err) {
+        assert!(
+            format!("{error:#}").contains("testing the graph <urn:import> for quads"),
+            "{error:#}"
+        );
+    }
+}
+
+/// The first block of the imported graph answers whether it has quads, and its last one,
+/// which it shares with the graph after it, cannot be read.
+#[test]
+fn an_imported_graph_with_an_unreadable_last_block_fails_the_run() {
+    let mut data = String::from("<urn:o> owl:imports <urn:import> .\n<urn:import> {\n");
+    for i in 0..BLOCK_ROWS + 1_000 {
+        writeln!(data, "<urn:s{i}> <urn:p> <urn:o> .").unwrap();
+    }
+    data.push_str("}\n<urn:z> { <urn:s> <urn:p> <urn:o> . }");
+    let (_dir, root) = built(&data);
+    let store = Store::open(&root, StoreOptions::default()).unwrap();
+    let snap = store.snapshot();
+    let import = id(&snap, "urn:import");
+    let index = snap.perm(Perm::Gspo);
+    let (first, end) = index.key_block_range(&pad(&[import], 0), &pad(&[import], u64::MAX));
+    assert!(end - first > 1, "the graph has one block");
+    let last = &index.blocks[end - 1];
+    assert_ne!(last.last[0], import, "the last block has no other graph");
+    let (at, len) = (last.offset, last.col_len.iter().sum::<u32>() as usize);
+    drop((snap, store));
+    damage(&root, "gspo", at, len);
+
+    let store = Store::open(&root, StoreOptions::default()).unwrap();
+    let found = resolved(&store).unwrap();
+    let import = GraphRef::Named("urn:import".into());
+    assert_eq!(found.graphs, [GraphRef::Default, import]);
+    let mut errors = vec![found.try_ids(&store.snapshot()).map(drop)];
+    for request in [
+        ProfileRequest::Explicit(Profile::Rdfs),
+        ProfileRequest::Auto,
+    ] {
+        for dry_run in [false, true] {
+            let opts = ReasonOptions {
+                dry_run,
+                ..Default::default()
+            };
+            let run = crate::materialize_request_incremental(
+                &store,
+                &request,
+                &Extras::default(),
+                Incremental::default(),
+                &opts,
+            );
+            errors.push(run.map(drop));
+        }
+    }
+    for error in errors.into_iter().map(Result::unwrap_err) {
         assert!(
             format!("{error:#}").contains("testing the graph <urn:import> for quads"),
             "{error:#}"

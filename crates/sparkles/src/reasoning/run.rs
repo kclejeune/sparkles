@@ -283,7 +283,7 @@ pub fn run_guarded_with_support(
             let decision = route_request_with_memory(
                 base,
                 &inputs,
-                &inputs.ids(base),
+                &inputs.try_ids(base).map_err(from_anyhow)?,
                 &effective_req,
                 RouteIntent::Materialize,
                 &RouteOptions {

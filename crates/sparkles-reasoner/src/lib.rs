@@ -3339,7 +3339,7 @@ fn materialize_admitted(
             }
             Ok(())
         };
-        let ids = resolved.ids(&snap);
+        let ids = resolved.try_ids(&snap)?;
         let decision = router::route_request(
             &snap,
             &resolved,
@@ -3419,7 +3419,7 @@ fn materialize_admitted(
         && opts.same_as_compression
         && opts.closure_operators
     {
-        let base = facts::Base::new(snap.clone(), &resolved.ids(&snap))?;
+        let base = facts::Base::new(snap.clone(), &resolved.try_ids(&snap)?)?;
         layer::independent(&base, opts, budget)?
     } else {
         None
@@ -3439,7 +3439,7 @@ fn materialize_admitted(
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
         }
-        let ids = resolved.ids(&snap);
+        let ids = resolved.try_ids(&snap)?;
         let graphs = resolved.graph_set();
         let mut maintained: Option<MaintainedShaclAf> = None;
         // the kept state a strict run left whole, put back on any abort before the commit
@@ -3847,7 +3847,7 @@ fn materialize_admitted(
                 snap.clone(),
                 profile,
                 extras,
-                &resolved.ids(&snap),
+                &resolved.try_ids(&snap)?,
                 opts,
                 budget.clone(),
                 capture,
@@ -6066,7 +6066,7 @@ fn update_closure(
     if let (Ok(r), Some(denom)) = (&raw, controls.large_deletion_ratio_denom) {
         let removed = r.base_removed() as u64;
         let mut explicit = removed;
-        for g in resolved.ids(snap) {
+        for g in resolved.try_ids(snap)? {
             explicit += snap.count(Perm::Gspo, &[g.0])?;
         }
         if explicit >= controls.large_deletion_min_explicit
@@ -6084,7 +6084,7 @@ fn update_closure(
     progress(opts, 0.0, "reading the previous closure");
     // on the run's threads: this thread may stand in for a parked worker of the pool
     // that called, so its parallel work must not go to that pool
-    let run_ids = resolved.ids(snap);
+    let run_ids = resolved.try_ids(snap)?;
     let wanted = wanted_witnesses(opts)?;
     // Cancellation or a refused witness allocation can stop an update
     // after it mutates the detached closure. Keep the receipt and proof

@@ -2549,7 +2549,14 @@ fn compute_reference_triples(
     HashSet<BlankNode>,
     Option<Held>,
 )> {
-    let resolved = crate::inputs::resolve(snap, inputs);
+    // the run read every one of its graphs, so the reference must not lose one either
+    let (resolved, _) = crate::inputs::try_resolve_closure(
+        snap,
+        inputs,
+        &|_| true,
+        &crate::inputs::ImportTargets::default(),
+        &|| Ok(()),
+    )?;
     let mut graph_held = Held::new(ref_budget);
     let mut graphs = Vec::new();
     for g in resolved.watched() {
@@ -2561,7 +2568,7 @@ fn compute_reference_triples(
         crate::shacl_af::parity_graphs(
             snap,
             cfg,
-            &resolved.ids(snap),
+            &resolved.try_ids(snap)?,
             &mut graphs,
             &mut graph_held,
         )?;

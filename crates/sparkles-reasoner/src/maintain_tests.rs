@@ -257,7 +257,7 @@ fn generalized_work_credit_survives_until_finish_or_rollback() {
     let budget = Budget::new(Some(8 << 20));
     crate::admitted(&opts, |exec| {
         let mut laps = crate::Laps::new(std::time::Instant::now());
-        let (mut txn, raw, resolved, _) =
+        let (mut txn, raw, resolved, _, _resolved_memory) =
             crate::lock_with_changes(&store, inc, &opts, &budget, None, &mut laps)?;
         let snap = txn.base().clone();
         let mut guard = crate::CacheRestoreGuard::new(inc.cache);

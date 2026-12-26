@@ -998,11 +998,26 @@ impl Resolved {
         self.graph_set() == [GraphRef::Default]
     }
 
-    /// The ids of the graphs read that have quads in `snap`.
+    /// The ids of the graphs read that have quads in `snap`. A graph that the index cannot
+    /// count is left out, so a run that must read all of them uses [`try_ids`](Self::try_ids).
     pub fn ids(&self, snap: &Snapshot) -> Vec<Id> {
         let mut ids: Vec<Id> = self.graph_set().iter().filter_map(|g| g.id(snap)).collect();
         ids.dedup();
         ids
+    }
+
+    /// [`ids`](Self::ids), with an error when the index cannot say whether a graph has
+    /// quads.
+    pub fn try_ids(&self, snap: &Snapshot) -> anyhow::Result<Vec<Id>> {
+        let mut ids = Vec::new();
+        for g in self.graph_set() {
+            let id = g
+                .try_id(snap)
+                .with_context(|| format!("testing the graph <{}> for quads", g.as_str()))?;
+            ids.extend(id);
+        }
+        ids.dedup();
+        Ok(ids)
     }
 
     /// The ids of the readable graphs read that have quads in `snap`, checking
