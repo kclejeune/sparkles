@@ -1669,20 +1669,23 @@ pub struct PermIndex {
     graph: Option<u64>,
 }
 
-/// Tell the permutations of a generation, in the order of [`Perm::ALL`], the graph that all
-/// their rows lie in, when the first and last keys of `gspo` agree on it. The block cache then
-/// fills their graph columns instead of reading them, so a point lookup on a cold server
-/// waits for one frame less. A logical view keeps reading its columns.
-pub(crate) fn share_graph(perms: &mut [PermIndex]) {
-    let Some(g) = perms.get(Perm::Gspo.index()) else {
-        return;
-    };
-    let graph = match (g.blocks.first(), g.blocks.last()) {
-        (Some(a), Some(z)) if a.first[0] == z.last[0] => Some(a.first[0]),
+/// Tell the permutations of a generation of `quads` quads, in the order of [`Perm::ALL`], the
+/// graph that all their rows lie in. The block cache then fills their graph columns instead of
+/// reading them, so a point lookup on a cold server waits for one frame less. A logical view
+/// keeps reading its columns.
+///
+/// Opening a `flat` permutation does not verify its fences, so one damaged fence must not
+/// decide this. `graphs`, the quads per graph of the generation's statistics, has to name one
+/// graph that holds every quad, and the first and last keys of `gspo` have to agree with it.
+/// A permutation with another number of rows keeps reading its column.
+pub(crate) fn share_graph(perms: &mut [PermIndex], graphs: &[(u64, u64)], quads: u64) {
+    let fences = |g: &PermIndex| Some((g.blocks.first()?.first[0], g.blocks.last()?.last[0]));
+    let graph = match (graphs, perms.get(Perm::Gspo.index()).and_then(fences)) {
+        (&[(g, n)], Some(ends)) if n == quads && ends == (g, g) => Some(g),
         _ => None,
     };
     for p in perms {
-        p.graph = graph.filter(|_| p.layer.is_none());
+        p.graph = graph.filter(|_| p.layer.is_none() && p.rows == quads);
     }
 }
 
@@ -2169,6 +2172,11 @@ impl PermIndex {
         (0..4)
             .filter(|&c| mask & (1 << c) != 0 && self.constant(b, c).is_none())
             .fold(0, |m, c| m | 1 << c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_graph(&self) -> Option<u64> {
+        self.graph
     }
 
     /// The value of column `c` when it is the graph and the generation holds one graph.

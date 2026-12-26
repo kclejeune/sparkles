@@ -691,7 +691,7 @@ impl super::Generation {
                 )?;
             }
         }
-        crate::index::share_graph(&mut perms);
+        crate::index::share_graph(&mut perms, &stats.graphs, meta.quads);
         // Pattern opening maps immutable data and decodes at most two fixed table
         // descriptors. Bound its wrappers and optional diagnostic before opening.
         let patterns = if C::ACCOUNTS {

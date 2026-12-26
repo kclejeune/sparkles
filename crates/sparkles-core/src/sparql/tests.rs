@@ -2561,6 +2561,50 @@ fn rows_keep_their_graph_across_generations() {
     check(&s, 0);
 }
 
+/// A damaged fence of a `flat` `gspo`, which opening does not verify, must not make rows of
+/// several graphs look like rows of one.
+#[test]
+fn a_damaged_fence_does_not_give_every_row_one_graph() {
+    let open = |named: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), crate::store::flat_options()).unwrap();
+        let nq = if named {
+            "<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> <urn:g> .\n"
+        } else {
+            "<urn:a> <urn:p> <urn:o> .\n"
+        };
+        s.load_base(&[Source::from_bytes(
+            nq.as_bytes().to_vec(),
+            RdfFormat::NQuads,
+            None,
+        )])
+        .unwrap();
+        (dir, s)
+    };
+    let (_dir, s) = open(true);
+    let generation = s.snapshot().generation.clone();
+    let mut perms = generation.perms.clone();
+    let gspo = &mut perms[crate::index::Perm::Gspo.index()];
+    let mut blocks = gspo.blocks.to_vec();
+    let first = blocks[0].first[0];
+    let last = blocks.last_mut().unwrap();
+    assert_ne!(last.last[0], first);
+    last.last[0] = first;
+    gspo.blocks = Arc::new(blocks);
+    let (graphs, quads) = (&generation.stats.graphs, generation.meta.quads);
+    crate::index::share_graph(&mut perms, graphs, quads);
+    assert!(perms.iter().all(|p| p.shared_graph().is_none()));
+    // nor does a count of the fences' graph that leaves quads out
+    crate::index::share_graph(&mut perms, &[(first, quads - 1)], quads);
+    assert!(perms.iter().all(|p| p.shared_graph().is_none()));
+
+    let (_dir, s) = open(false);
+    let generation = s.snapshot().generation.clone();
+    for p in &generation.perms {
+        assert_eq!(p.shared_graph(), Some(crate::id::Id::DEFAULT_GRAPH.0));
+    }
+}
+
 /// Regression tests for two rows the engine dropped that SPARQL 1.1 produces (roadmap
 /// items 433 and 434). The F13 differential generator found both. Each expectation is
 /// derived from the algebra in the comments and matches Apache Jena's reference engine.
