@@ -1445,6 +1445,8 @@ pub struct Ctx {
     pub service_depth: u32,
     /// the node ids of the query's seed placeholder (see [`super::seed`])
     pub(super) seed: Option<Arc<super::seed::Seed>>,
+    /// the seed as a table, which every placeholder of the query shares
+    seed_table: parking_lot::Mutex<Option<Arc<super::table::Table>>>,
     /// the dataset's named projections (see [`crate::algo::catalog`])
     pub algo_projections: Option<Arc<crate::algo::catalog::Catalog>>,
     /// the dataset's views, for `SERVICE view:read`
@@ -2126,6 +2128,7 @@ impl Ctx {
             local_endpoints: None,
             service_depth: 0,
             seed: None,
+            seed_table: Default::default(),
             algo_projections: None,
             views: None,
             rdfs: None,
@@ -3664,6 +3667,26 @@ impl Ctx {
 
     pub(super) fn truncate_plan_leases(&self, len: usize) {
         self.with_plan_stack(|stack| stack.truncate(len));
+    }
+
+    /// Charge `bytes` that the query owns until its context drops.
+    pub(super) fn charge_owned(&self, bytes: u64) -> Result<()> {
+        self.charge(bytes)?.disarm();
+        Ok(())
+    }
+
+    /// The table of the query's seed, built by the first placeholder that asks for it.
+    pub(super) fn seed_table(
+        &self,
+        build: impl FnOnce() -> Result<super::table::Table>,
+    ) -> Result<Arc<super::table::Table>> {
+        let mut table = self.seed_table.lock();
+        if let Some(t) = &*table {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(build()?);
+        *table = Some(t.clone());
+        Ok(t)
     }
 
     pub fn charge(&self, bytes: u64) -> Result<Charge<'_>> {

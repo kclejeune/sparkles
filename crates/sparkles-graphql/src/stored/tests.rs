@@ -273,3 +273,31 @@ fn only_a_persisted_configuration_raises_the_file_format() {
     let again = crate::Catalog::open(Some(dir.path())).unwrap();
     assert!(again.get(None).unwrap().config.persisted_only);
 }
+
+/// A document with a mutation is no stored query, whichever operation the definition names.
+#[test]
+fn a_document_with_a_mutation_is_not_stored() {
+    let config = Config {
+        mutations: Some(Default::default()),
+        ..Config::new(SDL)
+    };
+    let Ok((c, _)) = Compiled::new(config, 1, &|_, _, _| true) else {
+        panic!("the schema compiles");
+    };
+    let mut def = graphql(
+        r#"query Read { allPerson { totalCount } }
+           mutation Write { updatePerson(id: "http://example.org/a", input: { name: "Zed" }) { name } }"#,
+    );
+    for name in ["Read", "Write"] {
+        def.operation_name = Some(name.into());
+        let e = c.check_stored(&def).unwrap_err().to_string();
+        assert!(e.contains("not a mutation"), "{name}: {e}");
+        // a definition that reached the catalog another way does not run
+        let e = c.stored_request("both", &def, Map::new()).unwrap_err();
+        assert_eq!(e.code, Code::StoredQueryInvalid, "{name}");
+        assert!(c.stored_input_schema(&def).is_err());
+    }
+    def.query = "query Read { allPerson { totalCount } } query Other { __typename }".into();
+    def.operation_name = Some("Read".into());
+    c.check_stored(&def).unwrap();
+}

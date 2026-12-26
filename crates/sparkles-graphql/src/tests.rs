@@ -1613,6 +1613,125 @@ fn nested_cursors_belong_to_a_parent_and_a_field() {
     );
 }
 
+/// A nested cursor names its parent, and a root cursor names none.
+#[test]
+fn a_cursor_names_a_parent_exactly_when_it_is_nested() {
+    let c = compiled(SDL);
+    let s = store();
+    let b = run(
+        &c,
+        &s,
+        r#"{ allPerson(first: 1) { pageInfo { endCursor } }
+             person(id: "ex:p1") { knowsConnection(first: 1) { pageInfo { endCursor } } } }"#,
+    );
+    let d = data(&b);
+    let root = &d["allPerson"]["pageInfo"]["endCursor"];
+    let nested = &d["person"]["knowsConnection"]["pageInfo"]["endCursor"];
+    let with = |cursor: &J, parent: Option<&str>| {
+        let mut x = cursor::decode(cursor.as_str().unwrap()).unwrap();
+        assert_ne!(x.p.is_some(), parent.is_some());
+        x.p = parent.map(str::to_string);
+        cursor::encode(&x)
+    };
+    for k in ["after", "before"] {
+        let root_page = |at: &str| {
+            run(
+                &c,
+                &s,
+                &format!(r#"{{ allPerson({k}: "{at}") {{ totalCount }} }}"#),
+            )
+        };
+        let nested_page = |at: &str| {
+            run(
+                &c,
+                &s,
+                &format!(
+                    r#"{{ person(id: "ex:p1") {{ knowsConnection({k}: "{at}") {{ totalCount }} }} }}"#
+                ),
+            )
+        };
+        data(&root_page(root.as_str().unwrap()));
+        data(&nested_page(nested.as_str().unwrap()));
+        let forged = with(root, Some("http://example.org/p1"));
+        assert_eq!(codes(&root_page(&forged)), ["CURSOR_INVALID"]);
+        assert_eq!(codes(&nested_page(&with(nested, None))), ["CURSOR_INVALID"]);
+    }
+}
+
+/// Types that implement one interface may read a field from different predicates and in
+/// different directions.
+#[test]
+fn an_interface_field_reads_the_mapping_of_each_type() {
+    let c = compiled(
+        r#"
+extend schema @rdf(vocab: "http://example.org/") @prefix(name: "ex", iri: "http://example.org/")
+interface Holder { name: String items: [Item!]! main: Item }
+type Box implements Holder { name: String items: [Item!]! @rdf(iri: "ex:holds") main: Item @rdf(iri: "ex:first") }
+type Shelf implements Holder { name: String items: [Item!]! @rdf(iri: "ex:on", inverse: true) main: Item @rdf(iri: "ex:best") }
+type Item { name: String }
+type Room { holders: [Holder!]! @rdf(iri: "ex:holder") }
+"#,
+    );
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        br#"@prefix ex: <http://example.org/> .
+ex:room a ex:Room ; ex:holder ex:box , ex:shelf .
+ex:box a ex:Box ; ex:name "box" ; ex:holds ex:a , ex:b ; ex:first ex:a ; ex:best ex:d .
+ex:shelf a ex:Shelf ; ex:name "shelf" ; ex:holds ex:a ; ex:first ex:a ; ex:best ex:d .
+ex:c ex:on ex:shelf . ex:d ex:on ex:shelf . ex:e ex:on ex:shelf .
+ex:a a ex:Item ; ex:name "A" . ex:b a ex:Item ; ex:name "B" . ex:c a ex:Item ; ex:name "C" .
+ex:d a ex:Item ; ex:name "D" . ex:e a ex:Item ; ex:name "E" ."#
+            .to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let b = run(
+        &c,
+        &s,
+        r#"{ room(id: "ex:room") { holders { name main { name } items { name }
+             itemsConnection(first: 1) { totalCount nodes { name } pageInfo { endCursor } } } } }"#,
+    );
+    let holders = data(&b)["room"]["holders"].clone();
+    let want = [
+        ("box", "A", vec!["A", "B"], "ex:box"),
+        ("shelf", "D", vec!["C", "D", "E"], "ex:shelf"),
+    ];
+    for (h, (name, main, items, id)) in holders.as_array().unwrap().iter().zip(&want) {
+        let named = |names: &[&str]| -> J { names.iter().map(|n| json!({ "name": n })).collect() };
+        assert_eq!(h["name"], *name, "{b:#}");
+        assert_eq!(h["main"]["name"], *main, "{b:#}");
+        assert_eq!(h["items"], named(items), "{b:#}");
+        assert_eq!(h["itemsConnection"]["totalCount"], items.len(), "{b:#}");
+        assert_eq!(h["itemsConnection"]["nodes"], named(&items[..1]), "{b:#}");
+        // the cursor of each type pages its own list through the interface
+        let at = h["itemsConnection"]["pageInfo"]["endCursor"]
+            .as_str()
+            .unwrap();
+        let page = |id: &str| {
+            run(
+                &c,
+                &s,
+                &format!(
+                    r#"{{ node(id: "{id}") {{ ... on Holder {{ itemsConnection(after: "{at}") {{ nodes {{ name }} }} }} }} }}"#
+                ),
+            )
+        };
+        let b = page(id);
+        assert_eq!(
+            data(&b)["node"]["itemsConnection"]["nodes"],
+            named(&items[1..]),
+            "{b:#}"
+        );
+        let other = if *id == "ex:box" {
+            "ex:shelf"
+        } else {
+            "ex:box"
+        };
+        assert_eq!(codes(&page(other)), ["CURSOR_INVALID"]);
+    }
+}
+
 /// Blank nodes are parents and values like IRIs, which the seed carries as ids.
 #[test]
 fn blank_nodes_have_nested_connections() {

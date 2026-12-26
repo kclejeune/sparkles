@@ -78,6 +78,13 @@ impl Compiled {
     fn operation_of(&self, def: &Definition) -> std::result::Result<Node<Operation>, GqlError> {
         let name = def.operation_name.as_deref();
         let doc = self.parse_document(&def.query, name, true)?;
+        // no operation of the document, whichever one runs
+        if doc.operations.iter().any(|op| !op.is_query()) {
+            return Err(GqlError::new(
+                Code::MethodNotAllowed,
+                "a stored query holds query operations only, not a mutation",
+            ));
+        }
         doc.operations
             .get(name)
             .cloned()
@@ -94,7 +101,7 @@ impl Compiled {
                 .map_or(String::new(), |(l, c)| format!(" (line {l}, column {c})"));
             if e.code == Code::MethodNotAllowed {
                 return Error::Invalid(
-                    "the GraphQL document: a stored query holds a query operation, not a mutation"
+                    "the GraphQL document: a stored query holds query operations only, not a mutation"
                         .into(),
                 );
             }

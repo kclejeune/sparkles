@@ -20,7 +20,7 @@ use serde_json::{Map, Value as J, json};
 use sparkles_core::id::Id;
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::output::OwnedTerm;
-use sparkles_core::sparql::seed::Seed;
+use sparkles_core::sparql::seed::{Controls, Seed};
 use sparkles_core::store::Snapshot;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -70,17 +70,20 @@ fn is_node(t: &Term) -> bool {
 }
 
 /// The distinct node ids of a group's records, in order.
-fn node_ids(d: &Data) -> Vec<OwnedTerm> {
+fn node_ids(d: &Data, controls: &Controls<'_>) -> Result<Vec<OwnedTerm>, GqlError> {
     #[allow(
         clippy::mutable_key_type,
         reason = "OwnedTerm hashes and compares its immutable term, not its owner"
     )]
     let mut seen = std::collections::HashSet::new();
-    d.recs
-        .iter()
-        .filter(|r| is_node(r.node.as_term()) && seen.insert(r.node.clone()))
-        .map(|r| r.node.clone())
-        .collect()
+    let mut nodes = Vec::new();
+    for (i, r) in d.recs.iter().enumerate() {
+        controls.poll(i).map_err(engine)?;
+        if is_node(r.node.as_term()) && seen.insert(r.node.clone()) {
+            nodes.push(r.node.clone());
+        }
+    }
+    Ok(nodes)
 }
 
 fn engine(e: sparkles_core::Error) -> GqlError {
@@ -95,21 +98,28 @@ struct Input {
 }
 
 impl Input {
-    fn new(snap: &Snapshot, parent: Option<&Data>, seeded: bool) -> Input {
+    fn new(
+        snap: &Snapshot,
+        parent: Option<&Data>,
+        seeded: bool,
+        controls: &Controls<'_>,
+    ) -> Result<Input, GqlError> {
         let Some(d) = parent else {
-            return Input {
+            return Ok(Input {
                 nodes: Vec::new(),
                 seed: None,
-            };
+            });
         };
-        let ids = || d.recs.iter().filter(|r| is_node(r.node.as_term()));
-        Input {
-            nodes: node_ids(d),
-            seed: seeded
-                .then(|| Seed::new(snap, "p", ids().map(|r| r.id)))
-                .flatten()
-                .map(Arc::new),
-        }
+        let ids = d.recs.iter().filter(|r| is_node(r.node.as_term()));
+        let seed = if seeded {
+            Seed::new(snap, "p", ids.map(|r| r.id), controls).map_err(engine)?
+        } else {
+            None
+        };
+        Ok(Input {
+            nodes: node_ids(d, controls)?,
+            seed: seed.map(Arc::new),
+        })
     }
 
     fn parents(&self) -> Parents<'_> {
@@ -171,6 +181,7 @@ fn decode_nodes(
     b: &Built,
     parent: bool,
     d: &mut Data,
+    controls: &Controls<'_>,
 ) -> Result<(), GqlError> {
     let pc = if parent { col(r, "p") } else { None };
     let nc = col(r, "n");
@@ -182,6 +193,7 @@ fn decode_nodes(
     )]
     let mut index: HashMap<(Option<OwnedTerm>, OwnedTerm), usize> = HashMap::new();
     for i in 0..r.table().len() {
+        controls.poll(i).map_err(engine)?;
         let Some(node) = cell(r, nc, i)? else {
             continue;
         };
@@ -234,9 +246,16 @@ fn count_of(t: &OwnedTerm) -> Option<u64> {
 /// Keep the page of each parent's list, with positions, and drop the other records, so
 /// that no later group reads for them. `windowed` tells whether the query read the
 /// window of `span` or the whole lists.
-fn place_children(d: &mut Data, span: &Span, windowed: bool, counts: Option<&Data>) {
+fn place_children(
+    d: &mut Data,
+    span: &Span,
+    windowed: bool,
+    counts: Option<&Data>,
+    controls: &Controls<'_>,
+) -> sparkles_core::Result<()> {
     let mut kept: Vec<Option<u64>> = vec![None; d.recs.len()];
-    for (parent, items) in &mut d.by_parent {
+    for (n, (parent, items)) in d.by_parent.iter_mut().enumerate() {
+        controls.poll(n)?;
         if !windowed {
             let (skip, take) = span.slice();
             let n = items.len();
@@ -252,6 +271,7 @@ fn place_children(d: &mut Data, span: &Span, windowed: bool, counts: Option<&Dat
         let placed = span.place(items.len(), total);
         *items = items[placed.items].to_vec();
         for (i, rec) in items.iter().enumerate() {
+            controls.poll(i + 1)?;
             kept[*rec] = Some(placed.base + i as u64);
         }
         d.pages.insert(
@@ -264,22 +284,29 @@ fn place_children(d: &mut Data, span: &Span, windowed: bool, counts: Option<&Dat
     }
     let mut at = Vec::with_capacity(kept.len());
     let mut next = 0;
-    for k in &kept {
+    for (i, k) in kept.iter().enumerate() {
+        controls.poll(i)?;
         at.push(next);
         next += usize::from(k.is_some());
     }
-    let mut old = 0;
-    d.recs.retain_mut(|r| {
-        let pos = kept[old];
-        old += 1;
-        r.pos = pos.unwrap_or(0);
-        pos.is_some()
-    });
-    for items in d.by_parent.values_mut() {
-        for i in items {
-            *i = at[*i];
+    let mut end = 0;
+    for (old, pos) in kept.iter().enumerate() {
+        controls.poll(old)?;
+        if let Some(pos) = pos {
+            d.recs[old].pos = *pos;
+            d.recs.swap(end, old);
+            end += 1;
         }
     }
+    d.recs.truncate(end);
+    for (n, items) in d.by_parent.values_mut().enumerate() {
+        controls.poll(n)?;
+        for (i, rec) in items.iter_mut().enumerate() {
+            controls.poll(i + 1)?;
+            *rec = at[*rec];
+        }
+    }
+    Ok(())
 }
 
 /// Run every group of a plan.
@@ -292,6 +319,7 @@ pub fn run_groups(
     explain: bool,
 ) -> Result<Vec<Data>, GqlError> {
     let m = &c.mapping;
+    let controls = Controls::new(opts, deadline);
     let run = Run {
         snap,
         opts,
@@ -308,7 +336,7 @@ pub fn run_groups(
     for g in &plan.groups {
         let t0 = Instant::now();
         let mut d = Data::default();
-        let input = Input::new(&run.snap, g.parent.map(|p| &out[p]), seeded);
+        let input = Input::new(&run.snap, g.parent.map(|p| &out[p]), seeded, &controls)?;
         // the text of the query, with the parent nodes as terms
         let mut text = None;
         match &g.kind {
@@ -337,6 +365,7 @@ pub fn run_groups(
                     let r = run.run(&q, bindings, input.seed.clone())?;
                     let (pc, cc) = (col(&r, "p"), col(&r, "c"));
                     for i in 0..r.table().len() {
+                        controls.poll(i).map_err(engine)?;
                         if let (Some(p), Some(c)) = (cell(&r, pc, i)?, cell(&r, cc, i)?)
                             && let Some(c) = count_of(&c)
                         {
@@ -358,6 +387,7 @@ pub fn run_groups(
                     let r = run.run(&q, bindings, input.seed.clone())?;
                     let (pc, fc, vc) = (col(&r, "p"), col(&r, "f"), col(&r, "v"));
                     for i in 0..r.table().len() {
+                        controls.poll(i).map_err(engine)?;
                         let (Some(p), Some(field), Some(v)) =
                             (cell(&r, pc, i)?, cell(&r, fc, i)?, cell(&r, vc, i)?)
                         else {
@@ -387,7 +417,7 @@ pub fn run_groups(
                     text = Some(b.query.to_string());
                 }
                 let r = run.run(&b.query, b.bindings.clone(), None)?;
-                decode_nodes(&r, &b, false, &mut d)?;
+                decode_nodes(&r, &b, false, &mut d, &controls)?;
                 d.rows = r.table().len();
                 let placed = span.place(d.recs.len(), count.and_then(|i| out[i].count));
                 d.recs.truncate(placed.items.end);
@@ -406,9 +436,13 @@ pub fn run_groups(
                     text = Some(b.query.to_string());
                 }
                 let r = run.run(&b.query, b.bindings.clone(), None)?;
-                decode_nodes(&r, &b, false, &mut d)?;
+                decode_nodes(&r, &b, false, &mut d, &controls)?;
                 d.rows = r.table().len();
             }
+            // no parent of this mapping's type has the list that the cursor names
+            GroupKind::Child {
+                window: Some(w), ..
+            } if w.foreign => d.skipped = true,
             GroupKind::Child { window, count, .. } => {
                 let span = window.as_ref().map(|w| w.span());
                 let query = |ps| algebra::node_query(m, g, ps, span.as_ref(), mode);
@@ -435,11 +469,12 @@ pub fn run_groups(
                 } else {
                     let b = query(input.parents())?;
                     let r = run.run(&b.query, b.bindings.clone(), input.seed.clone())?;
-                    decode_nodes(&r, &b, true, &mut d)?;
+                    decode_nodes(&r, &b, true, &mut d, &controls)?;
                     d.rows = r.table().len();
                     if let Some(span) = &span {
                         let counts = count.map(|i| &out[i]);
-                        place_children(&mut d, span, mode.windows, counts);
+                        place_children(&mut d, span, mode.windows, counts, &controls)
+                            .map_err(engine)?;
                     }
                 }
             }
@@ -899,6 +934,15 @@ impl ObjectValue for NodeObj<'_> {
                     .collect();
                 Ok(ResolvedValue::List(Box::new(items.into_iter())))
             }
+            FieldPlan::Connection { group, .. } if matches!(&cx.plan.groups[*group].kind, GroupKind::Child { window: Some(w), .. } if w.foreign) => {
+                Err(cx.fail(GqlError::new(
+                    Code::CursorInvalid,
+                    format!(
+                        "{}: the cursor belongs to the list of another type than {}",
+                        cx.plan.groups[*group].path, self.ty
+                    ),
+                )))
+            }
             FieldPlan::Connection { group, count } => {
                 let d = &cx.data[*group];
                 let node = &self.rec().node;
@@ -1173,5 +1217,103 @@ mod retained_input_tests {
             cell(&result, col(&result, "o"), 0).unwrap_err().code,
             Code::Cancelled
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::Window;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `parents` lists of `each` nodes, as a group without windows reads them.
+    fn lists(parents: usize, each: usize) -> Data {
+        let snap = sparkles_core::store::Store::in_memory(Default::default()).snapshot();
+        let budget =
+            sparkles_core::sparql::output::OutputBudget::for_request(snap, &Default::default())
+                .unwrap();
+        let term = |s: String| {
+            let node = oxrdf::NamedNode::new_unchecked(s);
+            budget.copy_term(node.as_ref().into()).unwrap()
+        };
+        let mut d = Data::default();
+        for p in 0..parents {
+            let items = (0..each)
+                .map(|i| {
+                    d.recs.push(Rec {
+                        node: term(format!("urn:n:{p}:{i}")),
+                        id: Id::UNDEF,
+                        singles: Vec::new(),
+                        flags: Vec::new(),
+                        pos: 0,
+                    });
+                    d.recs.len() - 1
+                })
+                .collect();
+            d.by_parent.insert(term(format!("urn:p:{p}")), items);
+        }
+        d
+    }
+
+    /// Run `f` with controls that cancel at check `stop_at`, and count the checks.
+    fn checks<T>(stop_at: usize, f: impl FnOnce(&Controls<'_>) -> T) -> (T, usize) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let opts = QueryOptions {
+            cancellation: Some(sparkles_core::task::Cancellation::from_check(move || {
+                count.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
+            })),
+            ..Default::default()
+        };
+        let r = f(&Controls::new(&opts, None));
+        (r, asked.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn parents_and_pages_are_prepared_under_the_controls_of_the_request() {
+        let d = lists(10, 2000);
+        let (nodes, n) = checks(usize::MAX, |c| node_ids(&d, c));
+        assert_eq!(nodes.unwrap().len(), 20_000);
+        assert_eq!(n, 20_000_usize.div_ceil(1024));
+        let (r, n) = checks(5, |c| node_ids(&d, c));
+        assert_eq!((r.unwrap_err().code, n), (Code::Cancelled, 5));
+
+        let window = Window {
+            first: Some(1500),
+            offset: 100,
+            ..Default::default()
+        };
+        // ten lists in one pass, 1,500 items of each, and three passes over every record
+        // or list that was read
+        let place = |stop_at| {
+            let mut d = lists(10, 2000);
+            let r = checks(stop_at, |c| {
+                place_children(&mut d, &window.span(), false, None, c)
+            });
+            (r, d)
+        };
+        let ((r, all), d) = place(usize::MAX);
+        r.unwrap();
+        assert!(all >= 2 * (1 + 10 + 20), "{all}");
+        assert_eq!(d.recs.len(), 15_000);
+        for (parent, items) in &d.by_parent {
+            let p = parent.to_string().replace("urn:p:", "urn:n:");
+            for (i, rec) in items.iter().enumerate() {
+                let rec = &d.recs[*rec];
+                assert_eq!(rec.pos, 100 + i as u64);
+                assert_eq!(
+                    rec.node.to_string(),
+                    p.replace('>', &format!(":{}>", 100 + i))
+                );
+            }
+        }
+        for at in [1, 8, 20, 40, all] {
+            let ((r, n), _) = place(at);
+            assert!(matches!(r, Err(sparkles_core::Error::Cancelled)), "{at}");
+            assert_eq!(n, at);
+        }
+        let opts = QueryOptions::default();
+        let late = Controls::new(&opts, Some(Instant::now()));
+        assert_eq!(node_ids(&d, &late).unwrap_err().code, Code::Timeout);
     }
 }

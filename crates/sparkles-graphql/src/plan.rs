@@ -94,6 +94,9 @@ pub struct Window {
     pub parent: Option<String>,
     /// one more item tells whether there is a next page (connections)
     pub connection: bool,
+    /// the cursors are those of the same field on another type, which maps it to another
+    /// predicate, so this mapping has no page
+    pub foreign: bool,
 }
 
 /// The items a window reads of one ordered list, and what they say about its page.
@@ -367,15 +370,40 @@ pub struct Plan {
     pub estimate: u64,
 }
 
+/// What an object field reads: its predicate, whether that is inverted, and the target
+/// type. Types that implement one interface may map a field to different edges.
+type Edge = (NamedNode, bool, Option<String>);
+
+/// What identifies a child group: its parent group, its fields and what they read.
+type ChildKey = (usize, Vec<Key>, Edge);
+
+fn edge_of(field: &FieldMap) -> Edge {
+    let target = match &field.target {
+        Target::Object(t) => Some(t.clone()),
+        _ => None,
+    };
+    (field.predicate.clone(), field.inverse, target)
+}
+
+/// The identity of a connection field in the hash of its cursors. Fields of one name on
+/// two types may read different predicates.
+fn connection_id(name: &str, field: &FieldMap) -> String {
+    format!(
+        "{name}\0{}{}",
+        if field.inverse { "^" } else { "" },
+        field.predicate.as_str()
+    )
+}
+
 pub struct Planner<'a> {
     pub c: &'a Compiled,
     pub doc: &'a ExecutableDocument,
     pub vars: &'a JsonMap,
     pub limits: Limits,
     plan: Plan,
-    /// child groups already planned for a selection, by its fields and parent group,
-    /// with their count groups
-    children: HashMap<(usize, Vec<Key>), (usize, Option<usize>)>,
+    /// child groups already planned for a selection, by its fields, parent group and
+    /// mapping, with their count groups
+    children: HashMap<ChildKey, (usize, Option<usize>)>,
     /// asked before argument values are copied into the plan
     pub(crate) charge: Charge<'a>,
     /// the largest contribution to the estimate, and its path
@@ -1069,26 +1097,37 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let mut args = self.arguments(f0)?;
-                let keys = || (g, fs.iter().map(|f| key(f)).collect::<Vec<Key>>());
+                let keys = |field: &FieldMap| {
+                    let fields: Vec<Key> = fs.iter().map(|f| key(f)).collect();
+                    (g, fields, edge_of(field))
+                };
                 let m = &self.c.mapping;
                 let Some(t) = m.ty(ty) else { continue };
                 let Some(field) = t.field(name).cloned() else {
                     let Some(field) = m.connection_field(t, name).cloned() else {
                         continue;
                     };
-                    let (group, count) = match self.children.get(&keys()) {
+                    let (group, count) = match self.children.get(&keys(&field)) {
                         Some(&planned) => planned,
                         None => {
+                            // the ids of the field on the other types of the nodes
+                            let others: Vec<String> = types
+                                .iter()
+                                .filter_map(|x| m.connection_field(m.ty(x)?, name))
+                                .filter(|x| edge_of(x) != edge_of(&field))
+                                .map(|x| connection_id(name, x))
+                                .collect();
                             let planned = self.nested_connection(
                                 g,
                                 &field,
+                                &others,
                                 &fs,
                                 &mut args,
                                 depth + 1,
                                 mult,
                                 &path,
                             )?;
-                            self.children.insert(keys(), planned);
+                            self.children.insert(keys(&field), planned);
                             planned
                         }
                     };
@@ -1112,7 +1151,7 @@ impl<'a> Planner<'a> {
                         } else {
                             0
                         };
-                        let child = match self.children.get(&keys()) {
+                        let child = match self.children.get(&keys(&field)) {
                             Some(&(c, _)) => c,
                             None => {
                                 let filter = if self.c.mapping.ty(target).is_some() {
@@ -1146,7 +1185,7 @@ impl<'a> Planner<'a> {
                                     },
                                     target,
                                 ))?;
-                                self.children.insert(keys(), (c, None));
+                                self.children.insert(keys(&field), (c, None));
                                 let n = if field.list {
                                     mult.saturating_mul(first)
                                 } else {
@@ -1200,8 +1239,15 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    /// The page of a connection that its arguments ask for.
-    fn window(&mut self, f: &Field, args: &Map<String, J>, hash: &str) -> Result<Window, GqlError> {
+    /// The page of a connection that its arguments ask for. `nested` holds the hashes of
+    /// the field on other types, and is `None` for a root connection.
+    fn window(
+        &mut self,
+        f: &Field,
+        args: &Map<String, J>,
+        hash: &str,
+        nested: Option<&[String]>,
+    ) -> Result<Window, GqlError> {
         let first = self.page_size(args, "first", f)?;
         let last = self.page_size(args, "last", f)?;
         let offset = self.offset(args, f)?;
@@ -1215,14 +1261,27 @@ impl<'a> Planner<'a> {
         };
         let invalid =
             |msg: String| GqlError::new(Code::CursorInvalid, msg).at(location(f, self.doc));
+        let mut own = false;
         for k in ["after", "before"] {
             let Some(s) = args.get(k).and_then(J::as_str) else {
                 continue;
             };
             let c: Cursor = cursor::decode(s).map_err(|e| invalid(format!("{k}: {e}")))?;
-            if c.h != hash {
+            let foreign = nested.is_some_and(|others| others.contains(&c.h));
+            if c.h != hash && !foreign || foreign && own || c.h == hash && w.foreign {
                 return Err(invalid(format!(
                     "{k}: the cursor belongs to another field, other arguments or another schema version"
+                )));
+            }
+            (own, w.foreign) = (!foreign, foreign);
+            if c.p.is_some() != nested.is_some() {
+                return Err(invalid(format!(
+                    "{k}: {}",
+                    if nested.is_some() {
+                        "the cursor of a nested connection names no parent node"
+                    } else {
+                        "the cursor of a collection names a parent node"
+                    }
                 )));
             }
             if w.parent.is_some() && w.parent != c.p {
@@ -1295,12 +1354,13 @@ impl<'a> Planner<'a> {
 
     /// Plan the connection of the list field `field` on the nodes of group `g`: its
     /// child group, and the group with the counts when the selection or the window
-    /// needs them.
+    /// needs them. `others` identify the field on the other types of those nodes.
     #[allow(clippy::too_many_arguments)]
     fn nested_connection(
         &mut self,
         g: usize,
         field: &FieldMap,
+        others: &[String],
         fs: &[&'a Field],
         args: &mut Map<String, J>,
         depth: u32,
@@ -1311,15 +1371,10 @@ impl<'a> Planner<'a> {
             return Err(GqlError::new(Code::Internal, "a connection of values"));
         };
         let f0 = fs[0];
-        // fields of one name on two types may read different predicates
-        let id = format!(
-            "{}\0{}{}",
-            f0.name,
-            if field.inverse { "^" } else { "" },
-            field.predicate.as_str()
-        );
-        let hash = cursor::field_hash(&id, args, self.c.version);
-        let window = self.window(f0, args, &hash)?;
+        let hash = |id: &str| cursor::field_hash(id, args, self.c.version);
+        let own = hash(&connection_id(&f0.name, field));
+        let others: Vec<String> = others.iter().map(|id| hash(id)).collect();
+        let window = self.window(f0, args, &own, Some(&others))?;
         let order = self.order(target, args, f0)?;
         let filter = self.filter(target, args, f0)?.map(|f| (target.clone(), f));
         let parts = self.parts(target, fs);
@@ -1474,7 +1529,7 @@ impl<'a> Planner<'a> {
                 }
                 RootKind::Connection(ty) => {
                     let hash = cursor::field_hash(name, &args, self.c.version);
-                    let window = self.window(f0, &args, &hash)?;
+                    let window = self.window(f0, &args, &hash, None)?;
                     let order = self.order(ty, &args, f0)?;
                     let filter = self.filter(ty, &mut args, f0)?;
                     let parts = self.parts(ty, &fs);
