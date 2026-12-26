@@ -782,6 +782,8 @@
 - The **Upload data** panel accepts an RDF Patch (`.rdfp` or `.trp`).
 - `sparkles load --dry-run` and `sparkles patch --dry-run` work with `--server`. They send
   nothing to a server that does not advertise previews of the write.
+- The Rust client checks the server's API description before every dry run, and refuses the
+  call when the server does not advertise it. Such a server would have committed the write.
 - The dry run of an RDF Patch that ends in `TA` answers with a `no-change` preview and the
   result of its preconditions. It answered with the receipt of an aborted patch.
 - RDF Patches now evaluate `If-Match` and `If-None-Match`, and SPARQL updates evaluate

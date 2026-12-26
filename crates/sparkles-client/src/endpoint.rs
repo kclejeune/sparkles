@@ -393,7 +393,9 @@ impl UpdateOptions {
         self.write.message = Some(m.into());
         self
     }
-    /// Run the update as a dry run and report what it would commit (Sparkles only).
+    /// Run the update as a dry run and report what it would commit (Sparkles only). The
+    /// client first reads the server's OpenAPI description and sends nothing to a server
+    /// that does not advertise the dry run, since such a server would commit the update.
     pub fn dry_run(mut self) -> Self {
         self.write.dry_run = true;
         self
@@ -446,7 +448,9 @@ impl WriteOptions {
         self.write.message = Some(m.into());
         self
     }
-    /// A dry run (Sparkles only).
+    /// A dry run (Sparkles only). The client first reads the server's OpenAPI description
+    /// and sends nothing to a server that does not advertise the dry run, since such a
+    /// server would commit the write.
     pub fn dry_run(mut self) -> Self {
         self.write.dry_run = true;
         self
@@ -758,7 +762,7 @@ impl Endpoint {
         r.body(ReqBody::text("application/sparql-update", update));
         r.accept = Some("application/json, */*;q=0.5");
         r.call = opts.call.clone();
-        receipt(self.client.send(r).await?).await
+        receipt(self.client.send_write(r).await?).await
     }
 
     fn write_params(&self, r: &mut Req, w: &WriteCommon) -> Result<()> {
@@ -875,7 +879,7 @@ impl Endpoint {
         }
         r.accept = Some("application/json, */*;q=0.5");
         r.call = opts.call.clone();
-        let response = self.client.send(r).await?;
+        let response = self.client.send_write(r).await?;
         if let Some(ds) = self.sparkles()
             && op.method == reqwest::Method::POST
         {

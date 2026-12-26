@@ -7,7 +7,7 @@ use crate::error::{Error, Result, StatusCause, StatusError};
 use crate::input::Source;
 use crate::pace::{RateLimitPolicy, RateLimits, Route};
 use crate::retry::{self, RetryPolicy};
-use crate::routes::Op;
+use crate::routes::{self, Op};
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -197,6 +197,10 @@ impl Req {
         }
         self.body = b;
         self
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.query.iter().any(|(k, v)| k == "dryRun" && v == "true")
     }
 }
 
@@ -647,6 +651,76 @@ impl Client {
         })
     }
 
+    /// [`send`](Self::send) a write. A server that does not know `dryRun` ignores it and
+    /// commits, so a dry run is sent only once the server's description names the parameter
+    /// on the write's own route. The call's deadline, cancellation and headers cover both
+    /// requests.
+    pub(crate) async fn send_write(&self, mut r: Req) -> Result<Resp> {
+        if let Some(op) = r.op
+            && r.is_dry_run()
+        {
+            let start = Instant::now();
+            if !self.advertises_dry_run(op, r.call.clone()).await? {
+                return Err(Error::config(
+                    "the server does not advertise previews of this write, so it was not sent",
+                ));
+            }
+            if let Some(limit) = r.call.deadline.or(self.inner.timeout) {
+                let left = limit.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(Error::Deadline(limit));
+                }
+                r.call.deadline = Some(left);
+            }
+        }
+        self.send(r).await
+    }
+
+    /// Whether the server's description names `dryRun` among the query parameters of `op`.
+    pub(crate) async fn advertises_dry_run(
+        &self,
+        op: &'static Op,
+        call: CallOptions,
+    ) -> Result<bool> {
+        let doc = self.openapi(call).await?;
+        let path = &doc["paths"][op.path];
+        let shared = &doc["components"]["parameters"];
+        let method = op.method.as_str().to_ascii_lowercase();
+        Ok([&path[method.as_str()]["parameters"], &path["parameters"]]
+            .into_iter()
+            .filter_map(|params| params.as_array())
+            .flatten()
+            .any(|p| {
+                let p = p["$ref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/components/parameters/"))
+                    .map_or(p, |name| &shared[name]);
+                p["name"] == "dryRun" && p["in"] == "query"
+            }))
+    }
+
+    /// The server's OpenAPI description, or `Null` when it serves none.
+    pub(crate) async fn openapi(&self, call: CallOptions) -> Result<serde_json::Value> {
+        let mut r = self.op_req(&routes::OPENAPI, &[])?;
+        r.call = CallOptions {
+            replay_limit: None,
+            ..call
+        };
+        let resp = match self.send(r).await {
+            Err(e) if matches!(e.status(), Some(404 | 405)) => {
+                return Ok(serde_json::Value::Null);
+            }
+            other => other?,
+        };
+        let bytes = read_limited(resp, 16 << 20).await?;
+        let doc: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| Error::parse("OpenAPI", e))?;
+        if !doc["paths"].is_object() {
+            return Err(Error::parse("OpenAPI", "expected paths"));
+        }
+        Ok(doc)
+    }
+
     async fn send_inner(
         &self,
         r: &mut Req,
@@ -989,8 +1063,7 @@ fn preview_outcome(r: &Req, headers: &HeaderMap) -> Option<String> {
         let value = values.next()?.to_str().ok()?;
         values.next().is_none().then_some(value)
     };
-    let asked = r.query.iter().any(|(k, v)| k == "dryRun" && v == "true");
-    (asked && single("sparkles-dry-run")?.eq_ignore_ascii_case("true"))
+    (r.is_dry_run() && single("sparkles-dry-run")?.eq_ignore_ascii_case("true"))
         .then(|| single("sparkles-dry-run-outcome").map(str::to_owned))
         .flatten()
 }

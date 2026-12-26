@@ -894,6 +894,11 @@ the server's atomic multipart upload, since separate previews would each describ
 same head. The client reads the report of a refused preview up to 16 MiB, and prints it
 only when its status, headers and outcome agree.
 
+The Rust client makes that check itself. Before any dry run of an update, a Graph Store
+write, a patch or an upload, it reads the OpenAPI document and refuses the call when the
+write's own route does not list `dryRun`, because such a server would commit the write.
+The call's deadline and cancellation cover both requests.
+
 The console lists per-graph counts only through the listed changes, not as a separate
 table. The dry run of a patch that ends in `TA` reports the outcome `no-change` for the
 unchanged head, with the result of its preconditions, whatever its rows did before the

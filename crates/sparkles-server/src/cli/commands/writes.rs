@@ -289,7 +289,6 @@ mod remote {
             } else {
                 Load::Rdf(single(&sources[0], stage)?)
             };
-            self.rt.block_on(self.advertises_preview(&request))?;
             self.report_preview(self.send(request, &opts.dry_run()))
         }
 
@@ -307,7 +306,6 @@ mod remote {
                     }
                     result = async {
                         let (request, options, _staged) = self.patch_request(path, format, input).await?;
-                        self.advertises_preview(&request).await?;
                         Ok::<_, anyhow::Error>(
                             self.ds.load_with(request, &options.dry_run()).await,
                         )
@@ -315,17 +313,6 @@ mod remote {
                 }
             })?;
             self.report_preview(result)
-        }
-
-        /// A server that ignores `dryRun` would commit the write, so nothing is sent
-        /// until the server's description names the parameter on the write's own route.
-        async fn advertises_preview(&self, request: &Load) -> Result<()> {
-            ensure!(
-                self.ds.supports_dry_run(request).await?,
-                "{} · server does not advertise previews of this write",
-                self.target
-            );
-            Ok(())
         }
 
         /// Print a preview as `load --loc --dry-run` does, and fail for a refused one.

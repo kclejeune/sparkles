@@ -113,6 +113,9 @@ impl UploadOptions {
         self.write.message = Some(m.into());
         self
     }
+    /// Report what the upload would commit instead of committing it. The client first reads
+    /// the server's OpenAPI description and sends nothing to a server that does not
+    /// advertise the dry run, since such a server would commit the upload.
     pub fn dry_run(mut self) -> Self {
         self.write.dry_run = true;
         self
@@ -289,46 +292,23 @@ impl Dataset {
     /// Whether the server advertises an atomic multipart upload. A failed
     /// discovery other than an absent endpoint is an error.
     pub async fn supports_upload(&self) -> Result<bool> {
-        let doc = self.openapi().await?;
+        let doc = self.client.openapi(CallOptions::default()).await?;
         Ok(doc["paths"][routes::UPLOAD.path]["post"]["requestBody"]["content"]["multipart/form-data"].is_object())
     }
 
-    /// Whether the server advertises `dryRun` on the route that `input` is sent to. A
-    /// server that ignores the parameter would commit the write, so check this before
-    /// sending a preview to a server whose version is unknown. A failed discovery other
-    /// than an absent endpoint is an error.
+    /// Whether the server advertises `dryRun` on the route that `input` is sent to. A dry
+    /// run makes the same check before it sends anything, since a server that ignores the
+    /// parameter would commit the write. A failed discovery other than an absent endpoint
+    /// is an error.
     pub async fn supports_dry_run(&self, input: &Load) -> Result<bool> {
-        let doc = self.openapi().await?;
-        let op = &doc["paths"][load_op(input).path]["post"];
-        let shared = &doc["components"]["parameters"];
-        Ok(op["parameters"].as_array().is_some_and(|params| {
-            params.iter().any(|p| {
-                let p = p["$ref"]
-                    .as_str()
-                    .and_then(|r| r.strip_prefix("#/components/parameters/"))
-                    .map_or(p, |name| &shared[name]);
-                p["name"] == "dryRun" && p["in"] == "query"
-            })
-        }))
-    }
-
-    /// The server's OpenAPI description, or an empty one when it serves none.
-    async fn openapi(&self) -> Result<Value> {
-        let r = self.client.op_req(&routes::OPENAPI, &[])?;
-        let resp = match self.client.send(r).await {
-            Err(e) if matches!(e.status(), Some(404 | 405)) => return Ok(Value::Null),
-            other => other?,
-        };
-        let bytes = crate::client::read_limited(resp, 16 << 20).await?;
-        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| Error::parse("OpenAPI", e))?;
-        if !doc["paths"].is_object() {
-            return Err(Error::parse("OpenAPI", "expected paths"));
-        }
-        Ok(doc)
+        self.client
+            .advertises_dry_run(load_op(input), CallOptions::default())
+            .await
     }
 
     /// Load a typed input, selecting the default graph for triples and the
-    /// dataset for quads unless a graph was specified.
+    /// dataset for quads unless a graph was specified. A dry run is refused with
+    /// [`Error::Config`], before anything is sent, when the server does not advertise it.
     pub async fn load_with(&self, input: Load, opts: &UploadOptions) -> Result<Receipt> {
         let op = load_op(&input);
         if !matches!(input, Load::Multipart(_)) && (opts.base.is_some() || opts.key.is_some()) {
@@ -396,7 +376,7 @@ impl Dataset {
         }
         r.accept = Some("application/json");
         r.call = opts.call.clone();
-        let resp = self.client.send(r).await?;
+        let resp = self.client.send_write(r).await?;
         let receipt = checked_receipt(resp, &self.name, opts.write.dry_run).await?;
         if patch && !receipt.dry_run {
             let body = &receipt.body;
