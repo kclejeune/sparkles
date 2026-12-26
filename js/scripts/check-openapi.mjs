@@ -76,6 +76,7 @@ try {
       '--target',
       'es2022',
       'scripts/explanation-contract.ts',
+      'scripts/graphql-refusal-contract.ts',
       'scripts/index-status-contract.ts',
       'scripts/update-preview-contract.ts',
     ],

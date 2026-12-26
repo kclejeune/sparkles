@@ -16143,8 +16143,6 @@ export interface components {
                 };
                 /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
                 questions?: string[];
-                /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
-                results?: string;
                 version: {
                     author?: string;
                     created: string;
@@ -36728,14 +36726,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36746,14 +36788,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36766,14 +36852,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36786,14 +36916,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36804,14 +36978,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36879,14 +37097,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36897,14 +37159,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36917,14 +37223,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36937,14 +37287,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36955,14 +37349,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -36974,14 +37412,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -37811,14 +38293,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["MetricResult"] | {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/ld+json": string;
                     "application/n-quads": string;
@@ -37844,14 +38370,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -37866,14 +38436,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -37884,14 +38498,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -37903,14 +38561,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -37921,14 +38623,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["BudgetError"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -38070,14 +38816,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["MetricResult"] | {
-                        data?: Record<string, never> | null;
-                        errors?: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors?: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/ld+json": string;
                     "application/n-quads": string;
@@ -38104,14 +38894,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -38126,14 +38960,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -38144,14 +39022,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -38165,14 +39087,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["Error"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };
@@ -38200,14 +39166,58 @@ export interface operations {
                 };
                 content: {
                     "application/graphql-response+json": {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                     "application/json": components["schemas"]["BudgetError"] | {
-                        data?: Record<string, never> | null;
-                        errors: Record<string, never>[];
-                        extensions?: Record<string, never>;
+                        data?: {
+                            [key: string]: unknown;
+                        } | null;
+                        errors: ({
+                            extensions: {
+                                /** @description A machine-readable reason, such as `STORED_QUERY_INVALID`. */
+                                code: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The places in the document. */
+                            locations?: {
+                                column: number;
+                                line: number;
+                            }[];
+                            /** @description What went wrong, for people. */
+                            message: string;
+                            /** @description The response field that the error belongs to. */
+                            path?: (string | number)[];
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        extensions?: {
+                            [key: string]: unknown;
+                        };
                     };
                 };
             };

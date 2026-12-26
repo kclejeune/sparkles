@@ -913,8 +913,11 @@ fn stored_graphql_queries_are_described() {
     };
     let refusal = serde_json::json!({ "errors": [{
         "message": "dataset org has no GraphQL schema installed",
+        "locations": [{ "line": 1, "column": 3 }],
+        "path": ["allPerson", 0],
         "extensions": { "code": "STORED_QUERY_INVALID", "storedQuery": "PeopleNamed" },
     }] });
+    let codeless = serde_json::json!({ "errors": [{ "message": "no", "extensions": {} }] });
     let error = serde_json::json!({ "error": "conflict", "code": "head-moved" });
     let budget = serde_json::json!({ "error": "over the budget", "budget": "memory", "limit": 1 });
     let data = serde_json::json!({ "data": null, "errors": [], "extensions": {} });
@@ -931,6 +934,7 @@ fn stored_graphql_queries_are_described() {
                 let schema = schema(status, media);
                 assert!(conforms(&schema, &refusal), "{method} {status} {media}");
                 assert!(!conforms(&schema, &serde_json::json!({ "data": null })));
+                assert!(!conforms(&schema, &codeless), "{method} {status} {media}");
                 // only plain JSON also carries the error of the other queries
                 let other = if status == "507" { &budget } else { &error };
                 assert_eq!(conforms(&schema, other), media != graphql);

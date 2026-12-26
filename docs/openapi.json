@@ -36480,10 +36480,6 @@
                   "maxItems": 20,
                   "type": "array"
                 },
-                "results": {
-                  "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
-                  "type": "string"
-                },
                 "version": {
                   "properties": {
                     "author": {
@@ -85561,6 +85557,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85568,11 +85565,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85584,6 +85639,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85591,11 +85647,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85638,6 +85752,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85645,11 +85760,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85661,6 +85834,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85668,11 +85842,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85695,6 +85927,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85702,11 +85935,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85718,6 +86009,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85725,11 +86017,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85752,6 +86102,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85759,11 +86110,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85775,6 +86184,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85782,11 +86192,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85803,6 +86271,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85810,11 +86279,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85826,6 +86353,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85833,11 +86361,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85959,6 +86545,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85966,11 +86553,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -85982,6 +86627,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -85989,11 +86635,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86036,6 +86740,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86043,11 +86748,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86059,6 +86822,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86066,11 +86830,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86093,6 +86915,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86100,11 +86923,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86116,6 +86997,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86123,11 +87005,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86150,6 +87090,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86157,11 +87098,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86173,6 +87172,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86180,11 +87180,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86201,6 +87259,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86208,11 +87267,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86224,6 +87341,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86231,11 +87349,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86255,6 +87431,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86262,11 +87439,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -86278,6 +87513,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -86285,11 +87521,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88314,6 +89608,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88321,11 +89616,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88342,6 +89695,7 @@
                       "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88349,11 +89703,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -88470,6 +89882,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88477,11 +89890,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88501,6 +89972,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88508,11 +89980,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -88546,6 +90076,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88553,11 +90084,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88577,6 +90166,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88584,11 +90174,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -88610,6 +90258,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88617,11 +90266,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88641,6 +90348,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88648,11 +90356,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -88677,6 +90443,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88684,11 +90451,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88708,6 +90533,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88715,11 +90541,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -88741,6 +90625,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -88748,11 +90633,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -88772,6 +90715,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -88779,11 +90723,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89102,6 +91104,7 @@
                   "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89109,11 +91112,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89139,6 +91200,7 @@
                       "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89146,11 +91208,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89303,6 +91423,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89310,11 +91431,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89334,6 +91513,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89341,11 +91521,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89379,6 +91617,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89386,11 +91625,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89410,6 +91707,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89417,11 +91715,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89443,6 +91799,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89450,11 +91807,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89474,6 +91889,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89481,11 +91897,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89516,6 +91990,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89523,11 +91998,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89547,6 +92080,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89554,11 +92088,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },
@@ -89602,6 +92194,7 @@
                   "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                   "properties": {
                     "data": {
+                      "additionalProperties": true,
                       "type": [
                         "object",
                         "null"
@@ -89609,11 +92202,69 @@
                     },
                     "errors": {
                       "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "extensions": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "code": {
+                                "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code"
+                            ],
+                            "type": "object"
+                          },
+                          "locations": {
+                            "description": "The places in the document.",
+                            "items": {
+                              "properties": {
+                                "column": {
+                                  "type": "integer"
+                                },
+                                "line": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "line",
+                                "column"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "message": {
+                            "description": "What went wrong, for people.",
+                            "type": "string"
+                          },
+                          "path": {
+                            "description": "The response field that the error belongs to.",
+                            "items": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "integer"
+                                }
+                              ]
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "message",
+                          "extensions"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
                     },
                     "extensions": {
+                      "additionalProperties": true,
                       "type": "object"
                     }
                   },
@@ -89633,6 +92284,7 @@
                       "description": "A GraphQL response of a refused request: `errors` with `extensions.code`.",
                       "properties": {
                         "data": {
+                          "additionalProperties": true,
                           "type": [
                             "object",
                             "null"
@@ -89640,11 +92292,69 @@
                         },
                         "errors": {
                           "items": {
+                            "additionalProperties": true,
+                            "properties": {
+                              "extensions": {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "code": {
+                                    "description": "A machine-readable reason, such as `STORED_QUERY_INVALID`.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "code"
+                                ],
+                                "type": "object"
+                              },
+                              "locations": {
+                                "description": "The places in the document.",
+                                "items": {
+                                  "properties": {
+                                    "column": {
+                                      "type": "integer"
+                                    },
+                                    "line": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "line",
+                                    "column"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "message": {
+                                "description": "What went wrong, for people.",
+                                "type": "string"
+                              },
+                              "path": {
+                                "description": "The response field that the error belongs to.",
+                                "items": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    }
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "message",
+                              "extensions"
+                            ],
                             "type": "object"
                           },
                           "type": "array"
                         },
                         "extensions": {
+                          "additionalProperties": true,
                           "type": "object"
                         }
                       },

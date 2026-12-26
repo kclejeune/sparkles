@@ -984,12 +984,22 @@ pub(super) fn mappings(p: &mut Paths) {
     }}
 }
 
+/// One error of a GraphQL response, as `GqlError::to_json` writes it.
+fn graphql_error() -> J {
+    open_schema! {
+        *"message": string() => "What went wrong, for people.",
+        "locations": array(obj_schema! { *"line": int(), *"column": int() }) => "The places in the document.",
+        "path": array(any_of([string(), int()])) => "The response field that the error belongs to.",
+        *"extensions": open_schema! { *"code": string() => "A machine-readable reason, such as `STORED_QUERY_INVALID`." },
+    }
+}
+
 /// The body of a GraphQL response, whichever its media type.
 fn graphql_body() -> J {
     obj_schema! {
-        "data": nullable("object"),
-        "errors": array(any_obj()),
-        "extensions": any_obj(),
+        "data": nullable("object").open_obj(),
+        "errors": array(graphql_error()),
+        "extensions": any_obj().open_obj(),
     }
     .desc("A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.")
 }

@@ -284,7 +284,10 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
     let mut brief = members;
     brief.as_object_mut().expect("an object").remove("query");
     let mut graphql = brief.clone();
-    graphql.as_object_mut().expect("an object").remove("kind");
+    // no stored GraphQL definition has any of these
+    for member in ["kind", "metric", "preconditions", "results", "review"] {
+        graphql.as_object_mut().expect("an object").remove(member);
+    }
     put_obj! { put, "StoredQueryList", "A dataset's stored queries, without their text.", "stored-queries" => {
         *"dataset": string(),
         *"queries": array(obj(&["name", "kind", "version"], brief.clone())) => "The SPARQL definitions.",
