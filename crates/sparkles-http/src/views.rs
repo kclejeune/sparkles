@@ -189,6 +189,7 @@ pub(super) async fn put_view(
             "evaluationReason",
             "plan",
             "reason",
+            "code",
             "error",
             "definition",
         ] {

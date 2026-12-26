@@ -1422,6 +1422,14 @@ async fn failed_views_and_vector_indexes_show_no_causes() {
         );
         private(view);
     }
+    // the answer can be sent back with its definition
+    let mut again = one.clone();
+    for (k, v) in one["definition"].as_object().unwrap() {
+        again[k] = v.clone();
+    }
+    let r = send(&app, req("PUT", "/$/views/ds/broken", &again.to_string())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    wait_task(&st, r.json()["task"].as_str().unwrap()).await;
 
     let body = serde_json::json!({ "predicate": "urn:v", "dimension": 2 }).to_string();
     let r = send(&app, req("PUT", "/$/vector/ds/broken", &body)).await;
