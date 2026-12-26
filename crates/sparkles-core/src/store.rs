@@ -869,6 +869,24 @@ impl Delta {
         added
     }
 
+    /// The bytes of the nodes that this delta has and `base`, the delta it was written
+    /// from, has not (see [`KeySet::bytes_beside`]).
+    pub(crate) fn bytes_beside(
+        &self,
+        base: &Delta,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<u64> {
+        let mut bytes = self.predicates.bytes_beside(&base.predicates);
+        let sets = self.ins.iter().zip(&base.ins);
+        for (set, from) in sets
+            .chain(self.del.iter().zip(&base.del))
+            .chain(std::iter::once((&self.reifiers_ins, &base.reifiers_ins)))
+        {
+            bytes = bytes.saturating_add(set.bytes_beside(from, &mut check)?);
+        }
+        Ok(bytes)
+    }
+
     /// The bytes of key-set nodes this delta alone owns, and their number: what writes
     /// to a clone of another delta copied or created (see [`KeySet::unshared_bytes`]).
     #[cfg(test)]
@@ -10178,9 +10196,7 @@ impl Store {
             return Ok(());
         }
         let snap = self.snapshot();
-        let now = snap.generation.disk_bytes()
-            + delta_bytes(&snap.delta)
-            + snap.generation.dvocab.with(|v| v.bytes()) as u64;
+        let now = self.state_memory(&snap.generation, &snap.delta);
         let size = now
             .saturating_add((quads as u64).saturating_mul(DELTA_QUAD_BYTES))
             .saturating_add((reifier_keys as u64).saturating_mul(DELTA_REIFIER_KEY_BYTES));
@@ -10199,6 +10215,24 @@ impl Store {
             }
             r => r,
         }
+    }
+
+    /// The estimated memory of the state of this store that has `delta` over `generation`.
+    /// An overlay answers from its own account, and takes the room that its vocabulary
+    /// has allocated rather than what its entries fill.
+    fn state_memory(&self, generation: &Generation, delta: &Delta) -> u64 {
+        let index = generation.disk_bytes();
+        let (delta, vocab) = match &self.overlay {
+            Some(allocated) => (
+                allocated.bytes(),
+                generation.dvocab.with(|v| v.physical_bytes()),
+            ),
+            None => (
+                delta_bytes(delta),
+                generation.dvocab.with(|v| v.bytes()) as u64,
+            ),
+        };
+        index.saturating_add(delta).saturating_add(vocab)
     }
 
     /// `size` bytes of data with the retained history of the managed configuration, which
@@ -14336,21 +14370,26 @@ impl WriteTxn<'_> {
         }
         let generation = &self.base.generation;
         generation.intern_key_with(key, || {
-            let limited = self.store.overlay.is_some();
-            if (limited || self.store.private_memory.is_some())
-                && generation.dvocab.find(key).is_none()
-            {
-                let size = self
-                    .memory_size()
-                    .saturating_add(key.len() as u64 * 2)
-                    .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES);
-                if limited {
-                    self.store.check_memory(size)?;
-                } else {
-                    self.store.admit_private_storage(size)?;
-                }
+            let private = self.store.private_memory.is_some();
+            if !(private || self.store.overlay.is_some()) || generation.dvocab.find(key).is_some() {
+                return Ok(());
             }
-            Ok(())
+            if self.store.overlay.is_some() {
+                // The vocabulary of an overlay starts without spare room, so one term can
+                // double its vector and its table beside the old ones.
+                let (now, peak) = generation
+                    .dvocab
+                    .with(|v| (v.physical_bytes(), v.insert_peak_bytes(key.len())));
+                let growth = peak.unwrap_or(u64::MAX).saturating_sub(now);
+                return self
+                    .store
+                    .check_memory(self.memory_size().saturating_add(growth));
+            }
+            self.store.admit_private_storage(
+                self.memory_size()
+                    .saturating_add(key.len() as u64 * 2)
+                    .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES),
+            )
         })
     }
 
@@ -16066,12 +16105,7 @@ impl WriteTxn<'_> {
 
     /// The in-memory size of the store after this transaction (in-memory stores).
     fn memory_size(&self) -> u64 {
-        let gen_ = &self.base.generation;
-        let delta = match &self.store.overlay {
-            Some(allocated) => allocated.delta_bytes(),
-            None => delta_bytes(&self.delta),
-        };
-        gen_.disk_bytes() + delta + gen_.dvocab.with(|v| v.bytes()) as u64
+        self.store.state_memory(&self.base.generation, &self.delta)
     }
 
     /// The storage checks of a commit through the WAL: the free disk space the store

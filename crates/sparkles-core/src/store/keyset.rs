@@ -638,6 +638,49 @@ impl KeySet {
         Ok((bytes, nodes))
     }
 
+    /// The allocated bytes of the nodes that `base`, an earlier state of this set, does
+    /// not hold. Unlike a count of references, this does not depend on the other sets
+    /// that hold a node. The walk passes over shared subtrees, so it takes time
+    /// proportional to the changed nodes. `check` runs every 1024 nodes.
+    pub(crate) fn bytes_beside(
+        &self,
+        base: &KeySet,
+        mut check: impl FnMut() -> crate::error::Result<()>,
+    ) -> crate::error::Result<u64> {
+        let mut stack: Vec<&Arc<Node>> = self.root.iter().collect();
+        let (mut bytes, mut seen) = (0u64, 0u64);
+        while let Some(node) = stack.pop() {
+            seen += 1;
+            if seen.is_multiple_of(1024) {
+                check()?;
+            }
+            if Arc::strong_count(node) > 1 && base.holds(node) {
+                continue;
+            }
+            bytes = bytes.saturating_add(owned_bytes(node));
+            if let Node::Branch(b) = &**node {
+                stack.extend(&b.children);
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Whether `node` is a node of this set: the descent to its largest key passes it.
+    fn holds(&self, node: &Arc<Node>) -> bool {
+        let key = node.last();
+        let mut at = self.root.as_ref();
+        while let Some(n) = at {
+            if Arc::ptr_eq(n, node) {
+                return true;
+            }
+            at = match &**n {
+                Node::Leaf(_) => None,
+                Node::Branch(b) => Some(&b.children[b.route(&key)]),
+            };
+        }
+        false
+    }
+
     /// Whether `other` is this set or an unchanged clone of it: both are empty, or both
     /// share one root and hold as many keys. A set changed after a clone has a copied
     /// root, so this is false for it even when it holds the same keys.

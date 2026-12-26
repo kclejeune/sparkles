@@ -24,6 +24,8 @@ pub(super) struct Allocated {
     /// the estimate of the delta that the overlay started from
     shared: u64,
     own: AtomicU64,
+    /// the rows of a comparison that wait beside the transaction they are applied to
+    staged: AtomicU64,
 }
 
 impl Allocated {
@@ -31,8 +33,10 @@ impl Allocated {
         self.own.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn delta_bytes(&self) -> u64 {
-        self.shared.saturating_add(self.own.load(Ordering::Relaxed))
+    pub(super) fn bytes(&self) -> u64 {
+        self.shared
+            .saturating_add(self.own.load(Ordering::Relaxed))
+            .saturating_add(self.staged.load(Ordering::Relaxed))
     }
 }
 
@@ -98,7 +102,14 @@ impl PendingCandidate {
         let bytes = live
             .dvocab
             .fork_with_tail_bytes(self.kept, &self.own)
-            .saturating_add(self.changes.saturating_mul(DELTA_QUAD_BYTES));
+            // the rows of the changes, which leaves can keep in storage they share
+            .saturating_add(self.changes.saturating_mul(DELTA_QUAD_BYTES))
+            // and the nodes, of which one change can fill little and allocate many
+            .saturating_add(
+                self.after
+                    .delta
+                    .bytes_beside(&self.before.delta, || self.control.check())?,
+            );
         if let Some(limit) = self.limit.filter(|limit| bytes > *limit) {
             let h = crate::error::human_bytes;
             return Err(Error::StorageFull(format!(
@@ -245,16 +256,14 @@ impl Store {
         state.cache = store.cache.clone();
         let state = Arc::new(state);
         store.current.store(state.clone());
-        store.shared_bytes = state
-            .generation
-            .disk_bytes()
-            .saturating_add(delta_bytes(&state.delta))
-            .saturating_add(state.generation.dvocab.with(|v| v.bytes()) as u64)
-            .saturating_sub(own);
         store.overlay = Some(Allocated {
             shared: delta_bytes(&state.delta),
             own: AtomicU64::new(0),
+            staged: AtomicU64::new(0),
         });
+        store.shared_bytes = store
+            .state_memory(&state.generation, &state.delta)
+            .saturating_sub(own);
         store.private_memory = memory.map(Mutex::new);
         let next = ordinal as u64 + 1;
         store.owned_set()?.reserve_memory_ordinals(next)?;
@@ -335,14 +344,12 @@ fn apply_compared(
             }
         }
     }
-    // The rows are staged beside the transaction, which charges them again as it grows.
-    let held = std::cell::Cell::new(0u64);
     let store = txn.store;
-    let base = txn.memory_size();
-    let admit = |bytes: u64| {
-        held.set(held.get().saturating_add(bytes));
-        store.check_memory(base.saturating_add(held.get()))
-    };
+    let staged = &store
+        .overlay
+        .as_ref()
+        .ok_or_else(|| Error::invalid("a comparison is applied to an overlay alone"))?
+        .staged;
     for graph in graphs {
         let options = diff::DiffOptions {
             graph: Some(graph),
@@ -351,10 +358,17 @@ fn apply_compared(
             deadline: control.deadline,
             ..Default::default()
         };
-        for (i, (key, added)) in diff::compare_change_keys(from, to, &options, Some(&admit))?
-            .into_iter()
-            .enumerate()
-        {
+        // The rows of one graph are live while they are applied, beside all that the
+        // transaction holds, so both sides of the account are admitted as one sum.
+        let changes = {
+            let txn = &*txn;
+            let admit = |bytes: u64| {
+                staged.fetch_add(bytes, Ordering::Relaxed);
+                store.check_memory(txn.memory_size())
+            };
+            diff::compare_change_keys(from, to, &options, Some(&admit))?
+        };
+        for (i, (key, added)) in changes.into_iter().enumerate() {
             if i.is_multiple_of(1024) {
                 control.check()?;
             }
@@ -368,7 +382,7 @@ fn apply_compared(
                 None => {}
             }
         }
-        held.set(0);
+        staged.store(0, Ordering::Relaxed);
     }
     Ok(())
 }

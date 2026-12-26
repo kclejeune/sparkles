@@ -472,3 +472,125 @@ fn cancelling_a_preview_without_delta_terms_stops_its_detachment() {
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     assert_eq!(store.snapshot().len(), 50);
 }
+
+#[test]
+fn a_new_term_is_charged_with_the_growth_of_a_full_vocabulary() {
+    use crate::sparql::pool::QueryPool;
+    const TERMS: usize = 10_000;
+    // Without a bulk load every term stays in the delta vocabulary.
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: u64::MAX,
+        ..Default::default()
+    });
+    let body: String = (0..TERMS)
+        .map(|k| format!("<urn:s{k}> <urn:p> <urn:o> . "))
+        .collect();
+    run(&store, &format!("INSERT DATA {{ {body} }}"));
+    let state = store.snapshot();
+    assert!(state.dvocab_len >= TERMS as u64);
+    let fork = state
+        .generation
+        .dvocab
+        .fork_with_tail_bytes(state.dvocab_len, &[]);
+    let open = |limit: Option<u64>, parent| {
+        store
+            .overlay_change_with_parent(
+                (&state, &[Id::DEFAULT_GRAPH]),
+                (&state, &[Id::DEFAULT_GRAPH]),
+                StoreOptions {
+                    max_memory_bytes: limit,
+                    ..Default::default()
+                },
+                &Default::default(),
+                parent,
+            )
+            .unwrap()
+            .0
+    };
+    let key = crate::id::iri_key("urn:one-more");
+    // The copy is exact, so the next pointer moves the vector to one of twice the size.
+    let grown = 2 * TERMS as u64 * std::mem::size_of::<Arc<[u8]>>() as u64;
+    let tight = open(Some(fork + (48 << 10)), None);
+    let refused = tight.write().intern_key(&key);
+    assert!(matches!(refused, Err(Error::StorageFull(_))), "{refused:?}");
+    let roomy = open(Some(fork + 2 * grown + (48 << 10)), None);
+    roomy.write().intern_key(&key).unwrap();
+
+    let pool = QueryPool::new(64 << 20);
+    let charged = open(None, Some(pool.work_parent()));
+    charged.write().intern_key(&key).unwrap();
+    assert!(pool.granted() >= fork + grown, "{}", pool.granted());
+}
+
+#[test]
+fn compared_rows_are_charged_beside_the_changes_of_earlier_graphs() {
+    const QUADS: u64 = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), Default::default()).unwrap();
+    let body: String = (0..QUADS)
+        .map(|k| format!("<urn:s{k}> <urn:p> <urn:o> . "))
+        .collect();
+    // The first state has every term already, so the overlay's vocabulary does not grow.
+    run(
+        &store,
+        &format!("INSERT DATA {{ {body} <urn:g1> <urn:p> <urn:g2> }}"),
+    );
+    let old = store.snapshot();
+    run(
+        &store,
+        &format!("INSERT DATA {{ GRAPH <urn:g1> {{ {body} }} GRAPH <urn:g2> {{ {body} }} }}"),
+    );
+    store.compact_with(&Default::default()).unwrap();
+    let new = store.snapshot();
+    assert!(!shares_ids(&old, &new));
+    let graphs =
+        |state: &Snapshot| ["urn:g1", "urn:g2"].map(|name| state.lookup_iri(name).unwrap());
+    let open = |limit: Option<u64>| {
+        store.overlay_change_with_parent(
+            (&old, &graphs(&old)),
+            (&new, &graphs(&new)),
+            StoreOptions {
+                max_memory_bytes: limit,
+                ..Default::default()
+            },
+            &Default::default(),
+            None,
+        )
+    };
+    let (overlay, _) = open(None).unwrap();
+    assert_eq!(overlay.snapshot().len(), 3 * QUADS + 1);
+    let account = overlay.overlay.as_ref().unwrap();
+    let changes = account.own.load(Ordering::Relaxed);
+    assert_eq!(account.staged.load(Ordering::Relaxed), 0);
+    let fork = old
+        .generation
+        .dvocab
+        .fork_with_tail_bytes(old.dvocab_len, &[]);
+    // Each staged row takes more than 256 bytes. The rows of the second graph alone, or
+    // the changes of both graphs alone, fit a limit that has 100 bytes for each row
+    // beyond the changes. Both together do not.
+    let limit = fork + (16 << 10) + changes + 100 * QUADS;
+    let refused = open(Some(limit)).map(|_| ());
+    assert!(matches!(refused, Err(Error::StorageFull(_))), "{refused:?}");
+    open(Some(limit + 2_000 * QUADS)).unwrap();
+}
+
+#[test]
+fn a_preview_is_charged_with_the_nodes_of_its_changes() {
+    let (_dir, store) = compacted(50);
+    let text = "DELETE DATA { <urn:s1> <urn:p> <urn:o1> }";
+    // One deletion takes a leaf with room for 65 keys in each of the seven orders.
+    let refused = update(&store, text, &update_options(dry(Some(1 << 10))));
+    assert!(matches!(refused, Err(Error::StorageFull(_))), "{refused:?}");
+    let allowed = update(&store, text, &update_options(dry(Some(64 << 10))));
+    let states = preview::catch(allowed).unwrap().states.unwrap();
+    let (before, after) = (&states.before.delta, &states.after.delta);
+    let nodes = after.bytes_beside(before, || Ok(())).unwrap();
+    assert!(nodes > 8 << 10, "{nodes}");
+
+    // Nodes count by the state they were changed from, whatever else holds them.
+    let held = after.clone();
+    assert_eq!(after.bytes_beside(before, || Ok(())).unwrap(), nodes);
+    assert_eq!(after.bytes_beside(&held, || Ok(())).unwrap(), 0);
+    assert_eq!(after.unshared_bytes(|| Ok(())).unwrap().0, 0);
+}

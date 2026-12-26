@@ -689,6 +689,46 @@ impl<K, V, const L: usize> PMap<K, V, L> {
         nodes.saturating_mul(node_bound::<K, V, L>() as u64 + ALLOC_META)
     }
 
+    /// The bytes of the nodes that `base`, an earlier state of this map, does not hold,
+    /// without what their keys and values own on the heap. The walk passes over shared
+    /// subtrees.
+    pub(crate) fn bytes_beside(&self, base: &Self) -> u64
+    where
+        K: Ord,
+    {
+        let mut nodes = 0u64;
+        let mut stack: Vec<&Arc<Node<K, V, L>>> = self.root.iter().collect();
+        while let Some(node) = stack.pop() {
+            if Arc::strong_count(node) > 1 && base.holds(node) {
+                continue;
+            }
+            nodes += 1;
+            if let Node::Branch(b) = &**node {
+                stack.extend(b.children.iter());
+            }
+        }
+        nodes.saturating_mul(node_bound::<K, V, L>() as u64)
+    }
+
+    /// Whether `node` is a node of this map: the descent to its largest key passes it.
+    fn holds(&self, node: &Arc<Node<K, V, L>>) -> bool
+    where
+        K: Ord,
+    {
+        let key: &K = node.last();
+        let mut at = self.root.as_ref();
+        while let Some(n) = at {
+            if Arc::ptr_eq(n, node) {
+                return true;
+            }
+            at = match &**n {
+                Node::Leaf(_) => None,
+                Node::Branch(b) => Some(&b.children[b.route::<K>(key)]),
+            };
+        }
+        false
+    }
+
     /// O(log P) upper bound on the bytes mutating `k` (insert or remove) can allocate
     /// or copy: every node along the root-to-leaf path, a split or rebalance sibling at
     /// each level and a new root.
