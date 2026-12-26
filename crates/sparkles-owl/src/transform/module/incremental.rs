@@ -1412,10 +1412,10 @@ impl RetainedCoverage {
                 continue;
             };
             if slot.has_empty_trigger()
-                || slot
-                    .triggers
-                    .iter()
-                    .any(|&t| self.status.get(t as usize).is_none_or(|&s| s == 1))
+                || slot.triggers.iter().any(|&t| {
+                    self.status.get(t as usize).is_none_or(|&s| s == 1)
+                        || self.base_sig.get(t as usize).copied().unwrap_or(false)
+                })
             {
                 added_outside_clean = false;
             } else {
