@@ -8281,12 +8281,12 @@ fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx, predict: bool) -> 
         .filter(|v| r.vars.contains(v))
         .copied()
         .collect();
-    // The keyed join tests the condition on fewer pairs, so an application callback in
-    // it, which may count or depend on its calls, keeps the generic join.
+    // The keyed join tests the condition on fewer pairs, so a condition whose calls can
+    // be observed, such as an application callback or `se:cacheRm`, keeps the generic join.
     if keys.is_empty()
         && ctx.opt.keyed_left_join
-        && !ctx.calls_extensions
         && let Some(e) = &expr
+        && super::exprcache::observable(ctx, e).is_none()
         && let Some((a, b)) = equality_key(e, &l, &r)
     {
         return keyed_left_join(l, r, expr.unwrap(), (a, b), ctx);

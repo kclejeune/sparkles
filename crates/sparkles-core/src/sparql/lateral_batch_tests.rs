@@ -846,6 +846,50 @@ fn id_decided_filter_does_not_suppress_observable_cache_rm() {
 }
 
 #[test]
+fn keyed_optional_does_not_skip_observable_cache_rm() {
+    // Regression (Astra P1): an OPTIONAL's FILTER is the condition of the left join. A
+    // join keyed on `?x = ?y` tests only the second pair, whose `se:cacheRm()` then still
+    // finds the entry and is 1. The generic join removes it on the first pair.
+    use crate::sparql::svccache::{Parts, Rows, Slice, key};
+    use oxrdf::Literal;
+
+    let s = Store::in_memory(StoreOptions::default());
+    let snap = s.snapshot();
+    let cache_key = key("", "http://e/sparql", "?s ?p ?o .", &[]);
+    let q = "PREFIX se: <http://jena.apache.org/service-enhancer#> \
+             SELECT ?y WHERE { VALUES ?x { <urn:b> } \
+             OPTIONAL { VALUES ?y { <urn:a> <urn:b> } \
+             FILTER(se:cacheRm() = 0 && ?x = ?y) } }";
+    let run = |keyed_left_join| {
+        snap.results.service.put(
+            cache_key.clone(),
+            Parts::of("", "http://e/sparql", "?s ?p ?o ."),
+            Slice::ALL,
+            Arc::new(Rows {
+                vars: vec!["x".into()],
+                rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+            }),
+        );
+        assert!(snap.results.service.get(&cache_key, Slice::ALL).is_some());
+        let opts = QueryOptions {
+            no_cache: true,
+            service_cache_mgmt: true,
+            optimizations: Some(Optimizations {
+                keyed_left_join,
+                ..Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        let (res, ..) = run_with_mode(snap.clone(), q, &opts, false);
+        assert!(snap.results.service.get(&cache_key, Slice::ALL).is_none());
+        format_rows(&res, false)
+    };
+    let generic = run(false);
+    assert_eq!(generic, ["<urn:b>"]);
+    assert_eq!(run(true), generic);
+}
+
+#[test]
 fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
     // Regression (Sol P2):
     // 1. Mixed batched + fallback rows in `BIND(EXISTS/NOT EXISTS ...)` match per-row.
