@@ -157,7 +157,7 @@ dataset beyond loopback.
 | Connect Neo4j drivers | A read-only [Bolt listener](USAGE.md#neo4j-drivers-over-bolt) answers Cypher from the official drivers, with TLS, the server's logins and streamed results. |
 | Publish agreed numbers | [Governed metrics](API.md#governed-metrics) fix a measure, unit, grain and dimensions, and require approval. HTTP, MCP and Ask return the approved version and commit with each value. |
 | Protect a branch | [Gate suites](API.md#required-gate-suites) must pass before a merge. A suite can combine SHACL shapes with SPARQL, lint and OWL [conservativity](reasoning/validation.md#gate-suite-validation) checks. HTTP, MCP, the [CLI](USAGE.md#merge-gates), the bindings and [C](USAGE.md#merge-gates-from-c) manage it. |
-| Track source vocabularies | The [resource catalog](server/README.md#resource-catalog) tracks versions and licences, proposes updates and shares verified zstd sources across datasets. It supports resumable HTTP and S3 downloads and allowlisted Unix files. |
+| Track source vocabularies | The [resource catalog](server/README.md#resource-catalog) tracks versions and licences, proposes updates and shares verified sources across datasets in a chunked store. It resumes HTTP and S3 downloads and reads allowlisted Unix files. |
 | Publish IRIs | [Linked-data publishing](server/README.md#linked-data-publishing) serves HTML to browsers and RDF to other clients at the same address. |
 
 ## AI and agents

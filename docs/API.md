@@ -9149,27 +9149,54 @@ With backup support, `serve --source-s3-bucket example` permits
 `s3://example/releases/data.nt` through the backup client's default AWS credentials
 and outbound policy. On Unix, `serve --source-file-root /srv/imports` permits
 `file:///srv/imports/data.nt`. Both options repeat and both lists default to empty.
-Use canonical absolute roots dedicated to imports. Local reads refuse symlinks
-and non-regular files. File and S3 URLs refuse credentials, query strings, fragments,
+Roots are canonical absolute directories. The server refuses to start with a root of `/`
+or one that contains, or lies inside, the data directory or a dataset location. Local reads
+refuse symlinks and non-regular files. A hard link inside a root is read like any other
+file, and a device node is opened before it is refused, so only the operator should be able
+to write there. File and S3 URLs refuse credentials, query strings, fragments,
 dot segments and encoded separators. Restrictions still require licence acceptance.
+A file or S3 source that cannot be opened or does not match its size or digest always
+answers the same `502 source-fetch-failed`, and the server log names the reason.
 
-The server first checks `.source-store` under its data directory for the raw digest.
-It streams zstd decompression and verifies the raw size and SHA-256 again before
-replacing graphs. A hit can serve another dataset or a different distribution URL
-without an upstream request. The manifest keeps the URL from the recipe.
-A corrupt object or unsupported store format refuses the load.
+The server first checks `.source-store` under its data directory for the raw digest, and
+verifies the size and SHA-256 of a stored file again before replacing graphs. A file that
+was fetched over HTTP or HTTPS without a credential and under unrestricted terms serves any
+dataset and any distribution URL with the same digest, without an upstream request. A
+credentialed or restricted file and one from a `file://` or `s3://` URL serves only the
+exact URLs that fetched it. Another URL with that digest downloads the bytes itself. The
+manifest keeps the URL from the recipe.
 
-`--source-store-bytes` limits installed compressed objects to 128 GiB by default.
-Repeat `--source-pin` with raw SHA-256 digests to protect objects from oldest-first
-eviction. `--source-partial-bytes` separately limits raw prefixes in
-`.source-partials` to 64 GiB by default. Leave additional space for temporary
-compression and request staging. A quota refusal returns 507.
+The store has format 2. It splits files into content-defined chunks of 16 to 256 KiB, stores
+each distinct chunk once as a zstd frame, and shares it between files. Consecutive releases
+of three OBO ontologies [share 29% to 77%](specs/C30-resource-catalog/SPEC.md#chunk-sharing-between-releases)
+of their bytes. Their compressed archives share none.
+A store of another format answers `503 source-store-unreadable` and is left unchanged. It
+holds only copies of upstream files, so stopping the server and moving the directory away
+lets the next load start a new one.
 
-Retrying an interrupted load rehashes the saved prefix for the exact URL and
-digest. Range-capable HTTP servers with a known length and S3 support up to four
-concurrent 512 KiB ranges. A full response replaces the partial file. The loader
-checks each range and the complete checksum before publication.
-The [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
+`--source-store-bytes` limits the stored chunks and their manifests to 128 GiB by default,
+counting a shared chunk once. The file installed first is evicted first, and later reads do
+not change that order. Repeated `--source-pin` options name raw SHA-256 digests that are
+never evicted. `--source-partial-bytes` separately limits raw prefixes in
+`.source-partials` to 64 GiB by default. Request staging and new chunks need additional
+free space. A quota refusal answers `507 source-quota`.
+
+A damaged entry answers `502 source-fetch-failed` on every load of its digest. After a
+restart a damaged manifest also refuses new downloads into the store. The repair is
+to stop the server, remove `objects/{digest}.manifest` and `objects/{digest}.access` from
+`.source-store` and load again, which fetches the file. When a chunk is damaged, every file
+that names it needs the same repair. Item
+[1812](ROADMAP-DETAILS.md#tier-3-big-bets) tracks a command for it.
+
+Retrying an interrupted load rehashes the saved prefix for the exact URL and digest and
+continues at its last complete 512 KiB block. Range-capable HTTP servers with a known
+length and S3 support up to four concurrent 512 KiB ranges. A redirect is resolved once for
+a transfer, and again when its target expires. `ETag` values detect a file that changes
+during the transfer, which restarts once. A request that answers `429`, `500`, `502`, `503`
+or `504` is tried three times and honours `Retry-After` up to 60 seconds. A response with a
+`Content-Encoding` is refused, because the pinned digest covers the file as published. A
+slow origin delays only loads of the same distribution, and those share one transfer. The
+[source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
 describes the format and recovery rules.
 
 A manifest records the authoring dataset ID. The commit annotation binds its

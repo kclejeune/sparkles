@@ -334,175 +334,450 @@ edits and deletions.
 ## Phase 3A: source storage and transfer
 
 Phase 3A keeps the existing catalog, recipe, manifest and authorization contracts.
-The server resolves every URL and SHA-256 pin before loading. A pin identifies
-the raw distribution, including any upstream compression. The URL still determines
-the parser base, filename, provenance and credential scope. Equal bytes can serve
-different URLs, graphs and datasets. Reuse makes no claim that every mirror was
-contacted. The load rechecks terms, target permissions and the operator's source
-policy even when a local copy exists.
+The server resolves every URL and SHA-256 pin before loading. A pin identifies the raw
+distribution as its origin sends it, including any upstream compression. The URL still
+determines the parser base, filename, provenance and credential scope. The load rechecks
+terms, target permissions and the operator's source policy even when a local copy exists.
 
 ### Source boundaries
 
-HTTP and HTTPS use the outbound client on every request, including bounded ranges,
-suffix retries and redirects from public OBO Foundry PURLs. Credentialed HTTP
-keeps the Phase 2 exact-URL bearer policy. S3 reads use the backup backend's
-`object_store` client, default AWS credential provider and outbound resolver. The
-operator enables each bucket with `--source-s3-bucket` in builds with backup support.
+Every HTTP and HTTPS request goes through the outbound client. One client serves a whole
+transfer. It follows the redirects of the first request, checks each hop, and sends the
+later ranges straight to the URL that answered, so a PURL is resolved once. When that URL
+stops answering, the transfer resolves the original URL once more. Credentialed HTTP keeps
+the Phase 2 exact-URL bearer policy and follows no redirect. S3 reads use the backup
+backend's `object_store` client, default AWS credential provider and outbound resolver.
+The operator enables each bucket with `--source-s3-bucket` in builds with backup support.
 A catalog entry supplies only the bucket and key. It cannot select a service endpoint,
-credential provider or signing parameters. S3 failures omit provider diagnostics.
+credential provider or signing parameters.
 
-On Unix each `--source-file-root` supplies a canonical absolute directory.
-The default list of roots and buckets is empty. A file URL must have an empty
-authority and an absolute path beneath a root at a component boundary. File and
-S3 paths are checked before URL normalization. Decode each segment once and refuse
-empty or dot components, encoded separators, NUL, backslashes, queries and fragments.
-Refuse URL user information. Open local files from the filesystem root one component
-at a time with directory descriptors and no symlink following, including the
-configured root. Only a regular file can supply bytes. Other platforms refuse file
-sources. Operators keep credentials and the data directory outside import roots.
+On Unix each `--source-file-root` supplies a canonical absolute directory. The default
+list of roots and buckets is empty. The server refuses to start with a root that is `/`,
+that contains the data directory or a dataset location, or that lies inside one, since
+such a root would expose source credentials, tokens and other datasets. A load also
+refuses a file beneath the data directory or an open dataset, which covers datasets
+attached after startup.
 
-### Storage and recovery
+A file URL has an empty authority and an absolute path beneath a root at a component
+boundary. File and S3 paths are checked before URL normalization. The loader decodes each
+segment once and refuses empty or dot components, encoded separators, NUL, backslashes,
+queries, fragments and URL user information. It opens local files from the filesystem root
+one component at a time with directory descriptors and follows no symbolic link, the
+configured root included. Only a regular file can supply bytes. Other platforms refuse
+file sources, which [item 1813](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks.
 
-The server data directory owns a private `.source-store`. The ASCII marker
-`FORMAT` contains `sparkles-source-store 1` followed by LF. Initialization publishes
-the synced marker and its directory together. A missing marker in an existing
-store, a malformed marker or an unknown version refuses the load before any
-entry is used or replaced. The catalog and datasets remain readable. A file named
-`<lowercase raw SHA-256>.zst` contains a checksummed zstd frame with at most a
-1 MiB window. This local cache is separate from dataset backups. S3 is an upstream
-source in this phase.
+File and S3 sources are read with the server's own authority. A failed open, a wrong size
+and a wrong digest therefore give one answer, `502 source-fetch-failed` with one message,
+so that a catalog writer cannot learn which files or objects exist or how large they are.
+The server log keeps the reason.
 
-The loader takes an exclusive lock on the marker for each distribution. It checks
-for a hit under that lock, streams decompression into private request staging
-and verifies size and digest before parsing. Corrupt entries fail closed. On a
-miss it verifies the entire raw file, streams compression to a private temporary
-file, syncs it, installs it without overwriting another entry and syncs the store
-directory. A crash before publication leaves no visible incomplete blob. Startup
-clears abandoned staging. A complete saved raw prefix can finish installation
-without contacting the origin. The lock serializes independent fills and cache
-reads, including eviction. Parsing and dataset publication happen outside it.
+### Store format 2
 
-`--source-store-bytes` defaults to 128 GiB of installed compressed payloads.
-On admission evict the oldest modification times first, breaking ties by path.
-Repeated `--source-pin` arguments protect raw digests. A pin prevents eviction
-and does not initiate a fetch. Insufficient unpinned space refuses admission with
-507. `--source-partial-bytes` separately bounds raw partials to 64 GiB by default,
-evicting older inactive transfers as needed. Request-private staging and the
-temporary compressed copy also require free disk space under the server reserve.
-A load may need both raw and compressed space while installing a distribution.
+The server data directory owns a private `.source-store`:
+
+```text
+.source-store/
+  FORMAT                    "sparkles-source-store 2" and LF
+  ID                        16 random bytes
+  objects/<sha256>.manifest object manifest, never rewritten
+  objects/<sha256>.access   access record, replaced atomically
+  chunks/<aa>/<sha256>.zst  one zstd frame for each chunk
+```
+
+The marker, the identifier and the empty directories are published together. The marker
+is registered in `sparkles::formats`. A missing or malformed marker or identifier and an
+unknown version each refuse the load with `503 source-store-unreadable` before any entry
+is used, replaced or removed, while the catalog and datasets stay readable. Format 1 held
+one frame for each file and never shipped in a release, so it has no migration. Its
+refusal tells the operator to stop the server, move `.source-store` away and load again.
+
+A file is cut with `fastcdc-2016-64k/1`. Its minimum, average and maximum chunk sizes are
+16, 64 and 256 KiB. The masks are `0x0000a5a5a5a5a000` below the average size and
+`0x00002525a5258000` from there on. They are the masks of `fastcdc-2016/1` without their six
+lowest bits. That profile, with sizes of 1, 4 and 16 MiB, stays the chunker of the
+[F11 backup vocabulary](../F11-encryption-at-rest.md#6-content-defined-chunking-and-write-only-repositories-phase-2).
+Both profiles share the code in `sparkles::chunking`, and golden tests pin the cut points of
+each. The [release measurements](#chunk-sharing-between-releases) give the reason for the
+smaller sizes. The gear table is derived with HKDF-SHA256 from the store's `ID` and the info
+string `sparkles/c30/fastcdc-2016-64k/1/gear`, so cut points differ between servers. Each
+chunk is a checksummed level 1 zstd frame.
+
+An object manifest is text. Its first line is a JSON object with the members `format`, which
+is 1, `chunker`, `encoding`, `size` and `sha256`. Each further line is one chunk in file
+order, with its raw SHA-256 digest, raw size and stored size separated by spaces. Manifests
+are read and written as streams, so neither needs memory for the chunk list, which takes
+about 80 bytes for each chunk and can reach 340 MB for a 64 GiB file. The encoding `wire`
+means that the chunks hold the bytes as the origin sent them. An unknown member, format,
+chunker or encoding refuses that object and changes nothing.
+
+Compressed archives are chunked as they are, because the pin covers the wire bytes and is
+verified both at the fetch and on every read. zstd stores incompressible input almost
+verbatim, so the overhead of a compressed archive stays under 1%. Such archives share
+chunks only when long runs of their bytes are equal. Chunking the decompressed stream would
+need another `encoding` value and is [item 1814](../../ROADMAP-DETAILS.md#tier-3-big-bets).
+
+### Installation, eviction and recovery
+
+Object manifests are the only durable truth. Reference counts are never stored. A full
+store can hold millions of chunks, so no step keeps a list of all of them in memory either.
+The only state a server process keeps for a store is its total size, which it recomputes
+after a restart or a failure.
+
+An install reads the verified raw file once. For each chunk it either finds the stored one,
+decodes it and compares the bytes, or compresses and stores a new one. Comparing keeps a
+damaged chunk out of further manifests. New chunks and their directories are synced in
+groups of 1,024. When all chunks are durable, the install publishes the manifest without
+overwriting one, syncs `objects/`, and writes the access record last. A crash before the
+manifest leaves chunks that nothing names. A crash before the access record leaves an object
+that nothing may read until a later fetch binds it again.
+
+An eviction removes the access record and the manifest, syncs `objects/`, and then removes
+the chunks that no other manifest names, including the manifest of the running install. It
+finds them by streaming the other manifests against a group of candidate digests. The group
+grows to at most a quarter of the memory for decoded transfers, and a larger object takes
+several passes. A crash in between again leaves only orphans.
+
+The first install of a server process and the failure path of an install sweep the store in
+the same way. They remove orphaned chunks, access records without a manifest and unfinished
+access records. No other step deletes a chunk. A manifest that cannot be read refuses the
+sweep and with it new installs, since its chunks could not be told from orphans.
+
+`--source-store-bytes` defaults to 128 GiB and bounds the stored bytes of unique chunks
+together with the manifests. Access records are not counted, and each is at most 64 KiB. Neither is the space that the
+file system loses by rounding each chunk up to a block.
+Eviction is first in, first out by install time. A hit does not refresh an object, since
+that would turn each read into a write. Repeated `--source-pin` arguments name whole-file
+digests that are never evicted, which also keeps every chunk they share. A pin does not
+start a fetch. When no unpinned object is left to evict, the install removes its new chunks
+and answers `507 source-quota`.
+
+A read decodes one chunk at a time, holds it to its declared sizes and compares the digest
+of the whole file with the pin before parsing. A damaged entry fails closed on every load
+of that digest until the operator removes its manifest and access record, as the
+[source manager guide](../../API.md#source-manager) describes. A `verify` and `repair`
+command is [item 1812](../../ROADMAP-DETAILS.md#tier-3-big-bets).
+
+The lock on the marker is shared for a hit and exclusive for an install, and it is never
+held during a transfer. A slow origin delays only loads of the same digest and URL, which
+wait for the running transfer and then use its result. Parsing and dataset publication
+also happen outside the lock.
+
+A server without a data directory keeps the store and the partial files in the root of the
+target dataset. Its datasets then share neither.
+
+### Reuse across URLs
+
+Knowing a digest is not a right to its bytes. The access record of an object says which
+catalog URLs may read it, with the members `format`, which is 1, `public` and `urls`. A
+completed fetch sets `public` when the bytes arrived over HTTP or HTTPS, no credential was
+sent and the source carries no restricted terms. Every other fetch, which is a
+credentialed or restricted one or one from `file://` or `s3://`, adds the SHA-256 digest of
+its exact URL to `urls`. A record keeps the newest 256 URLs.
+
+A load reads a hit when the object is public or its own URL is listed. Otherwise it fetches
+from its own URL, verifies the bytes and adds its binding to the stored object, which is
+not stored twice. The location and credential checks run before the lookup. A missing or
+damaged record grants nothing, and a record of an unknown format grants nothing and is left
+unchanged. Withdrawing a file root or a bucket thus ends access to the cached copy, also
+through an HTTP URL with the same digest. The same rule applies to equal digests within one
+request. Reuse makes no claim that every mirror was contacted.
 
 ### Range protocol
 
-Format 1 retains the Phase 2 raw prefix layout
-`.source-partials/<digest>-<SHA-256 of exact URL>.part`. File length is progress.
-There are no sparse holes, saved hash states or separately committed offsets.
-A retry reads and hashes the prefix again. HTTP starts with a GET or a suffix
-request. With advertised byte ranges and a known length, or a validated suffix,
-the loader saves the first block and requests the rest in parallel. S3 uses
-the pinned length or object metadata. At most four 512 KiB ranges are in flight.
-The loader reserves each buffer before issuing its request, charges transport
-frames and appends only complete ranges in order, syncing each completed block.
-Later blocks waiting behind a failed block are discarded. Dropping the request
-drops pending futures. A shutdown, cancellation or the earlier of the update and
-six-hour deadlines stops progress.
+A partial file is `.source-partials/<digest>-<SHA-256 of exact URL>.part`, and its length
+is the progress. There are no sparse holes, saved hash states or separate offsets. Each
+completed block of 512 KiB is synced before the next one is written. A retry hashes the
+saved prefix again. A prefix that is already the whole verified file is installed without
+contacting the origin. Any other prefix is cut back to its last block boundary, so a tail
+that a power loss damaged is never extended. A prefix shorter than one block starts again.
 
-A 206 must describe exactly the requested interval and total. HTTP origins that
-ignore ranges return a full body, which replaces any prefix. An unsupported
-range transfer falls back to a single GET. Changed bytes, wrong sizes and malformed
-ranges cannot publish a dataset. The digest is authoritative across retries.
-Raw bytes from cache, partials and transports count toward the same 64 GiB
-request ceiling and any smaller upload limit.
+HTTP starts with a GET or, after a saved prefix, a suffix request. With advertised byte
+ranges and a known length, or a validated suffix, the loader keeps the first block and
+requests the rest in parallel. S3 starts with the object's metadata. At most four 512 KiB
+ranges are in flight. The loader reserves each buffer before its request, charges transport
+frames and appends only complete ranges in order. Blocks behind a failed one are discarded.
+Dropping the request drops its pending futures. A shutdown, a cancellation or the earlier
+of the update and six-hour deadlines stops the transfer.
+
+* Ranges carry `If-Range` with the strong entity tag of the first response, and S3 ranges
+  carry `If-Match`. A changed entity tag or total restarts the transfer once. A second
+  change ends it.
+* A block that answers `429`, `500`, `502`, `503` or `504`, or whose connection breaks, is
+  tried three times with a growing pause or the origin's `Retry-After`. A request for more
+  than 60 seconds ends the load and keeps the prefix. The status of the first request is
+  retried in the same way.
+* An origin that ignores or refuses ranges gets one plain GET. Other S3 failures keep the
+  prefix and end the load.
+* A `Content-Encoding` other than `identity` is refused by name before the body is read,
+  because the pin covers the encoded file and not a transport coding.
+* A `206` that does not describe exactly the requested interval ends the load.
+
+The digest stays authoritative whatever the validators say. One transfer owns a partial
+file at a time. `--source-partial-bytes` bounds the prefixes to 64 GiB by default and
+evicts the oldest inactive ones. Raw bytes from the store, partials and transports count
+toward the same 64 GiB request ceiling and any smaller upload limit. Request staging and
+new chunks also need free disk space under the server reserve. A load may need room for
+both the raw file and its chunks.
+
+Whether four parallel ranges beat one stream on a fast link is unmeasured, and
+[item 1815](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds the comparison.
+
+### Chunk sharing between releases
+
+A measurement of three pairs of consecutive OBO releases set the chunk sizes. The
+percentages are the bytes of the newer file whose chunks the older file already has. Each
+column scales the minimum, average and maximum sizes together.
+
+| Pair | 4 MiB average | 1 MiB | 256 KiB | 64 KiB |
+|---|---|---|---|---|
+| GO 2024-09-08 to 2024-11-03 | 0.0% | 0.0% | 3.7% | 40.1% |
+| HP 2024-12-12 to 2025-01-16 | 0.0% | 16.8% | 46.1% | 76.8% |
+| Mondo 2024-12-03 to 2025-01-07 | 0.0% | 1.8% | 4.1% | 28.6% |
+
+Edits in these files are scattered, so almost every chunk of the 4 MiB backup profile holds
+one. The store uses the 64 KiB profile. The gzip form of each pair shares nothing at any
+size. The cost of small chunks is one file for about each 80 KiB of raw data, a manifest
+line of about 80 bytes for each, and an eviction or a sweep that reads every manifest. The
+install rate at this size is unmeasured and belongs to the timing in item 1815.
 
 ### Phase 3A acceptance
 
-* Serve one distribution and shut down its origin. Load a second graph and dataset
-  with the same digest, reopen and reload. Verify one compressed object, correct
-  graph contents and distinct manifest URLs.
-* Withhold two bounded HTTP responses until both requests arrive. Truncate the
-  second, reopen the partial and require the next request to start after the
-  first completed range. Check full-body fallback, malformed ranges, changed
-  suffixes, credential scoping, deadline expiry and cancellation without a commit.
-* Round-trip a compressible multi-block file. Truncate its frame, substitute a
-  different digest and replace the marker with version 2 in separate trials.
-  Require refusal without a head advance or silent replacement. Fill the quota,
-  prove pins survive a 507 and prove an unpinned entry can be evicted.
-* Load a regular file. Refuse sibling prefixes, encoded traversal, symlinks at the
-  root, intermediate and final components, and disabling access on a cache hit.
-  Exercise the S3 range path against a local object store with a saved prefix.
-  With insufficient memory expect 503 and all credits returned.
+* One distribution is served and its origin is shut down. A second graph and dataset load
+  the same digest, before and after a restart. The store holds one object, the graphs are
+  correct and the manifests name their own URLs.
+* A multi-chunk file round-trips. A second file with the same prefix stores only its new
+  chunks, and evicting it leaves the first readable. A pinned object survives a `507` and
+  keeps a chunk that it shared with an evicted one.
+* Stopping an install after its chunks and stopping an eviction after its manifest each
+  leave a readable store, and the next process removes the orphans.
+* Edits in the middle of a file store only the chunks around them.
+* A truncated, swapped or missing chunk and a manifest whose sizes do not add up refuse the
+  load without a head advance or a rewrite. The markers 1 and 3, a missing identifier and
+  an unknown chunker or encoding refuse without changing any file.
+* A restricted, credentialed source gives no hit to another URL with the same digest. A
+  public source serves a second URL after its origin is gone. A cached local file is
+  refused after its root is withdrawn, and through an HTTP URL.
+* While one origin withholds its response, a hit and another URL load into another dataset.
+  Two loads of the withheld distribution make one request.
+* A redirecting origin sees one redirect for a transfer until its target expires. A change
+  between ranges restarts once. A block that fails once with `503` succeeds without losing
+  the prefix, and so does one failed S3 range. A zeroed tail resumes from the last boundary.
+* The server refuses unsafe file roots at startup. A missing file, a wrong size and a wrong
+  digest beneath a root give the same status, code and message. Sibling prefixes, encoded
+  traversal and symbolic links at every depth are refused.
+* Installs and reads work within 4 MiB of admitted memory. With less they answer `503` and
+  return every credit.
 
 ## Phase 3B: permissions, monitoring, mirrors and accounting
 
-Phase 3B consumes the 3A store and adds a single server-side authorization
-decision shared by HTTP, CLI and MCP. The effective tier is the intersection of
-catalog grants, dataset and whole-graph visibility, licence gates and server
-read-only mode. Existing server administrators retain full access on writable
-servers. New principals default to hidden.
+Phase 3B consumes the 3A store. It adds one authorization decision that HTTP, CLI and MCP
+share, scheduled checks, fetch and load tasks, immutable mirrors and storage accounting.
+
+### Catalog grants
+
+`source-grants.json` format 1 is a server file registered in `sparkles::formats`. It holds
+a list of grants, each with three members:
+
+| Member | Value |
+|---|---|
+| `subject` | A principal in the syntax of the dataset grants. |
+| `scope` | One resource id, an id prefix or every resource. |
+| `tier` | `read-only` or `read-write`. |
+
+There are no deny rules. The tier of a principal for an id is the highest tier among the
+grants that match both, and without a match it is hidden. Server administrators always
+have read-write. A missing file means that only they see the catalog. A file of an unknown
+format, or one that does not parse, hides the catalog from everyone else and is never
+rewritten. Administrators keep read access and the route that replaces the file.
 
 | Tier | Contract |
 |---|---|
-| Hidden | Omit discovery, navigation, counts and jobs. Direct reads and writes return 404 without revealing existence. |
-| Read-only | List and inspect authorized sources, datasets, mirrors, provenance, usage and storage. Mutations return 403 before any job or transfer. |
-| Read-write | Also register, edit, poll, fetch, pin, mirror, load, create datasets and withdraw within the caller's scope. Dataset creation and replacement retain their own grants. |
+| Hidden | The resource is absent from discovery, navigation, counts and task lists. Direct reads and writes answer exactly as for an id that does not exist. |
+| Read-only | The caller lists and inspects the resource, its versions, mirrors, provenance, usage and stored bytes. A mutation answers `403` before any task or transfer starts. |
+| Read-write | The caller also registers, edits, checks, fetches, pins, mirrors, loads and retires within the scope. Creating and replacing a dataset keep their own grants. |
 
-Expose capabilities and allowed actions with each visible record. Filter before
-pagination and aggregation. Never reveal a hidden reference through totals, error
-details, shared-object savings, identifiers or job messages. Reauthorize at job
-start and before publication. Withdrawal hides a version from new loads, preserves
-retained provenance and releases its storage pin only after the last dependency.
+One function returns the tier of a principal and an id. Licence gates and read-only server
+mode restrict actions and never change the tier. Each visible record lists the actions that
+the caller may take now, with these restrictions applied.
 
-Use C26 durable jobs for on-demand and scheduled checks. Under the Phase 3A
-transport policy resolve public PURLs and DCAT distributions, send conditional
-HTTP requests with ETag and Last-Modified and compare S3 object metadata or
-local file identity. Treat validators as hints. A 304 updates the check time only.
-A change proposes a new immutable version with verified bytes and digest.
-Deduplicate retries by source, version and digest. Only an explicit mirror policy
-may promote it automatically. Stage a protected snapshot under the mirror owner,
-pin the blob and advance the current pointer atomically. Ordinary graph writes
-must fail under item 81. A failed check or interrupted promotion leaves the
-previous snapshot available.
+* The hidden answer is `404` with the body and code of an unknown id, on reads and writes.
+  It is decided before any catalog lookup that could take a different time. Lists are
+  filtered before pagination, totals and facets. Error text, task messages and storage
+  figures never name a hidden resource.
+* Creating a resource outside the caller's read-write scope answers one `403`, whether or
+  not the id exists. A conflict is reported only inside the scope.
+* A read-write principal may register HTTP and HTTPS distributions that need no
+  credential. Registering a `file://`, `s3://` or credentialed distribution needs server
+  administration, since those are read with the server's own authority.
+* A load needs read-write on every source in its recipe and the existing grants of its
+  target. A change to `source-grants.json` advances the same access generation as any other
+  grant change. A task checks its caller when it starts, and `before_publish` checks again,
+  so a revocation during a transfer ends the load without a commit.
 
-Add `GET /$/sources/{id}/usage`, `GET /$/sources/storage` and per-source
-`POST` actions for `check`, `fetch`, `mirror` and `withdraw`. Return job handles
-for long operations. Join verified manifests and current bindings to report
-dataset, graph, commit, source version and digest. Report logical raw bytes per
-binding and physical compressed bytes once per visible digest. Separate partials,
-pinned bytes and reclaimable bytes. Keep monitor validators, schedules, mirror
-pointers and pin ownership in an atomically replaced `source-state.json` format 1.
-Use a separately versioned format 1 for catalog grants. Unknown formats disable
-dependent actions and access without rewriting files or widening grants. Rebuild
-usage from durable records on restart.
+A reader of a dataset may read a whole graph whose source is hidden from them, and the
+licence obligations of that graph still apply to them. The NOTICE, the licence report and
+the provenance of a dataset therefore name the resource id, version, licence and digest of
+a source to every caller who may read the whole graph. They give no URL, upstream state,
+title, consumer list or storage figure, which need the catalog tier. This is the only
+exception to the hidden tier.
 
-Acceptance exercises every tier on every route and tool, mixed visibility,
-revocation while a job runs, a read-only server and two datasets sharing one
-digest. Check one physical charge and two logical bindings. Replay a PURL redirect,
-304, changed DCAT record, S3 change, timeout and restart during promotion.
-Assert one new version per digest, unchanged old snapshots, refused ordinary
-writes and safe withdrawal. Unknown state and grant formats must fail closed.
-Update OpenAPI and generated clients with API compatibility checks.
+### Routes
+
+`/$/sources/{ds}/...` names a dataset, as it does since Phase 2. Actions on one resource are
+below `/$/resources/{id}/`, so that a dataset name and a resource id never share a position.
+
+| Route | Purpose |
+|---|---|
+| `GET /$/resources/{id}/usage` | Datasets, graphs, commits, versions and digests that use the resource. |
+| `POST /$/resources/{id}/check` | Check upstream now. |
+| `POST /$/resources/{id}/versions/{version}/fetch` | Fill the store from a pinned version. |
+| `POST /$/resources/{id}/versions/{version}/mirror` | Promote a version to a mirror dataset. |
+| `POST /$/resources/{id}/versions/{version}/retire` | Retire a version. |
+| `GET` and `PUT /$/resources/{id}/schedule` | Read and set the check schedule. |
+| `GET /$/sources/storage` | Store totals, for server administrators. |
+| `GET` and `PUT /$/source-grants` | Read and replace the grants, for server administrators. |
+
+`storage` is a reserved name in the position of a dataset, and dataset creation refuses it.
+Usage lists only the datasets that the caller may read.
+
+Checks, fetches, mirrors and loads with `async=true` answer `202` with a task handle. The
+existing task interface reports the phase, which is connecting, transferring, verifying,
+installing or publishing, together with the bytes received, the total when it is known, the
+offset a transfer resumed from and the source's position in the recipe. `DELETE` on the
+task cancels it through the same flag that ends the synchronous request, and a cancelled
+load leaves no commit. A synchronous load stays available for scripts. A task is visible to
+its creator and to server administrators.
+
+### Checks and fetches
+
+A check or a fetch belongs to the server and not to a dataset, while each
+[C26 ledger](../C26-durable-jobs-and-delivery.md#outcome) lives in one dataset. Checks and
+fetches are therefore idempotent server tasks. Their durable state is `source-state.json`
+format 1, a server file registered in `sparkles::formats` and replaced atomically. It holds
+for each source the validators, the time and result of the last check, the next due time,
+the failure count, the schedule with its creator, and any proposal. A restart reads it and
+continues with what is due. Repeating an interrupted check or fetch is harmless, because a
+proposal is keyed by source and digest and a fetch resumes from its partial file. An
+unknown format disables checks and schedules and is never rewritten.
+
+* At most four checks run at once and at most one for each host. The shortest interval of
+  a source is 15 minutes, and each due time carries jitter. Failures back off exponentially
+  to one day and honour `Retry-After`.
+* An HTTP check is a conditional GET that stops reading after the headers. An S3 check
+  compares the object metadata, and a file check compares size and modification time.
+  Validators are hints. A `304` changes only the check time. A stored validator is at most
+  1 KiB of visible ASCII. Registry and DCAT documents are at most 16 MiB and are parsed as
+  data.
+* Every request goes through the outbound policy of Phase 3A. A credentialed check follows
+  no redirect.
+* When the validators change, the server fetches the file, records its digest and proposes
+  one immutable version for it. A known digest proposes nothing. Automatic fetches obey a
+  byte budget for each source and day and the limit of 1,000 versions.
+* A proposal has no upstream pin, because its digest is whatever arrived. It records every
+  redirect hop. Automatic promotion needs HTTPS on every hop unless the operator exempts
+  the source.
+* An upstream version string is used when it fits the version grammar. Otherwise the
+  version is `auto-<date>-<first 8 hexadecimal digits of the digest>`.
+* A schedule runs with the authority of its creator. Each run evaluates the creator's tier
+  and does nothing when it is below read-write.
+
+### Mirrors and retirement
+
+A mirror is a dataset whose graphs the new managed owner `OwnerKind::Mirror` protects under
+item 81, with its own settings file and profile. Ordinary graph writes are refused. A build
+that does not know the owner refuses writes to that dataset, as the `managed.json` rules
+already require. Promotion publishes into one dataset, so it is a C26 durable job of that
+dataset. It pins the digest, stages the graphs and publishes them in one commit with a
+source manifest.
+
+The current version of a mirror is the one named by the source manifest of the mirror's
+head commit. `source-state.json` cannot commit together with a dataset, so it stores only
+the proposal and never a pointer. A restart during promotion leaves either the old or the
+new snapshot, and running the job again is idempotent. A failed check or promotion leaves
+the previous snapshot available.
+
+Retiring a version hides it from new loads and keeps its record and provenance. The
+retained digest stays pinned until no mirror, binding or schedule depends on it. The API
+and the UI call this action retiring a version, because withdrawing a source already means
+removing its data from a dataset.
+
+### Accounting
+
+* Logical bytes are the raw size of a file for each binding of a graph to it. The stored
+  bytes of a digest are the sum of the stored sizes of its chunks. They are counted in full
+  for each digest, whatever it shares.
+* Store totals, savings from shared chunks, reclaimable bytes and partial files are shown to
+  server administrators only. Other callers see the stored bytes of each visible digest and
+  the logical bytes of each visible binding. No figure they see changes when a hidden object
+  is added or removed.
+* The store total equals the bytes on disk below `chunks/` and the object manifests. Pinned
+  bytes are the unique chunks that pinned objects reach.
+* Usage is rebuilt from verified manifests and current bindings after a restart, and equals
+  the usage before it.
+
+### Phase 3B acceptance
+
+* A table-driven test runs every catalog and source route and every MCP tool at each tier.
+  Hidden answers are byte-identical to those of an unknown id. Creation does not
+  distinguish a hidden id from a free one. A revocation during a transfer ends it without a
+  commit. An unknown grants format hides the catalog and leaves the file unchanged. A graph
+  reader gets the NOTICE of a hidden source and no URL.
+* The accounting rules hold for two bindings of one digest, for shared chunks, for pins and
+  across a restart. A hidden source that shares chunks changes no visible figure.
+* Checks replay a PURL redirect, a `304`, a changed DCAT record, an S3 change, a timeout
+  and a `429` with `Retry-After`. They propose one version for each digest. A restart
+  during a fetch resumes from the partial file. A redirect to a private address is refused.
+  An unknown state format disables checks and changes no file.
+* A cancelled load task leaves no commit, and a second one reports the offset it resumed
+  from.
+* A restart during promotion leaves the old or the new snapshot. An ordinary write to a
+  mirror graph is refused, and the previous build refuses the dataset. Retirement keeps the
+  provenance and releases the pin after the last dependency.
+* OpenAPI, the generated clients and the API compatibility check cover the new routes.
+
+The phase lands as four lanes in this order, which are grants and routes, accounting,
+checks and tasks, and mirrors.
 
 ## Phase 3C: first-class dataset and source management
 
-Phase 3C consumes the 3B capabilities and accounting API. Add a top-level
-Datasets and Sources view with stable dataset, source, version and mirror URLs.
-Preserve `/admin/sources` as an authorized redirect. Link dataset graphs to their
-source versions and sources back to consuming datasets. Show licence, provenance,
-upstream status, last check, logical and compressed bytes, pin state and job
-progress. Hidden principals receive no navigation or data. Read-only principals
-can inspect these records. Read-write principals see only permitted actions.
+Phase 3C consumes the capabilities, tasks and accounting of Phase 3B. It adds a top-level
+Datasets and Sources view with the stable pages `/sources`, `/sources/{id}` and
+`/sources/{id}/versions/{version}` and a Sources tab on each dataset page. `/admin/sources`
+redirects there.
 
-Support registration for all four schemes, metadata preview, update checks,
-mirror and pin management, load into a new or existing dataset, graph assignment,
-replacement confirmation and withdrawal with affected consumers. Show cancellation,
-retry and stale-version conflicts. Never collect provider secrets. Refresh
-capabilities on grant changes and clear stale data after revocation.
+* The UI is a static application whose server answers every page with `index.html`, so a
+  hidden page cannot answer `404` itself. The capability probe answers `404` instead.
+  Navigation then omits the entry, and a direct link renders the same not-found view as an
+  unknown page without sending any request about the source.
+* `/sources/` has no static child pages, because `storage` and `new` are valid resource ids.
+  Store totals extend the existing `/admin/storage` page, and registration is a dialog.
+* Controls come from the action list of each record and never from a role name. A reader
+  sees no mutating control, and a request that is forced anyway answers `403`.
+* A record shows the licence, provenance, upstream state, last check, logical and stored
+  bytes, pin state and tasks. Dataset graphs link to their source versions and sources link
+  to the datasets that use them.
+* Fetches and loads run as tasks. The page shows the received and total bytes, the offset a
+  transfer resumed from and the verifying and installing states, and offers cancel and
+  retry.
+* The action on a catalog version is called "Retire version". "Withdraw" keeps its meaning
+  of removing a source's data from a dataset.
+* The UI never asks for provider secrets. Only server administrators see whether a source
+  has a credential file.
+* A capability refresh after a grant change clears the cached records of sources that are
+  no longer visible and stops their polls.
 
-Acceptance runs UI and browser tests for all three tiers, direct links and the
-legacy redirect. Assert no hidden requests or stale details after revocation,
-no mutation controls for readers, and a writer workflow from registration through
-two dataset loads, mirror refresh and withdrawal. Verify one physical storage
-charge, graph provenance links, keyboard navigation, cancellation, 403, 404,
-409 and 507 states. Run the client checks and UI suite against the 3B contract.
+The workflows cover registration for the schemes that the caller may register, metadata
+preview, update checks, mirror and pin management, loads into a new or existing dataset,
+graph assignment, replacement confirmation and retirement with the affected consumers. They
+handle stale versions and the `403`, `404`, `409` and `507` answers.
+
+Acceptance opens each direct link and the redirect at every tier. The network log of a
+hidden principal shows no request about a source beyond the capability probe. After a
+revocation no stale detail remains and no poll runs. A withheld origin shows progress, a
+cancel leaves no commit and a retry shows the resumed offset. A writer registers a source,
+loads two datasets, refreshes a mirror and retires a version, with one stored figure and
+two logical ones. Keyboard navigation passes. The client checks and the UI suite run
+against the Phase 3B contract.
 
 ## Dependencies
 
@@ -573,9 +848,15 @@ the closure diff and licence gates on a review branch. The
 [source manager API](../../API.md#source-manager) describes the credential file,
 resume behavior and review workflow.
 
-Phase 3A adds the local versioned zstd store, quota and pin controls, parallel
-resumable HTTP and S3 ranges and allowlisted Unix file imports. The loader
-reuses the backup S3 client. The Phase 2 manifest and catalog formats are unchanged.
+Phase 3A adds the local source store, quota and pin controls, parallel
+resumable HTTP and S3 ranges and allowlisted Unix file imports. The store has format 2,
+which cuts files into shared zstd chunks and records which URLs may reuse an object. The
+loader reuses the backup S3 client. The FastCDC code moved from the backup crate to
+`sparkles::chunking` without a change to the backup cut points. A registry in the server process
+gives each partial file one owner, since a data directory belongs to one process. The
+Phase 2 manifest and catalog formats are unchanged. Chunks of 64 KiB on average share
+29% to 77% of the bytes of the [measured releases](#chunk-sharing-between-releases). The
+parallel ranges are not timed against one stream.
 Automated updates, immutable mirrors and fragment composition follow items 339,
 81 and 455. Storage accounting, cross-dataset
 term usage and the full deprecation lifecycle remain under item 458 and its dependencies.

@@ -17,9 +17,9 @@ IRI reservations. The
 [source manager API](../../API.md#source-manager) and
 [curated resource records](../../examples/resource-catalog/README.md) cover the workflow.
 
-[Phase 3A](SPEC.md#phase-3a-source-storage-and-transfer) shares verified zstd
-sources across datasets and supports parallel resumable downloads, S3 and
-allowlisted local files. Phases 3B and 3C cover permissions, monitoring, mirrors,
+[Phase 3A](SPEC.md#phase-3a-source-storage-and-transfer) shares verified sources across
+datasets in a chunked store with access rules for each file, and supports resumable
+downloads, S3 and allowlisted local files. Phases 3B and 3C cover permissions, monitoring, mirrors,
 accounting and the dataset and source management view.
 
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), the

@@ -89,9 +89,12 @@ Sources stage and verify through **Datasets → Sources**, `sparkles source` or 
 MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-catalog/README.md));
 loading replaces selected graphs.
 
-The [source manager](../API.md#source-manager) shares verified zstd objects across
-datasets, resumes HTTP and S3 downloads in parallel and reads allowlisted Unix files.
-The operator sets storage quotas, pins, S3 buckets and file roots on `serve`.
+The [source manager](../API.md#source-manager) keeps verified files as shared zstd chunks,
+resumes HTTP and S3 downloads and reads allowlisted Unix files. Openly fetched files serve
+every dataset and URL with the same digest. Credentialed, restricted, S3 and local files
+serve only the URLs that fetched them. The operator sets storage quotas, pins, S3 buckets
+and file roots on `serve`, which refuses a root that overlaps its own data. File sources on
+Windows are item [1813](../ROADMAP-DETAILS.md#tier-3-big-bets).
 Graph provenance survives commit pruning. Restricted sources require acceptance.
 Restricted HTTP downloads also require an operator bearer token. Review branches
 record proposed vocabulary locks with diffs and licence verdicts, and catalog search and

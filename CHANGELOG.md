@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Shared source store
+
+- Catalog loads keep verified distributions in `.source-store` below the server data
+  directory and reuse them across datasets. A file fetched over HTTP without a credential
+  and under unrestricted terms also serves other URLs with the same digest. Every other
+  file serves only the exact URLs that fetched it.
+- Interrupted HTTP and S3 transfers resume at the last complete 512 KiB block, transient
+  failures are retried, and a slow origin delays only loads of the same distribution.
+- `serve --source-file-root` and `--source-s3-bucket` allow `file://` and `s3://`
+  distributions. The server refuses to start with a file root that overlaps its own data.
+  `--source-store-bytes`, `--source-partial-bytes` and `--source-pin` control storage.
+- **Format.** `.source-store` has format 2, which stores files as shared zstd chunks. A
+  build that does not know the format answers `503 source-store-unreadable` and leaves the
+  store unchanged. Datasets, catalog records and load manifests keep their formats.
 ### Ordered views and maintenance at commit
 
 - **Table views maintained at commit.** A view with `"maintenance": "commit"` is maintained
