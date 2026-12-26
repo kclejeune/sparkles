@@ -1275,7 +1275,8 @@ whose changes are not recorded. It needs the `diff` grant, as the change feed do
 per change, or JSON lines.
 
 **Library.** `Store::history_changes(&HistoryQuery)` returns a `HistoryResult` with the
-changes, `unrecorded` ranges and a `truncated` flag.
+changes, `unrecorded` ranges and a `truncated` flag. The query's cancellation and
+deadline end its waits for a writer and for the log as well as its scan.
 
 **Unrecorded commits.** A result names the commits in its range whose changes the log
 does not hold, with a reason: older than the log (`before-log`), a large bulk commit

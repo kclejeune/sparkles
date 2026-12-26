@@ -272,17 +272,9 @@ pub(crate) fn check_history_access(a: Option<&Arc<crate::access::GraphAccess>>) 
 }
 
 impl ChangeLog {
-    /// The checks a history query makes before it reads, and its range of commits:
-    /// `(from, to, upto)`, with `upto` clipped to what a read-only log holds. It flushes
-    /// the queued commits, so the log covers the state the caller reads.
-    pub(crate) fn range(&self, q: &HistoryQuery, upto: u64) -> Result<(u64, u64, u64)> {
-        let upto = self.prepare(q, upto, None)?;
-        let (from, to) = self.bounds(q, upto, &|| q.check(), None)?;
-        Ok((from, to, upto))
-    }
-
-    /// The checks of [`ChangeLog::range`] and its flush, which can run retention.
-    /// Returns `upto` clipped to what a read-only log holds.
+    /// The checks a history query makes before it reads, and a flush of the queued
+    /// commits, which can run retention, so that the log covers the state the caller
+    /// reads. Returns `upto` clipped to what a read-only log holds.
     pub(super) fn prepare(
         &self,
         q: &HistoryQuery,
@@ -327,8 +319,8 @@ impl ChangeLog {
         Ok(upto)
     }
 
-    /// The range of commits of [`ChangeLog::range`], once [`ChangeLog::prepare`] has
-    /// run: `(from, to)`.
+    /// The range of commits that a query reads, once [`ChangeLog::prepare`] has run:
+    /// `(from, to)`.
     pub(super) fn bounds(
         &self,
         q: &HistoryQuery,
@@ -377,7 +369,7 @@ impl ChangeLog {
         no_wait: bool,
         max_bytes: Option<u64>,
     ) -> Result<HistoryResult> {
-        let bounded = no_wait || max_bytes.is_some();
+        let controls = q.controls();
         let budget = max_bytes.map(super::changelog::MemoryBudget::new);
         let (from, to, upto) = if no_wait {
             q.check()?;
@@ -390,13 +382,12 @@ impl ChangeLog {
                 .map_or(upto, |through| upto.min(through));
             let (from, to) = self.bounds(q, upto, &|| q.check(), budget.as_ref())?;
             (from, to, upto)
-        } else if max_bytes.is_some() {
+        } else {
             let check_fn = || q.check();
-            let upto = self.prepare(q, upto, Some(&check_fn))?;
+            let upto = self.prepare_unflushed(q, upto, Some(&check_fn))?;
+            self.flush_until(false, &controls)?;
             let (from, to) = self.bounds(q, upto, &check_fn, budget.as_ref())?;
             (from, to, upto)
-        } else {
-            self.range(q, upto)?
         };
         let filter = q.filter();
         let access = q.access.as_ref().filter(|a| !a.reads_everything());
@@ -407,27 +398,28 @@ impl ChangeLog {
         let mut memo_content_bytes = 0u64;
         let mut page_content_bytes = 0u64;
         let mut truncated = false;
+        #[cfg(feature = "failpoints")]
+        let observed = !no_wait && max_bytes.is_none() && self.read_only_through().is_none();
+        #[cfg(feature = "failpoints")]
         let mut n = 0u64;
         let mut check = || {
-            n += 1;
-            if bounded || self.read_only_through().is_some() {
-                return q.check();
-            }
-            if n & 0xFF != 0 {
-                return Ok(());
-            }
             #[cfg(feature = "failpoints")]
-            return observed_scan_check(n, q.deadline, || q.check());
-            #[cfg(not(feature = "failpoints"))]
+            {
+                n += 1;
+                if observed && n & 0xFF == 0 {
+                    return observed_scan_check(n, q.deadline, || q.check());
+                }
+            }
             q.check()
         };
-        let unrecorded = self.scan(
+        let unrecorded = self.scan_with_control(
             from,
             to,
             &filter,
             q.descending,
             true,
             no_wait,
+            (!no_wait).then_some(&controls),
             budget.as_ref(),
             &mut check,
             None,
@@ -534,12 +526,14 @@ impl Store {
     /// The recorded changes that match `q`, read from the change log (see
     /// [`HistoryQuery`]). Changes in graphs or of triples the caller may not read are
     /// left out. Commits whose changes the log does not hold are listed in
-    /// [`HistoryResult::unrecorded`].
+    /// [`HistoryResult::unrecorded`]. The query's cancellation and deadline also end its
+    /// waits for a writer and for the log.
     pub fn history_changes(&self, q: &HistoryQuery) -> Result<HistoryResult> {
         // Bound `head` BEFORE checking family evidence admission so an already-admitted
         // call can never expand its raw change-log range to include a commit published
         // after Evidence is enabled.
-        let head = self.head_commit();
+        let controls = q.controls();
+        let head = self.head_commit_until(&controls)?;
         #[cfg(test)]
         history_admission_tests::observe(history_admission_tests::Phase::BeforeAdmission);
         self.admit_history(q.access.as_deref())?;
@@ -550,10 +544,7 @@ impl Store {
                 "this store has no change log".into(),
             ));
         };
-        log.query(
-            &self.resolve_bounds(q, head, &crate::budgeted::Unlimited)?,
-            head.seq,
-        )
+        log.query(&self.resolve_bounds(q, head, &controls)?, head.seq)
     }
 
     /// Refuse a caller whose view evidence settings decide: what it could see of a past

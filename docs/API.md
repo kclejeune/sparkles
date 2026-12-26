@@ -8442,6 +8442,7 @@ as `/{ds}/diff`.
 | `order` | `asc` (default) or `desc`. |
 | `limit` | The most changes or periods listed, from 1 to `--max-rows` (default 1,000). |
 | `periods` | `true` lists periods. `op` and `order` are then refused. |
+| `timeout` | Seconds, as for a query. It includes the wait for a running write and for the log. Past it the answer is 408. |
 
 ```json
 { "dataset": "ds", "datasetId": "3f1c9a2e-…", "head": 57, "from": 1, "to": 57, "truncated": false,

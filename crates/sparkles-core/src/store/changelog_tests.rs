@@ -1242,6 +1242,39 @@ fn admitted_history_reads_check_between_chunks() {
     }
 }
 
+/// The flush and the scan of a history query wait for the log under its deadline, and a
+/// commit that the flush did not reach stays queued.
+#[test]
+fn a_history_query_waits_for_the_log_under_its_deadline() {
+    use crate::store::history_query::HistoryQuery;
+    let store = Store::in_memory(StoreOptions::default());
+    let log = store.change_log().unwrap().clone();
+    log.set_background(false);
+    crate::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:p> 1 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|t| {
+        let held = log.inner.lock();
+        t.spawn(|| {
+            let late = store.history_changes(&HistoryQuery {
+                deadline: Some(Instant::now() + Duration::from_millis(100)),
+                ..Default::default()
+            });
+            let _ = tx.send(late);
+        });
+        let late = rx.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        assert!(matches!(late, Ok(Err(Error::Timeout))), "{late:?}");
+    });
+    assert_eq!(log.status().pending, 1);
+    let all = store.history_changes(&HistoryQuery::default()).unwrap();
+    assert_eq!(all.changes.len(), 1);
+}
+
 #[test]
 fn published_history_changes_check_cold_indexes_and_bound_records() {
     use crate::store::history_query::{HistoryBound, HistoryQuery};

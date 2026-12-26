@@ -353,6 +353,39 @@ async fn the_change_feed_resolves_its_start_under_the_timeout() {
     }
 }
 
+/// A history query asks for the head, which waits for a writer, with and without
+/// `periods`. The wait ends at the request's timeout.
+#[tokio::test]
+async fn a_history_query_waits_for_a_writer_under_the_timeout() {
+    let s = server(|_| {}).await;
+    let ds = s.state.datasets()["h"].clone();
+    ds.store
+        .create_snapshot("pin", &sparkles::history::At::Head, None)
+        .unwrap();
+    let ask = async |uri: &str| {
+        tokio::time::timeout(Duration::from_secs(20), get(&s.app, uri))
+            .await
+            .unwrap_or_else(|_| panic!("{uri} waits for the writer"))
+            .status
+    };
+    let uris = [
+        "/h/history?timeout=0.3",
+        "/h/history?timeout=0.3&from=1&to=2",
+        "/h/history?timeout=0.3&from=time:2000-01-01T00:00:00Z",
+        "/h/history?timeout=0.3&to=snapshot:pin&order=desc",
+        "/h/history?timeout=0.3&periods=true",
+    ];
+    let writer = ds.store.write();
+    for uri in uris {
+        assert_eq!(ask(uri).await, StatusCode::REQUEST_TIMEOUT, "{uri}");
+    }
+    drop(writer);
+    for uri in uris {
+        let uri = uri.replace("timeout=0.3", "timeout=20");
+        assert_eq!(ask(&uri).await, StatusCode::OK, "{uri}");
+    }
+}
+
 /// The `data:` of each `commit` event a stream sends until `n` arrived, and their ids.
 async fn read_events(body: &mut axum::body::BodyDataStream, n: usize) -> Vec<(String, String)> {
     use futures_util::StreamExt;

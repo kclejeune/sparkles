@@ -2801,31 +2801,48 @@ fn a_history_query_waits_for_a_writer_under_its_controls() {
     let s = Store::in_memory(opts());
     upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
     let writer = s.write();
-    let run = |q: HistoryQuery| {
-        let started = Instant::now();
-        let r = std::thread::scope(|t| t.spawn(|| s.history_periods(&q)).join().unwrap());
-        assert!(started.elapsed() < Duration::from_secs(20));
-        r.map(|r| r.periods.len())
-    };
-    let late = run(HistoryQuery {
-        deadline: Some(Instant::now() + Duration::from_millis(100)),
-        ..Default::default()
-    });
-    assert!(matches!(late, Err(Error::Timeout)), "{late:?}");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancelled = std::thread::scope(|t| {
-        t.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
-            cancel.store(true, Ordering::Relaxed);
-        });
-        run(HistoryQuery {
-            cancel: Some(cancel.clone()),
-            ..Default::default()
+    let run = |periods: bool, q: HistoryQuery| {
+        std::thread::scope(|t| {
+            t.spawn(|| match periods {
+                true => s.history_periods(&q).map(|r| r.periods.len()),
+                false => s.history_changes(&q).map(|r| r.changes.len()),
+            })
+            .join()
+            .unwrap()
         })
-    });
-    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    };
+    for periods in [false, true] {
+        let late = run(
+            periods,
+            HistoryQuery {
+                deadline: Some(Instant::now() + Duration::from_millis(100)),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(late, Err(Error::Timeout)), "{periods}: {late:?}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run(
+                periods,
+                HistoryQuery {
+                    cancel: Some(cancel.clone()),
+                    ..Default::default()
+                },
+            )
+        });
+        assert!(
+            matches!(cancelled, Err(Error::Cancelled)),
+            "{periods}: {cancelled:?}"
+        );
+    }
     drop(writer);
-    assert_eq!(run(HistoryQuery::default()).unwrap(), 1);
+    for periods in [false, true] {
+        assert_eq!(run(periods, HistoryQuery::default()).unwrap(), 1);
+    }
 }
 
 /// A commit whose changes pass the page's limit keeps the exact counts of the graph that

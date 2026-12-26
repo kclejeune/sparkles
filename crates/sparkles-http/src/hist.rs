@@ -113,6 +113,8 @@ pub(super) async fn history(
             .ok_or_else(|| bad(format!("limit must be between 1 and {max}")))?,
     };
     let opts = query_options(&st, &ds, &params);
+    // a client that goes away stops the query, also while it waits for a writer
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
     let q = HistoryQuery {
         subjects,
         predicates,
@@ -124,7 +126,7 @@ pub(super) async fn history(
         limit,
         descending,
         access: view,
-        cancel: opts.cancel.clone(),
+        cancel: Some(cancel),
         cancellation: opts.cancellation.clone(),
         deadline: opts.timeout.map(|t| std::time::Instant::now() + t),
     };
