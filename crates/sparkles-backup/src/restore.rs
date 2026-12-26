@@ -294,6 +294,7 @@ impl Repository {
         run: Option<bool>,
     ) -> std::result::Result<RestoreReport, Failure> {
         let security = self.security().await?;
+        security.check_read()?;
         let (m, versions) = match selection {
             Selection::Current(name) => (
                 manifest::fetch_with_security(self, name, None, &security)
@@ -889,7 +890,12 @@ impl Repository {
             };
             match result {
                 Ok(plain) => return Ok(plain),
-                Err(error) if error.code() == Code::IncompatibleFormat => {
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        Code::IncompatibleFormat | Code::ReadCapabilityRequired
+                    ) =>
+                {
                     return Err(error.with("blob", id).with("path", path).into());
                 }
                 Err(why) if attempt < BLOB_RETRIES => {

@@ -12,11 +12,23 @@ use zeroize::Zeroizing;
 
 pub const MAX_SLOTS: usize = 32;
 pub const MAX_SLOT_BYTES: usize = 16384;
-/// The slot format written for new slots. Format 3 names the repository scheme and may
-/// hold a key encapsulation for a recipient. Format 2 has neither and is still read. A
-/// format 1 slot of a pre-release repository is refused with the dump-and-reload message,
-/// as every pre-release form is (spec X16 Phase 1).
-pub const SLOT_FORMAT: u32 = sparkles_core::formats::BACKUP_SLOTS.writes;
+/// The slot format written for new slots of an ordinary repository. Format 3 names the
+/// repository scheme and may hold a key encapsulation for a recipient. Format 2 has
+/// neither and is still read. A format 1 slot of a pre-release repository is refused with
+/// the dump-and-reload message, as every pre-release form is (spec X16 Phase 1).
+pub const SLOT_FORMAT: u32 = 3;
+/// The format of every slot of a write-only repository. It binds the slot to that kind of
+/// repository, and a recipient's slot holds the public key that writers wrap data keys to.
+pub const WRITE_ONLY_SLOT_FORMAT: u32 = sparkles_core::formats::BACKUP_SLOTS.writes;
+
+/// The format of a repository's new slots.
+pub(super) fn slot_format(write_only: bool) -> u32 {
+    if write_only {
+        WRITE_ONLY_SLOT_FORMAT
+    } else {
+        SLOT_FORMAT
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -176,9 +188,14 @@ pub struct EncryptionOptions {
     /// Public keys that initialization and rotation also wrap the master key to. They
     /// open nothing.
     pub recipients: Vec<Recipient>,
-    /// Private keys of recipients. They cannot be combined with other inputs, and they
-    /// open a repository read-only.
+    /// Private keys of recipients. Alone they open a repository read-only. In a
+    /// write-only repository a key or passphrase can stand beside them. It then opens
+    /// the repository, and the identities only read blobs.
     pub identities: Vec<RecoveryIdentity>,
+    /// Initialize a repository whose blobs only the holders of the recipients' identities
+    /// can read, and refuse to open one that is not write-only. A write-only repository
+    /// also opens without this.
+    pub write_only: bool,
     /// The algorithms this handle accepts.
     pub policy: KeyPolicy,
     /// Explicitly accept initializing with just one recovery slot.
@@ -222,7 +239,7 @@ impl EncryptionOptions {
         if self.recovery_only() {
             if total != self.identities.len() {
                 return Err(config(
-                    "a recovery identity cannot be combined with other key inputs",
+                    "a recovery identity cannot be combined with recipients unless a key or passphrase is also supplied",
                 ));
             }
             if initializing {
@@ -237,17 +254,61 @@ impl EncryptionOptions {
                 "a recipient's public key opens nothing; a key or passphrase is also required",
             ));
         }
-        if initializing && total == 1 && !self.single_key_ok {
+        if !initializing {
+            return Ok(());
+        }
+        if self.write_only {
+            if self.recipients.is_empty() {
+                return Err(config(
+                    "a write-only repository requires a recipient, whose identity reads its backups",
+                ));
+            }
+            if self.recipients.len() == 1 && !self.single_key_ok {
+                return Err(config(
+                    "one recipient of a write-only repository requires explicit single_key_ok",
+                ));
+            }
+            check_distinct(&self.recipients)?;
+        } else if !self.identities.is_empty() {
+            return Err(mixed_identity());
+        }
+        if total == 1 && !self.single_key_ok {
             return Err(config("one slot requires explicit single_key_ok"));
         }
         Ok(())
     }
     /// Whether these inputs open a repository through recovery identities. Anyone who
     /// can write to the bucket can wrap a key of their own to a public key, so such a
-    /// handle never writes.
+    /// handle never writes. A key or passphrase beside the identities opens every slot
+    /// itself, which authenticates the repository.
     pub fn recovery_only(&self) -> bool {
-        !self.identities.is_empty()
+        !self.identities.is_empty() && self.keys.is_empty() && self.passphrases.is_empty()
     }
+}
+
+/// The refusal of an identity beside a key outside a write-only repository.
+pub(super) fn mixed_identity() -> BackupError {
+    config(
+        "a recovery identity cannot be combined with other key inputs unless the repository is write-only",
+    )
+}
+
+pub(super) fn check_distinct(recipients: &[Recipient]) -> Result<()> {
+    let mut seen = HashSet::new();
+    if recipients.iter().all(|key| seen.insert(key.digest())) {
+        return Ok(());
+    }
+    Err(config(
+        "the recipients of a write-only repository must differ",
+    ))
+}
+
+/// The descriptor's list of recipients.
+pub(super) fn recipient_list(recipients: &[Recipient]) -> Vec<String> {
+    recipients
+        .iter()
+        .map(|key| crate::blob::hex(&key.digest()))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +320,13 @@ pub(crate) struct Descriptor {
     pub kdf: String,
     pub epochs: Vec<Epoch>,
     pub padding: String,
+    /// Whether blobs are sealed under data keys that only recipients can unwrap.
     pub write_only: bool,
+    /// The SHA-384 fingerprints of the active epoch's recipients in a write-only
+    /// repository. A writer wraps data keys to exactly these, so nobody without the
+    /// master key can add a reader or remove one by changing key slots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<String>,
     /// The scheme's HMAC over the repository id and every other descriptor field, under
     /// a subkey of the active epoch's master key. Scheme 1 descriptors written before
     /// this field existed have none. They are accepted until this host has seen an
@@ -291,6 +358,7 @@ impl Descriptor {
             }],
             padding: "padme".into(),
             write_only: false,
+            recipients: Vec::new(),
             mac: None,
         }
     }
@@ -302,7 +370,14 @@ impl Descriptor {
             || value.ids != scheme.ids()
             || value.kdf != scheme.kdf()
             || value.padding != "padme"
-            || value.write_only
+            || (value.write_only && scheme != Scheme::V2)
+            || value.write_only == value.recipients.is_empty()
+            || value.recipients.len() > super::data::MAX_RECIPIENTS
+            || value.recipients.iter().collect::<HashSet<_>>().len() != value.recipients.len()
+            || value
+                .recipients
+                .iter()
+                .any(|hash| hash.len() != 2 * primitive::SHA384_BYTES || !is_lower_hex(hash))
             || value.epochs.is_empty()
             || value.epochs.len() > MAX_SLOTS
             || value.epochs.iter().filter(|e| e.state == "active").count() != 1
@@ -501,6 +576,9 @@ pub(crate) struct Slot {
     pub scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem: Option<Kem>,
+    /// The base64 public key of a recipient, from format 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<String>,
     /// HMAC-SHA384 over a recipient's slot under a subkey of the master key it wraps.
     /// It shows a holder of the master key that another holder made the slot, which a
     /// wrap to a public key does not show by itself.
@@ -551,6 +629,7 @@ impl Slot {
             || slot.kem.is_some() != slot.tag.is_some()
             || (slot.format >= 3) != slot.scheme.is_some()
             || (slot.format < 3 && slot.kem.is_some())
+            || (slot.write_only() && slot.kem.is_some()) != slot.public.is_some()
             || slot
                 .tag
                 .as_ref()
@@ -566,6 +645,13 @@ impl Slot {
         slot.scheme()?;
         if let Some(kem) = &slot.kem {
             kem.encapsulation()?;
+        }
+        if let Some(recipient) = slot.write_only_recipient()?
+            && recipient.kek_id() != slot.kek_id
+        {
+            return Err(config(
+                "a key slot's public key differs from its fingerprint",
+            ));
         }
         // Validate KDF profile before attempting supplied passphrases.
         if let Some(kdf) = &slot.kdf
@@ -586,18 +672,32 @@ impl Slot {
             Some(name) => Scheme::parse(name).ok_or_else(|| config("unsupported key slot scheme")),
         }
     }
-    pub fn local(keys: &EpochKeys, key: &LocalKey) -> Result<Self> {
-        let (source, kek) = (key.source.name(), key.secret.as_ref().as_ref());
-        let kek_id = fingerprint(SLOT_FORMAT, source, kek);
-        Self::wrap(keys, &key.label, source, kek_id, kek, None, None)
+    /// Whether this is a slot of a write-only repository.
+    pub fn write_only(&self) -> bool {
+        self.format == WRITE_ONLY_SLOT_FORMAT
     }
-    pub fn passphrase(keys: &EpochKeys, key: &Passphrase) -> Result<Self> {
+    /// The recipient whose public key this slot holds.
+    pub fn write_only_recipient(&self) -> Result<Option<Recipient>> {
+        match (&self.kem, &self.public) {
+            (Some(kem), Some(public)) => {
+                Recipient::from_slot(&self.label, kem.suite()?, public).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+    pub fn local(keys: &EpochKeys, key: &LocalKey, format: u32) -> Result<Self> {
+        let (source, kek) = (key.source.name(), key.secret.as_ref().as_ref());
+        let kek_id = fingerprint(format, source, kek);
+        Self::wrap(keys, format, &key.label, source, kek_id, kek, None, None)
+    }
+    pub fn passphrase(keys: &EpochKeys, key: &Passphrase, format: u32) -> Result<Self> {
         let kdf = Argon::new()?;
         let kek = kdf.derive(key.secret.as_ref().as_ref())?;
         let source = "passphrase";
-        let kek_id = fingerprint(SLOT_FORMAT, source, kek.as_ref());
+        let kek_id = fingerprint(format, source, kek.as_ref());
         Self::wrap(
             keys,
+            format,
             &key.label,
             source,
             kek_id,
@@ -606,20 +706,22 @@ impl Slot {
             None,
         )
     }
-    pub fn recipient(keys: &EpochKeys, key: &Recipient) -> Result<Self> {
+    pub fn recipient(keys: &EpochKeys, key: &Recipient, format: u32) -> Result<Self> {
         let (encapsulation, kek) = key.encapsulate()?;
         let kem = Kem {
             suite: key.suite().as_str().into(),
             enc: STANDARD.encode(encapsulation),
         };
+        let public = (format == WRITE_ONLY_SLOT_FORMAT).then(|| key.public());
         let mut slot = Self::wrap(
             keys,
+            format,
             &key.label,
             RECIPIENT_SOURCE,
             key.kek_id(),
             kek.as_ref(),
             None,
-            Some(kem),
+            Some((kem, public)),
         )?;
         let tag = primitive::mac384(
             Self::tag_key(keys)?.as_ref(),
@@ -628,20 +730,23 @@ impl Slot {
         slot.tag = Some(crate::blob::hex(&tag));
         Ok(slot)
     }
+    #[allow(clippy::too_many_arguments)]
     fn wrap(
         keys: &EpochKeys,
+        format: u32,
         label: &str,
         source: &str,
         kek_id: String,
         kek: &[u8],
         kdf: Option<Argon>,
-        kem: Option<Kem>,
+        recipient: Option<(Kem, Option<String>)>,
     ) -> Result<Self> {
         check_label(label)?;
+        let (kem, public) = recipient.map_or((None, None), |(kem, public)| (Some(kem), public));
         let nonce = primitive::random::<12>()?;
         let mut slot = Self {
             kind: "sparkles-key-slot".into(),
-            format: SLOT_FORMAT,
+            format,
             id: Uuid::new_v4(),
             epoch: keys.epoch,
             label: label.into(),
@@ -653,6 +758,7 @@ impl Slot {
             kdf,
             scheme: Some(keys.scheme.name().into()),
             kem,
+            public,
             tag: None,
         };
         let ct = primitive::seal(kek, nonce, &slot.aad(keys.repository), keys.master.as_ref())?;
@@ -662,7 +768,7 @@ impl Slot {
     /// Associated data of the wrap: the repository, epoch and slot id, and from format
     /// 2 the label, creation time, source, `kekId` and KDF parameters as well, so they
     /// cannot be edited without the slot failing to open. Format 3 adds the scheme and
-    /// the encapsulation. Format 1 bound only the first three and is no longer read.
+    /// the encapsulation, and format 4 the public key. Format 1 bound only the first three and is no longer read.
     fn aad(&self, repository: Uuid) -> Vec<u8> {
         let mut bytes = repository.as_bytes().to_vec();
         bytes.extend_from_slice(&self.epoch.to_le_bytes());
@@ -688,9 +794,16 @@ impl Slot {
             if self.format == 2 {
                 bytes.extend_from_slice(b"sparkles/f07/slot-metadata");
             } else {
-                bytes.extend_from_slice(b"sparkles/f11/slot-metadata/3");
+                bytes.extend_from_slice(if self.write_only() {
+                    b"sparkles/f11/slot-metadata/4"
+                } else {
+                    b"sparkles/f11/slot-metadata/3"
+                });
                 fields.push(self.scheme.as_deref().unwrap_or_default().as_bytes());
                 fields.push(&kem);
+                if self.write_only() {
+                    fields.push(self.public.as_deref().unwrap_or_default().as_bytes());
+                }
             }
             for field in fields {
                 bytes.extend_from_slice(&(field.len() as u32).to_le_bytes());
@@ -733,6 +846,11 @@ impl Slot {
     }
     pub fn open(&self, repository: Uuid, options: &EncryptionOptions) -> Result<Option<EpochKeys>> {
         if let Some(kem) = &self.kem {
+            // A key or passphrase opens the repository itself, so that an identity beside
+            // it cannot make this handle accept a master key someone else chose.
+            if !options.recovery_only() {
+                return Ok(None);
+            }
             let suite = kem.suite()?;
             let Some(identity) = options
                 .identities
@@ -839,7 +957,7 @@ mod tests {
         let repo = Uuid::new_v4();
         let master = EpochKeys::new(repo, 1, Zeroizing::new([5; 32])).unwrap();
         let key = LocalKey::new("ops", LocalKeySource::File, [9; 32]).unwrap();
-        let slot = Slot::local(&master, &key).unwrap();
+        let slot = Slot::local(&master, &key, SLOT_FORMAT).unwrap();
         let opts = EncryptionOptions {
             keys: vec![key.clone()],
             single_key_ok: true,
@@ -873,7 +991,7 @@ mod tests {
             single_key_ok: true,
             ..Default::default()
         };
-        let slot = Slot::local(&master, &key).unwrap();
+        let slot = Slot::local(&master, &key, SLOT_FORMAT).unwrap();
         assert_eq!(slot.format, SLOT_FORMAT);
         assert!(slot.open(repo, &opts).unwrap().is_some());
         for edit in [
@@ -903,7 +1021,7 @@ mod tests {
         );
         assert!(refused.to_string().contains("sparkles dump"), "{refused}");
         let mut newer = slot.clone();
-        newer.format = SLOT_FORMAT + 1;
+        newer.format = sparkles_core::formats::BACKUP_SLOTS.writes + 1;
         let Err(refused) = Slot::parse(&serde_json::to_vec(&newer).unwrap()) else {
             panic!("a slot of a newer format is refused");
         };
@@ -1023,7 +1141,7 @@ mod tests {
             let made = super::super::generate_identity(suite).unwrap();
             let recipient = Recipient::parse("offline", made.recipient.as_bytes()).unwrap();
             let identity = RecoveryIdentity::parse("restore", &made.identity).unwrap();
-            let slot = Slot::recipient(&master, &recipient).unwrap();
+            let slot = Slot::recipient(&master, &recipient, SLOT_FORMAT).unwrap();
             let slot = Slot::parse(&serde_json::to_vec(&slot).unwrap()).unwrap();
             assert_eq!(slot.source, "recipient");
             assert_eq!(slot.kek_id, made.kek_id);
@@ -1077,7 +1195,7 @@ mod tests {
             // A slot that anyone made for the public key does not carry the tag of the
             // repository's own master key.
             let forger = EpochKeys::new(repo, 1, Zeroizing::new([18; 32])).unwrap();
-            let planted = Slot::recipient(&forger, &recipient).unwrap();
+            let planted = Slot::recipient(&forger, &recipient, SLOT_FORMAT).unwrap();
             assert!(planted.check_tag(&master).is_err());
         }
     }
@@ -1137,12 +1255,29 @@ mod tests {
         only.check(true).unwrap();
         only.recipients[0].label = "ops".into();
         assert!(only.check(false).is_err());
-        let mixed = EncryptionOptions {
+        // Only a write-only repository accepts a key beside an identity, which the
+        // descriptor decides when an existing repository is opened.
+        let mut mixed = EncryptionOptions {
             keys: vec![key],
             identities: vec![identity],
+            single_key_ok: true,
             ..Default::default()
         };
-        assert!(mixed.check(false).is_err());
+        mixed.check(false).unwrap();
+        assert!(!mixed.recovery_only());
+        assert!(mixed.check(true).is_err());
+        mixed.write_only = true;
+        assert!(mixed.check(true).is_err());
+        only.recipients[0].label = "offline".into();
+        mixed.recipients = only.recipients;
+        mixed.identities[0].label = "restore".into();
+        mixed.check(true).unwrap();
+        mixed.single_key_ok = false;
+        assert!(mixed.check(true).is_err());
+        let mut again = mixed.recipients[0].clone();
+        again.label = "again".into();
+        mixed.recipients.push(again);
+        assert!(mixed.check(true).is_err());
     }
     #[test]
     fn malicious_argon_parameters_are_rejected_before_derivation() {

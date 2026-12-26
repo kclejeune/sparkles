@@ -1,6 +1,7 @@
 //! Client-encrypted repository engine. Provider lookup and public configuration
 //! wiring are separate; this module accepts explicit local secret inputs.
 
+pub(crate) mod data;
 mod floor;
 mod manage;
 pub(crate) use crate::seal::{memory, primitive};

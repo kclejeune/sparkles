@@ -1,7 +1,7 @@
 //! Exclusive key management. Rotation publishes immutable wrapped slots before
 //! changing the marker; a durable intent makes every interruption recoverable.
 use super::{
-    objects::{EpochKeys, MAX_PIECE_BYTES, stored_blob_limit},
+    objects::{EpochKeys, MAX_PIECE_BYTES},
     primitive,
     recipients::Recipient,
     repository::{self},
@@ -99,6 +99,7 @@ impl Rotation {
                 .ok_or_else(slots::incompatible)?,
         )?;
         if new.scheme != old.scheme
+            || new.write_only != old.write_only
             || new.active() <= old.epochs.iter().map(|e| e.epoch).max().unwrap_or(0)
             || new.epochs.len() != old.epochs.len() + 1
             || old.epochs.iter().any(|e| {
@@ -366,6 +367,7 @@ async fn recover(
         &std::collections::BTreeMap::new(),
     )
     .await?;
+    snapshot.recipients()?;
     for slot in &intent.slots {
         ctl.check()?;
         repository::put_slot(&repo.store, slot).await?;
@@ -402,11 +404,11 @@ impl NewKey {
             Self::Recipient(key) => policy.check_suite(key.suite()),
         }
     }
-    fn wrap(&self, keys: &EpochKeys) -> Result<Slot> {
+    fn wrap(&self, keys: &EpochKeys, format: u32) -> Result<Slot> {
         match self {
-            Self::Local(key) => Slot::local(keys, key),
-            Self::Passphrase(key) => Slot::passphrase(keys, key),
-            Self::Recipient(key) => Slot::recipient(keys, key),
+            Self::Local(key) => Slot::local(keys, key, format),
+            Self::Passphrase(key) => Slot::passphrase(keys, key, format),
+            Self::Recipient(key) => Slot::recipient(keys, key, format),
         }
     }
     /// Check that a slot which already has this label wraps `keys` to this input.
@@ -526,7 +528,8 @@ impl Repository {
     }
     /// Wrap every readable epoch to a recipient's public key. A later rotation wraps the
     /// new epoch only to the recipients that the handle was opened with, so a recipient
-    /// known only from this call must be added again.
+    /// known only from this call must be added again. The recipients of a write-only
+    /// repository change only with its epoch, so [`Self::key_rotate`] adds them there.
     pub async fn key_add_recipient(
         &self,
         key: &Recipient,
@@ -544,6 +547,12 @@ impl Repository {
             if snapshot.keys.len() != snapshot.descriptor.epochs.len() {
                 return Err(slots::required());
             }
+            if snapshot.write_only() && matches!(new, NewKey::Recipient(_)) {
+                return Err(slots::config(
+                    "the recipients of a write-only repository change only when its key is rotated",
+                ));
+            }
+            let format = slots::slot_format(snapshot.write_only());
             let existing = repository::read_slots(&self.store).await?;
             let repository = self.marker.id;
             let count = existing.len();
@@ -561,7 +570,7 @@ impl Repository {
                         new.check_prior(repository, prior, keys)?;
                         planned.push(((*prior).clone(), false));
                     } else {
-                        planned.push((new.wrap(keys)?, true));
+                        planned.push((new.wrap(keys, format)?, true));
                     }
                 }
                 Ok(planned)
@@ -592,6 +601,11 @@ impl Repository {
             let Some(remove) = slots.iter().find(|s| s.id == id) else {
                 return Ok(false);
             };
+            if snapshot.write_only() && remove.kem.is_some() {
+                return Err(slots::config(
+                    "the recipients of a write-only repository change only when its key is rotated",
+                ));
+            }
             if slots.iter().filter(|s| s.epoch == remove.epoch).count() <= 1 {
                 return Err(BackupError::new(
                     Code::LastKeySlot,
@@ -630,6 +644,10 @@ impl Repository {
         guard.finish(result).await
     }
     /// Publish a new master-key epoch. A repeated call resumes an interrupted rotation.
+    ///
+    /// The new epoch of a write-only repository has the recipients this handle was opened
+    /// with, or the current ones if it was opened with none. Backups of older epochs stay
+    /// readable only with the identities they were written for.
     pub async fn key_rotate(&self, ctl: &Ctl) -> Result<u32> {
         let guard = self.key_guard(LockOperation::KeyRotate, ctl).await?;
         let result = async {
@@ -639,6 +657,19 @@ impl Repository {
                 return Ok(epoch);
             }
             let snapshot = self.security().await?.sealed.expect("encrypted");
+            let mut wrapping = options.clone();
+            let write_only = snapshot.write_only();
+            if write_only {
+                // Identities read data and take no part here. Their labels may repeat
+                // those of the recipients.
+                wrapping.identities.clear();
+                if wrapping.recipients.is_empty() {
+                    wrapping.recipients = snapshot.recipients()?.to_vec();
+                }
+                slots::check_distinct(&wrapping.recipients)?;
+                wrapping.check(false)?;
+            }
+            let options = &wrapping;
             let existing = repository::read_slots(&self.store).await?;
             let count = options.keys.len() + options.passphrases.len() + options.recipients.len();
             if existing.len() + count > slots::MAX_SLOTS
@@ -670,9 +701,12 @@ impl Repository {
                 state: "active".into(),
                 created: crate::now_rfc3339(),
             });
+            if write_only {
+                descriptor.recipients = slots::recipient_list(&options.recipients);
+            }
             descriptor.sign(&keys)?;
             let keys = Arc::new(keys);
-            let slots = repository::wrap_slots(keys.clone(), options).await?;
+            let slots = repository::wrap_slots(keys.clone(), options, write_only).await?;
             // Unlock the state this rotation would publish, as `recover` does below.
             // After the intent is stored, a slot that the policy or an authentication
             // check refuses would leave the intent behind and block key management.
@@ -764,15 +798,10 @@ impl Repository {
                 let bytes = repository::read_bounded(
                     &self.store,
                     &meta.location,
-                    stored_blob_limit(MAX_PIECE_BYTES)?,
+                    snapshot.stored_limit(MAX_PIECE_BYTES)?,
                 )
                 .await?;
-                if bytes.len() < 32 {
-                    return Err(super::objects::invalid("truncated encrypted orphan"));
-                }
-                let blob_epoch = u32::from_le_bytes(bytes[8..12].try_into().expect("checked"));
-                snapshot.key(blob_epoch)?.check_orphan(&bytes, id)?;
-                if blob_epoch == epoch {
+                if snapshot.check_orphan(&bytes, id)? == epoch {
                     return Err(slots::config(
                         "epoch is still required by an orphan blob; run GC first",
                     ));
@@ -822,3 +851,7 @@ impl Repository {
 #[cfg(test)]
 #[path = "manage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "write_only_tests.rs"]
+mod write_only_tests;

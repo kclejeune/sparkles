@@ -1,6 +1,8 @@
 use super::{
+    data,
     objects::{EpochKeys, Scheme},
     primitive,
+    recipients::{Recipient, RecoveryIdentity},
     slots::{self, Descriptor, EncryptionOptions, MAX_SLOT_BYTES, MAX_SLOTS, Slot},
 };
 use crate::{
@@ -29,8 +31,61 @@ fn parse_marker(bytes: &[u8]) -> Result<Marker> {
 pub(crate) struct Snapshot {
     pub descriptor: Descriptor,
     pub keys: BTreeMap<u32, Arc<EpochKeys>>,
+    /// The active epoch's recipients in a write-only repository, from slots that are
+    /// authenticated and match the descriptor's list. `None` means that they do not match
+    /// it, so nothing may be sealed.
+    recipients: Option<Vec<Recipient>>,
+    /// The identities that open data keys in a write-only repository.
+    identities: Vec<RecoveryIdentity>,
+    opened: data::Opened,
 }
 impl Snapshot {
+    pub fn write_only(&self) -> bool {
+        self.descriptor.write_only
+    }
+    /// The recipients that a writer wraps data keys to.
+    pub fn recipients(&self) -> Result<&[Recipient]> {
+        self.recipients.as_deref().ok_or_else(|| {
+            slots::tampered("the recipients' key slots do not match the repository's recipients")
+        })
+    }
+    /// Refuse a handle that cannot read the blobs of a write-only repository.
+    pub fn check_read(&self) -> Result<()> {
+        if self.write_only() && self.identities.is_empty() {
+            return Err(data::read_capability_required(
+                "reading backups of a write-only repository requires a recovery identity",
+            ));
+        }
+        Ok(())
+    }
+    /// A new data key for one writing operation.
+    pub fn data_key(&self) -> Result<data::DataKey> {
+        let active = self.active();
+        data::DataKey::generate(active.repository, active.epoch, self.recipients()?)
+    }
+    /// The size limit of a stored blob with `plain` bytes of content.
+    pub fn stored_limit(&self, plain: u64) -> Result<u64> {
+        if self.write_only() {
+            data::stored_limit(plain)
+        } else {
+            super::objects::stored_blob_limit(plain)
+        }
+    }
+    /// The epoch of an authenticated blob that no manifest needs. A handle without an
+    /// identity can authenticate only the header in a write-only repository.
+    pub fn check_orphan(&self, stored: &[u8], id: &str) -> Result<u32> {
+        if self.write_only() {
+            let header = data::Header::parse(stored)?;
+            header.verify(self.key(header.epoch)?, id)?;
+            return Ok(header.epoch);
+        }
+        if stored.len() < 32 {
+            return Err(super::objects::invalid("truncated encrypted orphan"));
+        }
+        let epoch = u32::from_le_bytes(stored[8..12].try_into().expect("header checked"));
+        self.key(epoch)?.check_orphan(stored, id)?;
+        Ok(epoch)
+    }
     pub fn active(&self) -> &EpochKeys {
         self.keys[&self.descriptor.active()].as_ref()
     }
@@ -41,6 +96,16 @@ impl Snapshot {
             .ok_or_else(slots::required)
     }
     pub fn open_blob(&self, stored: &[u8], id: &str, size: u64) -> Result<Vec<u8>> {
+        if self.write_only() {
+            self.check_read()?;
+            let header = data::Header::parse(stored)?;
+            let keys = self.key(header.epoch)?;
+            header.verify(keys, id)?;
+            let data = self
+                .opened
+                .data_key(&header, keys.repository, &self.identities)?;
+            return keys.open_data_blob(&header, &data, id, size);
+        }
         if stored.len() < 32 {
             return Err(super::objects::invalid("truncated encrypted blob header"));
         }
@@ -138,6 +203,12 @@ pub(super) fn unlock(
 ) -> Result<Snapshot> {
     options.check(false)?;
     options.policy.check_scheme(descriptor.scheme())?;
+    if options.write_only && !descriptor.write_only {
+        return Err(slots::config("the repository is not write-only"));
+    }
+    if !descriptor.write_only && !options.identities.is_empty() && !options.recovery_only() {
+        return Err(slots::mixed_identity());
+    }
     let epochs: HashSet<_> = descriptor.epochs.iter().map(|epoch| epoch.epoch).collect();
     // A passphrase label wraps at most one slot per epoch, which key addition
     // enforces. Refuse planted duplicates before any Argon2 work, so a writer to the
@@ -150,6 +221,11 @@ pub(super) fn unlock(
         if slot.scheme()? != descriptor.scheme() {
             return Err(slots::config(
                 "key slot belongs to another repository scheme",
+            ));
+        }
+        if slot.write_only() != descriptor.write_only {
+            return Err(slots::config(
+                "a key slot does not belong to this kind of repository",
             ));
         }
         options.policy.check_slot(slot)?;
@@ -202,7 +278,41 @@ pub(super) fn unlock(
             slot.check_tag(key)?;
         }
     }
-    Ok(Snapshot { descriptor, keys })
+    let mut identities = Vec::new();
+    let mut recipients = Some(Vec::new());
+    if descriptor.write_only {
+        identities.clone_from(&options.identities);
+        recipients = active_recipients(&descriptor, slots)?;
+    }
+    Ok(Snapshot {
+        descriptor,
+        keys,
+        recipients,
+        identities,
+        opened: data::Opened::default(),
+    })
+}
+
+/// The recipients in the active epoch's slots, whose tags are checked, in the order of
+/// the descriptor's list. `None` if they are not exactly the listed ones.
+fn active_recipients(descriptor: &Descriptor, slots: &[Slot]) -> Result<Option<Vec<Recipient>>> {
+    let mut found = BTreeMap::new();
+    for slot in slots.iter().filter(|s| s.epoch == descriptor.active()) {
+        if let Some(recipient) = slot.write_only_recipient()? {
+            let [hash] = slots::recipient_list(std::slice::from_ref(&recipient))
+                .try_into()
+                .expect("one recipient");
+            if found.insert(hash, recipient).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    let listed = descriptor
+        .recipients
+        .iter()
+        .map(|hash| found.remove(hash))
+        .collect::<Option<Vec<_>>>();
+    Ok(listed.filter(|_| found.is_empty()))
 }
 
 pub(super) async fn unlock_async(
@@ -219,18 +329,20 @@ pub(super) async fn unlock_async(
 pub(super) async fn wrap_slots(
     keys: Arc<EpochKeys>,
     options: &EncryptionOptions,
+    write_only: bool,
 ) -> Result<Vec<Slot>> {
     let options = options.clone();
+    let format = slots::slot_format(write_only);
     super::blocking(move || {
         let mut slots = Vec::new();
         for key in &options.keys {
-            slots.push(Slot::local(&keys, key)?);
+            slots.push(Slot::local(&keys, key, format)?);
         }
         for key in &options.passphrases {
-            slots.push(Slot::passphrase(&keys, key)?);
+            slots.push(Slot::passphrase(&keys, key, format)?);
         }
         for key in &options.recipients {
-            slots.push(Slot::recipient(&keys, key)?);
+            slots.push(Slot::recipient(&keys, key, format)?);
         }
         Ok(slots)
     })
@@ -359,8 +471,25 @@ impl KeyState {
             .map(|cached| cached.keys.clone())
             .unwrap_or_default();
         let fresh = Arc::new(open_snapshot(store, id, &self.options, dir, &known).await?);
+        self.warn_other_recipients(&fresh.descriptor);
         *cache = Some(fresh.clone());
         Ok(fresh)
+    }
+    /// Configured recipients take effect only with a new epoch, so say so when they are
+    /// not the ones that this repository's data keys are wrapped to.
+    fn warn_other_recipients(&self, descriptor: &Descriptor) {
+        let configured: HashSet<_> = slots::recipient_list(&self.options.recipients)
+            .into_iter()
+            .collect();
+        if descriptor.write_only
+            && !configured.is_empty()
+            && configured != descriptor.recipients.iter().cloned().collect()
+        {
+            tracing::warn!(
+                target: "sparkles::backup",
+                "the configured recipients differ from the write-only repository's; rotate its key to use them"
+            );
+        }
     }
     /// Check the stored slots of the descriptor's epochs against the policy. Slots of
     /// other epochs belong to a rotation or retirement in progress, and the descriptor
@@ -465,8 +594,12 @@ pub(crate) async fn attach_or_init(
         let master =
             EpochKeys::with_scheme(Scheme::CURRENT, repository, 1, primitive::random_key()?)?;
         let mut descriptor = Descriptor::new();
+        if options.write_only {
+            descriptor.write_only = true;
+            descriptor.recipients = slots::recipient_list(&options.recipients);
+        }
         descriptor.sign(&master)?;
-        let slots = wrap_slots(Arc::new(master), options).await?;
+        let slots = wrap_slots(Arc::new(master), options, options.write_only).await?;
         let mut marker = Marker::new(repository, crate::now_rfc3339());
         marker.configure(repository_options);
         marker.hash = descriptor.ids.clone();

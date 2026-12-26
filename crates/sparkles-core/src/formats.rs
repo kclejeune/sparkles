@@ -692,15 +692,27 @@ pub const BACKUP_BLOB: FileKind = FileKind {
 
 /// The key slots of an encrypted backup repository. Format 2 binds the slot's metadata
 /// into its wrap. Format 3 also names the repository's scheme and can wrap to a
-/// recipient's public key. Format 1, which bound only the repository, epoch and slot id,
-/// is a pre-release form that follows the same window as databases.
+/// recipient's public key. Format 4 is the form of every slot of a write-only repository,
+/// and a recipient's slot then also holds the public key. Ordinary repositories still
+/// write format 3. Format 1, which bound only the repository, epoch and slot id, is a
+/// pre-release form that follows the same window as databases.
 pub const BACKUP_SLOTS: FileKind = FileKind {
     id: "backup-slots",
     files: "key slots of an encrypted backup repository",
     marker: "`format` of each slot",
     class: Class::Archive,
-    writes: 3,
-    reads: &[2, 3],
+    writes: 4,
+    reads: &[2, 3, 4],
+};
+
+/// The wrapped data key in the header of a write-only repository's blobs.
+pub const BACKUP_DATA_KEYS: FileKind = FileKind {
+    id: "backup-data-keys",
+    files: "blobs of a write-only backup repository",
+    marker: "byte 7 of the blob",
+    class: Class::Archive,
+    writes: 1,
+    reads: &[1],
 };
 
 /// The recipient and identity files of a recovery key pair for encrypted repositories.
@@ -985,6 +997,7 @@ pub const KINDS: &[&FileKind] = &[
     &BACKUP_LAYOUT,
     &BACKUP_BLOB,
     &BACKUP_SLOTS,
+    &BACKUP_DATA_KEYS,
     &BACKUP_RECIPIENTS,
     &BACKUP_MANIFEST,
     &BACKUP_MANIFEST_PAGES,

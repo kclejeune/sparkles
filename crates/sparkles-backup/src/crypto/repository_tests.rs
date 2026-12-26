@@ -465,7 +465,7 @@ async fn interrupted_initialization_recovers_every_slot_publication_boundary() {
         let slots = options
             .keys
             .iter()
-            .map(|key| Slot::local(&keys, key).unwrap())
+            .map(|key| Slot::local(&keys, key, slots::SLOT_FORMAT).unwrap())
             .collect::<Vec<_>>();
         let intent = Intent {
             format: 1,

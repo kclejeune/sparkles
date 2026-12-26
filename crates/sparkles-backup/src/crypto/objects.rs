@@ -155,17 +155,7 @@ impl EpochKeys {
     }
 
     pub fn seal_blob(&self, plain: &[u8], compress: bool) -> Result<blob::Encoded> {
-        if plain.len() as u64 > MAX_PIECE_BYTES {
-            return Err(invalid("piece exceeds encryption limit"));
-        }
-        let encoded = blob::encode(plain, compress);
-        let id = self.blob_id(plain);
-        let mut inner = Zeroizing::new(Vec::with_capacity(encoded.bytes.len()));
-        inner.push(encoded.codec as u8);
-        inner.extend_from_slice(&(plain.len() as u64).to_le_bytes());
-        inner.extend_from_slice(&encoded.bytes[blob::HEADER_LEN..]);
-        let padded = primitive::padme(inner.len() as u64)? as usize;
-        inner.resize(padded, 0);
+        let (codec, id, inner) = self.seal_inner(plain, compress)?;
         let salt = primitive::random::<16>()?;
         let mut header = [0u8; 32];
         header[..4].copy_from_slice(blob::MAGIC);
@@ -184,9 +174,28 @@ impl EpochKeys {
         bytes.extend_from_slice(&ct);
         Ok(blob::Encoded {
             bytes: bytes.into(),
-            codec: encoded.codec,
+            codec,
             id,
         })
+    }
+    /// The codec and id of a piece, and its padded content before encryption.
+    pub(super) fn seal_inner(
+        &self,
+        plain: &[u8],
+        compress: bool,
+    ) -> Result<(blob::Codec, String, Zeroizing<Vec<u8>>)> {
+        if plain.len() as u64 > MAX_PIECE_BYTES {
+            return Err(invalid("piece exceeds encryption limit"));
+        }
+        let encoded = blob::encode(plain, compress);
+        let id = self.blob_id(plain);
+        let mut inner = Zeroizing::new(Vec::with_capacity(encoded.bytes.len()));
+        inner.push(encoded.codec as u8);
+        inner.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+        inner.extend_from_slice(&encoded.bytes[blob::HEADER_LEN..]);
+        let padded = primitive::padme(inner.len() as u64)? as usize;
+        inner.resize(padded, 0);
+        Ok((encoded.codec, id, inner))
     }
 
     pub fn open_blob(&self, stored: &[u8], id: &str, expected: u64) -> Result<Vec<u8>> {
@@ -223,6 +232,15 @@ impl EpochKeys {
             b"sparkles/f07/repo/blob",
         )?;
         let inner = primitive::open(key.as_ref(), [0; 12], &aad, &stored[32..])?;
+        self.open_inner(&inner, id, expected)
+    }
+    /// The piece in decrypted content, checked against its id, size and padding.
+    pub(super) fn open_inner(
+        &self,
+        inner: &[u8],
+        id: &str,
+        expected: Option<u64>,
+    ) -> Result<Vec<u8>> {
         if inner.len() < 9 {
             return Err(invalid("invalid encrypted plaintext length"));
         }
@@ -369,7 +387,7 @@ pub fn stored_blob_limit(plain: u64) -> Result<u64> {
         .ok_or_else(|| invalid("encrypted blob size overflow"))
 }
 pub(crate) use crate::seal::{decode_bounded, invalid};
-fn decode_id(value: &str) -> Result<[u8; 32]> {
+pub(super) fn decode_id(value: &str) -> Result<[u8; 32]> {
     if !layout::valid_blob_id(value) {
         return Err(invalid("invalid keyed blob identity"));
     }

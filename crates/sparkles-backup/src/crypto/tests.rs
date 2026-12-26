@@ -554,7 +554,8 @@ async fn interrupted_key_add_retries_missing_epochs_without_duplicate_slots() {
     repo.key_rotate(&Ctl::default()).await.unwrap();
     let recovery = LocalKey::new("recovery", LocalKeySource::Env, [46; 32]).unwrap();
     let snapshot = repo.security().await.unwrap().sealed.unwrap();
-    let partial = slots::Slot::local(snapshot.key(1).unwrap(), &recovery).unwrap();
+    let partial =
+        slots::Slot::local(snapshot.key(1).unwrap(), &recovery, slots::SLOT_FORMAT).unwrap();
     repository::put_slot(&repo.store, &partial).await.unwrap();
     let completed = repo.key_add(&recovery, &Ctl::default()).await.unwrap();
     assert_eq!(completed.len(), 2);
@@ -657,7 +658,7 @@ async fn rotation_waits_for_an_admitted_create_and_new_writers_capture_the_new_e
     );
 }
 
-async fn marker_value(store: &InMemory) -> serde_json::Value {
+pub(super) async fn marker_value(store: &InMemory) -> serde_json::Value {
     let bytes = store
         .get(&layout::marker_key())
         .await
@@ -667,7 +668,7 @@ async fn marker_value(store: &InMemory) -> serde_json::Value {
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
-async fn put_marker(store: &InMemory, marker: &serde_json::Value) {
+pub(super) async fn put_marker(store: &InMemory, marker: &serde_json::Value) {
     store
         .put(
             &layout::marker_key(),
@@ -676,7 +677,7 @@ async fn put_marker(store: &InMemory, marker: &serde_json::Value) {
         .await
         .unwrap();
 }
-async fn try_open(
+pub(super) async fn try_open(
     store: Arc<InMemory>,
     cache: Option<std::path::PathBuf>,
     options: &EncryptionOptions,
@@ -1206,7 +1207,7 @@ async fn planted_recipient_slots_are_refused_and_never_raise_the_epoch_floor() {
     // slot it fails for the operator and for the identity.
     let planted = zeroize::Zeroizing::new([64; 32]);
     let forged = objects::EpochKeys::new(id, 1, planted).unwrap();
-    let slot = slots::Slot::recipient(&forged, &recipient).unwrap();
+    let slot = slots::Slot::recipient(&forged, &recipient, slots::SLOT_FORMAT).unwrap();
     repository::put_slot(&repo.store, &slot).await.unwrap();
     assert!(try_open(store.clone(), None, &opts).await.is_err());
     assert!(try_open(store.clone(), None, &recovery).await.is_err());
@@ -1227,7 +1228,7 @@ async fn planted_recipient_slots_are_refused_and_never_raise_the_epoch_floor() {
     for slot in &original {
         store.delete(&repository::slot_key(slot.id)).await.unwrap();
     }
-    let slot = slots::Slot::recipient(&forged, &recipient).unwrap();
+    let slot = slots::Slot::recipient(&forged, &recipient, slots::SLOT_FORMAT).unwrap();
     repository::put_slot(&repo.store, &slot).await.unwrap();
     put_marker(&store, &marker).await;
     assert!(open(store.clone(), None, &recovery).await.readonly());

@@ -18,6 +18,10 @@ pub(crate) enum KeyOptions {
 pub(crate) struct Security {
     #[cfg(feature = "encryption")]
     pub sealed: Option<Arc<crate::crypto::Snapshot>>,
+    /// The data key under which this operation writes blobs of a write-only repository,
+    /// made when it writes the first one.
+    #[cfg(feature = "encryption")]
+    data: Arc<std::sync::Mutex<Option<Arc<crate::crypto::data::DataKey>>>>,
 }
 
 pub(crate) enum IdHasher {
@@ -88,9 +92,34 @@ impl Security {
         hash.update(plain);
         hash.finish()
     }
+    /// Refuse a handle that can write a write-only repository but not read its blobs.
+    pub fn check_read(&self) -> Result<()> {
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.sealed {
+            return keys.check_read();
+        }
+        Ok(())
+    }
+    #[cfg(feature = "encryption")]
+    fn data_key(
+        &self,
+        keys: &crate::crypto::Snapshot,
+    ) -> Result<Arc<crate::crypto::data::DataKey>> {
+        let mut data = self.data.lock().unwrap();
+        if let Some(key) = data.as_ref() {
+            return Ok(key.clone());
+        }
+        Ok(data.insert(Arc::new(keys.data_key()?)).clone())
+    }
     pub fn encode(&self, plain: Bytes) -> Result<PutPayload> {
         #[cfg(feature = "encryption")]
         if let Some(keys) = &self.sealed {
+            if keys.write_only() {
+                let data = self.data_key(keys)?;
+                return Ok(PutPayload::from(
+                    keys.active().seal_data_blob(&data, &plain)?.bytes,
+                ));
+            }
             return Ok(PutPayload::from(
                 keys.active().seal_blob(&plain, true)?.bytes,
             ));
@@ -106,15 +135,22 @@ impl Security {
     }
     pub fn blob_limit(&self, size: u64) -> Result<u64> {
         #[cfg(feature = "encryption")]
-        if self.encrypted() {
-            return crate::crypto::objects::stored_blob_limit(size);
+        if let Some(keys) = &self.sealed {
+            return keys.stored_limit(size);
         }
         Ok(blob::HEADER_LEN as u64 + size + size / 64 + 4096)
     }
     pub fn plausible_size(&self, plain: u64, stored: u64) -> bool {
         if self.encrypted() {
+            #[cfg(feature = "encryption")]
+            let least = match &self.sealed {
+                Some(keys) if keys.write_only() => crate::crypto::data::MIN_STORED,
+                _ => 48,
+            };
+            #[cfg(not(feature = "encryption"))]
+            let least = 48;
             self.blob_limit(plain)
-                .is_ok_and(|limit| stored >= 48 && stored <= limit)
+                .is_ok_and(|limit| stored >= least && stored <= limit)
         } else {
             crate::verify::plausible_size(plain, stored)
         }
@@ -211,6 +247,13 @@ impl Security {
 }
 
 impl Repository {
+    /// Check that this handle can read the content of backups. A write-only repository
+    /// opened without a recovery identity writes, lists, checks the presence of and
+    /// deletes backups, but answers `read-capability-required` here and to restores,
+    /// copies from it and content verification.
+    pub async fn check_read_capability(&self) -> Result<()> {
+        self.security().await?.check_read()
+    }
     pub(crate) async fn security(&self) -> Result<Security> {
         let _ = &self.key_options;
         #[cfg(feature = "encryption")]
@@ -220,6 +263,7 @@ impl Repository {
                     keys.snapshot(&self.store, self.marker.id, self.cache.dir.as_deref())
                         .await?,
                 ),
+                ..Security::default()
             });
         }
         Ok(Security::default())

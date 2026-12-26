@@ -68,6 +68,8 @@ pub enum Code {
     RepositoryUnavailable,
     RepositoryKeyRequired,
     WrongRepositoryKey,
+    /// Reading the backups of a write-only repository needs a recovery identity (403).
+    ReadCapabilityRequired,
     LastKeySlot,
     /// the commit catalog could not be flushed at capture (503, retryable)
     CatalogLagging,
@@ -82,7 +84,7 @@ pub enum Code {
 }
 
 impl Code {
-    pub const ALL: [Code; 41] = [
+    pub const ALL: [Code; 42] = [
         Code::InvalidName,
         Code::InvalidConfig,
         Code::InvalidRequest,
@@ -118,6 +120,7 @@ impl Code {
         Code::RepositoryUnavailable,
         Code::RepositoryKeyRequired,
         Code::WrongRepositoryKey,
+        Code::ReadCapabilityRequired,
         Code::LastKeySlot,
         Code::CatalogLagging,
         Code::TooManyTasks,
@@ -163,6 +166,7 @@ impl Code {
             Code::RepositoryUnavailable => "repository-unavailable",
             Code::RepositoryKeyRequired => "repository-key-required",
             Code::WrongRepositoryKey => "wrong-repository-key",
+            Code::ReadCapabilityRequired => "read-capability-required",
             Code::LastKeySlot => "last-key-slot",
             Code::CatalogLagging => "catalog-lagging",
             Code::TooManyTasks => "too-many-tasks",
@@ -177,7 +181,7 @@ impl Code {
         match self {
             Code::InvalidName | Code::InvalidConfig | Code::InvalidRequest => 400,
             Code::InvalidSchedule => 400,
-            Code::ServerReadOnly | Code::LicensePolicyRefused => 403,
+            Code::ServerReadOnly | Code::LicensePolicyRefused | Code::ReadCapabilityRequired => 403,
             Code::NoSuchRepository | Code::NoSuchBackup | Code::NoSuchPolicy => 404,
             Code::RepositoryExists
             | Code::PolicyExists

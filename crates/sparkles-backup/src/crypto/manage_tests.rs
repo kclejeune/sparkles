@@ -59,7 +59,7 @@ async fn filesystem_rotation_retirement_recovery_and_reopen() {
             kind: "sparkles-repo-rotation".into(),
             previous,
             next,
-            slots: vec![Slot::local(&keys, &opts.keys[0]).unwrap()],
+            slots: vec![Slot::local(&keys, &opts.keys[0], slots::SLOT_FORMAT).unwrap()],
         };
         repo.store
             .put(
@@ -596,7 +596,7 @@ async fn passphrase_add_resumes_partial_publication_and_recovery_opens_every_epo
     repo.key_rotate(&Ctl::default()).await.unwrap();
     let phrase = Passphrase::new("offline phrase", b"exact recovery phrase\n".to_vec()).unwrap();
     let snapshot = repo.security().await.unwrap().sealed.unwrap();
-    let partial = Slot::passphrase(snapshot.key(1).unwrap(), &phrase).unwrap();
+    let partial = Slot::passphrase(snapshot.key(1).unwrap(), &phrase, slots::SLOT_FORMAT).unwrap();
     repository::put_slot(&repo.store, &partial).await.unwrap();
     let added = repo
         .key_add_passphrase(&phrase, &Ctl::default())
@@ -742,7 +742,7 @@ async fn interrupted_rotation_preserves_old_readers_and_resumes_before_or_after_
         let slots = opts
             .keys
             .iter()
-            .map(|key| Slot::local(&keys, key).unwrap())
+            .map(|key| Slot::local(&keys, key, slots::SLOT_FORMAT).unwrap())
             .collect::<Vec<_>>();
         let intent = Rotation {
             format: 1,
@@ -1024,7 +1024,7 @@ async fn a_rotation_refused_for_a_planted_slot_leaves_no_intent() {
     let repo = open(Arc::new(InMemory::new()), None, &options(68)).await;
     let (recipient, _) = recovery_pair(super::super::RecipientSuite::MlKem1024, "offline");
     let forger = EpochKeys::new(repo.id(), 1, primitive::random_key().unwrap()).unwrap();
-    let planted = Slot::recipient(&forger, &recipient).unwrap();
+    let planted = Slot::recipient(&forger, &recipient, slots::SLOT_FORMAT).unwrap();
     repository::put_slot(&repo.store, &planted).await.unwrap();
     let before = marker(&repo.store).await.unwrap().0;
 

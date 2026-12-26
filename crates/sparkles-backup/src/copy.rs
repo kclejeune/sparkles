@@ -158,6 +158,8 @@ impl Repository {
         }
         sort_newest_first(&mut manifests);
         let mut report = CopyReport::default();
+        let source_security = self.security().await?;
+        source_security.check_read()?;
         let target_security = destination.security().await?;
         let gear = destination
             .marker
@@ -168,7 +170,7 @@ impl Repository {
         let mut transfer = Transfer {
             source: self,
             destination,
-            source_security: self.security().await?,
+            source_security,
             target_security,
             gear,
             verified: HashSet::new(),
@@ -333,7 +335,8 @@ impl Repository {
                 )
             )
         });
-        if !may_archive {
+        // The writer of a write-only destination cannot read a stored blob back.
+        if !may_archive && security.check_read().is_ok() {
             match self
                 .fetch_blob(&blob.id, blob.size, path, ctl, security)
                 .await

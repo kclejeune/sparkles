@@ -107,6 +107,9 @@ impl Repository {
         let ctl = &o.ctl;
         let mut req = VerifyRequests::default();
         let security = self.security().await?;
+        if o.level != VerifyLevel::Exists {
+            security.check_read()?;
+        }
         let whole_repo = names.is_empty();
         let concurrency = self.config.concurrency();
         let (read, checked) = stages(o.level);
@@ -452,14 +455,20 @@ impl Repository {
             stored.extend_from_slice(&chunk);
         }
         let id = id.to_string();
-        let ok = tokio::task::spawn_blocking(move || security.decode(&stored, &id, size).is_ok())
-            .await
-            .map_err(|e| BackupError::internal(format!("a verify worker failed: {e}")))?;
-        Ok(if ok {
-            BlobState::Ok
-        } else {
-            BlobState::Corrupt
+        let decoded = tokio::task::spawn_blocking(move || {
+            security
+                .decode(&stored, &id, size)
+                .map(drop)
+                .map_err(|error| error.with("blob", id))
         })
+        .await
+        .map_err(|e| BackupError::internal(format!("a verify worker failed: {e}")))?;
+        match decoded {
+            Ok(()) => Ok(BlobState::Ok),
+            // An identity that this handle lacks says nothing about the blob.
+            Err(error) if error.code() == Code::ReadCapabilityRequired => Err(error),
+            Err(_) => Ok(BlobState::Corrupt),
+        }
     }
 }
 

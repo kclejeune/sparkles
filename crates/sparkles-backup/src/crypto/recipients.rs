@@ -93,6 +93,8 @@ impl RecipientSuite {
     fn secret_len(self) -> usize {
         self.length(MLKEM_SECRET, P384_SECRET)
     }
+    /// The length of the hybrid suite's encapsulation, which is the longest.
+    pub(super) const MAX_ENCAPSULATION: usize = MLKEM_CIPHERTEXT + P384_PUBLIC;
     /// The length of an encapsulation: the ML-KEM ciphertext, then the ephemeral point.
     pub(super) fn encapsulation_len(self) -> usize {
         self.length(MLKEM_CIPHERTEXT, P384_PUBLIC)
@@ -128,6 +130,14 @@ impl Recipient {
         let suite = parse_suite(suite)?;
         Self::new(label.into(), suite, decode(public, suite.public_len())?)
     }
+    /// A recipient from the public key that a write-only repository's slot holds.
+    pub(super) fn from_slot(label: &str, suite: RecipientSuite, public: &str) -> Result<Self> {
+        Self::new(label.into(), suite, decode(public, suite.public_len())?)
+    }
+    /// The base64 public key, as a recipient file holds it.
+    pub(super) fn public(&self) -> String {
+        STANDARD.encode(&self.public)
+    }
     fn new(label: String, suite: RecipientSuite, public: Vec<u8>) -> Result<Self> {
         check_label(&label)?;
         check_public(suite, &public)?;
@@ -142,7 +152,11 @@ impl Recipient {
     }
     /// The public fingerprint that a slot for this recipient shows.
     pub fn kek_id(&self) -> String {
-        fingerprint(self.suite, &self.public)
+        kek_id(&self.digest())
+    }
+    /// The full fingerprint, of which [`Self::kek_id`] shows the first bytes.
+    pub(super) fn digest(&self) -> [u8; primitive::SHA384_BYTES] {
+        digest(self.suite, &self.public)
     }
 
     /// A fresh encapsulation and the wrapping key it establishes.
@@ -212,7 +226,10 @@ impl RecoveryIdentity {
         self.suite
     }
     pub fn kek_id(&self) -> String {
-        fingerprint(self.suite, &self.public)
+        kek_id(&self.digest())
+    }
+    pub(super) fn digest(&self) -> [u8; primitive::SHA384_BYTES] {
+        digest(self.suite, &self.public)
     }
 
     /// The wrapping key that `encapsulation` establishes with this identity.
@@ -290,7 +307,7 @@ pub fn generate_identity(suite: RecipientSuite) -> Result<GeneratedIdentity> {
     Ok(GeneratedIdentity {
         identity,
         recipient,
-        kek_id: fingerprint(suite, &public),
+        kek_id: kek_id(&digest(suite, &public)),
     })
 }
 
@@ -358,14 +375,16 @@ fn check_public(suite: RecipientSuite, public: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint(suite: RecipientSuite, public: &[u8]) -> String {
+fn digest(suite: RecipientSuite, public: &[u8]) -> [u8; primitive::SHA384_BYTES] {
     let mut bytes = suite.as_str().as_bytes().to_vec();
     bytes.push(0);
     bytes.extend_from_slice(public);
-    format!(
-        "recipient:{}",
-        crate::blob::hex(&primitive::sha384(&bytes)[..6])
-    )
+    primitive::sha384(&bytes)
+}
+
+/// The short form of a recipient's fingerprint.
+pub(super) fn kek_id(digest: &[u8]) -> String {
+    format!("recipient:{}", crate::blob::hex(&digest[..6]))
 }
 
 /// Room for both shared secrets, so that adding one never leaves an old copy behind.
