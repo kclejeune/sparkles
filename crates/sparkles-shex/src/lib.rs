@@ -139,8 +139,9 @@ impl Schema {
         shexj::from_shexj_with_base(json, base)
     }
 
-    /// The ShExJ form, with the `@context` of ShEx 2.1. A numeric facet bound whose exact
-    /// value is neither a 64-bit integer nor a double is an error.
+    /// The ShExJ form, with the `@context` of ShEx 2.1. A numeric facet bound that no
+    /// JSON number reads back as is an error: a value that is neither a 64-bit integer nor a
+    /// double, or a double such as `1.5e3`, whose number reads back as a decimal.
     pub fn to_shexj(&self) -> Result<serde_json::Value, SchemaError> {
         shexj::to_shexj(self)
     }

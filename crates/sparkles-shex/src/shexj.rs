@@ -189,13 +189,13 @@ impl Rebase<'_> {
 /// only for a declaration that is a bare reference (a string cannot carry an `id`) or
 /// abstract. Lists that are empty and `Option`s that are `None` are left out.
 ///
-/// A numeric bound is a JSON number, which is a 64-bit integer or a double here. A bound
-/// of another value is an error.
+/// A numeric bound is a JSON number, which is a 64-bit integer or a double here and has no
+/// datatype. A bound that would read back as one that compares differently is an error.
 pub fn to_shexj(schema: &Schema) -> Result<Value, SchemaError> {
     for (name, bound) in schema.numeric_bounds() {
         if json_number(bound).is_none() {
             return Err(SchemaError::new(format!(
-                "the {name} bound {} has no exact ShExJ number; write the schema as ShExC or ShExR",
+                "the {name} bound {} has no ShExJ number that reads back as the same bound; write the schema as ShExC or ShExR",
                 bound.lexical()
             )));
         }
@@ -214,14 +214,10 @@ pub fn to_shexj(schema: &Schema) -> Result<Value, SchemaError> {
     Ok(Value::Object(o))
 }
 
-/// Whether the bounds of the ShExJ of `schema` read back as the same bounds. JSON numbers
-/// have no datatype, so a double such as `1.5e3` can read back as a decimal of its value,
-/// which compares differently with a node of more digits than a double holds.
+/// Whether [`to_shexj`] can write every bound of `schema`.
 pub(crate) fn keeps_bounds(schema: &Schema) -> bool {
-    schema
-        .numeric_bounds()
-        .iter()
-        .all(|(_, bound)| json_number(bound).is_some_and(|n| read_number(&n).same_bound(bound)))
+    let bounds = schema.numeric_bounds();
+    bounds.iter().all(|(_, bound)| json_number(bound).is_some())
 }
 
 fn put_list<T>(o: &mut Map<String, Value>, key: &str, v: &[T], f: impl Fn(&T) -> Value) {
@@ -302,25 +298,32 @@ fn w_shape_expr(e: &ShapeExpr) -> Value {
     Value::Object(o)
 }
 
-/// The JSON number of a bound's exact value, if serde_json holds it: a double has the value
-/// of its double, and an integer or a decimal has the value of its digits.
+/// The JSON number that reads back as the same bound, if there is one. JSON numbers have
+/// no datatype, so a double such as `1.5e3` would read back as a decimal of its value, which
+/// compares differently with a node of more digits than a double holds.
 fn json_number(n: &NumericLiteral) -> Option<Number> {
+    let integer = |s: &str| {
+        let signed = s.parse::<i64>().map(Number::from);
+        signed.or_else(|_| s.parse::<u64>().map(Number::from)).ok()
+    };
     let t = n.lexical().strip_prefix('+').unwrap_or(n.lexical());
-    if matches!(n, NumericLiteral::Integer(_)) {
-        if let Ok(i) = t.parse::<i64>() {
-            return Some(i.into());
-        }
-        if let Ok(u) = t.parse::<u64>() {
-            return Some(u.into());
-        }
+    if matches!(n, NumericLiteral::Integer(_))
+        && let Some(number) = integer(t)
+    {
+        return Some(number);
     }
     // `from_f64` takes finite numbers only
-    let number = Number::from_f64(t.parse().ok()?)?;
-    let exact = matches!(n, NumericLiteral::Double(_)) || {
-        let value = ExactDecimal::parse(t);
-        value.is_some() && value == ExactDecimal::parse(&number.to_string())
-    };
-    exact.then_some(number)
+    let double = t.parse().ok().and_then(Number::from_f64);
+    if let Some(number) = double.filter(|m| read_number(m).same_bound(n)) {
+        return Some(number);
+    }
+    match n {
+        NumericLiteral::Double(_) => None,
+        // a whole decimal such as `9007199254740993.0`, which a double rounds
+        NumericLiteral::Integer(_) | NumericLiteral::Decimal(_) => {
+            integer(&ExactDecimal::parse(t)?.whole()?)
+        }
+    }
 }
 
 fn w_numeric(n: &NumericLiteral) -> Value {
@@ -1270,8 +1273,12 @@ mod tests {
             (D("-0.1".into()), "-0.1"),
             (D("5.0".into()), "5.0"),
             (D(".5".into()), "0.5"),
-            (F("1.5E3".into()), "1500.0"),
-            (F("0.1e0".into()), "0.1"),
+            // whole decimals that a double rounds or writes with an exponent
+            (D("9007199254740993.0".into()), "9007199254740993"),
+            (D("-9007199254740993.".into()), "-9007199254740993"),
+            (D("18446744073709551615.00".into()), "18446744073709551615"),
+            (D("100000000000000000.0".into()), "100000000000000000"),
+            (F("1e300".into()), "1e+300"),
         ] {
             let s = bounded(bound.clone());
             let v = to_shexj(&s).unwrap();
@@ -1282,16 +1289,9 @@ mod tests {
             );
             let again = from_shexj(&v.to_string()).unwrap();
             assert_eq!(to_shexj(&again).unwrap(), v);
-            let back = again.numeric_bounds()[0].1;
-            assert_eq!(keeps_bounds(&s), back.same_bound(&bound), "{bound:?}");
-            assert_eq!(keeps_bounds(&s), !matches!(bound, F(_)), "{bound:?}");
+            assert!(again.numeric_bounds()[0].1.same_bound(&bound), "{bound:?}");
+            assert!(keeps_bounds(&s), "{bound:?}");
         }
-        // a whole double and a small decimal have a number, whose type is the other one
-        for bound in [I("100000000000000000000".into()), D("0.00000001".into())] {
-            let s = bounded(bound);
-            assert!(to_shexj(&s).is_ok() && !keeps_bounds(&s));
-        }
-        assert!(keeps_bounds(&bounded(F("1e300".into()))));
         for bound in [
             I("100000000000000000001".into()),
             I("-9223372036854775809".into()),
@@ -1299,7 +1299,13 @@ mod tests {
             D("0.1000000000000000000000001".into()),
             D("9007199254740993.5".into()),
             D("4.00000000000000000001".into()),
+            D("18446744073709551616.0".into()),
             F("INF".into()),
+            // their numbers read back as a decimal or as a double
+            F("1.5e3".into()),
+            F("0.1e0".into()),
+            I("100000000000000000000".into()),
+            D("0.00000001".into()),
         ] {
             let s = bounded(bound.clone());
             let e = to_shexj(&s).unwrap_err().to_string();
@@ -1308,6 +1314,35 @@ mod tests {
                 "{e}"
             );
             assert!(!keeps_bounds(&s));
+        }
+    }
+
+    /// The nodes that conform to a schema are the same after a trip through ShExJ, or the
+    /// schema is refused: as a decimal, the bound `1.5e3` would reject the node below.
+    #[test]
+    fn a_double_bound_does_not_become_a_decimal() {
+        let double =
+            crate::Schema::parse_shexc("<http://ex.org/S> MAXINCLUSIVE 1.5e3", None).unwrap();
+        assert!(double.to_shexj().is_err());
+        let decimal =
+            crate::Schema::parse_shexc("<http://ex.org/S> MAXINCLUSIVE 1500.0", None).unwrap();
+        let json = decimal.to_shexj().unwrap().to_string();
+        let back = crate::Schema::from_shexj(&json).unwrap();
+        assert!(matches!(
+            back.numeric_bounds()[0].1,
+            NumericLiteral::Decimal(_)
+        ));
+        // the syntaxes that the error names keep the double
+        let shexc = crate::Schema::parse_shexc(&double.to_shexc(), None).unwrap();
+        let ttl = double.to_shexr_turtle();
+        let shexr =
+            crate::Schema::from_shexr(&ttl, sparkles_core::io::RdfFormat::Turtle, None).unwrap();
+        for back in [shexc, shexr] {
+            assert!(
+                back.numeric_bounds()[0]
+                    .1
+                    .same_bound(double.numeric_bounds()[0].1)
+            );
         }
     }
 

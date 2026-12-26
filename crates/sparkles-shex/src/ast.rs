@@ -204,12 +204,16 @@ impl ExactDecimal {
         })
     }
 
-    /// The canonical `xsd:integer` of a whole value.
+    /// The canonical `xsd:integer` of a whole value. A malformed decimal of an RDF schema
+    /// can have an exponent, so a value with very many zeros has none here and keeps its
+    /// lexical form.
     pub(crate) fn whole(&self) -> Option<String> {
         if self.digits.is_empty() {
             return Some("0".into());
         }
-        let zeros = usize::try_from(self.exponent).ok()?;
+        let zeros = usize::try_from(self.exponent)
+            .ok()
+            .filter(|z| *z <= 1 << 16)?;
         let sign = if self.negative { "-" } else { "" };
         Some(format!("{sign}{}{}", self.digits, "0".repeat(zeros)))
     }

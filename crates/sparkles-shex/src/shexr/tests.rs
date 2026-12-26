@@ -376,6 +376,8 @@ fn facet_numbers_round_trip() {
         "+7",
         "1e300",
         "1.5e-3",
+        "1.5e3",
+        "5E0",
     ] {
         for facet in [
             "MININCLUSIVE",

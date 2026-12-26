@@ -16,8 +16,9 @@
 //! declarations in order) defines it and the others include it, so a blank-node label
 //! of a triple expression that nothing includes is not kept.
 //!
-//! Writing gives numeric facet bounds with a whole value as canonical `xsd:integer`s,
-//! as ShExJ's JSON numbers become in RDF. The value is always the exact one.
+//! Writing gives integer and decimal facet bounds with a whole value as canonical
+//! `xsd:integer`s, as ShExJ's JSON numbers become in RDF. The value is always the exact
+//! one, and a double stays an `xsd:double`.
 
 mod turtle;
 
@@ -866,28 +867,17 @@ fn object_literal(l: &Literal) -> ObjectLiteral {
 
 // ------------------------------------------------------------------- writing ------
 
-/// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole value is a
-/// canonical `xsd:integer` (`05.0` is `5`); others keep their lexical form and type.
+/// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole integer or decimal
+/// is a canonical `xsd:integer` (`05.0` is `5`); others keep their lexical form and type. A
+/// double stays one, since a comparison with it rounds the node and one with an integer of
+/// its value does not.
 fn numeric_literal(v: &NumericLiteral) -> Literal {
     let lex = v.lexical();
+    let whole = || ExactDecimal::parse(lex).and_then(|d| d.whole());
     let (whole, dt) = match v {
-        NumericLiteral::Integer(_) => (
-            ExactDecimal::parse(lex).and_then(|d| d.whole()),
-            xsd::INTEGER,
-        ),
-        NumericLiteral::Decimal(_) => (
-            ExactDecimal::parse(lex).and_then(|d| d.whole()),
-            xsd::DECIMAL,
-        ),
-        NumericLiteral::Double(_) => {
-            let whole = lex
-                .parse::<f64>()
-                .ok()
-                // exactly representable whole numbers
-                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
-                .map(|f| (f as i64).to_string());
-            (whole, xsd::DOUBLE)
-        }
+        NumericLiteral::Integer(_) => (whole(), xsd::INTEGER),
+        NumericLiteral::Decimal(_) => (whole(), xsd::DECIMAL),
+        NumericLiteral::Double(_) => (None, xsd::DOUBLE),
     };
     match whole {
         Some(whole) => Literal::new_typed_literal(whole, xsd::INTEGER),

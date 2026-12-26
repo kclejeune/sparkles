@@ -3241,9 +3241,8 @@ fn copies_keep_exact_numeric_bounds() {
                 ("ex:y ex:f 0.1000000000000000000000002", false),
                 ("ex:y ex:f 0.1000000000000000000000001", true),
                 ("ex:z ex:r 1501.0", false),
-                // a double bound compares as doubles; ShExR writes a whole double as an
-                // integer, which compares exactly
-                ("ex:z ex:r 1500.00000000000000000001", format == "shexc"),
+                // a double bound compares as doubles
+                ("ex:z ex:r 1500.00000000000000000001", true),
             ] {
                 let r = upd(s, &format!("INSERT DATA {{ {triple} }}"));
                 assert_eq!(r.is_ok(), conforms, "{format}: {triple}: {r:?}");
