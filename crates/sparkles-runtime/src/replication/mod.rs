@@ -1366,9 +1366,8 @@ impl ReplicationManager {
         })();
         if let Err(error) = result {
             for (name, d, old) in undo.into_iter().rev() {
-                if d.store.set_role_with_transition(old.clone(), None).is_err()
-                    && d.store.role() != old
-                {
+                // This also runs on a store whose writer the failed change poisoned.
+                if d.store.restore_role(old.clone()).is_err() && d.store.role() != old {
                     self.startup_fenced.write().insert(name.to_owned());
                     tracing::error!(
                         dataset = name,

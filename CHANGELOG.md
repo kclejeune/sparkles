@@ -1010,7 +1010,7 @@
 - A role change, promotion or lineage adoption whose `replication.json` write fails
   leaves the replication state unchanged. A later write or restart no longer completes
   it. When the file was replaced but its directory could not be synced, the dataset
-  refuses writes until it is reopened.
+  refuses writes and further role changes until it is reopened.
 - After a back-channel logout that could not be saved, the server accepts the same logout
   token again and saves the logout. Refreshed session groups that could not be saved are
   saved by the next request that asserts them, so a restart no longer restores the old

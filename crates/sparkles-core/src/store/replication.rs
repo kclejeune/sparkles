@@ -1039,10 +1039,26 @@ impl Store {
 
     /// Set the dataset's replication role durably in `replication.json`, optionally recording
     /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`). Fails with
-    /// [`Error::WriterBusy`] while the write transaction waits for application code.
+    /// [`Error::WriterBusy`] while the write transaction waits for application code, and
+    /// with [`Error::Poisoned`] once the writer is poisoned.
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
+        self.change_role(role, transition, false)
+    }
+
+    /// Write `role` again as part of undoing a role change that failed. Unlike
+    /// [`set_role`](Self::set_role) this also runs on a poisoned writer, since a failed
+    /// directory sync can leave the refused role in `replication.json`, where the next open
+    /// would find it. The writer stays poisoned.
+    pub fn restore_role(&self, role: Role) -> Result<()> {
+        self.change_role(role, None, true)
+    }
+
+    fn change_role(&self, role: Role, transition: Option<&str>, undo: bool) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let mut w = self.wait_writer_mutex()?;
+        if w.poisoned && !undo {
+            return Err(Error::Poisoned);
+        }
         let _fence = self.lock_branch_publish_fence()?;
         self.replace_replication_state(&mut w, &mut self.replication.lock(), |file| {
             file.set_role(&role);
@@ -3689,12 +3705,58 @@ mod tests {
                 matches!(store.promote(), Err(Error::Poisoned)),
                 "{name} left the writer usable"
             );
+            let primary = test_primary_ref;
+            let refused: [(&str, Result<()>); 3] = [
+                ("set_role to primary", store.set_role(Role::Primary)),
+                (
+                    "set_role to replica",
+                    store.set_role(Role::Replica { primary: primary() }),
+                ),
+                ("set_primary_ref", store.set_primary_ref(primary())),
+            ];
+            for (change, res) in refused {
+                assert!(
+                    matches!(res, Err(Error::Poisoned)),
+                    "{change} after {name}: {res:?}"
+                );
+            }
+            assert_eq!(store.replication_file(), before, "{name}");
             // the reported failure is what a later write records
             poll_follower(&store);
             drop(store);
             let store = Store::open(tmp.path(), Default::default()).unwrap();
             assert!(store.role().is_replica(), "{name}");
         }
+    }
+
+    /// A rejected configuration reload undoes its role changes, also on a store whose
+    /// writer the failed change poisoned.
+    #[cfg(unix)]
+    #[test]
+    fn restore_role_undoes_a_change_that_poisoned_the_writer() {
+        use crate::fsutil::FAIL_DIR_SYNC;
+
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        std::fs::remove_dir(&blocker).unwrap();
+        let before = store.replication_file();
+        let old = store.role();
+        FAIL_DIR_SYNC.with(|p| p.replace(Some(tmp.path().to_owned())));
+        assert!(store.set_role(Role::Demoted).is_err());
+        FAIL_DIR_SYNC.with(|p| p.replace(None));
+        // the refused role reached the file
+        assert_ne!(read_replication_file(tmp.path()).unwrap().unwrap(), before);
+
+        store.restore_role(old.clone()).unwrap();
+        assert_eq!(read_replication_file(tmp.path()).unwrap().unwrap(), before);
+        assert!(matches!(
+            store.set_role(Role::Demoted),
+            Err(Error::Poisoned)
+        ));
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.role(), old);
+        store.set_role(Role::Demoted).unwrap();
     }
 
     #[test]
