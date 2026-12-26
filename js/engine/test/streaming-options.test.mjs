@@ -135,12 +135,13 @@ test('a failed DESCRIBE callback fails its query and holds none past its control
     run(() => 'SELECT * { ?s ?p ?o }'),
     /CONSTRUCT/,
   );
-  // an abort before a result exists rejects with its reason, and one that ends a pull
-  // of a streamed result with a cancellation
+  // An abort before a result exists rejects with its reason, and one that ends a pull of
+  // a streamed result with a cancellation. A streamed result may exist before or after the
+  // callback runs, so either can end a streaming query.
   const reason = new Error('stop');
   for (const [execution, expected] of [
-    ['eager', reason],
-    ['streaming', CancelledError],
+    ['eager', (error) => error === reason],
+    ['streaming', (error) => error === reason || error instanceof CancelledError],
   ]) {
     const controller = new AbortController();
     await assert.rejects(
