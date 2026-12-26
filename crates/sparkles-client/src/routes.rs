@@ -1283,7 +1283,6 @@ mod tests {
             (&LINK_ENTITIES, "LinkEntitiesResult"),
             (&RECALL, "RecallResult"),
             (&GET_REASONING, "ReasoningStatus"),
-            (&REASON, "Task"),
             (&SET_AUTO_REASONING, "ReasoningStatus"),
             (&CLEAR_AUTO_REASONING, "ReasoningStatus"),
             (&GET_QUERY_REASONING, "QueryReasoningSetting"),
@@ -1343,6 +1342,21 @@ mod tests {
         for op in [&DELETE_SNAPSHOT, &DELETE_BRANCH] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             assert!(operation["responses"]["204"].is_object(), "{}", op.id);
+        }
+    }
+
+    /// The run answers with its task, and its dry run with a report.
+    #[test]
+    fn a_reasoning_run_and_its_preview_have_their_own_status() {
+        let doc = openapi();
+        let operation = &doc["paths"][REASON.path]["post"];
+        for (status, schema) in [("200", "DryRunReport"), ("202", "Task")] {
+            let response = resolve(&doc, &operation["responses"][status]);
+            assert_eq!(
+                response["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{schema}"),
+                "{status}"
+            );
         }
     }
 
