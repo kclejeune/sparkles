@@ -21,13 +21,17 @@ pub const TARQL: &str = "http://tarql.github.io/tarql#";
 /// The variable of the `VALUES` block that each query is parsed with, which marks where
 /// the rows go. The parser puts the block first in the WHERE clause's own group. The
 /// algebra alone does not show that place, since a nested group becomes the same
-/// operators as the group around it.
-const ROWS: &str = "__sparkles_rows";
+/// operators as the group around it. The name is empty, which no variable of a query text
+/// can be, so the marker never meets a variable of the template.
+const ROWS: &str = "";
 
 /// A parsed and checked CONSTRUCT template: one or more queries, each with the [`ROWS`]
 /// block at the start of its WHERE clause.
 pub struct Template {
     queries: Vec<Query>,
+    /// The text of each query and the base it was parsed with, for [`Self::check_columns`].
+    texts: Vec<String>,
+    base: Option<String>,
     prefixes: Vec<(String, String)>,
 }
 
@@ -88,6 +92,8 @@ impl Template {
         }
         Ok(Template {
             queries,
+            texts: parts,
+            base: base.map(str::to_string),
             prefixes: declared_prefixes(text),
         })
     }
@@ -160,6 +166,37 @@ impl Template {
     /// The `PREFIX` declarations of the query text, for Turtle output.
     pub fn prefixes(&self) -> &[(String, String)] {
         &self.prefixes
+    }
+
+    /// Refuse a template that assigns a variable of `columns` where a `VALUES` block that
+    /// binds it may not stand first in the WHERE clause, as with the target of a `BIND`, an
+    /// `UNFOLD` or an assignment inside `LATERAL`. The columns are known only once the
+    /// table is read. The parser decides, so its scope rules hold as for a written block.
+    pub(crate) fn check_columns(&self, columns: &[Variable]) -> Result<()> {
+        for (query, text) in self.queries.iter().zip(&self.texts) {
+            let Query::Construct { pattern, .. } = query else {
+                unreachable!("checked by parse")
+            };
+            let assigned = assigned_variables(pattern);
+            for column in columns.iter().filter(|c| assigned.contains(*c)) {
+                let block = [(column.as_str().to_string(), Vec::new())];
+                // the text parsed with the marker in this place, so only the name can fail
+                if sparkles_core::sparql::parse_query_listed(
+                    text,
+                    self.base.as_deref(),
+                    &[],
+                    &block,
+                )
+                .is_err()
+                {
+                    return Err(Error::invalid(format!(
+                        "the template assigns {column}, which is already the variable of a \
+                         column of the table; assign another variable"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Query `i` with `values` at the start of its WHERE clause.
@@ -407,6 +444,50 @@ fn toward_rows(p: &mut GraphPattern) -> Option<&mut GraphPattern> {
     }
 }
 
+/// The variables that `p` assigns in any place, those of nested patterns included.
+fn assigned_variables(p: &GraphPattern) -> std::collections::HashSet<Variable> {
+    let mut out = std::collections::HashSet::new();
+    let done: std::result::Result<(), std::convert::Infallible> =
+        sparkles_core::sparql::visit_graph_patterns(p, |p| {
+            match p {
+                GraphPattern::Extend { variable, .. } | GraphPattern::Assign { variable, .. } => {
+                    out.insert(variable.clone());
+                }
+                GraphPattern::Unfold {
+                    variable, second, ..
+                } => {
+                    out.insert(variable.clone());
+                    out.extend(second.clone());
+                }
+                GraphPattern::Values { variables, .. } => out.extend(variables.iter().cloned()),
+                GraphPattern::Group { aggregates, .. } => {
+                    out.extend(aggregates.iter().map(|(v, _)| v.clone()));
+                }
+                GraphPattern::Bgp { .. }
+                | GraphPattern::Path { .. }
+                | GraphPattern::Join { .. }
+                | GraphPattern::LeftJoin { .. }
+                | GraphPattern::Lateral { .. }
+                | GraphPattern::Union { .. }
+                | GraphPattern::Minus { .. }
+                | GraphPattern::SemiJoin { .. }
+                | GraphPattern::AntiJoin { .. }
+                | GraphPattern::Filter { .. }
+                | GraphPattern::Graph { .. }
+                | GraphPattern::Service { .. }
+                | GraphPattern::Project { .. }
+                | GraphPattern::Distinct { .. }
+                | GraphPattern::Reduced { .. }
+                | GraphPattern::Slice { .. }
+                | GraphPattern::OrderBy { .. } => {}
+            }
+            Ok(())
+        });
+    match done {
+        Ok(()) => out,
+    }
+}
+
 /// Whether `p` uses SERVICE anywhere, the patterns inside its expressions included.
 fn uses_service(p: &GraphPattern) -> bool {
     sparkles_core::sparql::visit_graph_patterns(p, |p| match p {
@@ -612,6 +693,51 @@ mod walker_tests {
         }
     }
 
+    /// A template is refused for a column exactly when a `VALUES` block of that column,
+    /// written first in the WHERE clause, is refused.
+    #[test]
+    fn columns_are_checked_as_a_written_block() {
+        let columns = [Variable::new_unchecked("id"), Variable::new_unchecked("n")];
+        for (w, refused) in [
+            ("BIND(1 AS ?id)", true),
+            ("?s ?p ?o BIND(1 AS ?x) FILTER(?x > 0) BIND(2 AS ?n)", true),
+            ("UNFOLD(?x AS ?id)", true),
+            ("UNFOLD(?x AS ?y, ?id)", true),
+            ("LATERAL { BIND(1 AS ?id) }", true),
+            ("LATERAL { LET(?id := 1) }", true),
+            ("LATERAL { UNFOLD(?x AS ?y, ?id) }", true),
+            ("LATERAL { VALUES ?id { 1 } }", true),
+            ("LATERAL { SELECT (COUNT(*) AS ?id) { ?s ?p ?o } }", true),
+            ("BIND(?id AS ?x)", false),
+            ("LATERAL { ?id ?p ?o BIND(?o AS ?x) }", false),
+            // LET may assign a variable that is in scope, and these are groups of their own
+            ("LET(?id := 1)", false),
+            ("VALUES ?id { 1 }", false),
+            ("{ BIND(1 AS ?id) }", false),
+            ("OPTIONAL { BIND(1 AS ?id) }", false),
+            ("{ SELECT (1 AS ?id) {} }", false),
+            ("SEMIJOIN { BIND(1 AS ?id) }", false),
+            ("FILTER EXISTS { BIND(1 AS ?id) }", false),
+        ] {
+            let t = Template::parse(&format!("CONSTRUCT {{ ?s ?p ?id }} WHERE {{ {w} }}"), None)
+                .unwrap_or_else(|e| panic!("{w}: {e}"));
+            let written =
+                format!("CONSTRUCT {{ ?s ?p ?id }} WHERE {{ VALUES (?id ?n) {{ (1 2) }} {w} }}");
+            let written = sparkles_core::sparql::parse_query(&written, None, &[]);
+            assert_eq!(written.is_err(), refused, "{w}");
+            assert_eq!(t.check_columns(&columns).is_err(), refused, "{w}");
+            assert!(t.check_columns(&[Variable::new_unchecked("other")]).is_ok());
+        }
+        // each query of a file is checked, and the message names the column
+        let t = Template::parse(
+            "CONSTRUCT { ?s ?p ?id } WHERE {} CONSTRUCT { ?s ?p ?n } WHERE { BIND(1 AS ?n) }",
+            None,
+        )
+        .unwrap();
+        let e = t.check_columns(&columns).unwrap_err().to_string();
+        assert!(e.contains("?n"), "{e}");
+    }
+
     /// Triples on both sides of a FILTER stay one basic graph pattern, which their blank
     /// nodes are scoped to.
     #[test]
@@ -640,7 +766,7 @@ mod walker_tests {
         })
         .unwrap();
         assert_eq!(sizes, [3]);
-        assert!(!format!("{q:?}").contains(ROWS));
+        assert!(!format!("{q:?}").contains(&format!("name: {ROWS:?}")));
     }
 }
 

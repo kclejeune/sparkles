@@ -375,7 +375,9 @@ The query is refused before any row is read if it is not a CONSTRUCT, if it has 
 `FROM` or `FROM NAMED` clause, `ORDER BY`, `LIMIT`, `OFFSET`, `GROUP BY` or an aggregate
 at its top level, or if it uses `SERVICE` anywhere, `EXISTS` patterns included. Each of
 those would either reach outside the import or depend on more than one row, and rows are
-processed in batches (§5.2).
+processed in batches (§5.2). A template that assigns the variable of a column with `BIND`,
+`UNFOLD` or inside `LATERAL` is refused once the header is read, as SPARQL refuses it after
+a `VALUES` block that binds the variable.
 Tarql's extension functions, such as `tarql:expandPrefix` and `apf:strSplit`, are not
 provided. SPARQL's string functions, `IRI`, `ENCODE_FOR_URI` and the XSD casts cover the
 usual mappings.

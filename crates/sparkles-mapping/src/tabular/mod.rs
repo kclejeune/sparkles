@@ -1288,6 +1288,12 @@ pub fn convert(
         .map(|c| Variable::new_unchecked(c.var.clone()))
         .chain(std::iter::once(Variable::new_unchecked("ROWNUM")))
         .collect();
+    if let Some(t) = &template {
+        t.check_columns(&vars).map_err(|e| match e {
+            Error::Invalid(m) => fail(m),
+            e => e,
+        })?;
+    }
     let mut batch: Vec<Vec<Option<GroundTerm>>> = Vec::new();
     let mut batch_start = 1u64;
     let mut cells: Vec<Cell> = Vec::with_capacity(width);

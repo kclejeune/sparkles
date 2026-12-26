@@ -333,6 +333,53 @@ fn template_elements_see_the_row() {
     assert!(run("id\n1\n", &template(&q, None)).unwrap().is_empty());
 }
 
+/// The marker of the rows' place is no name that a template can use.
+#[test]
+fn a_template_may_use_any_variable_name() {
+    let q = "CONSTRUCT { <http://e/s> <http://e/p> ?__sparkles_rows, ?id } WHERE { BIND(1 AS ?__sparkles_rows) }";
+    assert_eq!(
+        run("id\nx\n", &template(q, None)).unwrap(),
+        [
+            format!("<http://e/s> <http://e/p> \"1\"^^<{XSD}integer>"),
+            "<http://e/s> <http://e/p> \"x\"".to_string(),
+        ]
+    );
+    // nor does a column of that name meet it
+    let q = "CONSTRUCT { <http://e/s> <http://e/p> ?__sparkles_rows } WHERE { BIND(1 AS ?x) }";
+    assert_eq!(
+        run("__sparkles_rows\nx\n", &template(q, None)).unwrap(),
+        ["<http://e/s> <http://e/p> \"x\""]
+    );
+}
+
+/// The columns are in scope from the start of the WHERE clause, so a template cannot bind
+/// one again, whether or not the table has rows.
+#[test]
+fn a_template_cannot_assign_a_column() {
+    for w in [
+        "BIND(1 AS ?id)",
+        "BIND(1 AS ?ROWNUM)",
+        "UNFOLD(?x AS ?y, ?id)",
+        "LATERAL { BIND(1 AS ?id) }",
+    ] {
+        let o = template(
+            &format!("CONSTRUCT {{ <http://e/s> <http://e/p> ?id }} WHERE {{ {w} }}"),
+            None,
+        );
+        for csv in ["id\n", "id\n1\n"] {
+            let e = run(csv, &o).unwrap_err().to_string();
+            assert!(
+                e.contains("people.csv") && e.contains("column of the table"),
+                "{w}: {e}"
+            );
+        }
+        // another table may leave the name free
+        if w.contains("?id)") {
+            run("other\n1\n", &o).unwrap();
+        }
+    }
+}
+
 /// Blank nodes of a template are new per row, also across batches.
 #[test]
 fn template_blank_nodes_per_row() {
