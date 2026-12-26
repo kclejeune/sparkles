@@ -42,7 +42,14 @@ fn queries_translations_and_errors() {
     assert!(sparql.contains("http://example.org/Person"), "{sparql}");
     let o = sparkles(dir, &["query", "--loc", "db", "--results", "csv", &sparql]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    assert_eq!(out(&o).lines().count(), 3, "{}", out(&o));
+    // `sparkles query` ends the answer with an empty line
+    let answer = out(&o).replace('\r', "");
+    let mut lines: Vec<&str> = answer.strip_suffix("\n\n").unwrap().lines().collect();
+    lines[1..].sort_unstable();
+    assert_eq!(
+        lines,
+        ["id", "http://example.org/a", "http://example.org/b"]
+    );
 
     let o = run(&["EXPLAIN MATCH (p:Person) RETURN p"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));

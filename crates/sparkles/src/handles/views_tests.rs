@@ -770,10 +770,15 @@ fn graph_views_write_each_branch_separately() {
     assert!(other.views().get("pairs").is_none());
     written(&other, 1);
 
-    main.update("INSERT DATA { <urn:a> <urn:p> <urn:4> }")
+    // another subject than the branch changed, so that the merge has no conflict
+    main.update("INSERT DATA { <urn:b> <urn:p> <urn:4> }")
         .unwrap();
     assert_eq!(written(&main, 2), ["<urn:1>", "<urn:4>"]);
-    main.merge("dev", "main", &Default::default()).unwrap();
+    let merged = main.merge("dev", "main", &Default::default()).unwrap();
+    assert!(
+        matches!(merged, crate::branch::MergeOutcome::Merged(_)),
+        "{merged:?}"
+    );
     assert_eq!(written(&main, 3), ["<urn:1>", "<urn:2>", "<urn:4>"]);
 
     main.views().delete_with("pairs", true).unwrap();

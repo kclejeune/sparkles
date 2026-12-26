@@ -864,8 +864,8 @@ fn flow_network_pre_admits_memory_budget() {
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
 
-    // Tight remaining memory budget: reserve most of the 64 KiB budget so less than 1 KiB
-    // remains, smaller than FlowNet's ~2.5 KiB buffer requirement.
+    // Tight remaining memory budget: reserve what the root leaves of the 64 KiB budget but
+    // 1 KiB, smaller than FlowNet's ~2.5 KiB buffer requirement.
     let limit = 64 * 1024;
     let tight_opts = crate::ValidateOptions {
         selector_query: Some(QueryOptions {
@@ -875,7 +875,8 @@ fn flow_network_pre_admits_memory_budget() {
         ..Default::default()
     };
     let tight_root = crate::shapemap::output_root(&snap, &tight_opts, None).unwrap();
-    let _held = tight_root.budget().reserve(54 * 1024).unwrap();
+    let free = limit - tight_root.budget().live_bytes();
+    let _held = tight_root.budget().reserve(free - 1024).unwrap();
     let mut budget = Budget::new(Some(100));
     let err = matches_with_memory(
         &s,
@@ -904,6 +905,7 @@ fn flow_network_pre_admits_memory_budget() {
         ..Default::default()
     };
     let ample_root = crate::shapemap::output_root(&snap, &ample_opts, None).unwrap();
+    let before = ample_root.budget().live_bytes();
     let mut budget = Budget::new(Some(100));
     let got = matches_with_memory(
         &s,
@@ -916,7 +918,8 @@ fn flow_network_pre_admits_memory_budget() {
     .unwrap();
     assert_eq!(got, Tri::False);
     // Reservation must have been released once the flow solver returned.
-    let probe = ample_root.budget().reserve(54 * 1024);
+    assert_eq!(ample_root.budget().live_bytes(), before);
+    let probe = ample_root.budget().reserve(free - 1024);
     assert!(probe.is_ok(), "flow network leaked memory reservation");
 }
 

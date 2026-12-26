@@ -247,7 +247,10 @@ fn item62_audit_mcp_http_branch_operations_retain_the_actual_caller() {
                 mcp: Some(vec!["--mcp-allow-update"]),
                 ..Default::default()
             });
-            for (id, tool) in [(62, "create_branch"), (63, "delete_branch")] {
+            for (id, tool, request) in [
+                (62, "create_branch", "audit-mcp-create"),
+                (63, "delete_branch", "audit-mcp-delete"),
+            ] {
                 let body = serde_json::json!({
                     "jsonrpc": "2.0", "id": id, "method": "tools/call",
                     "params": {
@@ -271,6 +274,7 @@ fn item62_audit_mcp_http_branch_operations_retain_the_actual_caller() {
                         ("mcp-protocol-version", "2026-07-28"),
                         ("mcp-method", "tools/call"),
                         ("mcp-name", tool),
+                        ("x-request-id", request),
                     ],
                     &body,
                 )
@@ -295,7 +299,12 @@ fn item62_audit_mcp_http_branch_operations_retain_the_actual_caller() {
     );
     assert_eq!(events[0]["fields"]["event"], "branch_created");
     assert_eq!(events[1]["fields"]["event"], "branch_deleted");
-    for (id, event) in [("62", &events[0]), ("63", &events[1])] {
+    // Over HTTP a call is found by the id of its request, as the server's log lines are,
+    // and not by the JSON-RPC id, which clients choose alike.
+    for (id, event) in [
+        ("audit-mcp-create", &events[0]),
+        ("audit-mcp-delete", &events[1]),
+    ] {
         assert_eq!(event["fields"]["principal"], "user:alice");
         assert_eq!(event["fields"]["dataset"], "wiki");
         assert_eq!(event["fields"]["branch"], "audit-mcp");
