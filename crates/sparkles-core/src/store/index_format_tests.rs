@@ -208,6 +208,22 @@ fn an_emptied_partitioned_dataset_keeps_its_vocabulary_codec() {
         // a generation written before the member existed
         let legacy = parse(&wire).unwrap().directory.unwrap();
         assert_eq!(legacy.vocab_codec(), VocabCodec::Front);
+        // a member that is present names a codec
+        for name in [VocabCodec::Front, VocabCodec::Fsst] {
+            wire["empty_vocab_codec"] = name.name().into();
+            let named = parse(&wire).unwrap().directory.unwrap();
+            assert_eq!(named.vocab_codec(), name);
+        }
+        let malformed = [
+            serde_json::json!(null),
+            serde_json::json!({"fsst": null}),
+            serde_json::json!("zstd"),
+        ];
+        for value in &malformed {
+            wire["empty_vocab_codec"] = value.clone();
+            let refused = parse(&wire);
+            assert!(matches!(refused, Err(Error::Corrupt(_))), "{value}");
+        }
 
         // a second empty build, then one with terms
         s.compact_with(&full).unwrap();
@@ -219,8 +235,13 @@ fn an_emptied_partitioned_dataset_keeps_its_vocabulary_codec() {
         assert_eq!(generation.vocab.is_fsst(), codec == VocabCodec::Fsst);
         let mut wire = serde_json::to_value(&generation.meta).unwrap();
         assert!(wire.get("empty_vocab_codec").is_none());
-        wire["empty_vocab_codec"] = "fsst".into();
-        assert!(matches!(parse(&wire), Err(Error::Corrupt(_))));
+        // with partitions, no value is accepted, whether it names a codec or not
+        let named = ["front", "fsst"].map(serde_json::Value::from);
+        for value in named.iter().chain(&malformed) {
+            wire["empty_vocab_codec"] = value.clone();
+            let refused = parse(&wire);
+            assert!(matches!(refused, Err(Error::Corrupt(_))), "{value}");
+        }
         let expected = dump(&s);
         drop((generation, s));
         sound(dir.path(), &expected);

@@ -191,6 +191,12 @@ pub(crate) fn uuid<'de, D: de::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error
 fn present<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<File>, D::Error> {
     File::deserialize(d).map(Some)
 }
+/// A member that is present must name a codec. An `Option` would read `null` as an absent
+/// member, and the derived enum also reads the map `{"fsst":null}`.
+fn codec_name<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<VocabCodec>, D::Error> {
+    let name = String::deserialize(d)?;
+    name.parse().map(Some).map_err(de::Error::custom)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Partition {
@@ -289,7 +295,11 @@ pub struct Directory {
     /// the default. It keeps the codec of an emptied dataset for its next build. The
     /// `fsst-vocab` feature cannot say so, since it promises an FSST-coded partition.
     /// Readers that do not know the member ignore it and take the default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "codec_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) empty_vocab_codec: Option<VocabCodec>,
     pub permutations: Permutations,
     pub stats: File,
