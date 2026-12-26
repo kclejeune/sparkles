@@ -12556,9 +12556,20 @@ from it. The changes between the two states are maintained in a private overlay 
 shares the index of `from`, so the rules run over the change instead of over both states.
 The result equals the difference of two full closures. A program that generates blank
 nodes, reads the clock or uses `noValue`, a materialization whose inferred graph was
-edited, and a caller whose grants hide graphs of `from` use two full closures. When only
-`to` is restricted, or the two states have different input graphs, the stored closure
-serves `from` and the closure of `to` is computed in full.
+edited, a materialization that read other graphs than a new run over `from` would read,
+and a caller whose grants hide graphs of `from` use two full closures. When only `to` is
+restricted, or the two states have different input graphs, the stored closure serves
+`from` and the closure of `to` is computed in full.
+
+These conditions do not apply when both states have a fresh materialization of the
+program, as two branch heads can. The comparison then reads both closures as they are
+stored. Blank nodes that each run generated count as different terms, clock values are
+those of each run, later edits of an inferred graph are part of its closure, and each
+closure follows the graphs that its own run read.
+
+The `warnings` of the result include those that the closures reported. A stored `from`
+that is compared with a derived `to` contributes the warnings that its materialization
+recorded. Two stored closures contribute none.
 
 Both sides use one program. Omit the program to use the dataset's recorded profile,
 rules, extras and inputs. With no recorded program an explicit program is required.

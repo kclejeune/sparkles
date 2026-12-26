@@ -603,3 +603,49 @@ fn a_comparison_returns_its_shared_memory_credit() {
     drop(sibling);
     assert_eq!(pool.granted(), baseline);
 }
+
+#[test]
+fn a_materialization_that_read_other_graphs_than_a_new_run_is_not_reused() {
+    use crate::access::{GraphAccess, GraphRule, Graphs};
+    let (_dir, all) = datasets();
+    let mut inputs = Inputs::default();
+    inputs
+        .location_mapping
+        .names
+        .insert("urn:t:x".into(), "urn:t:y".into());
+    for dataset in &all {
+        // The import names :x, which does not exist, so the run reads its location :y.
+        update(
+            dataset,
+            "INSERT DATA { :o a owl:Ontology ; owl:imports :x . :i a :A .
+                GRAPH :y { :A rdfs:subClassOf :B } }",
+        );
+        materialize_inputs(dataset, &Profile::RdfsSimple, inputs.clone());
+        let (diff, path) = preview_checked(dataset, "INSERT DATA { :j a :A }");
+        assert_eq!((path, diff.added), (Path::Incremental, 1));
+
+        // A new run reads :x. The record watches :y alone and stays fresh.
+        update(
+            dataset,
+            "INSERT DATA { GRAPH :x { :A rdfs:subClassOf :C . :C rdfs:subClassOf :D } }",
+        );
+        assert_eq!(
+            dataset.reasoning().status().unwrap().freshness.stale,
+            Some(false)
+        );
+        let (diff, path) = preview_checked(dataset, "INSERT DATA { :j a :A }");
+        assert_eq!((path, diff.added), (Path::Reference, 2));
+
+        // Beside a restricted second state, the first would otherwise be the
+        // stored closure.
+        let preview = candidate(dataset, "INSERT DATA { :j a :A }");
+        let states = preview.states.as_ref().unwrap();
+        let mut request = everything();
+        request.to_access = Some(Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(["urn:t:x"], &[])),
+            Graphs::none(),
+        )));
+        let (_, path) = checked(dataset, (&states.before, &states.after), &request);
+        assert_eq!(path, Path::Reference);
+    }
+}

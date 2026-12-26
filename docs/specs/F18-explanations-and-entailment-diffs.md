@@ -808,7 +808,10 @@ The comparison selects one of three paths.
   restricted reader, or the generalized facts are gone. The first closure is read from
   the store when its datatype summary is available, and the second is computed in full.
 - **Two closures.** The first state has no fresh materialization of the program, its
-  reader is restricted, or its inferred graph was written after the run. Programs with
+  reader is restricted, its inferred graph was written after the run, or a new run would
+  read other graphs than the recorded one. The last case arises when an import was read
+  from its mapped location and the graph that the import names is created later, because
+  the record does not watch that graph. Programs with
   `noValue`, `now`, `makeTemp`, `makeSkolem`, blank nodes in rule heads or head actions
   also take this path, because their stored facts can differ from those of a new run.
 
@@ -817,7 +820,16 @@ dataset keeps generalized facts only with its kept closure. A run that is large 
 rebuild the index keeps none, so comparisons derive both closures until the next run.
 
 A fresh materialization of the second state alone does not shorten a comparison. The
-closures of two states that are both materialized are read from the store, as before.
+closures of two states that are both materialized are read from the store, as before,
+without the conditions above. [API.md](../API.md#entailment-diffs) states what such a
+comparison can report.
+
+The overlay charges every change when it is made, deletions and inferred facts included,
+with the delta nodes that the change copies from the shared state. It reads index blocks
+through the cache of the first state and adds none to it, so a cold block is decoded for
+each scan that needs it. Saved generalized facts are replayed under the memory limit of
+the run, which counts the growth of the table that applies the log, and the replay and
+the rebuild of the closure from them can be cancelled.
 
 Two states with one base index are compared by their deltas. States on either side of a
 compaction, and persistent branches with their own index, have different term ids, so
@@ -862,7 +874,8 @@ an integer, or a blank node were read back under other term ids, so an increment
 without the kept closure could miss their joins and deletions. `maintain::previous` now
 decodes those keys, and `maintain_tests.rs` covers each kind of term. `store/overlay_tests.rs` checks that a candidate equals the committed state, that
 another writer can commit before the candidate is built, and that the work recorded under
-the lock is equal for stores of 100 and 5,000 quads.
+the lock is equal for stores of 100 and 5,000 quads. It also covers the charge of
+deletions, the source cache and cancellation without delta terms.
 
 ### U10 Phase 3, 2026-10-24
 

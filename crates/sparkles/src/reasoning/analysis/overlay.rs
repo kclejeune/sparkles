@@ -12,6 +12,7 @@ use sparkles_reasoner::GraphRef;
 use sparkles_reasoner::diagnostics::{
     DiagnoseOptions, DiagnosticControls, DiagnosticsReport, LiteralTypings, MAX_LIMIT,
 };
+use std::collections::BTreeSet;
 
 /// The materialization that a state holds exactly as a run over the state would derive
 /// it, by the commit that wrote it.
@@ -25,7 +26,8 @@ pub(crate) struct Reusable {
 /// Whether the caller proved `record` fresh for `snapshot` and its stored inferences also
 /// equal a new run of `program`. A program that creates blank nodes or reads the clock
 /// gives other terms in each run, and a write to the inferred graph itself leaves a
-/// record fresh.
+/// record fresh. So does a graph that only a new run would read, such as the graph that an
+/// import names once the run took the import from its mapped location.
 pub(crate) fn reusable(
     dataset: &Dataset,
     snapshot: &Arc<Snapshot>,
@@ -60,7 +62,39 @@ pub(crate) fn reusable(
         vec![INFERRED_GRAPH.to_string()],
         &|| control.check(),
     )?;
-    Ok((written == Some(false)).then(|| Reusable {
+    if written != Some(false) {
+        return Ok(None);
+    }
+    let (resolved, _) = input_graphs_controlled(
+        snapshot,
+        program,
+        options,
+        control,
+        control.available(options, 0)?.map(|bytes| bytes / 8),
+        dataset.pool().map(|pool| pool.work_parent()),
+    )?;
+    let read: Vec<_> = match &record.input_graphs {
+        None => vec![crate::id::Id::DEFAULT_GRAPH],
+        Some(names) => names
+            .iter()
+            .filter_map(|name| match name.as_str() {
+                "default" => Some(crate::id::Id::DEFAULT_GRAPH),
+                iri => snapshot.lookup_iri(iri),
+            })
+            .collect(),
+    };
+    // A graph without quads gives neither run anything.
+    let held = |graphs: Vec<crate::id::Id>| -> Result<BTreeSet<crate::id::Id>> {
+        let mut held = BTreeSet::new();
+        for graph in graphs {
+            control.check()?;
+            if snapshot.count(crate::index::Perm::Gspo, &[graph.0])? > 0 {
+                held.insert(graph);
+            }
+        }
+        Ok(held)
+    };
+    Ok((held(resolved)? == held(read)?).then(|| Reusable {
         commit,
         warnings: record.warnings.clone(),
     }))
@@ -85,8 +119,8 @@ type Graphs = (Vec<crate::id::Id>, Vec<GraphRef>, usize);
 
 /// The two states of a comparison, holding only the inferred facts that one closure has
 /// and the other lacks. `None` when the change cannot be maintained: the generalized
-/// facts of the materialization are gone, the states read different graphs, or the
-/// inferred graph is itself an input.
+/// facts of the materialization are gone, the states read no or different graphs, or
+/// the inferred graph is itself an input.
 pub(crate) fn change(req: Change<'_>) -> Result<Option<(State, State)>> {
     let Change {
         dataset,
@@ -112,14 +146,11 @@ pub(crate) fn change(req: Change<'_>) -> Result<Option<(State, State)>> {
         names.dedup();
         Ok((ids, names, id_bytes + name_bytes))
     };
-    let (from_ids, mut names, from_bytes) = graphs(from)?;
+    let (from_ids, names, from_bytes) = graphs(from)?;
     let (to_ids, to_names, to_bytes) = graphs(to)?;
     let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
-    if names != to_names || names.contains(&inferred) {
+    if names.is_empty() || names != to_names || names.contains(&inferred) {
         return Ok(None);
-    }
-    if names.is_empty() {
-        names.push(GraphRef::Default);
     }
     let mut bytes = 0;
     let mut memory = Memory::new(None, parent.clone());
