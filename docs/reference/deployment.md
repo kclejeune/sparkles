@@ -71,12 +71,12 @@ untrusted callers.
 | `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `32`, off, none | Outbound `SERVICE`/`LOAD` policy (`--outbound-allow-private` allows private IPs; aggregate `128` MiB). |
 
 The `http` memory report tracks queued requests, decoder output, body buffers and encoded
-responses separately, each capped at one sixteenth of available memory (`16 MiB` to
+responses separately, each capped at one sixteenth of available memory (`4 MiB` to
 `256 MiB`). Full queues read remaining frames directly, disconnected parsers keep decoded
 reservations, and uploads spill under disk quotas. Single buffers over the cap return
 `413`; pre-response contention returns `503`. After first bytes, serializers wait up to
 the idle timeout and release execution slots while keeping encoded frames and connection
-permits. The input of Bolt connections has another such allowance.
+permits. The input of Bolt connections has an allowance of its own with the same bounds.
 
 Flags for `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`, `--otel`,
 `--load-dir`, `--git-sync-root`, `--backup-config`, `--segment-tier-config`, `--mcp`,

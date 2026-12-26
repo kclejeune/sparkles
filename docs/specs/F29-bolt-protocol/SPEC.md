@@ -976,10 +976,18 @@ are part of `sparkles-cypher` and also work over HTTP and in the CLI.
 
 Item 1791 holds what §12 asks for and nobody has run. These are the .NET driver, `cypher-shell`
 and Neo4j Browser, the bookmark wait of B8 on a replica, and the comparison of 500,000 exported
-rows over Bolt and Cypher JSON with its memory. The driver suite also lacks two rows of B5, which
-only raw clients test. These are the conversion of a date-time in a named zone such as
-`Europe/Berlin`, and a stored integer beyond 64 bits with its notification `value-as-string`. No measurement supports a claim about the speed of
+rows over Bolt and Cypher JSON with its memory. No measurement supports a claim about the speed of
 the bridge.
+
+The driver suite covers only part of the matrix of B5, and these cases remain.
+
+* No driver tests a date-time in a named zone such as `Europe/Berlin`, a duration of one month, one
+  day and -3,600 seconds, a stored `xsd:decimal`, or a stored integer beyond 64 bits with its
+  notification `value-as-string`. Raw clients test these four.
+* Only Python tests a duration of 90,000 seconds.
+* Go does not test the round trips of a local time and of a time with an offset.
+* The invalid offsets differ between the drivers. Go and JavaScript test only +14:01, Python and
+  Java also test -18:00, and none tests +01:00:30 or records a raw message in its place.
 
 ### What the implementation settled
 
