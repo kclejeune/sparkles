@@ -484,12 +484,20 @@ pub fn preview(
     let store: &Store = &state.store;
     let (threads, workers) = super::reason_workers(req.threads);
     let progress = ctl.progress.clone();
+    // The reasoner stops only for a flag, so a deadline sets one, in every wait and phase
+    // of the run and without cancelling the caller's.
+    let relay = ctl
+        .deadline
+        .map(|_| super::analysis::AnalysisControl::for_run(ctl));
+    let cancel = relay
+        .as_ref()
+        .map_or_else(|| ctl.cancel.flag(), |relay| relay.cancel.clone());
     let opts = sparkles_reasoner::ReasonOptions {
         dry_run: true,
         preview: dry.clone(),
         storage: req.storage,
         progress: Some(Arc::new(move |f, msg: &str| progress.report(f, msg))),
-        cancel: Some(ctl.cancel.flag()),
+        cancel: Some(cancel),
         inputs: req.inputs.clone(),
         threads,
         max_memory: req.max_memory,
@@ -527,12 +535,14 @@ pub fn preview(
                 },
             )?
             .preview(dry),
-        Err(_) if ctl.cancel.is_cancelled() => Err(Error::Cancelled),
-        // the limit is the request's, so passing it is no malformed request
-        Err(e) => match e.downcast_ref::<sparkles_reasoner::MemoryLimitExceeded>() {
-            Some(limit) => Err(super::analysis::budget(limit.to_string())),
-            None => crate::preview::catch::<()>(Err(run_error(e))),
-        },
+        Err(e) => {
+            ctl.check()?;
+            // the limit is the request's, so passing it is no malformed request
+            match e.downcast_ref::<sparkles_reasoner::MemoryLimitExceeded>() {
+                Some(limit) => Err(super::analysis::budget(limit.to_string())),
+                None => crate::preview::catch::<()>(Err(run_error(e))),
+            }
+        }
     }
 }
 
@@ -1184,6 +1194,16 @@ mod tests {
 
     #[test]
     fn a_cancelled_preview_leaves_the_queue_of_a_held_writer() {
+        stop_previews_behind_a_held_writer(None);
+    }
+
+    #[test]
+    fn a_preview_past_its_deadline_leaves_the_queue_of_a_held_writer() {
+        stop_previews_behind_a_held_writer(Some(Duration::from_millis(500)));
+    }
+
+    /// Stop previews that wait for the writer, by their deadline alone or by cancelling.
+    fn stop_previews_behind_a_held_writer(timeout: Option<Duration>) {
         let ds = Dataset::memory();
         ds.update(
             "INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . \
@@ -1202,7 +1222,10 @@ mod tests {
             let head = ds.snapshot().commit;
             let mut writer = Some(ds.store().write());
             std::thread::scope(|scope| {
-                let ctl = Control::none();
+                let ctl = Control {
+                    deadline: timeout.map(|limit| std::time::Instant::now() + limit),
+                    ..Control::none()
+                };
                 let preview = {
                     let ctl = ctl.clone();
                     let (ds, req) = (&ds, &req);
@@ -1213,20 +1236,25 @@ mod tests {
                     assert!(std::time::Instant::now() < end, "the preview never waited");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                ctl.cancel.cancel();
+                if timeout.is_none() {
+                    ctl.cancel.cancel();
+                }
                 while !preview.is_finished() {
                     if std::time::Instant::now() >= end {
                         // the scope joins the preview, which ends once the lock is free
                         drop(writer.take());
-                        panic!("the cancelled preview still waits for the writer");
+                        panic!("the stopped preview still waits for the writer");
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let result = preview.join().unwrap();
-                assert!(
-                    matches!(result, Err(Error::Cancelled)),
-                    "{step}: {result:?}"
-                );
+                let stopped = match timeout {
+                    None => matches!(result, Err(Error::Cancelled)),
+                    Some(_) => matches!(result, Err(Error::Timeout)),
+                };
+                assert!(stopped, "{step}: {result:?}");
+                // the caller's own flag is left alone
+                assert_eq!(ctl.cancel.is_cancelled(), timeout.is_none());
             });
             drop(writer);
             assert_eq!(ds.snapshot().commit, head);

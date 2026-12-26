@@ -87,8 +87,27 @@ impl AnalysisControl {
     pub fn new(options: &AnalysisOptions) -> Result<Self> {
         let deadline =
             Instant::now().checked_add(options.timeout.unwrap_or(Duration::from_secs(30)));
+        let control = Self::relay(
+            deadline,
+            options.cancel.clone(),
+            options.max_memory.map(|bytes| bytes / 8),
+        );
+        control.check()?;
+        Ok(control)
+    }
+
+    /// The control of a run that observes only a cancellation flag: its flag is set once
+    /// the caller's is, or the deadline has passed.
+    pub(super) fn for_run(ctl: &crate::task::Control) -> Self {
+        Self::relay(ctl.deadline, Some(ctl.cancel.flag()), None)
+    }
+
+    fn relay(
+        deadline: Option<Instant>,
+        caller: Option<Arc<AtomicBool>>,
+        witness_memory: Option<usize>,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
-        let caller = options.cancel.clone();
         let mut control = Self {
             deadline,
             cancel,
@@ -96,9 +115,8 @@ impl AnalysisControl {
             stop: None,
             monitor: None,
             witnesses: Default::default(),
-            witness_memory: options.max_memory.map(|bytes| bytes / 8),
+            witness_memory,
         };
-        control.check()?;
         let (send, receive) = mpsc::channel();
         let (stop_flag, caller) = (control.cancel.clone(), control.caller.clone());
         let monitor = std::thread::spawn(move || {
@@ -120,7 +138,7 @@ impl AnalysisControl {
         });
         control.stop = Some(send);
         control.monitor = Some(monitor);
-        Ok(control)
+        control
     }
 
     pub fn check(&self) -> Result<()> {
