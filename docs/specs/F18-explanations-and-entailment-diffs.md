@@ -825,7 +825,9 @@ without the conditions above. [API.md](../API.md#entailment-diffs) states what s
 comparison can report.
 
 The overlay charges every change when it is made, deletions and inferred facts included,
-with the delta nodes that the change copies from the shared state. It reads index blocks
+with the delta nodes that the change copies from the shared state. A new term is charged
+with the reallocation of the vocabulary that it causes, and the rows of a comparison
+between generations are charged beside the changes already applied. It reads index blocks
 through the cache of the first state and adds none to it, so a cold block is decoded for
 each scan that needs it. Saved generalized facts are replayed under the memory limit of
 the run, which counts the growth of the table that applies the log, and the replay and
@@ -847,7 +849,8 @@ work under the lock follows the transaction. The work after it copies the index 
 delta dictionary, which in an in-memory store holds every term. A retained candidate
 keeps the base generation of its predecessor open until the preview is dropped, so a
 compaction in that time holds two generations in memory or on disk. `state_max_memory`
-bounds the memory that the candidate adds and excludes the shared index.
+bounds the memory that the candidate adds, with the delta nodes that its changes
+allocated, and excludes the shared index.
 
 The following medians come from test builds on one 20-core development host, with two
 arms in one process, and show scaling rather than release speed. The change deletes 100
@@ -875,7 +878,8 @@ without the kept closure could miss their joins and deletions. `maintain::previo
 decodes those keys, and `maintain_tests.rs` covers each kind of term. `store/overlay_tests.rs` checks that a candidate equals the committed state, that
 another writer can commit before the candidate is built, and that the work recorded under
 the lock is equal for stores of 100 and 5,000 quads. It also covers the charge of
-deletions, the source cache and cancellation without delta terms.
+deletions, new terms and compared rows, the source cache and cancellation without delta
+terms.
 
 ### U10 Phase 3, 2026-10-24
 

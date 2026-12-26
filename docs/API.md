@@ -12564,8 +12564,12 @@ restricted, or the two states have different input graphs, the stored closure se
 These conditions do not apply when both states have a fresh materialization of the
 program, as two branch heads can. The comparison then reads both closures as they are
 stored. Blank nodes that each run generated count as different terms, clock values are
-those of each run, later edits of an inferred graph are part of its closure, and each
-closure follows the graphs that its own run read.
+those of each run, and later edits of an inferred graph are part of its closure. The
+inferred facts are those that each run derived from the graphs it read. The assertions
+and the `newFindings` checks of a state read the graphs that the program's inputs resolve
+to when the comparison runs. The two sets differ when an import was read from its mapped
+location and the graph that it names was created after the run. The consequences of the
+new graph are then missing until the state is materialized again.
 
 The `warnings` of the result include those that the closures reported. A stored `from`
 that is compared with a derived `to` contributes the warnings that its materialization

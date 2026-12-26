@@ -649,3 +649,48 @@ fn a_materialization_that_read_other_graphs_than_a_new_run_is_not_reused() {
         assert_eq!(path, Path::Reference);
     }
 }
+
+#[test]
+fn two_stored_closures_keep_the_inferences_of_their_runs_over_current_inputs() {
+    let dataset = Dataset::memory();
+    let mut inputs = Inputs::default();
+    inputs
+        .location_mapping
+        .names
+        .insert("urn:t:x".into(), "urn:t:y".into());
+    update(
+        &dataset,
+        "INSERT DATA { :o a owl:Ontology ; owl:imports :x . :i a :A .
+            GRAPH :y { :A rdfs:subClassOf :B } }",
+    );
+    materialize_inputs(&dataset, &Profile::RdfsSimple, inputs.clone());
+    dataset.create_branch("work", &Default::default()).unwrap();
+    let work = dataset.branch("work").unwrap();
+    materialize_inputs(&work, &Profile::RdfsSimple, inputs);
+    // The import of the second branch now names a graph that its run did not read.
+    update(
+        &work,
+        "INSERT DATA { GRAPH :x { :A rdfs:subClassOf :C . :C rdfs:subClassOf :D } }",
+    );
+    for side in [&dataset, &work] {
+        assert_eq!(
+            side.reasoning().status().unwrap().freshness.stale,
+            Some(false)
+        );
+    }
+    let mut request = everything();
+    (request.from, request.to) = ("main".into(), "work".into());
+    take_observed();
+    REUSED.with(|count| count.set(0));
+    let stored = diff(&dataset, &request).unwrap();
+    assert!(take_observed().is_empty());
+    assert_eq!(REUSED.with(|count| count.get()), 0);
+    // Both inferred graphs are read as they are, and the axioms of :x are assertions of
+    // the second state, so neither side has a consequence that the other lacks.
+    assert_eq!((stored.added, stored.removed), (0, 0));
+
+    // A comparison that derives both states follows the import to :x.
+    let states = (dataset.store().snapshot(), work.store().snapshot());
+    let derived = reference(&dataset, (&states.0, &states.1), &request);
+    assert!(derived.added > 0 && derived.removed > 0, "{derived:?}");
+}
