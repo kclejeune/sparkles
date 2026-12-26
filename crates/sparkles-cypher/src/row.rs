@@ -13,6 +13,7 @@ use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use sparkles_core::sparql::cypher::list_literal;
+use sparkles_core::sparql::depth::with_headroom;
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
@@ -304,10 +305,11 @@ fn measure(v: &Value, form: Form, level: u32, seen: &mut Seen, meter: &mut Meter
             Size::term(&r.term, Some(json))
         }
         Value::Triple(t) => Size::term(t, None),
-        Value::List(l) => elements(l, form, level, seen, meter)?,
-        Value::Path(p) => elements(&p.elements, form, level, seen, meter)?,
+        // a nested value can take more stack than the thread that reads the answer has
+        Value::List(l) => with_headroom(|| elements(l, form, level, seen, meter))?,
+        Value::Path(p) => with_headroom(|| elements(&p.elements, form, level, seen, meter))?,
         Value::Map(m) => {
-            let size = entries(m, level, seen, meter)?;
+            let size = with_headroom(|| entries(m, level, seen, meter))?;
             form.bounded(&size)?;
             size
         }
@@ -415,8 +417,8 @@ fn write<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
         Value::Node(n) => Cell::Ref(n.term.as_ref()),
         Value::Relationship(r) => Cell::Ref(r.term.as_ref()),
         Value::Triple(t) => Cell::Ref((**t).as_ref()),
-        Value::List(l) => Cell::Own(list(l, scratch)?),
-        Value::Path(p) => Cell::Own(list(&p.elements, scratch)?),
+        Value::List(l) => Cell::Own(with_headroom(|| list(l, scratch))?),
+        Value::Path(p) => Cell::Own(with_headroom(|| list(&p.elements, scratch))?),
         Value::Map(_) => {
             let mut out = Text {
                 bytes: Vec::new(),
@@ -657,9 +659,9 @@ impl Serialize for Value {
             Value::Literal(l) => Scalar::of(l).serialize(s),
             Value::Node(n) => n.serialize(s),
             Value::Relationship(r) => r.serialize(s),
-            Value::Path(p) => s.collect_seq(p.elements()),
-            Value::List(l) => s.collect_seq(&**l),
-            Value::Map(m) => Properties(m).serialize(s),
+            Value::Path(p) => with_headroom(|| s.collect_seq(p.elements())),
+            Value::List(l) => with_headroom(|| s.collect_seq(&**l)),
+            Value::Map(m) => with_headroom(|| Properties(m).serialize(s)),
             Value::Triple(t) => s.serialize_str(&t.to_string()),
         }
     }
@@ -922,7 +924,12 @@ mod tests {
         let nested = |levels: u32| {
             (0..levels).fold(literal(Literal::from(1)), |v, _| Value::List([v].into()))
         };
-        admitted(&nested(MAX_LEVELS), Form::Json).unwrap();
+        let deepest = nested(MAX_LEVELS);
+        admitted(&deepest, Form::Json).unwrap();
+        let levels = MAX_LEVELS as usize;
+        let text = format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+        assert_eq!(json(&deepest), text);
+        assert!(write(&deepest, &mut unlimited()).unwrap().is_some());
         assert!(matches!(
             admitted(&nested(MAX_LEVELS + 1), Form::Json),
             Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
