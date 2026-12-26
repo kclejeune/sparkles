@@ -10837,8 +10837,9 @@ type EmbeddingStatus = {
 ```
 
 The `message` of `lastError` names the endpoint and its HTTP status, or the secret that
-cannot be read. The provider's own words and the names of files are in the server's log
-only. Searches with text report a failed request in the same way.
+cannot be read. The server's log adds the name of the file and the provider's error code at
+the level `info`. The provider's message can repeat a text or a key, so Sparkles does not
+keep it. Searches with text report a failed request in the same way.
 
 `paused` means that no worker runs for the dataset, as on a read-only server or a store
 opened by a local command. `disabled` means the server runs with `--no-embedding`.
@@ -20393,7 +20394,8 @@ open. Anonymous access and graph-limited grants are refused on replication route
 
 After a failure, the replication status of a replica has a `lastErrorCode` and a fixed
 `lastError` message until the next request succeeds. A `settings-sync-failed` stays until a
-copy of the settings succeeds, even while commits arrive. The server's log holds the cause,
+copy of the settings succeeds, even while commits arrive, and a later failure hides it only
+until that one ends. The server's log holds the cause,
 as a `WARN` event of the target `sparkles::replication` with the same code.
 
 | `lastErrorCode` | Meaning |

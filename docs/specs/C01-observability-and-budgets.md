@@ -1155,12 +1155,15 @@ error](../API.md#internal-errors) does.
   error keeps its own text, so a message that its reader can act on stays.
 - Text, vector and spatial indexes show `index-failed` or `over-budget` in `code`. The
   last error of an embedding index names its kind in `code`. The embedding client and the
-  model store write a provider's answer, a secret's file and a model's directory to the log
-  and return a message without them, which searches with text answer too.
+  model store write a secret's file, a provider's error code and a model's directory to the
+  log and return a message without them, which searches with text answer too. The client
+  logs at `info`, so that commands do not print these causes by default, and it drops the
+  provider's message, which can repeat a key.
 - A replica records a `ReplicationFailure`, whose code and message become `lastErrorCode`
   and `lastError`. The states `stalled` and `diverged` report `storage-full` and
   `diverged` in the same way. `settings-sync-failed` stays until a copy of the settings
-  succeeds, because the polls between two attempts succeed.
+  succeeds, because the polls between two attempts succeed. The follower keeps it apart from
+  its last other failure.
 - A locked backup source or restore target answers `dataset-busy` without the directory
   and the process id. The error keeps the lock failure as its source. The offline `backup`
   commands print the same message, and `RUST_LOG=info` shows the cause.
