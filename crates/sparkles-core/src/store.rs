@@ -4165,6 +4165,8 @@ pub struct Store {
     /// Bytes of an isolated overlay that belong to the state it shares, which its own
     /// memory limit and credit leave out.
     shared_bytes: u64,
+    /// What the writes to an isolated overlay allocated (`None` for every other store).
+    overlay: Option<overlay::Allocated>,
     /// Keep exclusion through Drop and every other owned field's destructor.
     /// Fields drop in declaration order. Only the family root lease follows this.
     _lock: Option<Arc<ProcessLock>>,
@@ -4920,6 +4922,7 @@ impl Store {
             _close_complete: Arc::new(()),
             private_memory: None,
             shared_bytes: 0,
+            overlay: None,
             dataset_id: ArcSwap::from_pointee(dataset_id),
             role: Arc::new(parking_lot::RwLock::new(crate::replication::Role::Primary)),
             lineage: parking_lot::RwLock::new(Vec::new()),
@@ -5734,6 +5737,7 @@ impl Store {
             _close_complete: Arc::new(()),
             private_memory: None,
             shared_bytes: 0,
+            overlay: None,
             dataset_id: ArcSwap::from_pointee(dataset_id),
             role: Arc::new(parking_lot::RwLock::new(initial_role)),
             lineage: parking_lot::RwLock::new(commit::read_dataset_lineage(root)?),
@@ -14332,12 +14336,19 @@ impl WriteTxn<'_> {
         }
         let generation = &self.base.generation;
         generation.intern_key_with(key, || {
-            if self.store.private_memory.is_some() && generation.dvocab.find(key).is_none() {
-                self.store.admit_private_storage(
-                    self.memory_size()
-                        .saturating_add(key.len() as u64 * 2)
-                        .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES),
-                )?;
+            let limited = self.store.overlay.is_some();
+            if (limited || self.store.private_memory.is_some())
+                && generation.dvocab.find(key).is_none()
+            {
+                let size = self
+                    .memory_size()
+                    .saturating_add(key.len() as u64 * 2)
+                    .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES);
+                if limited {
+                    self.store.check_memory(size)?;
+                } else {
+                    self.store.admit_private_storage(size)?;
+                }
             }
             Ok(())
         })
@@ -14545,22 +14556,14 @@ impl WriteTxn<'_> {
         let Some(ib) = self.change_base(&q, true)? else {
             return Ok(false);
         };
-        if self.store.private_memory.is_some() {
-            self.store.admit_private_storage(
-                self.memory_size()
-                    .saturating_add(DELTA_QUAD_BYTES)
-                    .saturating_add(
-                        ((self.log.len() + 1) * (2 * std::mem::size_of::<(u8, [Id; 4])>())) as u64,
-                    ),
-            )?;
-        }
+        self.admit_change()?;
         // Re-adding a quad this transaction deleted cancels that deletion.
         if self.present_at_start(&q, ib) {
             self.net_del -= 1;
         } else {
             self.net_ins += 1;
         }
-        apply(&self.base.generation, &mut self.delta, &q, true, ib);
+        self.apply_change(&q, true, ib)?;
         self.log.push((WAL_INSERT, q));
         Ok(true)
     }
@@ -14593,15 +14596,59 @@ impl WriteTxn<'_> {
         let Some(ib) = self.change_base(&q, false)? else {
             return Ok(false);
         };
+        self.admit_change()?;
         // deleting a quad this transaction added cancels that insertion
         if self.present_at_start(&q, ib) {
             self.net_del += 1;
         } else {
             self.net_ins -= 1;
         }
-        apply(&self.base.generation, &mut self.delta, &q, false, ib);
+        self.apply_change(&q, false, ib)?;
         self.log.push((WAL_DELETE, q));
         Ok(true)
+    }
+
+    /// Admit one more change of a store that charges its storage to a private limit. A
+    /// deletion takes a tombstone and a log entry as an insertion takes a quad and one.
+    fn admit_change(&self) -> Result<()> {
+        if self.store.overlay.is_some() {
+            return self
+                .store
+                .check_memory(self.memory_size().saturating_add(overlay::CHANGE_BYTES));
+        }
+        if self.store.private_memory.is_some() {
+            let log = (self.log.len() + 1) * (2 * std::mem::size_of::<(u8, [Id; 4])>());
+            self.store.admit_private_storage(
+                self.memory_size()
+                    .saturating_add(DELTA_QUAD_BYTES)
+                    .saturating_add(log as u64),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Apply one admitted change to the delta. An overlay counts the nodes that the change
+    /// copies from the state it shares, so its account passes the limit by at most one
+    /// change before the transaction stops.
+    fn apply_change(&mut self, q: &[Id; 4], insert: bool, in_base: bool) -> Result<()> {
+        let generation = &self.base.generation;
+        let Some(allocated) = &self.store.overlay else {
+            apply(generation, &mut self.delta, q, insert, in_base);
+            return Ok(());
+        };
+        let mut nodes = 0;
+        apply_metered(
+            generation,
+            &mut self.delta,
+            q,
+            insert,
+            in_base,
+            &crate::budgeted::Unlimited,
+            0,
+            &mut nodes,
+        )?;
+        allocated.add(nodes.saturating_add(overlay::CHANGE_BYTES));
+        self.store.check_memory(self.memory_size())
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -16020,7 +16067,11 @@ impl WriteTxn<'_> {
     /// The in-memory size of the store after this transaction (in-memory stores).
     fn memory_size(&self) -> u64 {
         let gen_ = &self.base.generation;
-        gen_.disk_bytes() + delta_bytes(&self.delta) + gen_.dvocab.with(|v| v.bytes()) as u64
+        let delta = match &self.store.overlay {
+            Some(allocated) => allocated.delta_bytes(),
+            None => delta_bytes(&self.delta),
+        };
+        gen_.disk_bytes() + delta + gen_.dvocab.with(|v| v.bytes()) as u64
     }
 
     /// The storage checks of a commit through the WAL: the free disk space the store
@@ -16039,7 +16090,11 @@ impl WriteTxn<'_> {
         if inserts {
             self.store.quota.check_commit(quota_bytes)?;
         }
-        if inserts && self.store.root.is_none() && self.store.opts.max_memory_bytes.is_some() {
+        // Deletions free nothing in an overlay, whose base belongs to another store.
+        if (inserts || self.store.overlay.is_some())
+            && self.store.root.is_none()
+            && self.store.opts.max_memory_bytes.is_some()
+        {
             self.store.check_memory(self.memory_size())?;
         }
         Ok(())

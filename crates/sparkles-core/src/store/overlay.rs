@@ -11,6 +11,31 @@ use super::*;
 use crate::guard::WriteOptions;
 use crate::preview::{DryRun, PreviewStates};
 
+/// The bytes one change of an overlay takes beside the nodes of the delta: its entry in
+/// the transaction's log, whose vector can have twice the room it needs, and the copies
+/// that the change feed and the history of an in-memory store keep.
+pub(super) const CHANGE_BYTES: u64 = 4 * std::mem::size_of::<(u8, [Id; 4])>() as u64;
+
+/// The account of an overlay's delta. Its nodes are shared with another state until a
+/// change copies them, so the number of quads says nothing of what the overlay holds.
+/// Nothing is taken off again: the store's history can keep the nodes a later change
+/// replaces.
+pub(super) struct Allocated {
+    /// the estimate of the delta that the overlay started from
+    shared: u64,
+    own: AtomicU64,
+}
+
+impl Allocated {
+    pub(super) fn add(&self, bytes: u64) {
+        self.own.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn delta_bytes(&self) -> u64 {
+        self.shared.saturating_add(self.own.load(Ordering::Relaxed))
+    }
+}
+
 /// The candidate of a dry run, taken while its transaction still holds the writer. The
 /// transaction's own terms are the only entries that its rollback removes, so they are
 /// all that has to be read before the writer is released.
@@ -68,6 +93,7 @@ impl PendingCandidate {
     /// back and released the writer, so other writes proceed meanwhile.
     pub(super) fn detach(self, store: &Store) -> Result<PreviewStates> {
         store.failpoint("preview-detach");
+        self.control.check()?;
         let live = &self.before.generation;
         let bytes = live
             .dvocab
@@ -88,6 +114,8 @@ impl PendingCandidate {
         let mut after = self.after;
         after.dvocab_len = generation.dvocab.len();
         after.generation = Arc::new(generation);
+        // A vocabulary without entries is forked without a step that polls.
+        self.control.check()?;
         Ok(PreviewStates {
             before: self.before,
             after: Arc::new(after),
@@ -125,7 +153,8 @@ impl Store {
     /// `options.max_memory_bytes` and `parent` bound and charge only what it adds to
     /// them. States of one generation, or of a write preview and its base, compare
     /// through their deltas, in time proportional to the changes. Other pairs compare by
-    /// a scan of the graphs.
+    /// a scan of the graphs. Every change is charged when it is made, deletions included,
+    /// and blocks are read through the cache of `from`, which keeps none of them.
     ///
     /// Blank nodes keep their ids. New ones come from a range that no store of the family
     /// has used, without a change to the family's allocator. The store has no auxiliary
@@ -155,6 +184,9 @@ impl Store {
         // A rebuilt generation would copy the shared index.
         options.bulk_threshold = u64::MAX;
         options.change_log = false;
+        // The overlay reads the index through the cache of `from` and adds nothing to it.
+        options.cache_bytes = 0;
+        options.shared = None;
         let limit = options.max_memory_bytes;
         let live = &from.generation;
         let own = live
@@ -209,6 +241,8 @@ impl Store {
         );
         let mut state = (*store.snapshot()).clone();
         state.delta = from.delta.clone();
+        store.cache = Arc::new(from.cache.read_through());
+        state.cache = store.cache.clone();
         let state = Arc::new(state);
         store.current.store(state.clone());
         store.shared_bytes = state
@@ -217,6 +251,10 @@ impl Store {
             .saturating_add(delta_bytes(&state.delta))
             .saturating_add(state.generation.dvocab.with(|v| v.bytes()) as u64)
             .saturating_sub(own);
+        store.overlay = Some(Allocated {
+            shared: delta_bytes(&state.delta),
+            own: AtomicU64::new(0),
+        });
         store.private_memory = memory.map(Mutex::new);
         let next = ordinal as u64 + 1;
         store.owned_set()?.reserve_memory_ordinals(next)?;
@@ -272,7 +310,7 @@ fn apply_shared(
                 }
             }
             txn.insert(ids)?;
-            txn.check_storage()
+            Ok(())
         })();
         failed = step.err();
         failed.is_none()
@@ -323,7 +361,6 @@ fn apply_compared(
             match merge::quad_ids(txn, &key, added)? {
                 Some(quad) if added => {
                     txn.insert(quad)?;
-                    txn.check_storage()?;
                 }
                 Some(quad) => {
                     txn.delete(quad)?;

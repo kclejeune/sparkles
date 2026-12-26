@@ -279,11 +279,9 @@ fn an_overlay_charges_only_what_it_adds() {
         let mut txn = overlay.write();
         let error = (0..10_000)
             .find_map(|i| {
-                let s = txn
-                    .intern_key(&crate::id::iri_key(&format!("urn:more{i}")))
-                    .unwrap();
-                txn.insert([s, s, s, Id::DEFAULT_GRAPH]).unwrap();
-                txn.check_storage().err()
+                txn.intern_key(&crate::id::iri_key(&format!("urn:more{i}")))
+                    .and_then(|s| txn.insert([s, s, s, Id::DEFAULT_GRAPH]))
+                    .err()
             })
             .expect("the additions pass the limit");
         assert!(matches!(error, Error::StorageFull(_)));
@@ -302,4 +300,175 @@ fn an_overlay_charges_only_what_it_adds() {
         );
         assert!(matches!(cancelled, Err(Error::Cancelled)));
     }
+}
+
+/// A persistent store whose quads are all in the base index, without delta terms.
+fn compacted(n: usize) -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), Default::default()).unwrap();
+    let body: String = (0..n)
+        .map(|k| format!("<urn:s{k}> <urn:p> <urn:o{}> . ", k % 7))
+        .collect();
+    run(&store, &format!("INSERT DATA {{ {body} }}"));
+    store.compact_with(&Default::default()).unwrap();
+    assert_eq!(store.snapshot().dvocab_len, 0);
+    (dir, store)
+}
+
+#[test]
+fn deletions_from_a_compacted_base_are_charged_to_an_overlay() {
+    use crate::sparql::pool::QueryPool;
+    let (_dir, store) = compacted(5_000);
+    let states = preview_of(&store, "DELETE WHERE { ?s <urn:p> ?o }")
+        .states
+        .unwrap();
+    assert_eq!(states.after.len(), 0);
+    let open = |to: &Arc<Snapshot>, limit: Option<u64>, parent| {
+        store.overlay_change_with_parent(
+            (&states.before, &[Id::DEFAULT_GRAPH]),
+            (to, &[Id::DEFAULT_GRAPH]),
+            StoreOptions {
+                max_memory_bytes: limit,
+                ..Default::default()
+            },
+            &Default::default(),
+            parent,
+        )
+    };
+    // The seven orders of the tombstones hold at least their keys.
+    let least = 5_000 * 7 * std::mem::size_of::<[u64; 4]>() as u64;
+    let refused = open(&states.after, Some(least), None).map(|_| ());
+    assert!(matches!(refused, Err(Error::StorageFull(_))), "{refused:?}");
+
+    let pool = QueryPool::new(64 << 20);
+    let (overlay, _) = open(&states.after, None, Some(pool.work_parent())).unwrap();
+    assert_eq!(overlay.snapshot().len(), 0);
+    let (nodes, _) = overlay.snapshot().delta.unshared_bytes(|| Ok(())).unwrap();
+    assert!(pool.granted() >= nodes.max(least), "{}", pool.granted());
+    drop(overlay);
+    assert_eq!(pool.granted(), 0);
+    let small = QueryPool::new(least);
+    let refused = open(&states.after, None, Some(small.work_parent())).map(|_| ());
+    assert!(
+        matches!(refused, Err(Error::BudgetExceeded(_))),
+        "{refused:?}"
+    );
+    assert_eq!(small.granted(), 0);
+
+    // Later transactions of the overlay, such as a run's, are charged alike.
+    let (overlay, state) = open(&states.before, Some(least), None).unwrap();
+    let mut quads = Vec::new();
+    state
+        .for_each_quad(|q| {
+            quads.push(*q);
+            Ok(())
+        })
+        .unwrap();
+    let mut txn = overlay.write();
+    let refused = quads.into_iter().find_map(|q| txn.delete(q).err());
+    assert!(
+        matches!(refused, Some(Error::StorageFull(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn an_overlay_copies_shared_delta_nodes_on_its_own_account() {
+    use crate::sparql::pool::QueryPool;
+    let (_dir, stores) = stores(5_000);
+    // The quads of the store in memory are all in its delta, which the overlay shares.
+    let store = &stores[0];
+    let states = preview_of(store, "DELETE WHERE { ?s <urn:p> <urn:o1> }")
+        .states
+        .unwrap();
+    let pool = QueryPool::new(64 << 20);
+    let (overlay, _) = store
+        .overlay_change_with_parent(
+            (&states.before, &[Id::DEFAULT_GRAPH]),
+            (&states.after, &[Id::DEFAULT_GRAPH]),
+            Default::default(),
+            &Default::default(),
+            Some(pool.work_parent()),
+        )
+        .unwrap();
+    // The nodes that the deletions copied come on top of what the changes take.
+    let own = overlay
+        .overlay
+        .as_ref()
+        .unwrap()
+        .own
+        .load(Ordering::Relaxed);
+    let deleted = 5_001 - overlay.snapshot().len();
+    assert!(deleted > 700 && own > deleted * CHANGE_BYTES, "{own}");
+    let (nodes, _) = overlay.snapshot().delta.unshared_bytes(|| Ok(())).unwrap();
+    assert!(own - deleted * CHANGE_BYTES >= nodes);
+    assert!(pool.granted() >= own);
+}
+
+#[test]
+fn an_overlay_reads_through_the_cache_of_its_first_state() {
+    let (_dir, store) = compacted(5_000);
+    let states = preview_of(&store, "DELETE DATA { <urn:s1> <urn:p> <urn:o1> }")
+        .states
+        .unwrap();
+    let (overlay, _) = store
+        .overlay_change_with_parent(
+            (&states.before, &[Id::DEFAULT_GRAPH]),
+            (&states.after, &[Id::DEFAULT_GRAPH]),
+            Default::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+    let count = |snapshot: &Snapshot| {
+        let mut n = 0;
+        snapshot
+            .scan(crate::index::Perm::Pso, &[], |chunk| {
+                n += match chunk {
+                    Chunk::Block(_, s, e) => e - s,
+                    Chunk::Row(_) => 1,
+                };
+                Ok(true)
+            })
+            .unwrap();
+        n
+    };
+    let before = store.cache().entries();
+    assert_eq!(count(&overlay.snapshot()), 4_999);
+    assert_eq!(count(&overlay.write().view()), 4_999);
+    assert_eq!(store.cache().entries(), before);
+    assert_eq!(overlay.options().cache_bytes, 0);
+    // The same scan of the first state does fill its cache, which the overlay then reads.
+    assert_eq!(count(&states.before), 5_000);
+    let filled = store.cache().entries();
+    assert!(filled > before);
+    let hits = overlay.cache().hits();
+    assert_eq!(count(&overlay.snapshot()), 4_999);
+    assert!(overlay.cache().hits() > hits);
+    assert_eq!(store.cache().entries(), filled);
+}
+
+#[test]
+fn cancelling_a_preview_without_delta_terms_stops_its_detachment() {
+    let (_dir, store) = compacted(50);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    store.set_failpoint(
+        "preview-detach",
+        Some(Arc::new(move |_: &Store| {
+            flag.store(true, Ordering::Relaxed)
+        })),
+    );
+    let write = WriteOptions {
+        cancel: Some(cancel),
+        ..dry(None)
+    };
+    let result = update(
+        &store,
+        "DELETE DATA { <urn:s1> <urn:p> <urn:o1> }",
+        &update_options(write),
+    );
+    store.set_failpoint("preview-detach", None);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(store.snapshot().len(), 50);
 }
