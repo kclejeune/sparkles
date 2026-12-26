@@ -64,6 +64,22 @@
   the names, the query and its results share one deadline and one memory limit.
 - Added `mise run test:tck`, which runs the read scenarios of the openCypher TCK.
 
+### Neo4j drivers over Bolt
+
+- Added `serve --bolt-bind`, a read-only listener for Neo4j drivers over Bolt 5.4, 5.6 and 5.8.
+  Databases are datasets and branches, and logins, grants, graph views, rate limits, budgets
+  and TLS are those of the HTTP listener. It also answers over a WebSocket.
+- Results stream as the client pulls them. Transactions read one commit, and bookmarks name
+  commits, which HTTP updates return too.
+- Added `--bolt-default-dataset`, `--bolt-advertised-address`, `--bolt-max-connections`,
+  `--bolt-idle-timeout` and `--bolt-transaction-idle-timeout`.
+- `/$/running` shows the transaction metadata of a Bolt client in `metadata`, the access log has
+  the field `protocol`, and the `sparkles_bolt_*` metrics count connections, logins and messages.
+- Cypher over HTTP and in the CLI has the procedures `db.labels()`, `db.relationshipTypes()` and
+  `db.propertyKeys()`.
+- Added `mise run test:bolt`, which runs the official drivers against a server, and
+  `mise run bolt:fuzz`.
+
 ### Identity provider outages
 
 - Keys of an OpenID Connect provider or a Cloudflare Access team now verify tokens for at

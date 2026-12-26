@@ -287,17 +287,17 @@ jvm = "SparklesCatalog.runPolicy"
 node = "Catalog.runPolicy"
 
 ["cypher.query"]
-python = "planned: Dataset.cypher.query, after the Bolt listener settles the value types"
+python = "planned: Dataset.cypher.query, with the value types of the Bolt listener"
 jvm = "planned: DatasetGraphSparkles.cypher().query, after the Python one"
 node = "planned: Dataset.cypher.query, after the Python one"
 
 ["cypher.set_settings"]
-python = "planned: Dataset.cypher.settings.set, after the Bolt listener settles the value types"
+python = "planned: Dataset.cypher.settings.set, with the value types of the Bolt listener"
 jvm = "planned: DatasetGraphSparkles.cypher().setSettings, after the Python one"
 node = "planned: Dataset.cypher.setSettings, after the Python one"
 
 ["cypher.settings"]
-python = "planned: Dataset.cypher.settings.get, after the Bolt listener settles the value types"
+python = "planned: Dataset.cypher.settings.get, with the value types of the Bolt listener"
 jvm = "planned: DatasetGraphSparkles.cypher().settings, after the Python one"
 node = "planned: Dataset.cypher.settings, after the Python one"
 

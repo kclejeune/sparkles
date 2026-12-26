@@ -34,7 +34,7 @@ irreplaceable data outside Sparkles.
 |---|---|
 | Server administration | [Fuseki clients](#fuseki-and-jena-clients), [migration](#migrating-from-fuseki), [triple protections](#hiding-some-triples-from-some-users), [outbound requests](#outbound-requests-service-and-load), [memory and caches](#memory-and-caches), [notifications](#sending-notifications) and [durable jobs](#running-durable-jobs). |
 | Data tools | [CLI commands](#command-line-tools), [CSV and TSV](#loading-csv-and-tsv), [RDF mappings](#mappings-r2rml-rml-and-yarrrml), [catalog sources](#resource-catalog-commands), [file tools](#file-tools), [formatting](#formatting), [linting](#linting) and [exit status](#cli-exit-status). |
-| Query interfaces | [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql), [Cypher](#cypher) and [linked data](#publishing-linked-data). |
+| Query interfaces | [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql), [Cypher](#cypher), [Neo4j drivers](#neo4j-drivers-over-bolt) and [linked data](#publishing-linked-data). |
 | Storage | [Exports](#export-and-clone-a-database), [compaction](#automatic-compaction), [replication](#replication), [backups](#backup-repositories), [encryption](#encrypted-repositories), [integrity](#checking-a-database) and [migration](#upgrading-databases). |
 | Graph analysis | [Paths](#finding-paths), [algorithms](#graph-algorithms), [embeddings on write](#embeddings-computed-on-write) and [local models](#local-embedding-models). |
 | Explore | [Overview](#the-explore-overview), [map](#arcs-on-the-map), [facets](#facets-and-use-in-query), [embedding map](#the-embedding-map), [patterns](#the-pattern-pane), [lenses](#lenses-on-the-graph), [validation](#the-validation-overlay), [editing forms](#editing-forms) and [time slider](#the-time-slider). |
@@ -973,7 +973,7 @@ for the write path.
 `sparkles serve --help` lists the other options. They include `--read-only`,
 `--union-default-graph`, `--auto-reason`, `--auth-config`, `--unix-socket`,
 `--map-style-url`, the GraphQL limits ([GraphQL](#graphql)), `--cypher-max-path-length`
-([Cypher](#cypher)), the `--mcp-*` options
+([Cypher](#cypher)), the `--bolt-*` options ([Bolt](#neo4j-drivers-over-bolt)), the `--mcp-*` options
 ([MCP over HTTP](#over-http)), response compression (`--http-compression`), the remote
 JSON-LD contexts that requests may name (`--jsonld-context IRI=FILE`,
 [JSON-LD forms](API.md#json-ld-forms)) and the schema limits.
@@ -2553,6 +2553,40 @@ curl localhost:3030/books/cypher -H 'Content-Type: application/json' \
 A variable-length pattern can have an upper bound of up to `serve
 --cypher-max-path-length` (default 10). [API.md](API.md#cypher) describes the
 property-graph view, the supported language, the formats and the errors.
+
+### Neo4j drivers over Bolt
+
+`--bolt-bind` starts a listener for the official Neo4j drivers, which send read-only Cypher over
+the Bolt protocol:
+
+```sh
+sparkles serve --bolt-bind 127.0.0.1:7687 --bolt-default-dataset books
+```
+
+```python
+from neo4j import GraphDatabase
+
+with GraphDatabase.driver("bolt://localhost:7687", auth=None) as driver:
+    records, summary, keys = driver.execute_query(
+        "MATCH (b:Book {title: $title}) RETURN b", title="Emma", database_="books")
+```
+
+The database of a session is a dataset or `dataset@branch`. With `--auth-config`, the user names,
+passwords and API tokens are those of HTTP. With `--tls-cert`, the listener accepts only
+`bolt+s://` and `neo4j+s://` addresses.
+
+| Option | Default | Effect |
+|---|---|---|
+| `--bolt-bind HOST:PORT` | | Start the listener. Without `--auth-config`, an address that is not loopback needs `--allow-open-network`. |
+| `--bolt-default-dataset NAME` | | The dataset or `dataset@branch` of clients that name no database or name `neo4j`. |
+| `--bolt-advertised-address HOST:PORT` | | The address that `neo4j://` clients are sent to, for a server behind a port mapping or a load balancer. |
+| `--bolt-max-connections N` | `1024` | The most open connections. |
+| `--bolt-idle-timeout SECS` | `3600` | Close a connection without an open result or transaction after this time without a message. |
+| `--bolt-transaction-idle-timeout SECS` | `60` | End a transaction or a paused result after this time without a message. |
+
+An open transaction keeps its commit readable and the files of that commit on disk, and a paused
+result also keeps its memory. The last two options bound how long an absent client can hold them.
+[API.md](API.md#bolt) describes the values, bookmarks, time limits and errors.
 
 ### Loading CSV and TSV
 

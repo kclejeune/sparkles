@@ -1,10 +1,14 @@
 # F29: Bolt v5 protocol bridge
 
-> **Status:** specified.
+> **Status:** implemented. Checks with the .NET driver, `cypher-shell` and Neo4j Browser, a
+> replica test and the export comparison of §12 remain.
 >
-> **Roadmap:** [item 1791](../../ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent), which depends on Slice 1 of item 20 and on item 63 for two TLS features (§2.2). It is separate from item 465.
+> **Roadmap:** [item 1791](../../ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent) holds the remaining checks.
 >
-> **User docs:** none, because nothing is built.
+> **User docs:** [API](../../API.md#bolt) and [Usage](../../USAGE.md#neo4j-drivers-over-bolt).
+>
+> Sections 1 to 15 are the design as written before implementation, and the
+> [Outcome](#outcome) records what differs.
 
 This design was written from the public Bolt protocol documentation, the Neo4j status code
 reference, the Sparkles code and the specs it builds on. Those are the Cypher frontend
@@ -940,7 +944,63 @@ capabilities are described by the spec status and Outcome.
 
 ## Outcome
 
-Nothing is built.
+The bridge of §2 to §11 is built. `crates/sparkles-bolt` holds the codec, the state machine, the
+connection driver and the discovery statements, without `unsafe` code and without a dependency on
+another Bolt or PackStream library. `crates/sparkles-http/src/bolt.rs` implements its `Backend`
+over the authenticator, grants, rate limits, memory pool, running queries and Cypher cursor of the
+HTTP server, and `sparkles serve` has the six options of §2.1. The three schema procedures of §8.2
+are part of `sparkles-cypher` and also work over HTTP and in the CLI.
+
+### Tests
+
+* `sparkles-bolt` tests the codec with the documented byte examples and round trips, every request
+  in every state, the pipelining and `RESET` transcripts of B14 and the limits of §11 with a
+  backend that the test controls.
+* `sparkles-http` tests B2 to B7, B9 to B14 and B17 to B21 with raw clients over TCP, TLS and
+  WebSockets against a real server state, and B8 and B15 without a replica and without a driver.
+* `sparkles-server` tests the options, the exposure rules, the start and the shutdown of B1.
+* `mise run test:bolt` runs the official Python, JavaScript, Go and Java drivers over the four
+  address schemes. The pinned Python versions agree on 5.4, 5.6 and 5.8.
+* `mise run bolt:fuzz` has the three fuzz targets of §12. It found that nested containers could
+  each claim all remaining bytes of a message, which allocated up to 64 times its size. A decoder
+  now reserves the bytes that the open containers still need.
+
+### Remaining checks
+
+Item 1791 holds what §12 asks for and nobody has run. These are the .NET driver, `cypher-shell`
+and Neo4j Browser, the bookmark wait of B8 on a replica, and the comparison of 500,000 exported
+rows over Bolt and Cypher JSON with its memory. No measurement supports a claim about the speed of
+the bridge.
+
+### What the implementation settled
+
+**TLS.** The TLS profiles and the certificate principals of item 63 were already in the server, so
+both apply to Bolt (§2.2, §5.1). The listener offers no ALPN protocol.
+
+**Connections.** After a `LOGOFF`, the message ceiling stays at that of a logged-in client. Any
+change of the access policy ends an open transaction or result with `AuthorizationExpired`, even
+when the grants of the user stay the same. A fault in the input while a request runs is
+reported after the answer to that request. Keep-alive chunks and WebSocket pings have a burst of 60
+that refills by one a second. Messages of 128 KiB or more are decoded on a blocking thread, and
+decoded values are charged to the memory pool. With `--max-query-body-mb 0`, a message can have 1
+GiB. A client can always ask for `--timeout`, even when `--max-timeout` is shorter, as over HTTP.
+
+**Databases.** `dataset@main` is reported as `dataset`. An unreadable dataset with the name `neo4j`
+or `system` counts as absent. `DatabaseNotFound` messages have no request id, so that a missing and
+an unreadable database give the same text. A transaction on `system` accepts only the statements of
+the server.
+
+**Logins.** A `basic` user name that contains a colon is refused, because the equal HTTP header
+cannot hold one.
+
+**Results.** `DISCARD {n: -1}` of a `PROFILE` query runs it to its end, so that the counts are
+whole. `EXPLAIN` returns its fields, no rows and the plan. A plan has at most 60 levels, because
+drivers read it by recursion, and an operator whose children are left out has the argument
+`Truncated`. The generated SPARQL query and the algebra are arguments of the root operator.
+
+**Errors.** A query whose memory limit is larger than the whole pool fails with
+`TransactionOutOfMemoryError`, which drivers do not retry. Bookmark waits follow the rules of
+`minCommit` on a primary too, so a bookmark of a commit that does not exist yet waits there.
 
 ### Approved decisions
 

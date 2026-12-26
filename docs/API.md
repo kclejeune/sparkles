@@ -40,6 +40,7 @@ A machine-readable description of this API is served at `/$/openapi.json`. See
 * [Temporal select](#temporal-select)
 * [GraphQL](#graphql)
 * [Cypher](#cypher)
+* [Bolt](#bolt)
 * [`application/x-sparkles+json` (UI result format)](#applicationx-sparklesjson-ui-result-format)
 * [Explain](#explain)
 * [Compression](#compression)
@@ -292,6 +293,7 @@ of the request carries it.
 * `dataset`, or `$none`.
 * `operation`: `query`, `update`, `gsp`, `upload`, `patch`, `shacl`, `shex`, `explain`,
   `admin`, `mcp`, `graphql`, `cypher` or `other`.
+* `protocol`: `bolt` for a query over [Bolt](#bolt), and absent for an HTTP request.
 * `status`.
 * `outcome`: `ok`, `client_error`, `error`, `timeout`, `cancelled`, `budget`,
   `rate_limited`, `denied` or `rejected`. `rejected` is a write refused by write-time
@@ -379,6 +381,10 @@ validators (`sparkles_shacl`, `sparkles_shex`).
 | `sparkles_embedding_failures_total` | counter. Failed batches of kinds `transient` (after their retries), `auth`, `refused`, `fatal` and `write`. `rejected` counts inputs the provider refused or answered with an unusable vector, and `read` counts subjects whose text could not be read. | `dataset`, `index`, `kind` |
 | `sparkles_embedding_backlog` | gauge. Subjects (per graph) waiting to be embedded, the status's `backlog`. | `dataset`, `index` |
 | `sparkles_embedding_lag_commits` | gauge. Commits since the newest one whose text is all embedded, which is `headSeq − appliedSeq` of the status. | `dataset`, `index` |
+| `sparkles_bolt_connections`, `sparkles_bolt_transactions` | gauge. The open connections and explicit transactions of the [Bolt listener](#bolt). Present while it runs, like the next three. | |
+| `sparkles_bolt_handshakes_total` | counter. Connections that agreed on a version (`ok`), that did not (`failed`) and that a connection limit closed (`refused`). | `result` |
+| `sparkles_bolt_logon_failures_total` | counter. Refused logins. | |
+| `sparkles_bolt_messages_total` | counter. Messages from clients. | `type` |
 | `sparkles_graphql_groups` | histogram (1 … 64). The fetch groups, which are SPARQL queries, that each GraphQL request ran. | `dataset` |
 | `sparkles_algo_view_cache_entries`, `sparkles_algo_view_cache_bytes` | gauge. The results kept by [view-only algorithm runs](#view-only-runs) and their estimated bytes, which the server memory pool also holds. | |
 | `sparkles_algo_view_cache_hits_total`, `sparkles_algo_view_cache_misses_total`, `sparkles_algo_view_cache_joins_total`, `sparkles_algo_view_cache_refused_total` | counter. View-only requests answered from a kept result, requests that ran the algorithm, background requests that joined a run in progress, and results not kept because they were larger than the cache or the pool had no room. | |
@@ -1040,6 +1046,7 @@ type RunningQuery = {
   memoryBytes: number;
   memoryLimitBytes?: number; // absent without a memory limit
   timeoutMs?: number;        // absent without a timeout
+  metadata?: string;         // the tx_metadata of a Bolt client, as text
   // the rest only from /$/running/{id}, for a query sent with Sparkles-Progress: true
   plan?: CursorPlan;                // the planned tree, and the executed one after the end
   nodes?: OperatorProgress[];       // each operator before those below it
@@ -6483,6 +6490,9 @@ fails the query with `422` instead. A returned node or relationship lists all th
   scalar, string, numeric, conversion, node, relationship and path functions of openCypher 9.
   `lang(x)`, `datatype(x)` and `iri(n)` are additions for RDF.
 - **Aggregates:** `count`, `sum`, `avg`, `min`, `max`, `stDev`, `stDevP` and `collect`.
+- **Procedures:** `CALL db.labels()`, `CALL db.relationshipTypes()` and
+  `CALL db.propertyKeys()` list the names in the caller's view of the data, alone or before
+  other clauses with `YIELD`.
 
 Values follow SPARQL where the two languages differ. Numbers are equal by value across
 datatypes, and a string with a language tag equals only a string with the same tag. Lists
@@ -6491,7 +6501,7 @@ error at run time and integer division by zero are null, integers have no 64-bit
 and `DISTINCT` and grouping keep the datatypes of numbers apart. `id(n)` is a string, the
 same one as `elementId(n)`.
 
-Write clauses, `LOAD CSV`, `CALL`, `USE`, `START`, `SHOW` and `shortestPath` fail with
+Write clauses, `LOAD CSV`, any other `CALL`, `USE`, `START`, `SHOW` and `shortestPath` fail with
 `cypher-unsupported` before any data is read. So do list comprehensions, indexes and
 functions, `UNWIND` and `IN` of a computed list, pattern comprehensions,
 `percentileCont`, `percentileDisc` and the constructors of temporal values. A map or
@@ -6577,6 +6587,109 @@ rate limits and are logged with `operation=cypher`.
 `Dataset::cypher()` of the `sparkles` crate. `Cypher::cursor` returns typed rows as they
 are pulled, and reads the labels and properties of the nodes and relationships of one batch
 at a time. A batch has at most 4,096 rows. The deadline also counts the time between pulls.
+
+## Bolt
+
+`serve --bolt-bind HOST:PORT` starts a second listener that speaks the
+[Bolt protocol](specs/F29-bolt-protocol/README.md), so that Neo4j drivers run the
+[Cypher queries](#supported-cypher) of a dataset. It is off by default and read-only.
+[Usage](USAGE.md#neo4j-drivers-over-bolt) has examples and the flags. The Cargo feature `bolt`
+provides it.
+
+The listener agrees on Bolt 5.8, 5.6 or 5.4 with a driver, over TCP or a WebSocket on the same
+port. With `--tls-cert` it accepts only TLS, with the certificates, the profile and the client
+certificate rules of the HTTPS listener. A WebSocket must pass the `Host` check of the HTTP
+listener, and the `Origin` of a page must be the server's own or allowed by `--cors-origin`.
+
+### Databases and transactions
+
+A database name is a dataset, or `dataset@branch`. A client that names none, or names `neo4j`
+where no such dataset is readable, gets `--bolt-default-dataset`. A dataset that the caller cannot
+read answers exactly as one that does not exist.
+
+A query outside a transaction reads the commit that is current when it starts, and all queries
+of a transaction read the commit that was current at its `BEGIN`. A write clause fails with
+`Neo.ClientError.Statement.AccessMode` in a read transaction and with
+`Neo.ClientError.Statement.UnsupportedOperationError` in any other, and SPARQL Update over HTTP
+changes the data.
+
+A bookmark has the form `sparkles:DATABASE:LINEAGE.COMMIT`. The headers `Sparkles-Dataset-Id` and
+`Sparkles-Commit` of an update give the last two parts, or `Sparkles-Branch-Id` in place of the
+dataset id on a branch. A query with that bookmark reads its commit or a later one. It waits
+like a request with `minCommit`, and fails with `Neo.TransientError.Transaction.BookmarkTimeout`
+when the commit does not arrive in time. A bookmark of another dataset is ignored.
+
+### Logins
+
+The schemes `basic` and `bearer` take the credentials of the
+[HTTP authentication](#authentication-and-access-control), and `none` stands for the client certificate or the
+anonymous user. An API token works as a `bearer` credential and as the password of any name. A
+query needs `read` through the `query` endpoint, sees the caller's graph view and counts against
+the `query` rate limit. A failed login counts against `preauth`. A change of the access policy
+applies to the next query of an open connection, and ends an open transaction or result with
+`Neo.ClientError.Security.AuthorizationExpired`.
+
+### Values over Bolt
+
+| Value | Bolt type |
+|---|---|
+| Integers of 64 bits, booleans, strings, lists and maps | The same type. A language tag is left out. |
+| `xsd:double`, `xsd:float` and `xsd:decimal` | Float. A decimal is rounded to the nearest double. |
+| `xsd:date`, `xsd:time`, `xsd:dateTime` and `xsd:duration` | The temporal types. A date-time has an offset and no zone name. |
+| Nodes, relationships and paths | `Node`, `Relationship` and `Path`. `element_id` is `elementId()`, and the integer `id` is a digest of it. |
+| Any other literal | String with the lexical form |
+
+An integer beyond 64 bits, a date with a timezone and other values without an exact Bolt type
+arrive as strings, with the notification `value-as-string`. Parameters take the same types back.
+Byte arrays, points, nodes, offsets that are not whole minutes up to 14 hours, and durations
+whose months and days have different signs fail with `Neo.ClientError.Statement.TypeError`.
+
+### Results, time and limits
+
+`PULL` takes rows from the running query, which pauses between two calls and holds its memory
+and snapshot meanwhile. `DISCARD` of all rows ends the query without computing them, except that
+`PROFILE` runs to its end. `EXPLAIN` and `PROFILE` return a plan with the generated SPARQL query
+in the arguments of its root operator. The plan shows at most 60 levels and no database hits.
+
+The [budgets](USAGE.md#request-budgets-and-cancellation) of the server apply to each query, and `max-result-mb` counts the bytes
+of its rows. The time of a query counts from its start and includes the pauses of the client.
+A query has `--timeout`, and a client can ask for another time with `tx_timeout`, up to
+`--max-timeout`. A transaction has its own `tx_timeout`, or `--max-timeout` without one. A paused
+result ends when its time passes, and the next request reports the timeout.
+
+A running query is listed at [`/$/running`](#running-queries) with the transaction metadata of
+its client in `metadata`, and can be cancelled there. `RESET`, a closed connection and a client
+that stops reading also cancel it.
+
+| Limit | Value |
+|---|---|
+| Connections | `--bolt-max-connections`, of which a quarter may be without a login |
+| Time from the connection to the login | 30 seconds |
+| Message before the login | 64 KiB |
+| Message after the login | `--max-query-body-mb`, or 1 GiB when that is 0 |
+| Nested values in a message | 64 levels |
+| Open results of a transaction | 16 |
+| Bookmarks of a request | 100, of at most 512 bytes each |
+| Transaction metadata | 2 KiB |
+
+### Routing and discovery
+
+A `neo4j://` address gets a routing table in which the server itself has every role. The table
+names `--bolt-advertised-address`, then the address that the client connected to, then the
+address of the socket. Replicas are not listed.
+
+`CALL dbms.components()`, `SHOW DATABASES`, `SHOW DATABASE name`, `SHOW DEFAULT DATABASE` and
+`SHOW HOME DATABASE` answer clients that ask what the server is. They stand alone, with an
+optional `YIELD`, and work on the database `system` too. The compatibility version is `5.26.0`,
+and the row `Sparkles` has the version of the server. Any other `SHOW` is refused.
+
+### Bolt errors
+
+A failure has the Neo4j code that drivers expect, and on Bolt 5.8 a GQLSTATUS too. Its message
+starts with the `code` or the budget of the equal HTTP error and ends with the request id, which
+is in the access log. The [mapping](specs/F29-bolt-protocol/SPEC.md#9-error-and-status-mapping)
+lists all codes. Drivers retry a `TransientError`, which is used for rate limits, a full memory
+pool, datasets that are opening and bookmarks that did not arrive.
 
 ## `application/x-sparkles+json` (UI result format)
 

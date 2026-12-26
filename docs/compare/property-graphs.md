@@ -52,7 +52,12 @@ for worked examples of nodes, edge annotations and named graphs.
 Sparkles runs read-only openCypher queries over the RDF data at
 [`/{ds}/cypher`](../API.md#cypher) and with [`sparkles cypher`](../USAGE.md#cypher). Edge
 properties come from RDF 1.2 reifiers, so claim nodes appear as ordinary nodes. Changes to
-the data use SPARQL Update, and Neo4j's drivers cannot connect.
+the data use SPARQL Update.
+
+Neo4j's drivers connect to the [Bolt listener](../USAGE.md#neo4j-drivers-over-bolt), which is
+off by default. It answers reads in auto-commit queries and transactions, with bookmarks and
+streamed results. A write clause fails, and indexes, constraints, users and most `SHOW` commands
+of Neo4j have no counterpart in Cypher.
 
 ## Translating Cypher to SPARQL
 

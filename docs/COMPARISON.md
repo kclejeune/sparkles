@@ -21,7 +21,7 @@ clustering.
 | Oxigraph | Shared RDF and SPARQL parser crates. | Oxigraph wins tiny single-call lookups. Native apps can move; browser WebAssembly stays on Oxigraph. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
 | Fluree | Commits, point-in-time reads and history. | Sparkles lacks Fluree-style commit signatures and multi-writer quorum (optional SHA-256 digests only). | [Operations](operations/README.md) |
 | Blazegraph / GraphDB / Stardog | Standard RDF, SPARQL 1.1 and rule/shape models. | Blazegraph lacks newer SHACL. Sparkles has no HA quorums, clusters, Kafka/ES connectors or live virtual SQL graphs. | [Blazegraph/GraphDB](compare/blazegraph-and-graphdb.md), [Stardog](compare/stardog.md) |
-| Property graphs / Neo4j | Directed labeled graphs with edge properties. | SPARQL and a read-only [openCypher](API.md#cypher) subset query the graph, and RDF 1.2 triple terms model edge properties. Multi-node clusters have no equivalent. | [Property graphs](compare/property-graphs.md) |
+| Property graphs / Neo4j | Directed labeled graphs with edge properties. | SPARQL and a read-only [openCypher](API.md#cypher) subset query the graph, also from Neo4j drivers over [Bolt](API.md#bolt). RDF 1.2 triple terms model edge properties. Multi-node clusters have no equivalent. | [Property graphs](compare/property-graphs.md) |
 
 See [Benchmarks](BENCHMARKS.md) for numbers, [known tradeoffs](BENCHMARKS.md#known-tradeoffs)
 where peers lead, [feature index](FEATURES.md) for scope and
@@ -164,7 +164,7 @@ No published benchmarks compare Sparkles against Neo4j
 - **Model:** global IRIs unify schemas without ID mapping, and RDF 1.2 triple terms attach
   properties to edges ([RDF graphs](learn/rdf-graphs.md#statements-about-statements)).
 - **Queries and algorithms:** read-only [openCypher](API.md#cypher) covers
-  matching and aggregation, and traversals also map to SPARQL property paths, [path search](search/README.md#path-search) and
+  matching and aggregation, over HTTP and for Neo4j drivers over [Bolt](API.md#bolt), and traversals also map to SPARQL property paths, [path search](search/README.md#path-search) and
   [graph algorithms](guides/analyze.md).
 - **Tradeoff:** Sparkles brings OWL 2 reasoning, SHACL/ShEx write guards and branches;
   Neo4j keeps native Cypher/GQL, a wider standalone GDS library and multi-node clustering.

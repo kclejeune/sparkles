@@ -5,8 +5,8 @@
 > **Phases:** Phase 1, the parser, the compiler, `/{ds}/cypher`, the CLI and the TCK
 > harness, is built without its benchmark set. Phases 2 and 3 are not built. Phase 2 adds list values in the engine, path enumeration, the MCP
 > tool and the UI. Phase 3 adds a Neo4j Query API route and stored Cypher queries. The
-> Bolt v5 bridge of [F29](F29-bolt-protocol/README.md) ships between Phases 1 and 2, as the
-> [delivery sequence](#delivery-sequence) records.
+> Bolt v5 bridge of [F29](F29-bolt-protocol/README.md), which comes between Phases 1 and 2 in the
+> [delivery sequence](#delivery-sequence), is built with the three schema procedures.
 >
 > **User docs:** [API](../API.md#cypher) and [Usage](../USAGE.md#cypher).
 >
