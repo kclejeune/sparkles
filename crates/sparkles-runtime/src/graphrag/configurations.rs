@@ -45,10 +45,6 @@ pub const REPORT_GRAPH_CONFLICT: &str = "report-graph-conflict";
 /// The start of the message, and the error code, of settings that cannot be used.
 pub const INVALID_SETTINGS: &str = "invalid-settings";
 
-/// A guarded graph that nothing writes, for a reader whose configuration has no reports
-/// graph of its own. No configuration may name a graph under this prefix.
-pub const NO_REPORTS_GRAPH: &str = "urn:x-sparkles:graphrag:footprint:none";
-
 const NAMED_MEMBERS: [&str; 2] = ["configurations", "defaultConfiguration"];
 
 /// The identity of an entry that states none, from its name.
@@ -684,8 +680,8 @@ pub fn selected_at(st: &AppState, ds: &Dataset, snap: &Snapshot) -> GraphragSett
 /// The graph `named`, or the default configuration's without one, when its reports in `snap`
 /// may be shown to whoever the guard proves the graph for. `None` when the settings cannot be
 /// used, when the graph's configuration does not own all of it, and when a graph that no
-/// configuration names holds the reports of several. A graph that the settings no longer name
-/// stays readable while it has one owner.
+/// configuration names holds the reports of several or a record that names no configuration.
+/// A graph that the settings no longer name stays readable while it has one owner.
 pub fn reports_graph_at(
     st: &AppState,
     ds: &Dataset,
@@ -710,9 +706,19 @@ pub fn reports_graph_at(
     let graph = named?;
     let one_owner = match snap.lookup_iri(graph) {
         None => true,
-        Some(g) => owners_of(snap).is_ok_and(|o| o.get(&g).is_none_or(|o| o.len() == 1)),
+        Some(g) => owners_of(snap).is_ok_and(|o| o.get(&g).is_none_or(is_one_configuration)),
     };
     one_owner.then(|| graph.to_string())
+}
+
+/// Whether the owners that a graph shows are one configuration. A record that is not the id
+/// of a configuration, such as an IRI, other text or the nil UUID, belongs to nobody.
+fn is_one_configuration(owners: &BTreeSet<String>) -> bool {
+    let ids: Option<BTreeSet<Uuid>> = owners
+        .iter()
+        .map(|o| Uuid::parse_str(o).ok().filter(|id| !id.is_nil()))
+        .collect();
+    ids.is_some_and(|ids| ids.len() == 1)
 }
 
 /// The statements by which a reports graph holds its hierarchy: the level and the current

@@ -105,11 +105,14 @@ pub(super) async fn groups(
             use sparkles_runtime::graphrag::configurations;
             // the graph that the request or the default report configuration names (spec
             // C22b), judged in the snapshot that is read. This comes before the cache, whose
-            // key does not hold the settings.
+            // key does not hold the settings, and a withheld graph is not queried at all.
             let named = req.named_reports_graph()?;
             match configurations::reports_graph_at(&st, &ds, &snap, named.as_deref()) {
                 Some(graph) => req.default_reports_graph(&graph),
-                None => req.withhold_reports(configurations::NO_REPORTS_GRAPH)?,
+                None => {
+                    let answer = sparkles::overview::withheld_groups(&snap, &req, &opts)?;
+                    return Ok(Json(answer).into_response());
+                }
             }
         }
         let ev_key = snap.evidence_visibility_key();

@@ -1796,7 +1796,7 @@ type GroupsRequest = {
 type GroupsAnswer = {
   commit: number;
   within: { class?: string; group?: string; size: number;
-            reports?: { graph: string; level: number };
+            reports?: { graph?: string; level: number };
             community?: string; level?: number; title?: string; folded?: boolean };
   grouping: { kind: "members" | "values" | "ranges" | "communities" | "reports";
               predicate: string | null; level?: number };
@@ -1872,10 +1872,11 @@ request reads. A caller without coverage gets `available: false`, `unavailable: 
 and a `reason`, with no groups, no counts and nothing that tells whether reports exist. A
 caller with coverage gets `unavailable: "none"` when the graph holds no communities. A
 graph whose reports are unavailable under the
-[report configurations](#report-configurations) answers in the same way and is not named
-in the answer. This holds for a request that names the graph in `graph` or in a group id.
-The grouping reads main, where reports are built, so `?branch=` naming another branch is a
-`400`, and `at` reads the reports as they were at that point of main.
+[report configurations](#report-configurations) answers in the same way without being
+read, and the answer leaves out `within.reports.graph`. This holds for a request that
+names the graph in `graph` or in a group id. The grouping reads main, where reports are
+built, so `?branch=` naming another branch is a `400`, and `at` reads the reports as they
+were at that point of main.
 
 ### Facets
 

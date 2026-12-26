@@ -4341,8 +4341,11 @@ export type GroupsAnswer = {
     class?: string;
     group?: string;
     size: number;
-    /** A GraphRAG grouping: its reports graph and the level the dataset opened at. */
-    reports?: { graph: string; level: number };
+    /**
+     * A GraphRAG grouping: its reports graph, absent when the server withholds it, and the
+     * level the dataset opened at.
+     */
+    reports?: { graph?: string; level: number };
     community?: string;
     level?: number;
     title?: string;

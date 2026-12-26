@@ -1612,6 +1612,10 @@ async fn a_review_does_not_bring_back_dropped_reports() {
         "DELETE DATA {{ GRAPH <{EXTERNAL}> {{ <{community}> <{}> <{rep}> }} }}",
         gr("report")
     );
+    let status = format!(
+        "DELETE WHERE {{ GRAPH <{EXTERNAL}> {{ <{rep}> <{}> ?status }} }}",
+        gr("status")
+    );
     for review in [
         json!({ "report": rep, "title": "An edited title" }),
         json!({ "report": rep, "status": "rejected" }),
@@ -1619,6 +1623,7 @@ async fn a_review_does_not_bring_back_dropped_reports() {
         for (removal, empty) in [
             (format!("DROP GRAPH <{EXTERNAL}>"), true),
             (link.clone(), false),
+            (status.clone(), false),
         ] {
             let at = format!("{review}, {removal}");
             let commits = ds.store.snapshot().commit;
@@ -1689,12 +1694,28 @@ async fn a_build_commits_only_to_the_reports_it_checked() {
         assert_eq!(triples(&f, EXTERNAL), mixed);
         write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
 
-        let e = build(Some(&format!("DROP GRAPH <{EXTERNAL}>")))
-            .unwrap_err()
-            .to_string();
-        assert!(e.starts_with("the reports changed during the run"), "{e}");
-        assert_eq!(triples(&f, EXTERNAL), Vec::<Vec<String>>::new());
-        write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+        let kept = triples(&f, EXTERNAL);
+        let level = gr("level");
+        for change in [
+            format!("DROP GRAPH <{EXTERNAL}>"),
+            // only the levels, with every report, link and status left as it was
+            format!(
+                "WITH <{EXTERNAL}> DELETE {{ ?c <{level}> ?l }} INSERT {{ ?c <{level}> 7 }} \
+                 WHERE {{ ?c <{level}> ?l }}"
+            ),
+        ] {
+            write(&change);
+            let changed = triples(&f, EXTERNAL);
+            assert_ne!(changed, kept, "{change}");
+            write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+            let e = build(Some(&change)).unwrap_err().to_string();
+            assert!(
+                e.starts_with("the reports changed during the run"),
+                "{change}: {e}"
+            );
+            assert_eq!(triples(&f, EXTERNAL), changed, "{change}");
+            write(&format!("COPY <{KEPT}> TO <{EXTERNAL}>"));
+        }
 
         // a direct write elsewhere does not stop a build
         let elsewhere = "INSERT DATA { GRAPH <urn:elsewhere> { <urn:a> <urn:b> <urn:c> } }";
@@ -1706,17 +1727,21 @@ async fn a_build_commits_only_to_the_reports_it_checked() {
 
 /// The Explore overview shows no reports that the settings make unavailable, whether the
 /// request names their graph, opens a group of an earlier answer, or was answered from the
-/// same commit before.
+/// same commit before. No other graph is read in their place, also not one with a reserved
+/// name that a direct write filled.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_overview_shows_no_unavailable_reports() {
     const REPORTS: &str = "urn:x-sparkles:graphrag:reports";
     const KEPT: &str = "urn:x-sparkles:graphrag:kept";
+    // no configuration may name a graph with this prefix
+    const RESERVED: &str = "urn:x-sparkles:graphrag:footprint:none";
     let (f, mix, v) = two_histories().await;
     let ds = f.st.datasets().get("org").cloned().unwrap();
     let write = |text: &str| {
         sparkles::sparql::update::update(&ds.store, text, &Default::default()).unwrap();
     };
     write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
+    write(&format!("COPY <{EXTERNAL}> TO <{RESERVED}>"));
     let groups = |body: Value| {
         let app = f.app.clone();
         async move {
@@ -1754,6 +1779,8 @@ async fn the_overview_shows_no_unavailable_reports() {
                     assert_eq!(b["groups"], json!([]), "{at}: {b}");
                     assert!(b.get("members").is_none(), "{at}: {b}");
                     assert!(!b.to_string().contains(graph), "{at}: {b}");
+                    assert_eq!(b["unavailable"], "none", "{at}: {b}");
+                    assert!(b["within"]["reports"].get("graph").is_none(), "{at}: {b}");
                 }
             }
         }
@@ -1768,6 +1795,11 @@ async fn the_overview_shows_no_unavailable_reports() {
     store(&f, &invalid);
     for graph in [EXTERNAL, REPORTS, KEPT] {
         shown(graph, false, "invalid settings").await;
+    }
+    for body in [json!({ "by": { "reports": {} } }), named(RESERVED)] {
+        let b = groups(body.clone()).await;
+        assert_eq!(b["available"], false, "invalid settings: {body}: {b}");
+        assert_eq!(b["groups"], json!([]), "invalid settings: {body}: {b}");
     }
     // each configuration names the other one's graph
     let mut exchanged = v.clone();
@@ -1786,6 +1818,33 @@ async fn the_overview_shows_no_unavailable_reports() {
     // a mixed graph that no configuration names belongs to nobody either
     write(&format!("COPY <{EXTERNAL}> TO <{KEPT}>"));
     shown(KEPT, false, "mixed and not configured").await;
+
+    // so does one whose records name no configuration, although they all agree
+    write(&format!("COPY <{RESERVED}> TO <{KEPT}>"));
+    shown(KEPT, true, "one owner").await;
+    let owner = gr("reportConfiguration");
+    let nil = format!("\"{}\"", uuid::Uuid::nil());
+    for (record, expected) in [
+        ("<urn:somebody>", false),
+        ("\"unknown\"", false),
+        ("\"\"", false),
+        (nil.as_str(), false),
+        // a configuration that the settings no longer hold
+        ("\"6f1f3c1e-5d0b-4c39-9a55-0d7a6e1c2b3f\"", true),
+    ] {
+        write(&format!(
+            "WITH <{KEPT}> DELETE {{ ?s <{owner}> ?o }} INSERT {{ ?s <{owner}> {record} }} \
+             WHERE {{ ?s <{owner}> ?o }}"
+        ));
+        let b = groups(named(KEPT)).await;
+        assert_eq!(b["available"], expected, "{record}: {b}");
+        shown(KEPT, expected, "one record").await;
+    }
+    // without any record the reports are the default identity's
+    write(&format!(
+        "DELETE WHERE {{ GRAPH <{KEPT}> {{ ?s <{owner}> ?o }} }}"
+    ));
+    shown(KEPT, true, "no record").await;
 }
 
 /// The memory brief, `recall` and `community_reports` look at the owner in the state they

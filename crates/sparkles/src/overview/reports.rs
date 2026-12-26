@@ -28,12 +28,15 @@ use super::groups::{
 };
 use super::{By, GroupsRequest, MAX_EDGES, Within};
 use crate::error::{Error, Result};
+use crate::sparql::QueryOptions;
+use crate::store::Snapshot;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oxrdf::Term;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as J, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The namespace of the graphs the disclosure guard protects (C22 §6.1).
 pub const GUARDED_PREFIX: &str = "urn:x-sparkles:graphrag:";
@@ -60,10 +63,9 @@ pub(super) fn is_reports_id(id: &str) -> bool {
     id.starts_with(ID_PREFIX)
 }
 
-/// The reports graph and the start level that a group id names.
-pub(super) fn graph_of(id: &str) -> Result<(String, u32)> {
-    let set = Set::decode(id).map_err(Error::invalid)?;
-    Ok((set.graph, set.level))
+/// The reports graph that a group id names.
+pub(super) fn graph_of(id: &str) -> Result<String> {
+    Ok(Set::decode(id).map_err(Error::invalid)?.graph)
 }
 
 /// Refuse a graph that cannot be a reports graph: one outside the guarded namespace, the
@@ -306,8 +308,9 @@ fn lit(t: Option<&Term>) -> Option<String> {
 }
 
 /// The answer when the caller may not read the reports graph or it holds no
-/// communities: nothing of the graph but the reason.
-fn unavailable(graph: &str, level: u32, access: bool) -> J {
+/// communities: nothing of the graph but the reason. A server that withholds the graph
+/// leaves out its name.
+fn unavailable(graph: Option<&str>, level: u32, access: bool) -> J {
     let (code, reason) = if access {
         (
             "access",
@@ -319,11 +322,15 @@ fn unavailable(graph: &str, level: u32, access: bool) -> J {
             "No GraphRAG communities were built for this dataset at this state.",
         )
     };
+    let mut reports = json!({ "level": level });
+    if let Some(g) = graph {
+        reports["graph"] = J::from(g);
+    }
     json!({
         "available": false,
         "unavailable": code,
         "reason": reason,
-        "within": { "reports": { "graph": graph, "level": level }, "size": 0 },
+        "within": { "reports": reports, "size": 0 },
         "grouping": { "kind": "reports", "predicate": null, "level": level },
         "communities": false,
         "groups": [],
@@ -332,9 +339,9 @@ fn unavailable(graph: &str, level: u32, access: bool) -> J {
     })
 }
 
-/// The answer to a request that reads reports.
-pub(super) fn answer(run: &Run<'_>, req: &GroupsRequest) -> Result<J> {
-    let (set, group) = match (&req.within, &req.by) {
+/// The set of a reports hierarchy that a request reads, and the group id it opens.
+fn requested(req: &GroupsRequest) -> Result<(Set, Option<String>)> {
+    Ok(match (&req.within, &req.by) {
         (Within::Dataset, By::Reports(r)) => (
             Set {
                 graph: r
@@ -360,19 +367,43 @@ pub(super) fn answer(run: &Run<'_>, req: &GroupsRequest) -> Result<J> {
             (set, Some(id.clone()))
         }
         _ => return Err(Error::invalid("this request does not read reports")),
-    };
-    // the guard decides against the snapshot the queries read (C22 §6.3): an unproven
-    // reader learns nothing of the graph, not even whether the group it named exists
-    let readable = match &run.opts.graphs {
+    })
+}
+
+/// Whether the caller's view reads `graph`. The guard decides against the snapshot the
+/// queries read (C22 §6.3): an unproven reader learns nothing of the graph, not even
+/// whether the group it named exists.
+fn readable(snap: &Arc<Snapshot>, opts: &QueryOptions, graph: &str) -> bool {
+    match &opts.graphs {
         None => true,
-        Some(v) => v.bound(&run.snap).read.allows_iri(&set.graph),
-    };
-    if !readable {
-        return Ok(unavailable(&set.graph, set.level, true));
+        Some(v) => v.bound(snap).read.allows_iri(graph),
+    }
+}
+
+/// The answer to a request whose reports the server withholds. It runs no query, so it
+/// holds nothing of any graph, and it names neither the graph nor the group.
+pub(super) fn withheld(
+    snap: &Arc<Snapshot>,
+    req: &GroupsRequest,
+    opts: &QueryOptions,
+) -> Result<J> {
+    let (set, _) = requested(req)?;
+    Ok(unavailable(
+        None,
+        set.level,
+        !readable(snap, opts, &set.graph),
+    ))
+}
+
+/// The answer to a request that reads reports.
+pub(super) fn answer(run: &Run<'_>, req: &GroupsRequest) -> Result<J> {
+    let (set, group) = requested(req)?;
+    if !readable(&run.snap, run.opts, &set.graph) {
+        return Ok(unavailable(Some(&set.graph), set.level, true));
     }
     let levels = run.levels(&set.graph)?;
     if levels.is_empty() {
-        return Ok(unavailable(&set.graph, set.level, false));
+        return Ok(unavailable(Some(&set.graph), set.level, false));
     }
     let a = Answer { run, set, levels };
     a.answer(req, group)

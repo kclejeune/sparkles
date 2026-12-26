@@ -231,29 +231,10 @@ impl GroupsRequest {
     /// reports. A server decides on this graph whether the reports may be shown.
     pub fn named_reports_graph(&self) -> Result<Option<String>> {
         match (&self.within, &self.by) {
-            (Within::Group(g), _) if reports::is_reports_id(g) => {
-                reports::graph_of(g).map(|(graph, _)| Some(graph))
-            }
+            (Within::Group(g), _) if reports::is_reports_id(g) => reports::graph_of(g).map(Some),
             (_, By::Reports(r)) => Ok(r.graph.clone()),
             _ => Ok(None),
         }
-    }
-
-    /// Turn a request that reads reports into one of `empty`, a graph that holds none, so
-    /// that its answer says that there are no communities and names nothing of the graph or
-    /// the group that was asked for.
-    pub fn withhold_reports(&mut self, empty: &str) -> Result<()> {
-        let level = match (&self.within, &self.by) {
-            (Within::Group(g), _) if reports::is_reports_id(g) => Some(reports::graph_of(g)?.1),
-            (_, By::Reports(r)) => r.level,
-            _ => return Ok(()),
-        };
-        self.within = Within::Dataset;
-        self.by = By::Reports(ReportsBy {
-            graph: Some(empty.to_string()),
-            level,
-        });
-        Ok(())
     }
 
     /// Refuse a request that reads GraphRAG reports on a branch other than `main`. The
@@ -353,6 +334,20 @@ pub fn groups_at(snap: Arc<Snapshot>, req: &GroupsRequest, opts: &QueryOptions) 
     if let Some(o) = answer.as_object_mut() {
         o.insert("commit".into(), commit.into());
     }
+    Ok(answer)
+}
+
+/// The answer to `req`, which reads GraphRAG reports, when a server withholds the reports
+/// graph that it asks for, such as one whose settings are invalid. It has the form of an
+/// answer without communities, reads no graph, and names neither the graph nor the group.
+/// `unavailable` is `access` when the view of `opts` does not prove the graph anyway.
+pub fn withheld_groups(
+    snap: &Arc<Snapshot>,
+    req: &GroupsRequest,
+    opts: &QueryOptions,
+) -> Result<J> {
+    let mut answer = reports::withheld(snap, req, opts)?;
+    answer["commit"] = snap.commit.into();
     Ok(answer)
 }
 

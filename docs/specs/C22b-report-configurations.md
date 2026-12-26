@@ -278,9 +278,12 @@ checks the owner under the same lock, and compares the levels, report links and 
 the graph with those of its last check.
 
 The Explore overview applies the same rules to a graph that a request names and to the
-graph in a group id, before it looks for a cached answer. Unusable settings withhold every
-graph. A graph that no configuration names stays readable while it holds the reports of one
-configuration, so that a group of an earlier answer still opens after the settings moved.
+graph in a group id, before it looks for a cached answer. A withheld graph is answered
+without a query. Unusable settings withhold every graph. A graph that no configuration names
+stays readable while it holds the reports of one configuration, so that a group of an
+earlier answer still opens after the settings moved. An owner record that is not a non-nil
+UUID names no configuration and withholds the graph, and reports without a record belong to
+the default identity.
 
 A refresh writes a report again when the language of its text is not the configured one,
 because no fact shows that change. The levels, the resolution and the smallest community

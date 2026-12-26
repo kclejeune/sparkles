@@ -12,7 +12,7 @@ use serde_json::{Value as J, json};
 use sparkles::Dataset;
 use sparkles::access::{GraphAccess, Graphs};
 use sparkles::branch::BranchOptions;
-use sparkles::overview::GroupsRequest;
+use sparkles::overview::{GroupsRequest, withheld_groups};
 use sparkles::sparql::QueryOptions;
 use std::sync::Arc;
 
@@ -469,6 +469,51 @@ fn a_view_without_the_reports_graph_learns_nothing() {
         .unwrap();
     assert_eq!(a["available"], true);
     assert_eq!(a["groups"][0]["label"], "Team A");
+}
+
+/// A server that withholds the reports answers without a query: the answer names neither
+/// the graph nor the group, and a view that does not prove the graph is told of its access
+/// only.
+#[test]
+fn withheld_reports_say_nothing_of_their_graph() {
+    let ds = dataset();
+    let t = top(&ds);
+    let id = t["groups"][0]["id"].as_str().unwrap();
+    let view = |proven: &[String]| QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(
+            Graphs::All.guarded("urn:x-sparkles:graphrag:*", proven),
+            Graphs::none(),
+        ))),
+        ..Default::default()
+    };
+    let snap = ds.store().snapshot();
+    for (opts, why) in [
+        (QueryOptions::default(), "none"),
+        (view(&[REPORTS.to_string()]), "none"),
+        (view(&[]), "access"),
+    ] {
+        for body in [
+            json!({ "by": { "reports": {} } }),
+            json!({ "by": { "reports": { "graph": REPORTS } } }),
+            json!({ "within": { "group": id } }),
+            json!({ "within": { "group": id }, "by": "members" }),
+        ] {
+            let a = withheld_groups(&snap, &req(body.clone()), &opts).unwrap();
+            assert_eq!(a["available"], false, "{body}: {a}");
+            assert_eq!(a["unavailable"], why, "{body}: {a}");
+            assert_eq!(a["commit"], snap.commit, "{body}: {a}");
+            assert_eq!(a["groups"], json!([]), "{body}: {a}");
+            assert_eq!(
+                a["within"],
+                json!({ "reports": { "level": 0 }, "size": 0 }),
+                "{body}: {a}"
+            );
+            let text = a.to_string();
+            for secret in [REPORTS, id, "Team", "urn:c:", "urn:r:"] {
+                assert!(!text.contains(secret), "{body} names {secret}: {text}");
+            }
+        }
+    }
 }
 
 #[test]
