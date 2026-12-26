@@ -109,6 +109,8 @@ binding-deps = [
   "crates/sparkles-backup/src/**",
   "crates/sparkles-core/*.toml",
   "crates/sparkles-core/src/**",
+  "crates/sparkles-cypher/*.toml",
+  "crates/sparkles-cypher/src/**",
   "crates/sparkles-evidence/*.toml",
   "crates/sparkles-evidence/src/**",
   "crates/sparkles-fmt/*.toml",
