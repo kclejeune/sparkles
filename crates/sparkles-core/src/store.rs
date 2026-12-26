@@ -5965,6 +5965,18 @@ impl Store {
         self.resolve_with(at, head)
     }
 
+    /// [`resolve`](Self::resolve), waiting for a writer and for the history's locks only
+    /// until `o` is cancelled or past its deadline, as
+    /// [`head_commit_until`](Self::head_commit_until) does.
+    pub fn resolve_until(
+        &self,
+        at: &crate::history::At,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<crate::history::Resolved> {
+        let head = self.head_commit_until(o)?;
+        self.resolve_in(at, head, o)
+    }
+
     fn resolve_with(
         &self,
         at: &crate::history::At,

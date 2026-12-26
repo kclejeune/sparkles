@@ -261,13 +261,28 @@ pub(super) async fn changes(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let at = selector(&params, "after")?.unwrap_or(At::Head);
+    // a page that streams share is read under the server's limit, not one stream's
+    let timeout = if sse {
+        st.default_timeout
+    } else {
+        timeout_param(&st, &params)
+    };
+    // The controls come before the first wait: a selector other than a commit number asks
+    // for the head, which waits for a writer. A client that goes away stops the reads.
+    let started = Instant::now();
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
     let after = match (last_event, &at) {
         (Some(n), _) => n,
         // a commit number needs no catalog record: the change log may hold the commit
         (None, At::Commit(n)) => *n,
         (None, _) => {
             let ds = ds.clone();
-            blocking(move || Ok(ds.store.resolve(&at)?.commit.seq)).await?
+            let o = sparkles::guard::WriteOptions {
+                cancel: Some(cancel.clone()),
+                deadline: started.checked_add(timeout),
+                ..Default::default()
+            };
+            blocking(move || Ok(ds.store.resolve_until(&at, &o)?.commit.seq)).await?
         }
     };
     let mut ask = Ask {
@@ -279,24 +294,22 @@ pub(super) async fn changes(
         graphs,
         graph,
         cancel: None,
-        // a page that streams share is read under the server's limit, not one stream's
-        timeout: if sse {
-            st.default_timeout
-        } else {
-            timeout_param(&st, &params)
-        },
+        timeout,
     };
     let scope = ask.scope();
     if sse {
         return Ok(event_stream(st, ds, ask, fmt, p).into_response());
     }
-    // a client that goes away stops the read
-    let (cancel, _cancel_on_drop) = cancel_on_drop();
     ask.cancel = Some(cancel);
     let caller = p;
     // subscribe before reading, so a commit made in between wakes the wait
     let mut rx = ds.store.subscribe_commits();
-    let mut p = page(&ds, &ask).await?;
+    // the selector and the first page share one timeout
+    let first = Ask {
+        timeout: timeout.saturating_sub(started.elapsed()),
+        ..ask.clone()
+    };
+    let mut p = page(&ds, &first).await?;
     // a wait ends when the caller's access does, which answers `access-changed` below
     let until = Instant::now() + wait;
     while p.commits.is_empty()

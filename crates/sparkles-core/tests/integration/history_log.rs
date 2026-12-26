@@ -2743,6 +2743,58 @@ fn periods_charge_a_large_filter_that_matches_nothing() {
 }
 
 #[test]
+fn a_selector_is_resolved_under_its_controls() {
+    use sparkles_core::guard::WriteOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let s = Store::in_memory(opts());
+    upd(&s, "INSERT DATA { <urn:a> <urn:p> 1 }");
+    s.create_snapshot("pin", &At::Head, None).unwrap();
+    let selectors = [
+        At::Head,
+        At::Time(s.head_commit().timestamp_ms),
+        At::Snapshot("pin".into()),
+    ];
+    let run = |at: &At, o: WriteOptions| {
+        std::thread::scope(|t| t.spawn(|| s.resolve_until(at, &o)).join().unwrap())
+            .map(|r| r.commit.seq)
+    };
+    let writer = s.write();
+    for at in &selectors {
+        let late = run(
+            at,
+            WriteOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(50)),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(late, Err(Error::Timeout)), "{at}: {late:?}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run(
+                at,
+                WriteOptions {
+                    cancel: Some(cancel.clone()),
+                    ..Default::default()
+                },
+            )
+        });
+        assert!(
+            matches!(cancelled, Err(Error::Cancelled)),
+            "{at}: {cancelled:?}"
+        );
+    }
+    drop(writer);
+    for at in &selectors {
+        assert_eq!(run(at, WriteOptions::default()).unwrap(), 1, "{at}");
+    }
+}
+
+#[test]
 fn a_history_query_waits_for_a_writer_under_its_controls() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

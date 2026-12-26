@@ -8248,6 +8248,7 @@ write-ahead logs or the [change log](#history-queries) still hold, as for diffs.
 | `wait` | Seconds to wait for a commit when there is none after `after`, at most 60 (default 0). |
 | `format` | `json` (default), `patch` or `patch-binary`, in place of `Accept`. |
 | `graph` | A graph IRI or `default`, for the changes in one graph. `default` alone means the default graph too. |
+| `timeout` | Seconds that a read may take, as for a query. A read past it is `408`. |
 
 The JSON body lists the commits with their changes. `next` and the `Sparkles-Changes-Next`
 header name the commit to ask after next, and `Sparkles-Head` carries the head:
@@ -8304,8 +8305,10 @@ For a caller limited to some graphs, `head` and each `commit` leave out the coun
 digest that cover the whole dataset, also on a page without commits.
 
 A read of the feed takes the `timeout` parameter of a query and stops when its client
-disconnects. In a long poll the timeout applies to each read and not to the wait. An event
-stream reads its pages under the server's default timeout, since streams share them.
+disconnects. The first read includes finding the commit that `after` names, which can wait
+for a writer. In a long poll the timeout applies to each read and not to the wait. An event
+stream resolves `after` and reads its pages under the server's default timeout, since
+streams share the pages.
 
 **Long polling.** With `wait=N`, a request that finds no commit after `after` waits up to
 N seconds for one and then answers, with an empty list if none came. The server wakes

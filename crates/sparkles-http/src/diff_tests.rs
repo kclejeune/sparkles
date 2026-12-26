@@ -299,6 +299,60 @@ async fn the_change_feed_keeps_its_timeout() {
     }
 }
 
+/// A start that is not a commit number is resolved against the head, which waits for a
+/// writer. The wait ends at the request's timeout, and at the server's for an event stream.
+#[tokio::test]
+async fn the_change_feed_resolves_its_start_under_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(
+            dir.path(),
+            StoreOptions::default(),
+            Duration::from_millis(300),
+        )
+        .unwrap(),
+    );
+    state.attach("h", DbType::Persistent, None).unwrap();
+    let app = router(state.clone());
+    let ds = state.datasets()["h"].clone();
+    update(&app, "h", "INSERT DATA { <urn:a> <urn:p> 1 }").await;
+    ds.store
+        .create_snapshot("pin", &sparkles::history::At::Head, None)
+        .unwrap();
+    let starts = [
+        "/h/changes",
+        "/h/changes?after=head",
+        "/h/changes?after=time:2099-01-01T00:00:00Z",
+        "/h/changes?after=snapshot:pin",
+    ];
+    let ask = async |uri: &str, accept: &str| {
+        let req = Request::get(uri)
+            .header(header::ACCEPT, accept)
+            .body(Body::empty())
+            .unwrap();
+        // the body of an event stream stays open, so only the status is read
+        tokio::time::timeout(Duration::from_secs(20), app.clone().oneshot(req))
+            .await
+            .unwrap_or_else(|_| panic!("{uri} as {accept} waits for the writer"))
+            .unwrap()
+            .status()
+    };
+    let writer = ds.store.write();
+    for uri in starts {
+        for accept in ["application/json", "text/event-stream"] {
+            assert_eq!(
+                ask(uri, accept).await,
+                StatusCode::REQUEST_TIMEOUT,
+                "{uri} as {accept}"
+            );
+        }
+    }
+    drop(writer);
+    for uri in starts {
+        assert_eq!(ask(uri, "text/event-stream").await, StatusCode::OK, "{uri}");
+    }
+}
+
 /// The `data:` of each `commit` event a stream sends until `n` arrived, and their ids.
 async fn read_events(body: &mut axum::body::BodyDataStream, n: usize) -> Vec<(String, String)> {
     use futures_util::StreamExt;
