@@ -923,7 +923,7 @@ pub struct AppStateBuilder {
 // generation of each configured index type. Pinned generations share it.
 fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::CatalogOptions> {
     let mut options: sparkles::CatalogOptions = store.clone().into();
-    // `prepare_open` starts the views with the server's host
+    // `prepare_open`, or the first lookup, starts the views with the server's host
     options.dataset.defer_views = true;
     if let Some(work) = work {
         #[cfg(feature = "reasoning")]
@@ -1001,6 +1001,9 @@ fn retained_warm_caches_leave_room_for_vector_search_and_spatial_build() {
         "ready"
     );
 }
+
+/// What an attach runs on the opened dataset before the catalog publishes it.
+type PrepareAttached<'a> = &'a dyn Fn(&sparkles::Dataset) -> sparkles::Result<()>;
 
 impl AppStateBuilder {
     /// Start building a catalog-backed [`AppState`] rooted at `data_dir`.
@@ -2019,6 +2022,13 @@ impl AppState {
         }
         let dataset = self.catalog.get(name)?;
         let info = self.catalog.info(name)?;
+        if let Some(ds) = self.routed(name, &dataset) {
+            return Some(ds);
+        }
+        // A catalog that opened with the state was opened without the server's host. The
+        // first lookup of its datasets prepares their views, and a concurrent one does not
+        // return the dataset before that either.
+        crate::http::prepare_views(self, name, &dataset);
         let mut routing = self.routing.lock();
         if let Some(ds) = routing.get(name)
             && ds.open_id == dataset.state().open_id
@@ -2031,6 +2041,15 @@ impl AppState {
             return None;
         }
         Some(self.wrap_and_cache(&mut routing, name, info.kind, dataset, info.attached))
+    }
+
+    /// The routing object of this opening of `name`, once one is published.
+    fn routed(&self, name: &str, dataset: &sparkles::Dataset) -> Option<Arc<Dataset>> {
+        self.routing
+            .lock()
+            .get(name)
+            .filter(|ds| ds.open_id == dataset.state().open_id)
+            .cloned()
     }
 
     fn wrap_and_cache(
@@ -2126,6 +2145,10 @@ impl AppState {
         kind: DbType,
         dataset: sparkles::Dataset,
     ) -> Arc<Dataset> {
+        if let Some(ds) = self.routed(name, &dataset) {
+            return ds;
+        }
+        crate::http::prepare_views(self, name, &dataset);
         let mut routing = self.routing.lock();
         if let Some(ds) = routing.get(name)
             && ds.open_id == dataset.state().open_id
@@ -2147,18 +2170,22 @@ impl AppState {
                     .unwrap_or_else(|| self.data_dir.join("databases").join(name)),
             ),
         };
-        self.attach_with(name, || self.catalog.attach(name, source))
+        self.attach_with(name, |prepare| {
+            self.catalog.attach_with(name, source, prepare)
+        })
     }
 
     /// Attach a local database without permitting implicit creation at open time.
     pub fn attach_existing(&self, name: &str, root: &Path) -> Result<Arc<Dataset>> {
-        self.attach_with(name, || self.catalog.attach_existing(name, root))
+        self.attach_with(name, |prepare| {
+            self.catalog.attach_existing_with(name, root, prepare)
+        })
     }
 
     fn attach_with(
         &self,
         name: &str,
-        open: impl FnOnce() -> sparkles::Result<sparkles::Dataset>,
+        open: impl FnOnce(PrepareAttached<'_>) -> sparkles::Result<sparkles::Dataset>,
     ) -> Result<Arc<Dataset>> {
         self.catalog.set_defaults(sparkles::DatasetOptions {
             store: self.store_opts.clone(),
@@ -2166,9 +2193,8 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        open()?;
+        open(&|ds| self.prepare_attached(name, ds))?;
         let dataset = self.get(name).expect("attached");
-        crate::http::prepare_views(self, name, &dataset.dataset);
         if self.data_dir.as_os_str().is_empty()
             && let Some(root) = dataset.store.root()
             && let Err(error) = crate::resources::load::clean_staging(root)
@@ -2198,10 +2224,16 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        self.catalog.attach_expected(name, source)?;
-        let dataset = self.get(name).expect("attached");
-        crate::http::prepare_views(self, name, &dataset.dataset);
-        Ok(dataset)
+        self.catalog
+            .attach_expected_with(name, source, |ds| self.prepare_attached(name, ds))?;
+        Ok(self.get(name).expect("attached"))
+    }
+
+    /// Bring the views of a dataset to the head before the catalog publishes it as an
+    /// attachment.
+    fn prepare_attached(&self, name: &str, ds: &sparkles::Dataset) -> sparkles::Result<()> {
+        crate::http::prepare_views(self, name, ds);
+        Ok(())
     }
 
     /// Whether any dataset is being deleted or renamed now, or has its store swapped

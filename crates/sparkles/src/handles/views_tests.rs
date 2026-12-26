@@ -918,3 +918,94 @@ fn a_deferred_dataset_waits_for_its_host() {
     ds.update("INSERT DATA { <urn:a> <urn:p> 1 }").unwrap();
     assert_eq!(ds.views().get("v").unwrap().state, ViewState::Current);
 }
+
+/// An in-memory branch is in the cache before its views are prepared, since its creation
+/// holds locks that an evaluation must not wait under. A lookup meanwhile waits for the
+/// views, and creating a branch from it does not.
+#[test]
+fn a_new_memory_branch_is_handed_out_with_its_views() {
+    use crate::branch::BranchOptions;
+    use crate::incr::{Maintenance, OnFailure, ViewState};
+    use std::sync::mpsc;
+    const WAIT: Duration = Duration::from_secs(20);
+    let data = |from: usize, n: usize| {
+        let rows: String = (from..from + n)
+            .map(|i| format!("<urn:s{i}> <urn:v> \"value {i}\" . "))
+            .collect();
+        format!("INSERT DATA {{ {rows} }}")
+    };
+    let ds = Dataset::memory();
+    ds.update(&data(0, 5)).unwrap();
+    let def = ViewDef {
+        maintenance: Maintenance::Commit,
+        on_failure: Some(OnFailure::Reject),
+        memory_bytes: 1 << 20,
+        branches: vec!["*".into()],
+        ..ViewDef::table("SELECT ?s ?v WHERE { ?s <urn:v> ?v }")
+    };
+    ds.views().put("guard", def).unwrap();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    *ds.state().before_branch_views.lock() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(WAIT);
+    }));
+    let creator = {
+        let ds = ds.clone();
+        std::thread::spawn(move || ds.create_branch("dev", &BranchOptions::default()).unwrap())
+    };
+    entered.recv_timeout(WAIT).unwrap();
+    // the creation is at the views of the branch, which other threads can look up
+    let (found_tx, found) = mpsc::channel();
+    let lookups: Vec<_> = [false, true]
+        .into_iter()
+        .map(|cached| {
+            let (ds, found) = (ds.clone(), found_tx.clone());
+            std::thread::spawn(move || {
+                let dev = if cached {
+                    ds.cached_branch("dev").unwrap().unwrap()
+                } else {
+                    ds.branch("dev").unwrap()
+                };
+                found.send(dev).unwrap();
+            })
+        })
+        .collect();
+    let (forked_tx, forked) = mpsc::channel();
+    let forker = {
+        let ds = ds.clone();
+        std::thread::spawn(move || {
+            let from_dev = BranchOptions {
+                from: "dev".into(),
+                ..Default::default()
+            };
+            ds.create_branch("child", &from_dev).unwrap();
+            forked_tx.send(()).unwrap();
+        })
+    };
+    forked
+        .recv_timeout(WAIT)
+        .expect("a branch creation does not wait for the views of its source");
+    let early = found.recv_timeout(Duration::from_millis(200));
+    release.send(()).unwrap();
+    assert!(
+        matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+        "a lookup returned the branch before its views were prepared"
+    );
+    for _ in 0..2 {
+        let dev = found.recv_timeout(WAIT).unwrap();
+        let refused = dev.update(&data(100, 20_000)).unwrap_err();
+        assert_eq!(refused.code(), "view-maintenance", "{refused}");
+    }
+    creator.join().unwrap();
+    forker.join().unwrap();
+    for lookup in lookups {
+        lookup.join().unwrap();
+    }
+    for name in ["dev", "child"] {
+        let branch = ds.branch(name).unwrap();
+        branch.update(&data(50, 1)).unwrap();
+        let view = branch.views().get("guard").unwrap();
+        assert_eq!((view.state, view.rows), (ViewState::Current, 6), "{name}");
+    }
+}

@@ -807,11 +807,23 @@ impl Catalog {
     /// because it comes from a close callback of this catalog, leaves the name taken
     /// for the program that expects it.
     pub fn attach_expected(&self, name: &str, source: Attach) -> Result<Dataset> {
+        self.attach_expected_with(name, source, |_| Ok(()))
+    }
+
+    /// Like [`attach_expected`](Self::attach_expected), running `prepare` on the opened
+    /// dataset before it is published ([`attach_with`](Self::attach_with)).
+    #[doc(hidden)]
+    pub fn attach_expected_with(
+        &self,
+        name: &str,
+        source: Attach,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<Dataset> {
         let _g = self.manage()?;
         if !self.inner.expected.lock().contains_key(name) {
             return Err(Error::Conflict(format!("dataset /{name} is not expected")));
         }
-        let result = self.attach_locked(name, source);
+        let result = self.attach_locked(name, source, prepare);
         self.inner.expected.lock().remove(name);
         result
     }
@@ -1319,24 +1331,55 @@ impl Catalog {
         Ok(ds)
     }
     pub fn attach(&self, name: &str, source: Attach) -> Result<Dataset> {
+        self.attach_with(name, source, |_| Ok(()))
+    }
+    /// Like [`attach`](Self::attach), running `prepare` on the opened dataset before it is
+    /// published to readers and writers. If `prepare` fails, nothing is attached. Other
+    /// management of the catalog waits meanwhile, as it does while the store opens, and
+    /// `prepare` must not manage the catalog itself.
+    #[doc(hidden)]
+    pub fn attach_with(
+        &self,
+        name: &str,
+        source: Attach,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<Dataset> {
         let _g = self.manage()?;
         self.available(name, false)?;
-        self.attach_locked(name, source)
+        self.attach_locked(name, source, prepare)
     }
     /// Attach a persistent dataset without creating its root or an empty generation
     /// if the directory disappears before the store takes its lock.
     pub fn attach_existing(&self, name: &str, root: &Path) -> Result<Dataset> {
+        self.attach_existing_with(name, root, |_| Ok(()))
+    }
+    /// Like [`attach_existing`](Self::attach_existing), running `prepare` on the opened
+    /// dataset before it is published ([`attach_with`](Self::attach_with)).
+    #[doc(hidden)]
+    pub fn attach_existing_with(
+        &self,
+        name: &str,
+        root: &Path,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<Dataset> {
         let _g = self.manage()?;
         self.available(name, false)?;
         let ds = self.open_existing_at(name, root, None)?;
+        prepare(&ds)?;
         self.insert_attachment(name, DatasetKind::Persistent, ds)
     }
-    fn attach_locked(&self, name: &str, source: Attach) -> Result<Dataset> {
+    fn attach_locked(
+        &self,
+        name: &str,
+        source: Attach,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<Dataset> {
         let (kind, loc) = match &source {
             Attach::Memory => (DatasetKind::Memory, None),
             Attach::Directory(p) => (DatasetKind::Persistent, Some(p.as_path())),
         };
         let ds = self.open_dataset(name, kind, loc)?;
+        prepare(&ds)?;
         self.insert_attachment(name, kind, ds)
     }
     fn insert_attachment(&self, name: &str, kind: DatasetKind, ds: Dataset) -> Result<Dataset> {

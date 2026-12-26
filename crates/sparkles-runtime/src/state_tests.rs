@@ -10,6 +10,8 @@ static TASK_START_HOOK: TaskHooks = Mutex::new(BTreeMap::new());
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
 pub enum HookPoint {
     BeforeMutation,
+    /// before the views maintained at commit are prepared for a dataset that opened
+    PreparingViews,
     #[cfg(feature = "otel")]
     RenamePublished,
     RenameCleanup,

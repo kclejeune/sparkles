@@ -170,6 +170,9 @@ pub fn declassified(ds: &str, view: &str, def: &sparkles::incr::ViewDef, p: &Pri
 /// runs in a thread that opens a dataset or a branch and never under the routing lock.
 pub fn prepare(st: &AppState, name: &str, ds: &sparkles::Dataset) {
     if ds.inner_state().views.has_commit_views() {
+        #[cfg(any(test, feature = "failpoints"))]
+        st.lifecycle_hooks
+            .run(crate::state::tests::HookPoint::PreparingViews, name);
         start(st, name, ds);
         ds.prepare_views();
     }
@@ -196,33 +199,62 @@ pub fn manage_refused(ds: &str, view: &str, p: &Principal, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::HookPoint;
     use sparkles::catalog::DatasetKind;
     use sparkles::incr::{Maintenance, OnFailure, ViewDef, ViewState};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn data(from: usize, n: usize) -> String {
+        let rows: String = (from..from + n)
+            .map(|i| format!("<urn:s{i}> <urn:v> \"value {i}\" . "))
+            .collect();
+        format!("INSERT DATA {{ {rows} }}")
+    }
+
+    /// Give `ds` five rows and a view that refuses a write over its budget, on `main` and
+    /// `dev`.
+    fn guard(ds: &sparkles::Dataset) {
+        ds.update(&data(0, 5)).unwrap();
+        let def = ViewDef {
+            maintenance: Maintenance::Commit,
+            on_failure: Some(OnFailure::Reject),
+            memory_bytes: 1 << 20,
+            branches: vec!["main".into(), "dev".into()],
+            ..ViewDef::table("SELECT ?s ?v WHERE { ?s <urn:v> ?v }")
+        };
+        ds.views().put("guard", def).unwrap();
+    }
+
+    fn refuses(ds: &crate::state::Dataset) {
+        let refused = ds.dataset.update(&data(100, 20_000)).unwrap_err();
+        assert_eq!(refused.code(), "view-maintenance", "{refused}");
+    }
+
+    /// Pause the first preparation of the views of `ds`. The receiver tells of it, and the
+    /// sender ends the pause.
+    fn pause(st: &AppState) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        st.lifecycle_hooks
+            .set(HookPoint::PreparingViews, "ds", move || {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(WAIT);
+            });
+        (entered, release)
+    }
 
     /// A dataset that the server attaches, and a branch it opens, enforce their persisted
     /// views from the first write on.
     #[test]
     fn a_served_dataset_enforces_its_views_at_once() {
-        let data = |from: usize, n: usize| {
-            let rows: String = (from..from + n)
-                .map(|i| format!("<urn:s{i}> <urn:v> \"value {i}\" . "))
-                .collect();
-            format!("INSERT DATA {{ {rows} }}")
-        };
         let dir = tempfile::tempdir().unwrap();
         {
             let ds = sparkles::Dataset::open(dir.path()).unwrap();
-            ds.update(&data(0, 5)).unwrap();
+            guard(&ds);
             ds.create_branch("dev", &Default::default()).unwrap();
-            let def = ViewDef {
-                maintenance: Maintenance::Commit,
-                on_failure: Some(OnFailure::Reject),
-                memory_bytes: 1 << 20,
-                branches: vec!["main".into(), "dev".into()],
-                ..ViewDef::table("SELECT ?s ?v WHERE { ?s <urn:v> ?v }")
-            };
-            ds.views().put("guard", def).unwrap();
         }
         let st = AppState::standalone(Default::default(), Duration::from_secs(30));
         let main = st
@@ -230,11 +262,74 @@ mod tests {
             .unwrap();
         let dev = st.branch_dataset(&main, "dev").unwrap();
         for ds in [&main, &dev] {
-            let refused = ds.dataset.update(&data(100, 20_000)).unwrap_err();
-            assert_eq!(refused.code(), "view-maintenance", "{refused}");
+            refuses(ds);
             ds.dataset.update(&data(50, 1)).unwrap();
             let view = ds.dataset.views().get("guard").unwrap();
             assert_eq!((view.state, view.rows), (ViewState::Current, 6));
+        }
+    }
+
+    /// A state that opens its registered datasets at construction hands each out with its
+    /// views prepared, also to a lookup beside the first one.
+    #[test]
+    fn a_synchronously_opened_dataset_enforces_its_views_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(30);
+        {
+            let st = AppState::new(dir.path(), Default::default(), timeout).unwrap();
+            guard(&st.create("ds", DatasetKind::Persistent).unwrap().dataset);
+        }
+        type Open = fn(&std::path::Path, Duration) -> AppState;
+        let constructors: [Open; 2] = [
+            |dir, timeout| AppState::new(dir, Default::default(), timeout).unwrap(),
+            |dir, timeout| {
+                AppState::builder(dir, Default::default(), timeout)
+                    .build()
+                    .unwrap()
+            },
+        ];
+        for open in constructors {
+            let st = open(dir.path(), timeout);
+            let (entered, release) = pause(&st);
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| st.get("ds").unwrap());
+                entered
+                    .recv_timeout(WAIT)
+                    .expect("the first lookup prepares the views");
+                assert!(!first.is_finished());
+                refuses(&st.get("ds").unwrap());
+                release.send(()).unwrap();
+                refuses(&first.join().unwrap());
+            });
+        }
+    }
+
+    /// No lookup finds an attachment before its views are prepared.
+    #[test]
+    fn an_attachment_is_published_with_its_views() {
+        type Attach = fn(&AppState, &std::path::Path) -> Arc<crate::state::Dataset>;
+        let attach: [Attach; 3] = [
+            |st, dir| st.attach("ds", DatasetKind::Persistent, Some(dir)).unwrap(),
+            |st, dir| st.attach_existing("ds", dir).unwrap(),
+            |st, dir| {
+                st.catalog.expect("ds").unwrap();
+                st.attach_expected("ds", DatasetKind::Persistent, Some(dir))
+                    .unwrap()
+            },
+        ];
+        for attach in attach {
+            let dir = tempfile::tempdir().unwrap();
+            guard(&sparkles::Dataset::open(dir.path()).unwrap());
+            let st = AppState::standalone(Default::default(), Duration::from_secs(30));
+            let (entered, release) = pause(&st);
+            std::thread::scope(|scope| {
+                let attached = scope.spawn(|| attach(&st, dir.path()));
+                entered.recv_timeout(WAIT).unwrap();
+                let early = st.catalog.get("ds").is_some() || st.get("ds").is_some();
+                release.send(()).unwrap();
+                assert!(!early, "the attachment was published before its views");
+                refuses(&attached.join().unwrap());
+            });
         }
     }
 }

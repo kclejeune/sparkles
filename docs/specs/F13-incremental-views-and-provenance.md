@@ -1862,8 +1862,9 @@ Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
   `onFailure: "reject"` the write fails with `409 view-maintenance`, whose message names
   the view and the failure's code and leaves the detail to the log. Rejecting views that
   share a circuit each hold its state to their own `memoryBytes`, and the message names
-  the views whose budget the write would pass. A view that is building, suspended or failed is skipped, so
-  neither its first evaluation nor its repair stops writes. A circuit that stays busy for
+  the views whose budget the write would pass. A view that is building, suspended or
+  failed is skipped, so neither its first evaluation nor its repair stops writes. A write
+  does wait for the evaluation that follows an abandoned commit. A circuit that stays busy for
   the pass timeout, such as one a checkpoint is reading, is skipped or refuses the write
   by the same setting.
 - **Catching up.** A commit first brings a view that is behind to the commit before it,
@@ -1874,11 +1875,16 @@ Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
   or suspends it.
 - **Opening.** Opening a dataset brings its commit-time views to the head before it
   returns, so a rejecting view holds from the first write on. The server does the same
-  with its own principals before it serves a dataset or a branch. An open therefore waits
+  with its own principals before it serves a dataset or a branch. It prepares an
+  attachment before the catalog lists it, and the datasets of a catalog that opened
+  before the server's principals were known at their first lookup. A new in-memory branch
+  is listed before its views are prepared, since its creation holds locks that an
+  evaluation must not wait under, and each lookup waits for them. An open therefore waits
   for the evaluation of a view without a usable checkpoint, which the pass timeout bounds
   for each view. Views without commit maintenance still start in the background.
 - **Limits of the writer.** The writer's cancellation and deadline end the wait for a busy
-  circuit, the collection of the net changes and the passes. The write fails with the
+  circuit, the collection of the commit's net changes and of the changes that a view
+  behind it catches up with, and the passes. The write fails with the
   writer's own error, and no view is suspended for it. The net changes take their memory
   from the views' pool as they grow, up to the 1,000,000 changes of one pass. Without that
   memory the views evaluate their queries again.

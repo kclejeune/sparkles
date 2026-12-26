@@ -27,10 +27,12 @@ impl Dataset {
             return Ok(self.clone());
         }
         let id = self.store().branch_id_of(name)?;
-        if let Some(ds) = self.cached_branch_by_id(name, id) {
-            return Ok(ds);
-        }
-        self.branch_with_id(name, id)
+        let ds = match self.cached_branch_by_id(name, id) {
+            Some(ds) => ds,
+            None => self.unprepared_branch(name, id)?,
+        };
+        ds.await_prepared_views();
+        Ok(ds)
     }
 
     /// Like [`branch`](Self::branch), refusing with `branch-changed` unless `name` still
@@ -42,6 +44,35 @@ impl Dataset {
             .link
             .enter()
             .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        let ds = self.unprepared_branch(name, expected_id)?;
+        if name != crate::branch::MAIN {
+            ds.await_prepared_views();
+        }
+        Ok(ds)
+    }
+
+    /// Bring the views maintained at commit of this branch to the head, once after it was
+    /// opened, or wait for the lookup that does. The branch cache can hold a branch before
+    /// that, so every lookup passes through here before it hands the branch out. A server
+    /// that defers the views prepares them with its own host. The caller holds no lock
+    /// that an evaluation needs, such as those of a branch creation.
+    fn await_prepared_views(&self) {
+        if !self.state().defer_views {
+            self.state().views_prepared.get_or_init(|| {
+                #[cfg(test)]
+                if let Some(owner) = self.owner_state() {
+                    let hook = owner.before_branch_views.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                self.prepare_views()
+            });
+        }
+    }
+
+    /// Branch `name`, opened when it is not in the cache, whose views may not be prepared.
+    fn unprepared_branch(&self, name: &str, expected_id: uuid::Uuid) -> Result<Dataset> {
         if name == crate::branch::MAIN {
             if self.store().dataset_id() != expected_id {
                 return Err(crate::Error::Conflict(format!(
@@ -63,7 +94,7 @@ impl Dataset {
             self.store()
                 .branch_upstream_name(name)?
                 .filter(|n| n != crate::branch::MAIN)
-                .map(|n| self.branch(&n))
+                .map(|n| self.unprepared_branch(&n, self.store().branch_id_of(&n)?))
                 .transpose()?
         } else {
             None
@@ -100,9 +131,6 @@ impl Dataset {
             )));
         }
         let ds = self.open_branch_store(store, upstream.as_ref().unwrap_or(self))?;
-        if !self.state().defer_views {
-            ds.prepare_views();
-        }
         let mut branches = self.state().branches.lock();
         if self.store().branch_id_of(name)? != expected_id {
             return Err(crate::Error::Conflict(format!(
@@ -270,7 +298,11 @@ impl Dataset {
             return Ok(Some(self.clone()));
         }
         let id = self.store().branch_id_of(name)?;
-        Ok(self.cached_branch_by_id(name, id))
+        let cached = self.cached_branch_by_id(name, id);
+        if let Some(ds) = &cached {
+            ds.await_prepared_views();
+        }
+        Ok(cached)
     }
 
     fn cached_branch_by_id(&self, name: &str, id: uuid::Uuid) -> Option<Dataset> {
@@ -333,7 +365,11 @@ impl Dataset {
             .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
         let prepare = |upstream: &crate::store::Store,
                        store: std::sync::Arc<crate::store::Store>| {
-            let source = self.branch(&upstream.branch_name())?;
+            // An evaluation of the source's views must not run or be waited for here.
+            let source = self.unprepared_branch(
+                &upstream.branch_name(),
+                self.store().branch_id_of(&upstream.branch_name())?,
+            )?;
             if source.store().branch_id() != upstream.branch_id() {
                 return Err(crate::Error::invalid(
                     "the upstream branch changed during creation",
@@ -354,10 +390,8 @@ impl Dataset {
         }?;
         // An in-memory branch opens with its creation, which holds locks that an
         // evaluation must not wait under.
-        if !self.state().defer_views
-            && let Some(ds) = self.cached_branch_by_id(name, info.id)
-        {
-            ds.prepare_views();
+        if let Some(ds) = self.cached_branch_by_id(name, info.id) {
+            ds.await_prepared_views();
         }
         Ok(info)
     }

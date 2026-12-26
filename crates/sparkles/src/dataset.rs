@@ -261,6 +261,13 @@ pub struct DatasetState {
     pub(crate) closure_cache_triples: usize,
     /// a server starts and prepares the views (see [`DatasetOptions::defer_views`])
     pub(crate) defer_views: bool,
+    /// Set once the views maintained at commit were brought to the head after the open.
+    /// A lookup that finds the dataset in the branch cache waits for it.
+    pub(crate) views_prepared: std::sync::OnceLock<()>,
+    /// runs once before the views of one of this dataset's branches are prepared
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) before_branch_views: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) pool: Option<Arc<crate::sparql::pool::QueryPool>>,
     pub store: StoreHandle,
     pub name: Option<String>,
@@ -981,6 +988,9 @@ impl Dataset {
             owner,
             closure_cache_triples: opts.closure_cache_triples,
             defer_views: opts.defer_views,
+            views_prepared: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            before_branch_views: Mutex::new(None),
             pool: opts.pool,
             name: opts.name,
             queries,
