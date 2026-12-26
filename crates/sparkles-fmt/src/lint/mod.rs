@@ -20,6 +20,7 @@ mod shaclc;
 mod sparql;
 mod terms;
 
+use crate::check::Stop;
 use crate::lex::{LexMode, Token, TokenKind, lex};
 use crate::sparql::Unit;
 use crate::terminology::Terminology;
@@ -304,14 +305,15 @@ impl Eq for LintOptions {}
 
 impl LintOptions {
     fn check(&self) -> Result<(), LintError> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err(LintError::Timeout);
+        checked(self.stop())
+    }
+
+    /// The deadline and the cancel flag, for the checks of the documents.
+    fn stop(&self) -> Stop<'_> {
+        Stop {
+            deadline: self.deadline,
+            cancel: self.cancel.as_deref(),
         }
-        out_of_time(self.deadline)
     }
 
     /// Set rule `id` to `level` (`error`, `warning`, `info`, `hint` or `off`).
@@ -480,7 +482,7 @@ pub fn fix(text: &str, lang: Language, opts: &LintOptions) -> Result<Fixed, Lint
     if applied > 0 && !same_meaning(text, &current, lang, opts)? {
         // a JSON-LD document that cannot be expanded here (it names a context by URL)
         // has no fix that could be checked, so it keeps its text
-        if lang == Language::JsonLd && jsonld_quads_within(text, opts.deadline)?.is_none() {
+        if lang == Language::JsonLd && jsonld_quads_within(text, opts.stop())?.is_none() {
             return Ok(Fixed {
                 text: text.to_string(),
                 applied: 0,
@@ -563,52 +565,50 @@ thread_local! {
     static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Stream the expansion of a JSON-LD document to `each`, quad by quad, with the deadline
+/// Stream the expansion of a JSON-LD document to `each`, quad by quad, with `stop`
 /// checked every 1,024 quads and at the end. `Ok(false)` when the document cannot be
 /// expanded here.
 fn jsonld_stream(
     text: &str,
-    deadline: Option<Instant>,
+    stop: Stop<'_>,
     mut each: impl FnMut(oxrdf::Quad),
 ) -> Result<bool, LintError> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     #[cfg(test)]
     EXPANDED.with(|e| e.set(e.get() + body.len()));
-    out_of_time(deadline)?;
+    checked(stop)?;
     let Ok(parser) = oxjsonld::JsonLdParser::new().with_base_iri(crate::check::graph::RDF_BASE)
     else {
         return Ok(false);
     };
     for (i, q) in parser.for_slice(body).enumerate() {
         if i % 1024 == 1023 {
-            out_of_time(deadline)?;
+            checked(stop)?;
         }
         match q {
             Ok(q) => each(q),
             Err(_) => return Ok(false),
         }
     }
-    out_of_time(deadline)?;
+    checked(stop)?;
     Ok(true)
 }
 
-/// The dataset of a JSON-LD document, expanded within the deadline and without fetching
+/// The dataset of a JSON-LD document, expanded until `stop` says so and without fetching
 /// anything (relative IRIs resolve against a synthetic base); `None` when it cannot be,
 /// for example because a context is given by URL.
-fn jsonld_quads_within(
-    text: &str,
-    deadline: Option<Instant>,
-) -> Result<Option<Vec<oxrdf::Quad>>, LintError> {
+fn jsonld_quads_within(text: &str, stop: Stop<'_>) -> Result<Option<Vec<oxrdf::Quad>>, LintError> {
     let mut quads = Vec::new();
-    Ok(jsonld_stream(text, deadline, |q| quads.push(q))?.then_some(quads))
+    Ok(jsonld_stream(text, stop, |q| quads.push(q))?.then_some(quads))
 }
 
 /// Whether `a` and `b` are isomorphic, by the bounded comparison: an answer the budget
-/// cannot reach counts as a difference. `Err(Timeout)` once the deadline has passed.
+/// cannot reach counts as a difference. `Err(Timeout)` once the deadline has passed or the
+/// cancel flag is set, also while it searches.
 fn same_data(a: &[oxrdf::Quad], b: &[oxrdf::Quad], opts: &LintOptions) -> Result<bool, LintError> {
     opts.check()?;
-    let same = crate::check::graph::isomorphic_bounded(a, b, opts.deadline)
-        .map_err(|_| LintError::Timeout)?;
+    let same =
+        crate::check::graph::isomorphic_until(a, b, opts.stop()).map_err(|_| LintError::Timeout)?;
     Ok(same == Some(true))
 }
 
@@ -645,9 +645,9 @@ fn same_meaning(a: &str, b: &str, lang: Language, opts: &LintOptions) -> Result<
             }
         }
         Language::JsonLd => {
-            let qa = jsonld_quads_within(a, opts.deadline)?;
+            let qa = jsonld_quads_within(a, opts.stop())?;
             opts.check()?;
-            match (qa, jsonld_quads_within(b, opts.deadline)?) {
+            match (qa, jsonld_quads_within(b, opts.stop())?) {
                 (Some(qa), Some(qb)) => same_data(&qa, &qb, opts)?,
                 _ => false,
             }
@@ -695,9 +695,9 @@ pub(crate) struct Out<'a> {
 /// How many steps of a rule pass go between two looks at the clock.
 const TICKS: u32 = 256;
 
-/// `Err(Timeout)` once `deadline` has passed.
-fn out_of_time(deadline: Option<Instant>) -> Result<(), LintError> {
-    crate::check::deadline(deadline).map_err(|_| LintError::Timeout)
+/// `Err(Timeout)` once `stop` says so.
+fn checked(stop: Stop<'_>) -> Result<(), LintError> {
+    stop.check().map_err(|_| LintError::Timeout)
 }
 
 /// How many bytes [`locate`] reads between two looks at the clock.

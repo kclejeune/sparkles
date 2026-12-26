@@ -22,6 +22,7 @@
 //! expanded here, because it names a context by URL, gets neither queries nor fixes.
 
 use super::{Cst, Edit, Fix, LintError, Out, embedded, terms};
+use crate::check::Stop;
 use crate::lex::TokenKind;
 use crate::syntax::NodeKind;
 use crate::tree::NodeId;
@@ -62,21 +63,22 @@ pub(super) fn run(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
     out.deadline()?;
     // the real expansion decides which values are queries and who holds them
     // the clock is read only with a deadline: the browser's build has none, and no clock
-    let started = out.opts.deadline.map(|_| std::time::Instant::now());
+    let stop = out.opts.stop();
+    let started = stop.deadline.map(|_| std::time::Instant::now());
     // a document over the limit is not expanded at all: nothing here would use it
     let quads = match text.len() <= PROBE_LIMIT {
-        true => super::jsonld_quads_within(text, out.opts.deadline)?,
+        true => super::jsonld_quads_within(text, stop)?,
         false => None,
     };
     let mut work = Work::new(text.len());
-    if let (Some(started), Some(deadline)) = (started, out.opts.deadline) {
+    if let (Some(started), Some(deadline)) = (started, stop.deadline) {
         work.expansion_takes(started.elapsed(), deadline);
     }
     if let Some(quads) = &quads {
         let mut strings: HashMap<&str, Vec<&Str>> = HashMap::new();
         value_strings(&root, &mut strings);
         let facts = embedded::Facts::new(quads, out.opts)?;
-        let sites = query_sites(quads, &facts, &strings, text, out.opts.deadline, &mut work)?;
+        let sites = query_sites(quads, &facts, &strings, text, stop, &mut work)?;
         // every site has its holder, so no count of source texts is needed
         embedded::run(sites, &scan.prefixes(), &facts, &HashMap::new(), out)?;
     }
@@ -85,7 +87,7 @@ pub(super) fn run(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
         text,
         quads.as_deref(),
         &mut out.found[before..],
-        out.opts.deadline,
+        stop,
         &mut work,
     )
 }
@@ -154,7 +156,7 @@ thread_local! {
 const GATED_FIXES: usize = 256;
 
 /// Keep a fix of a JSON-LD finding only when the document with that one edit applied
-/// expands to a dataset isomorphic to the document's own, within the deadline. The rules
+/// expands to a dataset isomorphic to the document's own, until `stop` says so. The rules
 /// read JSON-LD with a model of its contexts, and this check is what makes their edits
 /// safe however the model is wrong: an edit inside a JSON literal, through a context the
 /// model missed, changes the dataset and is dropped. A document that cannot be expanded
@@ -163,7 +165,7 @@ fn gate_fixes(
     text: &str,
     quads: Option<&[oxrdf::Quad]>,
     found: &mut [super::Diagnostic],
-    deadline: Option<std::time::Instant>,
+    stop: Stop<'_>,
     work: &mut Work,
 ) -> Result<(), LintError> {
     let fixable = found.iter().filter(|d| d.fix.is_some()).count();
@@ -177,9 +179,9 @@ fn gate_fixes(
                     d.fix = None;
                     continue;
                 }
-                match super::jsonld_quads_within(&edited, deadline)? {
+                match super::jsonld_quads_within(&edited, stop)? {
                     Some(after) => {
-                        match crate::check::graph::isomorphic_bounded(before, &after, deadline) {
+                        match crate::check::graph::isomorphic_until(before, &after, stop) {
                             Ok(same) => same == Some(true),
                             Err(_) => return Err(LintError::Timeout),
                         }
@@ -221,7 +223,7 @@ fn query_sites(
     facts: &embedded::Facts,
     strings: &HashMap<&str, Vec<&Str>>,
     text: &str,
-    deadline: Option<std::time::Instant>,
+    stop: Stop<'_>,
     work: &mut Work,
 ) -> Result<Vec<embedded::Site>, LintError> {
     let mut base = None;
@@ -254,7 +256,7 @@ fn query_sites(
         let Some(Some(base)) = base.as_mut() else {
             break;
         };
-        if !probe(text, s, q, base, probes, deadline, work)? {
+        if !probe(text, s, q, base, probes, stop, work)? {
             continue;
         }
         sites.push(embedded::Site {
@@ -270,7 +272,7 @@ fn query_sites(
 }
 
 /// Whether the value string `s` is what makes the quad `target`. The document with `s`
-/// replaced by a fresh text is expanded, streaming under the deadline and without keeping
+/// replaced by a fresh text is expanded, streaming until `stop` says so and without keeping
 /// its quads. Its dataset, with the one quad of the fresh text given back the old text,
 /// must be the document's own, as told by `base`, and that one quad must be `target`. Only
 /// one node holds the text of `target`, so the quad is the holder's. A probe that does not
@@ -281,7 +283,7 @@ pub(super) fn probe(
     target: &oxrdf::Quad,
     base: &mut Baseline,
     n: usize,
-    deadline: Option<std::time::Instant>,
+    stop: Stop<'_>,
     work: &mut Work,
 ) -> Result<bool, LintError> {
     let fresh = format!("{}{n}", base.marker);
@@ -293,7 +295,7 @@ pub(super) fn probe(
     let mut probe = Digest::new(&base.keys);
     let mut new = 0usize;
     let mut stray = false;
-    let expanded = super::jsonld_stream(&probed, deadline, |q| {
+    let expanded = super::jsonld_stream(&probed, stop, |q| {
         let q = match &q.object {
             oxrdf::Term::Literal(l) if l.value() == fresh => {
                 new += 1;

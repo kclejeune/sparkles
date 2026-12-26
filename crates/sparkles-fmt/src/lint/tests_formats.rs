@@ -339,6 +339,56 @@ fn choosing_and_checking_fixes_keeps_to_the_limits() {
     }
 }
 
+/// A cancel that arrives while two documents are expanded or compared stops there, at
+/// whichever check comes next.
+#[test]
+fn a_cancel_stops_the_check_of_a_fix_midway() {
+    use crate::check::CANCEL_IN;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    // the same chains of blank nodes in the opposite order: the fast path misses, and the
+    // colours and the search have to find the mapping
+    let n = 1500;
+    let turtle = |order: &mut dyn Iterator<Item = usize>| -> String {
+        order
+            .map(|i| format!("_:b{i} <urn:p> _:b{} . _:b{i} <urn:q> {i} .\n", i + 1))
+            .collect()
+    };
+    let (a, b) = (turtle(&mut (0..n)), turtle(&mut (0..n).rev()));
+    let node = |i: usize| format!(r#"{{"@id": "urn:s{i}", "urn:p": "v{i}"}}"#);
+    let json = format!("[{}]", (0..4000).map(node).collect::<Vec<_>>().join(","));
+    // the checks between the steps alone are ten at most
+    for (lang, a, b, least) in [
+        (Language::Turtle, &a, &b, 40),
+        (Language::JsonLd, &json, &json, 15),
+    ] {
+        let run = |cancel_in: usize| {
+            let flag = Arc::new(AtomicBool::new(false));
+            let opts = LintOptions {
+                cancel: Some(flag.clone()),
+                ..Default::default()
+            };
+            CANCEL_IN.with(|c| c.set(cancel_in));
+            let same = same_meaning(a, b, lang, &opts);
+            let left = CANCEL_IN.with(|c| c.replace(0));
+            (same, flag.load(Ordering::Relaxed), left)
+        };
+        let (same, cancelled, left) = run(usize::MAX);
+        assert_eq!((same, cancelled), (Ok(true), false), "{lang:?}");
+        let checks = usize::MAX - left;
+        assert!(checks >= least, "{lang:?}: {checks} checks");
+        for at in [2, checks / 4, checks / 2, checks * 3 / 4, checks] {
+            assert_eq!(
+                run(at),
+                (Err(LintError::Timeout), true, 0),
+                "{lang:?}, check {at} of {checks}"
+            );
+        }
+    }
+}
+
 #[test]
 fn positions_are_found_within_the_deadline() {
     // one 16 MiB literal with a finding at its end: placing it is a long scan

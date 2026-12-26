@@ -568,7 +568,11 @@ fn a_deadline_interrupts_json_ld_expansion_between_quads() {
     let doc = big_shapes(128 << 10, 0);
     let mut callbacks = 0;
     let deadline = Instant::now() + std::time::Duration::from_millis(250);
-    let result = jsonld_stream(&doc, Some(deadline), |_| {
+    let stop = Stop {
+        deadline: Some(deadline),
+        cancel: None,
+    };
+    let result = jsonld_stream(&doc, stop, |_| {
         callbacks += 1;
         if callbacks == 1 {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -576,6 +580,25 @@ fn a_deadline_interrupts_json_ld_expansion_between_quads() {
     });
     assert!(matches!(result, Err(LintError::Timeout)), "{result:?}");
     // A check only at entry or after the last quad would miss this window.
+    assert!((1..=1024).contains(&callbacks), "{callbacks} callbacks");
+}
+
+/// A cancel stops an expansion that is under way, without a deadline.
+#[test]
+fn a_cancel_interrupts_json_ld_expansion_between_quads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let doc = big_shapes(128 << 10, 0);
+    let flag = AtomicBool::new(false);
+    let stop = Stop {
+        deadline: None,
+        cancel: Some(&flag),
+    };
+    let mut callbacks = 0;
+    let result = jsonld_stream(&doc, stop, |_| {
+        callbacks += 1;
+        flag.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(result, Err(LintError::Timeout));
     assert!((1..=1024).contains(&callbacks), "{callbacks} callbacks");
 }
 
@@ -623,7 +646,7 @@ fn a_probe_skips_expansion_when_the_remaining_time_is_too_short() {
         start: at,
         end,
     };
-    let quads = jsonld_quads_within(&doc, None).unwrap().unwrap();
+    let quads = jsonld_quads_within(&doc, Stop::default()).unwrap().unwrap();
     let target = quads
         .iter()
         .find(|q| q.predicate.as_str() == "http://www.w3.org/ns/shacl#select")
@@ -631,14 +654,17 @@ fn a_probe_skips_expansion_when_the_remaining_time_is_too_short() {
         .clone();
     let mut base = jsonld::Baseline::new(&quads).unwrap();
     let end = std::time::Instant::now() + std::time::Duration::from_millis(25);
-    let deadline = Some(end);
+    let stop = Stop {
+        deadline: Some(end),
+        cancel: None,
+    };
     let mut work = jsonld::Work::new(doc.len());
     // An expansion costing 50 ms cannot fit in at most 25 ms. The decision
     // must happen before the probe spends work or starts a parser.
     work.expansion_takes(std::time::Duration::from_millis(50), end);
     jsonld::PROBED.with(|p| p.set(0));
     super::EXPANDED.with(|e| e.set(0));
-    let r = jsonld::probe(&doc, &s, &target, &mut base, 1, deadline, &mut work);
+    let r = jsonld::probe(&doc, &s, &target, &mut base, 1, stop, &mut work);
     assert!(matches!(r, Ok(false)), "{r:?}");
     assert_eq!(jsonld::PROBED.with(std::cell::Cell::get), 0);
     assert_eq!(super::EXPANDED.with(std::cell::Cell::get), 0);

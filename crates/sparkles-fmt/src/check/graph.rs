@@ -3,6 +3,7 @@
 //! input's and the output's quads as datasets (isomorphic: equal up to blank node
 //! labels).
 
+use super::Stop;
 use crate::{Check, FormatError, Language};
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{
@@ -94,7 +95,8 @@ pub fn parse(text: &str, lang: Language) -> Result<Vec<Quad>, FormatError> {
 /// path relabels blank nodes in order of first occurrence and compares the sets of quads;
 /// when a reordering moved first occurrences, both sides are canonicalized.
 pub fn isomorphic(a: &[Quad], b: &[Quad]) -> bool {
-    if relabeled(a) == relabeled(b) {
+    // without a limit neither fails
+    if relabeled(a, Stop::default()) == relabeled(b, Stop::default()) {
         return true;
     }
     let canonical = |quads: &[Quad]| {
@@ -120,66 +122,76 @@ pub const SEARCH_BUDGET: usize = 20_000_000;
 /// canonicalization takes factorial time on a few symmetric blank nodes and cannot be
 /// stopped, so it is never used here. The terms are interned to small numbers once, so no
 /// step hashes or copies a term. The deadline is checked between the steps of the
-/// preparation and every so many steps of the refinement and the search. A graph with a
+/// preparation and every so many quads or steps within each. A graph with a
 /// blank node inside a triple term is not searched, and the answer is `Ok(None)`.
 pub fn isomorphic_bounded(
     a: &[Quad],
     b: &[Quad],
     deadline: Option<Instant>,
 ) -> Result<Option<bool>, FormatError> {
-    isomorphic_within(a, b, SEARCH_BUDGET, deadline)
+    let stop = Stop {
+        deadline,
+        cancel: None,
+    };
+    isomorphic_until(a, b, stop)
+}
+
+/// [`isomorphic_bounded`] with a cancel flag beside the deadline, checked at the same
+/// places. A cancel is `Err(Timeout)` as well.
+pub(crate) fn isomorphic_until(
+    a: &[Quad],
+    b: &[Quad],
+    stop: Stop<'_>,
+) -> Result<Option<bool>, FormatError> {
+    isomorphic_within(a, b, SEARCH_BUDGET, stop)
 }
 
 fn isomorphic_within(
     a: &[Quad],
     b: &[Quad],
     budget: usize,
-    deadline: Option<Instant>,
+    stop: Stop<'_>,
 ) -> Result<Option<bool>, FormatError> {
-    deadline_check(deadline)?;
-    let fast = relabeled(a);
-    deadline_check(deadline)?;
-    if fast == relabeled(b) {
+    stop.check()?;
+    let fast = relabeled(a, stop)?;
+    stop.check()?;
+    if fast == relabeled(b, stop)? {
         return Ok(Some(true));
     }
     drop(fast);
-    deadline_check(deadline)?;
-    let Some(mut g) = Interned::new(a, b) else {
+    stop.check()?;
+    let Some(mut g) = Interned::new(a, b, stop)? else {
         return Ok(None);
     };
-    deadline_check(deadline)?;
+    stop.check()?;
     g.a.quads.sort_unstable();
     g.a.quads.dedup();
     g.b.quads.sort_unstable();
     g.b.quads.dedup();
-    deadline_check(deadline)?;
+    stop.check()?;
     if g.a.quads.len() != g.b.quads.len() {
         return Ok(Some(false));
     }
-    let ca = g.a.refined(deadline)?;
-    let cb = g.b.refined(deadline)?;
+    let ca = g.a.refined(stop)?;
+    let cb = g.b.refined(stop)?;
     if ca.1 != cb.1 {
         return Ok(Some(false));
     }
-    search(&g.a, &ca.0, &g.b, &cb.0, budget, deadline)
+    search(&g.a, &ca.0, &g.b, &cb.0, budget, stop)
 }
 
-fn deadline_check(d: Option<Instant>) -> Result<(), FormatError> {
-    super::deadline(d)
-}
-
-/// A countdown that looks at the clock every so many steps.
-struct Ticker {
-    deadline: Option<Instant>,
+/// A countdown that looks at the clock and the cancel flag every so many steps.
+struct Ticker<'s> {
+    stop: Stop<'s>,
     left: u32,
 }
 
-impl Ticker {
+impl<'s> Ticker<'s> {
     const EVERY: u32 = 1024;
 
-    fn new(deadline: Option<Instant>) -> Ticker {
+    fn new(stop: Stop<'s>) -> Ticker<'s> {
         Ticker {
-            deadline,
+            stop,
             left: Self::EVERY,
         }
     }
@@ -188,7 +200,7 @@ impl Ticker {
         self.left -= 1;
         if self.left == 0 {
             self.left = Self::EVERY;
-            deadline_check(self.deadline)?;
+            self.stop.check()?;
         }
         Ok(())
     }
@@ -226,9 +238,13 @@ fn has_blank(t: &Triple) -> bool {
 impl Interned {
     /// `None` when a quad has a blank node inside a triple term, which the search does
     /// not map.
-    fn new(a: &[Quad], b: &[Quad]) -> Option<Interned> {
+    fn new(a: &[Quad], b: &[Quad], stop: Stop<'_>) -> Result<Option<Interned>, FormatError> {
         // the key borrows from the quads
-        fn side<'q>(quads: &'q [Quad], constants: &mut HashMap<TermRef<'q>, Code>) -> Option<Side> {
+        fn side<'q>(
+            quads: &'q [Quad],
+            constants: &mut HashMap<TermRef<'q>, Code>,
+            tick: &mut Ticker<'_>,
+        ) -> Result<Option<Side>, FormatError> {
             let mut blanks: HashMap<&'q str, Code> = HashMap::new();
             let mut code = |t: TermRef<'q>| -> Option<Code> {
                 Some(match t {
@@ -246,25 +262,35 @@ impl Interned {
             };
             let mut out = Vec::with_capacity(quads.len());
             for q in quads {
-                let graph = match &q.graph_name {
-                    GraphName::DefaultGraph => 0,
-                    GraphName::NamedNode(n) => code(TermRef::NamedNode(n.as_ref()))?,
-                    GraphName::BlankNode(b) => code(TermRef::BlankNode(b.as_ref()))?,
+                tick.tick()?;
+                let mut codes = || {
+                    let graph = match &q.graph_name {
+                        GraphName::DefaultGraph => 0,
+                        GraphName::NamedNode(n) => code(TermRef::NamedNode(n.as_ref()))?,
+                        GraphName::BlankNode(b) => code(TermRef::BlankNode(b.as_ref()))?,
+                    };
+                    Some([
+                        code(q.subject.as_ref().into())?,
+                        code(TermRef::NamedNode(q.predicate.as_ref()))?,
+                        code(q.object.as_ref())?,
+                        graph,
+                    ])
                 };
-                out.push([
-                    code(q.subject.as_ref().into())?,
-                    code(TermRef::NamedNode(q.predicate.as_ref()))?,
-                    code(q.object.as_ref())?,
-                    graph,
-                ]);
+                let Some(codes) = codes() else {
+                    return Ok(None);
+                };
+                out.push(codes);
             }
             let blanks = blanks.len();
-            Some(Side { quads: out, blanks })
+            Ok(Some(Side { quads: out, blanks }))
         }
         let mut constants = HashMap::new();
-        let a = side(a, &mut constants)?;
-        let b = side(b, &mut constants)?;
-        Some(Interned { a, b })
+        let mut tick = Ticker::new(stop);
+        let Some(a) = side(a, &mut constants, &mut tick)? else {
+            return Ok(None);
+        };
+        let b = side(b, &mut constants, &mut tick)?;
+        Ok(b.map(|b| Interned { a, b }))
     }
 }
 
@@ -281,8 +307,8 @@ impl Side {
     /// the sorted descriptions of the quads it occurs in, with other blank nodes standing
     /// for their colours. The rounds are fixed, so both sides of a comparison are
     /// refined alike.
-    fn refined(&self, deadline: Option<Instant>) -> Result<(Vec<u64>, Vec<u64>), FormatError> {
-        let mut tick = Ticker::new(deadline);
+    fn refined(&self, stop: Stop<'_>) -> Result<(Vec<u64>, Vec<u64>), FormatError> {
+        let mut tick = Ticker::new(stop);
         let mut colour = vec![0u64; self.blanks];
         let of = |c: Code, colour: &[u64]| -> u64 {
             if c & BLANK != 0 {
@@ -313,11 +339,11 @@ impl Side {
                 *c = mix(&(*c, v));
             }
         }
-        let mut hashes: Vec<u64> = self
-            .quads
-            .iter()
-            .map(|&[s, p, o, g]| mix(&(of(s, &colour), p, of(o, &colour), of(g, &colour))))
-            .collect();
+        let mut hashes = Vec::with_capacity(self.quads.len());
+        for &[s, p, o, g] in &self.quads {
+            tick.tick()?;
+            hashes.push(mix(&(of(s, &colour), p, of(o, &colour), of(g, &colour))));
+        }
         hashes.sort_unstable();
         Ok((colour, hashes))
     }
@@ -333,10 +359,14 @@ fn search(
     b: &Side,
     cb: &[u64],
     budget: usize,
-    deadline: Option<Instant>,
+    stop: Stop<'_>,
 ) -> Result<Option<bool>, FormatError> {
-    let mut tick = Ticker::new(deadline);
-    let b_set: HashSet<[Code; 4]> = b.quads.iter().copied().collect();
+    let mut tick = Ticker::new(stop);
+    let mut b_set: HashSet<[Code; 4]> = HashSet::with_capacity(b.quads.len());
+    for q in &b.quads {
+        tick.tick()?;
+        b_set.insert(*q);
+    }
     let (mut sa, mut sb) = (ca.to_vec(), cb.to_vec());
     sa.sort_unstable();
     sb.sort_unstable();
@@ -347,6 +377,7 @@ fn search(
     // must be there as it is
     let mut due: Vec<Vec<usize>> = vec![Vec::new(); a.blanks];
     for (qi, q) in a.quads.iter().enumerate() {
+        tick.tick()?;
         match [q[0], q[2], q[3]]
             .iter()
             .filter(|c| **c & BLANK != 0)
@@ -360,6 +391,7 @@ fn search(
     }
     let mut candidates: HashMap<u64, Vec<usize>> = HashMap::new();
     for (y, c) in cb.iter().enumerate() {
+        tick.tick()?;
         candidates.entry(*c).or_default().push(y);
     }
     let mut map = vec![0 as Code; a.blanks];
@@ -433,11 +465,16 @@ enum Key<'a> {
     DefaultGraph,
 }
 
+/// A quad with its blank nodes numbered.
+type Relabeled<'q> = (Key<'q>, &'q str, Key<'q>, Key<'q>);
+
 /// The set of the quads with blank nodes numbered in order of first occurrence.
-fn relabeled(quads: &[Quad]) -> HashSet<(Key<'_>, &str, Key<'_>, Key<'_>)> {
+fn relabeled<'q>(quads: &'q [Quad], stop: Stop<'_>) -> Result<HashSet<Relabeled<'q>>, FormatError> {
+    let mut tick = Ticker::new(stop);
     let mut names: HashMap<&str, usize> = HashMap::new();
     let mut out = HashSet::with_capacity(quads.len());
     for q in quads {
+        tick.tick()?;
         let mut r = Relabel(&mut names);
         let quad = (
             r.subject(&q.subject),
@@ -451,7 +488,7 @@ fn relabeled(quads: &[Quad]) -> HashSet<(Key<'_>, &str, Key<'_>, Key<'_>)> {
         );
         out.insert(quad);
     }
-    out
+    Ok(out)
 }
 
 struct Relabel<'m, 'a>(&'m mut HashMap<&'a str, usize>);
@@ -514,7 +551,7 @@ mod tests {
     }
 
     fn within(a: &[Quad], b: &[Quad], budget: usize) -> Option<bool> {
-        isomorphic_within(a, b, budget, None).unwrap()
+        isomorphic_within(a, b, budget, Stop::default()).unwrap()
     }
 
     /// Two nodes with `n` identical blank children each, listed in the given order.

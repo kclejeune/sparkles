@@ -17,6 +17,7 @@ use crate::trivia::{CommentRules, Comments};
 use crate::{Check, FormatError, Formatted, Language, Options, Warning};
 use spargebra::SparqlParser;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// One language's part of the pipeline.
@@ -147,6 +148,39 @@ fn format_once<'s, L: LangImpl>(
     #[cfg(feature = "fault-injection")]
     let printed = fault::inject(&tree, printed);
     Ok((tree, printed, comments.warnings().to_vec()))
+}
+
+/// When a long check gives up: past a deadline, or once a flag is set. Both are
+/// [`FormatError::Timeout`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stop<'a> {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl Stop<'_> {
+    pub fn check(&self) -> Result<(), FormatError> {
+        #[cfg(test)]
+        CANCEL_IN.with(|n| {
+            if n.get() == 1
+                && let Some(c) = self.cancel
+            {
+                c.store(true, Ordering::Relaxed);
+            }
+            n.set(n.get().saturating_sub(1));
+        });
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FormatError::Timeout);
+        }
+        deadline(self.deadline)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many calls of [`Stop::check`] on this thread are left until one sets its own
+    /// cancel flag, for the tests: a cancel in the middle of an operation, at a known place.
+    pub(crate) static CANCEL_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn deadline(d: Option<Instant>) -> Result<(), FormatError> {
