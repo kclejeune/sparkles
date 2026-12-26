@@ -69,6 +69,9 @@ pub(super) struct ReplicationRuntime {
     /// True once an incomplete cutover or failed rollback poisoned this store instance,
     /// keeping cascade readers fenced against mixed snapshot/metadata state until reopen.
     pub history_poisoned: bool,
+    /// True while `replication.json` may hold a role whose change failed and poisoned the
+    /// writer, until [`Store::restore_role`] writes the role in memory back.
+    pub refused_role_on_disk: bool,
 }
 
 /// RAII guard marking a same-head adoption window in `ReplicationRuntime` so concurrent
@@ -1045,10 +1048,12 @@ impl Store {
         self.change_role(role, transition, false)
     }
 
-    /// Write `role` again as part of undoing a role change that failed. Unlike
-    /// [`set_role`](Self::set_role) this also runs on a poisoned writer, since a failed
-    /// directory sync can leave the refused role in `replication.json`, where the next open
-    /// would find it. The writer stays poisoned.
+    /// Set `role` again to undo a role change. Unlike [`set_role`](Self::set_role) this also
+    /// runs on a writer that a failed role change poisoned, since the failed directory sync
+    /// can leave the refused role in `replication.json`, where the next open would find it.
+    /// `role` must then be the role in memory, which the failure left unchanged, and the
+    /// writer stays poisoned. Every other call on a poisoned writer fails with
+    /// [`Error::Poisoned`] and writes nothing.
     pub fn restore_role(&self, role: Role) -> Result<()> {
         self.change_role(role, None, true)
     }
@@ -1060,12 +1065,19 @@ impl Store {
             return Err(Error::Poisoned);
         }
         let _fence = self.lock_branch_publish_fence()?;
-        self.replace_replication_state(&mut w, &mut self.replication.lock(), |file| {
+        let mut rep = self.replication.lock();
+        if w.poisoned && !(rep.refused_role_on_disk && *self.role.read() == role) {
+            return Err(Error::Poisoned);
+        }
+        let res = self.replace_replication_state(&mut w, &mut rep, |file| {
             file.set_role(&role);
             if let Some(t) = transition {
                 file.last_transition = Some(t.to_string());
             }
-        })?;
+        });
+        // on a poisoned writer only the undo of such a change gets here
+        rep.refused_role_on_disk = res.is_err() && w.poisoned;
+        res?;
         *self.role.write() = role;
         Ok(())
     }
@@ -3744,11 +3756,29 @@ mod tests {
         FAIL_DIR_SYNC.with(|p| p.replace(Some(tmp.path().to_owned())));
         assert!(store.set_role(Role::Demoted).is_err());
         FAIL_DIR_SYNC.with(|p| p.replace(None));
+        let on_disk = || read_replication_file(tmp.path()).unwrap().unwrap();
         // the refused role reached the file
-        assert_ne!(read_replication_file(tmp.path()).unwrap().unwrap(), before);
+        let refused = on_disk();
+        assert_ne!(refused, before);
 
+        // only the role in memory may be written back
+        for role in [Role::Primary, Role::Demoted] {
+            assert!(matches!(store.restore_role(role), Err(Error::Poisoned)));
+            assert_eq!(on_disk(), refused);
+            assert_eq!(store.role(), old);
+        }
+        // a restore that fails can be repeated
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(store.restore_role(old.clone()).is_err());
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(on_disk(), refused);
         store.restore_role(old.clone()).unwrap();
-        assert_eq!(read_replication_file(tmp.path()).unwrap().unwrap(), before);
+        assert_eq!(on_disk(), before);
+        // nothing is left to restore
+        assert!(matches!(
+            store.restore_role(old.clone()),
+            Err(Error::Poisoned)
+        ));
         assert!(matches!(
             store.set_role(Role::Demoted),
             Err(Error::Poisoned)
@@ -3757,6 +3787,22 @@ mod tests {
         let store = Store::open(tmp.path(), Default::default()).unwrap();
         assert_eq!(store.role(), old);
         store.set_role(Role::Demoted).unwrap();
+    }
+
+    /// Without a failed role change there is nothing to undo on a poisoned writer.
+    #[test]
+    fn restore_role_refuses_a_writer_poisoned_by_something_else() {
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        std::fs::remove_dir(&blocker).unwrap();
+        store.lock_writer_mutex().poisoned = true;
+        let file = tmp.path().join("replication.json");
+        std::fs::remove_file(&file).unwrap();
+        for role in [store.role(), Role::Primary, Role::Demoted] {
+            assert!(matches!(store.restore_role(role), Err(Error::Poisoned)));
+        }
+        assert!(store.role().is_replica());
+        assert!(!file.exists(), "a refused restore wrote the file");
     }
 
     #[test]

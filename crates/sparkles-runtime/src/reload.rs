@@ -438,6 +438,70 @@ mod tests {
         assert_eq!(st.auth.as_ref().unwrap().policy().realm, "before");
     }
 
+    /// The roles converted before the refusal are restored, and the poisoned store, which
+    /// refused before writing, keeps its files as they were.
+    #[tokio::test]
+    async fn a_rejected_reload_does_not_write_to_an_already_poisoned_store() {
+        use crate::state::DbType;
+        use sparkles::commit::CommitKind;
+        use sparkles::replication::Role;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let st = AppState::new(&data, Default::default(), Duration::from_secs(1)).unwrap();
+        let st = Arc::new(st);
+        let first = st.create("first", DbType::Persistent).unwrap();
+        let bad = st.create("bad", DbType::Persistent).unwrap();
+
+        // a load commits alone, so an unwind before it finishes poisons the writer
+        bad.store.set_failpoint(
+            "commit-published",
+            Some(Arc::new(|_| panic!("injected unwind"))),
+        );
+        let iri = |s: &str| oxrdf::NamedNode::new(s).unwrap();
+        let quad = oxrdf::Quad::new(
+            iri("urn:s"),
+            iri("urn:p"),
+            iri("urn:o"),
+            oxrdf::GraphName::DefaultGraph,
+        );
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut txn = bad
+                .store
+                .try_write_with(CommitKind::Load, Default::default())
+                .unwrap();
+            let ids = txn.encode_quad(&quad, &mut Default::default()).unwrap();
+            txn.insert(ids).unwrap();
+            txn.commit()
+        }));
+        assert!(unwound.is_err());
+        bad.store.set_failpoint("commit-published", None);
+        assert!(matches!(
+            bad.store.set_role(Role::Demoted),
+            Err(sparkles::Error::Poisoned)
+        ));
+
+        let path = bad.store.root().unwrap().join("replication.json");
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["first".into(), "bad".into()];
+        let err = Arc::new(src)
+            .reload(st.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("role persistence failed"), "{err}");
+        assert!(!path.exists(), "the rollback wrote to the poisoned store");
+        for (name, ds) in [("first", first), ("bad", bad)] {
+            assert_eq!(ds.store.role(), Role::Primary);
+            assert!(!st.replication.is_startup_fenced(name));
+            assert!(st.replication.follower(name).is_none());
+        }
+        assert!(st.replication.config.load().replicas.is_empty());
+    }
+
     #[tokio::test]
     async fn opening_replica_target_defers_reload_until_durable_conversion() {
         use crate::{config_watch, replication::follower, state::DbType};

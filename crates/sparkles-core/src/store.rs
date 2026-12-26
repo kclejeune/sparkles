@@ -5704,6 +5704,7 @@ impl Store {
                 history_epoch: 0,
                 same_head_in_progress: false,
                 history_poisoned: false,
+                refused_role_on_disk: false,
             }),
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,

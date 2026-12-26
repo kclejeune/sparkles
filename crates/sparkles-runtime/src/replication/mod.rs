@@ -1354,13 +1354,15 @@ impl ReplicationManager {
                 }
                 // Preserve administrative history. Record even the failing
                 // store because its file may have been replaced before the
-                // directory sync failed.
-                undo.push((name, d.clone(), role));
-                d.store
-                    .set_role_with_transition(desired, None)
-                    .map_err(|e| {
-                        crate::reload::rejected("replication role persistence failed", e.into())
-                    })?;
+                // directory sync failed. A store that was already poisoned
+                // refuses before writing, so it has nothing to undo.
+                let changed = d.store.set_role_with_transition(desired, None);
+                if !matches!(changed, Err(sparkles::Error::Poisoned)) {
+                    undo.push((name, d, role));
+                }
+                changed.map_err(|e| {
+                    crate::reload::rejected("replication role persistence failed", e.into())
+                })?;
             }
             publish()
         })();
