@@ -3026,6 +3026,8 @@ export type GeoStatus = {
   enabled: true;
   state: GeoState;
   progress?: number;
+  /** What went wrong: `index-failed` or `over-budget`. */
+  code?: string;
   message?: string;
   /** The generation the base was built for. */
   generation: string;
@@ -3175,6 +3177,8 @@ export type TextStatus = {
   config: TextConfig;
   formatVersion: number;
   lastRebuild?: { at: string; ms: number; docs: number };
+  /** What went wrong: `index-failed`. */
+  code?: string;
   message?: string;
 };
 
@@ -3329,6 +3333,8 @@ export type VectorIndexStatus = {
   state: VectorIndexState;
   /** Build progress (0–1) while building. */
   progress?: number;
+  /** What went wrong: `index-failed` or `over-budget`. */
+  code?: string;
   message?: string;
   /** The generation the index was built for. */
   generation: string;

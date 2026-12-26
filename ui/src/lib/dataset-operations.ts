@@ -3,6 +3,9 @@ import { ApiError, json } from './api';
 export type View = {
   name: string;
   state: string;
+  /** Of a failed view: `view-failed`, and what it means. */
+  code?: string;
+  error?: string;
   definition: { query?: string; storedQuery?: string };
   commit?: number;
   rows?: number;
