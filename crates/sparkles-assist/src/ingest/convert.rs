@@ -510,9 +510,10 @@ const NORMALIZED_SHRINK: usize = 4;
 /// The least text that [`normalize_by`] normalizes between two checks, in bytes.
 const NORMALIZED_PART: usize = 1 << 16;
 
-/// [`normalize`] in parts, with `check` before each part and at the end. A part ends before
-/// a starter that does not compose with the end of the part, in any script, and not inside
-/// a `\r\n`. Only a run of combining marks has no such place, and it stays in one part.
+/// [`normalize`] in parts, with `check` before each part, after every [`NORMALIZED_PART`]
+/// bytes of the search for its end, and at the end. A part ends before a starter that does
+/// not compose with the end of the part, in any script, and not inside a `\r\n`. Only a
+/// run of combining marks has no such place, and it stays in one part.
 fn normalize_by<E>(text: &str, check: impl Fn() -> Result<(), E>) -> Result<String, E> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -523,10 +524,21 @@ fn normalize_by<E>(text: &str, check: impl Fn() -> Result<(), E>) -> Result<Stri
         while !rest.is_char_boundary(from) {
             from += 1;
         }
-        let next = rest[from..]
-            .char_indices()
-            .find(|&(_, c)| c != '\n' && sparkles::sparql::nfc_starter(c));
-        let end = next.map_or(rest.len(), |(n, _)| from + n);
+        let mut next = None;
+        let mut checked = from;
+        for (n, c) in rest[from..].char_indices() {
+            let at = from + n;
+            let in_break = c == '\n' && rest.as_bytes()[at - 1] == b'\r';
+            if !in_break && sparkles::sparql::nfc_starter(c) {
+                next = Some((at, c));
+                break;
+            }
+            if at - checked >= NORMALIZED_PART {
+                check()?;
+                checked = at;
+            }
+        }
+        let end = next.map_or(rest.len(), |(at, _)| at);
         let part = normalize(&rest[..end]);
         if let Some((_, c)) = next
             && composes(&part, c)
@@ -734,6 +746,7 @@ mod tests {
         for tail in [
             "e\u{301}\r\n\u{301}x",
             "\r\n\r\r\n",
+            "\n\n\r\n",
             "\u{1100}\u{1161}\u{11a8}中",
             // the letters of a syllable, which are starters and compose
             "\u{1100}\u{1161}\u{11a8}",
@@ -751,7 +764,8 @@ mod tests {
             }
         }
         // no script needs an ASCII character or an ideograph for its checks
-        for unit in [
+        let marks = "\u{301}\u{323}".repeat(NORMALIZED_PART);
+        let unit_texts = [
             "e\u{301} ",
             "\u{44f}",
             "\u{628}",
@@ -760,8 +774,17 @@ mod tests {
             "\u{1112}\u{1161}\u{11ab}",
             "\u{e9}",
             "\u{1f600}",
-        ] {
-            let text = unit.repeat(4 * NORMALIZED_PART / unit.len());
+            "\n",
+            "\r\n",
+        ]
+        .map(|unit| (unit, unit.repeat(4 * NORMALIZED_PART / unit.len()), 5));
+        // a run of marks is one part, reordered as a whole, with checks in the search for
+        // its end: one before it, two or more in it, and one at the end
+        let mark_texts = [
+            ("marks", marks.clone(), 4),
+            ("marks between letters", format!("xe{marks}e\u{301}"), 5),
+        ];
+        for (unit, text, least) in unit_texts.into_iter().chain(mark_texts) {
             let run = |stop_at| {
                 let calls = Cell::new(0);
                 let done = normalize_by(&text, || {
@@ -776,8 +799,7 @@ mod tests {
             };
             let (done, all) = run(0);
             assert!(done == Ok(normalize(&text)), "{unit:?}");
-            // four parts and the end
-            assert!(all >= 5, "{unit:?}: {all} checks");
+            assert!(all >= least, "{unit:?}: {all} checks");
             for stop_at in 1..=all {
                 assert_eq!(run(stop_at), (Err(()), stop_at), "{unit:?}");
             }
