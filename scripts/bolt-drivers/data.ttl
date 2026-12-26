@@ -1,0 +1,11 @@
+PREFIX ex: <http://example.org/>
+ex:alice a ex:Person ; ex:name "Alice" ; ex:age 34 .
+ex:bob   a ex:Person ; ex:name "Bob" , "Robert" ; ex:age 41 .
+ex:carol a ex:Person , ex:Manager ; ex:name "Carol" .
+ex:dave  a ex:Person ; ex:name "Dave" .
+ex:acme  a ex:Company ; ex:name "ACME"@en , "ACME GmbH"@de .
+ex:alice ex:KNOWS ex:bob {| ex:since 2019 |} .
+ex:bob   ex:KNOWS ex:carol .
+ex:carol ex:KNOWS ex:dave .
+ex:carol ex:WORKS_FOR ex:acme ~ ex:job1 {| ex:role "Engineer" |} .
+ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .

@@ -708,6 +708,17 @@ export "$tck" SPARKLES_TCK_REQUIRED=1
 mbx test -p sparkles-cypher --test tck -- --nocapture
 '''
 
+[tasks."test:bolt"]
+description = "Run the official Neo4j drivers against the Bolt listener of a debug server, over bolt:// and neo4j:// with and without TLS (downloads the pinned drivers; needs Python, Node.js, Go and a JDK); not part of ci"
+usage = '''
+arg "[driver]..." help="python, javascript, go or java (default: all)" var=#true
+'''
+# The server is built and tested inside one lease, so collection cannot remove the binary
+# in between.
+run = '''
+mbx sparkles-task -- bash -ec 'mbx build --locked -p sparkles-server --bin sparkles && exec python3 scripts/mise-args.py usage_driver "" scripts/bolt-drivers/run.py "${CARGO_TARGET_DIR:-target}/debug/sparkles"'
+'''
+
 [tasks."test:csvw"]
 description = "W3C CSV on the Web conformance: the RDF tests of the CSVW test suite under testsuite/csvw, in minimal and standard mode"
 run = "mbx test -p sparkles-mapping --test csvw_conformance -- --nocapture"

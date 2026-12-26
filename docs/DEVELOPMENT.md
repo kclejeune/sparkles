@@ -68,6 +68,7 @@ between commits without a migration path.
 | `crates/sparkles-backup` | Incremental, deduplicated backup repositories on filesystem or S3 (with optional encryption) | Fuseki `/$/backup` |
 | `crates/sparkles-graphql` | GraphQL-to-SPARQL compiler and generated mutations | — |
 | `crates/sparkles-cypher` | Read-only openCypher parser, compiler to SPARQL algebra and result shaper | — |
+| `crates/sparkles-bolt` | Bolt 5 codec, state machine and connection driver for Neo4j clients | — |
 | `crates/sparkles-fmt`, `crates/sparkles-fmt-wasm` | Formatter, linter and WebAssembly browser module | — |
 | `crates/sparkles-embed`, `crates/sparkles-modelstore` | Local embedding runtime and managed model-file storage | — |
 | `crates/sparkles-office`, `crates/sparkles-memory-import` | Office document conversion and coding-agent memory/transcript importers | — |
@@ -256,6 +257,7 @@ mise run test:shacl    # W3C SHACL Core and SHACL-SPARQL suites, SHACL 1.2 list 
 mise run test:shex     # shexTest: syntax, negative syntax and structure, representation, ShExR, validation
 mise run test:owl      # W3C OWL 2 test cases: strict reads, round trips, DL, EL, QL and RL checks
 mise run test:tck      # openCypher TCK: the read scenarios, with their listed exclusions
+mise run test:bolt     # the official Neo4j drivers for Python, JavaScript, Go and Java against a real server
 mise run test:csvw     # W3C CSV on the Web: the RDF tests, in minimal and standard mode
 mise run test:jsonld   # W3C JSON-LD 1.1: expansion, compaction, flattening, RDF conversion and framing
 mise run ui:e2e        # Playwright end-to-end tests against a real server
@@ -639,6 +641,14 @@ fails the run even for an excluded scenario. An excluded scenario that passes al
 the run, which keeps the list exact. The task fails when the fetch fails or the checkout
 holds fewer scenarios than the pinned commit. `SPARKLES_TCK_SUGGEST=1` prints an entry for
 each scenario that fails and is not listed.
+
+`mise run test:bolt` runs the official Neo4j drivers at pinned versions against two debug
+servers, one with TLS, over the `bolt` and `neo4j` address schemes. The versions cover Bolt 5.4,
+5.6 and 5.8. `scripts/bolt-drivers/run.py` downloads the drivers into `.artifacts/bolt-drivers`
+and needs Python, Node.js, Go and a Java development kit. Naming drivers, as in
+`mise run test:bolt python go`, runs only those. The drivers run as separate programs, and nothing
+of them is copied into the repository. `mise run bolt:fuzz` fuzzes the codec and the state
+machine.
 
 `mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs the 70 approved cases that list
 the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS`, or the
@@ -2110,7 +2120,7 @@ upstream and independent workspace crates that do not depend on `sparkles-core`
 (`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-ontology`,
 `sparkles-owl`, `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-fmt`,
 `sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import`,
-`sparkles-client`, `sparkles-openapi` and `sparkles-lsp`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
+`sparkles-client`, `sparkles-bolt`, `sparkles-openapi` and `sparkles-lsp`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
 overlays and compiles `sparkles-core`, its satellite crates (`sparkles-mapping`,
 `sparkles-schema`, `sparkles-incremental`, `sparkles-backup`, `sparkles-graphql`, `sparkles-cypher`,
 `sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the `sparkles` facade while
