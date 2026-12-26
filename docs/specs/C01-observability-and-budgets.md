@@ -1154,13 +1154,16 @@ error](../API.md#internal-errors) does.
 - A view shows `view-failed` with its `error`. `Error::is_internal` decides whether the
   error keeps its own text, so a message that its reader can act on stays.
 - Text, vector and spatial indexes show `index-failed` or `over-budget` in `code`. The
-  last error of an embedding index names its kind in `code`, and a local model that does
-  not load or run has a fixed `lastError`.
+  last error of an embedding index names its kind in `code`. The embedding client and the
+  model store write a provider's answer, a secret's file and a model's directory to the log
+  and return a message without them, which searches with text answer too.
 - A replica records a `ReplicationFailure`, whose code and message become `lastErrorCode`
   and `lastError`. The states `stalled` and `diverged` report `storage-full` and
-  `diverged` in the same way.
+  `diverged` in the same way. `settings-sync-failed` stays until a copy of the settings
+  succeeds, because the polls between two attempts succeed.
 - A locked backup source or restore target answers `dataset-busy` without the directory
-  and the process id. The error keeps the lock failure as its source.
+  and the process id. The error keeps the lock failure as its source. The offline `backup`
+  commands print the same message, and `RUST_LOG=info` shows the cause.
 
 All new members are additions, and the existing members keep their names and types.
 

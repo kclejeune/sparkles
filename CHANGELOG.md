@@ -319,7 +319,10 @@
 - The replication status adds `lastErrorCode`, which tells an unreachable primary from
   refused credentials, a full disk, a divergence and seven other failures.
 - `dataset-busy` for a dataset that another process holds no longer names its directory or
-  the process id.
+  the process id, in the answers of the server and in the offline `backup` commands.
+- The last error of an embedding index and a failed search with text no longer repeat the
+  provider's answer or name the file of a secret. A failed download of a local model has a
+  fixed message too.
 - MCP errors over HTTP name the `X-Request-Id` of the request instead of its JSON-RPC id.
 
 ### Clones with job records

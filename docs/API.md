@@ -10836,6 +10836,10 @@ type EmbeddingStatus = {
 };
 ```
 
+The `message` of `lastError` names the endpoint and its HTTP status, or the secret that
+cannot be read. The provider's own words and the names of files are in the server's log
+only. Searches with text report a failed request in the same way.
+
 `paused` means that no worker runs for the dataset, as on a read-only server or a store
 opened by a local command. `disabled` means the server runs with `--no-embedding`.
 `/$/metrics` reports the same counters as `sparkles_embedding_*` series per dataset and
@@ -19115,8 +19119,7 @@ store, and `local` lists the models of local providers with their `provider`, `m
 source, `dtype`, `threads`, `runtime` (whether the build has the feature) and `state`:
 `absent`, `downloading`, `present`, `loading`, `loaded` (with `weightBytes`) or
 `unloaded`. A failed download adds `downloadError` and a failed load `lastError`.
-The `lastError` of a model that does not load or run is a fixed message, and the server's
-log holds the cause.
+Both are fixed messages that name no files, and the server's log holds the cause.
 
 **`POST /$/models/{name}/test`** (server admin) sends a short prompt to one model of
 the provider. The optional body is `{"model": ..., "timeoutSeconds": ...}`, and the
@@ -20389,8 +20392,9 @@ data routes still enforce the static peer allowlist while ordinary TLS endpoints
 open. Anonymous access and graph-limited grants are refused on replication routes.
 
 After a failure, the replication status of a replica has a `lastErrorCode` and a fixed
-`lastError` message until the next request succeeds. The server's log holds the cause, as a
-`WARN` event of the target `sparkles::replication` with the same code.
+`lastError` message until the next request succeeds. A `settings-sync-failed` stays until a
+copy of the settings succeeds, even while commits arrive. The server's log holds the cause,
+as a `WARN` event of the target `sparkles::replication` with the same code.
 
 | `lastErrorCode` | Meaning |
 |---|---|
