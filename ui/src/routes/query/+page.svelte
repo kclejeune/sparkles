@@ -3075,7 +3075,8 @@
       compare = !!(timeFrom || timeAgainst);
       timeOpen = !!app.queryAt || compare;
     }
-    const savedName = params.get('saved');
+    // `saved` is used once. The address no longer has it after that, but `page.url` does.
+    const savedName = to.url.searchParams.get('saved');
     if (!savedName) {
       if (reused && timeOpen) void tick().then(readHistoryLink);
       return;

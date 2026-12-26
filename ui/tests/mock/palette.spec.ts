@@ -180,6 +180,37 @@ test.describe('at 1440 pixels', () => {
     await expect(page.locator('.cm-content')).toContainText('LIMIT 5');
   });
 
+  test('Back to a saved query does not open it again', async ({ page }) => {
+    const query = {
+      name: 'once',
+      query: 'SELECT * WHERE { ?s ?p ?o } LIMIT 9',
+      kind: 'SELECT',
+      version: { version: 1, digest: 'once' },
+    };
+    await page.route('**/$/queries/foaf', (route) => route.fulfill({ json: { queries: [query] } }));
+    await page.route('**/$/queries/foaf/once', (route) => route.fulfill({ json: query }));
+    await visit(page, '/ui/query?ds=foaf&saved=once');
+    await expect(page.locator('.cm-content')).toContainText('LIMIT 9');
+    await expect(page).toHaveURL(/query\?ds=foaf$/);
+    const tabs = page.getByRole('tab', { name: /once/ });
+    await expect(tabs).toHaveCount(1);
+    // to another dataset, which keeps the page, and to another page
+    await page.locator('.scope .ds-button').click();
+    await page.getByRole('option', { name: /^org\s/ }).click();
+    await expect(page).toHaveURL(/query\?ds=org$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/query\?ds=foaf$/);
+    await page.waitForTimeout(500); // an opened query would add its tab by now
+    await expect(tabs).toHaveCount(1);
+    await page.getByRole('link', { name: 'Datasets', exact: true }).first().click();
+    await expect(page).toHaveURL(/\/datasets/);
+    await page.goBack();
+    await expect(page).toHaveURL(/query\?ds=foaf$/);
+    await expect(page.locator('.cm-content')).toContainText('LIMIT 9');
+    await page.waitForTimeout(500);
+    await expect(tabs).toHaveCount(1);
+  });
+
   test('opening a saved query keeps the compared branch and revision', async ({ page }) => {
     const query = {
       name: 'lookup',
