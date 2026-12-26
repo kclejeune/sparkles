@@ -1092,7 +1092,8 @@ patterns of the query.
 - A `provenance=why` query stays in `executing` until its whole result is evaluated. Its
   memory is measured before and after that evaluation, and then with every 256 rows.
 - `elapsedMs` counts from the request. The timeout covers execution and pauses while the
-  query waits for its client, so `elapsedMs` can pass `timeoutMs`.
+  query waits for its client, so `elapsedMs` can pass `timeoutMs`. A
+  [Bolt](#bolt) query is timed from its `RUN` or `BEGIN`, with the pauses of its client.
 
 The counters are read one by one while the query runs, so two of them can come from
 different moments.
@@ -6626,7 +6627,8 @@ The schemes `basic` and `bearer` take the credentials of the
 anonymous user. An API token works as a `bearer` credential and as the password of any name. A
 query needs `read` through the `query` endpoint, sees the caller's graph view and counts against
 the `query` rate limit. A failed login counts against `preauth`. A change of the access policy
-applies to the next query of an open connection, and ends an open transaction or result with
+applies to the next query of an open connection, and ends an open transaction, also at its
+`COMMIT`, or an open result with
 `Neo.ClientError.Security.AuthorizationExpired`.
 
 ### Values over Bolt
@@ -6652,7 +6654,7 @@ and snapshot meanwhile. `DISCARD` of all rows ends the query without computing t
 in the arguments of its root operator. The plan shows at most 60 levels and no database hits.
 
 The [budgets](USAGE.md#request-budgets-and-cancellation) of the server apply to each query, and `max-result-mb` counts the bytes
-of its rows. The time of a query counts from its start and includes the pauses of the client.
+of its `RECORD` messages with their framing. The time of a query counts from its start and includes the pauses of the client.
 A query has `--timeout`, and a client can ask for another time with `tx_timeout`, up to
 `--max-timeout`. A transaction has its own `tx_timeout`, or `--max-timeout` without one. A paused
 result ends when its time passes, and the next request reports the timeout.
@@ -6666,7 +6668,8 @@ that stops reading also cancel it.
 | Connections | `--bolt-max-connections`, of which a quarter may be without a login |
 | Time from the connection to the login | 30 seconds |
 | Message before the login | 64 KiB |
-| Message after the login | `--max-query-body-mb`, or 1 GiB when that is 0 |
+| Message after the login | `--max-query-body-mb`, and at most the input allowance |
+| Input that all connections hold | One sixteenth of the available memory, from 4 to 256 MiB |
 | Nested values in a message | 64 levels |
 | Open results of a transaction | 16 |
 | Bookmarks of a request | 100, of at most 512 bytes each |

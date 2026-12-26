@@ -335,7 +335,7 @@ local principal, as the HTTP listener does.
 
 An HTTP request is authenticated each time, while a Bolt connection can stay open for
 hours. The bridge keeps the resolved principal with its credential and authority version,
-and checks both before every `RUN`, `BEGIN`, `ROUTE`, `PULL` and `DISCARD`.
+and checks both before every `RUN`, `BEGIN`, `COMMIT`, `ROUTE`, `PULL` and `DISCARD`.
 
 * An expired or revoked credential fails with `Neo.ClientError.Security.TokenExpired` for
   `bearer` and `Neo.ClientError.Security.Unauthorized` for `basic`.
@@ -504,12 +504,16 @@ in `/$/running` and is cancelled there like any other query.
 ### 7.3 Budgets and time
 
 The C01 budgets apply to each query with the server's defaults: `memory`, `rows`,
-`rows-produced`, `spill` and `result-bytes`, which counts encoded `RECORD` bytes. Memory held
+`rows-produced`, `spill` and `result-bytes`, which counts the bytes of `RECORD` messages with
+their framing. A row that would pass the limit is refused before any of it is sent. The message
+of one row has at most 4 GiB, and a result without a limit has no ceiling of its own. Memory held
 by a paused cursor stays charged to the query and to the server's query memory pool. A
 transaction can have at most 16 open results, so its total is bounded as well. Bolt has no
 fields for the per-request budget overrides, and the bridge invents none.
 
-Time is wall-clock time from the `RUN` or `BEGIN`, including the client's pauses.
+Time is wall-clock time from the `RUN` or `BEGIN`, including the client's pauses. It covers the
+opening of the dataset, the wait for a bookmark and the admission of the query, and a transaction
+that opens after its deadline is released and reported as timed out.
 
 * `tx_timeout` is a number of milliseconds.
 * An auto-commit query has the server's `--timeout`. A `tx_timeout` in the `RUN` replaces it.
@@ -685,7 +689,8 @@ failures, open transactions and messages by type, with no database or user label
 those that HTTP queries have.
 
 On shutdown the listener stops accepting, open work has `--shutdown-grace` to finish, and
-idle connections close at once.
+idle connections close at once. After the grace the server cancels what is left and interrupts
+writes that wait for a client, whether or not they have a time limit.
 
 ## 11. Security and hardening limits
 
@@ -708,8 +713,10 @@ The listener parses binary input from unauthenticated peers, so each stage has a
 
 A connection over the total or the unauthenticated limit is closed at accept. The separate
 unauthenticated share keeps peers that never log in from occupying every slot. The buffered
-input of authenticated connections is charged to the server's query memory pool, so many
-connections with large pipelines cannot exceed it.
+input of authenticated connections and what open results and transactions keep of it are charged
+to an allowance of one sixteenth of the available memory, from 4 to 256 MiB. This allowance is
+separate from the query memory pool, because a request holds its input while it waits for the
+grant of its query. A message can be no longer than the allowance.
 
 Logs never contain `credentials`, parameter values or `tx_metadata`. A `LOGON` failure
 answers with the same message whether the user or the password was wrong.
@@ -969,7 +976,9 @@ are part of `sparkles-cypher` and also work over HTTP and in the CLI.
 
 Item 1791 holds what §12 asks for and nobody has run. These are the .NET driver, `cypher-shell`
 and Neo4j Browser, the bookmark wait of B8 on a replica, and the comparison of 500,000 exported
-rows over Bolt and Cypher JSON with its memory. No measurement supports a claim about the speed of
+rows over Bolt and Cypher JSON with its memory. The driver suite also lacks two rows of B5, which
+only raw clients test. These are the conversion of a date-time in a named zone such as
+`Europe/Berlin`, and a stored integer beyond 64 bits with its notification `value-as-string`. No measurement supports a claim about the speed of
 the bridge.
 
 ### What the implementation settled
@@ -981,9 +990,10 @@ both apply to Bolt (§2.2, §5.1). The listener offers no ALPN protocol.
 change of the access policy ends an open transaction or result with `AuthorizationExpired`, even
 when the grants of the user stay the same. A fault in the input while a request runs is
 reported after the answer to that request. Keep-alive chunks and WebSocket pings have a burst of 60
-that refills by one a second. Messages of 128 KiB or more are decoded on a blocking thread, and
-decoded values are charged to the memory pool. With `--max-query-body-mb 0`, a message can have 1
-GiB. A client can always ask for `--timeout`, even when `--max-timeout` is shorter, as over HTTP.
+that refills by one a second. Messages of 128 KiB or more are decoded on a blocking thread.
+The bytes of a message stay charged until it is decoded, and its values as long as a login, a
+transaction or a result keeps them. With `--max-query-body-mb 0`, only the allowance of §11 limits
+a message. A client can always ask for `--timeout`, even when `--max-timeout` is shorter, as over HTTP.
 
 **Databases.** `dataset@main` is reported as `dataset`. An unreadable dataset with the name `neo4j`
 or `system` counts as absent. `DatabaseNotFound` messages have no request id, so that a missing and
@@ -999,7 +1009,9 @@ drivers read it by recursion, and an operator whose children are left out has th
 `Truncated`. The generated SPARQL query and the algebra are arguments of the root operator.
 
 **Errors.** A query whose memory limit is larger than the whole pool fails with
-`TransactionOutOfMemoryError`, which drivers do not retry. Bookmark waits follow the rules of
+`TransactionOutOfMemoryError`, which drivers do not retry. Each open result of a transaction holds
+its own grant, so a pool that is close to the size of one initial grant can refuse a second open
+result with `MemoryPoolOutOfMemoryError`. Bookmark waits follow the rules of
 `minCommit` on a primary too, so a bookmark of a commit that does not exist yet waits there.
 
 ### Approved decisions

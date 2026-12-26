@@ -76,12 +76,11 @@ responses separately, each capped at one sixteenth of available memory (`16 MiB`
 reservations, and uploads spill under disk quotas. Single buffers over the cap return
 `413`; pre-response contention returns `503`. After first bytes, serializers wait up to
 the idle timeout and release execution slots while keeping encoded frames and connection
-permits.
+permits. The input of Bolt connections has another such allowance.
 
 Flags for `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`, `--otel`,
-`--load-dir`, `--git-sync-root`, `--backup-config`, `--segment-tier-config`, `--mcp`, `--bolt-bind` and inference
-caps are listed
-in [serve options](../USAGE.md#serve-options).
+`--load-dir`, `--git-sync-root`, `--backup-config`, `--segment-tier-config`, `--mcp`,
+`--bolt-bind` and inference caps are listed in [serve options](../USAGE.md#serve-options).
 
 ## Docker and Compose
 
