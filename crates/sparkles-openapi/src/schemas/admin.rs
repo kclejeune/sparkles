@@ -192,6 +192,7 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         *"rowsEmitted": int() => "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
         *"memoryBytes": int() => "Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check.",
         "memoryLimitBytes": int() => "The query's memory budget. Absent when it has none.",
+        "metadata": string() => "The transaction metadata of a Bolt client, as text of at most 2 KiB. Absent for other queries.",
         "timeoutMs": int() => "The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it.",
         "plan": sref("CursorPlan") => "The planned tree while the query runs, and the executed one afterwards.",
         "nodes": sref_array("OperatorProgress") => "The operators, each before those below it.",

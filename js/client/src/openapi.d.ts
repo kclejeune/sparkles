@@ -15119,6 +15119,8 @@ export interface components {
             memoryBytes: number;
             /** @description The query's memory budget. Absent when it has none. */
             memoryLimitBytes?: number;
+            /** @description The transaction metadata of a Bolt client, as text of at most 2 KiB. Absent for other queries. */
+            metadata?: string;
             /** @description The operators, each before those below it. */
             nodes?: components["schemas"]["OperatorProgress"][];
             /** @description The part of the query memory that the operators hold. */

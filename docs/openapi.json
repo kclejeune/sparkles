@@ -32900,6 +32900,10 @@
             "description": "The query's memory budget. Absent when it has none.",
             "type": "integer"
           },
+          "metadata": {
+            "description": "The transaction metadata of a Bolt client, as text of at most 2 KiB. Absent for other queries.",
+            "type": "string"
+          },
           "nodes": {
             "description": "The operators, each before those below it.",
             "items": {
