@@ -3105,7 +3105,12 @@ fn a_large_removal_patches_the_classes_whose_superclasses_changed() {
         let mut held: Vec<Axiom> = (0..LEAVES)
             .map(|i| is_a(&format!("Leaf{i}"), "Mid"))
             .collect();
-        let up = is_a("Up", "Root");
+        // the leaves also have `Root` through a link, which the invalidation follows from
+        // the removed axiom, where told subsumptions alone would keep the leaves
+        // (`retract_tests.rs`)
+        held.extend(ofn("SubObjectPropertyOf(:r :s)
+             SubClassOf(ObjectSomeValuesFrom(:s :Filler) :Root)"));
+        let up = ofn("SubClassOf(:Up ObjectSomeValuesFrom(:r :Filler))").remove(0);
         let redundant = is_a("Mid", "Root");
         let own = is_a("Leaf7", "Side");
         held.extend([

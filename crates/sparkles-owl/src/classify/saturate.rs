@@ -285,6 +285,32 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
         }
     }
 
+    /// Removes a member and says whether it was one. A member of the hash set stays in
+    /// the list until [`Small::retain_poll`] drops it, so that removing many members of a
+    /// long list takes constant time for each, and until then only [`Small::members`]
+    /// and [`Small::contains`] read the set.
+    pub(super) fn forget(&mut self, x: T) -> bool {
+        match &mut self.set {
+            Some(set) => set.remove(&x),
+            None => match self.list.iter().position(|y| *y == x) {
+                Some(at) => {
+                    self.list.swap_remove(at);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// The members, without those that [`Small::forget`] removed.
+    pub(super) fn members(&self) -> impl Iterator<Item = T> + '_ {
+        let set = self.set.as_ref().filter(|set| set.len() != self.list.len());
+        self.list
+            .iter()
+            .copied()
+            .filter(move |x| set.is_none_or(|set| set.contains(x)))
+    }
+
     /// Cooperative polling removal that drops elements from the backing hash set inline
     /// during the single list compaction pass. On `Err`, the caller's dirty flag discards
     /// the kept state.
@@ -453,6 +479,20 @@ impl Subs {
                 }
                 true
             }
+        }
+    }
+
+    /// Removes a member, and says whether it was one.
+    pub(super) fn remove(&mut self, x: Ex) -> bool {
+        match self {
+            Subs::Set(set) => set.remove(&x),
+            Subs::List(list) => match list.iter().position(|&y| y == x) {
+                Some(at) => {
+                    list.swap_remove(at);
+                    true
+                }
+                None => false,
+            },
         }
     }
 

@@ -144,6 +144,9 @@ mod retained_accounting_tests;
 mod retained_norm;
 #[cfg(test)]
 mod retained_norm_tests;
+mod retract;
+#[cfg(test)]
+mod retract_tests;
 #[cfg(test)]
 mod rooted_adaptive_tests;
 #[cfg(test)]
@@ -2724,6 +2727,10 @@ pub struct Saturation {
     /// the normalized axioms of the last OWL 2 EL run, which a kept run patches with
     /// the normalization of its edit (roadmap item 1254)
     retained_norm: Option<retained_norm::RetainedNorm>,
+    /// the bytes of `ctx` as the last run left it, when that run kept no dynamic contexts,
+    /// which the next run starts its accounting from instead of measuring every context
+    /// again (roadmap item 1365)
+    kept_ctx_bytes: Option<usize>,
     /// the retained compact taxonomy of a kept run, which subsequent edits patch
     /// incrementally on affected equivalence classes and direct children
     retained_taxonomy: Option<taxonomy::RetainedTaxonomy>,
@@ -6187,14 +6194,35 @@ impl Classifier {
         let r = run(&mut self.sat, &held, changes, held_bytes);
         self.sat.incremental_intent = false;
         self.sat.distinct_axioms = false;
+        // An edit that is small beside the axioms copies its own, since the table is
+        // borrowed until the run's lists go, and a pass over every entry takes longer
+        // than the rest of a small edit's bookkeeping (roadmap item 1365).
+        let edit = added.len() + removed.len();
+        let copied: Option<Vec<AxiomKind>> = (edit <= self.axioms.len() / 16
+            && self.changed == edit
+            && self.axioms.len() == self.live + removed.len())
+        .then(|| added.iter().chain(&removed).map(|&a| a.clone()).collect());
         drop((added, removed, held));
         // the changes are applied whether the run ends or not
         self.held_bytes = held_bytes;
-        if self.axioms.len() > self.live {
-            self.axioms.retain(|_, h| h.count > 0);
-        }
-        for h in self.axioms.values_mut() {
-            h.ran = h.count;
+        match copied {
+            // every entry whose count changed is in the edit
+            Some(copied) => {
+                for ax in &copied {
+                    match self.axioms.get_mut(ax) {
+                        Some(h) if h.count > 0 => h.ran = h.count,
+                        _ => {
+                            self.axioms.remove(ax);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.axioms.retain(|_, h| {
+                    h.ran = h.count;
+                    h.count > 0
+                });
+            }
         }
         self.changed = 0;
         r
@@ -6441,6 +6469,7 @@ impl Saturation {
             #[cfg(test)]
             split_ineligible: false,
             retained_norm: None,
+            kept_ctx_bytes: None,
             retained_taxonomy: None,
             retained_coverage: None,
             patch_ix: None,
@@ -9528,6 +9557,7 @@ impl Saturation {
         self.index = None;
         self.interner = Interner::default();
         self.ctx = Vec::new();
+        self.kept_ctx_bytes = None;
         self.disjoint = Vec::new();
         self.worlds = PhysHashMap::default();
         self.dynamic = None;
@@ -12528,6 +12558,7 @@ impl Saturation {
         self.partial = None;
         self.stale_tier = false;
         self.ctx = Vec::new();
+        self.kept_ctx_bytes = None;
         self.disjoint = Vec::new();
         self.dynamic = None;
         self.dl_run = None;
@@ -12970,7 +13001,7 @@ impl Saturation {
         limits: &Limits,
         attempt: AttemptProvenance,
         delta: Option<Delta<'_>>,
-    ) -> Result<(Axioms, Index, usize, OutsideEl, usize, Option<Axioms>), Error> {
+    ) -> Result<(Axioms, Index, usize, OutsideEl, usize, Option<Premises>), Error> {
         let outside_bytes = outside_diagnostics_bytes(outside, limits)?;
         let build_floor_held = held_bytes.checked_add(outside_bytes).ok_or(Error::Memory {
             limit: limits.max_memory.unwrap_or(usize::MAX),
@@ -13055,13 +13086,13 @@ impl Saturation {
     /// axiom with logical content is admitted on the build's budget before it allocates
     /// ([`normalize_admitted`]) and normalizes as in any other run, an annotation, which
     /// normalizes to nothing, is passed over, and the normalization's answers are not read.
-    fn normalize_premises(&mut self, c: Changes<'_>, limits: &Limits) -> Result<Axioms, Error> {
+    fn normalize_premises(&mut self, c: Changes<'_>, limits: &Limits) -> Result<Premises, Error> {
         #[cfg(test)]
         let probe = retained_norm::PremiseProbe::enter(&self.interner);
         let mut out = Axioms::default();
         let mut sets = 0usize;
         let r = (|| {
-            for &k in c.added.iter().chain(c.removed) {
+            for &k in c.added {
                 poll(limits)?;
                 // an annotation normalizes to nothing, so it reserves nothing
                 if !logical(k) {
@@ -13069,11 +13100,23 @@ impl Saturation {
                 }
                 normalize_admitted(k, &mut self.interner, &mut out, &mut sets, limits)?;
             }
-            Ok(())
+            let added = (out.subs.len(), out.disjoint.len());
+            for &k in c.removed {
+                poll(limits)?;
+                if !logical(k) {
+                    continue;
+                }
+                normalize_admitted(k, &mut self.interner, &mut out, &mut sets, limits)?;
+            }
+            Ok(added)
         })();
         #[cfg(test)]
         probe.exit(r.is_err());
-        r.map(|()| out)
+        r.map(|(subs, sets)| Premises {
+            axioms: out,
+            subs,
+            sets,
+        })
     }
 
     /// The bytes the build's baseline holds for the interner, the axioms and the chain
@@ -15987,6 +16030,7 @@ impl Saturation {
                 self.interner.canon = self.canon_want.clone();
             }
             self.ctx = Vec::new();
+            self.kept_ctx_bytes = None;
             self.disjoint = Vec::new();
             self.dynamic = None;
             self.dl_run = None;
@@ -16093,7 +16137,15 @@ impl Saturation {
         };
         // the kept contexts, which stay as they are until the invalidation, and the last
         // run's disjointness sets, which stay until the comparison below
-        let kept_bytes = self.context_bytes();
+        let kept_bytes = match self.kept_ctx_bytes.take() {
+            Some(bytes) => {
+                debug_assert_eq!(bytes, self.context_bytes(), "the kept contexts changed");
+                bytes
+            }
+            None => self.context_bytes(),
+        };
+        // the bytes of the contexts while this run knows them without a pass over them
+        let mut ctx_bytes = Some(kept_bytes);
         let kept_capacity = self.ctx.capacity();
         let sets_bytes = self.disjoint.capacity() * 24
             + self
@@ -16437,6 +16489,8 @@ impl Saturation {
         }
         let premises = if (horn || disj) && !reuse {
             self.ctx = Vec::new();
+            self.kept_ctx_bytes = None;
+            ctx_bytes = None;
             None
         } else {
             premises
@@ -16587,6 +16641,11 @@ impl Saturation {
             self.ctx.reserve_exact(capacity - self.ctx.len());
         }
         self.ctx.resize_with(n, OnceLock::new);
+        ctx_bytes = ctx_bytes.filter(|_| self.dynamic.is_none()).map(|bytes| {
+            bytes
+                + self.ctx.capacity().saturating_sub(kept_capacity)
+                    * size_of::<OnceLock<Box<saturate::Ctx>>>()
+        });
         let dl_run = ix.dl.as_ref().map(|_| match self.dl_run.take() {
             // the kept contexts name the clauses of the last run's table by id
             Some(mut d) if reuse => {
@@ -16787,6 +16846,8 @@ impl Saturation {
                 }
             }
         }
+        // the links into cleared contexts from contexts that keep their state
+        let mut kept_links = (Vec::new(), 0);
         if let Some(scratch) = premises {
             shifted_storage = None;
             stats.incremental = true;
@@ -16810,13 +16871,17 @@ impl Saturation {
                 lists: 0,
             };
             budget.grow(0)?;
-            stats.cleared = self.invalidate(
+            let kept = self.invalidate(
                 &scratch,
                 &ix,
                 renumbered,
                 &mut budget,
                 prev_taxonomy.is_some().then_some(&mut tax_dirty),
+                limits,
             )?;
+            stats.cleared = kept.cleared;
+            ctx_bytes = ctx_bytes.map(|bytes| bytes + kept.grown - kept.freed);
+            kept_links = kept.seeds;
             #[cfg(test)]
             scratch_audit::premises(premises_bytes);
             normalized_peak = budget.peak;
@@ -16835,7 +16900,13 @@ impl Saturation {
         // contexts. Invalidation, when present, must be counted afresh.
         let root_storage = match shifted_storage {
             Some(bytes) => bytes,
-            None => saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?,
+            None => match ctx_bytes.filter(|_| dynamic.is_none()) {
+                Some(bytes) => {
+                    debug_assert_eq!(bytes, self.context_bytes(), "the invalidation's count");
+                    bytes
+                }
+                None => saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?,
+            },
         };
         let live = growth_tables
             .saturating_add(root_storage)
@@ -16897,8 +16968,7 @@ impl Saturation {
         let mut pre_dirty_keys: Vec<bool> = Vec::new();
         let mut modified_atomics: Vec<std::sync::atomic::AtomicU64> = Vec::new();
         let mut el_old_diff = ElOldDiff::default();
-        let mut diff_seeds: Vec<Ex> = Vec::new();
-        let mut diff_seed_count: usize = 0;
+        let (mut diff_seeds, mut diff_seed_count): (Vec<Ex>, usize) = kept_links;
         let mut diff_seed_extra_bytes: usize = 0;
         let mut diff_new_roots: Vec<Ex> = Vec::new();
         let normalized_el = self.horn_lower
@@ -16934,6 +17004,12 @@ impl Saturation {
                 normalized_peak,
             }));
         }
+        // whether the contexts stay as `root_storage` counted them until the saturation
+        let unseeded = dynamic.is_none()
+            && !horn_add
+            && !use_additive_diff
+            && old_ix.is_none()
+            && patch_changed.is_none();
         let compared = if horn_add {
             let old = old_ix.unwrap();
             let d = dynamic.as_ref().expect("kept Horn contexts");
@@ -17605,8 +17681,13 @@ impl Saturation {
             + diff_seeds_bytes
             // Seeding can change states. Count those again but leave the
             // dynamic dictionary to the saturation's own ledger.
-            + (saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?
-                - dynamic.as_ref().map_or(0, saturate::Dynamic::bytes))
+            + if unseeded {
+                debug_assert_eq!(root_storage, self.context_bytes(), "unseeded contexts");
+                root_storage
+            } else {
+                saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?
+                    - dynamic.as_ref().map_or(0, saturate::Dynamic::bytes)
+            }
             + kept_worlds_in_totals
             + if el_indiv_reuse {
                 kept_el_deps_in_totals
@@ -22371,11 +22452,16 @@ impl Saturation {
             norm_src = None;
             self.retained_norm = None;
         }
+        // nothing below writes a context
+        let mut tail_ctx_bytes = None;
         // With neither a source nor a retained normalization keep_norm
         // is a no-op. Avoid a second walk of the entire saturation.
         if norm_src.is_some() || self.retained_norm.is_some() {
+            let ctx_bytes =
+                saturate::context_storage(&self.ctx, self.dynamic.as_ref(), threads, None)?;
+            tail_ctx_bytes = Some(ctx_bytes);
             let norm_base = self
-                .retained_bytes(held_bytes, 0, retained_world_bytes)
+                .retained_bytes_beside(held_bytes, 0, retained_world_bytes, ctx_bytes)
                 .saturating_add(incomplete_bytes)
                 .saturating_add(root_bytes)
                 .saturating_add(pending.saturating_mul(std::mem::size_of::<saturate::Concl>()));
@@ -22388,8 +22474,13 @@ impl Saturation {
         {
             ix.counts = None;
         }
+        let tail_ctx_bytes = match tail_ctx_bytes {
+            Some(bytes) => bytes,
+            None => saturate::context_storage(&self.ctx, self.dynamic.as_ref(), threads, None)?,
+        };
+        self.kept_ctx_bytes = self.dynamic.is_none().then_some(tail_ctx_bytes);
         let retained_without_roots = self
-            .retained_bytes_parallel(held_bytes, 0, retained_world_bytes, threads)
+            .retained_bytes_beside(held_bytes, 0, retained_world_bytes, tail_ctx_bytes)
             .saturating_add(incomplete_bytes);
         let retained = retained_without_roots.saturating_add(root_bytes);
         let pending_bytes = pending.saturating_mul(std::mem::size_of::<saturate::Concl>());
@@ -23521,15 +23612,18 @@ impl Saturation {
     }
 
     fn retained_bytes(&self, held_bytes: usize, root_bytes: usize, world_bytes: usize) -> usize {
-        self.retained_bytes_parallel(held_bytes, root_bytes, world_bytes, 1)
+        let ctx_bytes = saturate::context_storage(&self.ctx, self.dynamic.as_ref(), 1, None)
+            .expect("a read-only context scan cannot fail");
+        self.retained_bytes_beside(held_bytes, root_bytes, world_bytes, ctx_bytes)
     }
 
-    fn retained_bytes_parallel(
+    /// [`Saturation::retained_bytes`] beside contexts already measured.
+    fn retained_bytes_beside(
         &self,
         held_bytes: usize,
         root_bytes: usize,
         world_bytes: usize,
-        threads: usize,
+        ctx_bytes: usize,
     ) -> usize {
         if let Some(split) = &self.split_answer {
             return held_bytes
@@ -23546,8 +23640,7 @@ impl Saturation {
         self.index_bytes(self.index.as_ref().expect("completed index"))
             + held_bytes
             + root_bytes
-            + saturate::context_storage(&self.ctx, self.dynamic.as_ref(), threads, None)
-                .expect("a read-only context scan cannot fail")
+            + ctx_bytes
             + self
                 .dl_run
                 .as_ref()
@@ -25067,48 +25160,64 @@ impl Saturation {
         Ok(())
     }
 
-    /// Clears the contexts that the changed axioms can affect: those that derived the
-    /// left side of a changed subsumption or part of it, and every context with a link
-    /// to one of them. The parts take in the filler of each existential restriction, so
-    /// a context with a link that a changed restriction can use links to a cleared
-    /// context. The other contexts drop their links from cleared contexts. The answer
-    /// is the number cleared.
+    /// Clears the contexts that the changed axioms can affect.
     ///
-    /// What a kept context takes from the index stays as it is (roadmap item 1256). Its
-    /// propagations are the negative existential restrictions `∃s.d` of the index for
-    /// each subsumer `d`. The index finds them among the left sides of the subsumptions,
-    /// the members of the disjointness sets and the classes of keys. A change to a role
-    /// axiom starts again ([`needs_full_run`]), and one to a key or a self restriction
-    /// compares the indexes instead ([`needs_el_index_diff`]). So a restriction that an
-    /// edit adds or removes has its filler `d` among the parts of the changed left sides
-    /// or sets walked below, and every context that holds `d` is cleared. The
-    /// disjointness sets of the index are numbered by their place among the run's sets,
-    /// so `renumbered` says that they are not those of the last run, by which a kept
-    /// context numbers what it holds. Then a kept context that holds a member of one
+    /// A removed inclusion or disjointness set takes its conclusions from the contexts
+    /// that hold its left side or a member, and with them every fact derived from one
+    /// ([`retract::retract`]). A context that lost a fact is cleared. An added axiom takes
+    /// nothing away, but what a context keeps from the index can lack an entry for it: a
+    /// context's propagations are the negative existential restrictions `∃s.d` of the
+    /// index for each subsumer `d`, which the index finds among the left sides of the
+    /// subsumptions and the members of the disjointness sets. So the contexts that hold
+    /// a part of an added left side or set, the filler of each existential restriction
+    /// included, are cleared too, and derive the axiom's conclusions as they start again.
+    /// A change to a role axiom starts the run again ([`needs_full_run`]), and one to a
+    /// key or a self restriction compares the indexes instead
+    /// ([`needs_el_index_diff`]). An index with rules that [`retract::supported`] leaves
+    /// out treats a removed left side as an added one and also clears every context with
+    /// a link to a cleared one.
+    ///
+    /// The other contexts drop their links from cleared contexts, which register again
+    /// when they derive the link again. A cleared context whose link comes from a context
+    /// that keeps its state is sent that link, since its source does not derive it again.
+    /// A kept context can then gain what a cleared one derives, which the saturation
+    /// marks as a change of its row.
+    ///
+    /// The disjointness sets of the index are numbered by their place among the run's
+    /// sets, so `renumbered` says that they are not those of the last run, by which a
+    /// kept context numbers what it holds. Then a kept context that holds a member of one
     /// numbers them again. One that holds none still holds none: a member of a new set
-    /// is a part of a changed set, which clears the contexts that hold it.
+    /// is a part of an added set, which clears the contexts that hold it.
     ///
-    /// The search for the contexts that hold a changed part still reads every context,
-    /// as does the pass that drops their links from cleared ones, since no table maps
-    /// an expression to the contexts that hold it.
+    /// The search for the contexts that hold a changed left side reads every context, as
+    /// does the pass that drops their links from cleared ones, since no table maps an
+    /// expression to the contexts that hold it.
     fn invalidate(
         &mut self,
-        changed: &Axioms,
+        changed: &Premises,
         ix: &Index,
         renumbered: bool,
         budget: &mut Scratch<'_>,
         mut cleared_out: Option<&mut TaxDirty>,
-    ) -> Result<usize, Error> {
+        limits: &Limits,
+    ) -> Result<Invalidated, Error> {
         let nodes = &self.interner.nodes;
-        // the two bit sets are in the budget's start, and the lists ask it as they grow
+        let narrow = retract::supported(ix);
+        let ax = &changed.axioms;
+        // the bit sets are in the budget's start, and the lists ask it as they grow
         let mut parts = Marks::new(nodes.len());
         let mut gone = Marks::new(self.ctx.len());
         let mut few: Vec<Ex> = Vec::new();
         let mut stack: Vec<Ex> = Vec::new();
-        for &(a, _) in &changed.subs {
+        let (subs, sets) = if narrow {
+            (changed.subs, changed.sets)
+        } else {
+            (ax.subs.len(), ax.disjoint.len())
+        };
+        for &(a, _) in &ax.subs[..subs] {
             budget.push(&mut stack, a)?;
         }
-        for &e in changed.disjoint.iter().flatten() {
+        for &e in ax.disjoint[..sets].iter().flatten() {
             budget.push(&mut stack, e)?;
         }
         while let Some(e) = stack.pop() {
@@ -25125,17 +25234,81 @@ impl Saturation {
                 _ => {}
             }
         }
-        // the contexts that hold a part, then every context with a link into one
-        let mut queue: Vec<Ex> = Vec::new();
-        for (e, c) in self.ctx.iter().enumerate() {
-            let Some(c) = c.get() else { continue };
-            let st = c.st.lock();
-            if st.init && st.subs.meets(&few, |s| parts.has(s)) {
-                gone.insert(e as Ex);
-                budget.push(&mut queue, e as Ex)?;
+        // the removed inclusions that no other axiom states, by left side, and the
+        // members of the removed sets
+        let mut removed: Vec<(Ex, Ex)> = Vec::new();
+        let mut lefts = Marks::default();
+        let mut left: Vec<Ex> = Vec::new();
+        let mut members = Marks::default();
+        let mut member: Vec<Ex> = Vec::new();
+        if subs < ax.subs.len() {
+            lefts = Marks::new(nodes.len());
+        }
+        if sets < ax.disjoint.len() {
+            members = Marks::new(nodes.len());
+        }
+        budget.grow(lefts.bytes() + members.bytes())?;
+        for &(a, b) in &ax.subs[subs..] {
+            if a != b && !ix.told_of(ix.head(a)).contains(&b) {
+                budget.push(&mut removed, (a, b))?;
+                if lefts.insert(a) {
+                    budget.push(&mut left, a)?;
+                }
             }
         }
-        let mut any = !queue.is_empty();
+        removed.sort_unstable();
+        removed.dedup();
+        for &e in ax.disjoint[sets..].iter().flatten() {
+            if members.insert(e) {
+                budget.push(&mut member, e)?;
+            }
+        }
+        // the contexts that hold a part, then the facts the removed axioms gave, or every
+        // context with a link into one that holds a part
+        let mut queue: Vec<Ex> = Vec::new();
+        let mut lost: Vec<retract::Lost> = Vec::new();
+        for (e, c) in self.ctx.iter_mut().enumerate() {
+            if e.is_multiple_of(POLL_INVALIDATE) {
+                poll(limits)?;
+            }
+            let Some(c) = c.get_mut() else { continue };
+            let st = c.st.get_mut();
+            if !st.init {
+                continue;
+            }
+            let e = e as Ex;
+            if !few.is_empty() && st.subs.meets(&few, |s| parts.has(s)) {
+                gone.insert(e);
+                if narrow {
+                    budget.push(&mut lost, retract::Lost::cleared(e))?;
+                } else {
+                    budget.push(&mut queue, e)?;
+                }
+            }
+            if !left.is_empty() && st.subs.meets(&left, |s| lefts.has(s)) {
+                let mut hold = |a: Ex| -> Result<(), Error> {
+                    let from = removed.partition_point(|&(x, _)| x < a);
+                    for &(_, b) in removed[from..].iter().take_while(|&&(x, _)| x == a) {
+                        if st.subs.contains(&b) {
+                            budget.push(&mut lost, retract::Lost::sub(e, b))?;
+                        }
+                    }
+                    Ok(())
+                };
+                if left.len() < st.subs.len() {
+                    for &a in left.iter().filter(|a| st.subs.contains(a)) {
+                        hold(a)?;
+                    }
+                } else {
+                    for &a in st.subs.iter().filter(|&&a| lefts.has(a)) {
+                        hold(a)?;
+                    }
+                }
+            }
+            if st.bottom && !member.is_empty() && st.subs.meets(&member, |s| members.has(s)) {
+                budget.push(&mut lost, retract::Lost::sub(e, index::BOTTOM))?;
+            }
+        }
         while let Some(e) = queue.pop() {
             let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) else {
                 continue;
@@ -25144,45 +25317,86 @@ impl Saturation {
             for (_, srcs) in &st.back {
                 for &s in &srcs.list {
                     if gone.insert(s) {
-                        any = true;
                         budget.push(&mut queue, s)?;
                     }
                 }
             }
         }
+        let lists = (few.capacity()
+            + stack.capacity()
+            + queue.capacity()
+            + left.capacity()
+            + member.capacity())
+            * size_of::<Ex>()
+            + removed.capacity() * size_of::<(Ex, Ex)>();
+        drop((
+            few, stack, queue, parts, removed, lefts, left, members, member,
+        ));
+        let walked = if lost.is_empty() {
+            retract::Retracted {
+                lists: 0,
+                measured: Marks::default(),
+                bytes: 0,
+            }
+        } else {
+            let interner = &self.interner;
+            retract::retract(
+                &mut self.ctx,
+                nodes,
+                &|a, b| {
+                    if a == b {
+                        Some(a)
+                    } else {
+                        interner.get(&Node::Conj(a.min(b), a.max(b)))
+                    }
+                },
+                ix,
+                lost,
+                &mut gone,
+                budget,
+            )?
+        };
+        let live = lists + walked.lists;
         debug_assert!(
-            (few.capacity() + stack.capacity() + queue.capacity()) * std::mem::size_of::<Ex>()
-                <= budget.lists
-                && parts.0.len() == nodes.len().div_ceil(64)
-                && gone.0.len() == self.ctx.len().div_ceil(64),
+            live <= budget.lists && gone.0.len() == self.ctx.len().div_ceil(64),
             "the invalidation's scratch passed what the budget admitted"
         );
-        #[cfg(test)]
-        let live =
-            (few.capacity() + stack.capacity() + queue.capacity()) * std::mem::size_of::<Ex>();
-        drop((few, stack, queue, parts));
+        let any = gone.0.iter().any(|&w| w != 0);
         if !any && !renumbered {
             #[cfg(test)]
             scratch_audit::record(budget, live, 0, 0);
-            return Ok(0);
+            return Ok(Invalidated::default());
         }
-        // the kept contexts that number their sets again may need larger maps, which
-        // the budget admits before any context changes
+        // the kept contexts that number their sets again may need larger maps, and the
+        // links sent to cleared contexts a list each, which the budget admits before
+        // any of them is made
         let mut maps = 0;
-        if renumbered {
-            for (e, c) in self.ctx.iter().enumerate() {
-                let Some(c) = c.get() else { continue };
-                let st = c.st.lock();
-                if st.init && !gone.has(e as Ex) && !st.disj.is_empty() {
-                    maps += st.disjoint_growth(ix);
-                }
+        let (mut links, mut targets) = (0usize, 0usize);
+        for (e, c) in self.ctx.iter_mut().enumerate() {
+            let Some(c) = c.get_mut() else { continue };
+            let st = c.st.get_mut();
+            if gone.has(e as Ex) {
+                let n: usize = st
+                    .back
+                    .iter()
+                    .map(|(_, srcs)| srcs.members().filter(|&s| !gone.has(s)).count())
+                    .sum();
+                links += n;
+                targets += usize::from(n > 0);
+            } else if renumbered && st.init && !st.disj.is_empty() {
+                maps += st.disjoint_growth(ix);
             }
-            budget.grow(maps)?;
         }
+        budget.grow(maps + links * size_of::<saturate::Concl>() + targets * size_of::<Ex>())?;
+        let mut seeds: Vec<Ex> = Vec::with_capacity(targets);
         #[cfg(any(test, debug_assertions))]
         let mut grown = 0;
         let mut cleared = 0;
+        let (mut freed, mut kept_bytes) = (walked.bytes, 0);
         for (e, c) in self.ctx.iter_mut().enumerate() {
+            if e.is_multiple_of(POLL_INVALIDATE) {
+                poll(limits)?;
+            }
             let Some(c) = c.get_mut() else { continue };
             let st = c.st.get_mut();
             if gone.has(e as Ex) {
@@ -25192,13 +25406,45 @@ impl Saturation {
                 if let Some(out) = cleared_out.as_deref_mut() {
                     out.push_named(&self.interner, e as Ex);
                 }
-                *st = saturate::State::default();
+                if !walked.measured.has(e as Ex) {
+                    freed += st.bytes();
+                }
+                let old = std::mem::take(st);
                 *c.started.get_mut() = false;
+                let todo = c.todo.get_mut();
+                debug_assert!(todo.is_empty(), "a kept context has nothing to do");
+                let kept =
+                    |srcs: &saturate::Small<Ex>| srcs.members().filter(|&s| !gone.has(s)).count();
+                let n: usize = old.back.iter().map(|(_, srcs)| kept(srcs)).sum();
+                if n > 0 {
+                    todo.reserve_exact(n);
+                    for (r, srcs) in &old.back {
+                        todo.extend(
+                            srcs.members()
+                                .filter(|&s| !gone.has(s))
+                                .map(|s| saturate::Concl::Back(s, *r)),
+                        );
+                    }
+                    seeds.push(e as Ex);
+                }
             } else if st.init {
-                if any {
+                let renumber = renumbered && !st.disj.is_empty();
+                let drops = any
+                    && st
+                        .back
+                        .iter()
+                        .any(|(_, srcs)| srcs.list.iter().any(|&s| gone.has(s)));
+                if walked.measured.has(e as Ex) {
+                    // it lost a link, and the source is cleared
+                } else if renumber || drops {
+                    freed += st.bytes();
+                } else {
+                    continue;
+                }
+                if drops {
                     st.drop_links_where(|s| gone.has(s));
                 }
-                if renumbered && !st.disj.is_empty() {
+                if renumber {
                     #[cfg(any(test, debug_assertions))]
                     let had = st.disj.capacity();
                     st.reindex_disjoint(ix);
@@ -25207,6 +25453,7 @@ impl Saturation {
                         grown += saturate::table_bytes(st.disj.capacity(), 8);
                     }
                 }
+                kept_bytes += st.bytes();
             }
         }
         #[cfg(any(test, debug_assertions))]
@@ -25216,7 +25463,12 @@ impl Saturation {
         );
         #[cfg(test)]
         scratch_audit::record(budget, live, maps, grown);
-        Ok(cleared)
+        Ok(Invalidated {
+            cleared,
+            grown: kept_bytes,
+            freed,
+            seeds: (seeds, links),
+        })
     }
 
     /// Zero-allocation streaming visitor over raw named subsumers of a saturated context
@@ -25478,6 +25730,34 @@ mod scratch_audit {
     }
 }
 
+/// What [`Saturation::invalidate`] did.
+#[derive(Default)]
+struct Invalidated {
+    /// the contexts cleared
+    cleared: usize,
+    /// the bytes that the contexts' states took and gave up
+    grown: usize,
+    freed: usize,
+    /// the cleared contexts that were sent a link from a kept context, and the links sent
+    seeds: (Vec<Ex>, usize),
+}
+
+/// The normalized axioms of an edit, whose premises the invalidation of a run kept by the
+/// EL rules follows.
+struct Premises {
+    /// what the added axioms normalize to, then what the removed ones do
+    axioms: Axioms,
+    /// the inclusions and the disjointness sets of the added axioms
+    subs: usize,
+    sets: usize,
+}
+
+impl Premises {
+    fn bytes(&self) -> usize {
+        self.axioms.bytes()
+    }
+}
+
 /// The memory that the invalidation of a run kept by the EL rules holds beside the kept
 /// contexts, the index and the normalized axioms, which it admits against the run's
 /// limit and pool before each list of ids grows.
@@ -25510,10 +25790,10 @@ impl Scratch<'_> {
     }
 
     /// Pushes `e` onto `v`, admitting the list's growth before it allocates.
-    fn push(&mut self, v: &mut Vec<Ex>, e: Ex) -> Result<(), Error> {
+    fn push<T>(&mut self, v: &mut Vec<T>, e: T) -> Result<(), Error> {
         if v.len() == v.capacity() {
             let more = v.capacity().max(4);
-            let bytes = more * std::mem::size_of::<Ex>();
+            let bytes = more * std::mem::size_of::<T>();
             self.grow(bytes)?;
             self.lists += bytes;
             v.reserve_exact(more);

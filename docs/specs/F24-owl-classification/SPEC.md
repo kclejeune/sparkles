@@ -1421,6 +1421,52 @@ classes derived through, which reuses the cached taxonomy, and the other compare
 removal and addition batches with a fresh taxonomy. These changes have no timings, and items
 1259 and 1365 keep their confirmation on a quiet Intel host.
 
+A removal under the plain OWL 2 EL rules now follows derivations instead of clearing
+every context that may depend on it (item 1365). The clearing by parts of left sides took
+every context below the genus of a removed definition and every context with a link to one
+of those. The run now starts from the inclusions that no remaining axiom states and from
+the members of the removed disjointness sets. It takes their conclusions from the contexts
+that hold them, and then takes away each fact that some rule derived from a fact already
+taken, through told subsumptions, intersections, links, chains, unsatisfiable contexts and
+loops. The walk removes a fact whether or not another derivation still gives it, so the
+facts left never rest on a removed axiom, and a context that lost nothing keeps its state.
+A context that lost a fact is cleared and saturates again over the remaining axioms.
+
+Two rules keep the walk narrow and sound. A fact that a context derives from its own root by
+the told subsumptions and intersections of the new index is never taken away, because most
+removed axioms are one of several that give a class its ancestors. This rule does not apply
+to an unsatisfiable context, which stops deriving and can lack the facts between its root
+and a later one. A context about to be cleared also loses the intersections and
+restrictions that an earlier edit took out of the index, since it would not derive them
+again and a later walk could not find what other contexts took from them. A kept context
+with a link to a cleared one sends that link again, and the taxonomy patch treats a kept
+context that gains a subsumer as changed.
+
+The walk covers an index without individuals, keys, data, universal restrictions, the top
+chain, Horn rules or Tier D. Any other index keeps the earlier invalidation. Contexts that
+hold a part of an added left side are still cleared when an edit both adds and removes
+axioms. The walk admits on the run's memory budget one bit for each interned expression,
+one bit and eight bytes for each context, its queue and the root derivations of the
+contexts it visits. It releases them before the saturation and polls for cancellation. A
+walk that stops with an error leaves no kept contexts, and the next run starts again.
+
+A kept run also reads less that the edit does not touch. An edit of at most a sixteenth of
+the held axioms updates only its own entries in the table of held axioms. The bytes of the
+contexts carry over from the last run and follow the contexts that the invalidation
+changes, where each run had measured every context several times.
+
+The coverage patch takes a shortcut when no trigger of an added axiom outside OWL 2 EL is
+in a module it keeps. That test read the clean entities and not the base signature, against
+what the shortcut assumes, and it now reads both.
+
+`retract_tests.rs` removes and returns axioms that exercise each rule, and compares every
+run with a fresh one. Its seeded sequences mix removals, additions and batches of both over
+hierarchies, chains, ranges, disjointness and reflexive roles at one and four threads.
+Debug builds compare the carried context bytes with a measurement of every context.
+Edits of keys, data properties, datatypes and anonymous individuals still normalize every
+axiom, and the interner's growth is still counted after an edit rather than admitted before
+it. Item 1365 keeps both.
+
 ### Kept classification with assertions (item 590)
 
 Datasets now retain unrestricted assertion-inclusive classifications alongside
@@ -5015,14 +5061,17 @@ resumes until no key merge and no fact of a universal role is new. Worlds apply 
 too.
 
 **Incremental runs.** The classifier keeps its contexts between runs. A run after
-additions and removals clears the contexts that derived the left side of a changed
-subsumption or part of it, the contexts whose links a changed existential restriction
-can use, and every context that links to a cleared one, and saturates those again. The
-other contexts drop their links from cleared contexts and keep what they take from the
-index, which is rebuilt from the axioms on every run. A negative existential restriction
-that an edit adds or removes has its filler among the changed parts, so every context
-that takes it from the index is cleared, and a kept context renumbers the disjointness
-sets it meets only when the run's sets differ from the last run's (item 1256).
+additions and removals clears the contexts that held the left side of an added
+subsumption or part of it, and the contexts that lost a conclusion with a removed axiom,
+and saturates those again. Under the plain OWL 2 EL rules the run finds the second kind by
+following the derivations from the removed axioms, as the
+[retraction of removed axioms](#outcome) in item 1365 describes. Under the other
+rules it clears the contexts that held a part of any changed left side and every context
+that links to a cleared one. The other contexts drop their links from cleared contexts and
+keep what they take from the index. A negative existential restriction that an edit adds
+has its filler among the added parts, so every context that takes it from the index is
+cleared, and a kept context renumbers the disjointness sets it meets only when the run's
+sets differ from the last run's (item 1256).
 
 An eligible edit that only adds OWL 2 EL axioms to a run whose contexts converged under the
 OWL 2 EL rules clears no context, since those rules are monotone and every conclusion a

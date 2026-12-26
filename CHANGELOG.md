@@ -724,6 +724,11 @@
   change their superclasses, however many classes the edit saturates again. The list of
   those classes takes four bytes for each class and a bit for each expression during the
   edit.
+- Removing class axioms, links or disjointness from an OWL 2 EL ontology without individuals,
+  keys or data saturates again only the classes that lost a conclusion. It used to saturate
+  every class below a removed definition's superclass and every class with a link to one of
+  those. The edit holds a bit for each expression and about eight bytes for each class while
+  it follows the lost conclusions.
 
 ### Batched membership tests
 
