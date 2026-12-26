@@ -20,11 +20,13 @@ pub struct Queue<A> {
 
 struct Inner<A> {
     messages: VecDeque<Vec<u8>>,
-    /// the bytes of the waiting messages
+    /// the bytes of the waiting messages, which the limit of the queue counts
     bytes: usize,
-    /// the bytes of the message that is arriving
+    /// the memory of the waiting messages, whose buffers can be longer than they are
+    held: usize,
+    /// the memory of the message that is arriving
     arriving: usize,
-    /// the bytes of the message that the executor has taken and not decoded
+    /// the memory of the message that the executor has taken and not decoded
     taken: usize,
     /// the resets that wait
     resets: usize,
@@ -34,7 +36,7 @@ struct Inner<A> {
     closed: bool,
     fault: Option<Failure>,
     pong: Option<Vec<u8>>,
-    /// charges the bytes held, once a user has logged on
+    /// charges the memory held, once a user has logged on
     account: Option<A>,
 }
 
@@ -57,6 +59,7 @@ impl<A: Account> Queue<A> {
             inner: Mutex::new(Inner {
                 messages: VecDeque::new(),
                 bytes: 0,
+                held: 0,
                 arriving: 0,
                 taken: 0,
                 resets: 0,
@@ -108,6 +111,7 @@ impl<A: Account> Queue<A> {
             return false;
         }
         q.bytes += message.len();
+        q.held += message.capacity();
         if message == RESET {
             q.resets += 1;
             if let Some(c) = &q.running {
@@ -120,7 +124,7 @@ impl<A: Account> Queue<A> {
         charged
     }
 
-    /// Account for the bytes of a message that is not complete.
+    /// Account for the memory of a message that is not complete.
     pub fn arriving(&self, bytes: usize) -> bool {
         let mut q = self.inner.lock();
         if q.arriving == bytes {
@@ -174,9 +178,10 @@ impl<A: Account> Queue<A> {
             return Some(Next::Fault(f));
         }
         if let Some(m) = q.messages.pop_front() {
-            // the bytes stay charged until the message is dropped
+            // the memory stays charged until the message is dropped
             q.bytes -= m.len();
-            q.taken = m.len();
+            q.held -= m.capacity();
+            q.taken = m.capacity();
             if m == RESET {
                 q.resets -= 1;
                 return Some(Next::Message(m, false));
@@ -221,9 +226,9 @@ impl<A: Account> Queue<A> {
 }
 
 impl<A: Account> Inner<A> {
-    /// Charge the bytes held. Without the memory the connection fails.
+    /// Charge the memory held. Without the memory the connection fails.
     fn charge(&mut self) -> bool {
-        let bytes = (self.bytes + self.arriving + self.taken) as u64;
+        let bytes = (self.held + self.arriving + self.taken) as u64;
         let Some(a) = &mut self.account else {
             return true;
         };
@@ -246,7 +251,7 @@ impl<A: Account> Inner<A> {
 
     fn drop_messages(&mut self) {
         self.messages.clear();
-        (self.bytes, self.arriving, self.resets) = (0, 0, 0);
+        (self.bytes, self.held, self.arriving, self.resets) = (0, 0, 0, 0);
         if let Some(a) = &mut self.account {
             a.resize(self.taken as u64);
         }
@@ -337,16 +342,53 @@ mod tests {
         assert_eq!(f.status, Status::MemoryPool);
     }
 
-    /// The bytes of a message are charged until the executor has dropped them.
+    /// Shows what the queue charges.
+    struct Shown(Arc<AtomicU64>);
+
+    impl Account for Shown {
+        fn resize(&mut self, bytes: u64) -> bool {
+            self.0.store(bytes, Ordering::Relaxed);
+            true
+        }
+    }
+
+    /// The spare room of a buffer is charged as long as the buffer exists, and does not
+    /// count against the limit of the queue.
+    #[test]
+    fn a_message_is_charged_with_its_spare_room() {
+        let message = |len: usize| {
+            let mut m = Vec::with_capacity(1000);
+            m.resize(len, 0);
+            m
+        };
+        let size = message(0).capacity() as u64;
+        let held = Arc::new(AtomicU64::new(0));
+        let now = || held.load(Ordering::Relaxed);
+        let q = Queue::new(100);
+        q.authenticate(100, Shown(held.clone()));
+        assert!(q.arriving(size as usize));
+        assert_eq!(now(), size);
+        // the end of a message does not change the charge of its buffer
+        assert!(q.push(message(100)));
+        assert_eq!(now(), size);
+        assert!(q.push(message(100)));
+        assert_eq!(now(), 2 * size);
+        assert!(matches!(q.poll(), Some(Next::Message(..))));
+        assert_eq!(now(), 2 * size);
+        q.decoded();
+        assert_eq!(now(), size);
+        q.poll();
+        q.decoded();
+        assert_eq!(now(), 0);
+        // the limit counts the bytes of the messages
+        assert!(q.push(message(100)) && q.push(message(100)));
+        assert!(!q.push(message(1)));
+        assert_eq!(now(), 0);
+    }
+
+    /// A message is charged until the executor has dropped it.
     #[test]
     fn a_message_in_hand_stays_charged() {
-        struct Shown(Arc<AtomicU64>);
-        impl Account for Shown {
-            fn resize(&mut self, bytes: u64) -> bool {
-                self.0.store(bytes, Ordering::Relaxed);
-                true
-            }
-        }
         let held = Arc::new(AtomicU64::new(0));
         let now = || held.load(Ordering::Relaxed);
         let q = Queue::new(100);
