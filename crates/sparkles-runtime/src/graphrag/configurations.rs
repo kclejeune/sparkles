@@ -582,14 +582,14 @@ pub fn graph_conflict(snap: &Snapshot, s: &GraphragSettings) -> Option<String> {
     let g = snap.lookup_iri(&s.reports_graph)?;
     match owners_of(snap) {
         Ok(o) => conflict_of(s, Ok(o.get(&g)?)),
-        Err(e) => conflict_of(s, Err(e)),
+        Err(e) => conflict_of(s, Err(&e)),
     }
 }
 
 /// [`graph_conflict`] from the owners that the reports graph of `s` shows.
 fn conflict_of(
     s: &GraphragSettings,
-    owners: sparkles::Result<&BTreeSet<String>>,
+    owners: Result<&BTreeSet<String>, &sparkles::Error>,
 ) -> Option<String> {
     let (id, graph) = (s.identity.id, &s.reports_graph);
     let held = match owners {
@@ -607,13 +607,41 @@ fn conflict_of(
 
 impl Document {
     /// Find the configurations whose reports graph holds another one's reports in `snap`.
-    fn with_conflicts(mut self, snap: &Snapshot) -> Document {
-        self.conflicts = self
+    fn with_conflicts(self, snap: &Snapshot) -> Document {
+        self.with_conflicts_from(snap, owners_of)
+    }
+
+    /// [`Document::with_conflicts`] with the owners that `read` finds. One read decides both
+    /// the conflicts and whether they come from a failure, since a second one could succeed
+    /// where the first failed.
+    fn with_conflicts_from(
+        mut self,
+        snap: &Snapshot,
+        read: impl FnOnce(&Snapshot) -> sparkles::Result<Arc<Owners>>,
+    ) -> Document {
+        let held: Vec<(GraphragSettings, Id)> = self
             .composed()
-            .iter()
-            .filter_map(|s| Some((s.identity.id, graph_conflict(snap, s)?)))
+            .into_iter()
+            .filter_map(|s| {
+                let g = snap.lookup_iri(&s.reports_graph)?;
+                Some((s, g))
+            })
             .collect();
-        self.unreadable = !self.conflicts.is_empty() && owners_of(snap).is_err();
+        if held.is_empty() {
+            return self;
+        }
+        let owners = read(snap);
+        self.unreadable = owners.is_err();
+        self.conflicts = held
+            .iter()
+            .filter_map(|(s, g)| {
+                let of_graph = match &owners {
+                    Ok(o) => Ok(o.get(g)?),
+                    Err(e) => Err(e),
+                };
+                Some((s.identity.id, conflict_of(s, of_graph)?))
+            })
+            .collect();
         self
     }
 
@@ -772,12 +800,7 @@ pub fn selected_from(
             default = default_id(),
         );
         let owners = rows(&q).map(BTreeSet::from_iter);
-        s.identity.graph_conflict = conflict_of(
-            &s,
-            owners
-                .as_ref()
-                .map_err(|e| sparkles::Error::invalid(e.to_string())),
-        );
+        s.identity.graph_conflict = conflict_of(&s, owners.as_ref());
         s.enabled &= s.identity.graph_conflict.is_none();
     }
     s
@@ -829,6 +852,53 @@ mod tests {
             serde_json::to_value(&d).unwrap(),
             serde_json::to_value(&s).unwrap()
         );
+    }
+
+    /// The owners of the snapshot can be read here, so only the outcome of the one failed
+    /// read can mark the configuration.
+    #[test]
+    fn one_failed_read_of_the_owners_decides_the_conflict_and_its_cause() {
+        let store = sparkles::store::Store::in_memory(Default::default());
+        let graph = GraphragSettings::default().reports_graph;
+        sparkles::sparql::update::update(
+            &store,
+            &format!(
+                "INSERT DATA {{ GRAPH <{graph}> {{ <urn:r> <{}> \"unreviewed\" }} }}",
+                gr("status")
+            ),
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let doc = |enabled: bool| {
+            parse(json!({
+                "enabled": enabled,
+                "principal": "p",
+                "projection": { "graphs": ["urn:g"] },
+            }))
+            .unwrap()
+        };
+        let fail = |_: &Snapshot| Err(sparkles::Error::invalid("a transient failure"));
+
+        let s = doc(true).with_conflicts(&snap).select(None).unwrap();
+        assert!(s.enabled && !s.identity.reports_unreadable);
+        assert_eq!(s.identity.graph_conflict, None);
+
+        let s = doc(true)
+            .with_conflicts_from(&snap, fail)
+            .select(None)
+            .unwrap();
+        assert!(!s.enabled);
+        assert!(s.identity.reports_unreadable);
+        let why = s.identity.graph_conflict.unwrap();
+        assert!(why.contains("a transient failure"), "{why}");
+
+        // a configuration that is off stays off for its own reason
+        let s = doc(false)
+            .with_conflicts_from(&snap, fail)
+            .select(None)
+            .unwrap();
+        assert!(!s.enabled && !s.identity.reports_unreadable);
     }
 
     #[test]

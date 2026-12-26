@@ -354,6 +354,14 @@ fn confirm(estimate: &Value, json_mode: bool) -> Result<bool, CmdError> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
+/// The tokens a budget used today, which an answer leaves out when the server cannot read
+/// its token ledger.
+fn used_today(budget: &Value) -> String {
+    budget["usedToday"]
+        .as_u64()
+        .map_or("an unknown number".to_string(), |n| n.to_string())
+}
+
 fn status_text(v: &Value) -> String {
     let mut t = format!("/{}: GraphRAG", v["dataset"].as_str().unwrap_or(""));
     if let Some(c) = v["configuration"]["name"].as_str() {
@@ -413,18 +421,21 @@ fn status_text(v: &Value) -> String {
             b["pending"]
         ));
     }
-    if let Some(b) = v["budget"].as_object() {
-        let used = b.get("usedToday").and_then(Value::as_u64);
-        let used = used.map_or("an unknown number".to_string(), |n| n.to_string());
+    let budget = &v["budget"];
+    if budget.is_object() {
         t.push_str(&format!(
-            "\n  budget: {used} of {} tokens used today, {} per build",
-            v["budget"]["tokensPerDay"], v["budget"]["tokensPerBuild"]
+            "\n  budget: {} of {} tokens used today, {} per build",
+            used_today(budget),
+            budget["tokensPerDay"],
+            budget["tokensPerBuild"]
         ));
     }
-    if let Some(b) = v["budget"]["configuration"].as_object() {
+    let own = &budget["configuration"];
+    if own.is_object() {
         t.push_str(&format!(
             "\n  configuration budget: {} of {} tokens used today",
-            b["usedToday"], b["tokensPerDay"]
+            used_today(own),
+            own["tokensPerDay"]
         ));
     }
     let anomalies = v["anomalies"].as_array().map_or(0, Vec::len);
@@ -493,6 +504,50 @@ mod tests {
         );
         // an answer of an earlier release may hold no figures at all
         v["budget"] = json!({});
+        status_text(&v);
+    }
+
+    #[test]
+    fn status_text_shows_a_named_budget_without_its_ledger() {
+        let mut v = json!({
+            "dataset": "ds",
+            "enabled": true,
+            "available": true,
+            "reportsGraph": "urn:reports",
+            "configuration": { "name": "internal" },
+            "budget": {
+                "tokensPerBuild": 10,
+                "tokensPerDay": 20,
+                "usedToday": 5,
+                "configuration": { "tokensPerDay": 8, "usedToday": 3 },
+            },
+        });
+        let t = status_text(&v);
+        assert!(
+            t.contains("\n  configuration budget: 3 of 8 tokens used today"),
+            "{t}"
+        );
+        v["budget"] = json!({
+            "tokensPerBuild": 10,
+            "tokensPerDay": 20,
+            "configuration": { "tokensPerDay": 8 },
+        });
+        v["errors"] = json!(["the token ledger cannot be read"]);
+        let t = status_text(&v);
+        assert!(
+            t.contains("\n  budget: an unknown number of 20 tokens used today"),
+            "{t}"
+        );
+        assert!(
+            t.contains("\n  configuration budget: an unknown number of 8 tokens used today"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("\n  error: the token ledger cannot be read"),
+            "{t}"
+        );
+        // an answer may hold no figures of the configuration at all
+        v["budget"]["configuration"] = json!({});
         status_text(&v);
     }
 }
