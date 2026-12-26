@@ -929,7 +929,8 @@ mod tests {
         let levels = MAX_LEVELS as usize;
         let text = format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
         assert_eq!(json(&deepest), text);
-        assert!(write(&deepest, &mut unlimited()).unwrap().is_some());
+        // each level of the term escapes the levels below it, so it is refused unwritten
+        assert!(too_large(cell(&deepest, &mut unlimited()).map(|_| ())));
         assert!(matches!(
             admitted(&nested(MAX_LEVELS + 1), Form::Json),
             Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
