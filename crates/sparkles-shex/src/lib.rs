@@ -168,8 +168,9 @@ impl Schema {
         shexr::from_text(text, format, base)
     }
 
-    /// The ShExR form: a graph in the ShEx vocabulary. A numeric facet bound with a whole
-    /// value is an `xsd:integer`, a double included. See [`Self::to_shexr_turtle_exact`].
+    /// The ShExR form: a graph in the ShEx vocabulary. An integer or decimal facet bound
+    /// with a whole value is an `xsd:integer`, and so is a whole double below 9e15 in
+    /// magnitude. Other doubles stay doubles. See [`Self::to_shexr_turtle_exact`].
     pub fn to_shexr(&self) -> oxrdf::Graph {
         shexr::to_graph(self)
     }

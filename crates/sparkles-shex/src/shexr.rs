@@ -17,9 +17,10 @@
 //! of a triple expression that nothing includes is not kept.
 //!
 //! Writing gives numeric facet bounds with a whole value as canonical `xsd:integer`s,
-//! as ShExJ's JSON numbers become in RDF and as the shexTest suite has them. The value is
-//! always the exact one. [`to_text_exact`] keeps a whole double an `xsd:double`, so that the
-//! bound also compares as before.
+//! as ShExJ's JSON numbers become in RDF and as the shexTest suite has them. A double of
+//! 9e15 or more in magnitude stays a double. The value is always the exact one.
+//! [`to_text_exact`] keeps every double an `xsd:double`, so that the bound also compares as
+//! before.
 
 mod turtle;
 
@@ -879,9 +880,9 @@ fn object_literal(l: &Literal) -> ObjectLiteral {
 // ------------------------------------------------------------------- writing ------
 
 /// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole value is a
-/// canonical `xsd:integer` (`05.0` is `5`), and others keep their lexical form and type. With
-/// `exact`, a whole double stays a double, since a comparison with a double rounds the node
-/// and one with an integer does not.
+/// canonical `xsd:integer` (`05.0` is `5`), unless it is a double of 9e15 or more in
+/// magnitude, and others keep their lexical form and type. With `exact`, every double stays
+/// one, since a comparison with a double rounds the node and one with an integer does not.
 fn numeric_literal(v: &NumericLiteral, exact: bool) -> Literal {
     let lex = v.lexical();
     let whole = || ExactDecimal::parse(lex).and_then(|d| d.whole());

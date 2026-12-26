@@ -334,7 +334,7 @@ mod enabled {
                 "shexj" => {
                     let json = schema
                         .to_shexj_exact()
-                        .with_context(|| f.display().to_string())?;
+                        .unwrap_or_else(|e| usage(format_args!("{}: {e}", f.display())));
                     serde_json::to_writer_pretty(&mut out, &json)?;
                     writeln!(out)?;
                 }

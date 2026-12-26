@@ -78,8 +78,12 @@ The ShEx 2.1 specification registers only `text/shex` (IANA section). Jena regis
 `Lang` for ShEx, so Sparkles has nothing to match and chooses the media types above.
 
 Every syntax parses into one AST that mirrors ShExJ (§6.1). ShExC → ShExJ → ShExC round
-trips therefore keep everything, annotations and semantic actions included, except
-comments. Schema text is UTF-8. Relative IRIs resolve against `BASE` first, then against
+trips therefore keep the structure of a schema, annotations and semantic actions included.
+They do not keep comments, prefixes, or the lexical form and datatype of a numeric facet
+bound, since a JSON number has neither. `to_shexj` keeps the bound's exact value, or fails
+when no JSON number holds it, but a double such as `1.5e3` reads back as a decimal and then
+compares differently. `to_shexj_exact`, which `sparkles shex parse` and the write guard use,
+refuses such a bound. Schema text is UTF-8. Relative IRIs resolve against `BASE` first, then against
 the schema's location: a file path, or the request's `base` parameter.
 
 ### 2.2 Shape maps

@@ -369,6 +369,30 @@ fn parse_round_trips_a_suite_schema() {
     }
 }
 
+/// ShExJ output refuses a double bound, which would read back as a decimal, as a schema
+/// error. The other syntaxes keep it.
+#[test]
+fn parse_refuses_a_bound_that_shexj_changes() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("double.shex"),
+        "<http://ex.org/S> MAXINCLUSIVE 5.5E0",
+    )
+    .unwrap();
+    let o = shex(d.path(), &["parse", "double.shex", "--out", "shexj"]);
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    assert!(o.stdout.is_empty(), "{}", out(&o));
+    let e = err(&o);
+    for part in ["double.shex", "maxinclusive bound 5.5E0", "ShExC or ShExR"] {
+        assert!(e.contains(part), "{part}: {e}");
+    }
+    for syntax in ["shexc", "shexr"] {
+        let o = shex(d.path(), &["parse", "double.shex", "--out", syntax]);
+        assert_eq!(o.status.code(), Some(0), "{syntax}: {}", err(&o));
+        assert!(out(&o).contains("5.5E0"), "{syntax}: {}", out(&o));
+    }
+}
+
 /// ShExC → ShExR (Turtle) → ShExJ is ShExC → ShExJ, through stdin and through a `.ttl`
 /// file read as ShExR by its extension.
 #[test]
