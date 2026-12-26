@@ -1259,7 +1259,12 @@ The first index build of a new persistent dataset writes `partitioned`, with phy
 and LZ4 columns, on every platform. `BuildOptions::index_format` and
 `SPARKLES_INDEX_FORMAT` select another format. The choice applies only while the base is
 flat and empty, and a later build keeps the format of the generation it replaces, also
-when that generation is `partitioned` and has lost all its quads. The empty first
+when that generation is `partitioned` and has lost all its quads. A directory without
+partitions records a codec other than `front` in the optional `empty_vocab_codec` member of
+`meta.json`, so the next build inherits it. The member is additive under
+[X12 section 4.3](../X12-release-engineering.md#43-how-a-format-changes): older readers
+ignore it and take `front`. The `fsst-vocab` feature stays absent, because readers require
+it to match an FSST-coded partition. The empty first
 generation and in-memory generations stay `flat`, so the first partitioned build raises
 the dataset's reader floor before `CURRENT` moves, as an explicit conversion does. BP128
 columns and virtual GSPO keep their own settings, because they would raise that floor to

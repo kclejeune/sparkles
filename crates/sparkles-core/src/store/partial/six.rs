@@ -908,6 +908,7 @@ pub(in crate::store) fn compact(
         build: c.uuid,
         shift: old.shift,
         partitions: c.partitions(old, &g.vocab, extension.as_ref(), target)?,
+        empty_vocab_codec: None,
         permutations: Default::default(),
         stats: old.stats.clone(),
         stats_binary: None,

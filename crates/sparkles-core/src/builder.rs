@@ -1845,13 +1845,13 @@ impl Builder {
             crate::reifiers::ReifierInfo::empty()
         };
 
-        let features = self.opts.vocab_codec.unwrap_or_default().features();
+        let codec = self.opts.vocab_codec.unwrap_or_default();
         let mut meta = IndexMeta::generation(
             rows,
             terms,
             self.next_bnode.load(Ordering::Relaxed),
             BTreeMap::new(),
-            features,
+            codec.features(),
             patterns,
             reifiers,
         );
@@ -1862,7 +1862,7 @@ impl Builder {
             .reserve(self.full.as_ref().map_or(0, Full::directory_bytes))
             .map_err(memory::refused)?;
         if let Some(full) = self.full.take() {
-            full.finish(&mut meta, &|| self.interrupted())?;
+            full.finish(&mut meta, codec, &|| self.interrupted())?;
         }
         let sourced = std::mem::take(&mut *self.prefixes.lock());
         meta.prefixes = match prefixes_of {

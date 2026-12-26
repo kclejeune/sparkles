@@ -126,14 +126,18 @@ impl Build<'_> {
         build: Uuid,
         partitions: Vec<Partition>,
         permutations: Permutations,
+        codec: VocabCodec,
     ) -> Result<()> {
-        let codec = partitions.first().map_or(VocabCodec::Front, |p| p.codec);
+        debug_assert!(partitions.iter().all(|p| p.codec == codec));
+        let empty_vocab_codec =
+            (partitions.is_empty() && codec != VocabCodec::default()).then_some(codec);
         let file = |name: &str| File::read(&self.dir.join(name), self.interrupt);
         let d = Directory {
             layout: (*runs::WRITE).then(|| runs::Layout::seed(build, m.quads)),
             build,
             shift: self.shift,
             partitions,
+            empty_vocab_codec,
             permutations,
             stats: file("stats.json")?,
             stats_binary: binary_stats(self.dir, self.interrupt)?,
@@ -151,7 +155,12 @@ impl Build<'_> {
             )?,
         };
         let virtual_gspo = m.virtual_gspo();
-        m.features = codec.features();
+        // The feature list describes the files, so an empty vocabulary has no codec there.
+        m.features = if d.partitions.is_empty() {
+            VocabCodec::default().features()
+        } else {
+            codec.features()
+        };
         if virtual_gspo {
             m.features.push(crate::builder::FEATURE_DEFAULT_GSPO.into());
         }

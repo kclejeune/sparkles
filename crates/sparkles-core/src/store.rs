@@ -373,8 +373,12 @@ impl Generation {
         Self::open_with(dir, name, dvocab)
     }
 
-    /// How the generation's vocabulary stores its suffixes.
+    /// How the generation's vocabulary stores its suffixes. A partitioned vocabulary
+    /// without terms has no file that shows it, so its directory records the codec.
     pub fn vocab_codec(&self) -> crate::builder::VocabCodec {
+        if let Some(d) = &self.meta.directory {
+            return d.vocab_codec();
+        }
         if self.vocab.is_fsst() {
             crate::builder::VocabCodec::Fsst
         } else {

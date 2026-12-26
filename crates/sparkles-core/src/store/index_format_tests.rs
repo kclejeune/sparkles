@@ -2,7 +2,7 @@
 
 use super::compaction::in_writer_profile;
 use super::*;
-use crate::builder::{BuildOptions, IndexFormat, MIN_PLAN_BYTES};
+use crate::builder::{BuildOptions, FEATURE_FSST_VOCAB, IndexFormat, MIN_PLAN_BYTES, VocabCodec};
 use crate::io::{RdfFormat, Source};
 use crate::sparql::QueryOptions;
 use crate::sparql::update::update;
@@ -164,6 +164,65 @@ fn an_emptied_partitioned_dataset_stays_partitioned() {
         let expected = dump(&s);
         assert_eq!(expected.len(), 3);
         drop(s);
+        sound(dir.path(), &expected);
+    }
+}
+
+/// An emptied partitioned dataset keeps its vocabulary codec, which its next build
+/// inherits. The feature list still describes the files, so an older reader opens it.
+#[test]
+fn an_emptied_partitioned_dataset_keeps_its_vocabulary_codec() {
+    for codec in [VocabCodec::Fsst, VocabCodec::Front] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = bulk(Some(IndexFormat::Partitioned));
+        options.build.vocab_codec = Some(codec);
+        let s = Store::open(dir.path(), options).unwrap();
+        s.load(&[source(DATA)]).unwrap();
+        assert_eq!(s.snapshot().generation.vocab_codec(), codec);
+        update(&s, "CLEAR ALL", &QueryOptions::default()).unwrap();
+        let full = CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        };
+        s.compact_with(&full).unwrap();
+        drop(s);
+
+        // no option names a codec from here on
+        let s = Store::open(dir.path(), bulk(None)).unwrap();
+        let generation = s.snapshot().generation.clone();
+        let meta = &generation.meta;
+        assert_eq!((meta.quads, meta.terms), (0, 0));
+        assert!(meta.directory.as_ref().unwrap().partitions.is_empty());
+        assert_eq!(generation.vocab_codec(), codec);
+        assert!(!meta.has_feature(FEATURE_FSST_VOCAB));
+
+        let parse = |wire: &serde_json::Value| {
+            crate::builder::parse_index_meta(&serde_json::to_vec(wire).unwrap(), "test", None)
+        };
+        let mut wire = serde_json::to_value(meta).unwrap();
+        let recorded = wire.as_object_mut().unwrap().remove("empty_vocab_codec");
+        assert_eq!(
+            recorded,
+            (codec == VocabCodec::Fsst).then(|| serde_json::json!("fsst"))
+        );
+        // a generation written before the member existed
+        let legacy = parse(&wire).unwrap().directory.unwrap();
+        assert_eq!(legacy.vocab_codec(), VocabCodec::Front);
+
+        // a second empty build, then one with terms
+        s.compact_with(&full).unwrap();
+        assert_eq!(s.snapshot().generation.vocab_codec(), codec);
+        insert(&s, "urn:again");
+        s.compact().unwrap();
+        let generation = s.snapshot().generation.clone();
+        assert_eq!(generation.vocab_codec(), codec);
+        assert_eq!(generation.vocab.is_fsst(), codec == VocabCodec::Fsst);
+        let mut wire = serde_json::to_value(&generation.meta).unwrap();
+        assert!(wire.get("empty_vocab_codec").is_none());
+        wire["empty_vocab_codec"] = "fsst".into();
+        assert!(matches!(parse(&wire), Err(Error::Corrupt(_))));
+        let expected = dump(&s);
+        drop((generation, s));
         sound(dir.path(), &expected);
     }
 }

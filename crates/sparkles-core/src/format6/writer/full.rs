@@ -120,6 +120,7 @@ impl Full {
     pub(crate) fn finish(
         mut self,
         meta: &mut IndexMeta,
+        codec: VocabCodec,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let partitions = std::mem::take(&mut self.partitions);
@@ -129,7 +130,7 @@ impl Full {
                 .push(crate::builder::FEATURE_DEFAULT_GSPO.into());
         }
         self.files(interrupt)
-            .publish(meta, self.build, partitions, permutations)
+            .publish(meta, self.build, partitions, permutations, codec)
     }
 }
 
@@ -391,7 +392,7 @@ impl Build<'_> {
         assert!(full.index(Perm::Spo, 1).is_err());
         assert_eq!(full.vocab()?.find_id(&key(n - 1)), Some(id(n - 1)));
         fs::write(self.dir.join("stats.json"), b"{}")?;
-        full.finish(meta, self.interrupt)
+        full.finish(meta, codec, self.interrupt)
     }
 }
 

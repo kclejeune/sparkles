@@ -37,7 +37,7 @@ pub fn run(args: StatsArgs, opts: StoreOptions) -> Result<()> {
     println!(
         "index format    {}, vocabulary {}",
         g.meta.format_version,
-        if g.vocab.is_fsst() { "fsst" } else { "front" }
+        g.vocab_codec()
     );
     // With no base, every live row is in the delta. Count the sorted keys
     // directly without allocating a vector of all subjects or objects.

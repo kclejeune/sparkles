@@ -50,7 +50,8 @@ an archive import or a rebuilt clone of an in-memory dataset. Library callers ch
 there is an error unless the process selects it as well. A dataset that already holds an
 index keeps its format, so existing `flat` datasets are not converted, and a rebuilt clone
 keeps the format of its source. A `partitioned` dataset stays `partitioned` after its last
-quad is deleted. `CompactOptions::format6` converts a `flat` dataset explicitly. An older
+quad is deleted, and keeps its vocabulary codec for the next build.
+`CompactOptions::format6` converts a `flat` dataset explicitly. An older
 build that does not know Reader 15 refuses a dataset once its first `partitioned`
 generation is published.
 

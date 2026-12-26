@@ -285,6 +285,12 @@ pub struct Directory {
     pub build: Uuid,
     pub shift: u8,
     pub partitions: Vec<Partition>,
+    /// The codec that a vocabulary without partitions was built with, when it is not
+    /// the default. It keeps the codec of an emptied dataset for its next build. The
+    /// `fsst-vocab` feature cannot say so, since it promises an FSST-coded partition.
+    /// Readers that do not know the member ignore it and take the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) empty_vocab_codec: Option<VocabCodec>,
     pub permutations: Permutations,
     pub stats: File,
     #[serde(
@@ -345,6 +351,15 @@ impl Codec {
 }
 
 impl Directory {
+    /// The codec of the partitions, which one build writes alike and a partial build
+    /// inherits, or the recorded one when there are none.
+    pub(crate) fn vocab_codec(&self) -> VocabCodec {
+        if self.partitions.iter().any(|p| p.codec == VocabCodec::Fsst) {
+            return VocabCodec::Fsst;
+        }
+        self.empty_vocab_codec.unwrap_or_default()
+    }
+
     /// The bytes that the boxed directory owns, independently of the opened
     /// vocabulary, range mappings and run views. The sum is checked, and the caller
     /// admits it, so an open can keep its parse allowance until the total is known.
@@ -466,6 +481,9 @@ impl Directory {
                     + usize::from(self.layout.is_some())
         {
             return Err(bad("shift, date or features"));
+        }
+        if self.empty_vocab_codec.is_some() && !self.partitions.is_empty() {
+            return Err(bad("empty vocabulary codec with partitions"));
         }
         if m.patterns
             .as_ref()

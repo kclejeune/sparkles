@@ -668,6 +668,7 @@ mod tests {
             build,
             shift,
             partitions: vec![],
+            empty_vocab_codec: None,
             stats: permutations.spo[0].meta.clone(),
             permutations,
             stats_binary: None,
