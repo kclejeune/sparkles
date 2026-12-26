@@ -676,7 +676,8 @@ impl Client {
         self.send(r).await
     }
 
-    /// Whether the server's description names `dryRun` among the query parameters of `op`.
+    /// Whether the server's description has `op` and names `dryRun` among its query
+    /// parameters.
     pub(crate) async fn advertises_dry_run(
         &self,
         op: &'static Op,
@@ -685,8 +686,12 @@ impl Client {
         let doc = self.openapi(call).await?;
         let path = &doc["paths"][op.path];
         let shared = &doc["components"]["parameters"];
-        let method = op.method.as_str().to_ascii_lowercase();
-        Ok([&path[method.as_str()]["parameters"], &path["parameters"]]
+        let operation = &path[op.method.as_str().to_ascii_lowercase()];
+        // the parameters of a path say nothing about an operation that it does not have
+        if !operation.is_object() {
+            return Ok(false);
+        }
+        Ok([&operation["parameters"], &path["parameters"]]
             .into_iter()
             .filter_map(|params| params.as_array())
             .flatten()

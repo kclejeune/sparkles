@@ -896,7 +896,9 @@ only when its status, headers and outcome agree.
 
 The Rust client makes that check itself. Before any dry run of an update, a Graph Store
 write, a patch or an upload, it reads the OpenAPI document and refuses the call when the
-write's own route does not list `dryRun`, because such a server would commit the write.
+write's own route is missing or does not list the query parameter `dryRun`, because such a
+server would commit the write. A header of that name does not count, nor does a reference
+that the document does not resolve. `sparkles infer` applies the same rule.
 The call's deadline and cancellation cover both requests.
 
 `sparkles infer --dry-run --server` previews a materialization through

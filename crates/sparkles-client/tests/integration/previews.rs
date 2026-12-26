@@ -135,6 +135,36 @@ async fn dry_runs_send_no_write_to_a_server_without_them() {
     }
 }
 
+/// Parameters count only for an operation that the description has, and a reference only
+/// when it leads to the query parameter.
+#[tokio::test]
+async fn incomplete_descriptions_advertise_no_dry_run() {
+    for (index, (method, path)) in WRITES.into_iter().enumerate() {
+        let mut absent = description(None);
+        let item = absent["paths"][path].as_object_mut().unwrap();
+        item.remove(method);
+        item.insert(
+            "parameters".into(),
+            json!([{ "$ref": "#/components/parameters/dryRun" }]),
+        );
+        let mut unresolved = description(None);
+        unresolved["components"] = json!({});
+        let mut header = description(None);
+        header["components"]["parameters"]["dryRun"]["in"] = json!("header");
+        for doc in [absent, unresolved, header] {
+            let (client, log) = server(Some(doc)).await;
+            refused(preview(&client.dataset("ds"), index).await);
+            only_discovery(&log, 1);
+        }
+        // an operation inherits the parameters of its path
+        let mut inherited = description(Some((method, path)));
+        inherited["paths"][path]["parameters"] = json!([{ "name": "dryRun", "in": "query" }]);
+        let (client, log) = server(Some(inherited)).await;
+        let _ = preview(&client.dataset("ds"), index).await;
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+}
+
 /// A discovery that fails is not an answer, and a real write needs none.
 #[tokio::test]
 async fn failed_discovery_stops_a_dry_run_and_writes_skip_it() {

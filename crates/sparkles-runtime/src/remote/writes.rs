@@ -26,9 +26,8 @@ fn document(mut response: Response) -> Result<J> {
     serde_json::from_slice(&bytes).context("invalid JSON reply")
 }
 
-/// The `POST` operation of `route` in the server's OpenAPI description, `Null` when the
-/// server describes none.
-fn advertised(remote: &Remote, route: &str) -> Result<J> {
+/// The server's OpenAPI description, `Null` when it serves none.
+fn description(remote: &Remote) -> Result<J> {
     let response = remote.req(Method::GET, "/$/openapi.json").send()?;
     if matches!(
         response.status(),
@@ -36,13 +35,35 @@ fn advertised(remote: &Remote, route: &str) -> Result<J> {
     ) {
         return Ok(J::Null);
     }
-    let mut doc = document(remote.check(Ok(response), None)?)?;
+    let doc = document(remote.check(Ok(response), None)?)?;
     ensure!(doc["paths"].is_object(), "invalid OpenAPI description");
-    Ok(doc["paths"][route]["post"].take())
+    Ok(doc)
 }
 
 fn advertises(remote: &Remote, route: &str, media: &str) -> Result<bool> {
-    Ok(advertised(remote, route)?["requestBody"]["content"][media].is_object())
+    let doc = description(remote)?;
+    Ok(doc["paths"][route]["post"]["requestBody"]["content"][media].is_object())
+}
+
+/// Whether `doc` has a `POST` operation of `route` with `dryRun` among its query
+/// parameters, its own or those of its path. A header of that name, or a reference that
+/// leads nowhere, is no preview.
+fn advertises_dry_run(doc: &J, route: &str) -> bool {
+    let path = &doc["paths"][route];
+    let operation = &path["post"];
+    let shared = &doc["components"]["parameters"];
+    operation.is_object()
+        && [&operation["parameters"], &path["parameters"]]
+            .into_iter()
+            .filter_map(J::as_array)
+            .flatten()
+            .any(|p| {
+                let p = p["$ref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/components/parameters/"))
+                    .map_or(p, |name| &shared[name]);
+                p["name"] == "dryRun" && p["in"] == "query"
+            })
 }
 
 #[derive(Deserialize)]
@@ -125,11 +146,7 @@ pub fn preview_update(
 pub fn preview_reasoning(server: &str, insecure: bool, dataset: &str, request: &J) -> Result<J> {
     let remote = Remote::open(Some(server), insecure)?;
     ensure!(
-        advertised(&remote, "/$/reason/{ds}")?["parameters"]
-            .as_array()
-            .is_some_and(|params| params
-                .iter()
-                .any(|p| p["$ref"] == "#/components/parameters/dryRun" || p["name"] == "dryRun")),
+        advertises_dry_run(&description(&remote)?, "/$/reason/{ds}"),
         "server does not advertise reasoning previews"
     );
     let (name, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));

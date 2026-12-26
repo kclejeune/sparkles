@@ -1172,6 +1172,12 @@ mod remote_infer {
         let dir = tempfile::tempdir().unwrap();
         for discovery in [
             r#"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"name":"ds"}]}}}}"#,
+            // a header of that name, a reference to one, and a reference to nothing
+            r#"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"name":"dryRun","in":"header"}]}}}}"#,
+            r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"header"}}}}"##,
+            r##"{"paths":{"/$/reason/{ds}":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}}}"##,
+            // a path with the parameter and without the operation
+            r#"{"paths":{"/$/reason/{ds}":{"get":{},"parameters":[{"name":"dryRun","in":"query"}]}}}"#,
             r#"{"paths":{}}"#,
         ] {
             let probe = HttpProbe::new(Some(("200 OK", discovery)));
