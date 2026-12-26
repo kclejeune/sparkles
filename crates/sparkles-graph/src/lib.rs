@@ -201,8 +201,9 @@ pub fn set_projection_observer(observer: Option<ProjectionObserver>) {
 #[cfg(any(test, feature = "failpoints"))]
 #[doc(hidden)]
 pub fn observe_projection(event: ProjectionEvent) {
-    let f = PROJECTION_OBSERVER.with(|s| s.borrow().clone());
-    if let Some(f) = f {
+    // A projection can end while its thread's locals are being destroyed.
+    let f = PROJECTION_OBSERVER.try_with(|s| s.borrow().clone());
+    if let Ok(Some(f)) = f {
         f(event);
     }
 }
