@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Resource catalog grants
+
+- `source-grants.json` and `/$/source-grants` give users, roles, groups and tokens read-only
+  or read-write access to catalog resources by id or id prefix. A resource without a
+  matching grant is hidden and answers like an unknown id. Server administrators keep full
+  access, and nobody else has access by default.
+- The catalog and source routes and the `catalog_*` MCP tools check these grants in place of
+  server `admin`. Loads and reloads need read-write on every source. Records and lists carry
+  `access` with the caller's actions.
+- A reader of a whole dataset may read its load manifests, and the licence report and NOTICE
+  of a dataset resource, without a catalog grant. The URL, title and size of a hidden source
+  are left out. The NOTICE and the licence report now list SHA-256 digests.
+- `storage` is a reserved name for new datasets.
+- **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the
+  catalog from everyone except server administrators and leaves the file unchanged. An
+  earlier release ignores the file and requires server `admin` as before.
+- **Rust API.** `sparkles::catalog::RESERVED_NAMES` and `check_new_name` are new.
+
 ### Shared source store
 
 - Catalog loads keep verified distributions in `.source-store` below the server data

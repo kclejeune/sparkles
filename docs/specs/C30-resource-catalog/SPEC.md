@@ -218,8 +218,9 @@ Bioregistry needs the fetch of the source store and stays with the bundle phase.
 
 ### Routes and access
 
-Every `/$/resources` route needs server `admin`, except the install route, which needs
-`admin` on its dataset. Writes answer `403 server-read-only` on a read-only server. A
+Phase 1 required server `admin` on every `/$/resources` route except the install route,
+which needs `admin` on its dataset. The [catalog grants](#catalog-grants) of Phase 3B
+replace that requirement. Writes answer `403 server-read-only` on a read-only server. A
 resource's JSON carries an `ETag`, and `PUT` and `DELETE` honour `If-Match`. `PUT`
 replaces the descriptive members and refuses `versions`, which change only through
 `POST /$/resources/{id}/versions` and `DELETE /$/resources/{id}/versions/{version}`.
@@ -590,8 +591,8 @@ a list of grants, each with three members:
 
 | Member | Value |
 |---|---|
-| `subject` | A principal in the syntax of the dataset grants. |
-| `scope` | One resource id, an id prefix or every resource. |
+| `subject` | `user:`, `oidc:`, `proxy:`, `cert:`, `token:`, `role:` or `group:` with a name, or `anonymous`. |
+| `scope` | One resource id, an id prefix followed by `*`, or `*` for every resource. |
 | `tier` | `read-only` or `read-write`. |
 
 There are no deny rules. The tier of a principal for an id is the highest tier among the
@@ -599,6 +600,11 @@ grants that match both, and without a match it is hidden. Server administrators 
 have read-write. A missing file means that only they see the catalog. A file of an unknown
 format, or one that does not parse, hides the catalog from everyone else and is never
 rewritten. Administrators keep read access and the route that replaces the file.
+
+The server reads the file when it starts, and `PUT /$/source-grants` is the only change
+while it runs. Token and OAuth scopes bound server permissions and the catalog belongs to the
+server, so a token whose scopes do not hold every server permission has only the grants that
+name the token itself.
 
 | Tier | Contract |
 |---|---|
@@ -618,7 +624,15 @@ the caller may take now, with these restrictions applied.
   not the id exists. A conflict is reported only inside the scope.
 * A read-write principal may register HTTP and HTTPS distributions that need no
   credential. Registering a `file://`, `s3://` or credentialed distribution needs server
-  administration, since those are read with the server's own authority.
+  administration, since those are read with the server's own authority. Restricted terms
+  are accepted for the whole server, so acceptance also needs it.
+* A record that names a dataset changes the vocabularies and licence checks of that
+  dataset, so naming one needs write access to it. The refusal does not tell whether the
+  dataset exists.
+* A visible record leaves out its references to hidden resources and to datasets that the
+  caller may not read, and writing the record back keeps them. The entity tag covers the
+  whole record. An operation that expands a closure with a hidden member answers
+  `409 hidden-dependency` without naming it.
 * A load needs read-write on every source in its recipe and the existing grants of its
   target. A change to `source-grants.json` advances the same access generation as any other
   grant change. A task checks its caller when it starts, and `before_publish` checks again,
@@ -629,7 +643,11 @@ licence obligations of that graph still apply to them. The NOTICE, the licence r
 the provenance of a dataset therefore name the resource id, version, licence and digest of
 a source to every caller who may read the whole graph. They give no URL, upstream state,
 title, consumer list or storage figure, which need the catalog tier. This is the only
-exception to the hidden tier.
+exception to the hidden tier for sources.
+
+Minting, `owl:imports` resolution and linked-data publishing keep the dataset grants of
+Phase 2 and C32. They disclose a vocabulary only to a caller who may read the dataset graphs
+that hold it.
 
 ### Routes
 
@@ -889,8 +907,12 @@ A version of a dataset resource can record its graphs and their sources by hand.
 Phase 2 can also load that record as a recipe and record its provenance automatically.
 Item 525 applies the licence verdict to dumps, downloads, repository backup creation,
 Git export and linked-data documents. The Croissant
-export is item 526. Only server administrators read the catalog, and a filtered read
-for dataset administrators belongs to the dataset manager phase.
+export is item 526.
+
+Phase 3B adds the catalog grants. `resources::grants` holds the one decision that HTTP, MCP
+and the loader share, and `Resources::acting` applies it to every write. The CLI calls the
+HTTP routes. A caller without a grant gets `404` from the two list routes, which serves
+clients as the capability probe.
 
 The catalog is per server, as the non-goals require. A vocabulary resource names the
 dataset graphs that hold the vocabulary, and each dataset keeps its own term dictionary.

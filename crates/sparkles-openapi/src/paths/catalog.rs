@@ -14,65 +14,65 @@ fn source_manager(p: &mut Paths) {
 
     routes! { p, tag = "Catalog", see = "source-manager" => {
         GET "/$/sources" => "listCatalogSources", "List catalog sources"
-            .doc("Lists source resources and their versions. Needs server admin.")
+            .doc("Lists the source resources that the caller's catalog grants show, with their versions and the actions the caller may take. A caller without a catalog grant gets `404 no-such-resource`, which a client reads as a server without a catalog.")
             .ok("Catalog sources.", "ResourceList")
-            .errors(&[403, 503]);
+            .errors(&[404, 503]);
 
         POST "/$/sources/plan" => "planCatalogLoad", "Plan a source load"
-            .doc("Resolves pinned single-graph distributions without downloading. Needs server admin.")
+            .doc("Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.")
             .json_req("SourceRecipe")
             .ok("Resolved plan.", "SourceLoadPlan")
             .errors(&[400, 403, 404, 503]);
 
         POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
-            .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.")
+            .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.")
             .json_req("SourceHarvestRequest")
             .ok("Harvest preview.", "SourceHarvestPreview")
-            .errors(&[400, 403, 413]);
+            .errors(&[400, 403, 404, 413]);
 
         POST "/$/sources/{ds}/load" => "loadCatalogSources", "Replace graphs from pinned sources"
-            .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.")
+            .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
             .json_req("SourceRecipe")
             .ok("Commit and manifest.", "SourceLoadResult")
             .pipe(write);
 
         GET "/$/sources/{ds}/manifests/{commit}" => "getSourceLoadManifest", "Read a source load manifest"
-            .doc("Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.")
-            .ok("Recorded provenance.", "SourceLoadManifest")
+            .doc("Checks the manifest against its retained commit digest or source checkpoint. Needs full Query access on main. The URL and size of a source also need a catalog grant for it.")
+            .ok("Recorded provenance.", "SourceProvenance")
             .errors(&[400, 403, 404, 503])
             .pipe(manifest_commit);
 
         POST "/$/sources/{ds}/manifests/{commit}/reload" => "reloadCatalogSources", "Reload graphs from a source manifest"
-            .doc("Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.")
+            .doc("Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs a read-write catalog grant for each source, full Query access and Upload access to every target graph.")
             .ok("Commit and manifest.", "SourceLoadResult")
             .pipe(manifest_commit)
             .pipe(write);
 
         GET "/$/resources/{id}/versions/{version}/recipe" => "getCatalogRecipe", "Get a dataset version's recipe"
-            .doc("Builds a recipe from the version's graph sources. Needs server admin.")
+            .doc("Builds a recipe from the version's graph sources. Needs a catalog grant for the resource and its sources (`409 hidden-dependency` otherwise).")
             .ok("Dataset recipe.", "SourceRecipe")
-            .errors(&[400, 403, 404, 503]);
+            .errors(&[400, 403, 404, 409, 503]);
 
         GET "/$/resources/{id}/versions/{version}/lock" => "getSourceImportLock", "Export a pinned import lock"
-            .doc("Returns transitive imports in stable order with version record digests. Needs server admin.")
+            .doc("Returns transitive imports in stable order with version record digests. Needs a catalog grant for the resource and its imports (`409 hidden-dependency` otherwise).")
             .ok("Import lock.", "SourceImportLock")
             .errors(&[400, 403, 404, 409, 503]);
 
         POST "/$/resources/{id}/versions/{version}/lock" => "checkSourceImportLock", "Verify a pinned import lock"
-            .doc("Checks the document version, pins and digests against the current catalog. Needs server admin.")
+            .doc("Checks the document version, pins and digests against the current catalog. Needs a catalog grant for the resource and its imports.")
             .json_req("SourceImportLock")
             .ok("Verified import lock.", "SourceImportLock")
             .errors(&[400, 403, 404, 409, 503]);
 
         POST "/$/resources/{id}/versions/{version}/lock/propose/{ds}" => "proposeVocabularyLock", "Propose a vocabulary lock change on a review branch"
-            .doc("Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.")
+            .doc("Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs a catalog grant for the resource and its imports, and Update access to the proposal graph.")
             .q_req_str("branch", "An existing review branch other than main.")
             .json_req("SourceImportLock")
             .ok("Branch proposal and commit.", "VocabularyLockProposalResult")
             .pipe(write);
 
         POST "/$/resources/{id}/versions/{version}/bundle/{ds}" => "installVocabularyBundle", "Install pinned vocabulary graphs and prefixes"
-            .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.")
+            .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
             .ok("Commit and manifest.", "SourceLoadResult")
             .pipe(write);
 
@@ -81,6 +81,20 @@ fn source_manager(p: &mut Paths) {
             .json_req("VocabularyIriMintRequest")
             .ok("Reserved IRI and commit.", "VocabularyIriReservation")
             .pipe(write);
+
+        GET "/$/source-grants" => "getSourceGrants", "Read the catalog grants"
+            .doc("Who sees and changes the resource catalog. A caller without a matching grant sees no resource. A file that cannot be read is `503 source-grants-unreadable`, and until it is replaced only server administrators see the catalog. Needs server admin.")
+            .see("catalog-grants")
+            .json_h("200", "The grants.", "SourceGrants", headers! { "ETag" => "The grants' entity tag." })
+            .errors(&[503]);
+
+        PUT "/$/source-grants" => "replaceSourceGrants", "Replace the catalog grants"
+            .doc("Replaces every grant, also when the stored file cannot be read. The change ends loads that were authorized before it. Needs server admin.")
+            .see("catalog-grants")
+            .param("ifMatch")
+            .json_req("SourceGrants")
+            .json_h("200", "The grants.", "SourceGrants", headers! { "ETag" => "The grants' entity tag." })
+            .errors(&[400, 412]);
     }}
 }
 
@@ -100,13 +114,13 @@ pub(super) fn resources(p: &mut Paths) {
 
     routes! { p, tag = "Catalog", see = "resource-catalog" => {
         GET "/$/resources" => "listResources", "List the resource catalog"
-            .doc("Every source, vocabulary and dataset resource of the server with its versions, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. Needs server `admin`.")
+            .doc("Every source, vocabulary and dataset resource that the caller's catalog grants show, with its versions and the actions the caller may take, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. A caller without a catalog grant gets `404 no-such-resource`.")
             .query("format", format.clone(), "`json`, or the RDF syntax of the description. `Accept` decides when it is left out.")
             .resp("200", "The catalog.", Some(rdf_or_json("ResourceList")))
-            .errors(&[400, 503]);
+            .errors(&[400, 404, 503]);
 
         POST "/$/resources" => "createResource", "Add a resource"
-            .doc("Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs server `admin`.")
+            .doc("Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs a read-write catalog grant for the id. The `403` without one does not tell whether the id is taken. A distribution other than public HTTP or HTTPS needs server `admin`, and naming a dataset needs `write` on it.")
             .json_req("ResourceCreate")
             .json_h("201", "The resource, with `Location`.", "Resource", headers! {
                 "ETag" => "The resource's entity tag.",
@@ -115,32 +129,32 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[400, 403, 404, 409, 503]);
 
         GET "/$/resources/{id}" => "getResource", "Get a resource"
-            .doc("The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. Needs server `admin`.")
+            .doc("The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. References to resources and datasets that the caller may not see are left out. Needs a catalog grant for the resource. A hidden resource answers as one that does not exist.")
             .query("format", format, "`json`, or the RDF syntax of the description.")
             .resp_h("200", "The resource.", Some(rdf_or_json("Resource")), etag.clone())
             .errors(&[400, 404, 503]);
 
         PUT "/$/resources/{id}" => "replaceResource", "Replace a resource's description"
-            .doc("Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs server `admin`.")
+            .doc("Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs a read-write catalog grant for the resource.")
             .param("ifMatch")
             .json_req("ResourceUpdate")
             .json_h("200", "The resource.", "Resource", etag.clone())
             .errors(&[400, 403, 404, 409, 412, 503]);
 
         DELETE "/$/resources/{id}" => "deleteResource", "Remove a resource"
-            .doc("Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs server `admin`.")
+            .doc("Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.")
             .param("ifMatch")
             .no_content("Removed.")
             .errors(&[403, 404, 409, 412, 503]);
 
         POST "/$/resources/{id}/versions" => "addResourceVersion", "Add a version"
-            .doc("Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs server `admin`.")
+            .doc("Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs a read-write catalog grant for the resource. A distribution other than public HTTP or HTTPS needs server `admin`.")
             .json_req("ResourceVersionInput")
             .json_h("201", "The resource with the new version.", "Resource", etag.clone())
             .errors(&[400, 403, 404, 409, 503]);
 
         DELETE "/$/resources/{id}/versions/{version}" => "deleteResourceVersion", "Remove a version"
-            .doc("Removes a version that nothing references (`409 resource-in-use` otherwise). Needs server `admin`.")
+            .doc("Removes a version that nothing references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.")
             .no_content("Removed.")
             .errors(&[403, 404, 409, 503]);
 
@@ -157,27 +171,27 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[403, 404, 503]);
 
         GET "/$/resources/{id}/license" => "getResourceLicense", "Get a version's licence obligations"
-            .doc("The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs server `admin`.")
+            .doc("The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs a catalog grant for the resource. A reader of the dataset that a dataset resource describes gets the obligations of the graphs it may read whole, with the id, version, licence and digests of a hidden source.")
             .see("resource-licences")
             .q_str("version", "The version; the current version by default.")
             .ok("The report.", "LicenseReport")
             .errors(&[404, 503]);
 
         GET "/$/resources/{id}/notice" => "getResourceNotice", "Get a version's NOTICE"
-            .doc("The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.")
+            .doc("The NOTICE of a version as plain text, with each licence, its attribution, its page, the digests of its files and the graphs it covers. Access follows the licence report.")
             .see("resource-licences")
             .q_str("version", "The version; the current version by default.")
             .resp("200", "The NOTICE.", Some(media_content([("text/plain", string())])))
             .errors(&[404, 503]);
 
         GET "/$/resources/{id}/header" => "getVocabularyHeader", "Read a vocabulary's header"
-            .doc("Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs server `admin`.")
+            .doc("Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs a catalog grant for the resource.")
             .see("vocabulary-resources")
             .ok("The headers.", "VocabularyHeader")
             .errors(&[404, 409, 503]);
 
         GET "/$/resources/{id}/recipes" => "getVocabularyRecipes", "Export PURL or w3id redirection recipes"
-            .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.")
+            .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.")
             .see("linked-data-publishing")
             .q_enum("kind", &["w3id", "htaccess", "purl"], "Recipe target (`w3id` by default).")
             .q_str("base", "Public `http(s)` base URL of this Sparkles server.")
@@ -190,7 +204,7 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[400, 404, 409, 503]);
 
         POST "/$/resources/{id}/install/{ds}" => "installVocabularyPrefixes", "Install a vocabulary's prefixes"
-            .doc("Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset.")
+            .doc("Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset and a catalog grant for the resource.")
             .see("vocabulary-resources")
             .q_bool("replace", "Rebind prefixes that the dataset binds to other IRIs.")
             .ok("What the write bound.", "PrefixInstall")

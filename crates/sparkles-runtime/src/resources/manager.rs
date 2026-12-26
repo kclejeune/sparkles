@@ -1,7 +1,8 @@
 //! Source manager routes. Shared operations live in recipe, load, harvest and mint.
 
+use super::grants::{Grants, View};
 use super::{Kind, Pin, load, mint, recipe};
-use crate::auth::{Endpoint, Level, Principal, ServerPerm};
+use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiResult, Params, blocking, err_code};
 use crate::state::{AppState, Dataset};
 use axum::body::Bytes;
@@ -20,6 +21,7 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/$/source-grants", get(read_grants).put(write_grants))
         .route("/$/sources", get(sources))
         .route("/$/sources/plan", post(plan))
         .route("/$/sources/harvest", post(harvest))
@@ -48,10 +50,12 @@ pub fn routes() -> Router<Arc<AppState>> {
 pub async fn no_store(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let private = path == "/$/mcp"
-        || ["/$/sources", "/$/resources"].into_iter().any(|root| {
-            path.strip_prefix(root)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-        });
+        || ["/$/sources", "/$/resources", "/$/source-grants"]
+            .into_iter()
+            .any(|root| {
+                path.strip_prefix(root)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+            });
     let mut response = next.run(req).await;
     if private {
         response
@@ -71,20 +75,12 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     })
 }
 
-pub fn require_admin(p: &Principal) -> ApiResult<()> {
-    if p.has(ServerPerm::ServerAdmin) {
-        Ok(())
-    } else {
-        Err(err_code(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "source catalog access needs server admin",
-        ))
-    }
+/// What `p` may do with each resource, decided once for a request.
+pub fn view(st: &AppState, p: &Principal) -> View {
+    st.resources.grants.view(p)
 }
 
 pub fn require_manifest_reader(p: &Principal, ds: &Dataset) -> ApiResult<()> {
-    require_admin(p)?;
     if ds.branch.is_some() {
         return Err(super::invalid("source manifests belong to the main branch").into());
     }
@@ -101,38 +97,155 @@ pub fn require_manifest_reader(p: &Principal, ds: &Dataset) -> ApiResult<()> {
     Ok(())
 }
 
-pub fn source_list(st: &AppState) -> ApiResult<serde_json::Value> {
+/// The sources that the caller sees. A caller without a catalog grant gets the answer of
+/// a server without a catalog, which a client reads as the capability it lacks.
+pub fn source_list(st: &AppState, view: &View) -> ApiResult<serde_json::Value> {
+    view.entered()?;
     let mut catalog = st.resources.read()?;
     catalog.resources.retain(|r| r.input.kind == Kind::Source);
-    Ok(json!(catalog))
+    Ok(super::http::listing(st, view, catalog))
 }
 
-async fn sources(State(st): St) -> ApiResult {
-    blocking(move || Ok(Json(source_list(&st)?).into_response())).await
+/// The plan of a recipe among the resources that the caller sees.
+pub fn load_plan(st: &AppState, view: &View, recipe: &recipe::Recipe) -> ApiResult<recipe::Plan> {
+    view.entered()?;
+    Ok(recipe::plan(&view.catalog(st.resources.read()?), recipe)?)
 }
 
-async fn plan(State(st): St, body: Bytes) -> ApiResult {
+/// Metadata previews prepare registrations, so they need a grant that can register.
+pub fn harvest_preview(
+    view: &View,
+    request: super::harvest::Request,
+) -> ApiResult<super::harvest::Preview> {
+    view.enters_writing()?;
+    Ok(super::harvest::preview(request)?)
+}
+
+/// The catalog for reading a pinned version with everything that it references.
+fn closure(st: &AppState, view: &View, pin: &Pin) -> ApiResult<super::CatalogFile> {
+    view.reads(&pin.resource)?;
+    let catalog = st.resources.read()?;
+    view.closed(&catalog, pin)?;
+    Ok(catalog)
+}
+
+pub fn import_lock(st: &AppState, view: &View, pin: &Pin) -> ApiResult<recipe::ImportLock> {
+    Ok(recipe::lock(&closure(st, view, pin)?, pin)?)
+}
+
+/// The recipe that installs a vocabulary with its imports.
+pub fn bundle_recipe(st: &AppState, view: &View, pin: &Pin) -> ApiResult<recipe::Recipe> {
+    view.changes(&pin.resource)?;
+    Ok(recipe::bundle(&closure(st, view, pin)?, pin)?)
+}
+
+async fn sources(State(st): St, Extension(p): Extension<Principal>) -> ApiResult {
+    blocking(move || Ok(Json(source_list(&st, &view(&st, &p))?).into_response())).await
+}
+
+async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
+    let view = view(&st, &p);
+    view.entered()?;
     let recipe = recipe::decode(&body)?;
-    blocking(move || Ok(Json(recipe::plan(&st.resources.read()?, &recipe)?).into_response())).await
+    blocking(move || Ok(Json(load_plan(&st, &view, &recipe)?).into_response())).await
 }
 
-async fn harvest(body: Bytes) -> ApiResult {
+async fn harvest(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
+    let view = view(&st, &p);
+    view.enters_writing()?;
     let request = parse(&body)?;
-    blocking(move || Ok(Json(super::harvest::preview(request)?).into_response())).await
+    blocking(move || Ok(Json(harvest_preview(&view, request)?).into_response())).await
 }
 
-async fn get_recipe(State(st): St, Path((resource, version)): Path<(String, String)>) -> ApiResult {
+async fn get_recipe(
+    State(st): St,
+    Path((resource, version)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
     blocking(move || {
         let pin = Pin { resource, version };
-        Ok(Json(recipe::from_version(&st.resources.read()?, &pin)?).into_response())
+        let catalog = closure(&st, &view(&st, &p), &pin)?;
+        Ok(Json(recipe::from_version(&catalog, &pin)?).into_response())
     })
     .await
 }
 
-async fn lock(State(st): St, Path((resource, version)): Path<(String, String)>) -> ApiResult {
+async fn lock(
+    State(st): St,
+    Path((resource, version)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
     blocking(move || {
         let pin = Pin { resource, version };
-        Ok(Json(recipe::lock(&st.resources.read()?, &pin)?).into_response())
+        Ok(Json(import_lock(&st, &view(&st, &p), &pin)?).into_response())
+    })
+    .await
+}
+
+fn grants_response(grants: &Grants) -> Response {
+    let mut response = Json(grants).into_response();
+    if let Ok(tag) = HeaderValue::from_str(&grants.etag()) {
+        response.headers_mut().insert(header::ETAG, tag);
+    }
+    response
+}
+
+/// The file's own reason stays in the log, as for the catalog.
+fn grants_error(e: super::Error) -> crate::http::ApiError {
+    match e {
+        super::Error::Unreadable(reason) => {
+            sparkles::error::report_internal(format_args!("source grants: {reason}"));
+            err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source-grants-unreadable",
+                "the source grants cannot be read, so only server administrators see the catalog; replace them to repair the file",
+            )
+        }
+        e => e.into(),
+    }
+}
+
+/// `GET /$/source-grants`
+async fn read_grants(State(st): St) -> ApiResult {
+    st.resources
+        .grants
+        .read()
+        .map(|g| grants_response(&g))
+        .map_err(grants_error)
+}
+
+/// `PUT /$/source-grants`: replace every grant. The change advances the access
+/// generation, so a load or a task that was authorized before it cannot publish.
+async fn write_grants(
+    State(st): St,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    super::http::writable(&st)?;
+    let grants: Grants = parse(&body)?;
+    let tags = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    blocking(move || {
+        #[cfg(feature = "auth")]
+        let _update = st
+            .auth
+            .as_ref()
+            .map(|auth| auth.authority_registry().begin_update());
+        let grants = st
+            .resources
+            .grants
+            .replace(grants, tags.as_deref())
+            .map_err(grants_error)?;
+        tracing::info!(
+            target: "sparkles::audit",
+            event = "source_grants_replace",
+            grants = grants.grants.len(),
+            principal = p.id().as_str()
+        );
+        Ok(grants_response(&grants))
     })
     .await
 }
@@ -140,12 +253,15 @@ async fn lock(State(st): St, Path((resource, version)): Path<(String, String)>) 
 async fn check_lock(
     State(st): St,
     Path((resource, version)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.reads(&resource)?;
     let given: recipe::ImportLock = recipe::decode(&body)?;
     blocking(move || {
         let pin = Pin { resource, version };
-        let expected = recipe::lock(&st.resources.read()?, &pin)?;
+        let expected = import_lock(&st, &view, &pin)?;
         if given != expected {
             return Err(err_code(
                 StatusCode::CONFLICT,
@@ -183,7 +299,6 @@ async fn execute(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    require_admin(&p)?;
     let ds = crate::http::dataset(&st, &name)?;
     let (opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
     let recipe = recipe::decode(&body)?;
@@ -200,7 +315,7 @@ async fn manifest(
     require_manifest_reader(&p, &ds)?;
     blocking(move || {
         let manifest = load::read(&st, &ds, seq)?;
-        Ok(Json(manifest).into_response())
+        Ok(Json(manifest.shown(&view(&st, &p))).into_response())
     })
     .await
 }
@@ -230,12 +345,13 @@ async fn bundle(
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
-    require_admin(&p)?;
+    let view = view(&st, &p);
+    view.changes(&resource)?;
     let ds = crate::http::dataset(&st, &name)?;
     let (opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
     blocking(move || {
         let pin = Pin { resource, version };
-        let recipe = recipe::bundle(&st.resources.read()?, &pin)?;
+        let recipe = bundle_recipe(&st, &view, &pin)?;
         Ok(Json(load::execute(&st, &ds, &p, recipe, None, opts)?).into_response())
     })
     .await
@@ -266,7 +382,8 @@ async fn propose_lock(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    require_admin(&p)?;
+    let view = view(&st, &p);
+    view.reads(&resource)?;
     let ds = crate::http::dataset(&st, &name)?;
     let (mut opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
     if ds.branch.is_none() {
@@ -292,7 +409,7 @@ async fn propose_lock(
             ));
         }
         let target = Pin { resource, version };
-        let proposal = lock_proposal(&st, given, target)?;
+        let proposal = lock_proposal(&st, &view, given, target)?;
         opts.check()?;
         let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let quad = Quad::new(
@@ -328,11 +445,15 @@ async fn propose_lock(
 
 fn lock_proposal(
     st: &AppState,
+    view: &View,
     given: recipe::ImportLock,
     target: Pin,
 ) -> ApiResult<serde_json::Value> {
     let base = &given.root.pin;
-    let catalog = st.resources.read()?;
+    let catalog = closure(st, view, &target)?;
+    if base.resource == target.resource {
+        view.closed(&catalog, base)?;
+    }
     if base.resource != target.resource || recipe::lock(&catalog, base)? != given {
         return Err(err_code(
             StatusCode::CONFLICT,

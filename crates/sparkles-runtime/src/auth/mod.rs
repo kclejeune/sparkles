@@ -1203,6 +1203,35 @@ impl Principal {
         }
     }
 
+    /// The subjects of the catalog grants that cover this caller (spec C30, phase 3B).
+    ///
+    /// A caller is covered by its kind-qualified name (`user:bob`, `token:tok_…`,
+    /// `token:cfg-NAME`, `oidc:…`, `proxy:…`, `cert:…`) or by `anonymous`, by its roles
+    /// (`role:NAME`) and by its groups (`group:NAME`). A minted token also has the
+    /// subjects of its owner. Token and OAuth scopes bound server permissions, and the
+    /// catalog belongs to the server, so a scope that does not hold every server
+    /// permission leaves only a grant to the token itself.
+    pub fn grant_subjects(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let bounded = !self
+            .access
+            .scopes
+            .iter()
+            .all(|s| s.has(ServerPerm::ServerAdmin));
+        if let Some(name) = self.log_name()
+            && (!bounded || self.kind == Kind::Token)
+        {
+            out.push(name);
+        }
+        if !bounded && !self.is_anonymous() {
+            out.extend(self.account());
+            let caller = self.caller();
+            out.extend(caller.roles.iter().map(|r| format!("role:{r}")));
+            out.extend(caller.groups.iter().map(|g| format!("group:{g}")));
+        }
+        out
+    }
+
     /// Whether some endpoint of `ds` shows this principal only some of its graphs.
     pub fn restricted(&self, ds: &str) -> bool {
         !self.is_local()

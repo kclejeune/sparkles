@@ -12,12 +12,27 @@ const CLASSES: &[&str] = &[
 ];
 const GIVEN_CLASSES: &[&str] = &["open", "attribution", "share-alike", "restricted"];
 
+/// The actions of a record's `access`.
+const ACTIONS: &[&str] = &[
+    "edit",
+    "delete",
+    "add-version",
+    "remove-version",
+    "accept-terms",
+    "withdraw-terms",
+    "load",
+];
+
 fn stamp() -> J {
     closed_schema! { *"by": string(), *"at": string() => "An RFC 3339 time." }
 }
 
 fn pin() -> J {
     closed_schema! { *"resource": string(), *"version": string() }
+}
+
+fn tier() -> J {
+    string_enum(&["read-only", "read-write"])
 }
 
 /// The members of a resource that its writer gives.
@@ -97,9 +112,17 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"versions": sref_array("ResourceVersion"),
         *"created": stamp(),
         *"modified": stamp(),
+        *"access": closed_schema! {
+            *"tier": tier(),
+            *"actions": array(string_enum(ACTIONS)) => "The actions the caller may take now. A read-only server and unaccepted terms remove actions.",
+        } => "What the caller may do with the resource.",
     }};
     put_obj! { put, "ResourceList", "The resources of the catalog.", "resource-catalog" => {
         *"resources": sref_array("Resource"),
+        *"access": closed_schema! {
+            *"admin": boolean() => "Whether the caller administers the catalog.",
+            *"create": strings() => "The id scopes in which the caller may create resources. A scope is an id, a prefix followed by `*`, or `*`.",
+        } => "The caller's place in the catalog.",
     }};
     let obligation = obj_schema! {
         *"resource": string(),
@@ -109,6 +132,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"class": string_enum(CLASSES),
         "url": string(),
         "attribution": string(),
+        "sha256": strings() => "The pinned SHA-256 digests of the version's files.",
         "accepted": boolean() => "For restricted terms, whether an administrator accepted them.",
     };
     put_obj! { put, "LicenseReport", "The licence obligations of a version and the gate's verdict.", "resource-licences" => {
@@ -196,6 +220,13 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         "prefixes": map(),
         "recommendedIndexes": map(),
     }};
+    put_closed! { put, "SourceGrants", "Who sees and changes the resource catalog.", "catalog-grants" => {
+        *"grants": array(closed_schema! {
+            *"subject": string() => "`user:`, `oidc:`, `proxy:`, `cert:`, `token:`, `role:` or `group:` with a name, or `anonymous`.",
+            *"scope": string() => "A resource id, an id prefix followed by `*`, or `*` for every resource.",
+            *"tier": tier(),
+        }) => "At most 10,000 grants. The highest tier among the matching ones applies.",
+    }};
     put_closed! { put, "SourceLoadPlan" => {
         *"kind": const_val("load-plan"),
         *"format": fmt1(),
@@ -244,6 +275,29 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         *"plan": sref("SourceLoadPlan"),
         *"reloadedFrom": or_null(int()),
         *"by": string(),
+    }};
+    put_closed! { put, "SourceProvenance", "A load manifest as the caller may read it.", "source-manager" => {
+        *"kind": const_val("load-manifest"),
+        *"format": fmt1(),
+        *"id": string(),
+        *"datasetId": string(),
+        *"recipe": sref("SourceRecipe"),
+        *"plan": closed_schema! {
+            *"kind": const_val("load-plan"),
+            *"format": fmt1(),
+            *"files": array(closed_schema! {
+                *"graph": string(),
+                *"source": pin(),
+                "url": string() => "Absent when the caller has no catalog grant for the source.",
+                *"rdfFormat": string(),
+                *"sha256": digest(),
+                "byteSize": or_null(int()) => "Absent when the caller has no catalog grant for the source.",
+            }),
+            *"prefixes": map(),
+            *"recommendedIndexes": map(),
+        },
+        *"reloadedFrom": or_null(int()),
+        "by": string() => "Who loaded it. Absent when the caller has no catalog grant for one of the sources.",
     }};
     put_closed! { put, "SourceLoadResult" => {
         *"receipt": sref("Receipt"),

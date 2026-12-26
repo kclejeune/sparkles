@@ -1,11 +1,13 @@
 //! The routes of the resource catalog (spec C30, phase 1).
 //!
-//! Authorization (the route table in `auth/routes.rs`): every `/$/resources` route needs
-//! server `admin`, except `POST /$/resources/{id}/install/{ds}`, which needs `admin` on
-//! `{ds}`. Writes answer `403 server-read-only` on a `--read-only` server. Errors are
+//! Authorization: the route table in `auth/routes.rs` admits any caller to `/$/resources`,
+//! and each handler asks [`super::grants`] for the caller's view before it reads the
+//! catalog. A hidden id answers as one that does not exist. `POST
+//! /$/resources/{id}/install/{ds}` also needs `admin` on `{ds}`. Writes answer `403 server-read-only` on a `--read-only` server. Errors are
 //! `{error, code}`, and a catalog file this build does not read is `503
 //! catalog-unreadable` on every route.
 
+use super::grants::View;
 use super::{
     CatalogFile, Error, Kind, Resource, ResourceInput, Resources, VersionInput, find, report,
 };
@@ -77,6 +79,7 @@ impl From<Error> for ApiError {
                     "the resource catalog could not be written; the server's log holds the reason",
                 )
             }
+            Error::Forbidden(m) => err_code(StatusCode::FORBIDDEN, "forbidden", m),
         }
     }
 }
@@ -129,7 +132,7 @@ const VERSION_MEMBERS: &[&str] = &[
     "imports",
     "graphs",
 ];
-const SET_BY_CATALOG: &[&str] = &["acceptance", "created", "modified", "added"];
+const SET_BY_CATALOG: &[&str] = &["access", "acceptance", "created", "modified", "added"];
 
 fn object(body: &[u8]) -> ApiResult<serde_json::Map<String, Value>> {
     match serde_json::from_slice(body) {
@@ -179,8 +182,23 @@ fn if_match(h: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn with_etag(r: &Resource, status: StatusCode) -> Response {
-    let mut resp = (status, Json(r)).into_response();
+/// What the caller may do with each resource.
+fn view(st: &AppState, p: &Principal) -> View {
+    store(st).grants.view(p)
+}
+
+/// The caller's own place in the catalog, for a client that decides what to show.
+pub(super) fn access(st: &AppState, view: &View) -> Value {
+    json!({
+        "admin": view.is_admin(),
+        "create": if st.read_only { Vec::new() } else { view.creation_scopes() },
+    })
+}
+
+/// A record as the caller sees it. The entity tag covers the whole record, so a write
+/// back is refused also after a change that the caller does not see.
+fn answer(st: &AppState, view: &View, r: &Resource, status: StatusCode) -> Response {
+    let mut resp = (status, Json(view.record(r, st.read_only))).into_response();
     if let Ok(v) = HeaderValue::from_str(&r.etag()) {
         resp.headers_mut().insert(header::ETAG, v);
     }
@@ -224,13 +242,17 @@ fn rdf_format(q: &BTreeMap<String, String>, h: &HeaderMap) -> ApiResult<Option<R
     })
 }
 
-fn rdf(c: &CatalogFile, only: Option<&str>, f: RdfFormat) -> Response {
+fn rdf(view: &View, c: CatalogFile, only: Option<&str>, f: RdfFormat) -> Response {
+    let mut c = view.catalog(c);
+    for r in &mut c.resources {
+        view.redact(r);
+    }
     (
         [(
             header::CONTENT_TYPE,
             sparkles::sparql::results::rdf_media_type(f),
         )],
-        super::rdf::describe(c, only, f),
+        super::rdf::describe(&c, only, f),
     )
         .into_response()
 }
@@ -244,14 +266,32 @@ fn audit(event: &str, id: &str, principal: &str) {
     );
 }
 
-/// `GET /$/resources`: every resource, as JSON or in DCAT.
-async fn list(State(st): St, uri: Uri, h: HeaderMap) -> ApiResult {
+/// The records of `c` that the caller sees, with its place in the catalog.
+pub(super) fn listing(st: &AppState, view: &View, c: CatalogFile) -> Value {
+    let resources: Vec<Value> = view
+        .catalog(c)
+        .resources
+        .iter()
+        .map(|r| view.record(r, st.read_only))
+        .collect();
+    json!({ "resources": resources, "access": access(st, view) })
+}
+
+/// `GET /$/resources`: every resource that the caller sees, as JSON or in DCAT.
+async fn list(
+    State(st): St,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    h: HeaderMap,
+) -> ApiResult {
+    let view = view(&st, &p);
+    view.entered()?;
     let f = rdf_format(&query(&uri), &h)?;
     blocking(move || {
         let c = store(&st).read()?;
         Ok(match f {
-            Some(f) => rdf(&c, None, f),
-            None => Json(json!({ "resources": c.resources })).into_response(),
+            Some(f) => rdf(&view, c, None, f),
+            None => Json(listing(&st, &view, c)).into_response(),
         })
     })
     .await
@@ -274,23 +314,34 @@ async fn create(State(st): St, p: Extension<Principal>, body: Bytes) -> ApiResul
     members(&m, RESOURCE_MEMBERS, "resource")?;
     let input: ResourceInput = typed(m)?;
     let by = p.id();
+    let view = view(&st, &p);
     blocking(move || {
-        let r = store(&st).create(&id, input, versions, &by)?;
+        let r = store(&st)
+            .acting(view.clone())
+            .create(&id, input, versions, &by)?;
         audit("resource_create", &r.id, &by);
-        Ok(with_etag(&r, StatusCode::CREATED))
+        Ok(answer(&st, &view, &r, StatusCode::CREATED))
     })
     .await
 }
 
 /// `GET /$/resources/{id}`: one resource, as JSON with its `ETag`, or in DCAT.
-async fn read(State(st): St, Path(id): Path<String>, uri: Uri, h: HeaderMap) -> ApiResult {
+async fn read(
+    State(st): St,
+    Path(id): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    h: HeaderMap,
+) -> ApiResult {
+    let view = view(&st, &p);
+    view.reads(&id)?;
     let f = rdf_format(&query(&uri), &h)?;
     blocking(move || {
         let c = store(&st).read()?;
         let r = find(&c, &id).ok_or_else(|| super::no_such(&id))?;
         Ok(match f {
-            Some(f) => rdf(&c, Some(&id), f),
-            None => with_etag(r, StatusCode::OK),
+            None => answer(&st, &view, r, StatusCode::OK),
+            Some(f) => rdf(&view, c, Some(&id), f),
         })
     })
     .await
@@ -304,6 +355,8 @@ async fn replace(
     h: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.changes(&id)?;
     writable(&st)?;
     let mut m = object(&body)?;
     if m.contains_key("versions") {
@@ -321,9 +374,11 @@ async fn replace(
     let by = p.id();
     let im = if_match(&h);
     blocking(move || {
-        let r = store(&st).replace(&id, input, im.as_deref(), &by)?;
+        let r = store(&st)
+            .acting(view.clone())
+            .replace(&id, input, im.as_deref(), &by)?;
         audit("resource_replace", &id, &by);
-        Ok(with_etag(&r, StatusCode::OK))
+        Ok(answer(&st, &view, &r, StatusCode::OK))
     })
     .await
 }
@@ -335,11 +390,13 @@ async fn remove(
     p: Extension<Principal>,
     h: HeaderMap,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.changes(&id)?;
     writable(&st)?;
     let by = p.id();
     let im = if_match(&h);
     blocking(move || {
-        store(&st).delete(&id, im.as_deref())?;
+        store(&st).acting(view).delete(&id, im.as_deref())?;
         audit("resource_delete", &id, &by);
         Ok(StatusCode::NO_CONTENT.into_response())
     })
@@ -353,13 +410,15 @@ async fn add_version(
     p: Extension<Principal>,
     body: Bytes,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.changes(&id)?;
     writable(&st)?;
     let v = version_input(Value::Object(object(&body)?))?;
     let by = p.id();
     blocking(move || {
-        let r = store(&st).add_version(&id, v, &by)?;
+        let r = store(&st).acting(view.clone()).add_version(&id, v, &by)?;
         audit("resource_version_add", &id, &by);
-        Ok(with_etag(&r, StatusCode::CREATED))
+        Ok(answer(&st, &view, &r, StatusCode::CREATED))
     })
     .await
 }
@@ -370,10 +429,12 @@ async fn remove_version(
     Path((id, version)): Path<(String, String)>,
     p: Extension<Principal>,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.changes(&id)?;
     writable(&st)?;
     let by = p.id();
     blocking(move || {
-        store(&st).delete_version(&id, &version, &by)?;
+        store(&st).acting(view).delete_version(&id, &version, &by)?;
         audit("resource_version_delete", &id, &by);
         Ok(StatusCode::NO_CONTENT.into_response())
     })
@@ -383,60 +444,96 @@ async fn remove_version(
 /// `POST /$/resources/{id}/acceptance`: record the caller's acceptance of restricted
 /// terms.
 async fn accept(State(st): St, Path(id): Path<String>, p: Extension<Principal>) -> ApiResult {
+    let view = view(&st, &p);
+    view.reads(&id)?;
     writable(&st)?;
     let by = p.id();
     blocking(move || {
-        let r = store(&st).accept(&id, &by)?;
+        let r = store(&st).acting(view.clone()).accept(&id, &by)?;
         audit("resource_accept", &id, &by);
-        Ok(with_etag(&r, StatusCode::OK))
+        Ok(answer(&st, &view, &r, StatusCode::OK))
     })
     .await
 }
 
 /// `DELETE /$/resources/{id}/acceptance`
 async fn withdraw(State(st): St, Path(id): Path<String>, p: Extension<Principal>) -> ApiResult {
+    let view = view(&st, &p);
+    view.reads(&id)?;
     writable(&st)?;
     let by = p.id();
     blocking(move || {
-        let r = store(&st).withdraw(&id, &by)?;
+        let r = store(&st).acting(view.clone()).withdraw(&id, &by)?;
         audit("resource_withdraw", &id, &by);
-        Ok(with_etag(&r, StatusCode::OK))
+        Ok(answer(&st, &view, &r, StatusCode::OK))
     })
     .await
 }
 
+/// The licence report of a version for one caller. The licence of a graph applies to
+/// everyone who reads it, so a reader of the dataset that a resource describes gets the
+/// obligations of the graphs it may read whole, although the catalog hides the resource.
 fn license_report(
     st: &AppState,
+    p: &Principal,
     id: &str,
     uri: &Uri,
-) -> ApiResult<(CatalogFile, report::LicenseReport)> {
+) -> ApiResult<report::LicenseReport> {
+    use crate::auth::{Endpoint, Level};
     let q = query(uri);
+    let version = q.get("version").map(String::as_str);
+    let view = view(st, p);
     let c = store(st).read()?;
-    let rep = report::license_report(
-        &c,
-        id,
-        q.get("version").map(String::as_str),
-        st.license_policy,
-    )?;
-    Ok((c, rep))
+    let mut rep = if view.sees(id) {
+        report::license_report(&c, id, version, st.license_policy)?
+    } else {
+        let ds = find(&c, id)
+            .and_then(|r| r.input.dataset.as_deref())
+            .filter(|ds| p.can_at(ds, Endpoint::Query, Level::Read))
+            .ok_or_else(|| super::no_such(id))?;
+        let graphs = p.view(ds, Endpoint::Query);
+        let whole = |graph: &str| {
+            graphs
+                .as_ref()
+                .is_none_or(|v| !v.hides_triples() && v.read.allows_named_iri(graph))
+        };
+        let rep = report::license_report_of(&c, id, version, st.license_policy, whole);
+        match rep {
+            Ok(rep) if graphs.is_none() || !rep.graphs.is_empty() => rep,
+            Err(e) if graphs.is_none() => return Err(e.into()),
+            _ => return Err(super::no_such(id).into()),
+        }
+    };
+    rep.redact(&view);
+    Ok(rep)
 }
 
 /// `GET /$/resources/{id}/license`: the obligations of a version and the gate's verdict.
-async fn license(State(st): St, Path(id): Path<String>, uri: Uri) -> ApiResult {
+async fn license(
+    State(st): St,
+    Path(id): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
     blocking(move || {
-        let (_, rep) = license_report(&st, &id, &uri)?;
+        let rep = license_report(&st, &p, &id, &uri)?;
         Ok(Json(rep).into_response())
     })
     .await
 }
 
 /// `GET /$/resources/{id}/notice`: the NOTICE of a version, as plain text.
-async fn notice(State(st): St, Path(id): Path<String>, uri: Uri) -> ApiResult {
+async fn notice(
+    State(st): St,
+    Path(id): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
     blocking(move || {
-        let (c, rep) = license_report(&st, &id, &uri)?;
+        let rep = license_report(&st, &p, &id, &uri)?;
         Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            report::notice(&c, &rep),
+            report::notice(&rep),
         )
             .into_response())
     })
@@ -588,6 +685,7 @@ async fn header_read(
     Path(id): Path<String>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult {
+    view(&st, &p).reads(&id)?;
     blocking(move || {
         let c = store(&st).read()?;
         let r = find(&c, &id).ok_or_else(|| super::no_such(&id))?;
@@ -722,7 +820,12 @@ struct Plan {
     etag: String,
 }
 
-fn plan_install(st: &AppState, target: &crate::state::Dataset, id: &str) -> ApiResult<Plan> {
+fn plan_install(
+    st: &AppState,
+    view: &View,
+    target: &crate::state::Dataset,
+    id: &str,
+) -> ApiResult<Plan> {
     let c = store(st).read()?;
     let r = find(&c, id).ok_or_else(|| super::no_such(id))?;
     if r.input.kind != Kind::Vocabulary {
@@ -734,6 +837,13 @@ fn plan_install(st: &AppState, target: &crate::state::Dataset, id: &str) -> ApiR
                 r.input.kind.as_str()
             ),
         ));
+    }
+    if let Some(current) = r.current() {
+        let root = super::Pin {
+            resource: r.id.clone(),
+            version: current.input.version.clone(),
+        };
+        view.closed(&c, &root)?;
     }
     // the bindings and their entity tag come from one read, so the write's precondition
     // names exactly the state the plan saw
@@ -787,6 +897,8 @@ async fn install(
     p: Extension<Principal>,
     uri: Uri,
 ) -> ApiResult {
+    let view = view(&st, &p);
+    view.reads(&id)?;
     writable(&st)?;
     let replace = query(&uri)
         .get("replace")
@@ -797,8 +909,8 @@ async fn install(
     let plan = loop {
         attempt += 1;
         let plan = {
-            let (st, target, id) = (st.clone(), target.clone(), id.clone());
-            blocking(move || plan_install(&st, &target, &id)).await?
+            let (st, view, target, id) = (st.clone(), view.clone(), target.clone(), id.clone());
+            blocking(move || plan_install(&st, &view, &target, &id)).await?
         };
         if !plan.conflicts.is_empty() && !replace {
             return Err(crate::http::err_body(

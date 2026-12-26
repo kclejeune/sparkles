@@ -3328,13 +3328,13 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * List the resource catalog
-         * @description Every source, vocabulary and dataset resource of the server with its versions, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. Needs server `admin`.
+         * @description Every source, vocabulary and dataset resource that the caller's catalog grants show, with its versions and the actions the caller may take, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. A caller without a catalog grant gets `404 no-such-resource`.
          */
         get: operations["listResources"];
         put?: never;
         /**
          * Add a resource
-         * @description Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs server `admin`.
+         * @description Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs a read-write catalog grant for the id. The `403` without one does not tell whether the id is taken. A distribution other than public HTTP or HTTPS needs server `admin`, and naming a dataset needs `write` on it.
          */
         post: operations["createResource"];
         delete?: never;
@@ -3347,18 +3347,18 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a resource
-         * @description The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. Needs server `admin`.
+         * @description The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. References to resources and datasets that the caller may not see are left out. Needs a catalog grant for the resource. A hidden resource answers as one that does not exist.
          */
         get: operations["getResource"];
         /**
          * Replace a resource's description
-         * @description Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs server `admin`.
+         * @description Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs a read-write catalog grant for the resource.
          */
         put: operations["replaceResource"];
         post?: never;
         /**
          * Remove a resource
-         * @description Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs server `admin`.
+         * @description Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.
          */
         delete: operations["deleteResource"];
         options?: never;
@@ -3389,7 +3389,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read a vocabulary's header
-         * @description Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs server `admin`.
+         * @description Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs a catalog grant for the resource.
          */
         get: operations["getVocabularyHeader"];
         put?: never;
@@ -3406,7 +3406,7 @@ export interface paths {
         put?: never;
         /**
          * Install a vocabulary's prefixes
-         * @description Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset.
+         * @description Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset and a catalog grant for the resource.
          */
         post: operations["installVocabularyPrefixes"];
         delete?: never;
@@ -3419,7 +3419,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a version's licence obligations
-         * @description The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs server `admin`.
+         * @description The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs a catalog grant for the resource. A reader of the dataset that a dataset resource describes gets the obligations of the graphs it may read whole, with the id, version, licence and digests of a hidden source.
          */
         get: operations["getResourceLicense"];
         put?: never;
@@ -3449,7 +3449,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a version's NOTICE
-         * @description The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.
+         * @description The NOTICE of a version as plain text, with each licence, its attribution, its page, the digests of its files and the graphs it covers. Access follows the licence report.
          */
         get: operations["getResourceNotice"];
         put?: never;
@@ -3464,7 +3464,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Export PURL or w3id redirection recipes
-         * @description Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.
+         * @description Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.
          */
         get: operations["getVocabularyRecipes"];
         put?: never;
@@ -3481,7 +3481,7 @@ export interface paths {
         put?: never;
         /**
          * Add a version
-         * @description Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs server `admin`.
+         * @description Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs a read-write catalog grant for the resource. A distribution other than public HTTP or HTTPS needs server `admin`.
          */
         post: operations["addResourceVersion"];
         delete?: never;
@@ -3497,7 +3497,7 @@ export interface paths {
         post?: never;
         /**
          * Remove a version
-         * @description Removes a version that nothing references (`409 resource-in-use` otherwise). Needs server `admin`.
+         * @description Removes a version that nothing references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.
          */
         delete: operations["deleteResourceVersion"];
         options?: never;
@@ -3511,7 +3511,7 @@ export interface paths {
         put?: never;
         /**
          * Install pinned vocabulary graphs and prefixes
-         * @description Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.
+         * @description Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.
          */
         post: operations["installVocabularyBundle"];
         delete?: never;
@@ -3524,13 +3524,13 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Export a pinned import lock
-         * @description Returns transitive imports in stable order with version record digests. Needs server admin.
+         * @description Returns transitive imports in stable order with version record digests. Needs a catalog grant for the resource and its imports (`409 hidden-dependency` otherwise).
          */
         get: operations["getSourceImportLock"];
         put?: never;
         /**
          * Verify a pinned import lock
-         * @description Checks the document version, pins and digests against the current catalog. Needs server admin.
+         * @description Checks the document version, pins and digests against the current catalog. Needs a catalog grant for the resource and its imports.
          */
         post: operations["checkSourceImportLock"];
         delete?: never;
@@ -3545,7 +3545,7 @@ export interface paths {
         put?: never;
         /**
          * Propose a vocabulary lock change on a review branch
-         * @description Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.
+         * @description Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs a catalog grant for the resource and its imports, and Update access to the proposal graph.
          */
         post: operations["proposeVocabularyLock"];
         delete?: never;
@@ -3558,7 +3558,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a dataset version's recipe
-         * @description Builds a recipe from the version's graph sources. Needs server admin.
+         * @description Builds a recipe from the version's graph sources. Needs a catalog grant for the resource and its sources (`409 hidden-dependency` otherwise).
          */
         get: operations["getCatalogRecipe"];
         put?: never;
@@ -3986,11 +3986,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/source-grants": {
+        parameters: EmptyParameters;
+        /**
+         * Read the catalog grants
+         * @description Who sees and changes the resource catalog. A caller without a matching grant sees no resource. A file that cannot be read is `503 source-grants-unreadable`, and until it is replaced only server administrators see the catalog. Needs server admin.
+         */
+        get: operations["getSourceGrants"];
+        /**
+         * Replace the catalog grants
+         * @description Replaces every grant, also when the stored file cannot be read. The change ends loads that were authorized before it. Needs server admin.
+         */
+        put: operations["replaceSourceGrants"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/sources": {
         parameters: EmptyParameters;
         /**
          * List catalog sources
-         * @description Lists source resources and their versions. Needs server admin.
+         * @description Lists the source resources that the caller's catalog grants show, with their versions and the actions the caller may take. A caller without a catalog grant gets `404 no-such-resource`, which a client reads as a server without a catalog.
          */
         get: operations["listCatalogSources"];
         put?: never;
@@ -4007,7 +4026,7 @@ export interface paths {
         put?: never;
         /**
          * Preview harvested catalog entries
-         * @description Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.
+         * @description Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.
          */
         post: operations["harvestCatalogSources"];
         delete?: never;
@@ -4022,7 +4041,7 @@ export interface paths {
         put?: never;
         /**
          * Plan a source load
-         * @description Resolves pinned single-graph distributions without downloading. Needs server admin.
+         * @description Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.
          */
         post: operations["planCatalogLoad"];
         delete?: never;
@@ -4037,7 +4056,7 @@ export interface paths {
         put?: never;
         /**
          * Replace graphs from pinned sources
-         * @description Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.
+         * @description Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.
          */
         post: operations["loadCatalogSources"];
         delete?: never;
@@ -4050,7 +4069,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read a source load manifest
-         * @description Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.
+         * @description Checks the manifest against its retained commit digest or source checkpoint. Needs full Query access on main. The URL and size of a source also need a catalog grant for it.
          */
         get: operations["getSourceLoadManifest"];
         put?: never;
@@ -4067,7 +4086,7 @@ export interface paths {
         put?: never;
         /**
          * Reload graphs from a source manifest
-         * @description Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.
+         * @description Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs a read-write catalog grant for each source, full Query access and Upload access to every target graph.
          */
         post: operations["reloadCatalogSources"];
         delete?: never;
@@ -11170,6 +11189,8 @@ export interface components {
                 class: "open" | "attribution" | "share-alike" | "restricted" | "unknown";
                 license?: string;
                 resource: string;
+                /** @description The pinned SHA-256 digests of the version's files. */
+                sha256?: string[];
                 title: string;
                 url?: string;
                 /** @description Empty for a resource without versions. */
@@ -14817,6 +14838,13 @@ export interface components {
                 /** @description The licences of the resource and its versions that were accepted. */
                 licenses: string[];
             };
+            /** @description What the caller may do with the resource. */
+            access: {
+                /** @description The actions the caller may take now. A read-only server and unaccepted terms remove actions. */
+                actions: ("edit" | "delete" | "add-version" | "remove-version" | "accept-terms" | "withdraw-terms" | "load")[];
+                /** @enum {string} */
+                tier: "read-only" | "read-write";
+            };
             /** @description The attribution text that the NOTICE carries. */
             attribution?: string;
             created: {
@@ -14908,6 +14936,13 @@ export interface components {
         };
         /** @description The resources of the catalog. */
         ResourceList: {
+            /** @description The caller's place in the catalog. */
+            access: {
+                /** @description Whether the caller administers the catalog. */
+                admin: boolean;
+                /** @description The id scopes in which the caller may create resources. A scope is an id, a prefix followed by `*`, or `*`. */
+                create: string[];
+            };
             resources: components["schemas"]["Resource"][];
         };
         /** @description The descriptive members of a resource. */
@@ -15734,6 +15769,18 @@ export interface components {
             /** @description Keep the snapshot materialized. */
             warm?: boolean | string;
         };
+        /** @description Who sees and changes the resource catalog. */
+        SourceGrants: {
+            /** @description At most 10,000 grants. The highest tier among the matching ones applies. */
+            grants: {
+                /** @description A resource id, an id prefix followed by `*`, or `*` for every resource. */
+                scope: string;
+                /** @description `user:`, `oidc:`, `proxy:`, `cert:`, `token:`, `role:` or `group:` with a name, or `anonymous`. */
+                subject: string;
+                /** @enum {string} */
+                tier: "read-only" | "read-write";
+            }[];
+        };
         SourceHarvestPreview: {
             candidates: {
                 distributions: {
@@ -15841,6 +15888,44 @@ export interface components {
         SourceLoadResult: {
             manifest: components["schemas"]["SourceLoadManifest"];
             receipt: components["schemas"]["Receipt"];
+        };
+        /** @description A load manifest as the caller may read it. */
+        SourceProvenance: {
+            /** @description Who loaded it. Absent when the caller has no catalog grant for one of the sources. */
+            by?: string;
+            datasetId: string;
+            /** @constant */
+            format: 1;
+            id: string;
+            /** @constant */
+            kind: "load-manifest";
+            plan: {
+                files: {
+                    /** @description Absent when the caller has no catalog grant for the source. */
+                    byteSize?: number | null;
+                    graph: string;
+                    rdfFormat: string;
+                    sha256: string;
+                    source: {
+                        resource: string;
+                        version: string;
+                    };
+                    /** @description Absent when the caller has no catalog grant for the source. */
+                    url?: string;
+                }[];
+                /** @constant */
+                format: 1;
+                /** @constant */
+                kind: "load-plan";
+                prefixes: {
+                    [key: string]: string;
+                };
+                recommendedIndexes: {
+                    [key: string]: string;
+                };
+            };
+            recipe: components["schemas"]["SourceRecipe"];
+            reloadedFrom: number | null;
         };
         SourceRecipe: {
             /** @constant */
@@ -30270,6 +30355,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -30942,6 +31028,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -32317,6 +32404,61 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getSourceGrants: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description The grants. */
+            200: {
+                headers: {
+                    /** @description The grants' entity tag. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceGrants"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    replaceSourceGrants: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceGrants"];
+            };
+        };
+        responses: {
+            /** @description The grants. */
+            200: {
+                headers: {
+                    /** @description The grants' entity tag. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceGrants"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
     listCatalogSources: {
         parameters: EmptyParameters;
         requestBody?: never;
@@ -32332,6 +32474,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -32356,6 +32499,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             413: components["responses"]["PayloadTooLarge"];
             default: components["responses"]["Error"];
         };
@@ -32447,7 +32591,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SourceLoadManifest"];
+                    "application/json": components["schemas"]["SourceProvenance"];
                 };
             };
             400: components["responses"]["BadRequest"];

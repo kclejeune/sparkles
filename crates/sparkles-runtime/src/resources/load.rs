@@ -1,5 +1,6 @@
 //! A verified replacement and its commit-bound manifest.
 
+use super::grants::View;
 use super::recipe::{self, Document, DocumentKind, Format, Plan, Recipe};
 use super::{CatalogFile, Pin};
 use crate::auth::{Endpoint, Level, Principal};
@@ -130,6 +131,39 @@ pub struct Manifest {
     pub plan: Plan,
     pub reloaded_from: Option<u64>,
     pub by: String,
+}
+
+impl Manifest {
+    /// The provenance as the caller of `view` may read it. A reader of the whole dataset
+    /// learns the id, version and digest of every source. The URL, size and file pattern
+    /// of a source need a catalog grant, and who loaded it a grant for every source.
+    pub fn shown(&self, view: &View) -> serde_json::Value {
+        let mut out = serde_json::json!(self);
+        if self
+            .plan
+            .files
+            .iter()
+            .any(|f| !view.sees(&f.source.resource))
+            && let Some(out) = out.as_object_mut()
+        {
+            out.remove("by");
+        }
+        let hide = |list: &mut serde_json::Value, members: &[&str]| {
+            for entry in list.as_array_mut().into_iter().flatten() {
+                let hidden = entry["source"]["resource"]
+                    .as_str()
+                    .is_none_or(|id| !view.sees(id));
+                if hidden && let Some(entry) = entry.as_object_mut() {
+                    for member in members {
+                        entry.remove(*member);
+                    }
+                }
+            }
+        };
+        hide(&mut out["plan"]["files"], &["url", "byteSize"]);
+        hide(&mut out["recipe"]["inputs"], &["files"]);
+        out
+    }
 }
 
 impl Document for Manifest {
@@ -314,7 +348,29 @@ pub fn allow_graphs(p: &Principal, ds: &Dataset, plan: &Plan, write: bool) -> Ap
     Ok(())
 }
 
+/// Resolve a recipe among the resources that the caller sees, and require that the
+/// caller may load each of them.
+fn planned(
+    view: &View,
+    catalog: &CatalogFile,
+    recipe: &Recipe,
+    opts: &WriteOptions,
+) -> ApiResult<Plan> {
+    let check = || opts.check().map_err(crate::http::ApiError::from);
+    if view.is_admin() {
+        return recipe::plan_checked(catalog, recipe, check);
+    }
+    let plan = recipe::plan_checked(&view.catalog(catalog.clone()), recipe, check)?;
+    for input in &recipe.inputs {
+        view.changes(&input.source.resource)?;
+    }
+    Ok(plan)
+}
+
+/// Terms are checked over the whole catalog, so a restricted import blocks a load also
+/// when it is hidden from the caller.
 fn check_terms(
+    view: &View,
     catalog: &CatalogFile,
     plan: &Plan,
     opts: &WriteOptions,
@@ -329,6 +385,13 @@ fn check_terms(
             Some(&pin.version),
             super::license::Policy::Warn,
         )?;
+        if report.unaccepted.iter().any(|id| !view.sees(id)) {
+            return Err(err_code(
+                StatusCode::FORBIDDEN,
+                "license-unaccepted",
+                "restricted terms need acceptance for a resource outside the caller's catalog grants",
+            ));
+        }
         if !report.unaccepted.is_empty() {
             return Err(err_code(
                 StatusCode::FORBIDDEN,
@@ -500,6 +563,16 @@ pub fn archive_credential(data: &Path, url: &str, name: &str) -> ApiResult<Strin
             "missing archive credential",
         )
     })
+}
+
+/// Whether the operator provisioned a credential for `url`.
+pub(super) fn has_credential(data: &Path, url: &str) -> bool {
+    let key = recipe::hash(url.as_bytes());
+    // an unreadable directory counts as one that holds the credential
+    data.join(".source-credentials")
+        .join(format!("{key}.bearer"))
+        .try_exists()
+        .unwrap_or(true)
 }
 
 /// Operator-provisioned tokens are bound to the exact catalog URL. Never
@@ -926,10 +999,9 @@ pub fn execute(
             .map_or_else(|| stop.clone(), |c| c.combine(&stop)),
     );
     opts.check()?;
+    let view = st.resources.grants.view(p);
     let catalog = read_catalog(st, &opts)?;
-    let plan = recipe::plan_checked(&catalog, &recipe, || {
-        opts.check().map_err(crate::http::ApiError::from)
-    })?;
+    let plan = planned(&view, &catalog, &recipe, &opts)?;
     opts.check()?;
     allow_graphs(p, ds, &plan, true)?;
     if previous.as_ref().is_some_and(|(_, old)| old != &plan) {
@@ -939,7 +1011,7 @@ pub fn execute(
             "the catalog no longer resolves to the same pinned files",
         ));
     }
-    let restricted = check_terms(&catalog, &plan, &opts)?;
+    let restricted = check_terms(&view, &catalog, &plan, &opts)?;
     drop(catalog);
 
     let data_dir = if st.data_dir.as_os_str().is_empty() {
@@ -1007,8 +1079,15 @@ pub fn execute(
     opts.graphs = None;
     let authority = st.clone();
     let principal = p.clone();
+    let pins: BTreeSet<String> = manifest
+        .plan
+        .files
+        .iter()
+        .map(|f| f.source.resource.clone())
+        .collect();
     opts.before_publish = Some(sparkles::guard::PublishHook::new(move || {
-        if authority.access_current(&principal) {
+        let view = authority.resources.grants.view(&principal);
+        if authority.access_current(&principal) && pins.iter().all(|id| view.writes(id)) {
             Ok(())
         } else {
             Err(sparkles::Error::NotPermitted(
@@ -1021,18 +1100,16 @@ pub fn execute(
         memory: &st.resources.loads,
         bytes,
     };
+    let view = st.resources.grants.view(p);
     let current = read_catalog(st, &opts)?;
-    if recipe::plan_checked(&current, &manifest.recipe, || {
-        opts.check().map_err(crate::http::ApiError::from)
-    })? != manifest.plan
-    {
+    if planned(&view, &current, &manifest.recipe, &opts)? != manifest.plan {
         return Err(err_code(
             StatusCode::CONFLICT,
             "source-plan-changed",
             "the catalog changed during the load",
         ));
     }
-    if check_terms(&current, &manifest.plan, &opts)? != restricted {
+    if check_terms(&view, &current, &manifest.plan, &opts)? != restricted {
         return Err(err_code(
             StatusCode::CONFLICT,
             "source-plan-changed",

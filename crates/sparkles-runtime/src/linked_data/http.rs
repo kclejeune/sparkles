@@ -543,13 +543,15 @@ fn default_base_url(st: &AppState, headers: &HeaderMap) -> String {
 }
 
 /// `GET /$/resources/{id}/recipes`: export PURL or w3id redirection rules for a hosted
-/// vocabulary resource (server `admin`).
+/// vocabulary resource that the caller's catalog grants show.
 pub async fn recipes(
     State(st): St,
     Path(id): Path<String>,
+    Extension(principal): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    st.resources.grants.view(&principal).reads(&id)?;
     let params = Params::from_query(&uri);
     let kind = match params.get("kind") {
         None => recipes::RecipeKind::W3id,

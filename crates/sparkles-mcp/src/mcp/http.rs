@@ -538,7 +538,7 @@ impl Endpoint {
     /// are those of any branch.
     #[cfg(feature = "auth")]
     async fn scope_challenge(&self, p: &Principal, message: &Value) -> Option<Response> {
-        use crate::auth::{Level, ServerPerm, oauth};
+        use crate::auth::{Level, oauth};
         let auth = self.state.auth.as_ref()?;
         let (public, _) = crate::auth::protected_resource(&auth.policy(), true)?;
         // a response or notification of the client asks for nothing
@@ -550,17 +550,16 @@ impl Endpoint {
         let args = message.pointer("/params/arguments");
         let full = p.without_oauth_scopes();
         if tool.is_some_and(|name| {
-            (super::catalog::READ.contains(&name)
-                || (super::catalog::WRITE.contains(&name) && name != "catalog_mint_iri"))
+            (super::catalog::READ.contains(&name) || super::catalog::WRITE.contains(&name))
+                && !matches!(name, "catalog_mint_iri" | "catalog_manifest")
                 && super::catalog::listed(&self.server, p, name)
-        }) && full.has(ServerPerm::ServerAdmin)
-            && !p.has(ServerPerm::ServerAdmin)
+        }) && super::catalog::scoped_out(&self.server, p)
         {
             return Some(crate::auth::insufficient_scope(
                 p,
                 &public,
                 oauth::ADMIN,
-                "catalog access needs server admin",
+                "catalog access needs the server scope",
             ));
         }
         if let (Some(name), Some(args)) = (tool, args)

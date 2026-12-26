@@ -8955,9 +8955,10 @@ can see. The Rust API has `Store::snapshot_at`, `diff`, `create_snapshot_with`,
 The [resource catalog](specs/C30-resource-catalog/README.md) records the sources, vocabularies and datasets a server works with,
 their versions and their licences. It describes data and never holds any. The catalog
 is the file `resources.json` of the data directory, and a server without a data
-directory keeps it in memory. Catalog administration needs server `admin`. The
-prefix install needs dataset `admin` and the IRI reservation uses Query and Update
-grants. Writes answer `403 server-read-only` on a
+directory keeps it in memory. [Catalog grants](#catalog-grants) decide which resources a
+caller sees and changes, and without them only server administrators have access. The
+prefix install also needs dataset `admin`, and the IRI reservation uses only Query and
+Update grants on the dataset. Writes answer `403 server-read-only` on a
 read-only server.
 
 | Route | What it does |
@@ -9034,6 +9035,60 @@ A catalog file of a format this build does not read, or one that does not parse,
 as it is. Every route then answers `503 catalog-unreadable`, and the datasets keep
 serving.
 
+### Catalog grants
+
+`GET` and `PUT /$/source-grants` read and replace the grants, and both need server `admin`.
+The body is `{"grants": […]}` with at most 10,000 entries.
+
+```json
+{
+  "grants": [
+    {"subject": "role:curators", "scope": "obo-*", "tier": "read-write"},
+    {"subject": "user:bob", "scope": "obo-chebi", "tier": "read-only"}
+  ]
+}
+```
+
+| Member | Value |
+|---|---|
+| `subject` | `user:`, `oidc:`, `proxy:`, `cert:`, `token:`, `role:` or `group:` with a name, or `anonymous`. |
+| `scope` | A resource id, an id prefix followed by `*`, or `*`. |
+| `tier` | `read-only` or `read-write`. |
+
+The highest tier among the matching grants applies, and there are no deny rules. A resource
+without a matching grant is hidden. Reads and writes of a hidden id answer exactly as for an
+id that does not exist, and lists, references and error messages leave it out. A read-only
+caller gets `403` on every change. Creating a resource outside the caller's read-write
+scopes answers the same `403` whether or not the id is taken. A token or OAuth client whose
+scopes do not hold every server permission has only the grants whose subject is that token.
+
+Some actions need more than read-write. A distribution other than public HTTP or HTTPS, and
+the acceptance of restricted terms, need server `admin`. Naming a dataset in `dataset` or
+`graphs` needs write access to it. An import lock, recipe, bundle or lock proposal that
+depends on a hidden resource answers `409 hidden-dependency`.
+
+Each record carries `access` with the caller's `tier` and the `actions` it may take now. A
+list carries `access` with `admin` and `create`, the id scopes in which the caller may
+create resources. A caller without any grant gets `404 no-such-resource` from
+`GET /$/resources` and `GET /$/sources`, which a client reads as a server without a catalog.
+
+The grants are the file `source-grants.json` in the data directory, which the server reads
+when it starts. A file that it cannot read hides the catalog from everyone except server
+administrators and stays unchanged until a `PUT` replaces it, and `GET` answers
+`503 source-grants-unreadable`. `PUT` honours `If-Match`. A change of the grants ends the
+loads that were authorized before it without a commit.
+
+Licence obligations apply to everyone who reads the data. A caller who may read whole graphs
+of a dataset therefore gets the licence report, NOTICE and load manifest of those graphs
+even when their sources are hidden. They name the id, version, licence and SHA-256 digests
+of a hidden source and leave out its title, URL, attribution, size and acceptance. IRI
+minting, `owl:imports` resolution and linked-data publishing follow the grants of the
+dataset that holds the vocabulary, so they can disclose a vocabulary id and its namespaces
+to a reader of that dataset.
+
+`storage` is reserved and cannot name a new dataset. A dataset that already has the name
+keeps it.
+
 ### Resource licences
 
 A licence is an SPDX licence expression, such as `CC-BY-4.0`, `ODbL-1.0 AND CC-BY-4.0`
@@ -9053,7 +9108,8 @@ class, which is the most restrictive of its obligations. The report gives
 `redistributable`, the `policy` and the `verdict` of the licence gate. The verdict is
 `warn` for data that may not be redistributed under `serve --license-policy warn`, the
 default, and `refuse` under `--license-policy enforce`. `GET /$/resources/{id}/notice`
-writes the NOTICE with each licence, its attribution, its page and the graphs it covers.
+writes the NOTICE with each licence, its attribution, its page, the SHA-256 digests of its
+files and the graphs it covers.
 
 Graph Store reads, Fuseki dumps, repository backup creation, hosted IRI negotiation,
 ontology and resource HTML, catalog search and OLS4 discovery apply the verdict.
@@ -9220,8 +9276,8 @@ write blocks further writes until reopen. In-memory source loads share a limit
 of 128 manifests and 16 MiB per server.
 
 For a vocabulary upgrade, send the existing lock from the old version's `GET`
-route to the target version's `lock/propose` route. This needs server admin and
-Update access to `urn:sparkles-vocabulary-locks:{id}` on a non-main branch.
+route to the target version's `lock/propose` route. This needs a catalog
+grant for the resource and its imports, and Update access to `urn:sparkles-vocabulary-locks:{id}` on a non-main branch.
 A stale baseline returns `409 import-lock-mismatch`. The response includes the
 branch commit receipt, graph, proposal IRI and proposal. The proposal records
 `base`, `proposed`, `added`, `removed` and the `lockVerified`, `termsAccepted` and
@@ -16306,8 +16362,8 @@ The resource catalog tools are `catalog_sources`, `catalog_plan`, `catalog_harve
 `catalog_import_lock`, `catalog_manifest`, `catalog_load`, `catalog_reload`,
 `catalog_install_bundle` and `catalog_mint_iri`. These tools use the same permissions
 as the [source manager routes](#source-manager). Loads, reloads, bundle installation
-and minting require MCP writes to be enabled. On HTTP, a caller with server admin
-grants and a narrower OAuth token can discover the administrative tools and
+and minting require MCP writes to be enabled. On HTTP, a caller with catalog
+grants and a narrower OAuth token can discover the catalog tools and
 request `sparkles:admin` when making the call.
 
 Several profiles and tool names combine into the union of their tools, and `all` among

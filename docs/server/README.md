@@ -82,12 +82,14 @@ prevents double counting. Definitions live in
 
 ### Resource catalog
 
-Administrators register sources, unique-namespace vocabularies, immutable versions and
-datasets at [`/$/resources`](../API.md#resource-catalog), exporting JSON or DCAT 3,
+The catalog holds sources, unique-namespace vocabularies, immutable versions and datasets at [`/$/resources`](../API.md#resource-catalog), exporting JSON or DCAT 3,
 PROV-O and SPDX RDF (`--license-policy enforce` blocks restricted or unknown licences).
 Sources stage and verify through **Datasets → Sources**, `sparkles source` or `catalog_*`
 MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-catalog/README.md));
-loading replaces selected graphs.
+loading replaces selected graphs. [Catalog grants](../API.md#catalog-grants) make a
+resource read-only or read-write for a user, role, group or token. Other callers cannot
+tell it from one that does not exist, and by default only server administrators have
+access.
 
 The [source manager](../API.md#source-manager) keeps verified files as shared zstd chunks,
 resumes HTTP and S3 downloads and reads allowlisted Unix files. Openly fetched files serve

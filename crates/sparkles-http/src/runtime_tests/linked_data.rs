@@ -1290,13 +1290,13 @@ datasets = {{ other_ds = "read" }}
     assert_eq!(admin_pub.status, StatusCode::OK);
     assert!(admin_pub.text().contains("TOP SECRET NOTE"));
 
-    // 5. Recipe export requires server-admin.
+    // 5. A caller without a catalog grant exports no recipe.
     let non_admin_recipe = send(
         &app,
         get_req("/$/resources/aclvocab/recipes", None, Some(&pub_auth)),
     )
     .await;
-    assert_eq!(non_admin_recipe.status, StatusCode::FORBIDDEN);
+    assert_eq!(non_admin_recipe.status, StatusCode::NOT_FOUND);
 
     // 6. Prefix existence oracle check: private prefix `acl` and nonexistent prefix `nope`
     //    must answer identically for unacceptable Accept, bad format, bad at, bad describe

@@ -72,12 +72,6 @@ fn perm_table() -> &'static BTreeMap<(String, String), Option<RouteNeed>> {
                     "read" => Some(RouteNeed::Dataset("read")),
                     "write" => Some(RouteNeed::Dataset("write")),
                     "admin" => Some(RouteNeed::Dataset("admin")),
-                    "read and server-admin" => {
-                        Some(RouteNeed::DatasetAndServer("read", "server-admin"))
-                    }
-                    "write and server-admin" => {
-                        Some(RouteNeed::DatasetAndServer("write", "server-admin"))
-                    }
                     "metrics" => Some(RouteNeed::Server("metrics")),
                     "server-admin" => Some(RouteNeed::Server("server-admin")),
                     "read or write, by operation" => {

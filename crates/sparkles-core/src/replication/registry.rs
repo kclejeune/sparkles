@@ -203,6 +203,7 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     (Server("repositories.json"), Cluster),
     (Server("policies.json"), Cluster),
     (Server("resources.json"), Cluster),
+    (Server("source-grants.json"), Cluster),
     (Server("delete.json"), NodeOperational),
     (Server("notifications-state.json"), NodeOperational),
     (Server("policy-state.json"), NodeOperational),

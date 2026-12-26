@@ -1463,6 +1463,8 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("proposeVocabularyLock", Process),
         server_only!("installVocabularyBundle", Process),
         server_only!("mintVocabularyIri", Process),
+        server_only!("getSourceGrants", Process),
+        server_only!("replaceSourceGrants", Process),
         // C32: linked-data publishing serves HTTP content negotiation, 303 redirects,
         // HTML/RDF documentation, catalog search and the OLS4 REST subset over the server
         server_only!("resolveLinkedData", Process),

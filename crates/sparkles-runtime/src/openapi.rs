@@ -22,7 +22,6 @@ fn need_of(route: &str, method: &Method) -> Option<RouteNeed> {
         Need::Authed => RouteNeed::Authed,
         Need::Interactive => RouteNeed::Interactive,
         Need::Dataset(l) => RouteNeed::Dataset(l.as_str()),
-        Need::DatasetAndServer(l, p) => RouteNeed::DatasetAndServer(l.as_str(), p.as_str()),
         Need::Server(p) => RouteNeed::Server(p.as_str()),
     })
 }

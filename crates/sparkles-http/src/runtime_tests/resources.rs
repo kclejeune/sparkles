@@ -142,7 +142,8 @@ fn sample() -> Resources {
     let mut osm = input(Kind::Source, "OpenStreetMap");
     osm.license = Some("ODbL-1.0".into());
     osm.attribution = Some("© OpenStreetMap contributors".into());
-    r.create("osm", osm, vec![version("2024"), version("2025")], "admin")
+    r.admin()
+        .create("osm", osm, vec![version("2024"), version("2025")], "admin")
         .unwrap();
     let mut base = input(Kind::Vocabulary, "Base");
     base.license = Some("CC0-1.0".into());
@@ -150,7 +151,9 @@ fn sample() -> Resources {
         prefix: "base".into(),
         iri: "http://ex/base#".into(),
     });
-    r.create("base", base, vec![version("1")], "admin").unwrap();
+    r.admin()
+        .create("base", base, vec![version("1")], "admin")
+        .unwrap();
     let mut v = input(Kind::Vocabulary, "Example vocabulary");
     v.license = Some("CC-BY-4.0".into());
     v.namespaces.push(Namespace {
@@ -163,11 +166,13 @@ fn sample() -> Resources {
     });
     let mut v2 = version("2.0");
     v2.imports.push(pin("base", "1"));
-    r.create("exv", v, vec![v2], "admin").unwrap();
+    r.admin().create("exv", v, vec![v2], "admin").unwrap();
     let mut imdb = input(Kind::Source, "IMDb");
     imdb.license = Some("LicenseRef-imdb".into());
     imdb.license_class = Some(license::Class::Restricted);
-    r.create("imdb", imdb, vec![version("1")], "admin").unwrap();
+    r.admin()
+        .create("imdb", imdb, vec![version("1")], "admin")
+        .unwrap();
     r
 }
 
@@ -177,30 +182,30 @@ fn references_pin_existing_versions_and_block_removal() {
     let mut bad = version("3");
     bad.imports.push(pin("base", "9"));
     assert_eq!(
-        r.add_version("exv", bad, "a").unwrap_err(),
+        r.admin().add_version("exv", bad, "a").unwrap_err(),
         no_such_version("base", "9")
     );
     assert!(matches!(
-        r.add_version("exv", version("2.0"), "a"),
+        r.admin().add_version("exv", version("2.0"), "a"),
         Err(Error::Conflict("version-exists", _))
     ));
     assert!(matches!(
-        r.delete("base", None),
+        r.admin().delete("base", None),
         Err(Error::Conflict("resource-in-use", m)) if m.contains("exv 2.0")
     ));
     assert!(matches!(
-        r.delete_version("base", "1", "a"),
+        r.admin().delete_version("base", "1", "a"),
         Err(Error::Conflict("resource-in-use", _))
     ));
     // a resource's own versions do not keep it
     let mut own = version("2026");
     own.imports.push(pin("osm", "2024"));
-    r.add_version("osm", own, "a").unwrap();
+    r.admin().add_version("osm", own, "a").unwrap();
     assert!(matches!(
-        r.delete_version("osm", "2024", "a"),
+        r.admin().delete_version("osm", "2024", "a"),
         Err(Error::Conflict("resource-in-use", _))
     ));
-    r.delete("osm", None).unwrap();
+    r.admin().delete("osm", None).unwrap();
     // a namespace belongs to one vocabulary
     let mut dup = input(Kind::Vocabulary, "Dup");
     dup.namespaces.push(Namespace {
@@ -208,12 +213,13 @@ fn references_pin_existing_versions_and_block_removal() {
         iri: "http://ex/v#".into(),
     });
     assert!(matches!(
-        r.create("dup", dup, Vec::new(), "a"),
+        r.admin().create("dup", dup, Vec::new(), "a"),
         Err(Error::Conflict("namespace-owned", m)) if m.contains("exv")
     ));
     // the kind stays
     assert!(
-        r.replace("exv", input(Kind::Source, "X"), None, "a")
+        r.admin()
+            .replace("exv", input(Kind::Source, "X"), None, "a")
             .is_err()
     );
 }
@@ -233,7 +239,7 @@ fn obligations_propagate_and_the_gate_warns_unless_enforced() {
         graph: "http://ex/vocab".into(),
         sources: vec![pin("exv", "2.0")],
     });
-    r.create("built", ds, vec![v], "a").unwrap();
+    r.admin().create("built", ds, vec![v], "a").unwrap();
     let c = r.read().unwrap();
     let rep = report::license_report(&c, "built", None, license::Policy::Warn).unwrap();
     assert_eq!(rep.class, license::Class::ShareAlike);
@@ -253,7 +259,7 @@ fn obligations_propagate_and_the_gate_warns_unless_enforced() {
     );
     // the vocabulary graph carries the import's licence too
     assert!(rep.graphs[1].obligations.contains(&"base 1".to_string()));
-    let n = report::notice(&c, &rep);
+    let n = report::notice(&rep);
     assert!(n.contains("© OpenStreetMap contributors"), "{n}");
     assert!(n.contains("https://spdx.org/licenses/ODbL-1.0.html"), "{n}");
     assert!(n.contains("Graphs: http://ex/osm"), "{n}");
@@ -264,7 +270,7 @@ fn obligations_propagate_and_the_gate_warns_unless_enforced() {
         graph: "http://ex/movies".into(),
         sources: vec![pin("imdb", "1")],
     });
-    r.add_version("built", v2, "a").unwrap();
+    r.admin().add_version("built", v2, "a").unwrap();
     let c = r.read().unwrap();
     let warn = report::license_report(&c, "built", None, license::Policy::Warn).unwrap();
     assert_eq!(warn.class, license::Class::Restricted);
@@ -276,33 +282,34 @@ fn obligations_propagate_and_the_gate_warns_unless_enforced() {
     assert_eq!(old.verdict, license::Verdict::Allow);
 
     // acceptance is reported, and a licence change withdraws it
-    r.accept("imdb", "root").unwrap();
+    r.admin().accept("imdb", "root").unwrap();
     let c = r.read().unwrap();
     let rep = report::license_report(&c, "built", None, license::Policy::Warn).unwrap();
     assert!(rep.unaccepted.is_empty());
     assert!(matches!(
-        r.accept("osm", "root"),
+        r.admin().accept("osm", "root"),
         Err(Error::Conflict("not-restricted", _))
     ));
     let mut imdb = find(&c, "imdb").unwrap().input.clone();
     imdb.license = Some("LicenseRef-imdb-2".into());
-    let after = r.replace("imdb", imdb, None, "root").unwrap();
+    let after = r.admin().replace("imdb", imdb, None, "root").unwrap();
     assert!(after.acceptance.is_none());
     // a new version under other terms leaves an old acceptance stale
-    r.accept("imdb", "root").unwrap();
+    r.admin().accept("imdb", "root").unwrap();
     let mut nc = version("2");
     nc.license = Some("CC-BY-NC-4.0".into());
-    let r2 = r.add_version("imdb", nc, "root").unwrap();
+    let r2 = r.admin().add_version("imdb", nc, "root").unwrap();
     assert!(r2.acceptance.is_some() && !r2.accepted());
 
     // a missing licence is unknown
-    r.create(
-        "mine",
-        input(Kind::Dataset, "Mine"),
-        vec![version("1")],
-        "a",
-    )
-    .unwrap();
+    r.admin()
+        .create(
+            "mine",
+            input(Kind::Dataset, "Mine"),
+            vec![version("1")],
+            "a",
+        )
+        .unwrap();
     let c = r.read().unwrap();
     let rep = report::license_report(&c, "mine", None, license::Policy::Warn).unwrap();
     assert_eq!(rep.class, license::Class::Unknown);
@@ -322,7 +329,7 @@ fn the_catalog_is_described_in_dcat() {
         sha256: Some("0f".repeat(32)),
     });
     v.imports.push(pin("base", "1"));
-    r.add_version("exv", v, "a").unwrap();
+    r.admin().add_version("exv", v, "a").unwrap();
     let c = r.read().unwrap();
     let nt = rdf::describe(&c, Some("exv"), oxrdfio::RdfFormat::NTriples);
     for want in [
@@ -355,7 +362,8 @@ fn a_file_of_an_unknown_format_is_refused_and_kept() {
     let dir = tempfile::tempdir().unwrap();
     let r = Resources::in_dir(dir.path());
     assert!(r.read().unwrap().resources.is_empty());
-    r.create("s", input(Kind::Source, "S"), Vec::new(), "a")
+    r.admin()
+        .create("s", input(Kind::Source, "S"), Vec::new(), "a")
         .unwrap();
     let f = dir.path().join(FILE);
     let v: J = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
@@ -364,7 +372,7 @@ fn a_file_of_an_unknown_format_is_refused_and_kept() {
     let mut v2 = version("1.0");
     v2.version_iri = Some("http://ex/s/1.0".into());
     v2.snapshot = Some("commit:1".into());
-    r.add_version("s", v2, "a").unwrap();
+    r.admin().add_version("s", v2, "a").unwrap();
     let v: J = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
     assert_eq!(v["format"], 2);
     assert_eq!(
@@ -410,7 +418,8 @@ fn a_file_of_an_unknown_format_is_refused_and_kept() {
         "{e:?}"
     );
     assert!(matches!(
-        r.create("t", input(Kind::Source, "T"), Vec::new(), "a"),
+        r.admin()
+            .create("t", input(Kind::Source, "T"), Vec::new(), "a"),
         Err(Error::Unreadable(_))
     ));
     assert_eq!(std::fs::read(&f).unwrap(), newer);
@@ -431,6 +440,7 @@ fn export_catalog_cache_detects_replacement_with_same_length_and_mtime() {
     let dir = tempfile::tempdir().unwrap();
     let resources = Resources::at_dir(dir.path());
     resources
+        .admin()
         .create("source", input(Kind::Source, "Original"), vec![], "local")
         .unwrap();
     let original = resources.read_for_export().unwrap();
@@ -1750,7 +1760,9 @@ fn shared_imports_are_expanded_once() {
         });
         let mut ver = version("1");
         ver.imports = (0..i).map(|j| pin(&format!("v{j}"), "1")).collect();
-        r.create(&format!("v{i}"), v, vec![ver], "a").unwrap();
+        r.admin()
+            .create(&format!("v{i}"), v, vec![ver], "a")
+            .unwrap();
     }
     let c = r.read().unwrap();
     let start = std::time::Instant::now();
@@ -1762,7 +1774,7 @@ fn shared_imports_are_expanded_once() {
     // a version names a pin once
     let mut dup = version("2");
     dup.imports = vec![pin("v0", "1"), pin("v0", "1")];
-    assert!(message(&r.add_version("v1", dup, "a").unwrap_err()).contains("twice"));
+    assert!(message(&r.admin().add_version("v1", dup, "a").unwrap_err()).contains("twice"));
 }
 
 #[tokio::test]
@@ -1853,7 +1865,7 @@ fn versions_that_reuse_a_graph_keep_their_own_sources() {
     v1.graphs.push(graph("2024"));
     let mut v2 = version("2");
     v2.graphs.push(graph("2025"));
-    r.create("built", ds, vec![v1, v2], "a").unwrap();
+    r.admin().create("built", ds, vec![v1, v2], "a").unwrap();
     let c = r.read().unwrap();
     let nt = rdf::describe(&c, Some("built"), oxrdfio::RdfFormat::NTriples);
     let triples: Vec<oxrdf::Triple> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples)
@@ -1897,7 +1909,8 @@ fn an_oversized_file_is_refused_and_kept() {
     std::fs::write(&f, &big).unwrap();
     assert!(matches!(r.read(), Err(Error::Unreadable(m)) if m.contains("larger")));
     assert!(
-        r.create("s", input(Kind::Source, "S"), Vec::new(), "a")
+        r.admin()
+            .create("s", input(Kind::Source, "S"), Vec::new(), "a")
             .is_err()
     );
     assert_eq!(std::fs::metadata(&f).unwrap().len(), big.len() as u64);
@@ -1921,7 +1934,7 @@ fn headers_compare_whole_versions_and_exact_licence_urls() {
     v.license = Some("LicenseRef-terms".into());
     v.license_class = Some(license::Class::Restricted);
     v.license_url = Some("https://ex/Terms/A".into());
-    r.add_version("exv", v, "a").unwrap();
+    r.admin().add_version("exv", v, "a").unwrap();
     let c = r.read().unwrap();
     let exv = find(&c, "exv").unwrap();
     let header = |info: Option<&str>, iri: Option<&str>, lic: Option<&str>| {

@@ -31,7 +31,6 @@ pub enum RouteNeed {
     Authed,
     Interactive,
     Dataset(&'static str),
-    DatasetAndServer(&'static str, &'static str),
     Server(&'static str),
 }
 
@@ -409,7 +408,6 @@ fn permission(route: &str, need: Option<RouteNeed>, default_server_admin: &'stat
         Some(RouteNeed::Authed) => "signed in".into(),
         Some(RouteNeed::Interactive) => "web session".into(),
         Some(RouteNeed::Dataset(l)) => l.into(),
-        Some(RouteNeed::DatasetAndServer(l, p)) => format!("{l} and {p}"),
         Some(RouteNeed::Server(p)) => p.into(),
         None => default_server_admin.into(),
     }

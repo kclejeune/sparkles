@@ -1190,6 +1190,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("runs.json", 1),
     // the resource catalog (spec C30, format 2 adds versionIri and snapshot pins for C32)
     server("resources.json", 3),
+    // who sees and changes the catalog (spec C30, phase 3B)
+    server("source-grants.json", 1),
     server(".key-epoch.json", 1),
 ];
 

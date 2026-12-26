@@ -262,35 +262,35 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "catalog_sources",
-        "7f7d5513e81b8d3b744ea55ff286f4e912a04ecf8ca47c1611b633dfa20ec7e9",
+        "7dee24de3dca37d2678643675b31133aa8fef24295d1684e09eb9c8954175a53",
     ),
     (
         "catalog_plan",
-        "8229dcfc48c295dcae57ae7c82006b9da1d8f8a1461e0d4a3b1466a1a8771fca",
+        "2512a7c6e485b3d1d876483442b58d49fddeee6250eb31d1a8ebc8d3a67410d6",
     ),
     (
         "catalog_harvest",
-        "218cdd8e2931d3bf5d8efeaf459284bb34a0576f508f3f05266cdbe307f2b2de",
+        "f375aafcf80b6da3d0585bf6332b42cefcc3eb8fdda0d65ae41116fc8facd5d8",
     ),
     (
         "catalog_import_lock",
-        "5a40dfa1ddf4ff946faedea2e4dced451641ab77aab325468bb04fa23537d349",
+        "8e3f7556c32f821f2b04ee05ae22e4a8104179256df2030822301ed23e1d6f52",
     ),
     (
         "catalog_manifest",
-        "93f2533cd8a89b81103c9adb2ca1ce004e764323bfe98c60520f591bb9f62b0b",
+        "eba8d6ba2b02d98d148af32d356906f70b723a1bb3ee73f67454101cb8703a96",
     ),
     (
         "catalog_load",
-        "d49952641536c49c88a2a19d3f09e7c8b856a53dbe9ba44c701c2ed74f432544",
+        "3d6317da302a39998aa3d007a63ae2405a631a528d6b6ccd76d752bed6f2d5c1",
     ),
     (
         "catalog_reload",
-        "7ed498090ce87aee8dee50ac4e94a93df77f7fbd823e6fce85946ea5ce3d4bbd",
+        "924baf29d287cb2ac39e44005fa88c837ac40d5f59dc0a711f6b88d401f7cc71",
     ),
     (
         "catalog_install_bundle",
-        "d86f3281dc86d3694a73b85e1fc0376544b6e7a37eaadefac80a9d688a61736d",
+        "672f44f5b5fcb301411c31a3eb4201f3f3d55722b256cb8542de6ec17def6842",
     ),
     (
         "catalog_mint_iri",

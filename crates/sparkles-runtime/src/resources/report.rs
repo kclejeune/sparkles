@@ -27,6 +27,9 @@ pub struct Obligation {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<String>,
+    /// the pinned SHA-256 digests of the version's files
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sha256: Vec<String>,
     /// for restricted terms, whether an administrator accepted them
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<bool>,
@@ -78,6 +81,11 @@ fn obligation(r: &Resource, v: Option<&Version>) -> Obligation {
         class,
         url: l.page(),
         attribution: r.input.attribution.clone(),
+        sha256: v
+            .into_iter()
+            .flat_map(|v| &v.input.distributions)
+            .filter_map(|d| d.sha256.clone())
+            .collect(),
         accepted: (class == Class::Restricted).then(|| r.accepted()),
     }
 }
@@ -106,12 +114,39 @@ fn walk(
     }
 }
 
+impl LicenseReport {
+    /// Remove from each obligation what needs a catalog grant that the caller of `view`
+    /// does not have. The id, version, licence and digests stay, because the obligation
+    /// applies to everyone who reads the data.
+    pub fn redact(&mut self, view: &super::grants::View) {
+        for o in &mut self.obligations {
+            if !view.sees(&o.resource) {
+                o.title.clone_from(&o.resource);
+                o.url = None;
+                o.attribution = None;
+                o.accepted = None;
+            }
+        }
+    }
+}
+
 /// The licence report of `version` of `id`, the current version when `None`.
 pub fn license_report(
     c: &CatalogFile,
     id: &str,
     version: Option<&str>,
     policy: Policy,
+) -> Result<LicenseReport> {
+    license_report_of(c, id, version, policy, |_| true)
+}
+
+/// [`license_report`] over the graphs of a dataset version that `reads` admits.
+pub fn license_report_of(
+    c: &CatalogFile,
+    id: &str,
+    version: Option<&str>,
+    policy: Policy,
+    reads: impl Fn(&str) -> bool,
 ) -> Result<LicenseReport> {
     let r = find(c, id).ok_or_else(|| super::no_such(id))?;
     let v = match version {
@@ -133,7 +168,8 @@ pub fn license_report(
     }
     let mut all = base.clone();
     let mut graphs = Vec::new();
-    for g in v.map(|v| v.input.graphs.as_slice()).unwrap_or_default() {
+    let recorded = v.map(|v| v.input.graphs.as_slice()).unwrap_or_default();
+    for g in recorded.iter().filter(|g| reads(&g.graph)) {
         let mut mine = base.clone();
         let mut seen = BTreeSet::new();
         for p in &g.sources {
@@ -261,8 +297,13 @@ fn version_suffix(v: &str) -> String {
 
 /// The NOTICE of a report: each licence with its attribution, its page and the graphs
 /// it covers.
-pub fn notice(c: &CatalogFile, rep: &LicenseReport) -> String {
-    let title = find(c, &rep.resource).map_or(rep.resource.as_str(), |r| r.input.title.as_str());
+pub fn notice(rep: &LicenseReport) -> String {
+    // the version's own obligation carries the title that the caller may see
+    let title = rep
+        .obligations
+        .iter()
+        .find(|o| o.resource == rep.resource)
+        .map_or(rep.resource.as_str(), |o| o.title.as_str());
     let mut s = format!(
         "NOTICE for {title} ({}{})\n\n",
         rep.resource,
@@ -287,6 +328,9 @@ pub fn notice(c: &CatalogFile, rep: &LicenseReport) -> String {
         ));
         if let Some(u) = &o.url {
             s.push_str(&format!("  {u}\n"));
+        }
+        for digest in &o.sha256 {
+            s.push_str(&format!("  SHA-256: {digest}\n"));
         }
         if let Some(a) = &o.attribution {
             for line in a.lines() {

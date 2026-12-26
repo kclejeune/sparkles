@@ -22,8 +22,6 @@ pub enum Need {
     Interactive,
     /// that level on the route's `{ds}`
     Dataset(Level),
-    /// A dataset level together with a server permission.
-    DatasetAndServer(Level, ServerPerm),
     Server(ServerPerm),
 }
 
@@ -245,6 +243,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/resources/{id}/header", &["GET"]),
     ("/$/resources/{id}/recipes", &["GET"]),
     ("/$/resources/{id}/install/{ds}", &["POST"]),
+    ("/$/source-grants", &["GET", "PUT"]),
     ("/$/sources", &["GET"]),
     ("/$/sources/plan", &["POST"]),
     ("/$/sources/harvest", &["POST"]),
@@ -659,17 +658,17 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/watches" | "/$/watches/{id}" | "/$/watches/{id}/matches" | "/$/watches/{id}/seen" => {
             Authed
         }
-        // the server's resource catalog (C30); installing a vocabulary's prefixes changes
-        // one dataset's settings
+        // the server's resource catalog (C30): the handlers ask `resources::grants` for
+        // the caller's tier, and a hidden id answers as one that does not exist.
+        // Installing a vocabulary's prefixes also changes one dataset's settings, and a
+        // load or a lock proposal writes one dataset.
         "/$/resources/{id}/install/{ds}" => Dataset(Admin),
-        "/$/sources/{ds}/manifests/{commit}" => DatasetAndServer(Read, ServerPerm::ServerAdmin),
+        "/$/sources/{ds}/manifests/{commit}" => Dataset(Read),
         "/$/sources/{ds}/load"
         | "/$/sources/{ds}/manifests/{commit}/reload"
-        | "/$/resources/{id}/versions/{version}/bundle/{ds}" => {
-            DatasetAndServer(Write, ServerPerm::ServerAdmin)
-        }
-        "/$/resources/{id}/versions/{version}/lock/propose/{ds}" => DatasetAndServer(Write, ServerPerm::ServerAdmin),
-        "/$/resources/{id}/mint/{ds}" => Dataset(Write),
+        | "/$/resources/{id}/versions/{version}/bundle/{ds}"
+        | "/$/resources/{id}/versions/{version}/lock/propose/{ds}"
+        | "/$/resources/{id}/mint/{ds}" => Dataset(Write),
         "/$/resources"
         | "/$/resources/{id}"
         | "/$/resources/{id}/versions"
@@ -683,7 +682,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/resources/{id}/versions/{version}/lock"
         | "/$/sources"
         | "/$/sources/plan"
-        | "/$/sources/harvest" => Server(ServerPerm::ServerAdmin),
+        | "/$/sources/harvest" => Caller,
+        // who sees and changes the catalog
+        "/$/source-grants" => Server(ServerPerm::ServerAdmin),
         // linked-data publishing front end (C32): handlers enforce dataset, graph and
         // triple read permissions
         "/$/ld"
@@ -1237,9 +1238,7 @@ fn origin_gated(method: &Method, need: Need) -> bool {
     !safe(method)
         || matches!(
             need,
-            Need::Dataset(Level::Write | Level::Admin)
-                | Need::DatasetAndServer(_, ServerPerm::ServerAdmin)
-                | Need::Server(ServerPerm::ServerAdmin)
+            Need::Dataset(Level::Write | Level::Admin) | Need::Server(ServerPerm::ServerAdmin)
         )
 }
 
@@ -1756,11 +1755,7 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
         && route != "/$/ready/{ds}"
         && matches!(
             need(route, req.method(), req.uri(), req.headers()),
-            Some(
-                Need::Dataset(_)
-                    | Need::DatasetAndServer(_, _)
-                    | Need::Server(ServerPerm::ServerAdmin)
-            )
+            Some(Need::Dataset(_) | Need::Server(ServerPerm::ServerAdmin))
         )
         && let Some(name) = ds_of(route, req.uri())
         && !(route == "/$/datasets/{ds}"
@@ -2145,7 +2140,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
 
     // 4.–6. decide
     let unauth = |h: &HeaderMap| unauthorized(realm, h, "authentication required", None, basic, "");
-    if let Need::Server(perm) | Need::DatasetAndServer(_, perm) = need
+    if let Need::Server(perm) = need
         && !p.has(perm)
     {
         if p.is_anonymous() {
@@ -2175,7 +2170,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
                 ));
             }
         }
-        Need::Dataset(lvl) | Need::DatasetAndServer(lvl, _) => {
+        Need::Dataset(lvl) => {
             // Replication data routes never admit anonymous callers even when the policy
             // grants anonymous dataset read access (spec F10 §4.8, R13, P1-1).
             if is_replication_data_route(&route) && p.is_anonymous() {

@@ -888,11 +888,105 @@ async fn catalog_tools_follow_the_admin_profile_and_challenge_for_admin_scope() 
         "{admitted}"
     );
 
-    let anonymous = call(&s.app, "GET", "/$/sources/public/manifests/1", &[], "").await;
-    assert_eq!(
-        anonymous.status,
-        StatusCode::UNAUTHORIZED,
-        "{}",
-        anonymous.text()
-    );
+    // the provenance of a dataset follows its read grant
+    let public = call(&s.app, "GET", "/$/sources/public/manifests/1", &[], "").await;
+    assert_eq!(public.json()["code"], "no-source-manifest");
+    let secret = call(&s.app, "GET", "/$/sources/secret/manifests/1", &[], "").await;
+    assert_ne!(secret.status, StatusCode::OK, "{}", secret.text());
+}
+
+/// Every catalog tool answers for a hidden resource as for an unknown one, reads with a
+/// read-only grant and changes nothing with it.
+#[tokio::test]
+async fn catalog_tools_apply_the_catalog_grants() {
+    let (s, _m) = server(
+        Some(vec!["--mcp-profile", "admin", "--mcp-allow-update"]),
+        false,
+    )
+    .await;
+    let alice = b("alice");
+    let bob = b("bob");
+    let put = |uri: &'static str, method: &'static str, body: J| {
+        let (app, alice) = (s.app.clone(), alice.clone());
+        async move {
+            let h = [
+                ("authorization", alice.as_str()),
+                ("content-type", "application/json"),
+            ];
+            let r = call(&app, method, uri, &h, &body.to_string()).await;
+            assert!(r.status.is_success(), "{}", r.text());
+        }
+    };
+    put(
+        "/$/resources",
+        "POST",
+        json!({"id": "hidden-src", "kind": "vocabulary", "title": "H", "license": "CC0-1.0",
+            "versions": [{"version": "1", "distributions": [{
+                "url": "https://origin.example/a.nt", "sha256": "0".repeat(64)}]}]}),
+    )
+    .await;
+    let calls = |id: &str| {
+        let recipe = json!({"format": 1, "kind": "recipe", "inputs": [
+            {"source": {"resource": id, "version": "1"}, "graph": "urn:g"}]});
+        [
+            ("catalog_plan", json!({ "recipe": recipe })),
+            (
+                "catalog_import_lock",
+                json!({"resource": id, "version": "1"}),
+            ),
+            ("catalog_load", json!({"dataset": "wiki", "recipe": recipe})),
+            (
+                "catalog_install_bundle",
+                json!({"dataset": "wiki", "resource": id, "version": "1"}),
+            ),
+            (
+                "catalog_mint_iri",
+                json!({"dataset": "wiki", "resource": id}),
+            ),
+        ]
+    };
+    let hidden = calls("hidden-src");
+    let unknown = calls("absent-src");
+    for ((name, a), (_, u)) in hidden.iter().zip(&unknown) {
+        let answer = |args: &J, id: &'static str| {
+            let params = json!({"name": name, "arguments": args});
+            let call = mcp(&s, Some(&bob), "tools/call", params);
+            async move {
+                let j = call.await.json();
+                // without a grant the reading tools are not there at all
+                assert!(
+                    j.get("error").is_some() || tool_error(&j["result"]) == "no-such-resource",
+                    "{j}"
+                );
+                let shown = json!([j["error"], j["result"]["content"]]);
+                shown.to_string().replace(id, "ID")
+            }
+        };
+        let a = answer(a, "hidden-src").await;
+        assert_eq!(a, answer(u, "absent-src").await, "{name}");
+    }
+    let none = json!({"name": "catalog_sources", "arguments": {}});
+    let none = mcp(&s, Some(&bob), "tools/call", none).await.json();
+    assert!(none.get("error").is_some(), "{none}");
+
+    put(
+        "/$/source-grants",
+        "PUT",
+        json!({"grants": [{"subject": "user:bob", "scope": "*", "tier": "read-only"}]}),
+    )
+    .await;
+    for (name, args) in &hidden {
+        let r = tool(&s, &bob, name, args.clone()).await;
+        match *name {
+            "catalog_plan" | "catalog_import_lock" => {
+                assert!(r.get("isError").is_none_or(|e| e == false), "{name}: {r}");
+            }
+            // the vocabulary is not registered in wiki
+            "catalog_mint_iri" => assert_eq!(tool_error(&r), "no-such-resource", "{r}"),
+            _ => assert_eq!(tool_error(&r), "forbidden", "{name}: {r}"),
+        }
+    }
+    let harvest = json!({"name": "catalog_harvest", "arguments": {"kind": "dcat", "document": ""}});
+    let r = mcp(&s, Some(&bob), "tools/call", harvest).await.json();
+    assert!(r.get("error").is_some(), "{r}");
 }

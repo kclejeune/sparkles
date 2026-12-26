@@ -8,11 +8,13 @@
 //! catalog and writes the file atomically. A file of a format this build does not read,
 //! or one that does not parse, is never rewritten: every operation reports it instead.
 //!
-//! [`license`] classifies licences, [`report`] propagates their obligations and writes
+//! [`grants`] decides what each caller sees and changes. [`Resources::acting`] applies that
+//! decision to every write. [`license`] classifies licences, [`report`] propagates their obligations and writes
 //! the NOTICE, [`rdf`] describes the catalog in DCAT 3, PROV-O, SPDX, VANN and VoID, and
 //! [`http`] serves the routes.
 
 pub mod export;
+pub mod grants;
 pub mod harvest;
 pub mod http;
 pub mod license;
@@ -334,6 +336,8 @@ pub enum Error {
     Limit(String),
     /// the file could not be written
     Io(String),
+    /// the caller's grants show the resource and do not allow the operation
+    Forbidden(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -832,6 +836,7 @@ pub struct Resources {
     /// the catalog in memory without a file; with one, the lock of read-modify-write
     mem: Mutex<CatalogFile>,
     export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
+    pub grants: grants::Store,
 }
 
 impl Resources {
@@ -855,6 +860,7 @@ impl Resources {
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),
             export_cache: Mutex::new(None),
+            grants: grants::Store::open(dir),
         }
     }
 
@@ -990,6 +996,57 @@ impl Resources {
         Ok(out)
     }
 
+    /// The catalog's writes as the caller of `view` may make them.
+    pub fn acting(&self, view: grants::View) -> Acting<'_> {
+        Acting { store: self, view }
+    }
+
+    /// The catalog's writes without a limit, for the server's own work.
+    pub fn admin(&self) -> Acting<'_> {
+        self.acting(grants::View::admin())
+    }
+
+    /// The data directory, which a server in memory does not have.
+    fn data_dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(Path::parent)
+    }
+}
+
+/// The writes of one caller. A resource that is hidden from the caller answers as one
+/// that does not exist, and no message names or counts it.
+pub struct Acting<'a> {
+    store: &'a Resources,
+    view: grants::View,
+}
+
+impl Acting<'_> {
+    /// [`Resources::update`] over the resources that the caller sees. The others are put
+    /// back before the whole catalog is checked.
+    fn update<T>(&self, f: impl FnOnce(&mut CatalogFile) -> Result<T>) -> Result<T> {
+        if self.view.is_admin() {
+            return self.store.update(f);
+        }
+        let mut limited = false;
+        self.store
+            .update(|c| {
+                let (seen, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut c.resources)
+                    .into_iter()
+                    .partition(|r| self.view.sees(&r.id));
+                c.resources = seen;
+                let out = f(c)?;
+                let visible = check(c);
+                c.resources.extend(hidden);
+                check(c).map_err(|e| self.view.veil(e, visible))?;
+                limited = true;
+                Ok(out)
+            })
+            // past `f`, a limit can only be the size of the whole file
+            .map_err(|e| match e {
+                Error::Limit(_) if limited => grants::full(),
+                e => e,
+            })
+    }
+
     /// Add a resource, with any initial versions, which may reference each other in
     /// order.
     pub fn create(
@@ -1004,7 +1061,12 @@ impl Resources {
                 "{id:?} is not a resource id (1 to 64 letters, digits, '.', '_' and '-', starting with a letter or digit)"
             )));
         }
+        self.view.creates(id)?;
         check_input(&input)?;
+        self.view.names_datasets(None, &input)?;
+        for v in &versions {
+            self.view.registers(self.store.data_dir(), v)?;
+        }
         self.update(|c| {
             if find(c, id).is_some() {
                 return Err(Error::Conflict(
@@ -1033,10 +1095,11 @@ impl Resources {
     pub fn replace(
         &self,
         id: &str,
-        input: ResourceInput,
+        mut input: ResourceInput,
         if_match: Option<&str>,
         by: &str,
     ) -> Result<Resource> {
+        self.view.changes(id)?;
         check_input(&input)?;
         self.update(|c| {
             let r = find_mut(c, id)?;
@@ -1047,6 +1110,8 @@ impl Resources {
                     r.input.kind.as_str()
                 )));
             }
+            self.view.keep_unseen(&r.input, &mut input);
+            self.view.names_datasets(Some(&r.input), &input)?;
             let before = r.licences();
             r.input = input;
             if r.licences() != before {
@@ -1059,6 +1124,7 @@ impl Resources {
 
     /// Remove a resource that no other resource references.
     pub fn delete(&self, id: &str, if_match: Option<&str>) -> Result<()> {
+        self.view.changes(id)?;
         self.update(|c| {
             let r = find(c, id).ok_or_else(|| no_such(id))?;
             check_match(r, if_match)?;
@@ -1076,6 +1142,8 @@ impl Resources {
 
     /// Add a version to a resource.
     pub fn add_version(&self, id: &str, v: VersionInput, by: &str) -> Result<Resource> {
+        self.view.changes(id)?;
+        self.view.registers(self.store.data_dir(), &v)?;
         self.update(|c| {
             add_version(c, id, v, by)?;
             Ok(find(c, id).cloned().expect("exists"))
@@ -1084,6 +1152,7 @@ impl Resources {
 
     /// Remove a version that nothing references.
     pub fn delete_version(&self, id: &str, version: &str, by: &str) -> Result<()> {
+        self.view.changes(id)?;
         self.update(|c| {
             let r = find(c, id).ok_or_else(|| no_such(id))?;
             if r.version(version).is_none() {
@@ -1105,6 +1174,7 @@ impl Resources {
 
     /// Record an administrator's acceptance of a resource's restricted terms.
     pub fn accept(&self, id: &str, by: &str) -> Result<Resource> {
+        self.terms(id)?;
         self.update(|c| {
             let r = find_mut(c, id)?;
             if !r.restricted() {
@@ -1126,6 +1196,7 @@ impl Resources {
 
     /// Withdraw the acceptance of a resource's terms.
     pub fn withdraw(&self, id: &str, by: &str) -> Result<Resource> {
+        self.terms(id)?;
         self.update(|c| {
             let r = find_mut(c, id)?;
             if r.acceptance.take().is_some() {
@@ -1133,6 +1204,18 @@ impl Resources {
             }
             Ok(r.clone())
         })
+    }
+
+    /// Restricted terms are accepted for the server, so a catalog grant is not enough.
+    fn terms(&self, id: &str) -> Result<()> {
+        self.view.reads(id)?;
+        if self.view.is_admin() {
+            Ok(())
+        } else {
+            Err(Error::Forbidden(
+                "accepting or withdrawing restricted terms needs server admin".into(),
+            ))
+        }
     }
 }
 
@@ -1197,6 +1280,7 @@ pub fn message(e: &Error) -> String {
         | Error::Conflict(_, m)
         | Error::Precondition(m)
         | Error::Limit(m)
-        | Error::Io(m) => m.clone(),
+        | Error::Io(m)
+        | Error::Forbidden(m) => m.clone(),
     }
 }

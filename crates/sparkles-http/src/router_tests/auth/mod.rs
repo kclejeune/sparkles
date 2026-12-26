@@ -48,6 +48,7 @@ mod read_receipt;
 mod refused;
 mod rename;
 mod sessions;
+mod sources;
 mod startup;
 mod stored_queries;
 mod tasks;

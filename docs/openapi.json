@@ -20396,6 +20396,13 @@
                 "resource": {
                   "type": "string"
                 },
+                "sha256": {
+                  "description": "The pinned SHA-256 digests of the version's files.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "title": {
                   "type": "string"
                 },
@@ -31964,6 +31971,40 @@
             ],
             "type": "object"
           },
+          "access": {
+            "additionalProperties": false,
+            "description": "What the caller may do with the resource.",
+            "properties": {
+              "actions": {
+                "description": "The actions the caller may take now. A read-only server and unaccepted terms remove actions.",
+                "items": {
+                  "enum": [
+                    "edit",
+                    "delete",
+                    "add-version",
+                    "remove-version",
+                    "accept-terms",
+                    "withdraw-terms",
+                    "load"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "tier": {
+                "enum": [
+                  "read-only",
+                  "read-write"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "tier",
+              "actions"
+            ],
+            "type": "object"
+          },
           "attribution": {
             "description": "The attribution text that the NOTICE carries.",
             "type": "string"
@@ -32111,7 +32152,8 @@
           "ownership",
           "versions",
           "created",
-          "modified"
+          "modified",
+          "access"
         ],
         "type": "object"
       },
@@ -32242,6 +32284,28 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
         "properties": {
+          "access": {
+            "additionalProperties": false,
+            "description": "The caller's place in the catalog.",
+            "properties": {
+              "admin": {
+                "description": "Whether the caller administers the catalog.",
+                "type": "boolean"
+              },
+              "create": {
+                "description": "The id scopes in which the caller may create resources. A scope is an id, a prefix followed by `*`, or `*`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "admin",
+              "create"
+            ],
+            "type": "object"
+          },
           "resources": {
             "items": {
               "$ref": "#/components/schemas/Resource"
@@ -32250,7 +32314,8 @@
           }
         },
         "required": [
-          "resources"
+          "resources",
+          "access"
         ],
         "type": "object"
       },
@@ -35026,6 +35091,49 @@
         },
         "type": "object"
       },
+      "SourceGrants": {
+        "additionalProperties": false,
+        "description": "Who sees and changes the resource catalog.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#catalog-grants"
+        },
+        "properties": {
+          "grants": {
+            "description": "At most 10,000 grants. The highest tier among the matching ones applies.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "scope": {
+                  "description": "A resource id, an id prefix followed by `*`, or `*` for every resource.",
+                  "type": "string"
+                },
+                "subject": {
+                  "description": "`user:`, `oidc:`, `proxy:`, `cert:`, `token:`, `role:` or `group:` with a name, or `anonymous`.",
+                  "type": "string"
+                },
+                "tier": {
+                  "enum": [
+                    "read-only",
+                    "read-write"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "subject",
+                "scope",
+                "tier"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object"
+      },
       "SourceHarvestPreview": {
         "additionalProperties": false,
         "properties": {
@@ -35475,6 +35583,143 @@
         "required": [
           "receipt",
           "manifest"
+        ],
+        "type": "object"
+      },
+      "SourceProvenance": {
+        "additionalProperties": false,
+        "description": "A load manifest as the caller may read it.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
+        },
+        "properties": {
+          "by": {
+            "description": "Who loaded it. Absent when the caller has no catalog grant for one of the sources.",
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "format": {
+            "const": 1,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "load-manifest"
+          },
+          "plan": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "byteSize": {
+                      "description": "Absent when the caller has no catalog grant for the source.",
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "graph": {
+                      "type": "string"
+                    },
+                    "rdfFormat": {
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    },
+                    "source": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "resource": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "resource",
+                        "version"
+                      ],
+                      "type": "object"
+                    },
+                    "url": {
+                      "description": "Absent when the caller has no catalog grant for the source.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "graph",
+                    "source",
+                    "rdfFormat",
+                    "sha256"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "format": {
+                "const": 1,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "load-plan"
+              },
+              "prefixes": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "recommendedIndexes": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "format",
+              "files",
+              "prefixes",
+              "recommendedIndexes"
+            ],
+            "type": "object"
+          },
+          "recipe": {
+            "$ref": "#/components/schemas/SourceRecipe"
+          },
+          "reloadedFrom": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "format",
+          "id",
+          "datasetId",
+          "recipe",
+          "plan",
+          "reloadedFrom"
         ],
         "type": "object"
       },
@@ -70441,7 +70686,7 @@
     },
     "/$/resources": {
       "get": {
-        "description": "Every source, vocabulary and dataset resource of the server with its versions, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. Needs server `admin`.",
+        "description": "Every source, vocabulary and dataset resource that the caller's catalog grants show, with its versions and the actions the caller may take, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. A caller without a catalog grant gets `404 no-such-resource`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -70532,6 +70777,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           },
@@ -70539,14 +70787,32 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "List the resource catalog",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       },
       "post": {
-        "description": "Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs server `admin`.",
+        "description": "Adds a resource with any initial versions, which may reference earlier ones in the list. A `mirrored` or `synced` ownership policy is refused, since this build keeps owned resources. Needs a read-write catalog grant for the id. The `403` without one does not tell whether the id is taken. A distribution other than public HTTP or HTTPS needs server `admin`, and naming a dataset needs `write` on it.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -70610,6 +70876,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -70631,12 +70898,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}": {
       "delete": {
-        "description": "Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs server `admin`.",
+        "description": "Removes a resource that no version of another resource references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -70676,6 +70943,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -70697,10 +70965,10 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       },
       "get": {
-        "description": "The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. Needs server `admin`.",
+        "description": "The resource with its `ETag`, or its description in DCAT on `Accept` or `format=`. References to resources and datasets that the caller may not see are left out. Needs a catalog grant for the resource. A hidden resource answers as one that does not exist.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -70812,14 +71080,32 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Get a resource",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       },
       "put": {
-        "description": "Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs server `admin`.",
+        "description": "Replaces the descriptive members. The kind stays, and `versions` is refused, since versions are added and removed on their own routes. A change of the licences withdraws the acceptance of restricted terms. Needs a read-write catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -70888,6 +71174,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -70909,7 +71196,7 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/acceptance": {
@@ -70960,6 +71247,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -70981,7 +71269,7 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       },
       "post": {
         "description": "Records the caller's acceptance of the resource's restricted terms, with the licences it accepts. A resource without restricted terms is `409 not-restricted`. Needs server `admin`.",
@@ -71033,6 +71321,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -71054,12 +71343,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/header": {
       "get": {
-        "description": "Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs server `admin`.",
+        "description": "Reads the `owl:Ontology` or `skos:ConceptScheme` header of each graph that holds the vocabulary, under the caller's grants and the server's query timeout and budgets, and lists where it disagrees with the current version's record. Changes nothing. Needs a catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#vocabulary-resources"
         },
@@ -71099,16 +71388,34 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Read a vocabulary's header",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/install/{ds}": {
       "post": {
-        "description": "Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset.",
+        "description": "Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset and a catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#vocabulary-resources"
         },
@@ -71189,7 +71496,7 @@
     },
     "/$/resources/{id}/license": {
       "get": {
-        "description": "The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs server `admin`.",
+        "description": "The licences that apply to a version, propagated through its imports and its graphs' sources, the class of each graph, whether the data may be redistributed and the verdict of the licence gate under `serve --license-policy`. Needs a catalog grant for the resource. A reader of the dataset that a dataset resource describes gets the obligations of the graphs it may read whole, with the id, version, licence and digests of a hidden source.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-licences"
         },
@@ -71234,11 +71541,29 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Get a version's licence obligations",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/mint/{ds}": {
@@ -71345,7 +71670,7 @@
     },
     "/$/resources/{id}/notice": {
       "get": {
-        "description": "The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.",
+        "description": "The NOTICE of a version as plain text, with each licence, its attribution, its page, the digests of its files and the graphs it covers. Access follows the licence report.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-licences"
         },
@@ -71390,16 +71715,34 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Get a version's NOTICE",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/recipes": {
       "get": {
-        "description": "Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.",
+        "description": "Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#linked-data-publishing"
         },
@@ -71496,16 +71839,34 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Export PURL or w3id redirection recipes",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/versions": {
       "post": {
-        "description": "Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs server `admin`.",
+        "description": "Adds a version, which never changes afterwards. Its imports and graph sources pin versions that exist. Needs a read-write catalog grant for the resource. A distribution other than public HTTP or HTTPS needs server `admin`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -71568,6 +71929,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -71589,12 +71951,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/versions/{version}": {
       "delete": {
-        "description": "Removes a version that nothing references (`409 resource-in-use` otherwise). Needs server `admin`.",
+        "description": "Removes a version that nothing references (`409 resource-in-use` otherwise). Needs a read-write catalog grant for the resource.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#resource-catalog"
         },
@@ -71631,6 +71993,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -71652,12 +72015,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/versions/{version}/bundle/{ds}": {
       "post": {
-        "description": "Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.",
+        "description": "Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -71746,12 +72109,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "write and server-admin"
+        "x-sparkles-permission": "write"
       }
     },
     "/$/resources/{id}/versions/{version}/lock": {
       "get": {
-        "description": "Returns transitive imports in stable order with version record digests. Needs server admin.",
+        "description": "Returns transitive imports in stable order with version record digests. Needs a catalog grant for the resource and its imports (`409 hidden-dependency` otherwise).",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -71797,14 +72160,32 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Export a pinned import lock",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       },
       "post": {
-        "description": "Checks the document version, pins and digests against the current catalog. Needs server admin.",
+        "description": "Checks the document version, pins and digests against the current catalog. Needs a catalog grant for the resource and its imports.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -71862,6 +72243,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -71883,12 +72265,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/resources/{id}/versions/{version}/lock/propose/{ds}": {
       "post": {
-        "description": "Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.",
+        "description": "Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs a catalog grant for the resource and its imports, and Update access to the proposal graph.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -71997,12 +72379,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "write and server-admin"
+        "x-sparkles-permission": "write"
       }
     },
     "/$/resources/{id}/versions/{version}/recipe": {
       "get": {
-        "description": "Builds a recipe from the version's graph sources. Needs server admin.",
+        "description": "Builds a recipe from the version's graph sources. Needs a catalog grant for the resource and its sources (`409 hidden-dependency` otherwise).",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -72038,6 +72420,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           },
@@ -72045,11 +72430,29 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "Get a dataset version's recipe",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/revert/{ds}": {
@@ -75029,9 +75432,136 @@
         "x-sparkles-permission": "admin"
       }
     },
+    "/$/source-grants": {
+      "get": {
+        "description": "Who sees and changes the resource catalog. A caller without a matching grant sees no resource. A file that cannot be read is `503 source-grants-unreadable`, and until it is replaced only server administrators see the catalog. Needs server admin.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#catalog-grants"
+        },
+        "operationId": "getSourceGrants",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceGrants"
+                }
+              }
+            },
+            "description": "The grants.",
+            "headers": {
+              "ETag": {
+                "description": "The grants' entity tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the catalog grants",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "server-admin"
+      },
+      "put": {
+        "description": "Replaces every grant, also when the stored file cannot be read. The change ends loads that were authorized before it. Needs server admin.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#catalog-grants"
+        },
+        "operationId": "replaceSourceGrants",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceGrants"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceGrants"
+                }
+              }
+            },
+            "description": "The grants.",
+            "headers": {
+              "ETag": {
+                "description": "The grants' entity tag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Replace the catalog grants",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
     "/$/sources": {
       "get": {
-        "description": "Lists source resources and their versions. Needs server admin.",
+        "description": "Lists the source resources that the caller's catalog grants show, with their versions and the actions the caller may take. A caller without a catalog grant gets `404 no-such-resource`, which a client reads as a server without a catalog.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75053,6 +75583,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           },
@@ -75060,16 +75593,34 @@
             "$ref": "#/components/responses/Error"
           }
         },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
         "summary": "List catalog sources",
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/sources/harvest": {
       "post": {
-        "description": "Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.",
+        "description": "Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75105,6 +75656,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -75113,6 +75667,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -75134,12 +75689,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/sources/plan": {
       "post": {
-        "description": "Resolves pinned single-graph distributions without downloading. Needs server admin.",
+        "description": "Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75186,6 +75741,7 @@
           }
         },
         "security": [
+          {},
           {
             "basicAuth": []
           },
@@ -75207,12 +75763,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "server-admin"
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/sources/{ds}/load": {
       "post": {
-        "description": "Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.",
+        "description": "Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75306,12 +75862,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "write and server-admin"
+        "x-sparkles-permission": "write"
       }
     },
     "/$/sources/{ds}/manifests/{commit}": {
       "get": {
-        "description": "Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.",
+        "description": "Checks the manifest against its retained commit digest or source checkpoint. Needs full Query access on main. The URL and size of a source also need a catalog grant for it.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75329,7 +75885,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceLoadManifest"
+                  "$ref": "#/components/schemas/SourceProvenance"
                 }
               }
             },
@@ -75358,12 +75914,12 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "read and server-admin"
+        "x-sparkles-permission": "read"
       }
     },
     "/$/sources/{ds}/manifests/{commit}/reload": {
       "post": {
-        "description": "Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.",
+        "description": "Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs a read-write catalog grant for each source, full Query access and Upload access to every target graph.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -75449,7 +76005,7 @@
         "tags": [
           "Catalog"
         ],
-        "x-sparkles-permission": "write and server-admin"
+        "x-sparkles-permission": "write"
       }
     },
     "/$/stats": {
