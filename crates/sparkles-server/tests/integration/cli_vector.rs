@@ -360,6 +360,7 @@ fn embeddings_from_the_command_line() {
             .args(args)
             .env("MOCK_KEY", "sk-cli")
             .env_remove("SPARKLES_SERVER")
+            .env_remove("RUST_LOG")
             .output()
             .unwrap();
         assert_eq!(
@@ -429,7 +430,7 @@ fn embeddings_from_the_command_line() {
     assert_eq!(mock.state().inputs.len(), 4);
     // a provider that fails ends the run with an error and keeps the work
     mock.state().fail = Some(503);
-    run(
+    let err = run(
         &[
             "index",
             "vector",
@@ -443,4 +444,50 @@ fn embeddings_from_the_command_line() {
         ],
         1,
     );
+    assert!(err.contains("503"), "{err}");
+    assert!(!err.contains("the mock is failing"), "{err}");
+    // neither the status nor the default log names a key file that cannot be read
+    mock.state().fail = None;
+    let key = dir.path().join("marker-secret");
+    run(
+        &[
+            "index",
+            "vector",
+            "create",
+            "--loc",
+            &db,
+            "--name",
+            "filed",
+            "--predicate",
+            "urn:emb2",
+            "--dim",
+            "8",
+            "--embed-url",
+            &url,
+            "--embed-model",
+            "mock-model",
+            "--embed-from",
+            "http://www.w3.org/2000/01/rdf-schema#label",
+            "--embed-api-key-file",
+            key.to_str().unwrap(),
+        ],
+        0,
+    );
+    let err = run(
+        &[
+            "index",
+            "vector",
+            "embed",
+            "--loc",
+            &db,
+            "--name",
+            "filed",
+            "--embed-timeout",
+            "2",
+        ],
+        1,
+    );
+    assert!(err.contains("the API key file cannot be read"), "{err}");
+    assert!(!err.contains("marker-secret"), "{err}");
+    assert!(!err.contains("os error"), "{err}");
 }

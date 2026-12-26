@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 /// Why a request produced no vectors. An index keeps the text in its status and a search
 /// answers with it, so it never holds a cause that can name files or repeat a provider's
-/// answer. Whoever builds the error writes such a cause to the log.
+/// answer. Whoever builds the error writes such a cause to the log at `info`, which a
+/// server shows and a command at its default level does not.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallError {
     /// worth retrying: a network error, a timeout, `429` or `5xx` (with the provider's
@@ -43,7 +44,7 @@ pub(crate) fn resolve_key(env: &Environment, key: &ApiKey) -> Result<String, Str
         std::fs::read_to_string(p)
             .map(|s| s.trim().to_string())
             .map_err(|e| {
-                tracing::warn!(target: "sparkles::embed", "cannot read the API key file {}: {e}", p.display());
+                tracing::info!(target: "sparkles::embed", "cannot read the API key file {}: {e}", p.display());
                 format!("{what} cannot be read; the server's log holds the details")
             })
     };
@@ -54,7 +55,7 @@ pub(crate) fn resolve_key(env: &Environment, key: &ApiKey) -> Result<String, Str
         ApiKey::File(p) => read_file(std::path::Path::new(p), "the API key file")?,
         ApiKey::Secret(n) => match env.secrets.get(n) {
             Some(SecretSource::Env(v)) => std::env::var(v).map_err(|_| {
-                tracing::warn!(target: "sparkles::embed", "the environment variable {v} is not set");
+                tracing::info!(target: "sparkles::embed", "the environment variable {v} is not set");
                 format!("the embedding secret {n:?} cannot be read; the server's log holds the details")
             })?,
             Some(SecretSource::File(p)) => read_file(p, &format!("the embedding secret {n:?}"))?,
@@ -169,7 +170,7 @@ fn request(
             CallError::Refused(format!("{}: {m}", cfg.endpoint()))
         }
         f => {
-            tracing::warn!(target: "sparkles::embed", "{}: {f}", cfg.endpoint());
+            tracing::info!(target: "sparkles::embed", "{}: {f}", cfg.endpoint());
             CallError::Transient(
                 format!(
                     "{} gave no usable answer; the server's log holds the details",
@@ -182,10 +183,8 @@ fn request(
     let status = posted.status.as_u16();
     if !(200..300).contains(&status) {
         let m = format!("{} answered {}", cfg.endpoint(), posted.status);
-        // the provider's own words can repeat a text or a part of the key
-        let detail = provider_message(&posted.body);
-        if !detail.is_empty() {
-            tracing::warn!(target: "sparkles::embed", "{m}{detail}");
+        if let Some(code) = provider_code(&posted.body) {
+            tracing::info!(target: "sparkles::embed", "{m}: {code}");
         }
         return Err(match status {
             401 | 403 => CallError::Auth(m),
@@ -207,24 +206,20 @@ fn retry_after(v: &str) -> Option<Duration> {
         .map(|s| Duration::from_secs(s.min(3600)))
 }
 
-/// `: message` from an OpenAI-style error body (`{"error": {"message": …}}` or
-/// `{"error": "…"}`), at most 300 characters.
-fn provider_message(body: &[u8]) -> String {
-    let v: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return String::new(),
+/// The `code` or `type` of an OpenAI-style error body (`{"error": {"code": …}}`), such as
+/// `model_not_found`, for the log. The provider's message can repeat a text or a part of
+/// the key, so it is not read, and only lowercase words joined by `_` count as a code.
+fn provider_code(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let word = |k: &str| {
+        let c = v["error"][k].as_str()?;
+        let plain = c.len() <= 64
+            && c.contains('_')
+            && c.split('_')
+                .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()));
+        plain.then(|| c.to_string())
     };
-    let m = v["error"]["message"]
-        .as_str()
-        .or_else(|| v["error"].as_str())
-        .or_else(|| v["message"].as_str())
-        .or_else(|| v["detail"].as_str())
-        .unwrap_or("");
-    if m.is_empty() {
-        return String::new();
-    }
-    let m: String = m.chars().take(300).collect();
-    format!(": {m}")
+    word("code").or_else(|| word("type"))
 }
 
 /// The vectors of an embeddings response: `data[i].embedding` ordered by `data[i].index`.
@@ -362,10 +357,25 @@ mod tests {
         );
         assert!(parse_response(b"<html>", 1, 2).is_err());
         assert!(parse_response(br#"{"data":[{"embedding":[1e40]}]}"#, 1, 1).unwrap()[0].is_err());
+        let code = |body: &str| provider_code(body.as_bytes());
         assert_eq!(
-            provider_message(br#"{"error":{"message":"bad input"}}"#),
-            ": bad input"
+            code(r#"{"error":{"message":"no sk-secret","code":"model_not_found"}}"#).as_deref(),
+            Some("model_not_found")
         );
+        assert_eq!(
+            code(r#"{"error":{"code":null,"type":"server_error"}}"#).as_deref(),
+            Some("server_error")
+        );
+        // nothing that can hold a key or a text reaches the log
+        for body in [
+            r#"{"error":{"message":"bad key sk-secret"}}"#,
+            r#"{"error":"bad key sk-secret"}"#,
+            r#"{"error":{"code":"sk-secret","type":"bad key sk_secret"}}"#,
+            r#"{"error":{"code":"sk_Secret","type":"sk_1a2b"}}"#,
+            "sk-secret",
+        ] {
+            assert_eq!(code(body), None, "{body}");
+        }
         assert_eq!(retry_after("7"), Some(Duration::from_secs(7)));
         assert_eq!(retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
     }
