@@ -1013,3 +1013,73 @@ async fn identity_only_repository_is_listed_read_only_and_refused_as_a_policy_de
     let (status, created) = call(&s.app, "POST", uri, policy("after")).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_only_server_backs_up_and_answers_403_to_every_read() {
+    use sparkles::backup::config::RecipientInput;
+    use sparkles_backup::crypto::{RecipientSuite, generate_identity};
+    let s = Fixture::new();
+    let made = generate_identity(RecipientSuite::MlKem1024).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = s.root.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let mut writer = s.settings();
+    writer.write_only = true;
+    writer.recipients = vec![RecipientInput {
+        label: "offline".into(),
+        path: write("recipient", made.recipient.as_bytes()),
+    }];
+    s.reload(Some(writer.clone()));
+    start(&s.st, &Handle::current());
+    let created = s
+        .run(
+            "/$/backups/ds",
+            json!({"repository":"enc", "name":"sealed"}),
+        )
+        .await;
+    assert_eq!(created.state, "done", "{:?}", created.message);
+    let gc = s.run("/$/repositories/enc/gc", json!({})).await;
+    assert_eq!(gc.state, "done", "{:?}", gc.message);
+    let verify = s
+        .run("/$/repositories/enc/verify", json!({"level":"exists"}))
+        .await;
+    assert_eq!(verify.state, "done", "{:?}", verify.message);
+    for (uri, body) in [
+        ("/$/backups/ds/enc/sealed/restore", json!({"target":"copy"})),
+        ("/$/backups/ds/enc/sealed/verify", json!({"level":"data"})),
+        (
+            "/$/backups/ds/enc/sealed/verify",
+            json!({"level":"restore"}),
+        ),
+        ("/$/repositories/enc/verify", json!({"level":"data"})),
+    ] {
+        let (status, answer) = call(&s.app, "POST", uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
+        assert!(
+            answer.to_string().contains("read-capability-required"),
+            "{answer}"
+        );
+    }
+    assert!(s.st.get("copy").is_none());
+
+    // The operator adds the identity, and the same requests work.
+    writer.keys.push(KeyInput {
+        label: "reader".into(),
+        key: KeySource::IdentityFile {
+            path: write("identity", &made.identity),
+        },
+    });
+    s.reload(Some(writer));
+    let verify = s
+        .run("/$/backups/ds/enc/sealed/verify", json!({"level":"data"}))
+        .await;
+    assert_eq!(verify.detail.unwrap()["status"], "ok");
+    let restore = s
+        .run("/$/backups/ds/enc/sealed/restore", json!({"target":"copy"}))
+        .await;
+    assert_eq!(restore.state, "done", "{:?}", restore.message);
+    assert_eq!(s.st.get("copy").unwrap().store.snapshot().len(), 1);
+}

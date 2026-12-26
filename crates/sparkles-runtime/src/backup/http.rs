@@ -768,7 +768,10 @@ async fn verify_repository(State(st): St, Path(name): Path<String>, body: Bytes)
         )
         .into());
     }
-    b.open_repo(&name).await?;
+    let opened = b.open_repo(&name).await?;
+    if req.level != VerifyLevel::Exists {
+        opened.check_read_capability().await?;
+    }
     let admission = b.admit()?;
     let id = st.next_task_id();
     let claim = b.claim(
@@ -1249,6 +1252,7 @@ async fn enqueue_restore(
 ) -> Res {
     let b = backups(&st)?;
     let name = m.name.clone();
+    b.open_repo(&repo).await?.check_read_capability().await?;
     if m.is_run() {
         return Err(BackupError::new(
             Code::InvalidRequest,
@@ -1468,6 +1472,9 @@ async fn verify_backup(
     let req: VerifyRequest = parse(&body)?;
     let (_, m) = find_backup(&st, &b, &p, &ds, &repo, &name).await?;
     let scope = manifest_scope(&st, &ds, &m);
+    if req.level != VerifyLevel::Exists {
+        b.open_repo(&repo).await?.check_read_capability().await?;
+    }
     let admission = b.admit()?;
     let id = st.next_task_id();
     let claim = b.claim(

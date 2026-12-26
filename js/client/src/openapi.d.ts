@@ -506,7 +506,7 @@ export interface paths {
         put?: never;
         /**
          * Restore a backup
-         * @description Needs `admin` on the target too. Whole runs require an offline restore.
+         * @description Needs `admin` on the target too. Whole runs require an offline restore. A write-only repository without a configured recovery identity answers `403 read-capability-required`.
          */
         post: operations["restoreBackup"];
         delete?: never;

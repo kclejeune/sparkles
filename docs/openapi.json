@@ -44382,7 +44382,7 @@
     },
     "/$/backups/{ds}/{repo}/{backup}/restore": {
       "post": {
-        "description": "Needs `admin` on the target too. Whole runs require an offline restore.",
+        "description": "Needs `admin` on the target too. Whole runs require an offline restore. A write-only repository without a configured recovery identity answers `403 read-capability-required`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#restore"
         },

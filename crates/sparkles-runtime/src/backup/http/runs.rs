@@ -154,6 +154,7 @@ pub(super) async fn copy(State(st): St, Path(repo): Path<String>, body: Bytes) -
     if src.id() == dst.id() {
         return Err(invalid("source and destination must differ"));
     }
+    src.check_read_capability().await?;
     let admission = b.admit()?;
     let id = st.next_task_id();
     let claims = [&repo, &req.destination]

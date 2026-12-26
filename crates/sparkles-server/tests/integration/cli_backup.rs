@@ -544,6 +544,149 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     expect(h, &[&create[..], &with_key].concat(), 0);
 }
 
+#[test]
+#[cfg(all(
+    feature = "backup-encryption",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let key = h.join("writer-key");
+    private_key(&key, &[64; 32]);
+    let generate = |name: &str| {
+        let (identity, recipient) = (
+            h.join(format!("{name}.identity")),
+            h.join(format!("{name}.recipient")),
+        );
+        let args = [
+            "repo",
+            "key",
+            "generate",
+            "--identity-file",
+            s(&identity),
+            "--recipient-file",
+            s(&recipient),
+            "--json",
+        ];
+        let made = json_of(&expect(h, &args, 0));
+        (
+            identity,
+            recipient,
+            made["kekId"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (identity, recipient, kek_id) = generate("first");
+    let repo = h.join("encrypted");
+    let add = [
+        "repo",
+        "add",
+        "enc",
+        "--path",
+        s(&repo),
+        "--encrypt",
+        "--write-only",
+        "--key-file",
+        s(&key),
+        "--key-policy",
+        "cnsa-2.0",
+    ];
+    // Without a recipient nobody could read the backups.
+    expect(h, &add, 2);
+    let add = [&add[..], &["--recipient-file", s(&recipient)]].concat();
+    let refused = expect(h, &add, 1);
+    assert!(stderr(&refused).contains("--single-key-ok"));
+    assert!(!repo.exists());
+    expect(h, &[&add[..], &["--single-key-ok"]].concat(), 0);
+    let db = database(h);
+    let create = |name: &str| {
+        let args = [
+            "backup", "create", "--loc", &db, "--repo", "enc", "--name", name,
+        ];
+        expect(h, &args, 0);
+    };
+    create("b1");
+    expect(h, &["repo", "verify", "enc"], 0);
+    let restored = h.join("restored");
+    let restore = [
+        "backup",
+        "restore",
+        "--repo",
+        "enc",
+        "b1",
+        "--to",
+        s(&restored),
+    ];
+    let verify = ["repo", "verify", "enc", "--level", "data"];
+    for args in [&restore[..], &verify[..]] {
+        let refused = expect(h, args, 1);
+        let message = stderr(&refused);
+        assert!(message.contains("recovery identity"), "{message}");
+    }
+    assert!(!restored.exists());
+    let with_identity = ["--repository-identity-file", s(&identity)];
+    expect(h, &[&verify[..], &with_identity].concat(), 0);
+    expect(h, &[&restore[..], &with_identity].concat(), 0);
+    assert_eq!(count(h, &restored), 2);
+
+    // The recipients change with the epoch, to the ones in the config file.
+    let (second, other, other_id) = generate("second");
+    let list = ["repo", "key", "list", "--repo", "enc", "--json"];
+    let listed = |epoch: u64| {
+        let slots = json_of(&expect(h, &list, 0));
+        let slots = slots["slots"].as_array().unwrap().clone();
+        slots
+            .into_iter()
+            .filter(|slot| slot["epoch"] == epoch && slot["source"] == "recipient")
+            .map(|slot| slot["kekId"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(1), [kek_id]);
+    let refused = expect(
+        h,
+        &[
+            "repo",
+            "key",
+            "add",
+            "--repo",
+            "enc",
+            "--recipient-file",
+            s(&other),
+            "--key-label",
+            "second",
+        ],
+        1,
+    );
+    assert!(stderr(&refused).contains("rotated"));
+    let config = h.join("config/sparkles/backup.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("write_only = true"));
+    std::fs::write(&config, text.replace(s(&recipient), s(&other))).unwrap();
+    expect(h, &["repo", "key", "rotate-master", "--repo", "enc"], 0);
+    assert_eq!(listed(2), [other_id]);
+    create("b2");
+    let to = |name: &str| h.join(format!("restored-{name}"));
+    let restore = |name: &str, extra: &[&str], code: i32| {
+        let target = to(name);
+        let args = [
+            "backup",
+            "restore",
+            "--repo",
+            "enc",
+            name,
+            "--to",
+            s(&target),
+        ];
+        expect(h, &[&args[..], extra].concat(), code);
+        assert_eq!(target.exists(), code == 0);
+    };
+    restore("b2", &["--repository-identity-file", s(&second)], 0);
+    // An earlier identity needs the writer key beside it, which opens the repository.
+    restore("b1", &with_identity, 1);
+    let both = [&with_identity[..], &["--repository-key-file", s(&key)]].concat();
+    restore("b1", &both, 0);
+}
+
 /// The binary with its home, config and cache directories inside `home`.
 #[test]
 #[cfg(all(

@@ -571,6 +571,7 @@ pub async fn resolve_inputs(
     }
     let mut out = EncryptionOptions {
         single_key_ok: settings.single_key_ok,
+        write_only: settings.write_only,
         policy: match settings.policy {
             EncryptionPolicy::Standard => KeyPolicy::Standard,
             EncryptionPolicy::PostQuantum => KeyPolicy::PostQuantum,
@@ -794,18 +795,20 @@ mod tests {
         private(&key, &[8; 32]);
         private(&identity, &made.identity);
         std::fs::write(&recipient, &made.recipient).unwrap();
-        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let path_text = |path: &Path| path.to_str().unwrap().to_owned();
         let mode = |path: &Path, mode| {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(&recipient, 0o644);
         let (context, ctl) = (KeyContext::default(), Ctl::default());
-        let mut writer = settings(KeySource::File { path: text(&key) });
+        let mut writer = settings(KeySource::File {
+            path: path_text(&key),
+        });
         writer.policy = EncryptionPolicy::PostQuantum;
         writer.recipients.push(RecipientInput {
             label: "offline".into(),
-            path: text(&recipient),
+            path: path_text(&recipient),
         });
         let options = resolve(&writer, &context, &ctl).await.unwrap();
         assert_eq!(options.recipients[0].kek_id(), made.kek_id);
@@ -816,13 +819,32 @@ mod tests {
         assert!(options.check(true).is_err());
 
         let reader = settings(KeySource::IdentityFile {
-            path: text(&identity),
+            path: path_text(&identity),
         });
         let options = resolve(&reader, &context, &ctl).await.unwrap();
         assert!(options.recovery_only());
         assert_eq!(options.identities[0].kek_id(), made.kek_id);
         let source = &reader.keys[0].key;
         assert!(read_key(source, "test", &context, &ctl).await.is_err());
+
+        // An identity beside a key is for write-only repositories, which the engine
+        // checks when it opens one.
+        let mut both = writer.clone();
+        both.policy = EncryptionPolicy::Standard;
+        both.write_only = true;
+        both.keys.push(KeyInput {
+            label: "restore".into(),
+            key: source.clone(),
+        });
+        let options = resolve(&both, &context, &ctl).await.unwrap();
+        assert!(options.write_only && !options.recovery_only());
+        options.check(true).unwrap();
+        let text = toml::to_string(&both).unwrap();
+        assert!(text.contains("write_only = true"), "{text}");
+        assert_eq!(toml::from_str::<RepositoryEncryption>(&text).unwrap(), both);
+        assert!(!toml::to_string(&writer).unwrap().contains("write_only"));
+        both.keys.remove(0);
+        assert!(both.recovery_only() && both.validate().is_err());
 
         // A public key alone serves a key addition only.
         let mut alone = writer.clone();
@@ -838,7 +860,7 @@ mod tests {
         assert!(resolve(&reader, &context, &ctl).await.is_err());
         // An identity in place of a recipient is refused without showing it.
         mode(&identity, 0o600);
-        writer.recipients[0].path = text(&identity);
+        writer.recipients[0].path = path_text(&identity);
         let error = resolve(&writer, &context, &ctl).await.unwrap_err();
         let secret = std::str::from_utf8(&made.identity).unwrap();
         let secret = secret.trim_end().rsplit(' ').next().unwrap();

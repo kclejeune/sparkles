@@ -893,7 +893,7 @@ pub(super) fn backups(p: &mut Paths) {
             .errors(&[409]);
 
         POST "/$/backups/{ds}/{repo}/{backup}/restore" => "restoreBackup", "Restore a backup"
-            .doc("Needs `admin` on the target too. Whole runs require an offline restore.")
+            .doc("Needs `admin` on the target too. Whole runs require an offline restore. A write-only repository without a configured recovery identity answers `403 read-capability-required`.")
             .param("branch")
             .see("restore")
             .json_req("RestoreRequest")

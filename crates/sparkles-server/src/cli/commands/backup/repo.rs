@@ -64,8 +64,8 @@ pub struct ConfigArg {
     /// Exact bytes including a final newline.
     #[arg(long, global = true)]
     pub repository_passphrase_file: Vec<PathBuf>,
-    /// The identity file of a recovery recipient. It opens the repository read-only and
-    /// cannot be combined with other key sources.
+    /// The identity file of a recovery recipient. Alone it opens the repository read-only.
+    /// Beside another key source it reads the backups of a write-only repository.
     #[arg(long, global = true)]
     pub repository_identity_file: Vec<PathBuf>,
     /// JSON argv array, executed directly without a shell; references only.
@@ -190,6 +190,7 @@ impl NewKeyArgs {
                 Some("cnsa-2.0") => EncryptionPolicy::Cnsa2,
                 _ => EncryptionPolicy::Standard,
             },
+            write_only: false,
             single_key_ok: self.single_key_ok,
         };
         settings.validate_inputs()?;
@@ -214,9 +215,9 @@ impl ConfigArg {
     }
 
     /// The key references to open a repository with: the overrides given here, or else
-    /// `configured`. Overrides replace the configured keys. The configured policy still
-    /// applies, and so do the configured recipients unless the override is an identity,
-    /// which opens the repository read-only.
+    /// `configured`. Overrides replace the configured keys. The configured policy and
+    /// write-only setting still apply, and so do the configured recipients unless the
+    /// override is an identity alone, which opens the repository read-only.
     fn encryption(
         &self,
         configured: Option<RepositoryEncryption>,
@@ -226,6 +227,7 @@ impl ConfigArg {
         };
         if let Some(configured) = configured {
             overrides.policy = configured.policy;
+            overrides.write_only = configured.write_only;
             if !overrides.recovery_only() {
                 overrides.recipients = configured.recipients;
             }
@@ -310,6 +312,10 @@ pub enum RepoCmd {
         /// Initialize a client-encrypted repository (feature backup-encryption).
         #[arg(long)]
         encrypt: bool,
+        /// Let this host write backups that only the holders of the recipients' identity
+        /// files can read. Requires --recipient-file.
+        #[arg(long, requires_all = ["encrypt", "recipient_file"])]
+        write_only: bool,
         #[command(flatten)]
         keys: NewKeyArgs,
         #[command(flatten)]
@@ -1284,12 +1290,14 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             retention_days,
             legal_hold,
             encrypt,
+            write_only,
             keys,
             config,
             out,
         } => {
-            let encryption = keys.references()?;
-            if let Some(settings) = &encryption {
+            let mut encryption = keys.references()?;
+            if let Some(settings) = &mut encryption {
+                settings.write_only = write_only;
                 settings.validate()?;
             }
             if encrypt != encryption.is_some() {
@@ -1302,6 +1310,15 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             {
                 bail!(
                     "initializing with one key requires --single-key-ok or an independent second key source"
+                );
+            }
+            if !no_init
+                && encryption
+                    .as_ref()
+                    .is_some_and(|s| s.write_only && s.recipients.len() == 1 && !s.single_key_ok)
+            {
+                bail!(
+                    "a write-only repository with one recipient requires --single-key-ok or a second --recipient-file, since only the recipients can read its backups"
                 );
             }
             #[cfg(not(feature = "backup-encryption"))]

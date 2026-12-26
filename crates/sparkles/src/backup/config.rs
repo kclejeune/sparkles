@@ -139,12 +139,17 @@ pub struct RepoToml {
 #[serde(deny_unknown_fields)]
 pub struct RepositoryEncryption {
     pub keys: Vec<KeyInput>,
-    /// Public keys that initialization and master-key rotation also wrap to.
+    /// Public keys that initialization and master-key rotation also wrap to. In a
+    /// write-only repository only their identities read the content of backups.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<RecipientInput>,
     /// The algorithms accepted for the repository and its key slots.
     #[serde(default, skip_serializing_if = "EncryptionPolicy::is_standard")]
     pub policy: EncryptionPolicy,
+    /// Initialize a repository whose backups this host can write and not read. Opening a
+    /// repository that is not write-only fails.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub single_key_ok: bool,
 }
@@ -201,7 +206,8 @@ pub enum KeySource {
     PassphraseFile {
         path: String,
     },
-    /// The private key of a recovery recipient, which opens a repository read-only.
+    /// The private key of a recovery recipient. Alone it opens a repository read-only.
+    /// Beside another key it reads the backups of a write-only repository.
     IdentityFile {
         path: String,
     },
@@ -216,12 +222,14 @@ fn command_timeout() -> u64 {
 }
 
 impl RepositoryEncryption {
-    /// Whether these references open a repository through recovery identities, which is
-    /// read-only.
+    /// Whether these references open a repository through recovery identities alone, which
+    /// is read-only.
     pub fn recovery_only(&self) -> bool {
-        self.keys
-            .iter()
-            .any(|input| matches!(input.key, KeySource::IdentityFile { .. }))
+        !self.keys.is_empty()
+            && self
+                .keys
+                .iter()
+                .all(|input| matches!(input.key, KeySource::IdentityFile { .. }))
     }
     /// Check that the references can open a repository.
     pub fn validate(&self) -> Result<()> {
@@ -229,14 +237,9 @@ impl RepositoryEncryption {
         if self.keys.is_empty() {
             bail!("a recipient opens nothing; encryption also requires a key reference");
         }
-        if self.recovery_only()
-            && (!self.recipients.is_empty()
-                || !self
-                    .keys
-                    .iter()
-                    .all(|input| matches!(input.key, KeySource::IdentityFile { .. })))
-        {
-            bail!("an identity file cannot be combined with other keys or recipients");
+        // Whether another key may stand beside an identity depends on the repository.
+        if self.recovery_only() && !self.recipients.is_empty() {
+            bail!("an identity file alone cannot be combined with recipients");
         }
         if self.policy == EncryptionPolicy::Cnsa2
             && self
