@@ -241,6 +241,7 @@ impl Context<'_> {
         if self.size == 0 {
             return Ok(());
         }
+        self.progress.resumed(0);
         self.rewind(dest, 0, Sha256::new())
     }
 

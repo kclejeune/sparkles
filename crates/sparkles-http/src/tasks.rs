@@ -205,6 +205,9 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
     if t.kind == algo::view::TASK && algo::view::follows(st, &t.id, &t.dataset, p) {
         return true;
     }
+    if let Some(follows) = sparkles_runtime::resources::task::follows(st, p, t) {
+        return follows;
+    }
     if t.dataset.is_empty() {
         return p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin);
     }
@@ -281,7 +284,8 @@ pub(super) async fn get_task(
 /// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset, or on its
 /// branch for one that works on a single branch (`server-admin`
 /// for a server-scoped task or one whose branch was replaced or renamed), or for a background view-only algorithm run or a stored
-/// mapping run, to be the caller that started it. `202` with the task when it accepted,
+/// mapping run, to be the caller that started it. The caller that started a source load,
+/// check, fetch or mirror may also cancel it. `202` with the task when it accepted,
 /// `409 not-cancellable` when it does not accept cancellation or has finished.
 pub(super) async fn cancel_task(
     State(st): St,
@@ -306,7 +310,9 @@ pub(super) async fn cancel_task(
     // of the source branch, so being visible does not say that the names of the branches
     // still stand for the branches the task started on.
     let server_only = t.dataset.is_empty() || !branches_current(&st, &t);
-    let allowed = if server_only {
+    let allowed = if let Some(follows) = sparkles_runtime::resources::task::follows(&st, &p, &t) {
+        follows
+    } else if server_only {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
     } else if matches!(
         t.kind.as_str(),

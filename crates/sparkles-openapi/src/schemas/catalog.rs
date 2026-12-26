@@ -272,6 +272,33 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         } => "The saved prefixes of transfers.",
         *"partialsLimitBytes": int(),
     }};
+    put_obj! { put, "SourceTask", "A source operation that runs as a task.", "source-tasks" => {
+        *"id": string(),
+        *"kind": string_enum(&["source-load"]),
+        *"dataset": string() => "Empty for an operation without a target dataset.",
+        *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
+        *"startedAt": date_time(),
+        "finishedAt": date_time(),
+        "message": string(),
+        "progress": num() => "The fraction done, from 0 to 1.",
+        "phase": string_enum(&["connecting", "transferring", "verifying", "installing", "publishing"]) => "What a running task does now.",
+        *"cancellable": boolean(),
+        "detail": obj_schema! {
+            *"progress": closed_schema! {
+                *"phase": string(),
+                *"resource": string(),
+                *"version": string(),
+                *"source": int() => "The position of the file among `sources`, from 1.",
+                *"sources": int(),
+                *"receivedBytes": int() => "The verified prefix and the bytes received since.",
+                *"totalBytes": or_null(int()) => "Null while the size is unknown.",
+                *"resumedFrom": or_null(int()) => "The length of the saved prefix that the transfer continues.",
+                *"reused": boolean() => "Whether the source store already held the file.",
+            },
+            "result": open_schema! {} => "The body that the request without `async` answers.",
+            "error": open_schema! {} => "The error body of a failed operation, with its HTTP `status`.",
+        },
+    }};
     put_closed! { put, "SourceLoadPlan" => {
         *"kind": const_val("load-plan"),
         *"format": fmt1(),

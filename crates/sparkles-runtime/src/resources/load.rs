@@ -2,6 +2,7 @@
 
 use super::grants::View;
 use super::recipe::{self, Document, DocumentKind, Format, Plan, Recipe};
+use super::task::{Phase, Progress};
 use super::{CatalogFile, Pin};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiResult, BodyBudget, err_code};
@@ -232,7 +233,7 @@ fn missing(seq: u64) -> crate::http::ApiError {
     )
 }
 
-fn unreadable(detail: impl std::fmt::Display) -> crate::http::ApiError {
+pub(super) fn unreadable(detail: impl std::fmt::Display) -> crate::http::ApiError {
     err_code(
         StatusCode::SERVICE_UNAVAILABLE,
         "source-manifest-unreadable",
@@ -666,6 +667,7 @@ struct Context<'a> {
     expected: Option<u64>,
     size: u64,
     digest: Sha256,
+    progress: Progress,
 }
 
 impl Context<'_> {
@@ -690,7 +692,9 @@ impl Context<'_> {
             dest,
             &mut self.digest,
             self.opts,
-        )
+        )?;
+        self.progress.received(self.size, self.expected);
+        Ok(())
     }
 
     /// Rehash saved prefixes without charging disk for a second copy.
@@ -786,6 +790,7 @@ impl Spool<'_> {
         let resources = &self.st.resources;
         let config = &self.st.source_store;
         let install = |raw: &Path, context: &mut Context<'_>| {
+            context.progress.phase(Phase::Installing);
             cache.install(
                 &resources.transfers,
                 wanted.digest,
@@ -828,7 +833,10 @@ impl Spool<'_> {
                 }
                 let result = self
                     .download(remote, wanted, &mut partial, context)
-                    .and_then(|()| context.verify(wanted.digest).map_err(|e| (e, true)));
+                    .and_then(|()| {
+                        context.progress.phase(Phase::Verifying);
+                        context.verify(wanted.digest).map_err(|e| (e, true))
+                    });
                 if let Err((e, wrong)) = result {
                     if wrong || partial.file.metadata().is_ok_and(|m| m.len() == 0) {
                         partial.discard()?;
@@ -854,6 +862,7 @@ impl Spool<'_> {
         else {
             return Ok(None);
         };
+        context.progress.reused();
         let mut dest = File::create_new(path).map_err(fetch_error)?;
         context.copy(&mut reader, Some(&mut dest))?;
         context.verify(wanted.digest)?;
@@ -898,6 +907,7 @@ fn spool(
     dir: &Path,
     restricted: &BTreeSet<Pin>,
     opts: &WriteOptions,
+    progress: &Progress,
 ) -> ApiResult<Vec<Source>> {
     let policy = OutboundPolicy {
         timeout: DOWNLOAD_TIME,
@@ -930,8 +940,9 @@ fn spool(
     // Bytes staged under a digest serve another URL only on the terms of the store. An
     // empty URL stands for all of them.
     let mut staged: BTreeMap<(String, String), (u64, PathBuf)> = BTreeMap::new();
-    for file in &plan.files {
+    for (i, file) in plan.files.iter().enumerate() {
         opts.check()?;
+        progress.source(&file.source, i + 1, plan.files.len(), file.byte_size);
         let location = Location::parse(&file.url)?;
         location.authorize(&st.source_store)?;
         location.outside(
@@ -969,6 +980,7 @@ fn spool(
                 expected: file.byte_size,
                 size: 0,
                 digest: Sha256::new(),
+                progress: progress.clone(),
             };
             context.check_size(file.byte_size.unwrap_or(0))?;
             let grant = cache::Grant {
@@ -1016,6 +1028,47 @@ pub struct Loaded {
     manifest: Manifest,
 }
 
+/// The plan that `p` may load into `ds` now, and its pins with restricted terms.
+fn admitted(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    recipe: &Recipe,
+    previous: Option<&Plan>,
+    opts: &WriteOptions,
+) -> ApiResult<(Plan, BTreeSet<Pin>)> {
+    if ds.branch.is_some() {
+        return Err(super::invalid("catalog loads use the main branch").into());
+    }
+    let view = st.resources.grants.view(p);
+    let catalog = read_catalog(st, opts)?;
+    let plan = planned(&view, &catalog, recipe, opts)?;
+    opts.check()?;
+    allow_graphs(p, ds, &plan, true)?;
+    if previous.is_some_and(|old| old != &plan) {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "source-plan-changed",
+            "the catalog no longer resolves to the same pinned files",
+        ));
+    }
+    let restricted = check_terms(&view, &catalog, &plan, opts)?;
+    Ok((plan, restricted))
+}
+
+/// Refuse a load that `p` may not start, before a task is listed. Returns the resources
+/// that the load reads.
+pub(super) fn admit(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    recipe: &Recipe,
+    previous: Option<&Plan>,
+) -> ApiResult<BTreeSet<String>> {
+    let (plan, _) = admitted(st, ds, p, recipe, previous, &WriteOptions::default())?;
+    Ok(plan.files.into_iter().map(|f| f.source.resource).collect())
+}
+
 /// Download and verify the plan, recheck catalog terms, and replace the graphs once.
 pub fn execute(
     st: &Arc<AppState>,
@@ -1023,11 +1076,21 @@ pub fn execute(
     p: &Principal,
     recipe: Recipe,
     previous: Option<(u64, Plan)>,
-    mut opts: WriteOptions,
+    opts: WriteOptions,
 ) -> ApiResult<Loaded> {
-    if ds.branch.is_some() {
-        return Err(super::invalid("catalog loads use the main branch").into());
-    }
+    execute_with(st, ds, p, recipe, previous, opts, &Progress::default())
+}
+
+/// [`execute`] with its progress and cancellation in a task.
+pub(super) fn execute_with(
+    st: &Arc<AppState>,
+    ds: &Dataset,
+    p: &Principal,
+    recipe: Recipe,
+    previous: Option<(u64, Plan)>,
+    mut opts: WriteOptions,
+    progress: &Progress,
+) -> ApiResult<Loaded> {
     let stop = sparkles::task::Cancellation::from_flags([st.resources.stop.clone()]);
     opts.cancellation = Some(
         opts.cancellation
@@ -1035,20 +1098,8 @@ pub fn execute(
             .map_or_else(|| stop.clone(), |c| c.combine(&stop)),
     );
     opts.check()?;
-    let view = st.resources.grants.view(p);
-    let catalog = read_catalog(st, &opts)?;
-    let plan = planned(&view, &catalog, &recipe, &opts)?;
-    opts.check()?;
-    allow_graphs(p, ds, &plan, true)?;
-    if previous.as_ref().is_some_and(|(_, old)| old != &plan) {
-        return Err(err_code(
-            StatusCode::CONFLICT,
-            "source-plan-changed",
-            "the catalog no longer resolves to the same pinned files",
-        ));
-    }
-    let restricted = check_terms(&view, &catalog, &plan, &opts)?;
-    drop(catalog);
+    let old = previous.as_ref().map(|(_, plan)| plan);
+    let (plan, restricted) = admitted(st, ds, p, &recipe, old, &opts)?;
 
     let data_dir = if st.data_dir.as_os_str().is_empty() {
         ds.store
@@ -1065,7 +1116,15 @@ pub fn execute(
     if let Some(root) = ds.store.root() {
         prepare_manifests(root).map_err(sparkles::Error::from)?;
     }
-    let sources = spool(st, &plan, data_dir, dir.path(), &restricted, &opts)?;
+    let sources = spool(
+        st,
+        &plan,
+        data_dir,
+        dir.path(),
+        &restricted,
+        &opts,
+        progress,
+    )?;
     let graphs = sources
         .iter()
         .map(|s| s.graph.clone())
@@ -1115,6 +1174,7 @@ pub fn execute(
     opts.graphs = None;
     let authority = st.clone();
     let principal = p.clone();
+    let publication = progress.clone();
     let pins: BTreeSet<String> = manifest
         .plan
         .files
@@ -1124,7 +1184,7 @@ pub fn execute(
     opts.before_publish = Some(sparkles::guard::PublishHook::new(move || {
         let view = authority.resources.grants.view(&principal);
         if authority.access_current(&principal) && pins.iter().all(|id| view.writes(id)) {
-            Ok(())
+            publication.begin_publication()
         } else {
             Err(sparkles::Error::NotPermitted(
                 "the caller's authorization changed during the load".into(),
@@ -1197,6 +1257,7 @@ pub fn execute(
             }
         }
     }
+    progress.phase(Phase::Publishing);
     let receipt = ds
         .store
         .replace_with_intent(

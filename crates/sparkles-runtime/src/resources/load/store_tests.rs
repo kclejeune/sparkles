@@ -27,6 +27,7 @@ fn context<'a>(
         expected: None,
         size: 0,
         digest: Sha256::new(),
+        progress: Progress::default(),
     }
 }
 

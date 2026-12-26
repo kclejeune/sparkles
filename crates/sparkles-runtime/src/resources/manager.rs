@@ -1,8 +1,9 @@
 //! Source manager routes. Shared operations live in recipe, load, harvest and mint.
 
 use super::grants::{Grants, View};
-use super::{Kind, Pin, load, mint, recipe};
+use super::{Kind, Pin, load, mint, recipe, task};
 use crate::auth::{Endpoint, Level, Principal};
+use crate::http::params::WriteDeadline;
 use crate::http::{ApiResult, Params, blocking, err_code};
 use crate::state::{AppState, Dataset};
 use axum::body::Bytes;
@@ -277,6 +278,22 @@ async fn check_lock(
 
 type Cancel = crate::obs::CancelOnDrop;
 
+/// The options of a write request, whose clock has not started.
+fn deadline(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> ApiResult<(WriteDeadline, Cancel)> {
+    super::http::writable(st)?;
+    let params = Params::from_query(uri);
+    let (mut deadline, cancel) = crate::http::body_write_options(st, &params, headers, Some(p))?;
+    deadline.opts.precondition =
+        crate::http::dataset_write_precondition(headers, ds.store.dataset_id());
+    Ok((deadline, cancel))
+}
+
 fn options(
     st: &AppState,
     ds: &Dataset,
@@ -284,12 +301,45 @@ fn options(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> ApiResult<(WriteOptions, Cancel)> {
-    super::http::writable(st)?;
-    let params = Params::from_query(uri);
-    let (options, cancel) = crate::http::body_write_options(st, &params, headers, Some(p))?;
-    let (mut options, _) = options.start();
-    options.precondition = crate::http::dataset_write_precondition(headers, ds.store.dataset_id());
-    Ok((options, cancel))
+    let (deadline, cancel) = deadline(st, ds, p, headers, uri)?;
+    Ok((deadline.start().0, cancel))
+}
+
+/// The recipe of a load, and the manifest that it repeats.
+type Wanted = (recipe::Recipe, Option<(u64, recipe::Plan)>);
+
+/// Load the recipe that `wanted` finds, in the request or as a task with `async=true`.
+async fn load_into(
+    st: Arc<AppState>,
+    name: &str,
+    p: Principal,
+    uri: &Uri,
+    headers: &HeaderMap,
+    wanted: impl FnOnce(&AppState, &Dataset) -> ApiResult<Wanted> + Send + 'static,
+) -> ApiResult {
+    let ds = crate::http::dataset(&st, name)?;
+    let (deadline, cancel) = deadline(&st, &ds, &p, headers, uri)?;
+    if !task::asked(&Params::from_query(uri))? {
+        let _cancel = cancel;
+        let (opts, _) = deadline.start();
+        return blocking(move || {
+            let (recipe, previous) = wanted(&st, &ds)?;
+            Ok(Json(load::execute(&st, &ds, &p, recipe, previous, opts)?).into_response())
+        })
+        .await;
+    }
+    blocking(move || {
+        let (recipe, previous) = wanted(&st, &ds)?;
+        let old = previous.as_ref().map(|(_, plan)| plan);
+        let ids = load::admit(&st, &ds, &p, &recipe, old)?;
+        let (state, name, principal) = (st.clone(), ds.name.clone(), p.clone());
+        let task = task::start(&st, &principal, task::LOAD, &name, ids, move |progress| {
+            let opts = progress.options(deadline);
+            load::execute_with(&state, &ds, &p, recipe, previous, opts, progress)
+        })?;
+        Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    })
+    .await
 }
 
 async fn execute(
@@ -300,11 +350,10 @@ async fn execute(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    let ds = crate::http::dataset(&st, &name)?;
-    let (opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
+    crate::http::dataset(&st, &name)?;
+    super::http::writable(&st)?;
     let recipe = recipe::decode(&body)?;
-    blocking(move || Ok(Json(load::execute(&st, &ds, &p, recipe, None, opts)?).into_response()))
-        .await
+    load_into(st, &name, p, &uri, &headers, move |_, _| Ok((recipe, None))).await
 }
 
 async fn manifest(
@@ -330,11 +379,9 @@ async fn reload(
 ) -> ApiResult {
     let ds = crate::http::dataset(&st, &name)?;
     require_manifest_reader(&p, &ds)?;
-    let (opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
-    blocking(move || {
-        let old = load::read(&st, &ds, seq)?;
-        let result = load::execute(&st, &ds, &p, old.recipe, Some((seq, old.plan)), opts)?;
-        Ok(Json(result).into_response())
+    load_into(st, &name, p, &uri, &headers, move |st, ds| {
+        let old = load::read(st, ds, seq)?;
+        Ok((old.recipe, Some((seq, old.plan))))
     })
     .await
 }
@@ -348,12 +395,9 @@ async fn bundle(
 ) -> ApiResult {
     let view = view(&st, &p);
     view.changes(&resource)?;
-    let ds = crate::http::dataset(&st, &name)?;
-    let (opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
-    blocking(move || {
+    load_into(st, &name, p, &uri, &headers, move |st, _| {
         let pin = Pin { resource, version };
-        let recipe = bundle_recipe(&st, &view, &pin)?;
-        Ok(Json(load::execute(&st, &ds, &p, recipe, None, opts)?).into_response())
+        Ok((bundle_recipe(st, &view, &pin)?, None))
     })
     .await
 }

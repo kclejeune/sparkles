@@ -17,6 +17,8 @@
 - `GET /$/resources/{id}/usage` reports the graphs loaded from a resource and its logical and
   stored bytes, and `GET /$/sources/storage` reports the totals, savings, pinned and
   reclaimable bytes of the source store to server administrators.
+- `async=true` runs a source load, reload or bundle as a task that reports the received and
+  total bytes and the offset it resumed from, and that `DELETE /$/tasks/{id}` cancels.
 - `storage` is a reserved name for new datasets.
 - **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the
   catalog from everyone except server administrators and leaves the file unchanged. An

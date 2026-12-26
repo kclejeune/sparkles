@@ -16040,6 +16040,55 @@ export interface components {
             };
             storeLimitBytes: number;
         };
+        /** @description A source operation that runs as a task. */
+        SourceTask: {
+            cancellable: boolean;
+            /** @description Empty for an operation without a target dataset. */
+            dataset: string;
+            detail?: {
+                /** @description The error body of a failed operation, with its HTTP `status`. */
+                error?: {
+                    [key: string]: unknown;
+                };
+                progress: {
+                    phase: string;
+                    /** @description The verified prefix and the bytes received since. */
+                    receivedBytes: number;
+                    resource: string;
+                    /** @description The length of the saved prefix that the transfer continues. */
+                    resumedFrom: number | null;
+                    /** @description Whether the source store already held the file. */
+                    reused: boolean;
+                    /** @description The position of the file among `sources`, from 1. */
+                    source: number;
+                    sources: number;
+                    /** @description Null while the size is unknown. */
+                    totalBytes: number | null;
+                    version: string;
+                };
+                /** @description The body that the request without `async` answers. */
+                result?: {
+                    [key: string]: unknown;
+                };
+            };
+            /** Format: date-time */
+            finishedAt?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "source-load";
+            message?: string;
+            /**
+             * @description What a running task does now.
+             * @enum {string}
+             */
+            phase?: "connecting" | "transferring" | "verifying" | "installing" | "publishing";
+            /** @description The fraction done, from 0 to 1. */
+            progress?: number;
+            /** Format: date-time */
+            startedAt: string;
+            /** @enum {string} */
+            state: "queued" | "running" | "done" | "failed" | "cancelled";
+        };
         /** @description `application/x-sparkles+json`, the UI's result format. */
         SparklesResult: {
             boolean?: boolean;
@@ -30965,7 +31014,10 @@ export interface operations {
     };
     installVocabularyBundle: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -30989,6 +31041,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -32673,7 +32734,10 @@ export interface operations {
     };
     loadCatalogSources: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -32697,6 +32761,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -32746,7 +32819,10 @@ export interface operations {
     };
     reloadCatalogSources: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -32768,6 +32844,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
                 };
             };
             400: components["responses"]["BadRequest"];

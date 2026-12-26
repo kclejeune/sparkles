@@ -624,3 +624,143 @@ async fn usage_counts_each_binding_and_no_figure_shows_a_hidden_source() {
     assert_eq!(last.json()["bindings"].as_array().unwrap().len(), 1);
     assert!(!last.text().contains("hidden"), "{}", last.text());
 }
+
+/// An origin whose first answer stops inside the second block and stays open. A later
+/// request gets the suffix that it asks for.
+async fn stalling(body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/slow.nt", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                match socket.read_u8().await {
+                    Ok(byte) => request.push(byte),
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let from = request
+                .split_once("range: bytes=")
+                .and_then(|(_, r)| r.split_once('-')?.0.parse::<usize>().ok());
+            let (status, rest) = match from {
+                None => ("200 OK".to_owned(), &body[..BLOCK + 10]),
+                Some(n) => (
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {n}-{}/{}",
+                        body.len() - 1,
+                        body.len()
+                    ),
+                    &body[n..],
+                ),
+            };
+            let len = body.len() - from.unwrap_or(0);
+            let head =
+                format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(rest.as_bytes()).await;
+            if from.is_none() {
+                open.push(socket);
+            }
+        }
+    });
+    url
+}
+
+/// The length of the blocks that a saved prefix keeps.
+const BLOCK: usize = 512 << 10;
+
+/// Poll a task as `user` until `done` accepts it.
+async fn until(s: &AuthServer, user: &str, task: &J, done: impl Fn(&J) -> bool) -> J {
+    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    for _ in 0..2_000 {
+        let r = send(s, user, "GET", &uri, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let task = r.json();
+        if done(&task) {
+            return task;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the task did not get there");
+}
+
+fn ended(task: &J) -> bool {
+    !task["finishedAt"].is_null()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_load_task_leaves_no_commit_and_its_retry_reports_the_resumed_offset() {
+    let s = auth_server();
+    let body = triples(0..5_000);
+    assert!((BLOCK + 10..2 * BLOCK).contains(&body.len()));
+    let url = stalling(body.clone()).await;
+    add(&s, source_of("open", &url, &body)).await;
+    grant(
+        &s,
+        &[
+            ("user:bob", "open", "read-write"),
+            ("user:carol", "open", "read-only"),
+        ],
+    )
+    .await;
+    let before = head(&s.state, "wiki");
+    let route = "/$/sources/wiki/load?async=true";
+    let refused = send(&s, "carol", "POST", route, Some(&recipe("open"))).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    let bad = "/$/sources/wiki/load?async=later";
+    let r = send(&s, "bob", "POST", bad, Some(&recipe("open"))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+
+    let r = send(&s, "bob", "POST", route, Some(&recipe("open"))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    let running = until(&s, "bob", &task, |t| {
+        t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+    })
+    .await;
+    assert_eq!(running["phase"], "transferring");
+    let at = &running["detail"]["progress"];
+    assert_eq!((&at["source"], &at["sources"]), (&json!(1), &json!(1)));
+    assert_eq!(
+        (&at["resource"], &at["version"]),
+        (&json!("open"), &json!("1"))
+    );
+    assert_eq!(at["resumedFrom"], J::Null);
+
+    // only the caller that started it and server administrators know of the task
+    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    for method in ["GET", "DELETE"] {
+        let r = send(&s, "carol", method, &uri, None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    }
+    let r = send(&s, "carol", "GET", "/$/tasks", None).await;
+    assert!(!r.text().contains("source-load"), "{}", r.text());
+    let r = send(&s, "alice", "GET", &uri, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let r = send(&s, "bob", "DELETE", &uri, None).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let cancelled = until(&s, "bob", &task, ended).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert_eq!(head(&s.state, "wiki"), before);
+
+    let r = send(&s, "bob", "POST", route, Some(&recipe("open"))).await;
+    let task = r.json();
+    let done = until(&s, "bob", &task, ended).await;
+    assert_eq!(done["state"], "done", "{done}");
+    let detail = &done["detail"];
+    assert_eq!(detail["progress"]["resumedFrom"], BLOCK);
+    assert_eq!(detail["progress"]["receivedBytes"], body.len());
+    assert_eq!(detail["result"]["receipt"]["commit"]["seq"], before + 1);
+    assert_eq!(head(&s.state, "wiki"), before + 1);
+
+    // the task names a resource that the caller no longer sees
+    grant(&s, &[]).await;
+    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    let r = send(&s, "bob", "GET", &uri, None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+}

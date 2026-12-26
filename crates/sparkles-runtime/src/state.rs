@@ -2852,6 +2852,22 @@ impl AppState {
         self.start_task_on(id, kind, dataset, Some(scope), None, true, work)
     }
 
+    /// Start a cancellable task on `dataset` (`""` for none) whose kind lets its `starter`
+    /// follow it by a rule of its own.
+    pub fn start_task_by(
+        self: &Arc<Self>,
+        kind: &str,
+        dataset: &str,
+        starter: Option<TaskStarter>,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
+        let task = Task {
+            starter,
+            ..Task::running(self.next_task_id(), kind, dataset, None, true)
+        };
+        self.start_listed_task(task, None, work)
+    }
+
     fn start_listed_task(
         self: &Arc<Self>,
         task: Task,
@@ -3579,6 +3595,19 @@ impl TaskHandle {
             t.estimated_remaining_ms = p.estimated_remaining_ms();
             t.message = Some(p.message);
             t.phase = p.phase;
+        });
+    }
+
+    /// Report the fraction done, a phase and the typed detail in one step.
+    pub fn report(&self, fraction: f32, phase: &str, detail: serde_json::Value) {
+        self.update(|t| {
+            t.progress = Some(fraction);
+            t.phase = Some(phase.to_owned());
+            // a cancel request keeps its message
+            if !t.cancel.load(Ordering::Relaxed) {
+                t.message = Some(phase.to_owned());
+            }
+            t.detail = Some(detail);
         });
     }
 

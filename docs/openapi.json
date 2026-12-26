@@ -36044,6 +36044,158 @@
         ],
         "type": "object"
       },
+      "SourceTask": {
+        "description": "A source operation that runs as a task.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-tasks"
+        },
+        "properties": {
+          "cancellable": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "description": "Empty for an operation without a target dataset.",
+            "type": "string"
+          },
+          "detail": {
+            "properties": {
+              "error": {
+                "additionalProperties": true,
+                "description": "The error body of a failed operation, with its HTTP `status`.",
+                "properties": {},
+                "type": "object"
+              },
+              "progress": {
+                "additionalProperties": false,
+                "properties": {
+                  "phase": {
+                    "type": "string"
+                  },
+                  "receivedBytes": {
+                    "description": "The verified prefix and the bytes received since.",
+                    "type": "integer"
+                  },
+                  "resource": {
+                    "type": "string"
+                  },
+                  "resumedFrom": {
+                    "description": "The length of the saved prefix that the transfer continues.",
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "reused": {
+                    "description": "Whether the source store already held the file.",
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "description": "The position of the file among `sources`, from 1.",
+                    "type": "integer"
+                  },
+                  "sources": {
+                    "type": "integer"
+                  },
+                  "totalBytes": {
+                    "description": "Null while the size is unknown.",
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "resource",
+                  "version",
+                  "source",
+                  "sources",
+                  "receivedBytes",
+                  "totalBytes",
+                  "resumedFrom",
+                  "reused"
+                ],
+                "type": "object"
+              },
+              "result": {
+                "additionalProperties": true,
+                "description": "The body that the request without `async` answers.",
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "required": [
+              "progress"
+            ],
+            "type": "object"
+          },
+          "finishedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "source-load"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "phase": {
+            "description": "What a running task does now.",
+            "enum": [
+              "connecting",
+              "transferring",
+              "verifying",
+              "installing",
+              "publishing"
+            ],
+            "type": "string"
+          },
+          "progress": {
+            "description": "The fraction done, from 0 to 1.",
+            "type": "number"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "dataset",
+          "state",
+          "startedAt",
+          "cancellable"
+        ],
+        "type": "object"
+      },
       "SparklesResult": {
         "description": "`application/x-sparkles+json`, the UI's result format.",
         "externalDocs": {
@@ -72342,6 +72494,14 @@
             "$ref": "#/components/parameters/ds"
           },
           {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           }
         ],
@@ -72355,6 +72515,16 @@
               }
             },
             "description": "Commit and manifest."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -76128,6 +76298,14 @@
             "$ref": "#/components/parameters/ds"
           },
           {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           }
         ],
@@ -76152,6 +76330,16 @@
               }
             },
             "description": "Commit and manifest."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -76282,6 +76470,14 @@
             "$ref": "#/components/parameters/commit"
           },
           {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           }
         ],
@@ -76295,6 +76491,16 @@
               }
             },
             "description": "Commit and manifest."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"

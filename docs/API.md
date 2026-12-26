@@ -9186,9 +9186,9 @@ need a pinned raw SHA-256 and an HTTP, HTTPS, S3 or local file URL. Optional `pr
 dataset prefixes in the same commit. Optional `recommendedIndexes` carries
 recommendations for the administrator.
 
-A load needs server `admin`, Query access to each target graph and write access to
-each through the Upload endpoint. Manifest reads and reloads require full Query
-access to the dataset. Restricted terms must have recorded acceptance before any of
+A load needs a read-write [catalog grant](#catalog-grants) for each source, Query access to
+each target graph and write access to each through the Upload endpoint. Manifest reads and
+reloads require full Query access to the dataset. Restricted terms must have recorded acceptance before any of
 their bytes are fetched. The load verifies the raw response bytes, including any
 compression, before parsing. A load also aborts if the server access policy changes
 during execution. A digest or size mismatch leaves the dataset unchanged.
@@ -9259,6 +9259,22 @@ other than `identity` is refused, because the pinned digest covers the file as p
 slow origin delays only loads of the same distribution, and those share one transfer. The
 [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
 describes the format and recovery rules.
+
+#### Source tasks
+
+With `async=true`, a load, reload or bundle answers `202` with a task and runs in
+the background. The request first checks the grants, the plan and the terms, so a refusal is
+answered at once. The task's `phase` is `connecting`, `transferring`, `verifying`,
+`installing` or `publishing`. `detail.progress` names the `resource` and `version`, its
+position `source` among `sources`, `receivedBytes`, `totalBytes` when the size is known,
+`resumedFrom` for a transfer that continues a saved prefix, and `reused` when the store
+already held the file. At the end `detail.result` holds the body of the synchronous answer,
+or `detail.error` the error with its `status`.
+
+`DELETE /$/tasks/{id}` cancels the task until it publishes. A cancelled load leaves no commit
+and keeps the received prefix, so a retry resumes. The task is visible to the caller that
+started it, as long as its grants show every resource of the task, and to server
+administrators. A caller without a name of its own cannot start one.
 
 #### Storage accounting
 

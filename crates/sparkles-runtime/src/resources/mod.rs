@@ -24,6 +24,7 @@ pub mod mint;
 pub mod rdf;
 pub mod recipe;
 pub mod report;
+pub mod task;
 pub mod usage;
 
 use license::Class;

@@ -318,7 +318,9 @@ impl Remote {
         ctx: &mut Context<'_>,
         digest: &str,
     ) -> ApiResult<()> {
-        if ctx.resume(dest, digest)? {
+        let whole = ctx.resume(dest, digest)?;
+        ctx.progress.resumed(ctx.size);
+        if whole {
             return Ok(());
         }
         let mut seen = None;

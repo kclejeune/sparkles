@@ -11,6 +11,10 @@ fn source_manager(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 409, 412, 413, 502, 503, 507])
     };
     let manifest_commit = |o: Op| o.param("commit");
+    let background = |o: Op| {
+        o.q_bool("async", "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.")
+            .accepted("The task, for async=true. Follow it at `/$/tasks/{id}`.", "SourceTask")
+    };
 
     routes! { p, tag = "Catalog", see = "source-manager" => {
         GET "/$/sources" => "listCatalogSources", "List catalog sources"
@@ -40,6 +44,7 @@ fn source_manager(p: &mut Paths) {
             .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
             .json_req("SourceRecipe")
             .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(background)
             .pipe(write);
 
         GET "/$/sources/{ds}/manifests/{commit}" => "getSourceLoadManifest", "Read a source load manifest"
@@ -51,6 +56,7 @@ fn source_manager(p: &mut Paths) {
         POST "/$/sources/{ds}/manifests/{commit}/reload" => "reloadCatalogSources", "Reload graphs from a source manifest"
             .doc("Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs a read-write catalog grant for each source, full Query access and Upload access to every target graph.")
             .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(background)
             .pipe(manifest_commit)
             .pipe(write);
 
@@ -80,6 +86,7 @@ fn source_manager(p: &mut Paths) {
         POST "/$/resources/{id}/versions/{version}/bundle/{ds}" => "installVocabularyBundle", "Install pinned vocabulary graphs and prefixes"
             .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
             .ok("Commit and manifest.", "SourceLoadResult")
+            .pipe(background)
             .pipe(write);
 
         POST "/$/resources/{id}/mint/{ds}" => "mintVocabularyIri", "Mint a vocabulary IRI"
