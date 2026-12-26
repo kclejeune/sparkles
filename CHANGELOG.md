@@ -1148,6 +1148,13 @@
   in `afn:bnode()` without an argument, which is now an expression error, and a panic in
   plan explanations whose text has a multi-byte character shortly after a `?`.
 
+### Reasoning previews
+
+- **Saved generalized facts.** An incremental run that starts from the saved state of a
+  dataset, such as the first one after a restart, now matches generalized facts whose
+  terms are inline literals or blank nodes. It could previously keep an inference that
+  had lost its support or miss a new one. A full run repairs an affected materialization.
+
 ### Pre-v1 simplification
 
 - **Core execution and memory (`S1`–`S3`).** Enabled automatic streaming cursors to

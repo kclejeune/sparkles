@@ -1380,3 +1380,78 @@ fn o4_rejects_rechecksummed_wrong_assertion_before_visibility() {
     assert!(!policy.masked(&snap).unwrap().contains(&target).unwrap());
     assert!(built, "the inconsistent checkpoint must be rebuilt");
 }
+
+/// A generalized fact read back from the dataset names the same terms as before, also
+/// when its literal has an inline id or its term is a blank node. Deletions and joins
+/// after a reopening otherwise miss it.
+#[test]
+fn saved_generalized_facts_keep_inline_and_blank_terms() {
+    let profile = crate::Profile::Rules(
+        "[g: (?x <urn:p> ?v) (?x <urn:o> ?w) -> (?v <urn:mark> ?w)]
+         [h: (?v <urn:mark> ?w) (?y <urn:q> ?v) -> (?y <urn:found> ?w)]"
+            .into(),
+    );
+    let extras = crate::Extras::default();
+    let opts = crate::ReasonOptions::default();
+    for value in ["3", "2.5", "true", "\"text\"", "_:b"] {
+        for reopened in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let mut store = Store::open(&path, Default::default()).unwrap();
+            let cache = Cache::default();
+            let step = |store: &Store, since: Option<u64>| {
+                let inc = crate::Incremental {
+                    since,
+                    cache: (!reopened).then_some(&cache),
+                };
+                let done =
+                    crate::materialize_incremental(store, &profile, &extras, inc, &opts).unwrap();
+                if since.is_some() {
+                    assert_eq!(
+                        done.method,
+                        crate::Method::Incremental,
+                        "{:?}",
+                        done.fallback
+                    );
+                }
+                (store.snapshot().commit, done.inferred, done.warnings)
+            };
+            let found = |store: &Store| {
+                let snap = store.snapshot();
+                let g = snap.lookup_iri(INFERRED_GRAPH).unwrap();
+                snap.count(Perm::Gspo, &[g.0]).unwrap()
+            };
+            run(
+                &store,
+                &format!(
+                    "INSERT DATA {{ <urn:s> <urn:p> {value} ; <urn:o> _:w . <urn:y> <urn:q> {value} }}"
+                ),
+            );
+            let (since, ..) = step(&store, None);
+            let held = found(&store);
+            assert!(held > 0);
+            if reopened {
+                drop(store);
+                store = Store::open(&path, Default::default()).unwrap();
+            }
+            // Another reader of the kept fact, then the loss of its support.
+            run(
+                &store,
+                "INSERT { <urn:z> <urn:q> ?v } WHERE { <urn:s> <urn:p> ?v }",
+            );
+            let (since, _, warnings) = step(&store, Some(since));
+            assert!(found(&store) > held, "{value} {reopened}");
+            if value != "_:b" {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.starts_with("1 derived generalized")),
+                    "{value} {reopened}: {warnings:?}"
+                );
+            }
+            run(&store, "DELETE WHERE { <urn:s> <urn:p> ?v }");
+            step(&store, Some(since));
+            assert_eq!(found(&store), 0, "{value} {reopened}");
+        }
+    }
+}

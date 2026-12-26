@@ -1466,7 +1466,13 @@ pub(crate) fn previous(
     )?;
     let mut generalized = FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
     for k in &keys {
-        let id = |b: &[u8]| terms.try_id_for_key(b);
+        // Literals that ids hold inline and blank nodes are not in the vocabulary, so
+        // their keys are decoded. A local id in place of theirs would leave the fact out
+        // of joins and deletions.
+        let id = |b: &[u8]| match b.first() {
+            Some(b'"' | b'_') => terms.try_id_for(&sparkles_core::id::key_to_term(b)),
+            _ => terms.try_id_for_key(b),
+        };
         generalized.insert([id(&k[0])?, id(&k[1])?, id(&k[2])?]);
     }
     budget.check()?;
