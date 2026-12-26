@@ -747,7 +747,14 @@ fn a_view_that_hides_graphs_hides_the_counters() {
 
 #[test]
 fn a_cached_answer_ran_no_operator_below_its_root() {
-    let store = people_with(500, StoreOptions::default());
+    // every answer is cached, however fast this host computes it
+    let store = people_with(
+        500,
+        StoreOptions {
+            result_cache_min_ms: 0.0,
+            ..Default::default()
+        },
+    );
     let q = "SELECT ?t (COUNT(*) AS ?n) { ?p ex:team ?t ; ex:age ?a } GROUP BY ?t";
     let mut last = None;
     for _ in 0..3 {

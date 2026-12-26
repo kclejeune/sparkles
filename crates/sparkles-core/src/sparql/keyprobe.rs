@@ -1413,7 +1413,8 @@ mod tests {
         );
         assert!(budget.work == before);
         assert!(budget.pins.iter().all(Option::is_none));
-        assert!((0..2).all(|b| !ctx.snap.cache.has_cols(base, b, 1 << 1)));
+        // the subjects: a constant column, such as the object here, always counts as cached
+        assert!((0..2).all(|b| !ctx.snap.cache.has_cols(base, b, 1 << 2)));
     }
 
     #[test]
