@@ -1140,6 +1140,16 @@ pub fn no_such_version(id: &str, version: &str) -> Error {
 
 fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, by: &str) -> Result<()> {
     let kind = find(c, id).ok_or_else(|| no_such(id))?.input.kind;
+    for d in &v.distributions {
+        if let Some((scheme, _)) = d.url.split_once(':')
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file" | "s3" | "http" | "https"
+            )
+        {
+            load::Location::parse(&d.url)?;
+        }
+    }
     check_version(kind, &v)?;
     normalize_version(&mut v);
     let r = find(c, id).expect("exists");

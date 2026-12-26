@@ -1181,7 +1181,7 @@ async fn replaced_source_with_fork(
     let restricted_data = b"<urn:item> <urn:p> <urn:x> .\n";
     let open_data = b"<urn:item> <urn:p> <urn:y> .\n";
     let served = tokio::spawn(async move {
-        for source_data in [restricted_data, open_data, open_data] {
+        for source_data in [restricted_data, open_data] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -1996,12 +1996,9 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let served = tokio::spawn(async move {
-        for body in [
-            "<urn:a> <urn:p> <urn:b> .\n",
-            "<urn:a> <urn:p> <urn:b> .\n",
-            "<urn:a> <urn:p> <urn:c> .\n",
-            "<urn:a> <urn:p> <urn:b> .\n",
-        ] {
+        // Close the listener after the first fetch. Reload must use the store.
+        let body = "<urn:a> <urn:p> <urn:b> .\n";
+        {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -2081,7 +2078,15 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
     assert_eq!(reloaded["receipt"]["commit"]["seq"], seq + 1);
     assert_eq!(reloaded["manifest"]["reloadedFrom"], seq);
     assert_eq!(ds.store.snapshot().len(), 1);
+    let blob = dir.path().join(".source-store").join(format!(
+        "{}.zst",
+        recipe::hash(b"<urn:a> <urn:p> <urn:b> .\n")
+    ));
+    let original = std::fs::read(&blob).unwrap();
+    assert!(original.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+    std::fs::write(&blob, &original[..original.len() - 1]).unwrap();
     let failed = send(&app, req("POST", &reload_path, None)).await;
+    std::fs::write(blob, original).unwrap();
     assert_eq!(failed.status, StatusCode::BAD_GATEWAY, "{}", failed.text());
     assert_eq!(ds.store.head_commit().seq, seq + 1);
     assert_eq!(ds.store.snapshot().len(), 1);
@@ -2969,7 +2974,8 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
     let addr = listener.local_addr().unwrap();
     let bytes = b"<urn:s> <urn:p> <urn:o> .\n";
     let served = tokio::spawn(async move {
-        for _ in 0..4 {
+        // Two URLs and two datasets share one raw digest, even after reopen.
+        {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -3180,4 +3186,46 @@ async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
     iris.sort_by_key(|v| v.to_string());
     assert_eq!(iris, [json!("http://ex/v#C001"), json!("http://ex/v#C002")]);
     assert_eq!(mint().await.status, StatusCode::CONFLICT);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_load_checks_the_allowlist_before_reusing_a_cached_digest() {
+    let data = tempfile::tempdir().unwrap();
+    let input = tempfile::tempdir().unwrap();
+    let root = input.path().canonicalize().unwrap();
+    let source = root.join("data.nt");
+    let bytes = b"<urn:a> <urn:p> <urn:b> .\n";
+    std::fs::write(&source, bytes).unwrap();
+    let mut st = AppState::new(
+        data.path(),
+        StoreOptions::default(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    st.source_store.source_file_root.push(root);
+    let ds = st.attach("ds", DbType::Persistent, None).unwrap();
+    let app = crate::router(Arc::new(st));
+    for (id, path) in [("local", source), ("outside", data.path().join("data.nt"))] {
+        let item = json!({
+            "id":id, "kind":"source", "title":id, "license":"CC0-1.0",
+            "versions":[{"version":"1", "distributions":[{
+                "url":format!("file://{}",path.display()), "sha256":recipe::hash(bytes)
+            }]}]
+        });
+        let result = send(&app, req("POST", "/$/resources", Some(item))).await;
+        assert_eq!(result.status, StatusCode::CREATED, "{}", result.text());
+        let document = json!({"format":1,"kind":"recipe","inputs":[{
+            "source":{"resource":id,"version":"1"},"graph":"urn:graph"
+        }]});
+        let head = ds.store.head_commit().seq;
+        let result = send(&app, req("POST", "/$/sources/ds/load", Some(document))).await;
+        if id == "local" {
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+            assert_eq!(ds.store.snapshot().len(), 1);
+        } else {
+            assert_eq!(result.status, StatusCode::FORBIDDEN, "{}", result.text());
+            assert_eq!(ds.store.head_commit().seq, head);
+        }
+    }
 }

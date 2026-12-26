@@ -676,6 +676,7 @@ pub struct AppState {
     /// what the licence gate does with data that may not be redistributed
     /// (`serve --license-policy`)
     pub license_policy: crate::resources::license::Policy,
+    pub source_store: crate::resources::load::SourceConfig,
     /// the datasets whose startup has not finished: those of `serve --mem`, `--loc` and
     /// `--fuseki-config` until they are attached, and those that startup configures
     /// (`--text`, `--geo`, `--validate`, `--rdfs`, data files) until it has; requests
@@ -1574,6 +1575,7 @@ impl AppState {
             resources: crate::resources::Resources::in_dir(data_dir),
             governance: crate::governance::Governance::in_dir(data_dir),
             license_policy: Default::default(),
+            source_store: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),
             auth: None,
@@ -1678,6 +1680,7 @@ impl AppState {
             resources: crate::resources::Resources::in_dir(std::path::Path::new("")),
             governance: Default::default(),
             license_policy: Default::default(),
+            source_store: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),
             auto_reason: None,

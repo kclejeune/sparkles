@@ -1,6 +1,6 @@
 # C30: Resource catalog
 
-> **Status:** implemented in part (Phases 1 and 2).
+> **Status:** implemented in part (Phases 1, 2 and 3A).
 >
 > **Roadmap:** [item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -22,12 +22,15 @@ reproducible and source upgrades safe.
 A resource has a kind, which is source, vocabulary or dataset, an ownership policy,
 which is owned, mirrored or synced, versions and pinned imports. The catalog is
 described in DCAT 3, PROV and SPDX, with a Croissant export for ML consumers. Raw sources
-live in a content-addressed store on the backup backend, so each download is stored once.
+live in a local content-addressed store shared across datasets.
 Vocabularies are per server.
 
 ## Candidate phases
 
-**Content-addressed raw source store.** Keep a server-wide sources area of blobs by SHA-256 of the raw and decompressed streams, with per-source versions, URL, ETag, licence, size, pins and GC by reference, on the F05 backend trait so it works on a directory or S3 with ranged reads into the loader. Fetch with resume and digest checks through the outbound policy. It is the foundation of the dataset manager and stores each download once. The model store of F12 already has a verified, resumable fetch. It depends on items 61 and 339.
+[Phase 3A](#phase-3a-source-storage-and-transfer) provides the raw source store.
+[Phase 3B](#phase-3b-permissions-monitoring-mirrors-and-accounting) and
+[Phase 3C](#phase-3c-first-class-dataset-and-source-management) define the remaining
+mirror, monitoring and dataset manager work.
 
 **Curated catalog with recipes and harvesters.** Ship a versioned catalog of datasets and vocabularies with distributions, file globs, graph assignment and recommended index settings, harvest OBO Foundry, Bioregistry, LOV, the Databus and CKAN or DCAT-AP portals, and read Qleverfiles. Recipes make loading one click, and Qleverfiles are a proven declarative model.
 
@@ -328,6 +331,179 @@ a mint. A reservation that remains in the graph survives compaction. Item 81 pro
 the managed-graph protection needed to reserve identifiers against general graph
 edits and deletions.
 
+## Phase 3A: source storage and transfer
+
+Phase 3A keeps the existing catalog, recipe, manifest and authorization contracts.
+The server resolves every URL and SHA-256 pin before loading. A pin identifies
+the raw distribution, including any upstream compression. The URL still determines
+the parser base, filename, provenance and credential scope. Equal bytes can serve
+different URLs, graphs and datasets. Reuse makes no claim that every mirror was
+contacted. The load rechecks terms, target permissions and the operator's source
+policy even when a local copy exists.
+
+### Source boundaries
+
+HTTP and HTTPS use the outbound client on every request, including bounded ranges,
+suffix retries and redirects from public OBO Foundry PURLs. Credentialed HTTP
+keeps the Phase 2 exact-URL bearer policy. S3 reads use the backup backend's
+`object_store` client, default AWS credential provider and outbound resolver. The
+operator enables each bucket with `--source-s3-bucket` in builds with backup support.
+A catalog entry supplies only the bucket and key. It cannot select a service endpoint,
+credential provider or signing parameters. S3 failures omit provider diagnostics.
+
+On Unix each `--source-file-root` supplies a canonical absolute directory.
+The default list of roots and buckets is empty. A file URL must have an empty
+authority and an absolute path beneath a root at a component boundary. File and
+S3 paths are checked before URL normalization. Decode each segment once and refuse
+empty or dot components, encoded separators, NUL, backslashes, queries and fragments.
+Refuse URL user information. Open local files from the filesystem root one component
+at a time with directory descriptors and no symlink following, including the
+configured root. Only a regular file can supply bytes. Other platforms refuse file
+sources. Operators keep credentials and the data directory outside import roots.
+
+### Storage and recovery
+
+The server data directory owns a private `.source-store`. The ASCII marker
+`FORMAT` contains `sparkles-source-store 1` followed by LF. Initialization publishes
+the synced marker and its directory together. A missing marker in an existing
+store, a malformed marker or an unknown version refuses the load before any
+entry is used or replaced. The catalog and datasets remain readable. A file named
+`<lowercase raw SHA-256>.zst` contains a checksummed zstd frame with at most a
+1 MiB window. This local cache is separate from dataset backups. S3 is an upstream
+source in this phase.
+
+The loader takes an exclusive lock on the marker for each distribution. It checks
+for a hit under that lock, streams decompression into private request staging
+and verifies size and digest before parsing. Corrupt entries fail closed. On a
+miss it verifies the entire raw file, streams compression to a private temporary
+file, syncs it, installs it without overwriting another entry and syncs the store
+directory. A crash before publication leaves no visible incomplete blob. Startup
+clears abandoned staging. A complete saved raw prefix can finish installation
+without contacting the origin. The lock serializes independent fills and cache
+reads, including eviction. Parsing and dataset publication happen outside it.
+
+`--source-store-bytes` defaults to 128 GiB of installed compressed payloads.
+On admission evict the oldest modification times first, breaking ties by path.
+Repeated `--source-pin` arguments protect raw digests. A pin prevents eviction
+and does not initiate a fetch. Insufficient unpinned space refuses admission with
+507. `--source-partial-bytes` separately bounds raw partials to 64 GiB by default,
+evicting older inactive transfers as needed. Request-private staging and the
+temporary compressed copy also require free disk space under the server reserve.
+A load may need both raw and compressed space while installing a distribution.
+
+### Range protocol
+
+Format 1 retains the Phase 2 raw prefix layout
+`.source-partials/<digest>-<SHA-256 of exact URL>.part`. File length is progress.
+There are no sparse holes, saved hash states or separately committed offsets.
+A retry reads and hashes the prefix again. HTTP starts with a GET or a suffix
+request. With advertised byte ranges and a known length, or a validated suffix,
+the loader saves the first block and requests the rest in parallel. S3 uses
+the pinned length or object metadata. At most four 512 KiB ranges are in flight.
+The loader reserves each buffer before issuing its request, charges transport
+frames and appends only complete ranges in order, syncing each completed block.
+Later blocks waiting behind a failed block are discarded. Dropping the request
+drops pending futures. A shutdown, cancellation or the earlier of the update and
+six-hour deadlines stops progress.
+
+A 206 must describe exactly the requested interval and total. HTTP origins that
+ignore ranges return a full body, which replaces any prefix. An unsupported
+range transfer falls back to a single GET. Changed bytes, wrong sizes and malformed
+ranges cannot publish a dataset. The digest is authoritative across retries.
+Raw bytes from cache, partials and transports count toward the same 64 GiB
+request ceiling and any smaller upload limit.
+
+### Phase 3A acceptance
+
+* Serve one distribution and shut down its origin. Load a second graph and dataset
+  with the same digest, reopen and reload. Verify one compressed object, correct
+  graph contents and distinct manifest URLs.
+* Withhold two bounded HTTP responses until both requests arrive. Truncate the
+  second, reopen the partial and require the next request to start after the
+  first completed range. Check full-body fallback, malformed ranges, changed
+  suffixes, credential scoping, deadline expiry and cancellation without a commit.
+* Round-trip a compressible multi-block file. Truncate its frame, substitute a
+  different digest and replace the marker with version 2 in separate trials.
+  Require refusal without a head advance or silent replacement. Fill the quota,
+  prove pins survive a 507 and prove an unpinned entry can be evicted.
+* Load a regular file. Refuse sibling prefixes, encoded traversal, symlinks at the
+  root, intermediate and final components, and disabling access on a cache hit.
+  Exercise the S3 range path against a local object store with a saved prefix.
+  With insufficient memory expect 503 and all credits returned.
+
+## Phase 3B: permissions, monitoring, mirrors and accounting
+
+Phase 3B consumes the 3A store and adds a single server-side authorization
+decision shared by HTTP, CLI and MCP. The effective tier is the intersection of
+catalog grants, dataset and whole-graph visibility, licence gates and server
+read-only mode. Existing server administrators retain full access on writable
+servers. New principals default to hidden.
+
+| Tier | Contract |
+|---|---|
+| Hidden | Omit discovery, navigation, counts and jobs. Direct reads and writes return 404 without revealing existence. |
+| Read-only | List and inspect authorized sources, datasets, mirrors, provenance, usage and storage. Mutations return 403 before any job or transfer. |
+| Read-write | Also register, edit, poll, fetch, pin, mirror, load, create datasets and withdraw within the caller's scope. Dataset creation and replacement retain their own grants. |
+
+Expose capabilities and allowed actions with each visible record. Filter before
+pagination and aggregation. Never reveal a hidden reference through totals, error
+details, shared-object savings, identifiers or job messages. Reauthorize at job
+start and before publication. Withdrawal hides a version from new loads, preserves
+retained provenance and releases its storage pin only after the last dependency.
+
+Use C26 durable jobs for on-demand and scheduled checks. Under the Phase 3A
+transport policy resolve public PURLs and DCAT distributions, send conditional
+HTTP requests with ETag and Last-Modified and compare S3 object metadata or
+local file identity. Treat validators as hints. A 304 updates the check time only.
+A change proposes a new immutable version with verified bytes and digest.
+Deduplicate retries by source, version and digest. Only an explicit mirror policy
+may promote it automatically. Stage a protected snapshot under the mirror owner,
+pin the blob and advance the current pointer atomically. Ordinary graph writes
+must fail under item 81. A failed check or interrupted promotion leaves the
+previous snapshot available.
+
+Add `GET /$/sources/{id}/usage`, `GET /$/sources/storage` and per-source
+`POST` actions for `check`, `fetch`, `mirror` and `withdraw`. Return job handles
+for long operations. Join verified manifests and current bindings to report
+dataset, graph, commit, source version and digest. Report logical raw bytes per
+binding and physical compressed bytes once per visible digest. Separate partials,
+pinned bytes and reclaimable bytes. Keep monitor validators, schedules, mirror
+pointers and pin ownership in an atomically replaced `source-state.json` format 1.
+Use a separately versioned format 1 for catalog grants. Unknown formats disable
+dependent actions and access without rewriting files or widening grants. Rebuild
+usage from durable records on restart.
+
+Acceptance exercises every tier on every route and tool, mixed visibility,
+revocation while a job runs, a read-only server and two datasets sharing one
+digest. Check one physical charge and two logical bindings. Replay a PURL redirect,
+304, changed DCAT record, S3 change, timeout and restart during promotion.
+Assert one new version per digest, unchanged old snapshots, refused ordinary
+writes and safe withdrawal. Unknown state and grant formats must fail closed.
+Update OpenAPI and generated clients with API compatibility checks.
+
+## Phase 3C: first-class dataset and source management
+
+Phase 3C consumes the 3B capabilities and accounting API. Add a top-level
+Datasets and Sources view with stable dataset, source, version and mirror URLs.
+Preserve `/admin/sources` as an authorized redirect. Link dataset graphs to their
+source versions and sources back to consuming datasets. Show licence, provenance,
+upstream status, last check, logical and compressed bytes, pin state and job
+progress. Hidden principals receive no navigation or data. Read-only principals
+can inspect these records. Read-write principals see only permitted actions.
+
+Support registration for all four schemes, metadata preview, update checks,
+mirror and pin management, load into a new or existing dataset, graph assignment,
+replacement confirmation and withdrawal with affected consumers. Show cancellation,
+retry and stale-version conflicts. Never collect provider secrets. Refresh
+capabilities on grant changes and clear stale data after revocation.
+
+Acceptance runs UI and browser tests for all three tiers, direct links and the
+legacy redirect. Assert no hidden requests or stale details after revocation,
+no mutation controls for readers, and a writer workflow from registration through
+two dataset loads, mirror refresh and withdrawal. Verify one physical storage
+charge, graph provenance links, keyboard navigation, cancellation, 403, 404,
+409 and 507 states. Run the client checks and UI suite against the 3B contract.
+
 ## Dependencies
 
 * The policy and plumbing stage of [item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), items 480 to 483, lands first, so that
@@ -385,8 +561,7 @@ and checks the separate review and merge receipt for the case definition.
 
 [Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
 and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
-are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the source store, mirrors and
-monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
+are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps mirrors, monitoring, permissions and the management UI open. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
 Phase 2 verifies and resumes pinned HTTP and HTTPS distributions, including
 operator-authenticated ingestion. Graph provenance survives pruning, backup,
@@ -398,8 +573,11 @@ the closure diff and licence gates on a review branch. The
 [source manager API](../../API.md#source-manager) describes the credential file,
 resume behavior and review workflow.
 
-The content-addressed source store, automated updates, immutable mirrors and fragment
-composition follow items 61, 339, 81 and 455. Storage accounting, cross-dataset
+Phase 3A adds the local versioned zstd store, quota and pin controls, parallel
+resumable HTTP and S3 ranges and allowlisted Unix file imports. The loader
+reuses the backup S3 client. The Phase 2 manifest and catalog formats are unchanged.
+Automated updates, immutable mirrors and fragment composition follow items 339,
+81 and 455. Storage accounting, cross-dataset
 term usage and the full deprecation lifecycle remain under item 458 and its dependencies.
 
 The server keeps the catalog in `resources.json`, which `sparkles::formats`

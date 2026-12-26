@@ -9124,7 +9124,7 @@ A recipe is `{"kind":"recipe","format":1,"inputs":[...]}`. Each input names a
 `source` with `resource` and `version`, and an absolute named `graph` IRI outside
 the Sparkles reserved namespace. Optional `files` matches the last URL path segment
 with `*`. Optional `rdfFormat` specifies the single-graph RDF syntax. Distributions
-need a pinned SHA-256 and an HTTP or HTTPS URL. Optional `prefixes` binds new
+need a pinned raw SHA-256 and an HTTP, HTTPS, S3 or local file URL. Optional `prefixes` binds new
 dataset prefixes in the same commit. Optional `recommendedIndexes` carries
 recommendations for the administrator.
 
@@ -9135,7 +9135,7 @@ their bytes are fetched. The load verifies the raw response bytes, including any
 compression, before parsing. A load also aborts if the server access policy changes
 during execution. A digest or size mismatch leaves the dataset unchanged.
 
-For a distribution under restricted terms, the operator supplies a bearer token
+For an HTTP or HTTPS distribution under restricted terms, the operator supplies a bearer token
 in `.source-credentials/{key}.bearer` under the server data directory. The key is
 the lowercase SHA-256 hex digest of the exact UTF-8 distribution URL, without a
 trailing newline. The file contains only the token, up to 8 KiB including any
@@ -9145,11 +9145,32 @@ requires authentication for open data. Authenticated requests require verified
 HTTPS or a loopback IP allowed by the outbound policy. They refuse redirects.
 Tokens stay outside catalog documents, manifests and dataset backups.
 
-Retrying a load after an interrupted transfer resumes the same URL and SHA-256
-pin from a private file in `.source-partials`. The server requests the remaining
-bytes with HTTP Range and checks the returned range. A full response replaces the
-partial file. The server hashes the saved prefix and new suffix together, charges
-both against the load limits and discards a mismatched file before publication.
+With backup support, `serve --source-s3-bucket example` permits
+`s3://example/releases/data.nt` through the backup client's default AWS credentials
+and outbound policy. On Unix, `serve --source-file-root /srv/imports` permits
+`file:///srv/imports/data.nt`. Both options repeat and both lists default to empty.
+Use canonical absolute roots dedicated to imports. Local reads refuse symlinks
+and non-regular files. File and S3 URLs refuse credentials, query strings, fragments,
+dot segments and encoded separators. Restrictions still require licence acceptance.
+
+The server first checks `.source-store` under its data directory for the raw digest.
+It streams zstd decompression and verifies the raw size and SHA-256 again before
+replacing graphs. A hit can serve another dataset or a different distribution URL
+without an upstream request. The manifest keeps the URL from the recipe.
+A corrupt object or unsupported store format refuses the load.
+
+`--source-store-bytes` limits installed compressed objects to 128 GiB by default.
+Repeat `--source-pin` with raw SHA-256 digests to protect objects from oldest-first
+eviction. `--source-partial-bytes` separately limits raw prefixes in
+`.source-partials` to 64 GiB by default. Leave additional space for temporary
+compression and request staging. A quota refusal returns 507.
+
+Retrying an interrupted load rehashes the saved prefix for the exact URL and
+digest. Range-capable HTTP servers with a known length and S3 support up to four
+concurrent 512 KiB ranges. A full response replaces the partial file. The loader
+checks each range and the complete checksum before publication.
+The [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
+describes the format and recovery rules.
 
 A manifest records the authoring dataset ID. The commit annotation binds its
 digest until pruning, when a checkpoint retains the digests needed to resolve

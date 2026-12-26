@@ -534,22 +534,82 @@ fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String
     Ok(Some(token))
 }
 
-fn partial_dir(data: &Path) -> io::Result<PathBuf> {
-    let path = data.join(".source-partials");
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+mod cache;
+mod location;
+#[cfg(test)]
+mod store_tests;
+mod transfer;
+pub(super) use location::Location;
+pub use location::SourceConfig;
+
+struct Context<'a> {
+    opts: &'a WriteOptions,
+    meter: &'a Meter,
+    dir: &'a Path,
+    limits: &'a crate::state::Limits,
+    disk: BodyBudget,
+    remaining: u64,
+    expected: Option<u64>,
+    size: u64,
+    digest: Sha256,
+}
+
+impl Context<'_> {
+    fn check_size(&self, size: u64) -> ApiResult<()> {
+        if size > self.remaining {
+            return Err(fetch_error("the source download byte limit was exceeded"));
+        }
+        if self.expected.is_some_and(|n| size > n) {
+            return Err(fetch_error("source exceeded its pinned size"));
+        }
+        Ok(())
     }
-    match builder.create(&path) {
-        Ok(()) => {}
-        Err(e)
-            if e.kind() == io::ErrorKind::AlreadyExists
-                && fs::symlink_metadata(&path)?.is_dir() => {}
-        Err(e) => return Err(e),
+
+    fn stage(&mut self, bytes: &[u8], dest: &mut File) -> ApiResult<()> {
+        self.size = self.size.saturating_add(bytes.len() as u64);
+        self.check_size(self.size)?;
+        stage_frame(
+            bytes,
+            self.meter,
+            &mut self.disk,
+            self.dir,
+            dest,
+            &mut self.digest,
+            self.opts,
+        )
     }
-    Ok(path)
+
+    /// Rehash saved prefixes without charging disk for a second copy.
+    fn copy(&mut self, mut reader: impl Read, mut dest: Option<&mut File>) -> ApiResult<()> {
+        let mut buf = [0; 64 << 10];
+        let _credit = self.meter.reserve(buf.len()).map_err(|_| staging_busy())?;
+        loop {
+            self.opts.check()?;
+            let n = reader.read(&mut buf).map_err(fetch_error)?;
+            if n == 0 {
+                return Ok(());
+            }
+            if let Some(ref mut file) = dest {
+                self.stage(&buf[..n], file)?;
+            } else {
+                self.size += n as u64;
+                self.check_size(self.size)?;
+                self.disk.read(n)?;
+                self.digest.update(&buf[..n]);
+            }
+        }
+    }
+
+    fn verify(&self, digest: &str) -> ApiResult<()> {
+        if self.expected.is_some_and(|n| n != self.size)
+            || !digest.eq_ignore_ascii_case(&recipe::hex(&self.digest.clone().finalize()))
+        {
+            return Err(fetch_error(
+                "source did not match its pinned size or checksum",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn spool(
@@ -579,153 +639,105 @@ fn spool(
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| unreadable("the source download runtime is unavailable"))?;
     let mut disk = BodyBudget::new(&st.limits);
-    // Refuse low or unknown capacity before opening a network connection.
     disk.disk(dir, 0)?;
-    let mut total = 0u64;
+    let mut remaining = policy.max_request_bytes;
     let mut sources = Vec::with_capacity(plan.files.len());
     let mut staged = BTreeMap::new();
     for file in &plan.files {
         opts.check()?;
-        let path = dir.join(&file.sha256);
-        // Each URL in the manifest is verified, even when mirrors share a digest.
-        // Equal references reuse the same checked file within this request.
-        let key = (&file.url, &file.sha256, restricted.contains(&file.source));
-        let size = if let Some(size) = staged.get(&key) {
+        let location = Location::parse(&file.url)?;
+        location.authorize(&st.source_store)?;
+        let token = if matches!(location, Location::Http) {
+            let token = credential(
+                data,
+                &recipe::hash(file.url.as_bytes()),
+                restricted.contains(&file.source),
+            )?;
+            policy
+                .check_source_url(&file.url, token.is_some())
+                .map_err(download_error)?;
+            token
+        } else {
+            None
+        };
+        let digest = file.sha256.to_ascii_lowercase();
+        let path = dir.join(&digest);
+        let size = if let Some(size) = staged.get(&digest) {
             *size
         } else {
-            let url_key = recipe::hash(file.url.as_bytes());
-            let token = credential(data, &url_key, key.2)?;
-            let partial = partial_dir(data)
-                .map_err(sparkles::Error::from)?
-                .join(format!("{}-{url_key}.part", file.sha256));
-            // The stripe owns this partial until the verified file has moved
-            // into request-private staging. Interrupted reads leave raw bytes
-            // only. No hash state or response metadata is ever trusted.
-            static LOCKS: [parking_lot::Mutex<()>; 64] =
-                [const { parking_lot::Mutex::new(()) }; 64];
-            let stripe =
-                usize::from_str_radix(&file.sha256[..2], 16).expect("checked digest") % LOCKS.len();
-            let _guard = lock_checked(&LOCKS[stripe], opts)?;
-            let mut open = fs::OpenOptions::new();
-            open.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open.mode(0o600);
-            }
-            if fs::symlink_metadata(&partial).is_ok_and(|m| !m.is_file()) {
-                return Err(fetch_error("invalid source partial"));
-            }
-            let mut dest = open.open(&partial).map_err(sparkles::Error::from)?;
-            let discard = |file: File| {
-                drop(file);
-                fs::remove_file(&partial).map_err(sparkles::Error::from)
+            let cache = cache::Cache::open(data, dir, opts)?;
+            let mut context = Context {
+                opts,
+                meter: st.admission.decoded_meter(),
+                dir,
+                disk,
+                remaining,
+                limits: &st.limits,
+                expected: file.byte_size,
+                size: 0,
+                digest: Sha256::new(),
             };
-            let mut size = dest.metadata().map_err(sparkles::Error::from)?.len();
-            if size >= policy.max_response_bytes || file.byte_size.is_some_and(|n| size >= n) {
-                dest.set_len(0).map_err(sparkles::Error::from)?;
-                size = 0;
-            }
-            let fetch = |offset| {
-                runtime
-                    .block_on(until_cancelled(
-                        policy.open_source_download(&file.url, deadline, offset, token.as_deref()),
-                        opts,
-                    ))?
-                    .map_err(download_error)
-            };
-            let mut response = fetch(size)?;
-            if size != 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-                dest.set_len(0).map_err(sparkles::Error::from)?;
-                size = 0;
-                response = fetch(0)?;
-            }
-            let mut digest = Sha256::new();
-            let expected = match response.status() {
-                StatusCode::OK => {
-                    dest.set_len(0).map_err(sparkles::Error::from)?;
-                    size = 0;
-                    file.byte_size
-                }
-                StatusCode::PARTIAL_CONTENT if size > 0 => {
-                    let Some(full) = response.suffix_size(size).filter(|&n| {
-                        n <= policy.max_response_bytes && file.byte_size.is_none_or(|v| n == v)
-                    }) else {
-                        discard(dest)?;
-                        return Err(fetch_error("invalid source Content-Range"));
-                    };
-                    total = total
-                        .checked_add(size)
-                        .filter(|&n| n <= policy.max_request_bytes)
-                        .ok_or_else(|| {
-                            fetch_error("the source download byte limit was exceeded")
-                        })?;
-                    let mut buf = [0; 32 << 10];
-                    let _credit = st
-                        .admission
-                        .decoded_meter()
-                        .reserve(buf.len())
-                        .map_err(|_| staging_busy())?;
-                    loop {
-                        opts.check()?;
-                        let n = dest.read(&mut buf).map_err(sparkles::Error::from)?;
-                        if n == 0 {
-                            break;
-                        }
-                        disk.read(n)?;
-                        digest.update(&buf[..n]);
-                    }
-                    Some(full)
-                }
-                status => return Err(fetch_error(format!("source returned HTTP {status}"))),
-            };
-            while let Some(chunk) = runtime
-                .block_on(until_cancelled(response.chunk(), opts))?
-                .map_err(download_error)?
-            {
-                let chunk = chunk.as_ref();
-                let n = chunk.len() as u64;
-                let exceeded = || fetch_error("the source download byte limit was exceeded");
-                size = size
-                    .checked_add(n)
-                    .filter(|&v| v <= policy.max_response_bytes)
-                    .ok_or_else(exceeded)?;
-                total = total
-                    .checked_add(n)
-                    .filter(|&v| v <= policy.max_request_bytes)
-                    .ok_or_else(exceeded)?;
-                if expected.is_some_and(|expected| size > expected) {
-                    discard(dest)?;
-                    return Err(fetch_error(format!(
-                        "source {} exceeded its pinned size",
-                        file.url
-                    )));
-                }
-                stage_frame(
-                    chunk,
-                    st.admission.decoded_meter(),
-                    &mut disk,
-                    dir,
-                    &mut dest,
-                    &mut digest,
-                    opts,
+            context.check_size(file.byte_size.unwrap_or(0))?;
+            if let Some((reader, _credit)) = cache.reader(&digest, context.meter)? {
+                context.copy(
+                    reader,
+                    Some(&mut File::create_new(&path).map_err(fetch_error)?),
                 )?;
+                context.verify(&digest)?;
+            } else {
+                match location {
+                    #[cfg(unix)]
+                    Location::File(local) => {
+                        context.copy(
+                            location::open_local(&local)?,
+                            Some(&mut File::create_new(&path).map_err(fetch_error)?),
+                        )?;
+                        context.verify(&digest)?;
+                        cache.install(&digest, &path, &st.source_store, &mut context)?;
+                    }
+                    #[cfg(not(unix))]
+                    Location::File(_) => return Err(forbidden("local sources require Unix")),
+                    remote => {
+                        let mut partial = cache::Partial::open(
+                            data,
+                            &digest,
+                            &file.url,
+                            st.source_store.source_partial_bytes,
+                            opts,
+                        )?;
+                        let remote = transfer::Remote::new(
+                            remote,
+                            &policy,
+                            &file.url,
+                            token.as_deref(),
+                            deadline,
+                        )?;
+                        let result = runtime
+                            .block_on(until_cancelled(
+                                remote.download(&mut partial, &mut context, &digest),
+                                opts,
+                            ))
+                            .and_then(|result| result);
+                        drop(partial.file);
+                        if let Err(e) = result {
+                            if fs::metadata(&partial.path).is_ok_and(|m| m.len() == 0) {
+                                fs::remove_file(partial.path).map_err(fetch_error)?;
+                            }
+                            return Err(e);
+                        }
+                        if let Err(e) = context.verify(&digest) {
+                            fs::remove_file(partial.path).map_err(fetch_error)?;
+                            return Err(e);
+                        }
+                        cache.install(&digest, &partial.path, &st.source_store, &mut context)?;
+                        fs::rename(partial.path, &path).map_err(fetch_error)?;
+                    }
+                }
             }
-            if expected.is_some_and(|n| size != n)
-                || !file
-                    .sha256
-                    .eq_ignore_ascii_case(&recipe::hex(&digest.finalize()))
-            {
-                discard(dest)?;
-                return Err(fetch_error(format!(
-                    "source {} did not match its pinned checksum",
-                    file.url
-                )));
-            }
-            drop(dest);
-            fs::rename(partial, &path).map_err(sparkles::Error::from)?;
-            staged.insert(key, size);
-            size
+            disk = context.disk;
+            remaining -= context.size;
+            staged.insert(digest, context.size);
+            context.size
         };
         if file.byte_size.is_some_and(|expected| size != expected) {
             return Err(fetch_error(format!(
@@ -796,8 +808,7 @@ pub fn execute(
     } else {
         st.data_dir.as_path()
     };
-    let staging = data_dir.join(STAGING);
-    fs::create_dir_all(&staging).map_err(sparkles::Error::from)?;
+    let staging = cache::private_dir(data_dir, STAGING).map_err(sparkles::Error::from)?;
     let dir = tempfile::Builder::new()
         .prefix("load-")
         .tempdir_in(&staging)

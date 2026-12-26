@@ -1,8 +1,8 @@
 # C30: Resource catalog
 
-> **Status:** implemented in part (Phases 1 and 2)
+> **Status:** implemented in part (Phases 1, 2 and 3A)
 
-This spec covers a server-level catalog of versioned sources, vocabularies and datasets with a content-addressed source store, recipes and harvesters, load manifests, pinned imports, mirrors, IRI minting and licence records. The [Outcome](SPEC.md#outcome) records both shipped phases and
+This spec covers a server-level catalog of versioned sources, vocabularies and datasets with a content-addressed source store, recipes and harvesters, load manifests, pinned imports, mirrors, IRI minting and licence records. The [Outcome](SPEC.md#outcome) records the shipped phases and
 [roadmap item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds the remaining work.
 
 Phase 1 keeps versioned resources with pinned references, SPDX licence classes with
@@ -16,6 +16,11 @@ harvest previews, import locks and branch proposals, vocabulary graph bundles an
 IRI reservations. The
 [source manager API](../../API.md#source-manager) and
 [curated resource records](../../examples/resource-catalog/README.md) cover the workflow.
+
+[Phase 3A](SPEC.md#phase-3a-source-storage-and-transfer) shares verified zstd
+sources across datasets and supports parallel resumable downloads, S3 and
+allowlisted local files. Phases 3B and 3C cover permissions, monitoring, mirrors,
+accounting and the dataset and source management view.
 
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), the
 [Phase 1 plan](SPEC.md#phase-1-catalog-model-licences-and-vocabularies) and its

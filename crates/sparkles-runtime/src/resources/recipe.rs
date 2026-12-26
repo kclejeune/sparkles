@@ -353,17 +353,7 @@ pub(super) fn plan_checked<E: From<Error>>(
             {
                 continue;
             }
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(super::invalid(
-                    "recipe distributions need HTTP(S) URLs without user credentials or fragments",
-                )
-                .into());
-            }
+            super::load::Location::parse(&d.url)?;
             let format = syntax(input, d, filename)?;
             let sha256 = d.sha256.clone().ok_or_else(|| {
                 super::invalid(format!(

@@ -89,9 +89,11 @@ Sources stage and verify through **Datasets → Sources**, `sparkles source` or 
 MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-catalog/README.md));
 loading replaces selected graphs.
 
-The [source manager](../API.md#source-manager) resumes interrupted downloads by checksum
-and URL, verifies complete files and keeps graph provenance past commit pruning.
-Restricted distributions require acceptance and an operator bearer token. Review branches
+The [source manager](../API.md#source-manager) shares verified zstd objects across
+datasets, resumes HTTP and S3 downloads in parallel and reads allowlisted Unix files.
+The operator sets storage quotas, pins, S3 buckets and file roots on `serve`.
+Graph provenance survives commit pruning. Restricted sources require acceptance.
+Restricted HTTP downloads also require an operator bearer token. Review branches
 record proposed vocabulary locks with diffs and licence verdicts, and catalog search and
 OLS4 apply redistribution policy to authorized results only. Automatic remote mirroring is
 deferred.

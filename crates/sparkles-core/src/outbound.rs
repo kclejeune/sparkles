@@ -692,6 +692,11 @@ impl Download {
 
     /// A resumed download must cover the requested suffix of a known representation.
     pub fn suffix_size(&self, offset: u64) -> Option<u64> {
+        self.range_size(offset, None)
+    }
+
+    /// Total representation length only for exactly the requested inclusive range.
+    pub fn range_size(&self, offset: u64, end: Option<u64>) -> Option<u64> {
         let mut headers = self
             .0
             .headers()
@@ -704,8 +709,21 @@ impl Download {
         (headers.next().is_none()
             && first.parse::<u64>().ok()? == offset
             && offset < total
-            && last.parse::<u64>().ok()? == total - 1)
-            .then_some(total)
+            && end.is_none_or(|n| n >= offset && n < total)
+            && last.parse::<u64>().ok()? == end.unwrap_or(total - 1))
+        .then_some(total)
+    }
+
+    /// Only split an ordinary response when the origin advertises byte ranges.
+    pub fn accepts_ranges(&self) -> bool {
+        self.0
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"bytes"))
+    }
+
+    pub fn range_length(&self) -> Option<u64> {
+        self.0.content_length().filter(|_| self.accepts_ranges())
     }
 
     pub async fn chunk(&mut self) -> crate::Result<Option<impl AsRef<[u8]>>> {
@@ -1280,14 +1298,16 @@ impl OutboundPolicy {
         offset: u64,
         bearer: Option<&str>,
     ) -> crate::Result<Download> {
-        #[cfg(any(test, feature = "failpoints"))]
-        if probe::intercept(url) {
-            return Err(crate::Error::invalid("owned test refused outbound send"));
-        }
-        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
-        let u = self.check_url(url).map_err(failure)?;
-        let failed = Arc::new(Mutex::new(None));
-        if bearer.is_some()
+        self.open_source_range(url, deadline, offset, None, bearer)
+            .await
+    }
+
+    /// Static destination and credential checks also apply to local cache hits.
+    pub fn check_source_url(&self, url: &str, authenticated: bool) -> crate::Result<Url> {
+        let u = self
+            .check_url(url)
+            .map_err(|f| crate::Error::Invalid(f.to_string()))?;
+        if authenticated
             && (self.tls.insecure_skip_verify
                 || (u.scheme() != "https"
                     && !u
@@ -1298,12 +1318,33 @@ impl OutboundPolicy {
                 "source credentials require verified HTTPS or loopback",
             ));
         }
+        Ok(u)
+    }
+
+    /// Fetch a bounded byte range under the same credential and redirect policy.
+    pub async fn open_source_range(
+        &self,
+        url: &str,
+        deadline: Instant,
+        offset: u64,
+        end: Option<u64>,
+        bearer: Option<&str>,
+    ) -> crate::Result<Download> {
+        #[cfg(any(test, feature = "failpoints"))]
+        if probe::intercept(url) {
+            return Err(crate::Error::invalid("owned test refused outbound send"));
+        }
+        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
+        let u = self.check_source_url(url, bearer.is_some())?;
+        let failed = Arc::new(Mutex::new(None));
         let client = self.async_client(bearer.is_some(), url, deadline, &failed)?;
         let mut request = client
             .get(u)
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity");
-        if offset != 0 {
+        if let Some(end) = end {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-{end}"));
+        } else if offset != 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
         }
         if let Some(token) = bearer {

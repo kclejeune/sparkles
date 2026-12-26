@@ -402,6 +402,8 @@ pub struct ServeArgs {
     /// redistributed: `warn` reports it, `enforce` refuses it
     #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn, help_heading = "Datasets and storage")]
     pub license_policy: resources::license::Policy,
+    #[command(flatten, next_help_heading = "Datasets and storage")]
+    pub source_store: resources::load::SourceConfig,
     /// Stop the server when a dataset fails to open, instead of serving the others
     /// degraded
     #[arg(long, help_heading = "Datasets and storage")]
@@ -1062,6 +1064,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         shutdown_grace,
         ready_ignore_failed,
         license_policy,
+        source_store,
         require_all_datasets,
         open_threads,
         lazy_open,
@@ -1230,6 +1233,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.residency.idle = idle_unload.map(|s| Duration::from_secs(s.into()));
     st.ready_ignore_failed = ready_ignore_failed;
     st.license_policy = license_policy;
+    st.source_store = source_store;
     st.admission.profile = cli_memory_profile;
     st.admission.wait = Duration::from_secs_f64(query_admission_wait);
     let mode = spill.unwrap_or(SpillMode::On);
