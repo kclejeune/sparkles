@@ -739,6 +739,9 @@ impl<S: BlockScratch<E>, E> fsst::SuffixMeasure<E> for PrefixMeasure<'_, S> {
     }
 }
 
+/// Blocks that a sorted pass asks for at once, listed on the stack.
+const HINT_BATCH: usize = 512;
+
 /// Compile-time policy for admitting hint scratch vectors before read-ahead prefetching.
 trait HintAdmit {
     type Error;
@@ -2225,15 +2228,9 @@ impl Vocab {
                         let own = &rest[..rest.partition_point(|&x| x < end)];
                         ahead = child.ahead_for(own, base);
                         if ahead.end == 0 && own.len() > 1 {
-                            if S::ADMIT_PREFETCH {
-                                child.prefetch_local_with(
-                                    own,
-                                    base,
-                                    &mut ScratchHint(scratch, std::marker::PhantomData),
-                                )?;
-                            } else {
-                                let _ = child.prefetch_local_with(own, base, &mut Unlimited);
-                            }
+                            // `key` still holds the last partition's storage under the
+                            // caller's one charge, so this must not allocate
+                            child.prefetch_scattered(own, base);
                         }
                     }
                     ahead.at(child, local as usize / FC_BLOCK);
@@ -2282,7 +2279,7 @@ impl Vocab {
                     &mut ScratchHint(scratch, std::marker::PhantomData),
                 )?;
             } else {
-                self.prefetch_sorted(ids);
+                self.prefetch_scattered(ids, 0);
             }
         }
         // Rebuild in a local buffer, which the decode loops can keep in registers, and
@@ -2790,29 +2787,54 @@ impl Vocab {
         if !crate::index::io_hints() || !self.is_mapped() {
             return Ok(());
         }
+        if !A::CHECKED {
+            self.prefetch_scattered(ids, base);
+            return Ok(());
+        }
         let ids = &ids[..ids.partition_point(|&id| id - base < self.len)];
-        let blocks = if A::CHECKED {
-            let count = ids.len();
-            let bytes = count
-                .checked_mul(std::mem::size_of::<usize>())
-                .ok_or_else(|| admit.invalid_err("vocabulary hint size overflow"))?;
-            admit.admit(bytes)?;
-            let mut blocks = Vec::new();
-            blocks
-                .try_reserve_exact(count)
-                .map_err(|_| admit.invalid_err("vocabulary hint allocation failed"))?;
-            if blocks.capacity() != count {
-                return Err(admit.invalid_err("vocabulary hint capacity exceeds admission"));
-            }
-            blocks.extend(ids.iter().map(|&id| (id - base) as usize / FC_BLOCK));
-            blocks
-        } else {
-            ids.iter()
-                .map(|&id| (id - base) as usize / FC_BLOCK)
-                .collect()
-        };
-        self.prefetch_blocks(blocks);
+        let count = ids.len();
+        let bytes = count
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or_else(|| admit.invalid_err("vocabulary hint size overflow"))?;
+        admit.admit(bytes)?;
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(count)
+            .map_err(|_| admit.invalid_err("vocabulary hint allocation failed"))?;
+        if blocks.capacity() != count {
+            return Err(admit.invalid_err("vocabulary hint capacity exceeds admission"));
+        }
+        blocks.extend(ids.iter().map(|&id| (id - base) as usize / FC_BLOCK));
+        self.prefetch_blocks(&mut blocks);
         Ok(())
+    }
+
+    /// Ask for the blocks of sorted ids that count from `base`, without a heap allocation:
+    /// a sorted pass can hold a key buffer that uses up its caller's memory charge. The
+    /// blocks go out in batches from the stack, so requests join only within a batch.
+    fn prefetch_scattered(&self, ids: &[u64], base: u64) {
+        if !crate::index::io_hints() || !self.is_mapped() {
+            return;
+        }
+        let mut batch = [0; HINT_BATCH];
+        let mut n = 0;
+        for &id in ids {
+            let local = id - base;
+            if local >= self.len {
+                break;
+            }
+            let b = local as usize / FC_BLOCK;
+            if n > 0 && batch[n - 1] == b {
+                continue;
+            }
+            if n == HINT_BATCH {
+                self.prefetch_blocks(&mut batch);
+                n = 0;
+            }
+            batch[n] = b;
+            n += 1;
+        }
+        self.prefetch_blocks(&mut batch[..n]);
     }
 
     /// Whether the terms and offsets of this vocabulary file are mapped, so that read
@@ -2847,7 +2869,9 @@ impl Vocab {
                 == 0
     }
 
-    fn prefetch_blocks(&self, mut blocks: Vec<usize>) {
+    /// Ask for the sorted `blocks` that nothing has asked for, which end up at the front of
+    /// the slice.
+    fn prefetch_blocks(&self, blocks: &mut [usize]) {
         const GAP: usize = 64 << 10;
         fn advise(file: IoFile, m: &Mmap, ranges: impl Iterator<Item = (usize, usize)>) {
             let mut cur: Option<(usize, usize)> = None;
@@ -2872,10 +2896,9 @@ impl Vocab {
         let (Bytes::Map(data), Bytes::Map(offsets)) = (&self.data, &self.offsets) else {
             return;
         };
-        blocks.dedup();
         let mut word_at = usize::MAX;
         let mut seen = 0;
-        blocks.retain(|&b| {
+        let mut unseen = |b: usize| {
             let at = b / 64;
             let word = &self.prefetched[at];
             if word_at != at {
@@ -2888,7 +2911,15 @@ impl Vocab {
             }
             seen |= bit;
             word.fetch_or(bit, AtomicOrdering::Relaxed) & bit == 0
-        });
+        };
+        let mut kept = 0;
+        for i in 0..blocks.len() {
+            if unseen(blocks[i]) {
+                blocks[kept] = blocks[i];
+                kept += 1;
+            }
+        }
+        let blocks = &blocks[..kept];
         advise(
             IoFile::VocabOff,
             offsets,
@@ -5711,6 +5742,58 @@ mod tests {
             })
             .collect();
         (dirs, v)
+    }
+
+    #[test]
+    fn a_sorted_pass_over_partitions_admits_all_that_it_allocates() {
+        let n = 40 * FC_BLOCK;
+        // pairs of ids in blocks apart, too few in a partition for a dense pass
+        let ids: Vec<u64> = (0..3 * n as u64)
+            .step_by(7 * FC_BLOCK)
+            .flat_map(|id| [id, id + 1])
+            .collect();
+        let run = |owned: bool| {
+            let (_dirs, v) = three_partitions(n);
+            let mut reserved = Vec::with_capacity(1024);
+            let mut read = 0;
+            let (_, heap) = crate::test_alloc::record_alloc_stats(|| {
+                let reserve = |bytes| {
+                    reserved.push(bytes);
+                    Ok(())
+                };
+                let visit = |id: u64, key: &[u8]| {
+                    assert_eq!(key.len(), 11);
+                    assert_eq!(id, ids[read]);
+                    read += 1;
+                    Ok::<_, crate::Error>(())
+                };
+                if owned {
+                    v.get_sorted_owned_with_ahead(&ids, reserve, visit, true)
+                } else {
+                    v.get_sorted_checked(&ids, reserve, visit)
+                }
+                .unwrap()
+            });
+            assert_eq!(read, ids.len());
+            // one buffer lives through the pass: its charge never shrinks under it, and
+            // nothing else is allocated beside it
+            assert!(reserved.is_sorted(), "{reserved:?}");
+            assert!(heap.peak_live <= 2 * reserved.last().unwrap());
+            assert!(heap.total_alloc <= reserved.iter().sum::<usize>());
+            if crate::index::io_hints() {
+                let want = |part: u64| {
+                    let mut blocks: Vec<_> = (ids.iter())
+                        .filter(|&&id| id / n as u64 == part)
+                        .map(|&id| (id % n as u64) as usize / FC_BLOCK)
+                        .collect();
+                    blocks.dedup();
+                    blocks
+                };
+                assert_eq!(hinted_blocks(&v), [want(0), want(1), want(2)]);
+            }
+        };
+        run(true);
+        run(false);
     }
 
     /// The front-coded blocks of each partition that a hint asked for.
