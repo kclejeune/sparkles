@@ -4365,11 +4365,11 @@ async fn p2_1_unverified_410_retains_validated_lag_and_does_not_inflate_head() {
 
     // The capture succeeds and the copy of the settings after it does not, which shows.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while *fh.last_error.lock() != Some(ReplicationFailure::SettingsSync) {
+    while fh.last_failure() != Some(ReplicationFailure::SettingsSync) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "a failed settings sync after a capture was not recorded: {:?}",
-            *fh.last_error.lock()
+            fh.last_failure()
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -10424,6 +10424,15 @@ fn a_follower_reports_failures_without_their_causes() {
     };
     fh.fail(ReplicationFailure::Apply, cause);
     check("apply-failed");
+    // a failed copy of the settings outlives a failure after it
+    fh.fail(ReplicationFailure::SettingsSync, cause);
+    check("settings-sync-failed");
+    fh.fail(ReplicationFailure::PrimaryUnreachable, cause);
+    check("primary-unreachable");
+    fh.recovered();
+    check("settings-sync-failed");
+    fh.settings_synced();
+    assert_eq!(fh.last_failure(), None);
     fh.set_state(FollowerState::Stalled(cause.into()));
     check("storage-full");
     fh.set_state(FollowerState::Diverged(cause.into()));
@@ -10431,7 +10440,8 @@ fn a_follower_reports_failures_without_their_causes() {
 }
 
 /// A follower whose polls succeed while the settings do not copy keeps reporting
-/// `settings-sync-failed`, until a copy succeeds.
+/// `settings-sync-failed`, until a copy succeeds. Another failure between two polls hides
+/// it for as long as that one lasts.
 #[tokio::test]
 async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
     use axum::Router;
@@ -10487,16 +10497,27 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
     .unwrap();
     let refuse = Arc::new(AtomicBool::new(true));
     let polls = Arc::new(AtomicUsize::new(0));
+    // whether polls fail, and whether their answers name the settings
+    let down = Arc::new(AtomicBool::new(false));
+    let tagged = Arc::new(AtomicBool::new(true));
     let id = replica.st.get("ds").unwrap().store.dataset_id().to_string();
     let (refused, polled) = (refuse.clone(), polls.clone());
+    let (is_down, is_tagged) = (down.clone(), tagged.clone());
     let mock = Router::new()
         .route(
             "/$/replication/ds/commits",
             get(move || {
                 polled.fetch_add(1, Ordering::SeqCst);
                 let (id, tag) = (id.clone(), tag.clone());
+                let (down, tagged) = (
+                    is_down.load(Ordering::SeqCst),
+                    is_tagged.load(Ordering::SeqCst),
+                );
                 async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                    if down {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
                     let mut resp = (StatusCode::OK, Vec::<u8>::new()).into_response();
                     let h = resp.headers_mut();
                     h.insert(SPARKLES_DATASET_ID, id.parse().unwrap());
@@ -10505,10 +10526,12 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
                         sparkles_runtime::replication::SPARKLES_REPLICATION_NEXT,
                         "1".parse().unwrap(),
                     );
-                    h.insert(
-                        sparkles_runtime::replication::SPARKLES_SETTINGS_TAG,
-                        tag.parse().unwrap(),
-                    );
+                    if tagged {
+                        h.insert(
+                            sparkles_runtime::replication::SPARKLES_SETTINGS_TAG,
+                            tag.parse().unwrap(),
+                        );
+                    }
                     resp
                 }
             }),
@@ -10571,7 +10594,32 @@ async fn a_failed_settings_sync_stays_in_the_status_until_one_succeeds() {
         assert_eq!(st["lastErrorCode"], "settings-sync-failed", "{st}");
         assert_eq!(st["state"], "following", "{st}");
     }
+    // another failure takes its place, and answers without a settings tag bring it back
+    tagged.store(false, Ordering::SeqCst);
+    down.store(true, Ordering::SeqCst);
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = status().await;
+        if st["lastErrorCode"] != "settings-sync-failed" {
+            assert!(st["lastErrorCode"].is_string(), "{st}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "{st}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    down.store(false, Ordering::SeqCst);
+    fh.wake.notify_one();
+    wait(json!("settings-sync-failed")).await;
+    let before = polls.load(Ordering::SeqCst);
+    while polls.load(Ordering::SeqCst) < before + 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let st = status().await;
+    assert_eq!(st["lastErrorCode"], "settings-sync-failed", "{st}");
+    assert_eq!(st["state"], "following", "{st}");
+    // only a copy clears it
     refuse.store(false, Ordering::SeqCst);
+    tagged.store(true, Ordering::SeqCst);
     wait(J::Null).await;
     mock_task.abort();
 }

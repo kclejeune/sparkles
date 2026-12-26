@@ -221,7 +221,11 @@ pub struct FollowerHandle {
     /// cleared to `None` once caught up (`applied >= primary_head`; spec F10 §13.3, P2-2).
     pub lag_since_boottime_ms: Mutex<Option<u64>>,
     pub last_contact_boottime_ms: Mutex<Option<u64>>,
+    /// The last failure other than one of the settings.
     pub last_error: Mutex<Option<ReplicationFailure>>,
+    /// Whether the last copy of the settings failed. It is kept apart from `last_error`,
+    /// because other failures come and go before the next copy succeeds.
+    settings_failed: AtomicBool,
     /// Sticky divergence reason preserved independently of the operator's `paused` flag
     /// until the follower handle is replaced by a successful reseed or role transition.
     pub diverged: Mutex<Option<String>>,
@@ -258,6 +262,7 @@ impl FollowerHandle {
             lag_since_boottime_ms: Mutex::new(None),
             last_contact_boottime_ms: Mutex::new(None),
             last_error: Mutex::new(None),
+            settings_failed: AtomicBool::new(false),
             diverged: Mutex::new(diverged),
             paused: Mutex::new(paused),
             stopped: Arc::new(Mutex::new(false)),
@@ -287,24 +292,35 @@ impl FollowerHandle {
             code = failure.code(),
             "replication failed: {cause}"
         );
-        *self.last_error.lock() = Some(failure);
+        if failure == ReplicationFailure::SettingsSync {
+            self.settings_failed.store(true, Ordering::Release);
+            // the primary answered before the copy, so an older failure is over
+            *self.last_error.lock() = None;
+        } else {
+            *self.last_error.lock() = Some(failure);
+        }
+    }
+
+    /// The failure that the status reports. A failed copy of the settings shows once no
+    /// other failure hides it.
+    pub fn last_failure(&self) -> Option<ReplicationFailure> {
+        let last = *self.last_error.lock();
+        last.or_else(|| {
+            self.settings_failed
+                .load(Ordering::Acquire)
+                .then_some(ReplicationFailure::SettingsSync)
+        })
     }
 
     /// Clear the last failure once the primary's answer was used. A failed copy of the
     /// settings stays until [`settings_synced`](Self::settings_synced).
     pub fn recovered(&self) {
-        let mut last = self.last_error.lock();
-        if *last != Some(ReplicationFailure::SettingsSync) {
-            *last = None;
-        }
+        *self.last_error.lock() = None;
     }
 
     /// Clear a failed copy of the settings, since the replica now has the primary's.
     pub fn settings_synced(&self) {
-        let mut last = self.last_error.lock();
-        if *last == Some(ReplicationFailure::SettingsSync) {
-            *last = None;
-        }
+        self.settings_failed.store(false, Ordering::Release);
     }
 
     pub fn set_state(&self, st: FollowerState) {
@@ -517,7 +533,7 @@ impl FollowerHandle {
             lag_since.map(|t0| now_boot.saturating_sub(t0))
         };
 
-        let last_error = state.failure().or_else(|| *self.last_error.lock());
+        let last_error = state.failure().or_else(|| self.last_failure());
 
         FollowerSnapshot {
             state: state.as_str().into(),
