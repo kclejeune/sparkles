@@ -662,7 +662,7 @@ fn minus_on_one_bound_variable_is_an_anti_join() {
         // both sides sorted on ?p: merge
         "SELECT ?p WHERE { ?p a ex:C1 MINUS { ?p ex:wrote ?d } }",
         "SELECT (COUNT(*) AS ?c) WHERE { ?p a ex:C0 MINUS { ?p ex:wrote ?d } }",
-        // the right side sorted on another variable: hash probe
+        // the right side sorted on another variable: a compact set of its keys
         "SELECT ?p ?d WHERE { ?p ex:wrote ?d MINUS { ?d ex:by ?q } }",
         "SELECT ?d WHERE { ?p ex:wrote ?d MINUS { ?x ex:by ?p } }",
         // literals and duplicates on the left
@@ -675,7 +675,7 @@ fn minus_on_one_bound_variable_is_an_anti_join() {
         while let Some(p) = stack.pop() {
             if p.operator == "Minus" {
                 let how = if q.contains("ex:by") || q.contains("ex:age") {
-                    "hash"
+                    "compact key set"
                 } else {
                     "merge"
                 };

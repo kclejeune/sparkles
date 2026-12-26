@@ -4,7 +4,8 @@
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
 use sparkles_core::sparql::{
-    CursorOptions, CursorStatus, FallbackPolicy, QueryOptions, QueryResult, query, select_cursor,
+    CursorOptions, CursorStatus, FallbackPolicy, Optimizations, QueryOptions, QueryResult, query,
+    select_cursor,
 };
 use sparkles_core::spill::{Fault, Spill, SpillOptions};
 use sparkles_core::store::{Store, StoreOptions};
@@ -828,6 +829,7 @@ fn an_eager_join_whose_build_does_not_fit_spills_instead_of_failing() {
         max_memory_bytes: Some(EAGER_BUILD_MEMORY),
         spill,
         no_cache: true,
+        optimizations: Some(row_index_builds()),
         ..Default::default()
     };
     let failed = query(s.snapshot(), q, &options(None));
@@ -862,6 +864,7 @@ fn an_eager_join_whose_build_does_not_fit_spills_instead_of_failing() {
         &QueryOptions {
             work: Some(unspilled.clone()),
             no_cache: true,
+            optimizations: Some(row_index_builds()),
             ..Default::default()
         },
     )
@@ -876,6 +879,12 @@ fn an_eager_join_whose_build_does_not_fit_spills_instead_of_failing() {
 /// about 50,000 keys, beside the two inputs of about 1.4 MiB, while it fits the table of
 /// the output's 10,000 rows. The decoded terms of those rows do not fit it all at once.
 const EAGER_BUILD_MEMORY: u64 = 3 << 20;
+
+/// The optimizations without the compact key set, which fits a MINUS's right input in
+/// [`EAGER_BUILD_MEMORY`]. The MINUS then builds the row index that these tests spill.
+fn row_index_builds() -> Optimizations {
+    Optimizations::ALL.disable("keyset_filter").unwrap()
+}
 
 /// An inner join, an OPTIONAL with and without a filter, and a MINUS whose right input
 /// is a join each fail [`EAGER_BUILD_MEMORY`] without spill, because their builds do not
@@ -897,6 +906,7 @@ fn other_eager_joins_whose_build_does_not_fit_spill_to_their_answers() {
         max_memory_bytes: Some(EAGER_BUILD_MEMORY),
         spill,
         no_cache: true,
+        optimizations: Some(row_index_builds()),
         ..Default::default()
     };
     for q in &queries {
