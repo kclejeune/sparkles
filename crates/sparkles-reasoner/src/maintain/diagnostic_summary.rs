@@ -483,7 +483,8 @@ pub fn literal_typings_controlled_guarded(
     let _buf_held = Held::try_new(&budget, 32 * 1024)?;
     let ty_term = Term::NamedNode(rdf::TYPE.into_owned());
     let mut found: FxHashMap<Keys, ((Literal, NamedNode), Held)> = FxHashMap::default();
-    let consistent = scan_controlled(root, &meta, controls, &budget, |added, keys, mut held| {
+    let poll = || check(controls);
+    let consistent = scan_controlled(root, &meta, &poll, &budget, |added, keys, mut held| {
         check(controls)?;
         if !added {
             found.remove(&keys);
@@ -541,16 +542,125 @@ pub fn literal_typings_controlled_guarded(
     )))
 }
 
+/// The heap bytes charged for a term key of `length` bytes.
+fn key_charge(length: usize) -> usize {
+    length.max(8)
+}
+
+/// The facts that a replay of the saved files holds so far. The table grows beside its
+/// replacement, so both are charged while the facts move.
+struct Replay {
+    facts: FxHashSet<Keys>,
+    table: Held,
+    keys: Held,
+}
+
+impl Replay {
+    fn insert(
+        &mut self,
+        fact: Keys,
+        mut held: Held,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.facts.contains(&fact) {
+            return Ok(());
+        }
+        if self.facts.len() == self.facts.capacity() {
+            let room = self.facts.len().saturating_mul(2).max(16);
+            let table = Held::try_new_exact(
+                self.table.budget(),
+                table_bytes(table_capacity(room), size_of::<Keys>()),
+            )?;
+            let mut next = FxHashSet::with_capacity_and_hasher(room, Default::default());
+            for (index, fact) in self.facts.drain().enumerate() {
+                if index.is_multiple_of(1024) {
+                    check()?;
+                }
+                next.insert(fact);
+            }
+            self.facts = next;
+            self.table = table;
+        }
+        self.keys.try_merge(&mut held)?;
+        self.facts.insert(fact);
+        Ok(())
+    }
+
+    fn remove(&mut self, fact: &Keys) {
+        if self.facts.remove(fact) {
+            self.keys
+                .shrink(fact.iter().map(|key| key_charge(key.len())).sum());
+        }
+    }
+}
+
+/// The generalized facts saved for the materialization at `commit`, as term keys. The
+/// facts, the table that applies the log to them and the read buffers are charged to
+/// `budget` as they grow, and `check` stops the replay between keys.
+pub(super) fn read_saved(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    commit: u64,
+    digest: u64,
+    budget: &Arc<Budget>,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Saved> {
+    check()?;
+    let Ok(file) = std::fs::metadata(root.join(SAVED_META)) else {
+        return Ok(Saved::Missing);
+    };
+    // the file, what it decodes to, and the two file buffers
+    let length = usize::try_from(file.len()).unwrap_or(usize::MAX);
+    let _read = Held::try_new(budget, length.saturating_mul(2).saturating_add(32 * 1024))?;
+    let Some(meta) = saved_meta(root, dataset_id, commit) else {
+        return Ok(Saved::Missing);
+    };
+    if meta.rules != format!("{digest:016x}") {
+        return Ok(Saved::OtherRules);
+    }
+    let mut replay = Replay {
+        facts: FxHashSet::default(),
+        table: Held::new(budget),
+        keys: Held::new(budget),
+    };
+    let consistent = scan_controlled(root, &meta, check, budget, |added, fact, held| {
+        if added {
+            replay.insert(fact, held, check)?;
+        } else {
+            replay.remove(&fact);
+        }
+        Ok(())
+    })?;
+    if !consistent {
+        return Ok(Saved::Missing);
+    }
+    let Replay {
+        facts,
+        table,
+        keys: mut held,
+    } = replay;
+    held.try_grow(facts.len().saturating_mul(size_of::<Keys>()))?;
+    let mut out = Vec::with_capacity(facts.len());
+    for (index, fact) in facts.into_iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            check()?;
+        }
+        out.push(fact);
+    }
+    drop(table);
+    Ok(Saved::Found(meta, out, held))
+}
+
 fn keys<R: std::io::Read>(
     reader: &mut Hashing<R>,
     end: u64,
-    controls: &DiagnosticControls,
+    check: &dyn Fn() -> anyhow::Result<()>,
     budget: &Arc<Budget>,
 ) -> anyhow::Result<Option<(Keys, Held)>> {
     let mut held = Held::new(budget);
     let mut triple: Keys = Default::default();
     for key in &mut triple {
-        check(controls)?;
+        check()?;
         let mut length = [0u8; 4];
         if reader.read_exact(&mut length).is_err() {
             return Ok(None);
@@ -560,8 +670,7 @@ fn keys<R: std::io::Read>(
             return Ok(None);
         }
         let length = length as usize;
-        let charge = length.max(8);
-        held.try_grow(charge)?;
+        held.try_grow(key_charge(length))?;
         key.resize(length, 0);
         if reader.read_exact(key).is_err() {
             return Ok(None);
@@ -573,7 +682,7 @@ fn keys<R: std::io::Read>(
 fn scan_controlled(
     root: &Path,
     meta: &SavedMeta,
-    controls: &DiagnosticControls,
+    check: &dyn Fn() -> anyhow::Result<()>,
     budget: &Arc<Budget>,
     mut visit: impl FnMut(bool, Keys, Held) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
@@ -592,7 +701,7 @@ fn scan_controlled(
         return Ok(false);
     }
     for _ in 0..meta.triples {
-        let Some((keys, held)) = keys(&mut reader, meta.bytes, controls, budget)? else {
+        let Some((keys, held)) = keys(&mut reader, meta.bytes, check, budget)? else {
             return Ok(false);
         };
         visit(true, keys, held)?;
@@ -612,12 +721,12 @@ fn scan_controlled(
     };
     let mut reader = Hashing::new(std::io::BufReader::new(file.take(meta.log_bytes)));
     while reader.n < meta.log_bytes {
-        check(controls)?;
+        check()?;
         let mut operation = [0u8; 1];
         if reader.read_exact(&mut operation).is_err() {
             return Ok(false);
         }
-        let Some((keys, held)) = keys(&mut reader, meta.log_bytes, controls, budget)? else {
+        let Some((keys, held)) = keys(&mut reader, meta.log_bytes, check, budget)? else {
             return Ok(false);
         };
         match operation[0] {

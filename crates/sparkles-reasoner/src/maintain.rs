@@ -11,6 +11,7 @@
 //! to the run's commit and rules by `reasoning-generalized.json`.
 
 mod diagnostic_summary;
+use diagnostic_summary::read_saved;
 pub use diagnostic_summary::{literal_typings_controlled, literal_typings_controlled_guarded};
 
 use crate::INFERRED_GRAPH;
@@ -236,16 +237,11 @@ impl Cache {
             (Some(keys), _) => keys,
             (None, None) => return Ok(None),
             (None, Some(root)) => {
-                let Some(meta) = saved_meta(root, store.dataset_id(), commit) else {
-                    return Ok(None);
-                };
-                // the keys as read, and the table that applies the log to them
-                let bytes = meta.bytes.saturating_add(meta.log_bytes).saturating_mul(2);
-                held.try_grow(usize::try_from(bytes).unwrap_or(usize::MAX))?;
-                let facts = usize::try_from(meta.triples).unwrap_or(usize::MAX);
-                held.try_grow(table_bytes(table_capacity(facts), size_of::<Keys>()))?;
-                match read_saved(root, store.dataset_id(), commit, digest)? {
-                    Saved::Found(_, keys) => keys,
+                match read_saved(root, store.dataset_id(), commit, digest, &budget, check)? {
+                    Saved::Found(_, keys, read) => {
+                        held = read;
+                        keys
+                    }
                     Saved::OtherRules | Saved::Missing => return Ok(None),
                 }
             }
@@ -1580,7 +1576,10 @@ pub(crate) fn previous(
         .and_then(|c| c.seed.as_ref())
         .filter(|s| s.base.dataset_id == dataset_id && s.base.commit == since);
     let root = store.root();
-    let read;
+    let check = || crate::check_run_controls(opts);
+    // Declared before the facts, so that the charge outlives them.
+    let mut read_held = None;
+    let mut read = Vec::new();
     let (meta, keys) = if let Some(seed) = seed {
         if seed.digest != digest {
             return Err(rules_changed().into());
@@ -1597,11 +1596,12 @@ pub(crate) fn previous(
             })
             .into());
         };
-        match read_saved(root, dataset_id, since, digest)? {
-            Saved::Found(meta, _) if meta.input_graphs() != inputs => {
+        match read_saved(root, dataset_id, since, digest, budget, &check)? {
+            Saved::Found(meta, ..) if meta.input_graphs() != inputs => {
                 return Err(inputs_changed().into());
             }
-            Saved::Found(meta, keys) => {
+            Saved::Found(meta, keys, held) => {
+                read_held = Some(held);
                 read = keys;
                 (Some(meta), &read)
             }
@@ -1625,18 +1625,29 @@ pub(crate) fn previous(
         table_bytes(table_capacity(keys.len()), size_of::<Triple>()),
     )?;
     let mut generalized = FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
-    for k in keys {
+    for (i, k) in keys.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check()?;
+        }
         // Literals that ids hold inline and blank nodes are not in the vocabulary, so
         // their keys are decoded. A local id in place of theirs would leave the fact out
         // of joins and deletions.
-        let id = |b: &[u8]| match b.first() {
-            Some(b'"' | b'_') => terms.try_id_for(&sparkles_core::id::key_to_term(b)),
-            _ => terms.try_id_for_key(b),
+        let id = |b: &[u8]| -> anyhow::Result<u64> {
+            if !matches!(b.first(), Some(b'"' | b'_')) {
+                return terms.try_id_for_key_controlled(b, check);
+            }
+            let (term, scratch) = crate::terms::decode_key_controlled(b, budget)?;
+            let id = terms.try_id_for_controlled(&term, check);
+            drop(term);
+            drop(scratch);
+            id
         };
         generalized.insert([id(&k[0])?, id(&k[1])?, id(&k[2])?]);
     }
+    drop(read);
+    drop(read_held);
     budget.check()?;
-    let closure = reconstruct(snap, terms, &changes, &generalized, run_ids, budget)?;
+    let closure = reconstruct(snap, terms, &changes, &generalized, run_ids, budget, &check)?;
     let witnesses = witnesses.zip(root).and_then(|(max, root)| {
         crate::witness::persist::Scope {
             store,
@@ -1686,10 +1697,14 @@ fn remap_set(
     Ok(())
 }
 
+/// The facts probed against the input graphs between two polls of a rebuild.
+const PROBE_STEP: usize = 1 << 18;
+
 /// The closure as of the previous run, over the input graphs of `snap` (`inputs`, in the
 /// order the run resolved them): the inferred graph then and the generalized facts, as
 /// its derived tier. A fact the input graphs held then is not a derived fact, so the
 /// facts of the inferred graph are probed against the input graphs in one sorted pass.
+/// `check` stops it.
 fn reconstruct(
     snap: &Arc<Snapshot>,
     terms: Terms,
@@ -1697,7 +1712,9 @@ fn reconstruct(
     generalized: &FxHashSet<Triple>,
     inputs: &[Id],
     budget: &Arc<Budget>,
+    check: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Closure> {
+    check()?;
     let base = Arc::new(Base::new(snap.clone(), inputs)?);
     let inferred = snap.lookup_iri(INFERRED_GRAPH);
     let m = match inferred {
@@ -1717,7 +1734,15 @@ fn reconstruct(
     let mut derived: Vec<Triple> = Vec::with_capacity(n);
     if let Some(g) = inferred {
         let skip: FxHashSet<Triple> = ch.inferred_added.iter().copied().collect();
+        let mut stopped = None;
+        let mut rows = 0usize;
         snap.scan(Perm::Gspo, &[g.0], |c| {
+            let poll = matches!(c, Chunk::Block(..)) || rows.is_multiple_of(1024);
+            rows += 1;
+            if poll && let Err(error) = check() {
+                stopped = Some(error);
+                return Ok(false);
+            }
             match c {
                 Chunk::Block(b, s, e) => derived.extend(
                     (s..e)
@@ -1733,13 +1758,21 @@ fn reconstruct(
             }
             Ok(true)
         })?;
+        if let Some(error) = stopped {
+            return Err(error);
+        }
     }
     derived.extend(&ch.inferred_removed);
     derived.sort_unstable();
     derived.dedup();
+    check()?;
     // a fact the input graphs held at the previous run is explicit there: one they hold
     // now that was not added since, or one removed since
-    let now = base.contains_sorted(&derived)?;
+    let mut now = Vec::with_capacity(derived.len());
+    for part in derived.chunks(PROBE_STEP) {
+        check()?;
+        now.extend(base.contains_sorted(part)?);
+    }
     let added: FxHashSet<Triple> = ch.base_added.iter().copied().collect();
     let removed: FxHashSet<Triple> = ch.base_removed.iter().copied().collect();
     let mut i = 0;
@@ -1750,8 +1783,28 @@ fn reconstruct(
     });
     drop((now, added, removed));
     let mut graph = Graph::try_with_base_capacity(base, derived.len() + generalized.len(), budget)?;
-    graph.try_add_batch(derived)?;
-    graph.try_add_batch(generalized.iter().copied())?;
+    let mut stopped = None;
+    let mut polled = |(i, t): (usize, Triple)| {
+        if stopped.is_none()
+            && i.is_multiple_of(1024)
+            && let Err(error) = check()
+        {
+            stopped = Some(error);
+        }
+        stopped.is_none().then_some(t)
+    };
+    graph.try_add_batch(derived.into_iter().enumerate().map_while(&mut polled))?;
+    graph.try_add_batch(
+        generalized
+            .iter()
+            .copied()
+            .enumerate()
+            .map_while(&mut polled),
+    )?;
+    if let Some(error) = stopped {
+        return Err(error);
+    }
+    check()?;
     drop(held);
     Closure::new(graph, terms)
 }
@@ -2517,7 +2570,8 @@ pub(crate) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 type Keys = [Vec<u8>; 3];
 
 enum Saved {
-    Found(SavedMeta, Vec<Keys>),
+    /// the facts as term keys, with their charge
+    Found(SavedMeta, Vec<Keys>, Held),
     /// saved for the commit, with other rules
     OtherRules,
     Missing,
@@ -2639,34 +2693,6 @@ fn scan_saved(root: &Path, meta: &SavedMeta, mut f: impl FnMut(bool, Keys)) -> b
         }
     }
     r.n == meta.log_bytes && r.checksum() == meta.log_checksum
-}
-
-/// The generalized facts saved for the materialization at `commit`, as term keys.
-fn read_saved(
-    root: &Path,
-    dataset_id: uuid::Uuid,
-    commit: u64,
-    digest: u64,
-) -> anyhow::Result<Saved> {
-    let Some(meta) = saved_meta(root, dataset_id, commit) else {
-        return Ok(Saved::Missing);
-    };
-    if meta.rules != format!("{digest:016x}") {
-        return Ok(Saved::OtherRules);
-    }
-    let mut set: FxHashSet<Keys> = FxHashSet::default();
-    let consistent = scan_saved(root, &meta, |added, k| {
-        if added {
-            set.insert(k);
-        } else {
-            set.remove(&k);
-        }
-    });
-    Ok(if consistent {
-        Saved::Found(meta, set.into_iter().collect())
-    } else {
-        Saved::Missing
-    })
 }
 
 /// The literal typings among the generalized facts of the materialization at `commit` of

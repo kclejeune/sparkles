@@ -1455,3 +1455,127 @@ fn saved_generalized_facts_keep_inline_and_blank_terms() {
         }
     }
 }
+
+/// Files whose log adds `added` facts to a `.bin` of one, saved for commit 1.
+fn saved_with_log(added: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let base = bin(&[key("a")], 1);
+    let mut log = Vec::new();
+    for i in 0..added {
+        record(&mut log, b'+', &key(&format!("k{i}")));
+    }
+    // Removing and adding facts again leaves the table's tombstones to be cleared.
+    for i in 0..added / 2 {
+        record(&mut log, b'-', &key(&format!("k{i}")));
+        record(&mut log, b'+', &key(&format!("again{i}")));
+    }
+    let meta = SavedMeta {
+        dataset_id: uuid::Uuid::nil().to_string(),
+        commit: 1,
+        rules: format!("{:016x}", 7),
+        triples: 1,
+        bytes: base.len() as u64,
+        checksum: checksum(&base),
+        log_bytes: log.len() as u64,
+        log_checksum: checksum(&log),
+        inputs: None,
+    };
+    std::fs::write(dir.path().join(SAVED_BIN), base).unwrap();
+    std::fs::write(dir.path().join(SAVED_LOG), log).unwrap();
+    std::fs::write(
+        dir.path().join(SAVED_META),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_saved_log_is_replayed_under_the_budget_and_its_controls() {
+    const ADDED: usize = 20_000;
+    let dir = saved_with_log(ADDED);
+    let read = |budget: &Arc<Budget>, check: &dyn Fn() -> anyhow::Result<()>| {
+        diagnostic_summary::read_saved(dir.path(), uuid::Uuid::nil(), 1, 7, budget, check)
+    };
+    let free = || Ok(());
+
+    let budget = Budget::with_parent(None, None);
+    let Saved::Found(_, facts, held) = read(&budget, &free).unwrap() else {
+        panic!("the saved facts were not found");
+    };
+    assert_eq!(facts.len(), ADDED + 1);
+    let distinct: FxHashSet<&Keys> = facts.iter().collect();
+    assert_eq!(distinct.len(), facts.len());
+    let payload: usize = facts
+        .iter()
+        .map(|fact| size_of::<Keys>() + fact.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    assert!(held.bytes() >= payload, "{} {payload}", held.bytes());
+    drop(held);
+    assert_eq!(budget.used(), 0);
+
+    // The one fact of the `.bin` says nothing of the size of the log.
+    let small = Budget::with_parent(Some(payload), None);
+    let error = read(&small, &free).map(|_| ()).unwrap_err();
+    assert!(error.is::<crate::MemoryLimitExceeded>(), "{error:?}");
+    assert_eq!(small.used(), 0);
+
+    // A replay stops where it is asked to, long before its end.
+    let polls = std::cell::Cell::new(0usize);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        anyhow::ensure!(polls.get() < 100, "stopped");
+        Ok(())
+    };
+    let error = read(&budget, &stop).map(|_| ()).unwrap_err();
+    assert_eq!((error.to_string().as_str(), polls.get()), ("stopped", 100));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn a_run_from_saved_facts_stops_while_it_rebuilds_the_closure() {
+    let snap = {
+        let store = Store::in_memory(Default::default());
+        let body: String = (0..5_000)
+            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> . "))
+            .collect();
+        run(
+            &store,
+            &format!("INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{ {body} }} }}"),
+        );
+        store.snapshot()
+    };
+    let budget = Budget::with_parent(None, None);
+    let rebuild = |check: &dyn Fn() -> anyhow::Result<()>| {
+        reconstruct(
+            &snap,
+            Terms::new_in(snap.clone(), &budget).unwrap(),
+            &Changes::default(),
+            &FxHashSet::default(),
+            &[Id::DEFAULT_GRAPH],
+            &budget,
+            check,
+        )
+        .map(|_| ())
+    };
+    let polls = std::cell::Cell::new(0usize);
+    rebuild(&|| {
+        polls.set(polls.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    let all = polls.get();
+    assert!(all > 8, "{all}");
+    // Wherever the control stops the rebuild, no later step runs and nothing is kept.
+    for stop in 1..=all {
+        polls.set(0);
+        let error = rebuild(&|| {
+            polls.set(polls.get() + 1);
+            anyhow::ensure!(polls.get() < stop, "stopped");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((error.to_string().as_str(), polls.get()), ("stopped", stop));
+        assert_eq!(budget.used(), 0);
+    }
+}

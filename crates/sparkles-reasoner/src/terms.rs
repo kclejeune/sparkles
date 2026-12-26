@@ -734,7 +734,7 @@ impl Terms {
         }
     }
 
-    /// Strict [`try_id_for_key`](Self::try_id_for_key) that polls live controls
+    /// Strict `try_id_for_key` that polls live controls
     /// and admits a new local key against the term table's budget.
     pub(crate) fn try_id_for_key_controlled(
         &self,
@@ -778,6 +778,7 @@ impl Terms {
 
     /// The id of the IRI or literal with vocabulary key `key`: in the store, else a
     /// (new) local id, failing without a new term when it does not fit the budget.
+    #[cfg(test)]
     pub fn try_id_for_key(&self, key: &[u8]) -> Result<u64, BudgetFailure> {
         if let Some(id) = self.snap.lookup_key(key) {
             return Ok(id.0);
