@@ -209,6 +209,15 @@ pub(crate) fn acquire(path: &Path, descriptor: &File, warm: bool) -> Result<Arc<
     Ok(map)
 }
 
+/// [`acquire`] for a read hint, which must stay cheap: `None` when the file cannot be mapped
+/// or is a copy whose bytes would have to be verified first. Its reader does either.
+pub(crate) fn acquire_for_hint(path: &Path, descriptor: &File) -> Option<Arc<Mmap>> {
+    match POOL.lock().acquire(path, descriptor, true) {
+        Ok((map, false)) => Some(map),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Metadata(u64);
 impl Metadata {
@@ -250,6 +259,13 @@ mod tests {
         fs::write(&dst, b"change").unwrap();
         assert!(acquire(&dst, &descriptor, false).is_err());
         fs::copy(&src, &dst).unwrap();
+        // a hint maps the file itself and leaves the check of a copy to its reader
+        #[cfg(unix)]
+        assert!(acquire_for_hint(&dst, &descriptor).is_none());
+        assert!(Arc::ptr_eq(
+            &map,
+            &acquire_for_hint(&src, &descriptor).unwrap()
+        ));
         assert!(Arc::ptr_eq(
             &map,
             &acquire(&dst, &descriptor, false).unwrap()

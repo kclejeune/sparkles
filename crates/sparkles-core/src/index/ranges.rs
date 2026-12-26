@@ -154,6 +154,23 @@ impl Ranges {
         *member.lock.lock() = Arc::downgrade(&map);
         Ok(map)
     }
+    /// The mapping of block `b`'s range for a read hint: one that a reader holds, or the
+    /// generation's own file. It never waits, downloads or verifies a file.
+    fn acquire_for_hint(&self, b: usize) -> Option<Arc<Mmap>> {
+        let i = self.position(b);
+        if let Some(map) = self.retired.get().and_then(|maps| maps[i].as_ref()) {
+            return Some(map.clone());
+        }
+        let member = &self.members[i];
+        if let Some(map) = member.lock.try_lock()?.upgrade() {
+            return Some(map);
+        }
+        let map = member.slot.with_local_file(&member.path, |path| {
+            crate::format6::mappings::acquire_for_hint(path, &member.physical.descriptor.dat)
+        })?;
+        *member.lock.try_lock()? = Arc::downgrade(&map);
+        Some(map)
+    }
 }
 
 impl PermIndex {
@@ -588,8 +605,8 @@ impl PermIndex {
         self.layer.is_none() && (self.data.is_some() || self.ranges.is_some())
     }
     /// The mapping that holds block `b`, for a read hint. A hint never waits: a range that is
-    /// not on this host, or cannot be mapped, gets none, and its reader downloads it or
-    /// reports the error.
+    /// not on this host, needs a check of its digest or cannot be mapped gets none, and its
+    /// reader downloads it, checks it or reports the error.
     pub(super) fn hint_map(&self, b: usize) -> Option<Arc<Mmap>> {
         if self.layer.is_some() {
             return None;
@@ -597,11 +614,7 @@ impl PermIndex {
         if self.data.is_some() {
             return self.data.clone();
         }
-        let r = self.ranges.as_ref()?;
-        if r.member(b).slot.cold() {
-            return None;
-        }
-        r.acquire(b, true).ok()
+        self.ranges.as_ref()?.acquire_for_hint(b)
     }
     /// The data file that holds block `b`.
     pub(super) fn data_file(&self, b: usize) -> DataFile {

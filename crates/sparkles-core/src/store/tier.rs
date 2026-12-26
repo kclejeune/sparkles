@@ -351,6 +351,21 @@ impl Slot {
         drop(guard);
         e.tier.with_file(&e.receipt, no_wait, use_file)
     }
+
+    /// Run `use_file` on the file that this generation itself holds, or return `None` when the
+    /// range is cold or changing. Publication takes the same lock to remove the file, so the
+    /// range cannot turn cold in between, and nothing here waits or reaches the tier.
+    pub(crate) fn with_local_file<T>(
+        &self,
+        path: &Path,
+        use_file: impl FnOnce(&Path) -> Option<T>,
+    ) -> Option<T> {
+        let _guard = self.local.try_lock()?;
+        if self.cold() {
+            return None;
+        }
+        use_file(path)
+    }
 }
 
 thread_local! {
@@ -1041,6 +1056,53 @@ mod tests {
             }
             assert!(check().iter().all(|x| !x));
         }
+    }
+
+    #[test]
+    fn a_read_hint_neither_waits_for_a_publication_nor_downloads() {
+        let slot = Slot::default();
+        let mapped = |slot: &Slot| slot.with_local_file(Path::new("x"), |_| Some(()));
+        assert_eq!(mapped(&slot), Some(()));
+        // publication holds this lock while it removes the file and marks the range cold
+        let publishing = slot.local.lock();
+        assert_eq!(mapped(&slot), None);
+        drop(publishing);
+        // and cannot start while a hint maps the file
+        let inside = slot.with_local_file(Path::new("x"), |_| Some(slot.local.is_locked()));
+        assert_eq!(inside, Some(true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Backend::default());
+        backend.enabled.store(true, SeqCst);
+        let tier = SegmentTier::open(&dir.path().join("cache"), backend, 1 << 20).unwrap();
+        tier.defer_transfers();
+        let options = StoreOptions {
+            segment_tier: Some(tier.clone()),
+            ..Default::default()
+        };
+        let store = Store::open(&dir.path().join("db"), options).unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                partial: Some(PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = store.snapshot();
+        assert_ne!(store.tier_current().unwrap(), 0);
+        assert!(snap.has_cold_ranges());
+        let fills = tier.status().unwrap().fills;
+        for perm in &snap.generation.perms {
+            perm.prefetch_segments(&snap.cache, 0, (0, 1), 0b1111);
+            perm.prefetch(&snap.cache, 0, 0b1111);
+        }
+        assert_eq!(tier.status().unwrap().fills, fills);
     }
 
     #[test]
