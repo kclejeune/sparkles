@@ -1146,6 +1146,24 @@ each, and the fastest start from 0.114 s to 0.123 s. That is about 8 ms, or 6%, 
 the loaded host cannot separate from noise. The optional noise recheck was closed
 without further action.
 
+**Causes in retained status fields** (item 1792). A status that outlives its request keeps
+a stable code and a fixed message, as the answer to an [internal
+error](../API.md#internal-errors) does.
+- The text is made public where the failure is recorded, so HTTP, `degradedIndexes`, the
+  CLI and the bindings read the same words. The raw cause is logged once at that point.
+- A view shows `view-failed` with its `error`. `Error::is_internal` decides whether the
+  error keeps its own text, so a message that its reader can act on stays.
+- Text, vector and spatial indexes show `index-failed` or `over-budget` in `code`. The
+  last error of an embedding index names its kind in `code`, and a local model that does
+  not load or run has a fixed `lastError`.
+- A replica records a `ReplicationFailure`, whose code and message become `lastErrorCode`
+  and `lastError`. The states `stalled` and `diverged` report `storage-full` and
+  `diverged` in the same way.
+- A locked backup source or restore target answers `dataset-busy` without the directory
+  and the process id. The error keeps the lock failure as its source.
+
+All new members are additions, and the existing members keep their names and types.
+
 ### Roadmap follow-ups (2026-10-12)
 
 * **Server-wide query memory pool** ([ROADMAP](../ROADMAP.md) item 2).

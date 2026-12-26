@@ -5806,7 +5806,9 @@ reason.
 
 A view's `state` is `building` while it is evaluated, `current` at the head commit,
 `behind` with `commits` while its pass runs after a commit, `suspended` with a `reason`
-such as `over-budget` or `pass-timeout`, or `failed` with an `error`. A pass that runs
+such as `over-budget` or `pass-timeout`, or `failed` with the `code` `view-failed` and an
+`error`. The `error` of an unexpected failure is a fixed message, and the server's log
+holds the cause (see [Internal errors](#internal-errors)). A pass that runs
 longer than `--view-pass-timeout`, 30 seconds by default, suspends its view. The views of
 a dataset share `--views-memory-mb` (defaulting to a quarter of available memory). `evaluation` is `recompute` when every
 relevant commit evaluates the whole query again, with the reason in `evaluationReason`,
@@ -10296,7 +10298,8 @@ type TextStatus = {
   seq: number; storeSeq: number;       // ready when equal: the commit the index reflects
   epoch: number; diskBytes: number; segments: number;
   config: TextConfig; pendingConfig?: TextConfig; formatVersion: 2;
-  lastRebuild?: { at: string; ms: number; docs: number }; message?: string;
+  lastRebuild?: { at: string; ms: number; docs: number };
+  code?: "index-failed"; message?: string;   // after a failed build or update
 };
 type TextHits = {
   dataset: string; commit: number;
@@ -10522,8 +10525,10 @@ exactly.
 | GET | `/$/vector-projections/{ds}` | The indexes the caller can project, as `{ limited, indexes: [{ name, predicate, dimension, metric, methods }] }`. |
 
 A `VectorIndexStatus` is
-`{ name, predicate, dimension, metric, model?, state, progress?, message?, generation, rows, overlay: { inserts, deletes, indexed, pending, overBudget }, skipped: { malformed, wrongDimension, zeroNorm }, memory: { segmentBytes, hnswBytes, residency }, hnsw, exactThreshold, files?, lastBuild?, embedding? }`.
-`state` is `ready`, `building`, `failed` or `over-budget`. `rows` counts the packed base
+`{ name, predicate, dimension, metric, model?, state, progress?, code?, message?, generation, rows, overlay: { inserts, deletes, indexed, pending, overBudget }, skipped: { malformed, wrongDimension, zeroNorm }, memory: { segmentBytes, hnswBytes, residency }, hnsw, exactThreshold, files?, lastBuild?, embedding? }`.
+`state` is `ready`, `building`, `failed` or `over-budget`. `code` is `index-failed` for a
+failed index and `over-budget` for one over its budget, and `message` says what it means.
+The server's log holds the cause of a failed build. `rows` counts the packed base
 rows, and `overlay` the changes since the base. Of its inserts, `indexed` are in the
 graph and `pending` are still scored exactly. `overBudget` means the pending rows wait
 because the graph's inserted vectors reached `--vector-memory-mb`. `lastBuild` is `{ at, ms, rows, carried? }`,
@@ -10822,7 +10827,10 @@ type EmbeddingStatus = {
   scan?: { done: number; total: number };   // a full pass in progress
   appliedSeq: number; headSeq: number;
   embedded: number; requests: number; failed: number;   // since the store was opened
-  lastError?: { at: string; message: string; subject?: string };
+  lastError?: {
+    at: string; message: string; subject?: string;
+    code: "transient" | "auth" | "refused" | "fatal" | "rejected" | "read" | "write";
+  };
   retryAt?: string; lastBatch?: { at: string; inputs: number; ms: number };
   config: EmbeddingConfig;                  // the embedding object, which holds no keys
 };
@@ -11767,7 +11775,8 @@ type GeoConfig = {
 type GeoStatus = {
   enabled: true;
   state: "ready" | "building" | "failed" | "over-budget";
-  progress?: number; message?: string;
+  progress?: number;
+  code?: "index-failed" | "over-budget"; message?: string;   // the log holds the cause of a failure
   generation: string;           // the generation the base was built for
   commit: number;               // the commit the status describes
   rows: { base: number; overlay: number; tail: number; wgs84?: number };  // wgs84: W3C Basic Geo points among them
@@ -14596,6 +14605,12 @@ GraphQL answers the code `INTERNAL_SERVER_ERROR` and puts `requestId` in the err
 `extensions`. MCP tools answer the code `internal` with the request's id in the message. A
 failed [task](#tasks) whose cause is internal shows `internal: …` with the task's id, which
 the log event carries as `task_id`.
+
+A status that keeps its last failure follows the same rule. A failed
+[view](#incremental-views), a failed text, vector or spatial index, a local model that does
+not load and a [replica](#replication) show a stable code and a fixed message, and the
+server's log holds the cause. A backup or restore of a dataset that another process holds
+answers `dataset-busy` without the directory or the process id.
 
 The backup routes add a machine-readable `code` (see
 [Backup repositories](#backup-errors)).
@@ -19100,6 +19115,8 @@ store, and `local` lists the models of local providers with their `provider`, `m
 source, `dtype`, `threads`, `runtime` (whether the build has the feature) and `state`:
 `absent`, `downloading`, `present`, `loading`, `loaded` (with `weightBytes`) or
 `unloaded`. A failed download adds `downloadError` and a failed load `lastError`.
+The `lastError` of a model that does not load or run is a fixed message, and the server's
+log holds the cause.
 
 **`POST /$/models/{name}/test`** (server admin) sends a short prompt to one model of
 the provider. The optional body is `{"model": ..., "timeoutSeconds": ...}`, and the
@@ -20370,6 +20387,24 @@ endpoint in [access policies](#graph-level-access-control), or a verified mutual
 When `--tls-client-ca` or a peer roster is configured without `--auth-config`, replication
 data routes still enforce the static peer allowlist while ordinary TLS endpoints remain
 open. Anonymous access and graph-limited grants are refused on replication routes.
+
+After a failure, the replication status of a replica has a `lastErrorCode` and a fixed
+`lastError` message until the next request succeeds. The server's log holds the cause, as a
+`WARN` event of the target `sparkles::replication` with the same code.
+
+| `lastErrorCode` | Meaning |
+|---|---|
+| `replica-configuration` | The replica cannot connect with its primary URL, credentials or TLS settings. |
+| `primary-unreachable` | The primary did not answer, or its answer broke off. |
+| `primary-auth` | The primary refused the replica's credentials. |
+| `primary-refused` | The primary refused the request for commits. |
+| `invalid-response` | The primary's answer is not a valid commit stream. |
+| `bootstrap-failed` | The first copy of the dataset failed. |
+| `catch-up-failed` | The copy of a capture, which replaces expired commits, failed. |
+| `apply-failed` | The replica could not apply commits of the primary. |
+| `settings-sync-failed` | The replica could not apply the primary's settings. |
+| `storage-full` | The replica has too little free disk space for the next commits. |
+| `diverged` | The replica diverged from its primary and needs a reseed. |
 
 Dataset read routes accept `minCommit` or `Sparkles-Min-Commit`, together with
 `minCommitWait` or `Sparkles-Min-Commit-Wait` up to 60 seconds, and replicas also wait on

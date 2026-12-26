@@ -312,6 +312,14 @@
   `governance-not-saved`, `watches-unavailable`, `watches-not-saved`,
   `import-map-unwritten` and `locked` keep their codes and no longer include file paths or
   the text of the failure.
+- The status routes of a failed view, a failed text, vector or spatial index, a local model
+  and a replica no longer show the text of the failure. They have a fixed message, and the
+  server's log holds the cause. Views and indexes add a `code`, `view-failed` or
+  `index-failed`. The last error of an embedding index adds the `code` of its kind.
+- The replication status adds `lastErrorCode`, which tells an unreachable primary from
+  refused credentials, a full disk, a divergence and seven other failures.
+- `dataset-busy` for a dataset that another process holds no longer names its directory or
+  the process id.
 - MCP errors over HTTP name the `X-Request-Id` of the request instead of its JSON-RPC id.
 
 ### Clones with job records
