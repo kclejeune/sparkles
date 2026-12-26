@@ -289,11 +289,68 @@ fn a_rejecting_view_refuses_the_write_it_cannot_follow() {
             let snap = s.snapshot();
             assert_eq!(snap.commit, head + 1);
             assert_eq!(read(&rt, &snap, "guard").unwrap(), oracle(&snap, COUNTS));
-            // the views that suspend had their passes cancelled with the guard's
-            for i in 0..QUERIES.len() {
-                rt.rebuild(&format!("v{i}")).unwrap();
+            // The passes of the views that suspend failed with the guard's, in a commit
+            // that never was, so none of them is suspended.
+            for (i, text) in QUERIES.iter().enumerate() {
+                let name = format!("v{i}");
+                assert_eq!(state(&rt, &s, &name), ViewState::Current, "{text}");
+                assert_eq!(read(&rt, &snap, &name).unwrap(), oracle(&snap, text));
             }
+        }
+    }
+}
+
+/// A view whose pass fails is suspended by the commit, so a commit that is abandoned after
+/// the pass suspends nothing. The next commit or round evaluates the view again.
+#[test]
+fn an_abandoned_commit_suspends_no_view() {
+    for (recover_by_round, attempts) in [(true, 1), (false, 1), (false, 3)] {
+        let s = Store::in_memory(StoreOptions::default());
+        let rt = runtime(&s, None);
+        for (i, text) in QUERIES.iter().enumerate() {
+            rt.put(&s, &format!("v{i}"), at_commit(text)).unwrap();
+        }
+        upd(&s, "INSERT DATA { :a :v 1 ; :next :b }").unwrap();
+        rt.round(&s);
+        let head = s.head_commit().seq;
+        // from the second attempt on, the evaluation at the published state fails too
+        for _ in 0..attempts {
+            let failing = FailPasses::arm();
+            let mut t = s.write_with(
+                CommitKind::Update,
+                WriteOptions {
+                    before_publish: Some(PublishHook::new(|| {
+                        Err(Error::invalid("refused after the passes"))
+                    })),
+                    ..Default::default()
+                },
+            );
+            let quad = oxrdf::Quad::new(
+                oxrdf::NamedNode::new_unchecked("http://ex/new"),
+                oxrdf::NamedNode::new_unchecked("http://ex/v"),
+                oxrdf::Literal::new_simple_literal("never published"),
+                oxrdf::GraphName::DefaultGraph,
+            );
+            let ids = t.encode_quad(&quad, &mut Default::default()).unwrap();
+            t.insert(ids).unwrap();
+            let e = t.commit().unwrap_err();
+            drop(failing);
+            assert!(e.to_string().contains("refused after the passes"), "{e}");
+            assert_eq!(s.head_commit().seq, head);
+            for i in 0..QUERIES.len() {
+                assert_eq!(state(&rt, &s, &format!("v{i}")), ViewState::Building);
+            }
+        }
+        if recover_by_round {
             rt.round(&s);
+        } else {
+            upd(&s, "INSERT DATA { :c :v 1 }").unwrap();
+        }
+        let snap = s.snapshot();
+        for (i, text) in QUERIES.iter().enumerate() {
+            let name = format!("v{i}");
+            assert_eq!(state(&rt, &s, &name), ViewState::Current, "{text}");
+            assert_eq!(read(&rt, &snap, &name).unwrap(), oracle(&snap, text));
         }
     }
 }

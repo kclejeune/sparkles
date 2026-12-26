@@ -8,12 +8,22 @@ use crate::footprint::PredicateIndex;
 pub(super) struct SharedDelta {
     pub(super) delta: DeltaSet,
     pub(super) predicates: Option<PredicateIndex>,
+    /// the memory of a commit's net changes, returned after them
+    _held: Option<MemoryLease>,
 }
 
 impl SharedDelta {
     pub(super) fn new(delta: DeltaSet) -> Arc<Self> {
+        Self::held(delta, None)
+    }
+
+    pub(super) fn held(delta: DeltaSet, held: Option<MemoryLease>) -> Arc<Self> {
         let predicates = PredicateIndex::of(&delta);
-        Arc::new(Self { delta, predicates })
+        Arc::new(Self {
+            delta,
+            predicates,
+            _held: held,
+        })
     }
 }
 
@@ -26,13 +36,13 @@ pub(super) struct Window {
 
 pub(super) type Deltas = Mutex<FxHashMap<u64, Window>>;
 
-fn shared_delta(store: &Store, from: u64, deltas: &Deltas) -> Arc<SharedDelta> {
+fn shared_delta(store: &Store, from: u64, deltas: &Deltas, control: &Control) -> Arc<SharedDelta> {
     deltas
         .lock()
         .entry(from)
         .or_default()
         .net
-        .get_or_insert_with(|| SharedDelta::new(DeltaSet::read(store, from, &Control::none())))
+        .get_or_insert_with(|| SharedDelta::new(DeltaSet::read(store, from, control)))
         .clone()
 }
 
@@ -163,6 +173,38 @@ pub(super) enum PassKind {
     Skip,
 }
 
+/// The commit that a pass runs inside. Its writer's cancellation and deadline end the
+/// pass, and a failure is kept here instead of reported, since the commit may still be
+/// refused.
+pub(super) struct Inside {
+    cancellation: sparkles_core::task::Cancellation,
+    deadline: Option<Instant>,
+    failed: std::cell::RefCell<Option<Error>>,
+}
+
+impl Inside {
+    pub(super) fn new(o: &sparkles_core::guard::WriteOptions) -> Inside {
+        let flag = sparkles_core::task::Cancellation::from_flags(o.cancel.clone());
+        Inside {
+            cancellation: match &o.cancellation {
+                Some(c) => flag.combine(c),
+                None => flag,
+            },
+            deadline: o.deadline,
+            failed: Default::default(),
+        }
+    }
+
+    pub(super) fn has_failed(&self) -> bool {
+        self.failed.borrow().is_some()
+    }
+
+    /// The failure of the latest catch-up.
+    pub(super) fn take_failure(&self) -> Option<Error> {
+        self.failed.take()
+    }
+}
+
 enum CellPass {
     Done,
     Busy,
@@ -282,6 +324,48 @@ impl Runtime {
         worked
     }
 
+    /// Attach the views maintained at commit and bring them to the head on this thread,
+    /// so that a dataset that was just opened maintains and enforces them from its first
+    /// write on. A view that fails is suspended as in any other round. The caller must
+    /// not hold the store's writer.
+    pub fn prepare_commit_views(&self, store: &Store) {
+        let _operation = Operation::enter();
+        if self.is_closed() || !self.has_host() || !self.has_commit_views() {
+            return;
+        }
+        self.attach_where(store, |def| Schedule::of(def).at_commit());
+        let cells: Vec<_> = self
+            .at_commit
+            .read()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let deltas = Deltas::default();
+        let until = Instant::now() + self.opts.read().pass_timeout;
+        let mut over = Vec::new();
+        for cell in cells {
+            while !self.is_closed() {
+                let target = self.reg.lock().target_mode();
+                let done = self.wait_for_busy_cell(&cell, &target).is_some_and(|st| {
+                    let pass = self
+                        .round_cell_locked(store, &cell, st, &target, &deltas, &mut false, true);
+                    matches!(pass, CellPass::Done)
+                });
+                // The mode changed or a replaced state is still being released, so the
+                // pass runs again. The worker takes over what does not settle.
+                if done || Instant::now() >= until {
+                    break;
+                }
+                self.refresh_mode();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let bytes = cell.info.lock().bytes;
+            over.push((cell, bytes));
+        }
+        self.budgets(&over);
+        self.wake_readers();
+    }
+
     fn try_round_cell(
         &self,
         store: &Store,
@@ -392,7 +476,7 @@ impl Runtime {
         let status = cell.info.lock().status.clone();
         match status {
             Status::Building => {
-                self.build(store, cell, &mut st, &mut deferred);
+                self.build(store, cell, &mut st, None, &mut deferred);
                 let c = &mut st.circuit;
                 if c.access.is_none()
                     && c.evidence_mask.is_none()
@@ -411,7 +495,7 @@ impl Runtime {
                 *worked = true;
             }
             Status::Ready => {
-                if self.advance(store, cell, &mut st, deltas, &mut deferred) {
+                if self.advance(store, cell, &mut st, deltas, None, &mut deferred) {
                     *worked = true;
                 }
             }
@@ -436,6 +520,19 @@ impl Runtime {
             deadline,
             ..Control::none()
         }
+    }
+
+    /// The control of one pass, inside a commit or not.
+    pub(super) fn control_inside(&self, inside: Option<&Inside>) -> Control {
+        let mut control = self.control();
+        if let Some(inside) = inside {
+            control.cancel = control.cancel.with_sources(inside.cancellation.clone());
+            control.deadline = match (control.deadline, inside.deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        control
     }
 
     pub(super) fn note_pass(&self, cell: &Cell, st: &Slot, took: Duration, kind: PassKind) {
@@ -533,15 +630,36 @@ impl Runtime {
         info.status = Status::Failed { code, message };
     }
 
+    /// [`fail`](Self::fail), or drop the state and leave the failure with the commit that
+    /// the pass runs inside.
+    fn fail_inside(
+        &self,
+        cell: &Cell,
+        st: &mut Slot,
+        e: Error,
+        inside: Option<&Inside>,
+        deferred: &mut DeferredDrops,
+    ) {
+        match inside {
+            None => self.fail(cell, st, &e, deferred),
+            Some(inside) => {
+                st.clear_history();
+                st.circuit.clear_state();
+                *inside.failed.borrow_mut() = Some(e);
+            }
+        }
+    }
+
     pub(super) fn build(
         &self,
         store: &Store,
         cell: &Cell,
         st: &mut Slot,
+        inside: Option<&Inside>,
         deferred: &mut DeferredDrops,
     ) {
         if let Err(e) = at_commit::check_mode(cell, st) {
-            self.fail(cell, st, &e, deferred);
+            self.fail_inside(cell, st, e, inside, deferred);
             return;
         }
         cell.discarded.store(false, Ordering::Release);
@@ -557,7 +675,7 @@ impl Runtime {
         let ev_mismatch = had_snap && st.evidence_mismatch(&snap);
         let t0 = Instant::now();
         // a rebuild's change reaches live queries
-        match st.evaluate(snap, &self.control()) {
+        match st.evaluate(snap, &self.control_inside(inside)) {
             Ok(change) => {
                 self.note_pass(cell, st, t0.elapsed(), PassKind::Build);
                 let ev_boundary_crossed = restricted
@@ -579,7 +697,7 @@ impl Runtime {
                     }
                 }
             }
-            Err(e) => self.fail(cell, st, &e, deferred),
+            Err(e) => self.fail_inside(cell, st, e, inside, deferred),
         }
     }
 
@@ -589,6 +707,7 @@ impl Runtime {
         cell: &Cell,
         st: &mut Slot,
         deltas: &Deltas,
+        inside: Option<&Inside>,
         deferred: &mut DeferredDrops,
     ) -> bool {
         if !st.alive() {
@@ -608,7 +727,7 @@ impl Runtime {
             let t0 = Instant::now();
             match st
                 .circuit
-                .reset_charged(&DeltaSet::at(head), &self.control())
+                .reset_charged(&DeltaSet::at(head), &self.control_inside(inside))
             {
                 Ok((c, c_lease)) => {
                     drop(c);
@@ -620,12 +739,17 @@ impl Runtime {
                 }
                 Err(e) => {
                     st.clear_history();
-                    self.fail(cell, st, &e, deferred);
+                    self.fail_inside(cell, st, e, inside, deferred);
                     return true;
                 }
             }
             return true;
         }
+        // the worker's cells share what one of them reads, so no pass's limits end it
+        let reading = match inside {
+            Some(_) => self.control_inside(inside),
+            None => Control::none(),
+        };
         // A net diff loses intermediate commits, including an insert followed
         // by a delete. Derive each snapshot only for explicit retention.
         if st.view_limits.values().any(|&(_, keep)| keep > 0) {
@@ -637,7 +761,7 @@ impl Runtime {
             // actual result spans exactly one commit, even if head moved
             // after sampling. Longer runs must expose every transition.
             if !ev_changed && head.commit == from + 1 {
-                let shared = shared_delta(store, from, deltas);
+                let shared = shared_delta(store, from, deltas, &reading);
                 if shared.delta.complete
                     && shared.delta.snapshot.commit == from + 1
                     && !st.evidence_mismatch(&shared.delta.snapshot)
@@ -649,17 +773,18 @@ impl Runtime {
                         st,
                         &shared.delta,
                         shared.predicates.as_ref(),
+                        inside,
                         deferred,
                     );
                     return true;
                 }
             }
             let Some(mut replay) = (!ev_changed)
-                .then(|| Replay::open(store, from, &self.control(), deltas))
+                .then(|| Replay::open(store, from, &self.control_inside(inside), deltas))
                 .flatten()
             else {
                 st.clear_history();
-                self.build(store, cell, st, deferred);
+                self.build(store, cell, st, inside, deferred);
                 return true;
             };
             loop {
@@ -668,16 +793,17 @@ impl Runtime {
                 match next {
                     ReplayStep::Done => break,
                     ReplayStep::Lagged => {
-                        let Some(new) = Replay::read(store, at, &self.control()) else {
+                        let Some(new) = Replay::read(store, at, &self.control_inside(inside))
+                        else {
                             st.clear_history();
-                            self.build(store, cell, st, deferred);
+                            self.build(store, cell, st, inside, deferred);
                             break;
                         };
                         replay = new;
                         continue;
                     }
                     ReplayStep::Failed => {
-                        self.build(store, cell, st, deferred);
+                        self.build(store, cell, st, inside, deferred);
                         break;
                     }
                     ReplayStep::Next(step) => self.apply_delta(
@@ -686,6 +812,7 @@ impl Runtime {
                         st,
                         &step.delta,
                         step.predicates.as_ref(),
+                        inside,
                         deferred,
                     ),
                 }
@@ -698,15 +825,24 @@ impl Runtime {
             }
             return true;
         }
-        let shared = shared_delta(store, from, deltas);
+        let shared = shared_delta(store, from, deltas, &reading);
         let d = &shared.delta;
         if d.snapshot.commit <= from {
             return false;
         }
-        self.apply_delta(store, cell, st, d, shared.predicates.as_ref(), deferred);
+        self.apply_delta(
+            store,
+            cell,
+            st,
+            d,
+            shared.predicates.as_ref(),
+            inside,
+            deferred,
+        );
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_delta(
         &self,
         store: &Store,
@@ -714,6 +850,7 @@ impl Runtime {
         st: &mut Slot,
         d: &DeltaSet,
         index: Option<&PredicateIndex>,
+        inside: Option<&Inside>,
         deferred: &mut DeferredDrops,
     ) {
         let from = st.circuit.applied;
@@ -721,10 +858,10 @@ impl Runtime {
             // evaluated again: the view is `building` meanwhile (spec F13 §8.4)
             cell.info.lock().status = Status::Building;
         }
-        match self.run_pass(st, d, index) {
+        match self.run_pass(st, d, index, inside) {
             Ok(ran) => self.finish_pass(cell, st, ran, deferred),
             Err(e) => {
-                self.fail(cell, st, &e, deferred);
+                self.fail_inside(cell, st, e, inside, deferred);
                 return;
             }
         }
@@ -749,6 +886,7 @@ impl Runtime {
         st: &mut Slot,
         d: &DeltaSet,
         index: Option<&PredicateIndex>,
+        inside: Option<&Inside>,
     ) -> Result<PassRan> {
         let from = st.circuit.applied;
         let restricted = st
@@ -759,9 +897,10 @@ impl Runtime {
         let prev_stamp = st.circuit.evidence_stamp();
         let ev_changed = st.evidence_mismatch(&d.snapshot);
         let t0 = Instant::now();
-        let outcome =
-            st.circuit
-                .advance_indexed(d, &self.control(), index.map(|i| (i, &self.predicates)));
+        let control = self.control_inside(inside);
+        let outcome = st
+            .circuit
+            .advance_indexed(d, &control, index.map(|i| (i, &self.predicates)));
         let took = t0.elapsed();
         match outcome {
             Ok(outcome) => Ok(PassRan {
@@ -873,7 +1012,17 @@ impl Runtime {
 
     /// Keep the latest moves of an ordered result in the replay history, or forget the
     /// history when they are not known although the result `changed`.
+    ///
+    /// Moves within one commit are not kept. A read at that commit could start before or
+    /// after them, and what the history holds of earlier commits leads to the rows before
+    /// them.
     fn remember_moves(st: &mut Slot, from: u64, to: u64, changed: bool, max: usize) {
+        if from == to {
+            if st.circuit.moves_row_count() != Some(0) {
+                st.clear_history();
+            }
+            return;
+        }
         match st.circuit.moves_history_budgeted() {
             Ok(Some((rows, positions, mut lease))) => {
                 let part = HistRows {

@@ -207,6 +207,17 @@ impl Runtime {
     }
 
     pub(super) fn complete_round(&self) {
+        {
+            let mut epoch = self.epoch.lock();
+            *epoch += 1;
+            self.rounds.fetch_add(1, Ordering::Release);
+        }
+        self.cv.notify_all();
+    }
+
+    /// Wake the readers that wait for a view after a commit published its views. It ends
+    /// no round, so [`settle_checked`](Self::settle_checked) goes on waiting.
+    pub(super) fn wake_readers(&self) {
         *self.epoch.lock() += 1;
         self.cv.notify_all();
     }
@@ -224,18 +235,26 @@ impl Runtime {
 
     /// Kick the worker and report whether a round completed.
     pub fn settle_checked(&self, timeout: Duration) -> bool {
-        let start = self.round_epoch();
+        let until = Instant::now() + timeout;
+        let start = self.rounds.load(Ordering::Acquire);
         self.kick();
-        self.wait_round_after(start, Instant::now() + timeout)
+        let mut epoch = self.epoch.lock();
+        while self.rounds.load(Ordering::Acquire) == start {
+            if self.is_closed() || self.cv.wait_until(&mut epoch, until).timed_out() {
+                return self.rounds.load(Ordering::Acquire) != start;
+            }
+        }
+        true
     }
 
-    /// The current completed-round epoch, captured before inspecting a condition that
+    /// The current epoch, captured before inspecting a condition that
     /// [`wait_round_after`](Self::wait_round_after) will wait on.
     pub(super) fn round_epoch(&self) -> u64 {
         *self.epoch.lock()
     }
 
-    /// Wait until a round has finished after `start`, at most until `until`.
+    /// Wait until a round has finished or a commit has published views after `start`, at
+    /// most until `until`. The caller looks again at what it waits for.
     pub(super) fn wait_round_after(&self, start: u64, until: Instant) -> bool {
         let mut e = self.epoch.lock();
         while *e == start {

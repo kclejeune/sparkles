@@ -205,22 +205,24 @@ impl DeltaSet {
     }
 
     /// The changes of a commit that is not published yet, from the state it starts from
-    /// to `snapshot`. Changes that are not listed, or are too many for a pass, make the
-    /// set incomplete.
-    pub(crate) fn candidate(c: &sparkles_core::store::CommitCandidate<'_>) -> DeltaSet {
-        let net = c
-            .net()
-            .filter(|(added, removed)| added.len() + removed.len() <= MAX_PASS_CHANGES);
+    /// to `snapshot`. Changes that are not listed, are too many for a pass or do not get
+    /// their memory from `admit` make the set incomplete. An error is the writer's
+    /// cancellation or deadline.
+    pub(crate) fn candidate(
+        c: &sparkles_core::store::CommitCandidate<'_>,
+        admit: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<DeltaSet> {
+        let net = c.net(MAX_PASS_CHANGES, admit)?;
         let complete = net.is_some();
         let (added, removed) = net.unwrap_or_default();
-        DeltaSet {
+        Ok(DeltaSet {
             after: c.base.commit,
             snapshot: c.snapshot.clone(),
             added,
             removed,
             complete,
             old: OnceLock::from(Ok(c.base.clone())),
-        }
+        })
     }
 
     /// The snapshot before the changes, built on first use.
@@ -2364,6 +2366,7 @@ impl Circuit {
         {
             self.remap(&prev, &snap)?;
         }
+        let from = self.applied;
         self.budget.set_local_limit(self.max_memory_bytes);
         let mut old_order = self.capture_order();
         let old_order_id = self.order_id;
@@ -2452,7 +2455,7 @@ impl Circuit {
             return Err(e);
         }
         if let Some((old, lease)) = old_order {
-            self.report_reset_moves(&old, lease, old_order_id, control);
+            self.report_reset_moves(&old, lease, (from, old_order_id), control);
         }
         Ok((diff, diff_lease))
     }
@@ -2460,19 +2463,26 @@ impl Circuit {
     /// Report the moves from the rows `old` to those of the evaluation that has just
     /// ended. The order then keeps its name `order_id`, since a client that applies the
     /// moves holds the new order. Without the memory for them the order has a new name.
+    ///
+    /// It also has one when the rows moved although the commit `from` is still the
+    /// circuit's. A client that names that commit and the old order may hold the rows of
+    /// either evaluation, and nothing else would tell it that they moved.
     fn report_reset_moves(
         &mut self,
         old: &[(Row, u64)],
         lease: super::budget::ScratchLease,
-        order_id: u64,
+        (from, order_id): (u64, u64),
         control: &Control,
     ) {
         let Some(moves) = self.order_since(old, lease, control) else {
             return;
         };
+        let moved = !(moves.removed.is_empty() && moves.added.is_empty());
         self.reset_moves = Some(moves);
         if self.budget.try_set_state(self.accounted_bytes()).is_ok() {
-            self.order_id = order_id;
+            if !(moved && from == self.applied) {
+                self.order_id = order_id;
+            }
         } else {
             self.reset_moves = None;
         }
@@ -2567,7 +2577,7 @@ impl Circuit {
         match diff {
             Ok((diff, lease, old)) => {
                 if let Some((old, old_lease)) = old {
-                    self.report_reset_moves(&old, old_lease, order_id, control);
+                    self.report_reset_moves(&old, old_lease, (held.applied, order_id), control);
                 }
                 Ok((diff, lease))
             }

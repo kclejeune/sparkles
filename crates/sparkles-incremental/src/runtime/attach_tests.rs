@@ -1196,7 +1196,7 @@ fn reader_rejects_old_generation_published_after_mode_change() {
         assert_eq!(st.mode_gen, 0);
         let deltas = Mutex::new(FxHashMap::default());
         let mut deferred = DeferredDrops::default();
-        assert!(rt.advance(&s, &agg_cell, &mut st, &deltas, &mut deferred));
+        assert!(rt.advance(&s, &agg_cell, &mut st, &deltas, None, &mut deferred));
         assert_eq!(st.circuit.applied, snap_n.commit + 1);
         drop(st);
         drop(deferred);
@@ -1522,7 +1522,7 @@ fn wait_built_returns_a_single_snapshot() {
         let waiter = scope.spawn(|| rt.wait_built("v", Duration::from_secs(2)).unwrap());
         at_observation.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut deferred = DeferredDrops::default();
-        rt.build(&store, &cell, &mut cell.state.lock(), &mut deferred);
+        rt.build(&store, &cell, &mut cell.state.lock(), None, &mut deferred);
         finish.send(()).unwrap();
         let info = waiter.join().unwrap();
         assert_eq!(info.state, ViewState::Current);

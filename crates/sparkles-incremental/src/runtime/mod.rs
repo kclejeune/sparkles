@@ -346,8 +346,11 @@ pub struct Runtime {
     /// held after every change. A leaf lock: a capture reads it under the store's
     /// writer lock, and nothing that holds it waits for another lock.
     defs: RwLock<Defs>,
-    /// a counter of finished rounds, which readers waiting for a view watch
+    /// A counter of the finished rounds and of the commits that published views, which
+    /// readers waiting for a view watch.
     epoch: Mutex<u64>,
+    /// the finished rounds alone, changed under `epoch`
+    rounds: AtomicU64,
     cv: Condvar,
     kick: Arc<tokio::sync::Notify>,
     subscription: Mutex<Option<DeltaSubscription>>,
@@ -464,6 +467,7 @@ impl Runtime {
             mode_gen: AtomicU64::new(0),
             defs,
             epoch: Mutex::new(0),
+            rounds: AtomicU64::new(0),
             cv: Condvar::new(),
             kick: Arc::new(tokio::sync::Notify::new()),
             subscription: Mutex::new(None),
@@ -592,6 +596,14 @@ impl Runtime {
     /// Whether the dataset defines views.
     pub fn has_views(&self) -> bool {
         !self.reg.lock().views.is_empty()
+    }
+
+    /// Whether the dataset defines views maintained at commit that can run.
+    pub fn has_commit_views(&self) -> bool {
+        let reg = self.reg.lock();
+        reg.views
+            .values()
+            .any(|e| Schedule::of(&e.def).at_commit() && e.suspended.is_none())
     }
 
     /// Wake the worker for a round.

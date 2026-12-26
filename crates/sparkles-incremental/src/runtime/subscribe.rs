@@ -262,6 +262,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(|a| !a.reads_everything());
         let prev_stamp = st.circuit.evidence_stamp();
+        let order = st.circuit.order_id();
         let ev_mismatch = ev_mismatch || (had_snap && st.evidence_mismatch(&snap));
         let t0 = Instant::now();
         if let Err(e) = st.evaluate(snap, &self.control()) {
@@ -276,7 +277,9 @@ impl Runtime {
         self.note_pass(cell, st, t0.elapsed(), round::PassKind::Build);
         let ev_boundary_crossed =
             restricted && had_snap && (ev_mismatch || st.circuit.evidence_stamp() != prev_stamp);
-        if std::mem::take(&mut st.rebased) || ev_boundary_crossed {
+        // The positions in the history lead to the rows of the order they were taken in.
+        let reordered = st.circuit.order_id() != order;
+        if std::mem::take(&mut st.rebased) || ev_boundary_crossed || reordered {
             st.clear_history();
         }
         self.live_budgets_inner(st, ev_boundary_crossed, deferred);

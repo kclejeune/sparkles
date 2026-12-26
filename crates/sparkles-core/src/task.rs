@@ -59,7 +59,7 @@ pub type ProgressFn = Arc<dyn Fn(f32, &str) + Send + Sync>;
 
 /// A cancellation flag shared between the caller and the work.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<AtomicBool>, Option<Cancellation>);
 
 impl Cancel {
     /// A flag that is not set.
@@ -69,7 +69,23 @@ impl Cancel {
 
     /// A flag that follows `flag`, such as a server task's cancel flag.
     pub fn from_flag(flag: Arc<AtomicBool>) -> Cancel {
-        Cancel(flag)
+        Cancel(flag, None)
+    }
+
+    /// This flag with further sources, any of which cancels the work.
+    #[doc(hidden)]
+    pub fn with_sources(self, sources: Cancellation) -> Cancel {
+        let sources = match &self.1 {
+            Some(own) => own.combine(&sources),
+            None => sources,
+        };
+        Cancel(self.0, Some(sources))
+    }
+
+    /// The sources beside the flag, for an options struct that takes both.
+    #[doc(hidden)]
+    pub fn sources(&self) -> Option<&Cancellation> {
+        self.1.as_ref()
     }
 
     /// The shared flag, for the `cancel` fields of the option structs.
@@ -83,7 +99,7 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) || self.1.as_ref().is_some_and(|c| c.check().is_err())
     }
 
     /// `Err(Error::Cancelled)` once the flag is set.

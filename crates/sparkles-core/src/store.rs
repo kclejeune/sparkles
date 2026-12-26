@@ -12294,6 +12294,8 @@ impl Store {
                         base: &prior,
                         snapshot,
                         changes: None,
+                        net_changes: head.inserted.saturating_add(head.deleted),
+                        opts: o,
                     },
                 );
                 match passed {
@@ -15552,10 +15554,13 @@ impl WriteTxn<'_> {
         };
         // A bulk transaction owns the writer until commit_inner consumes
         // it, including when the replacement generation is discarded.
-        let rebuilding = self.store.bulk_pool().is_some()
-            && !(self.bulk.is_empty()
-                && self.bulk_runs.is_empty()
-                && self.bulk_drop_graphs.is_empty());
+        let rebuilding = !(self.bulk.is_empty()
+            && self.bulk_runs.is_empty()
+            && self.bulk_drop_graphs.is_empty());
+        // So does one whose views are maintained at commit. Their passes, their
+        // publication and what a refusal discards all return memory to the views' pool.
+        let views = self.store.active_commit_views();
+        let deferring = rebuilding || views.is_some();
         let span_store = self.store;
         let prior_layer = self.base.derived.is_some();
         let mut candidate = None;
@@ -15565,9 +15570,10 @@ impl WriteTxn<'_> {
                 &mut candidate,
                 hook,
                 required_prefixes,
+                views.as_deref(),
             )
         };
-        let r = if rebuilding {
+        let r = if deferring {
             crate::sparql::pool::QueryPool::with_deferred_release_wakes(commit)
         } else {
             commit()
@@ -15612,6 +15618,7 @@ impl WriteTxn<'_> {
         candidate: &mut Option<overlay::PendingCandidate>,
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
+        commit_views: Option<&dyn CommitViews>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         self.store.check_writable_role()?;
         self.store.check_branch_writable()?;
@@ -15766,7 +15773,7 @@ impl WriteTxn<'_> {
             let views = if grouped || self.layer.is_some() {
                 None
             } else {
-                self.maintain_views()?
+                self.maintain_views(commit_views)?
             };
             let done = self.publish_checked(validation, grouped, hook, &required_prefixes, sync)?;
             if let Some(views) = views {

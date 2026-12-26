@@ -464,6 +464,11 @@ impl Runtime {
     }
 
     pub(super) fn attach_pending(&self, store: &Store) {
+        self.attach_where(store, |_| true);
+    }
+
+    /// Attach the views that `which` selects.
+    pub(super) fn attach_where(&self, store: &Store, which: impl Fn(&ViewDef) -> bool) {
         if !self.has_host() {
             return;
         }
@@ -514,6 +519,7 @@ impl Runtime {
                 .views
                 .iter()
                 .filter(|(_, e)| e.cell.is_none() && e.suspended.is_none() && e.error.is_none())
+                .filter(|(_, e)| which(&e.def))
                 .map(|(n, _)| n.clone())
                 .collect();
             for name in pending {

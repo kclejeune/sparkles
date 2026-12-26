@@ -809,7 +809,7 @@ impl<'a> Pass<'a> {
             c.base_iri = self.base.clone();
             c.deadline = self.control.deadline;
             c.cancel = self.control.cancel.flag();
-            c.cancellation = self.build_checks.map(|checks| checks.cancellation.clone());
+            c.cancellation = self.cancellation();
             if let Some(m) = self
                 .budget
                 .as_ref()
@@ -833,6 +833,19 @@ impl<'a> Pass<'a> {
         Ok(self.ctx.as_deref().expect("made above"))
     }
 
+    /// The cancellation sources of the read that builds, or of the pass's control beside
+    /// its flag.
+    fn cancellation(&self) -> Option<sparkles_core::task::Cancellation> {
+        let control = self.control.cancel.sources();
+        match self.build_checks {
+            Some(checks) => Some(match control {
+                Some(own) => checks.cancellation.combine(own),
+                None => checks.cancellation.clone(),
+            }),
+            None => control.cloned(),
+        }
+    }
+
     /// Run `f` with a [`Ctx`] backed directly by `self.terms`, so `Tag::Local` ids
     /// resolve and intern on demand without copying historical local keys and while
     /// enforcing the pass's memory budget, deadline, and cancellation flag.
@@ -844,7 +857,7 @@ impl<'a> Pass<'a> {
             c.base_iri = self.base.clone();
             c.deadline = self.control.deadline;
             c.cancel = self.control.cancel.flag();
-            c.cancellation = self.build_checks.map(|checks| checks.cancellation.clone());
+            c.cancellation = self.cancellation();
             if let Some(m) = self
                 .budget
                 .as_ref()
@@ -1162,7 +1175,7 @@ impl<'a> Pass<'a> {
             graphs: self.access.clone(),
             deadline: self.control.deadline,
             cancel: Some(self.control.cancel.flag()),
-            cancellation: self.build_checks.map(|checks| checks.cancellation.clone()),
+            cancellation: self.cancellation(),
             no_cache: true,
             max_memory_bytes,
             grant,
