@@ -432,13 +432,12 @@ pub(super) fn merge(
         interrupted,
         crate::format6::writer::targets(upper, 0).0,
     );
-    if parts.len() > MAX_INPUTS
-        || cursor_bytes > cursor_pool
-        || max_ranges == 0
-        || parts
-            .iter()
-            .any(|p| p.keys.div_ceil(SAMPLE_EVERY) != p.samples.len() as u64)
-    {
+    let sampled = parts
+        .iter()
+        .all(|p| p.keys.div_ceil(SAMPLE_EVERY) == p.samples.len() as u64);
+    if parts.len() > MAX_INPUTS || cursor_bytes > cursor_pool || max_ranges == 0 || !sampled {
+        tracing::debug!(target: "sparkles::builder", inputs = parts.len(), sampled,
+            cursor_bytes, cursor_pool, max_ranges, "bulk multipass merge");
         return multipass::merge(tmp, parts, plan, w, tmp_bytes, disk, interrupted);
     }
     let threads = threads
@@ -462,6 +461,8 @@ pub(super) fn merge(
     let mut bounds: Vec<&[u8]> = (1..ranges).map(|i| all[i * all.len() / ranges]).collect();
     bounds.dedup();
     let ranges = bounds.len() + 1;
+    tracing::debug!(target: "sparkles::builder", inputs = parts.len(), ranges,
+        workers = threads.max(1).min(ranges), cursor_bytes, cursor_pool, "bulk range merge");
     let held = memory::pool(plan.share(RANGE_MEMORY));
     let map_path = tmp.join("vocab-map");
     let map_file: MapFile = Mutex::new((

@@ -69,6 +69,7 @@ use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
@@ -918,7 +919,6 @@ impl Builder {
     /// Start building an index generation in `dir` (must be empty or not exist).
     pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
         let memory = BuildPlan::new(&mut opts)?;
-        tracing::debug!(target: "sparkles::builder", ?memory, "bulk working sets");
         Self::with_plan(dir, opts, memory)
     }
 
@@ -970,11 +970,11 @@ impl Builder {
             })
         })?;
         let plan = BuildPlan::for_bytes(opts, minimum as usize)?;
-        tracing::debug!(target: "sparkles::builder", ?plan, "admitted bulk working sets");
         Ok((plan, Some(grant)))
     }
 
     fn with_plan(dir: &Path, opts: BuildOptions, memory: BuildPlan) -> Result<Builder> {
+        tracing::debug!(target: "sparkles::builder", ?memory, "bulk working sets");
         std::fs::create_dir_all(dir)?;
         // The generation layout reserves this exact name. Only remove a
         // directory this builder created, even when construction fails.
@@ -1288,6 +1288,7 @@ impl Builder {
             .as_ref()
             .filter(|_| document.as_ref().is_some_and(|d| d.counts()))
             .map(|f| f as &(dyn Fn(u64) + Sync));
+        let start = Instant::now();
         let parsed = lines::parse(src, self.memory, documents, on_read, || TrackedSink {
             src,
             preview_rows: self.preview_rows.as_ref(),
@@ -1301,6 +1302,8 @@ impl Builder {
             },
             sink_err: Arc::clone(&sink_err),
         });
+        tracing::debug!(target: "sparkles::builder", source = %src.name, documents,
+            elapsed_us = start.elapsed().as_micros(), "bulk document");
         match parsed {
             Ok(prefixes) => {
                 if let Some(document) = document {
@@ -1414,10 +1417,12 @@ impl Builder {
         order: &mut Vec<u32>,
         rank: &mut Vec<u32>,
         file: Option<usize>,
+        trigger: &'static str,
     ) -> Result<()> {
         if quads.is_empty() {
             return Ok(());
         }
+        let start = Instant::now();
         let id = self
             .next_batch
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -1501,6 +1506,9 @@ impl Builder {
             has_vocab_id |= Id(id).tag() == Tag::Vocab;
             sort::fits(id)
         });
+        tracing::debug!(target: "sparkles::builder", id, ?file, trigger, rows = quads.len(),
+            keys = key_count, key_bytes = keys.bytes(), wide = quads.wide.len(),
+            hot = used.len(), voc_bytes, elapsed_us = start.elapsed().as_micros(), "bulk flush");
         self.batches.lock().push(BatchInfo {
             narrow,
             has_vocab_id,
@@ -1698,6 +1706,8 @@ impl Builder {
         let narrow = terms <= 1 << 28
             && batches.iter().all(|b| b.narrow)
             && (self.full.is_none() || (!named && !batches.iter().any(|b| b.has_vocab_id)));
+        tracing::debug!(target: "sparkles::builder", partitioned = self.full.is_some(),
+            virtual_gspo, named, narrow, "bulk index plan");
         self.begin(LoadPhase::Sorting);
         let mut resident = None;
         let mut built = if total_in
@@ -1902,6 +1912,7 @@ impl Builder {
         buf: &mut Vec<R>,
         loaded: &AtomicU64,
     ) -> Result<()> {
+        let start = Instant::now();
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
         if n > self.memory.sort_mem_quads {
             return Err(memory::exceeded(
@@ -1989,7 +2000,10 @@ impl Builder {
                     );
                 }
                 Ok(())
-            })
+            })?;
+        tracing::debug!(target: "sparkles::builder", rows = n, batches = chunk.len(),
+            elapsed_us = start.elapsed().as_micros(), "bulk remap");
+        Ok(())
     }
 
     /// Phase 3 for input larger than the sort budget: per chunk of batches, one sorted
@@ -2037,11 +2051,13 @@ impl Builder {
             self.load_chunk(chunk, &maps, hot, &mut buf, &loaded)?;
             let mut cur = Perm::Spo;
             for (o, (first, _)) in plan.orders.iter().enumerate() {
+                let start = Instant::now();
                 R::sort_as(&mut buf, cur, *first);
                 cur = *first;
                 if o == 0 {
                     buf.dedup();
                 }
+                let sorted = Instant::now();
                 let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
                 let p = tempfile::TempPath::try_from_path(p)?;
                 let n = R::write(
@@ -2050,6 +2066,9 @@ impl Builder {
                     self.memory.remappers * 2,
                     self.full.as_ref().map(|f| f.shift),
                 )?;
+                tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
+                    sort_dedup_us = sorted.duration_since(start).as_micros(),
+                    write_us = sorted.elapsed().as_micros(), "bulk sorted run");
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
             }
@@ -2148,15 +2167,20 @@ impl Builder {
                 .map(|p| p.name())
                 .collect();
             self.report(&format!("building permutations {}", names.join(", ")));
+            let start = Instant::now();
             pool.install(|| R::sort_as(&mut buf, cur, *first));
             cur = *first;
             if i == 0 {
                 buf.dedup();
             }
+            let sorted = Instant::now();
             out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
                 let shift = self.full.as_ref().map(|f| f.shift);
                 buf.iter().try_for_each(|&k| emit(k.expand(shift)))
             })?);
+            tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
+                sort_dedup_us = sorted.duration_since(start).as_micros(),
+                write_us = sorted.elapsed().as_micros(), "bulk permutations");
         }
         debug_assert_eq!(cur, Perm::Spo);
         *resident = R::retained_spo(buf);
@@ -2795,11 +2819,12 @@ impl Encoder<'_> {
     fn prepare(&mut self, bytes: usize) -> Result<()> {
         let plan = self.b.memory;
         self.check_row_bytes(bytes)?;
-        if self.keys.bytes() + bytes > plan.key_bytes
-            || self.keys.len() + 4 > plan.entries
-            || self.quads.wide.len() + 4 > plan.entries
-        {
-            self.flush()?;
+        if self.keys.bytes() + bytes > plan.key_bytes {
+            self.flush_for("key bytes")?;
+        } else if self.keys.len() + 4 > plan.entries {
+            self.flush_for("key count")?;
+        } else if self.quads.wide.len() + 4 > plan.entries {
+            self.flush_for("wide values")?;
         }
         QuadBuf::check_width(
             self.keys.len().saturating_add(4),
@@ -3037,16 +3062,21 @@ impl Encoder<'_> {
         if self.taken.is_multiple_of(INTERRUPT_EVERY) {
             self.b.interrupted()?;
         }
-        if self.quads.len() >= self.b.memory.batch_quads
-            || self.keys.bytes() >= self.b.memory.batch_key_bytes
-        {
-            self.flush()?;
+        if self.quads.len() >= self.b.memory.batch_quads {
+            self.flush_for("quad count")?;
+        } else if self.keys.bytes() >= self.b.memory.batch_key_bytes {
+            self.flush_for("key bytes")?;
         }
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        self.flush_batch().inspect_err(|e| self.b.record_failure(e))
+        self.flush_for("explicit")
+    }
+
+    fn flush_for(&mut self, trigger: &'static str) -> Result<()> {
+        self.flush_batch(trigger)
+            .inspect_err(|e| self.b.record_failure(e))
     }
 
     fn flush_capture(&mut self) {
@@ -3062,7 +3092,7 @@ impl Encoder<'_> {
         }
     }
 
-    fn flush_batch(&mut self) -> Result<()> {
+    fn flush_batch(&mut self, trigger: &'static str) -> Result<()> {
         self.flush_capture();
         self.tap_keys.clear();
         let written = self.b.workers.get().and_then(|pool| {
@@ -3073,6 +3103,7 @@ impl Encoder<'_> {
                     &mut self.order,
                     &mut self.rank,
                     self.file,
+                    trigger,
                 )
             })
         });
@@ -3091,7 +3122,7 @@ impl QuadSink for Encoder<'_> {
         self.push_quad(&q)
     }
     fn finish(mut self) -> Result<()> {
-        self.flush()
+        self.flush_for("finish")
     }
     fn poll(&mut self) -> Result<()> {
         self.b.interrupted()
@@ -3102,7 +3133,7 @@ impl Drop for Encoder<'_> {
     fn drop(&mut self) {
         if self.flush_on_drop
             && !self.quads.is_empty()
-            && let Err(error) = self.flush_batch()
+            && let Err(error) = self.flush_batch("drop")
         {
             self.b.flush_error.lock().get_or_insert(error);
         }

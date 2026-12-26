@@ -100,10 +100,10 @@ impl Phases {
             tmp: tmp.get(),
         };
         let mb = |b: u64| b as f64 / 1e6;
-        let mut msg = format!(
-            "build phase {name}: {:.2}s",
-            now.at.duration_since(self.at).as_secs_f64()
-        );
+        let elapsed = now.at.duration_since(self.at);
+        tracing::debug!(target: "sparkles::builder", phase = name,
+            elapsed_us = elapsed.as_micros(), "bulk phase");
+        let mut msg = format!("build phase {name}: {:.2}s", elapsed.as_secs_f64());
         if let (Some(a), Some(b)) = (self.io, now.io) {
             msg += &format!(
                 ", storage written {:.1} MB (cancelled {:.1} MB), read {:.1} MB",
