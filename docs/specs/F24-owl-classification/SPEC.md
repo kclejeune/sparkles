@@ -1442,6 +1442,18 @@ again and a later walk could not find what other contexts took from them. A kept
 with a link to a cleared one sends that link again, and the taxonomy patch treats a kept
 context that gains a subsumer as changed.
 
+For a common operand, the list of intersections can be much longer than the list of
+facts derived from the root so far. The walk then looks up each of those facts as a
+partner in the sorted index. Both directions read the same set of facts before adding
+any conclusions. A partner derived later triggers the rule from its own end. The
+lookups use the walk's existing lists. Before each binary search the walk counts an
+upper bound on its comparisons against the same polling interval.
+
+The index patch reads the sorted changes of inclusions directly. Only pairs whose
+other sources change need a separate sort. When an assertion starts or stops giving
+an individual a type through a property range in the same edit that changes its
+explicit type, the patch combines both changes before updating the rule.
+
 The walk overestimates the loss. A fact that another derivation still gives is taken away
 unless the root derivations of its context give it, so a context can be cleared and derive
 the same facts again, and the taxonomy patch then finds its row unchanged.
@@ -1479,6 +1491,8 @@ what the shortcut assumes, and it now reads both.
 `retract_tests.rs` removes and returns axioms that exercise each rule, and compares every
 run with a fresh one. Its seeded sequences mix removals, additions and batches of both over
 hierarchies, chains, ranges, disjointness and reflexive roles at one and four threads.
+A batch of 2,000 removals at one, four and eight threads checks that shared intersections
+keep the redundant half of the conclusions and that a stopped run recovers.
 Debug builds compare the carried context bytes with a measurement of every context. Further
 tests cancel a run inside the root derivation, the walk and the reseeding of cleared
 contexts, refuse an admission at each of these and in the role composition, and compare the

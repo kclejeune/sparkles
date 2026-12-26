@@ -721,3 +721,82 @@ fn a_composition_admits_its_scratch() {
     }
     assert!(several > 0, "no pair composes by several rows");
 }
+
+/// Both operands have long lists of intersections. Half the removed conclusions
+/// still follow from the two operands together. The others really disappear.
+#[test]
+fn large_removal_probes_both_operands_and_recovers_after_a_stop() {
+    use retract::probe::{At, at, refuse, refused};
+    use std::fmt::Write;
+
+    let mut base =
+        String::from("SubClassOf(ObjectIntersectionOf(:G :H) :Kept)\nDeclaration(Class(:Lost))\n");
+    for i in 0..512 {
+        for operand in ["G", "H"] {
+            writeln!(
+                base,
+                "SubClassOf(ObjectIntersectionOf(:{operand} :Other{i}) :Unused)"
+            )
+            .unwrap();
+        }
+    }
+    let mut edit = String::new();
+    for i in 0..2000 {
+        // Enough inclusions to patch even a batch of 2,000. Each context has
+        // few subsumers beside either operand's list of possible partners.
+        for sup in ["G", "H", "P", "Q", "R", "S", "T", "U"] {
+            writeln!(base, "SubClassOf(:C{i} :{sup})").unwrap();
+        }
+        let sup = if i % 2 == 0 { "Kept" } else { "Lost" };
+        writeln!(edit, "SubClassOf(:C{i} :{sup})").unwrap();
+    }
+    let (base, edit) = (axioms(&base), axioms(&edit));
+    let fresh = Classifier::of(&base).classify(&limits(1)).unwrap();
+    let check = |got: &Classification| {
+        assert_eq!(got.taxonomy, fresh.taxonomy);
+        assert_eq!(got.consistent, fresh.consistent);
+        assert_eq!(got.complete, fresh.complete);
+        assert_eq!(got.incomplete, fresh.incomplete);
+    };
+    for threads in [1, 4, 8] {
+        let mut kept = Classifier::of(base.iter().chain(&edit));
+        let lim = limits(threads);
+        let cold = kept.classify(&lim).unwrap();
+        kept.remove(&edit);
+        let got = kept.classify(&lim).unwrap();
+        check(&got);
+        assert!(got.stats.incremental);
+        assert_eq!(got.stats.cleared, 1000);
+        kept.add(&edit);
+        assert_eq!(kept.classify(&lim).unwrap().taxonomy, cold.taxonomy);
+        kept.remove(&edit);
+        match threads {
+            1 => {
+                let stop = Limits {
+                    deadline: Some(Instant::now()),
+                    ..lim.clone()
+                };
+                assert!(matches!(kept.classify(&stop), Err(Error::Timeout)));
+            }
+            4 => {
+                let stop = Limits {
+                    cancelled: Some(std::sync::Arc::new(|| at() == At::Closure)),
+                    ..lim.clone()
+                };
+                assert!(matches!(kept.classify(&stop), Err(Error::Cancelled)));
+            }
+            _ => {
+                refuse(At::Closure);
+                match kept.classify(&lim) {
+                    Ok(restart) => {
+                        assert!(!restart.stats.incremental);
+                        check(&restart);
+                    }
+                    Err(e) => assert!(matches!(e, Error::Memory { .. })),
+                }
+                assert!(refused());
+            }
+        }
+        check(&kept.classify(&lim).unwrap());
+    }
+}

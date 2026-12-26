@@ -249,7 +249,7 @@ pub struct Edit<'a> {
     pub gone_sets: &'a [Vec<Ex>],
     pub new_sets: &'a [Vec<Ex>],
     /// the inclusions `a ⊑ c` with `a ≠ c` that the edit makes appear (`true`) or
-    /// vanish among the held axioms
+    /// vanish among the held axioms, sorted and unique by pair
     pub toggles: &'a [((Ex, Ex), bool)],
     /// the disjointness sets of the held axioms after the edit, in their order, when the
     /// edit changes them
@@ -1317,42 +1317,35 @@ impl Index {
         }
         p.settle_successors(it)?;
         let changed_selfs = p.settle_selfs()?;
-        // the told pairs whose sources passed between none and some
-        let toggled_bytes = super::super::dl_clause::checked_hash_table_bytes(
-            edit.toggles.len(),
-            std::mem::size_of::<((Ex, Ex), bool)>(),
-        );
-        p.ctl.admit(toggled_bytes)?;
-        let mut toggled: FxHashMap<(Ex, Ex), bool> =
-            FxHashMap::with_capacity_and_hasher(edit.toggles.len(), Default::default());
-        for &(k, v) in edit.toggles {
+        // patch_norm_with already sorted and deduplicated the inclusions. Apply
+        // them directly unless a second source changes in this same edit. A stable
+        // second source keeps the told rule present in both versions.
+        for &(pair, on) in edit.toggles {
             p.ctl.tick(1)?;
-            toggled.insert(k, v);
+            if p.extra.get(&pair).is_none_or(|&d| d == 0) && !p.counts().extra.contains_key(&pair) {
+                Patch::push(&mut p.ctl, &mut p.told, (pair.0, pair.1, on))?;
+            }
         }
-        let mut pairs: Vec<(Ex, Ex)> = Vec::new();
-        p.ctl
-            .room(&mut pairs, toggled.len().saturating_add(p.extra.len()))?;
-        for &k in toggled.keys() {
-            p.ctl.tick(1)?;
-            pairs.push(k);
-        }
+        // Only the changes from other sources need ordering. Combine both changes
+        // before deciding whether the pair crossed zero, including a handover from
+        // an inclusion to a range or the other way around.
+        let mut pairs = Vec::new();
+        p.ctl.room(&mut pairs, p.extra.len())?;
         for (&k, &d) in &p.extra {
             p.ctl.tick(1)?;
             if d != 0 {
                 pairs.push(k);
             }
         }
-        pairs.sort_unstable();
-        pairs.dedup();
+        sort_polled_keys(&mut pairs, &mut |n| p.ctl.tick(n))?;
         for pair in pairs {
             p.ctl.tick(1)?;
             let sub_after = pair.0 != pair.1 && has_sub(pair);
-            let sub_before = pair.0 != pair.1
-                && match toggled.get(&pair) {
-                    Some(&on) => !on,
-                    None => sub_after,
-                };
-            let d = p.extra.get(&pair).copied().unwrap_or(0);
+            let sub_before = match edit.toggles.binary_search_by_key(&pair, |&(k, _)| k) {
+                Ok(i) => !edit.toggles[i].1,
+                Err(_) => sub_after,
+            };
+            let d = p.extra[&pair];
             let was = p.counts().extra.get(&pair).copied().unwrap_or(0);
             let now = i64::from(was) + d;
             if now < 0 {

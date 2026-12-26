@@ -3270,10 +3270,18 @@ fn assertions_over_a_ranged_role_patch_the_index() {
     let told = "ObjectPropertyAssertion(:q :e :f)";
     let again = "ClassAssertion(ObjectHasValue(:q :f) :a)";
     let below = "ObjectPropertyAssertion(:q2 :e :f)";
+    // The explicit type and the range of the assertion both tell :f the
+    // same subsumer. Move between them in one edit, then keep both and
+    // drop just the explicit type while the range still holds.
+    let explicit = "ClassAssertion(:B :f)";
     let without = base.replace("\nObjectPropertyAssertion(:q :a :c)", "");
     let steps = [
         plus(&["SubClassOf(:H :A)"]),
         plus(&[class]),
+        plus(&[explicit]),
+        plus(&[told]),
+        plus(&[explicit]),
+        plus(&[explicit, told]),
         plus(&[told]),
         plus(&[told, again, other]),
         plus(&[again, other]),

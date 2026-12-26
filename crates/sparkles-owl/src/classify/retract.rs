@@ -318,22 +318,44 @@ impl Rooted {
                 }
             }
             while let Some(d) = self.todo.pop() {
+                work.tick(1)?;
                 let head = ix.head(d);
-                let operands = match nodes[d as usize] {
-                    Node::Conj(a, b) => [a, b],
-                    _ => [d, d],
-                };
-                // collected through `held`, so that `seen` is not read as it grows
+                // At this point held[from..at] is exactly the set in seen. For a
+                // common operand the index can have thousands of partners while the
+                // context has only a handful. Probe the sorted rules for those partners
+                // instead. Either direction reads the same snapshot, and a partner
+                // derived later will visit the rule from its other end.
                 let at = self.held.len();
-                for &(p, k) in ix.conj_of(head) {
-                    work.tick(1)?;
-                    if self.seen.has(p) {
-                        budget.push(&mut self.held, k)?;
+                let rules = ix.conj_of(head);
+                if rules.len() > (at - from).saturating_mul(32) {
+                    // Charge the bounded search and the first nonmatching entry.
+                    let probes = rules.len().ilog2() as usize + 3;
+                    for i in from..at {
+                        let p = self.held[i];
+                        work.tick(probes)?;
+                        let first = rules.partition_point(|&(other, _)| other < p);
+                        for &(_, k) in rules[first..].iter().take_while(|&&(other, _)| other == p) {
+                            work.tick(1)?;
+                            budget.push(&mut self.held, k)?;
+                        }
+                    }
+                } else {
+                    for &(p, k) in rules {
+                        work.tick(1)?;
+                        if self.seen.has(p) {
+                            budget.push(&mut self.held, k)?;
+                        }
                     }
                 }
-                for &t in ix.told_of(head).iter().chain(&operands) {
+                for &t in ix.told_of(head) {
                     work.tick(1)?;
                     budget.push(&mut self.held, t)?;
+                }
+                if let Node::Conj(a, b) = nodes[d as usize] {
+                    for t in [a, b] {
+                        work.tick(1)?;
+                        budget.push(&mut self.held, t)?;
+                    }
                 }
                 #[cfg(test)]
                 let _at = probe::enter(probe::At::Candidates);
