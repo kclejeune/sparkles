@@ -2211,9 +2211,33 @@ impl Vocab {
             // filter applies only to the plain front-coded children.
             let mut f = f;
             let mut rest = ids;
+            let read_ahead = read_ahead && ids.len() > 1 && crate::index::io_hints();
+            // the read-ahead of the partition the pass is in, whose first id is `ahead_base`
+            let mut ahead = Ahead::default();
+            let mut ahead_base = None;
             while let Some(&id) = rest.first().filter(|id| **id < self.len) {
                 let (child, local) = self.local(id).unwrap();
                 let base = id - local;
+                if read_ahead {
+                    if ahead_base != Some(base) {
+                        ahead_base = Some(base);
+                        let end = base + child.len;
+                        let own = &rest[..rest.partition_point(|&x| x < end)];
+                        ahead = child.ahead_for(own, base);
+                        if ahead.end == 0 && own.len() > 1 {
+                            if S::ADMIT_PREFETCH {
+                                child.prefetch_local_with(
+                                    own,
+                                    base,
+                                    &mut ScratchHint(scratch, std::marker::PhantomData),
+                                )?;
+                            } else {
+                                let _ = child.prefetch_local_with(own, base, &mut Unlimited);
+                            }
+                        }
+                    }
+                    ahead.at(child, local as usize / FC_BLOCK);
+                }
                 let b = local as usize / FC_BLOCK;
                 let first = base + (b * FC_BLOCK) as u64;
                 let end = (first + FC_BLOCK as u64).min(base + child.len);
@@ -2245,7 +2269,7 @@ impl Vocab {
         }
         // One key needs no read-ahead or prefetch of its block.
         let ahead = if read_ahead && ids.len() > 1 {
-            self.ahead_for(ids)
+            self.ahead_for(ids, 0)
         } else {
             Ahead::default()
         };
@@ -2739,13 +2763,36 @@ impl Vocab {
         ids: &[u64],
         admit: &mut A,
     ) -> std::result::Result<(), A::Error> {
-        if !crate::index::io_hints()
-            || !matches!((&self.data, &self.offsets), (Bytes::Map(_), Bytes::Map(_)))
-        {
+        if self.parts.is_empty() {
+            return self.prefetch_local_with(ids, 0, admit);
+        }
+        // the ids of one partition after the other, whose blocks lie in its own files
+        let mut rest = ids;
+        for p in &self.parts {
+            let end = p.base + p.vocab.len;
+            let (own, after) = rest.split_at(rest.partition_point(|&id| id < end));
+            rest = after;
+            if !own.is_empty() {
+                p.vocab.prefetch_local_with(own, p.base, admit)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Vocab::prefetch_sorted_with`] of one vocabulary file, for ids that count from
+    /// `base`, the first id of this partition in its vocabulary.
+    fn prefetch_local_with<A: HintAdmit>(
+        &self,
+        ids: &[u64],
+        base: u64,
+        admit: &mut A,
+    ) -> std::result::Result<(), A::Error> {
+        if !crate::index::io_hints() || !self.is_mapped() {
             return Ok(());
         }
+        let ids = &ids[..ids.partition_point(|&id| id - base < self.len)];
         let blocks = if A::CHECKED {
-            let count = ids.iter().take_while(|&&id| id < self.len).count();
+            let count = ids.len();
             let bytes = count
                 .checked_mul(std::mem::size_of::<usize>())
                 .ok_or_else(|| admit.invalid_err("vocabulary hint size overflow"))?;
@@ -2757,20 +2804,47 @@ impl Vocab {
             if blocks.capacity() != count {
                 return Err(admit.invalid_err("vocabulary hint capacity exceeds admission"));
             }
-            blocks.extend(
-                ids.iter()
-                    .take_while(|&&id| id < self.len)
-                    .map(|&id| id as usize / FC_BLOCK),
-            );
+            blocks.extend(ids.iter().map(|&id| (id - base) as usize / FC_BLOCK));
             blocks
         } else {
             ids.iter()
-                .take_while(|&&id| id < self.len)
-                .map(|&id| id as usize / FC_BLOCK)
+                .map(|&id| (id - base) as usize / FC_BLOCK)
                 .collect()
         };
         self.prefetch_blocks(blocks);
         Ok(())
+    }
+
+    /// Whether the terms and offsets of this vocabulary file are mapped, so that read
+    /// hints apply to them.
+    fn is_mapped(&self) -> bool {
+        matches!((&self.data, &self.offsets), (Bytes::Map(_), Bytes::Map(_)))
+    }
+
+    /// Whether a read hint may still be made for the front-coded block that holds `id`:
+    /// its file is mapped and nothing has asked for the block. `last` keeps the block
+    /// of the id before, so that ids close together cost one look.
+    #[inline]
+    fn block_unhinted(&self, id: u64, last: &mut (usize, usize)) -> bool {
+        let (part, vocab, local) = if self.parts.is_empty() {
+            (0, self, id)
+        } else {
+            let part = self.parts.partition_point(|p| p.base <= id) - 1;
+            let p = &self.parts[part];
+            (part, &p.vocab, id - p.base)
+        };
+        let b = local as usize / FC_BLOCK;
+        if *last == (part, b) {
+            return false;
+        }
+        *last = (part, b);
+        vocab.is_mapped()
+            && vocab
+                .prefetched
+                .get(b / 64)
+                .map_or(0, |w| w.load(AtomicOrdering::Relaxed))
+                & (1u64 << (b % 64))
+                == 0
     }
 
     fn prefetch_blocks(&self, mut blocks: Vec<usize>) {
@@ -2839,30 +2913,12 @@ impl Vocab {
     /// block that holds one of them was asked for before. A warm serializer checks this
     /// first and then skips collecting and sorting its ids. It asks for nothing itself.
     pub(crate) fn prefetch_would_skip(&self, ids: impl Iterator<Item = u64>) -> bool {
-        if !crate::index::io_hints()
-            || !matches!((&self.data, &self.offsets), (Bytes::Map(_), Bytes::Map(_)))
-        {
+        if !crate::index::io_hints() || (self.parts.is_empty() && !self.is_mapped()) {
             return true;
         }
-        let mut last = usize::MAX;
-        for id in ids {
-            if id >= self.len {
-                continue;
-            }
-            let b = id as usize / FC_BLOCK;
-            if b == last {
-                continue;
-            }
-            last = b;
-            let asked = self
-                .prefetched
-                .get(b / 64)
-                .map_or(0, |w| w.load(AtomicOrdering::Relaxed));
-            if asked & (1u64 << (b % 64)) == 0 {
-                return false;
-            }
-        }
-        true
+        let mut last = (usize::MAX, usize::MAX);
+        !ids.filter(|&id| id < self.len)
+            .any(|id| self.block_unhinted(id, &mut last))
     }
 
     /// Read ahead what evaluating these ids' values reads (ids sorted ascending), for a
@@ -2894,34 +2950,16 @@ impl Vocab {
     /// Callers that already checked [`crate::index::io_hints`] use this to skip scratch
     /// admission, allocation and sorting for in-memory vocabularies and warm blocks.
     pub(crate) fn has_unhinted_value_pages(&self, ids: impl Iterator<Item = u64>) -> bool {
-        let vocab_mapped = matches!((&self.data, &self.offsets), (Bytes::Map(_), Bytes::Map(_)));
+        let vocab_mapped = !self.parts.is_empty() || self.is_mapped();
         let num = self.num.as_ref().filter(|n| n.is_mapped());
         if !vocab_mapped && num.is_none() {
             return false;
         }
-        let mut last = usize::MAX;
-        for id in ids {
-            if id >= self.len {
-                continue;
-            }
-            if num.is_some_and(|n| n.may_hold(id)) {
-                return true;
-            }
-            if vocab_mapped {
-                let b = id as usize / FC_BLOCK;
-                if b != last {
-                    last = b;
-                    let asked = self
-                        .prefetched
-                        .get(b / 64)
-                        .map_or(0, |w| w.load(AtomicOrdering::Relaxed));
-                    if asked & (1u64 << (b % 64)) == 0 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        let mut last = (usize::MAX, usize::MAX);
+        ids.filter(|&id| id < self.len).any(|id| {
+            num.is_some_and(|n| n.may_hold(id))
+                || (vocab_mapped && self.block_unhinted(id, &mut last))
+        })
     }
 
     /// Checked version of [`Vocab::prefetch_value_pages`] that admits the sorted block-index
@@ -2971,9 +3009,7 @@ impl Vocab {
         count: usize,
         admit: &mut A,
     ) -> crate::error::Result<()> {
-        if !crate::index::io_hints()
-            || !matches!((&self.data, &self.offsets), (Bytes::Map(_), Bytes::Map(_)))
-        {
+        if !crate::index::io_hints() || (self.parts.is_empty() && !self.is_mapped()) {
             return Ok(());
         }
         let bytes = if A::CHECKED {
@@ -2985,7 +3021,7 @@ impl Vocab {
         } else {
             0
         };
-        if !self.has_sparse() {
+        if self.parts.is_empty() && !self.has_sparse() {
             let mut all = if A::CHECKED {
                 let mut all = Vec::new();
                 all.try_reserve_exact(count).map_err(|_| {
@@ -3021,8 +3057,8 @@ impl Vocab {
                 Ok(())
             };
         }
-        let sparse = &self.sparse;
-        let mut groups = Vec::new();
+        // the partition of each group in the high half, as a group's number is local to it
+        let mut groups: Vec<u64> = Vec::new();
         if A::CHECKED {
             groups
                 .try_reserve_exact(count)
@@ -3033,44 +3069,61 @@ impl Vocab {
                 ));
             }
         }
-        let mut last = usize::MAX;
+        let mut last = u64::MAX;
         for id in ids.filter(|&id| id < self.len) {
-            let g = id as usize / (FC_BLOCK * IDX_BLOCKS);
-            if g != last {
+            let (part, vocab, local) = if self.parts.is_empty() {
+                (0, self, id)
+            } else {
+                let part = self.parts.partition_point(|p| p.base <= id) - 1;
+                let p = &self.parts[part];
+                if !p.vocab.is_mapped() || !p.vocab.has_sparse() {
+                    continue;
+                }
+                (part, &p.vocab, id - p.base)
+            };
+            let g = local as usize / (FC_BLOCK * IDX_BLOCKS);
+            let tagged = (part as u64) << 32 | g as u64;
+            if tagged != last {
                 // No unadmitted push can follow a global hint-state mutation.
                 if A::CHECKED && groups.len() == count {
                     return Err(crate::error::Error::invalid(
                         "vocabulary hint count exceeds admission",
                     ));
                 }
-                if sparse.first_hint(g) {
-                    groups.push(g);
+                if vocab.sparse.first_hint(g) {
+                    groups.push(tagged);
                 }
             }
-            last = g;
+            last = tagged;
         }
         groups.sort_unstable();
-        self.prefetch_groups(&groups);
+        for tagged in groups {
+            let g = tagged as u32 as usize;
+            match self.parts.get((tagged >> 32) as usize) {
+                Some(p) => p.vocab.prefetch_group(g),
+                None => self.prefetch_group(g),
+            }
+        }
         Ok(())
     }
 
-    fn prefetch_groups(&self, groups: &[usize]) {
+    /// Ask for the offsets and data of sparse-index group `g` of this vocabulary file.
+    fn prefetch_group(&self, g: usize) {
         let s = &self.sparse;
-        for &g in groups {
-            let lo = g * IDX_BLOCKS;
-            let hi = ((g + 1) * IDX_BLOCKS).min(self.num_blocks());
-            self.offsets
-                .will_need(IoFile::VocabOff, lo * 8, (hi + 1) * 8);
-            let end = s
-                .offsets
-                .get(g + 1)
-                .map_or(self.data.as_slice().len(), |&o| o as usize);
-            self.data
-                .will_need(IoFile::VocabData, s.offsets[g] as usize, end);
-        }
+        let lo = g * IDX_BLOCKS;
+        let hi = ((g + 1) * IDX_BLOCKS).min(self.num_blocks());
+        self.offsets
+            .will_need(IoFile::VocabOff, lo * 8, (hi + 1) * 8);
+        let end = s
+            .offsets
+            .get(g + 1)
+            .map_or(self.data.as_slice().len(), |&o| o as usize);
+        self.data
+            .will_need(IoFile::VocabData, s.offsets[g] as usize, end);
     }
 
-    /// Whether the vocabulary retains sparse keys in memory, which [`Vocab::prefetch_keys`] needs.
+    /// Whether this vocabulary file retains sparse keys in memory, which
+    /// [`Vocab::prefetch_keys`] needs. A partitioned vocabulary keeps them in its partitions.
     pub fn has_sparse(&self) -> bool {
         !self.sparse.offsets.is_empty()
     }
@@ -3089,13 +3142,11 @@ impl Vocab {
     /// [`Vocab::prefetch_keys`] for keys given one at a time, or `None` when it would do
     /// nothing (no sparse index, the read hints off or an empty vocabulary).
     pub fn key_prefetch(&self) -> Option<KeyPrefetch<'_>> {
-        let sparse = &self.sparse;
-        if !crate::index::io_hints() || !self.has_sparse() {
+        if !crate::index::io_hints() || (self.parts.is_empty() && !self.has_sparse()) {
             return None;
         }
         Some(KeyPrefetch {
             vocab: self,
-            sparse,
             cold: Vec::new(),
         })
     }
@@ -3298,7 +3349,7 @@ impl Vocab {
             return Ok(None);
         }
         let b = id as usize / FC_BLOCK;
-        self.ahead_for(&[id]).at(self, b);
+        self.ahead_for(&[id], 0).at(self, b);
         let mut result = None;
         let mut scratch = ExactScratch { reserve };
         let mut key = Vec::new();
@@ -3357,13 +3408,15 @@ impl Vocab {
 
     /// The read-ahead for a pass over sorted `ids`: on when they are dense, at least one
     /// id per 4 KiB of the data they span. The data is mapped for random access, so a
-    /// dense pass would otherwise read it a page per fault.
-    fn ahead_for(&self, ids: &[u64]) -> Ahead {
+    /// dense pass would otherwise read it a page per fault. The ids count from `base`, the
+    /// first id of this partition in its vocabulary.
+    fn ahead_for(&self, ids: &[u64], base: u64) -> Ahead {
         const DENSE: usize = 4096;
         let off = Ahead::default();
         let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
             return off;
         };
+        let (first, last) = (first - base, last - base);
         if ids.len() < 16 || first >= self.len {
             return off;
         }
@@ -4469,47 +4522,45 @@ pub(crate) fn finds_on_this_thread() -> usize {
 /// [`Vocab::find`].
 pub struct KeyPrefetch<'v> {
     vocab: &'v Vocab,
-    sparse: &'v Sparse,
-    /// the group and hash of each key not known to be warm
-    cold: Vec<(usize, u64)>,
+    /// the partition, group and hash of each key not known to be warm
+    cold: Vec<(usize, usize, u64)>,
 }
 
 impl KeyPrefetch<'_> {
     pub fn add(&mut self, key: &[u8]) {
-        let h = warm_key_hash(key);
-        if self.sparse.key_warm(h) {
+        let (part, v) = match self.vocab.part_of_key(key) {
+            Some(i) => (i, &self.vocab.parts[i].vocab),
+            None => (0, self.vocab),
+        };
+        let s = &v.sparse;
+        if !v.has_sparse() {
             return;
         }
-        let s = self.sparse;
+        let h = warm_key_hash(key);
+        if s.key_warm(h) {
+            return;
+        }
         #[cfg(test)]
         KEY_SEARCHES.with(|n| n.set(n.get() + 1));
         // a key before the first group's has no group to ask for
         if let Some(g) = partition_point_by(s.len(), |g| s.key(g) <= key).checked_sub(1) {
-            self.cold.push((g, h));
+            self.cold.push((part, g, h));
         }
     }
 
     /// Ask for the groups of the keys added that no lookup has asked for before.
     pub fn finish(mut self) {
-        let (v, s) = (self.vocab, self.sparse);
         self.cold.sort_unstable();
-        let nb = v.num_blocks();
         let mut last = None;
-        for &(g, h) in &self.cold {
-            if last != Some(g) {
-                last = Some(g);
-                if s.first_hint(g) {
-                    let (lo, hi) = (g * IDX_BLOCKS, ((g + 1) * IDX_BLOCKS).min(nb));
-                    v.offsets.will_need(IoFile::VocabOff, lo * 8, (hi + 1) * 8);
-                    let end = s
-                        .offsets
-                        .get(g + 1)
-                        .map_or(v.data.as_slice().len(), |&o| o as usize);
-                    v.data
-                        .will_need(IoFile::VocabData, s.offsets[g] as usize, end);
+        for &(part, g, h) in &self.cold {
+            let v = self.vocab.parts.get(part).map_or(self.vocab, |p| &p.vocab);
+            if last != Some((part, g)) {
+                last = Some((part, g));
+                if v.sparse.first_hint(g) {
+                    v.prefetch_group(g);
                 }
             }
-            s.set_key_warm(h);
+            v.sparse.set_key_warm(h);
         }
     }
 }
@@ -4678,7 +4729,7 @@ mod tests {
         let mut got = Vec::new();
         if checked {
             // A one-id checked pass has no automatic dense or scattered look-ahead.
-            assert_eq!(vocab.ahead_for(&[id]).end, 0);
+            assert_eq!(vocab.ahead_for(&[id], 0).end, 0);
             vocab
                 .get_sorted_checked(
                     &[id],
@@ -4805,7 +4856,7 @@ mod tests {
         drop(profile);
         let profile = ioacct::Profile::start();
         let ids: Vec<_> = (0..16).collect();
-        let _ahead = vocab.ahead_for(&ids);
+        let _ahead = vocab.ahead_for(&ids, 0);
         let report = profile.report();
         assert_eq!(report.vocab.blocks_scanned, 0);
         let pages = report.pages.unwrap();
@@ -5638,6 +5689,114 @@ mod tests {
             (block..end).chain(end + block..v.len).collect::<Vec<_>>()
         );
         drop(dirs);
+    }
+
+    /// Three partitions of `n` keys `<urn:RANK`, whose files are mapped.
+    fn three_partitions(n: usize) -> (Vec<tempfile::TempDir>, Vocab) {
+        let mut v = Vocab::empty();
+        let dirs = (0..3)
+            .map(|_| {
+                let dir = tempfile::tempdir().unwrap();
+                let keys: Vec<_> = (0..n)
+                    .map(|i| format!("<urn:{:06}", v.len + i as u64).into_bytes())
+                    .collect();
+                write_codec(dir.path(), &keys, false);
+                v.parts.push(partition::Part {
+                    base: v.len,
+                    last: keys.last().unwrap().clone(),
+                    vocab: Vocab::open(dir.path()).unwrap(),
+                });
+                v.len += n as u64;
+                dir
+            })
+            .collect();
+        (dirs, v)
+    }
+
+    /// The front-coded blocks of each partition that a hint asked for.
+    fn hinted_blocks(v: &Vocab) -> Vec<Vec<usize>> {
+        let blocks = |v: &Vocab| {
+            (0..v.num_blocks())
+                .filter(|b| {
+                    v.prefetched[b / 64].load(AtomicOrdering::Relaxed) & (1 << (b % 64)) != 0
+                })
+                .collect()
+        };
+        v.parts.iter().map(|p| blocks(&p.vocab)).collect()
+    }
+
+    #[test]
+    fn hints_reach_the_partitions_that_hold_the_ids() {
+        if !crate::index::io_hints() {
+            return;
+        }
+        let n = 5 * FC_BLOCK;
+        let (_dirs, v) = three_partitions(n);
+        // one id at the end of the first partition, two blocks of the last one and an id past
+        // the end
+        let ids = [
+            n as u64 - 1,
+            2 * n as u64,
+            2 * n as u64 + 1,
+            v.len - 1,
+            v.len,
+        ];
+        assert!(!v.prefetch_would_skip(ids.into_iter()));
+        assert!(v.has_unhinted_value_pages(ids.into_iter()));
+        // a refused reservation asks for nothing
+        assert!(
+            v.prefetch_sorted_checked(&ids, |_| Err(crate::Error::Cancelled))
+                .is_err()
+        );
+        assert_eq!(hinted_blocks(&v), vec![Vec::<usize>::new(); 3]);
+        let mut most = 0;
+        v.prefetch_sorted_checked(&ids, |bytes| {
+            most = most.max(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hinted_blocks(&v), [vec![4], vec![], vec![0, 4]]);
+        assert!(most <= ids.len() * size_of::<usize>());
+        assert!(v.prefetch_would_skip(ids.into_iter()));
+        assert!(!v.has_unhinted_value_pages(ids.into_iter()));
+        assert!(!v.prefetch_would_skip([n as u64].into_iter()));
+
+        // a decode of scattered ids asks for their blocks first
+        let read = [n as u64, n as u64 + 40];
+        let mut got = Vec::new();
+        v.get_sorted_with_ahead(&read, |id, key| got.push((id, key.to_vec())), true);
+        assert_eq!(
+            got,
+            read.map(|id| (id, format!("<urn:{id:06}").into_bytes()))
+        );
+        assert_eq!(hinted_blocks(&v)[1], [0, 40 / FC_BLOCK]);
+    }
+
+    #[test]
+    fn key_and_group_hints_reach_each_partition_once() {
+        if !crate::index::io_hints() {
+            return;
+        }
+        let group = FC_BLOCK * IDX_BLOCKS;
+        let n = 2 * group;
+        let (_dirs, v) = three_partitions(n);
+        let hinted = |v: &Vocab| -> Vec<u64> {
+            (v.parts.iter())
+                .map(|p| p.vocab.sparse.hinted[0].load(AtomicOrdering::Relaxed))
+                .collect()
+        };
+        let key = |rank: usize| format!("<urn:{rank:06}").into_bytes();
+        v.prefetch_keys(&[key(0), key(n + group), key(2 * n - 1)]);
+        assert_eq!(hinted(&v), [0b01, 0b10, 0]);
+        // the keys are known to be warm, so a repeat searches no partition's sparse index
+        let before = KEY_SEARCHES.with(|n| n.get());
+        v.prefetch_keys(&[key(0), key(n + group)]);
+        assert_eq!(KEY_SEARCHES.with(|n| n.get()), before);
+        assert_eq!(v.find(&key(n + group)), Ok((n + group) as u64));
+
+        let ids = [group as u64, 2 * n as u64, 2 * n as u64 + 1];
+        v.prefetch_terms(ids.into_iter());
+        assert_eq!(hinted(&v), [0b11, 0b10, 0b01]);
     }
 
     /// The checked rebuild works in a buffer taken from its caller. The caller gets the

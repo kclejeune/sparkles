@@ -108,8 +108,15 @@ impl Vocab {
         Some((&p.vocab, id - p.base))
     }
     pub(super) fn by_key(&self, key: &[u8]) -> Option<&Part> {
-        self.parts
-            .get(self.parts.partition_point(|p| p.last.as_slice() < key))
-            .or_else(|| self.parts.last())
+        self.part_of_key(key).map(|i| &self.parts[i])
+    }
+    /// The partition that holds `key` or would, `None` without partitions.
+    pub(super) fn part_of_key(&self, key: &[u8]) -> Option<usize> {
+        let last = self.parts.len().checked_sub(1)?;
+        Some(
+            self.parts
+                .partition_point(|p| p.last.as_slice() < key)
+                .min(last),
+        )
     }
 }
