@@ -63,6 +63,8 @@ modules `src/canonical.rs` and `src/entities.rs`.
   references together again as it was written and expands it once when another event ends
   it, so the entity budget and the canonical form see whole values. Text that follows a
   comment, a processing instruction or a CDATA section belongs to the same literal.
+  Where no literal can stand, white space is dropped when its run ends and other text is
+  refused there, so white space around many comments does not build up in memory.
 
 - **Attribute values expand once.** 0.2.6 reads attribute values through
   `normalized_value_with`, which expands references that it finds in the value of an

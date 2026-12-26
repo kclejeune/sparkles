@@ -968,11 +968,9 @@ impl<R> InternalRdfXmlParser<R> {
                 Ok(())
             }
             Event::CData(event) => {
-                self.text_buffer
-                    .get_or_insert_default()
-                    .push_str(&event.xml_content(self.xml_version));
+                let pushed = self.push_text(&event.xml_content(self.xml_version));
                 self.canonical_event(&Event::CData(event), self.reader.buffer_position());
-                Ok(())
+                pushed
             }
             Event::Comment(_) | Event::PI(_) => {
                 self.canonical_event(&event, self.reader.buffer_position());
@@ -1673,12 +1671,31 @@ impl<R> InternalRdfXmlParser<R> {
         let content = event.xml_content(self.xml_version);
         self.canonical_event(&Event::Text(event), self.raw_text_end);
         let text = unescape_with(&content, |e| self.entities.resolve(e)).map_err(Error::from)?;
-        self.text_buffer.get_or_insert_default().push_str(&text);
+        let pushed = self.push_text(&text);
         drop(text);
         drop(content);
         raw.clear();
         self.raw_text = raw; // keeps the allocation
-        Ok(())
+        pushed
+    }
+
+    /// Sparkles patch: keeps decoded text until the next tag where it can be part of a
+    /// literal. Elsewhere only white space may stand, which is dropped at once, so that the
+    /// white space around many comments does not build up.
+    fn push_text(&mut self, text: &str) -> Result<(), RdfXmlParseError> {
+        let in_literal = match self.state.last() {
+            Some(RdfXmlState::PropertyElt { object, .. }) => !is_object_defined(object),
+            Some(RdfXmlState::ParseTypeLiteralPropertyElt { .. }) => true,
+            _ => false,
+        };
+        if in_literal {
+            self.text_buffer.get_or_insert_default().push_str(text);
+            Ok(())
+        } else if text.bytes().all(is_whitespace) {
+            Ok(())
+        } else {
+            Err(RdfXmlSyntaxError::msg(format!("Unexpected text event: '{text}'")).into())
+        }
     }
 
     fn parse_text_event(&mut self, text: String) -> Result<(), RdfXmlParseError> {

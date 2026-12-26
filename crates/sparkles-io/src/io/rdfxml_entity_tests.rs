@@ -307,6 +307,30 @@ fn text_is_one_run_around_references_and_comments() {
 }
 
 #[test]
+fn text_outside_literals_is_white_space() {
+    // around nodes, around properties and after a property's node
+    let doc = |a: &str, b: &str, c: &str| {
+        document(
+            "",
+            &format!(
+                "{a}<rdf:Description rdf:about=\"urn:s\">{b}<e:p> <!-- c --> \
+                 <rdf:Description rdf:about=\"urn:o\"/>{c}</e:p>{b}</rdf:Description>{a}"
+            ),
+        )
+    };
+    let blank = "\n <!-- c --> &#32;<?p?>\t<![CDATA[ ]]> ";
+    assert_eq!(
+        parse(&doc(blank, blank, blank)).unwrap(),
+        ["<urn:s> <urn:e:p> <urn:o>"]
+    );
+    for text in ["x", " <!-- c -->x", "<![CDATA[x]]>", "&#120;<!-- c --> "] {
+        assert!(parse(&doc(text, "", "")).is_err(), "{text:?} by a node");
+        assert!(parse(&doc("", text, "")).is_err(), "{text:?} by a property");
+        assert!(parse(&doc("", "", text)).is_err(), "{text:?} by an object");
+    }
+}
+
+#[test]
 fn namespace_entities_work_around_xml_literals() {
     let doc = document(
         &entity("o", "urn:o:"),
