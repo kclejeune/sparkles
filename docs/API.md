@@ -10838,8 +10838,8 @@ type EmbeddingStatus = {
 
 The `message` of `lastError` names the endpoint and its HTTP status, or the secret that
 cannot be read. The server's log adds the name of the file and the provider's error code at
-the level `info`. The provider's message can repeat a text or a key, so Sparkles does not
-keep it. Searches with text report a failed request in the same way.
+the level `info`. The provider's message and an error code that Sparkles does not know can
+repeat a text or a key, so neither is kept. Searches with text report a failed request in the same way.
 
 `paused` means that no worker runs for the dataset, as on a read-only server or a store
 opened by a local command. `disabled` means the server runs with `--no-embedding`.

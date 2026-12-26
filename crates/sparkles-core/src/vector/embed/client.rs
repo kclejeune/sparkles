@@ -206,20 +206,39 @@ fn retry_after(v: &str) -> Option<Duration> {
         .map(|s| Duration::from_secs(s.min(3600)))
 }
 
-/// The `code` or `type` of an OpenAI-style error body (`{"error": {"code": …}}`), such as
-/// `model_not_found`, for the log. The provider's message can repeat a text or a part of
-/// the key, so it is not read, and only lowercase words joined by `_` count as a code.
-fn provider_code(body: &[u8]) -> Option<String> {
+/// The error codes and types of OpenAI-compatible providers that the log may repeat.
+const PROVIDER_CODES: &[&str] = &[
+    "api_error",
+    "authentication_error",
+    "billing_hard_limit_reached",
+    "billing_not_active",
+    "context_length_exceeded",
+    "insufficient_quota",
+    "internal_error",
+    "internal_server_error",
+    "invalid_api_key",
+    "invalid_request_error",
+    "model_not_found",
+    "not_found_error",
+    "overloaded_error",
+    "permission_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "server_error",
+    "service_unavailable",
+    "unsupported_parameter",
+    "unsupported_value",
+];
+
+/// The `code`, or else the `type`, of an OpenAI-style error body (`{"error": {"code": …}}`)
+/// for the log, when it is one of [`PROVIDER_CODES`]. Any other text of the provider can
+/// repeat an input or the key, so it is dropped.
+fn provider_code(body: &[u8]) -> Option<&'static str> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let word = |k: &str| {
-        let c = v["error"][k].as_str()?;
-        let plain = c.len() <= 64
-            && c.contains('_')
-            && c.split('_')
-                .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()));
-        plain.then(|| c.to_string())
-    };
-    word("code").or_else(|| word("type"))
+    ["code", "type"].into_iter().find_map(|k| {
+        let given = v["error"][k].as_str()?;
+        PROVIDER_CODES.iter().copied().find(|c| *c == given)
+    })
 }
 
 /// The vectors of an embeddings response: `data[i].embedding` ordered by `data[i].index`.
@@ -359,18 +378,24 @@ mod tests {
         assert!(parse_response(br#"{"data":[{"embedding":[1e40]}]}"#, 1, 1).unwrap()[0].is_err());
         let code = |body: &str| provider_code(body.as_bytes());
         assert_eq!(
-            code(r#"{"error":{"message":"no sk-secret","code":"model_not_found"}}"#).as_deref(),
+            code(r#"{"error":{"message":"no sk-secret","code":"model_not_found"}}"#),
             Some("model_not_found")
         );
         assert_eq!(
-            code(r#"{"error":{"code":null,"type":"server_error"}}"#).as_deref(),
+            code(r#"{"error":{"code":null,"type":"server_error"}}"#),
             Some("server_error")
+        );
+        assert_eq!(
+            code(r#"{"error":{"code":"sk_secret","type":"invalid_request_error"}}"#),
+            Some("invalid_request_error")
         );
         // nothing that can hold a key or a text reaches the log
         for body in [
             r#"{"error":{"message":"bad key sk-secret"}}"#,
             r#"{"error":"bad key sk-secret"}"#,
             r#"{"error":{"code":"sk-secret","type":"bad key sk_secret"}}"#,
+            r#"{"error":{"code":"sk_secret","type":"sk_secret"}}"#,
+            r#"{"error":{"code":"model_not_found sk_secret"}}"#,
             r#"{"error":{"code":"sk_Secret","type":"sk_1a2b"}}"#,
             "sk-secret",
         ] {

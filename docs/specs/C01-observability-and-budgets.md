@@ -1158,7 +1158,7 @@ error](../API.md#internal-errors) does.
   model store write a secret's file, a provider's error code and a model's directory to the
   log and return a message without them, which searches with text answer too. The client
   logs at `info`, so that commands do not print these causes by default, and it drops the
-  provider's message, which can repeat a key.
+  provider's message and every error code outside a fixed list, which can repeat a key.
 - A replica records a `ReplicationFailure`, whose code and message become `lastErrorCode`
   and `lastError`. The states `stalled` and `diverged` report `storage-full` and
   `diverged` in the same way. `settings-sync-failed` stays until a copy of the settings
