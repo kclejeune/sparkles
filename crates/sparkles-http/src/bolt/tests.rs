@@ -64,6 +64,21 @@ fn config(st: &AppState) -> Config {
     }
 }
 
+/// The names of the databases that a bearer token sees, or the code of its refused `LOGON`.
+#[cfg(feature = "auth")]
+pub(crate) async fn databases_of(st: Arc<AppState>, token: &str) -> Result<Vec<J>, String> {
+    let s = Bolt::over(st, None, None, Transport::Plain).await;
+    let mut c = s.greeted().await;
+    let r = c
+        .ask(0x6A, vec![auth("bearer", &[("credentials", token)])])
+        .await;
+    if let Reply::Failure(_) = r {
+        return Err(r.code().into());
+    }
+    let (rows, _) = c.all("SHOW DATABASES YIELD name").await;
+    Ok(rows)
+}
+
 impl Bolt {
     async fn over(
         st: Arc<AppState>,

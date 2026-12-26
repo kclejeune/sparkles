@@ -247,6 +247,28 @@ async fn refused_access_tokens() {
     );
 }
 
+/// B12 of the Bolt bridge (F29).
+#[cfg(feature = "bolt")]
+#[tokio::test]
+async fn access_tokens_authenticate_over_bolt() {
+    use crate::bolt::tests::databases_of;
+    let (s, m) = oidc_server_with(API).await;
+    let mut expected: Vec<String> = whoami(&s, &m.sign(&at_claims(&m))).await.json()["datasets"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    expected.sort();
+    assert!(expected.contains(&"wiki".to_string()) && !expected.contains(&"secret".to_string()));
+    let found = databases_of(s.state.clone(), &m.sign(&at_claims(&m))).await;
+    let expected: Vec<J> = expected.into_iter().map(|name| json!([name])).collect();
+    assert_eq!(found, Ok(expected));
+    let other = m.sign(&with(at_claims(&m), "aud", json!("sparkles")));
+    let refused = databases_of(s.state.clone(), &other).await;
+    assert_eq!(refused, Err("Unauthorized".into()));
+}
+
 #[tokio::test]
 async fn access_tokens_need_an_api_audience() {
     let (s, m) = oidc_server_with("").await;

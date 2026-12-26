@@ -67,45 +67,74 @@ fn certificate(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-/// B18.
 #[cfg(feature = "tls")]
-#[tokio::test]
-async fn tls_uses_the_certificate_of_the_server() {
-    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
-    use sparkles_runtime::sparkles_tls::Profile;
-    use sparkles_runtime::tls::{Certs, ServerTls, Sessions};
+fn tls_data(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../sparkles-tls/testdata")
+        .join(name)
+}
 
+/// A server with TLS and the dataset `t`.
+#[cfg(feature = "tls")]
+async fn with_tls(certs: Arc<sparkles_runtime::tls::Certs>) -> Bolt {
+    use sparkles_runtime::tls::{ServerTls, Sessions};
     let dir = tempfile::tempdir().unwrap();
     let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     let st = Arc::new(st);
     load(&st.attach("t", DbType::Mem, None).unwrap(), DATA);
     st.set_phase(Phase::Ready);
-    let certs = Certs::open(
-        Profile::default(),
-        &certificate("server-cert.pem"),
-        &certificate("server-key.pem"),
-    )
-    .unwrap();
     let sessions = Sessions::new(ServerTls::new(certs, None).unwrap());
-    let s = Bolt::over(st, Some(dir), Some("t"), Transport::Tls(sessions)).await;
+    Bolt::over(st, Some(dir), Some("t"), Transport::Tls(sessions)).await
+}
 
+/// Open a TLS session as a client with `profile` that trusts the certificate file `ca`.
+#[cfg(feature = "tls")]
+async fn tls_client(
+    s: &Bolt,
+    profile: sparkles_runtime::sparkles_tls::Profile,
+    ca: &std::path::Path,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
     let mut roots = rustls::RootCertStore::empty();
-    let ca = CertificateDer::from_pem_file(certificate("ca.pem")).unwrap();
-    roots.add(ca).unwrap();
-    let mut client = rustls::ClientConfig::builder()
+    roots
+        .add(CertificateDer::from_pem_file(ca).unwrap())
+        .unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(profile.provider())
+        .with_protocol_versions(profile.versions())
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    // the listener names no protocol
-    client.alpn_protocols = Vec::new();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
     let socket = TcpStream::connect(s.at).await.unwrap();
     let name = ServerName::try_from("localhost").unwrap();
-    let tls = connector.connect(name, socket).await.unwrap();
-    assert_eq!(tls.get_ref().1.alpn_protocol(), None);
-    let mut c = Client::open(Box::new(tls)).await;
+    connector.connect(name, socket).await
+}
+
+#[cfg(feature = "tls")]
+async fn counts_people(io: impl Wire + 'static) {
+    let mut c = Client::open(Box::new(io)).await;
     c.hello().await;
     c.ask(0x6A, vec![auth("none", &[])]).await.success();
     assert_eq!(c.one(person_count()).await, 4);
+}
+
+/// B18.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_uses_the_certificate_of_the_server() {
+    use sparkles_runtime::sparkles_tls::Profile;
+    use sparkles_runtime::tls::Certs;
+    let files = tempfile::tempdir().unwrap();
+    let (cert, key) = (files.path().join("cert.pem"), files.path().join("key.pem"));
+    std::fs::copy(certificate("server-cert.pem"), &cert).unwrap();
+    std::fs::copy(certificate("server-key.pem"), &key).unwrap();
+    let certs = Certs::open(Profile::default(), &cert, &key).unwrap();
+    let s = with_tls(certs.clone()).await;
+    let old_ca = certificate("ca.pem");
+    let tls = tls_client(&s, Profile::default(), &old_ca).await.unwrap();
+    // the listener names no protocol
+    assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+    counts_people(tls).await;
 
     // a client without TLS gets no answer
     let mut plain = TcpStream::connect(s.at).await.unwrap();
@@ -116,6 +145,30 @@ async fn tls_uses_the_certificate_of_the_server() {
     let mut out = Vec::new();
     let _ = plain.read_to_end(&mut out).await;
     assert_ne!(out.first_chunk::<4>(), Some(&[0, 0, 4, 5]));
+
+    // a renewed certificate, here of another authority, is for new connections
+    std::fs::copy(tls_data("server.pem"), &cert).unwrap();
+    std::fs::copy(tls_data("server-key.pem"), &key).unwrap();
+    certs.reload().unwrap();
+    assert!(tls_client(&s, Profile::default(), &old_ca).await.is_err());
+    let new_ca = tls_data("ca.pem");
+    counts_people(tls_client(&s, Profile::default(), &new_ca).await.unwrap()).await;
+}
+
+/// B18 with the CNSA 2.0 profile.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn the_tls_profile_holds_for_bolt() {
+    use sparkles_runtime::sparkles_tls::Profile;
+    use sparkles_runtime::tls::Certs;
+    let (cert, key) = (
+        tls_data("ml-dsa-server.pem"),
+        tls_data("ml-dsa-server-key.pem"),
+    );
+    let s = with_tls(Certs::open(Profile::Cnsa2, &cert, &key).unwrap()).await;
+    let ca = tls_data("ml-dsa-ca.pem");
+    assert!(tls_client(&s, Profile::Classical, &ca).await.is_err());
+    counts_people(tls_client(&s, Profile::Cnsa2, &ca).await.unwrap()).await;
 }
 
 async fn websocket(

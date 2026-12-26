@@ -948,4 +948,4 @@ impl Backend for Server {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

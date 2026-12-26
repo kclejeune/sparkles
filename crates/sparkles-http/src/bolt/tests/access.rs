@@ -224,3 +224,45 @@ async fn rate_limits_count_queries_and_logins() {
         assert_eq!(r.code(), code);
     }
 }
+
+/// A client certificate is the user of a logon without credentials, and explicit
+/// credentials come first.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn a_certificate_names_a_user() {
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+    use sparkles_runtime::sparkles_tls::Profile;
+    use sparkles_runtime::sparkles_tls::client_auth::{
+        ClientAuth, ClientAuthOptions, VerifiedCert,
+    };
+    let data = |name: &str| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sparkles-tls/testdata")
+            .join(name)
+    };
+    let (s, _bolt) = started(Fixture {
+        extra: r#"
+[tls]
+principal = ["edipi", "cn"]
+[[tls.client_users]]
+name = "1234567890"
+user = "bob"
+"#
+        .into(),
+        ..Default::default()
+    })
+    .await;
+    let options = ClientAuthOptions::new(data("ca.pem"));
+    let verifier = ClientAuth::open(options, Profile::default().provider()).unwrap();
+    let chain: Vec<_> = CertificateDer::pem_file_iter(data("card.pem"))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let cert = VerifiedCert::new(&chain, verifier).unwrap();
+    let card = Peer::Tls("127.0.0.2:1".parse().unwrap(), Some(cert));
+    let p = logon::logon(&s.state, &card, None).await.ok().unwrap();
+    assert!(p.can("wiki", Level::Write) && !p.can("secret", Level::Read));
+    let wrong = HeaderValue::from_str(&support::basic("bob", "wrong")).unwrap();
+    let refused = logon::logon(&s.state, &card, Some(wrong)).await;
+    assert_eq!(refused.err(), Some(Refused::Invalid));
+}
