@@ -39,7 +39,7 @@ pub const SHACL_BACKFILL_FILE: &str = "validation-backfill-shacl.jsonl";
 /// The entries a backfill wrote for commits before a ShEx guard's record.
 pub const SHEX_BACKFILL_FILE: &str = "validation-backfill-shex.jsonl";
 /// Every file of the quality record. Branches and backups keep them. A clone starts again
-/// at commit 0, so it does not.
+/// at commit 0, so it does not. A replica validates nothing, so it does not either.
 pub const FILES: [&str; 4] = [
     SHACL_FILE,
     SHEX_FILE,
@@ -171,6 +171,14 @@ pub fn remove_unused(root: Option<&Path>, keep: &[GuardLanguage]) {
             );
         }
     }
+}
+
+/// Remove every record from the staged directory of a replica. A backup holds the records
+/// of the node that made it, and so does a capture that an older release made.
+pub fn remove_inherited(root: &Path) -> Result<()> {
+    LANGUAGES
+        .into_iter()
+        .try_for_each(|language| remove_language(root, language))
 }
 
 /// Whether `name` is a file of the quality record.

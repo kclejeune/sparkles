@@ -415,6 +415,7 @@ pub async fn download_capture_to_dir(
         let declaration = manifest.clone();
         blocking_work(move || -> Result<()> {
             declaration.validate_staged(&verify_dir)?;
+            sparkles::guard::quality::remove_inherited(&verify_dir)?;
             Ok(())
         }).await.context("capture preflight task failed")??;
 
@@ -726,6 +727,8 @@ async fn bootstrap_from_f05_backup(
                 &ctl,
             )
             .map_err(|e| anyhow!("restoring F05 backup '{backup_name}': {e}"))?;
+        // the record of the node that made the backup
+        sparkles::guard::quality::remove_inherited(&staging_path)?;
 
         let role = Role::Replica {
             primary: PrimaryRef {

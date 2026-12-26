@@ -295,6 +295,212 @@ async fn wait_for_replica_seq(
     }
 }
 
+/// Configure validation in the idle database `root`, and give it the files of a
+/// validation record, as a primary that validated its commits has them.
+fn write_validation_record(root: &Path) {
+    use sha2::{Digest, Sha256};
+    let shapes = b"@prefix sh: <http://www.w3.org/ns/shacl#> .\n@prefix ex: <http://example.org/> .\nex:S a sh:NodeShape ; sh:targetClass ex:Person .\n";
+    let config = json!({
+        "format": 2,
+        "language": "shacl",
+        "mode": "reject",
+        "shapes": {
+            "file": "validation-shapes.ttl",
+            "sha256": sparkles::replication::hex_encode(Sha256::digest(shapes).as_slice()),
+        }
+    });
+    std::fs::write(root.join("validation-shapes.ttl"), shapes).unwrap();
+    std::fs::write(
+        root.join("validation.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    for name in sparkles::guard::quality::FILES {
+        std::fs::write(
+            root.join(name),
+            b"{\"header\":{\"format\":1,\"language\":\"shacl\"}}\n",
+        )
+        .unwrap();
+    }
+}
+
+fn assert_no_validation_record(root: &Path) {
+    for name in sparkles::guard::quality::FILES {
+        assert!(!root.join(name).exists(), "the replica has {name}");
+    }
+}
+
+/// A replica starts with the Cypher settings and the validation configuration of the
+/// capture, without the record of the primary's validation. A later settings sync copies
+/// the followed settings and leaves the Cypher settings as they were.
+#[tokio::test]
+async fn a_replica_inherits_settings_but_no_validation_record() {
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let client = http_client();
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    let p_ds = primary.st.create("ds", DbType::Persistent).unwrap();
+    let insert = "INSERT DATA { <http://example.org/s> <http://example.org/p> 1 }";
+    let r = sparql_update(&client, &primary.url, "ds", insert).await;
+    assert!(r.status().is_success(), "update: {}", r.status());
+    let p_root = p_ds.store.root().unwrap().to_path_buf();
+    write_validation_record(&p_root);
+    let cypher = |length: u32| {
+        let settings = json!({ "maxPathLength": length });
+        sparkles::formats::settings_to_vec("cypher.json", &settings).unwrap()
+    };
+    std::fs::write(p_root.join("cypher.json"), cypher(3)).unwrap();
+
+    let mut cfg = ReplicationConfig::default();
+    cfg.replicas.push(replica_spec("ds", &primary.url));
+    let manager = ReplicationManager::new(cfg, PeerRoster::empty());
+    let replica = TestServer::start(r_dir.path(), StoreOptions::default(), manager).await;
+    replica.st.replication.start_background(replica.st.clone());
+    wait_for_replica_seq(&client, &replica.url, "ds", 1).await;
+    let r_ds = replica.st.get("ds").unwrap();
+    let r_root = r_ds.store.root().unwrap().to_path_buf();
+    assert_eq!(
+        std::fs::read(r_root.join("cypher.json")).unwrap(),
+        cypher(3)
+    );
+    assert!(r_root.join("validation.json").exists());
+    assert_no_validation_record(&r_root);
+
+    std::fs::write(p_root.join("cypher.json"), cypher(4)).unwrap();
+    let r = post_json(
+        &client,
+        format!("{}/ds/prefixes", primary.url),
+        &json!({ "prefix": "later", "uri": "http://example.org/later/" }),
+    )
+    .await;
+    assert!(r.status().is_success(), "prefix: {}", r.status());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let tag = loop {
+        // A sync clears the tag, sets the prefixes, copies the files and records the new tag.
+        if r_ds.store.prefixes().contains_key("later")
+            && let Some(tag) = r_ds.store.replication_file().settings_tag
+        {
+            break tag;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica did not copy the followed settings"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let served = sparkles_runtime::replication::primary::collect_followed_settings(
+        &p_ds.store,
+        Some(&p_root),
+    );
+    assert_eq!(tag, served.tag);
+    assert_eq!(
+        std::fs::read(r_root.join("cypher.json")).unwrap(),
+        cypher(3)
+    );
+    assert_no_validation_record(&r_root);
+}
+
+/// An older primary lists its validation record in the capture. The replica accepts the
+/// capture and drops the record.
+#[tokio::test]
+async fn a_replica_drops_the_validation_record_of_an_older_primary() {
+    use axum::extract::Path as AxPath;
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let p_dir = TempDir::new().unwrap();
+    let r_dir = TempDir::new().unwrap();
+    let served = TempDir::new().unwrap();
+    let client = http_client();
+    let primary = TestServer::start(
+        p_dir.path(),
+        StoreOptions::default(),
+        ReplicationManager::disabled(),
+    )
+    .await;
+    let p_ds = primary.st.create("ds", DbType::Persistent).unwrap();
+    let insert = "INSERT DATA { <http://example.org/s> <http://example.org/p> 1 }";
+    let r = sparql_update(&client, &primary.url, "ds", insert).await;
+    assert!(r.status().is_success(), "update: {}", r.status());
+
+    let r = client
+        .post(format!("{}/$/replication/ds/captures", primary.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let mut manifest: sparkles::replication::CaptureManifest =
+        serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+    let dir = served.path().join("capture");
+    p_ds.store
+        .replication_capture("older")
+        .unwrap()
+        .write_to(&dir)
+        .unwrap();
+    write_validation_record(&dir);
+    for name in ["validation.json", "validation-shapes.ttl"]
+        .into_iter()
+        .chain(sparkles::guard::quality::FILES)
+    {
+        manifest
+            .files
+            .push(sparkles::replication::CaptureFileEntry {
+                path: name.into(),
+                kind: "meta".into(),
+                size: std::fs::metadata(dir.join(name)).unwrap().len(),
+            });
+    }
+    let body = serde_json::to_vec(&manifest).unwrap();
+    let older = axum::Router::new()
+        .route(
+            "/$/replication/ds/captures",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move { (axum::http::StatusCode::CREATED, body) }
+            }),
+        )
+        .route(
+            "/$/replication/ds/captures/{id}/files/{*path}",
+            axum::routing::get(move |AxPath((_, path)): AxPath<(String, String)>| {
+                let file = dir.join(path);
+                async move {
+                    let bytes = std::fs::read(file).unwrap();
+                    let digest =
+                        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&bytes));
+                    ([("content-digest", format!("sha-256=:{digest}:"))], bytes)
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, older).await;
+    });
+
+    let st = AppState::new(
+        r_dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let (staging, _) = sparkles_runtime::replication::follower::download_capture_to_dir(
+        &st,
+        &client,
+        &replica_spec("ds", &url),
+        "ds",
+    )
+    .await
+    .unwrap();
+    assert!(staging.path().join("validation.json").exists());
+    assert_no_validation_record(staging.path());
+    server.abort();
+}
+
 /// R1, R2, R3, R4, R14a: bootstrap, streaming, minCommit wait & timeout, write &
 /// followed-settings fencing, Sparkles-Replication header, health & metrics, settings sync.
 #[tokio::test]
@@ -2546,7 +2752,12 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
         );
     }
     let repo = b_mgr.open_repo("local").await.unwrap();
-    let cap_ds = p_ds.store.replication_capture("b1").unwrap();
+    // The backup keeps the validation record of the primary, and the replica drops it.
+    write_validation_record(p_ds.store.root().unwrap());
+    let cap_ds = p_ds.store.backup_capture("b1").unwrap();
+    for name in sparkles::guard::quality::FILES {
+        assert!(cap_ds.file(name).is_some(), "the backup lacks {name}");
+    }
     repo.create(
         sparkles_backup::Source::from(cap_ds),
         &sparkles_backup::CreateOptions {
@@ -2648,6 +2859,9 @@ async fn r9_f05_backup_bootstrap_verifies_identity_and_streams_suffix() {
     };
     assert_eq!(r1_ds.store.dataset_id(), p_ds.store.dataset_id());
     assert_eq!(r1_ds.store.head_commit().quads, 5);
+    let r1_root = r1_ds.store.root().unwrap();
+    assert!(r1_root.join("validation.json").exists());
+    assert_no_validation_record(r1_root);
     let bytes_from_primary = r1_st
         .replication
         .metrics

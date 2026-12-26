@@ -609,7 +609,8 @@ measurement. `record: false` avoids the cost.
     runs and is dropped when the configuration or the shapes were replaced meanwhile. A
     record that began under earlier shapes compares with a backfill of the current ones.
 12. **Followers.** A replication follower does not validate the commits it applies, so it
-    records nothing. Its card is empty, and a backfill is forwarded to the primary.
+    records nothing. Its card is empty, and a backfill is forwarded to the primary. A new
+    follower does not take over the record of the primary or of the backup it starts from.
 13. **The slider's cursor.** The dataset page has no time slider. It reads past states with
     `at=`, and the chart marks that commit.
 14. **Setup.** The setup form offers **Validate past commits after saving**, because a

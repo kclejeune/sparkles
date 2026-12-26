@@ -14,14 +14,23 @@ pub enum Placement {
     /// Dataset content, or the history that explains it. A capture and the records after
     /// it carry it.
     Stream,
-    /// A setting that a follower must share to answer like its primary.
+    /// A setting that a follower must share to answer like its primary. The settings
+    /// endpoint sends it again after every change.
     Followed,
-    /// A definition or policy of the dataset that no replica receives yet. A later phase
-    /// gives each one a record or adds it to the followed settings.
+    /// A setting that a new replica takes from the capture it starts from. No later change
+    /// reaches the replica until it is seeded again, because neither the stream nor the
+    /// settings endpoint carries it. A later phase gives each one a record or adds it to
+    /// the followed settings.
+    Inherited,
+    /// A definition or policy of the dataset that neither a capture nor the settings
+    /// endpoint carries. A later phase gives each one a record or adds it to the followed
+    /// settings. A backup can hold the definitions of views, and a replica that starts
+    /// from one has them suspended.
     Definition,
     /// State of the whole deployment, which only a cluster authority may replicate.
     Cluster,
-    /// State of this node that no other node may inherit, such as its role or its quota.
+    /// State of this node that no other node may inherit, such as its role or its quota. A
+    /// replica that starts from a backup drops the validation record that the backup holds.
     NodeOperational,
     /// State that each node builds again from the content it has.
     NodeDerived,
@@ -127,16 +136,26 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     // typed fields of the settings document rather than files of it
     (Dataset("prefixes.json"), Followed),
     (Dataset("prefixes-removed.json"), Followed),
+    // ---- the settings that a capture carries and the settings endpoint does not
+    (Dataset("describe.json"), Inherited),
+    (Dataset("aggregate-errors.json"), Inherited),
+    (Dataset("mappings.json"), Inherited),
+    (Dataset("algo.json"), Inherited),
+    (Dataset("reasoning-imports.json"), Inherited),
+    (Dataset("graphql.json"), Inherited),
+    (Dataset("cypher.json"), Inherited),
+    (Dataset("gate.json"), Inherited),
+    (Dataset("managed.json"), Inherited),
+    (Dataset("evidence.json"), Inherited),
+    (Dataset("jobs.json"), Inherited),
+    // later marks do not reach a replica, so a primary refuses to replicate a dataset that
+    // has a marked graph
+    (Dataset(crate::view_contract::graphs::FILE), Inherited),
+    (Dataset(crate::store::INDEX_SETTINGS_FILE), Inherited),
+    (Dataset("origin.json"), Inherited),
     // ---- the dataset's other settings
-    (Dataset("describe.json"), Definition),
-    (Dataset("aggregate-errors.json"), Definition),
     (Dataset("branches.json"), Definition),
     (Dataset("branch.json"), Definition),
-    (Dataset("mappings.json"), Definition),
-    (Dataset("algo.json"), Definition),
-    (Dataset("reasoning-imports.json"), Definition),
-    (Dataset("graphql.json"), Definition),
-    (Dataset("cypher.json"), Definition),
     (Dataset("assistant.json"), Definition),
     (Dataset("memory.json"), Definition),
     (Dataset("ingest.json"), Definition),
@@ -147,27 +166,19 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     (Dataset("temporal.json"), Definition),
     (Dataset("paths.json"), Definition),
     (Dataset("forms.json"), Definition),
-    (Dataset("gate.json"), Definition),
     (Dataset("backup.json"), Definition),
     (Dataset("git-sync.json"), Definition),
     (Dataset("ontology-imports.json"), Definition),
     (Dataset("ontology-classify.json"), Definition),
-    (Dataset("managed.json"), Definition),
-    (Dataset("evidence.json"), Definition),
-    (Dataset("jobs.json"), Definition),
-    // no replica receives these marks, so a primary refuses to replicate a graph that needs one
-    (Dataset(crate::view_contract::graphs::FILE), Definition),
     (Dataset("view.json"), Definition),
     (Dataset("merge-request.json"), Definition),
     (Dataset("service-cache.json"), NodeOperational),
     (Dataset("compaction.json"), NodeOperational),
-    (Dataset(crate::store::INDEX_SETTINGS_FILE), NodeOperational),
     (Dataset("quota.json"), NodeOperational),
     (Dataset("changelog.json"), NodeOperational),
     (Dataset("history.json"), NodeOperational),
     (Dataset(crate::holds::FILE), NodeOperational),
     (Dataset(super::REPLICATION_FILE), NodeOperational),
-    (Dataset("origin.json"), NodeOperational),
     (Dataset("restore.json"), NodeOperational),
     (Dataset("maintenance.json"), NodeOperational),
     // the changes that were made to the settings on this node
@@ -264,6 +275,25 @@ mod tests {
                     "{name} is no server file"
                 );
             }
+        }
+    }
+
+    /// A capture carries every inherited setting, and of the other settings only followed
+    /// ones, which the settings endpoint also sends.
+    #[test]
+    fn a_capture_carries_the_inherited_settings() {
+        let carried = crate::store::BackupCapture::replication_payload;
+        for (subject, placement) in REGISTRY {
+            let Dataset(name) = subject else { continue };
+            match placement {
+                Inherited => assert!(carried(name), "a capture leaves out {name}"),
+                Followed => {}
+                _ => assert!(!carried(name), "a capture carries {name}"),
+            }
+        }
+        assert_eq!(placement(Kind("validation-record")), Some(NodeOperational));
+        for name in crate::guard::quality::FILES {
+            assert!(!carried(name), "a capture carries {name}");
         }
     }
 

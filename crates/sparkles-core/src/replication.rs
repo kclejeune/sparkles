@@ -1718,7 +1718,10 @@ impl CaptureManifest {
             let path = entry.path.as_str();
             if let Some(name) = path.strip_prefix(&prefix) {
                 members.insert(name);
-            } else if !crate::store::BackupCapture::replication_payload(path) {
+            } else if !crate::store::BackupCapture::replication_payload(path)
+                // an older primary sends its validation record, which the replica drops
+                && !crate::guard::quality::is_record(path)
+            {
                 return Err(Error::Corrupt(format!("unexpected capture payload {path}")));
             }
             files.insert(path);

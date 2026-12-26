@@ -364,7 +364,8 @@ delta-vocabulary and catalog lengths at the head, and answers `201` with a manif
   "files": [ { "path": "gen-0009/spo.dat", "kind": "immutable", "size": 41234567 }, … ] }
 ```
 
-The files are those of an F05 backup, with the same exclusions, plus `annotations.bin`.
+The files are those of an F05 backup, with the same exclusions, plus `annotations.bin`
+and without the validation record of [U07](U07-data-quality-and-schema-diagram.md).
 `GET …/files/{path}?piece=K` returns piece `K` of a file, 32 MiB at most, with
 `Content-Digest: sha-256=:…:` (RFC 9530). The replica checks each piece's digest and
 retries a piece, not a file. An in-memory primary builds its capture as its F05 backups
@@ -3479,10 +3480,21 @@ A restart does not advance the public cut.
 #### Placement of files
 
 `crates/sparkles-core/src/replication/registry.rs` gives each registered file one placement:
-the stream, the followed settings, an unreplicated definition, cluster state, node-local
-state, derived state, a secret, or no part of a dataset. A test fails for a registered file
-without a placement, and another keeps the settings endpoint's allowlist equal to the
-followed files.
+the stream, the followed settings, the inherited settings, an unreplicated definition,
+cluster state, node-local state, derived state, a secret, or no part of a dataset. A test
+fails for a registered file without a placement, and another keeps the settings endpoint's
+allowlist equal to the followed files.
+
+The settings endpoint sends a followed setting again after every change. An inherited
+setting reaches a replica only with the capture or backup that it starts from, and later
+changes on the primary do not reach it until it is seeded again. The Cypher and GraphQL
+settings, the index settings and the managed-graph registry with its owners' files are
+inherited, the graphs that `view-graphs.json` reserves for views among them. A test keeps
+the inherited settings equal to what a capture carries beyond the followed ones.
+
+The validation record is node-local, because a replica validates nothing. A capture leaves
+it out, while backups keep it. A replica removes it from the staged directory when it starts
+from a backup or from the capture of an older primary that sends it.
 
 #### Outcome of Phase 2b-0
 

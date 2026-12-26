@@ -1428,6 +1428,9 @@ impl CapturedOriginal {
 impl BackupCapture {
     /// Payload families emitted by a single-dataset replication capture.
     pub(crate) fn replication_payload(path: &str) -> bool {
+        if crate::guard::quality::is_record(path) {
+            return false;
+        }
         matches!(
             path,
             "CURRENT"
@@ -1794,7 +1797,7 @@ pub type Failpoint = Arc<dyn Fn(&Store) + Send + Sync>;
 const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
-/// backup holds when present.
+/// backup holds when present. A replication capture leaves out the validation record.
 const OPTIONAL_META: [&str; 23] = [
     // Reverse publication order so a concurrent prune cannot hide both bindings.
     crate::annotations::FILE,
@@ -3317,6 +3320,12 @@ impl Store {
         for name in OPTIONAL_META {
             check_preparation()?;
             if name == super::source_manifests::CURRENT && self.is_branch() {
+                continue;
+            }
+            // the validation record belongs to the node that validated the commits
+            if lease_kind == crate::history::LeaseKind::Capture
+                && crate::guard::quality::is_record(name)
+            {
                 continue;
             }
             match std::fs::read(root.join(name)) {
@@ -6656,6 +6665,33 @@ mod tests {
         assert!(out.join("validation-schema.json").exists());
         let r = Store::open(&out, StoreOptions::default()).unwrap();
         assert_eq!(r.prefixes(), p);
+    }
+
+    /// A backup keeps the validation record of its node, and a replica does not get it.
+    #[test]
+    fn replication_captures_leave_out_the_validation_record() {
+        use crate::guard::quality::FILES;
+        const RECORD: &[u8] = b"{\"header\":{\"format\":1,\"language\":\"shacl\"}}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        ins(&s, 1);
+        for name in FILES {
+            std::fs::write(root.join(name), RECORD).unwrap();
+        }
+        for capture in [
+            s.replication_capture("whole").unwrap(),
+            s.streaming_replication_capture("streamed").unwrap(),
+        ] {
+            for (path, _, _) in capture.replication_members() {
+                assert!(!FILES.contains(&path), "{path}");
+            }
+        }
+        let backup = dir.path().join("backup");
+        s.backup_capture("b1").unwrap().write_to(&backup).unwrap();
+        for name in FILES {
+            assert_eq!(std::fs::read(backup.join(name)).unwrap(), RECORD, "{name}");
+        }
     }
 
     #[test]

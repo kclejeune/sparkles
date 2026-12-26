@@ -1036,8 +1036,9 @@
   cursor that settings records have moved. Added the format 2 record codec with
   `term-start`, the family commit sequencer, the `family.log` journal, the version 4 WAL
   transaction codec, the recovery of a family's order and a placement for every registered
-  file. No store selects the new formats, and this release refuses dataset reader 22 and
-  `wal.log` version 4.
+  file. A new replica no longer takes over the validation record of its primary or of the
+  backup it starts from, while backups still keep it. No store selects the new formats, and
+  this release refuses dataset reader 22 and `wal.log` version 4.
 
 ### Query page
 
