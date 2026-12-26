@@ -12,6 +12,8 @@ pub enum HookPoint {
     BeforeMutation,
     /// before the views maintained at commit are prepared for a dataset that opened
     PreparingViews,
+    /// after the catalog published an attachment and before it is routed
+    AttachmentPublished,
     #[cfg(feature = "otel")]
     RenamePublished,
     RenameCleanup,

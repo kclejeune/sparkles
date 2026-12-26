@@ -320,32 +320,102 @@ mod tests {
         }
     }
 
+    type Attach = fn(&AppState, &std::path::Path) -> anyhow::Result<Arc<crate::state::Dataset>>;
+
+    /// The ways to attach the directory of a dataset as `ds`.
+    const ATTACH: [Attach; 3] = [
+        |st, dir| st.attach("ds", DatasetKind::Persistent, Some(dir)),
+        |st, dir| st.attach_existing("ds", dir),
+        |st, dir| {
+            st.catalog.expect("ds")?;
+            st.attach_expected("ds", DatasetKind::Persistent, Some(dir))
+        },
+    ];
+
     /// No lookup finds an attachment before its views are prepared.
     #[test]
     fn an_attachment_is_published_with_its_views() {
-        type Attach = fn(&AppState, &std::path::Path) -> Arc<crate::state::Dataset>;
-        let attach: [Attach; 3] = [
-            |st, dir| st.attach("ds", DatasetKind::Persistent, Some(dir)).unwrap(),
-            |st, dir| st.attach_existing("ds", dir).unwrap(),
-            |st, dir| {
-                st.catalog.expect("ds").unwrap();
-                st.attach_expected("ds", DatasetKind::Persistent, Some(dir))
-                    .unwrap()
-            },
-        ];
-        for attach in attach {
+        for attach in ATTACH {
             let dir = tempfile::tempdir().unwrap();
             guard(&sparkles::Dataset::open(dir.path()).unwrap());
             let st = AppState::standalone(Default::default(), Duration::from_secs(30));
             let (entered, release) = pause(&st);
             std::thread::scope(|scope| {
-                let attached = scope.spawn(|| attach(&st, dir.path()));
+                let attached = scope.spawn(|| attach(&st, dir.path()).unwrap());
                 entered.recv_timeout(WAIT).unwrap();
                 let early = st.catalog.get("ds").is_some() || st.get("ds").is_some();
                 release.send(()).unwrap();
                 assert!(!early, "the attachment was published before its views");
                 refuses(&attached.join().unwrap());
             });
+        }
+    }
+
+    /// Memory that an attach returns can call a waiter of the pool back on the same thread.
+    /// A callback that deletes the attachment runs once the attach has its result.
+    #[test]
+    fn a_pool_waiter_can_delete_the_dataset_that_is_attached() {
+        for attach in ATTACH {
+            let dir = tempfile::tempdir().unwrap();
+            drop(sparkles::Dataset::open(dir.path()).unwrap());
+            let data_dir = tempfile::tempdir().unwrap();
+            let st = AppState::with_memory(
+                data_dir.path(),
+                Default::default(),
+                Duration::from_secs(30),
+                Some(128 << 20),
+            )
+            .unwrap();
+            let st = Arc::new(st);
+            let pool = st.catalog.pool().unwrap().clone();
+            // the waiter needs more than is free, and the return of the grant wakes it
+            let grant = pool.try_grant(pool.capacity() / 2).unwrap();
+            let (deleted_tx, deleted) = channel();
+            let state = st.clone();
+            let ticket = pool.enter(
+                pool.capacity() / 4 * 3,
+                Some(Arc::new(move || {
+                    let _ = deleted_tx.send(state.catalog.delete("ds").unwrap());
+                })),
+            );
+            st.lifecycle_hooks
+                .set(HookPoint::AttachmentPublished, "ds", move || drop(grant));
+            let attached = attach(&st, dir.path()).unwrap();
+            assert!(deleted.try_recv().unwrap(), "the callback deleted it");
+            assert!(st.catalog.get("ds").is_none());
+            attached.dataset.update(&data(0, 1)).unwrap();
+            drop(ticket);
+        }
+    }
+
+    /// An attachment that is deleted before it is routed is a conflict, also when its name
+    /// was used again, and the replacement stays.
+    #[test]
+    fn an_attachment_that_is_gone_before_its_routing_is_a_conflict() {
+        for attach in ATTACH {
+            for replaced in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                drop(sparkles::Dataset::open(dir.path()).unwrap());
+                let st = Arc::new(AppState::standalone(
+                    Default::default(),
+                    Duration::from_secs(30),
+                ));
+                let state = st.clone();
+                st.lifecycle_hooks
+                    .set(HookPoint::AttachmentPublished, "ds", move || {
+                        assert!(state.catalog.delete("ds").unwrap());
+                        if replaced {
+                            let memory = sparkles::catalog::Attach::Memory;
+                            state.catalog.attach("ds", memory).unwrap();
+                        }
+                    });
+                let Err(e) = attach(&st, dir.path()) else {
+                    panic!("the attachment is gone (replaced: {replaced})");
+                };
+                let e = e.downcast_ref::<sparkles::Error>().unwrap();
+                assert_eq!(e.code(), "conflict", "{e}");
+                assert_eq!(st.get("ds").is_some(), replaced);
+            }
         }
     }
 }

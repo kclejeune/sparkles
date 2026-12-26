@@ -2193,19 +2193,46 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        // the catalog is locked meanwhile, so waiters for the pool's memory are told later
-        sparkles::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
-            open(&|ds| self.prepare_attached(name, ds))
-        })?;
-        let dataset = self.get(name).expect("attached");
-        if self.data_dir.as_os_str().is_empty()
-            && let Some(root) = dataset.store.root()
-            && let Err(error) = crate::resources::load::clean_staging(root)
-        {
-            tracing::warn!(target: "sparkles::state", dataset = name, %error, "could not clear source load staging");
-        }
-        Ok(dataset)
+        self.route_attached(name, open, |dataset| {
+            if self.data_dir.as_os_str().is_empty()
+                && let Some(root) = dataset.store.root()
+                && let Err(error) = crate::resources::load::clean_staging(root)
+            {
+                tracing::warn!(target: "sparkles::state", dataset = name, %error, "could not clear source load staging");
+            }
+        })
     }
+
+    /// Run `open`, which attaches `name` to the catalog, and return the routing object of
+    /// that very opening after `finish`. A delete or a rename beside the attach can take
+    /// the opening out of the catalog before it is routed, which is a conflict.
+    fn route_attached(
+        &self,
+        name: &str,
+        open: impl FnOnce(PrepareAttached<'_>) -> sparkles::Result<sparkles::Dataset>,
+        finish: impl FnOnce(&Dataset),
+    ) -> Result<Arc<Dataset>> {
+        // Memory that the open returns can call a waiter of the pool back on this thread.
+        // The catalog is locked during the open, and a callback may delete the attachment,
+        // so the callbacks run after the routing.
+        sparkles::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let opened = open(&|ds| self.prepare_attached(name, ds))?;
+            #[cfg(any(test, feature = "failpoints"))]
+            self.lifecycle_hooks
+                .run(tests::HookPoint::AttachmentPublished, name);
+            let dataset = self
+                .get(name)
+                .filter(|ds| ds.open_id == opened.state().open_id)
+                .ok_or_else(|| {
+                    sparkles::Error::Conflict(format!(
+                        "dataset /{name} was removed or replaced while it was attached"
+                    ))
+                })?;
+            finish(&dataset);
+            Ok(dataset)
+        })
+    }
+
     /// [`attach`](Self::attach) under a name that startup took with
     /// [`sparkles::Catalog::expect`].
     pub fn attach_expected(
@@ -2227,11 +2254,11 @@ impl AppState {
             defer_views: true,
             ..Default::default()
         });
-        sparkles::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
-            self.catalog
-                .attach_expected_with(name, source, |ds| self.prepare_attached(name, ds))
-        })?;
-        Ok(self.get(name).expect("attached"))
+        self.route_attached(
+            name,
+            |prepare| self.catalog.attach_expected_with(name, source, prepare),
+            |_| {},
+        )
     }
 
     /// Bring the views of a dataset to the head before the catalog publishes it as an
