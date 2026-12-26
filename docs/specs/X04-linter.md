@@ -497,8 +497,10 @@ the Format button.
   once the deadline has passed. The language server gives each diagnostics request one
   deadline for the lint, the positions and the publication, and each code action request
   one for the lint, the quick fixes in the requested range and the fix of the whole
-  document. Fixing checks the deadline while it chooses its edits, between the parses that
-  compare the fixed document with the original, and within that comparison.
+  document. An action that is complete only after that deadline is left out. Fixing checks
+  the deadline and the caller's cancel flag while it chooses its edits, between the parses
+  that compare the fixed document with the original, and within that comparison and the
+  expansion of JSON-LD.
 * The isomorphism check behind the JSON-LD fixes, the provenance probes and the SHACLC
   formatter never canonicalizes exactly, which takes factorial time on a few symmetric
   blank nodes and cannot be stopped. Graphs of any size are compared by colour refinement

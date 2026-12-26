@@ -96,15 +96,18 @@ pub fn position(text: &str, offset: usize, enc: Encoding) -> (u32, u32) {
     (line, character as u32)
 }
 
+/// How many bytes a scan reads between two looks at the clock.
+const CHUNK: usize = 1 << 16;
+
 /// The [`position`] of each of `offsets`, found in one pass over `text`, so that many
-/// offsets cost one scan rather than one each. `None` once `deadline` passes.
+/// offsets cost one scan rather than one each. `None` once `late` says so, which is asked
+/// at the start and after every [`CHUNK`] bytes.
 pub fn positions(
     text: &str,
     offsets: &[usize],
     enc: Encoding,
-    deadline: Option<std::time::Instant>,
+    late: &dyn Fn() -> bool,
 ) -> Option<std::collections::HashMap<usize, (u32, u32)>> {
-    let late = || deadline.is_some_and(|d| std::time::Instant::now() > d);
     if late() {
         return None;
     }
@@ -139,7 +142,7 @@ pub fn positions(
             }
             i += c.len_utf8();
             since += c.len_utf8();
-            if since >= 1 << 16 {
+            if since >= CHUNK {
                 since = 0;
                 if late() {
                     return None;
@@ -164,25 +167,25 @@ pub struct Edit {
 /// nor between the `\r` and `\n` of a line break of `old`, which no position can name.
 /// `None` when they are equal.
 pub fn minimal_edit(old: &str, new: &str) -> Option<Edit> {
+    minimal_edit_by(old, new, &|| false).flatten()
+}
+
+/// [`minimal_edit`], or `None` once `late` says so, which is asked after every [`CHUNK`]
+/// bytes.
+pub fn minimal_edit_by(old: &str, new: &str, late: &dyn Fn() -> bool) -> Option<Option<Edit>> {
     if old == new {
-        return None;
+        return Some(None);
     }
     let (o, n) = (old.as_bytes(), new.as_bytes());
     let max = o.len().min(n.len());
-    let mut p = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    let mut p = equal_run(o.iter().zip(n), late)?;
     while !(old.is_char_boundary(p) && new.is_char_boundary(p)) {
         p -= 1;
     }
     if p > 0 && o[p - 1] == b'\r' && o.get(p) == Some(&b'\n') {
         p -= 1;
     }
-    let mut s = o
-        .iter()
-        .rev()
-        .zip(n.iter().rev())
-        .take(max - p)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let mut s = equal_run(o.iter().rev().zip(n.iter().rev()).take(max - p), late)?;
     while !(old.is_char_boundary(o.len() - s) && new.is_char_boundary(n.len() - s)) {
         s -= 1;
     }
@@ -190,11 +193,29 @@ pub fn minimal_edit(old: &str, new: &str) -> Option<Edit> {
     if end > 0 && o[end - 1] == b'\r' && o.get(end) == Some(&b'\n') {
         s -= 1;
     }
-    Some(Edit {
+    Some(Some(Edit {
         start: p,
         end: o.len() - s,
         insert: new[p..n.len() - s].to_string(),
-    })
+    }))
+}
+
+/// How many pairs of equal bytes `pairs` starts with, or `None` once `late` says so.
+fn equal_run<'b>(
+    pairs: impl Iterator<Item = (&'b u8, &'b u8)>,
+    late: &dyn Fn() -> bool,
+) -> Option<usize> {
+    let mut n = 0;
+    for (a, b) in pairs {
+        if a != b {
+            break;
+        }
+        n += 1;
+        if n % CHUNK == 0 && late() {
+            return None;
+        }
+    }
+    Some(n)
 }
 
 #[cfg(test)]
@@ -202,11 +223,31 @@ mod tests {
     #[test]
     fn positions_keep_to_the_deadline() {
         let text = "a".repeat(1 << 20);
-        let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         assert_eq!(
-            super::positions(&text, &[text.len()], Encoding::Utf16, past),
+            super::positions(&text, &[text.len()], Encoding::Utf16, &|| true),
             None
         );
+    }
+
+    /// Both scans of the edit, from the start and from the end, stop part way.
+    #[test]
+    fn a_minimal_edit_keeps_to_the_deadline() {
+        let same = "a".repeat(4 * CHUNK);
+        let (old, new) = (format!("{same}x{same}"), format!("{same}y{same}"));
+        let run = |late_at: usize| {
+            let asked = std::cell::Cell::new(0);
+            let edit = minimal_edit_by(&old, &new, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() == late_at
+            });
+            (edit, asked.get())
+        };
+        let (edit, asked) = run(0);
+        assert_eq!(edit, Some(minimal_edit(&old, &new)));
+        assert_eq!(asked, 8);
+        for late_at in 1..=asked {
+            assert_eq!(run(late_at), (None, late_at));
+        }
     }
 
     #[test]
@@ -214,7 +255,7 @@ mod tests {
         let text = "a\r\nbé\u{1F600}c\rd\n\ne\u{1F600}";
         let offsets: Vec<usize> = (0..=text.len() + 2).rev().collect();
         for enc in [Encoding::Utf8, Encoding::Utf16] {
-            let all = super::positions(text, &offsets, enc, None).unwrap();
+            let all = super::positions(text, &offsets, enc, &|| false).unwrap();
             for &o in &offsets {
                 assert_eq!(all[&o], super::position(text, o, enc), "{o} {enc:?}");
             }

@@ -373,16 +373,20 @@ impl Server {
     /// The quick fixes of the lint findings in the requested range, and the action that
     /// applies every safe fix.
     fn code_actions(&mut self, id: RequestId, p: &CodeActionParams) -> Response {
-        Response::new_ok(id, self.code_actions_by(p, Instant::now() + DEADLINE))
+        let deadline = Instant::now() + DEADLINE;
+        let late = || Instant::now() > deadline;
+        Response::new_ok(id, self.code_actions_by(p, deadline, &late))
     }
 
     /// [`Server::code_actions`] with one deadline for the request: the lint, the positions
-    /// of the findings, the declarations and the fix of the whole document. What is not
-    /// ready by then is left out.
+    /// of the findings, the declarations, the fix of the whole document and the edits of
+    /// each action. What is not ready by then is left out. `late` says whether `deadline`
+    /// has passed, for all that is done here.
     fn code_actions_by(
         &mut self,
         p: &CodeActionParams,
         deadline: Instant,
+        late: &dyn Fn() -> bool,
     ) -> Vec<CodeActionOrCommand> {
         let encoding = self.encoding;
         let uri = &p.text_document.uri;
@@ -428,7 +432,7 @@ impl Server {
                     continue;
                 }
                 // each declaration reads the whole text for its place
-                if Instant::now() > deadline {
+                if late() {
                     return actions;
                 }
                 let known = known.get_or_insert_with(|| self.sources.known(&editor(uri)));
@@ -455,7 +459,7 @@ impl Server {
                         .flat_map(|(d, _, e)| [d.start, d.end, e.start, e.end]),
                 )
                 .collect();
-            let Some(found) = text::positions(text, &offsets, encoding, Some(deadline)) else {
+            let Some(found) = text::positions(text, &offsets, encoding, late) else {
                 return actions;
             };
             let range = |start: usize, end: usize| {
@@ -479,38 +483,60 @@ impl Server {
                 })
             };
             for (d, fix) in fixes {
-                let edits = fix
+                let edits: Option<Vec<TextEdit>> = fix
                     .edits
                     .iter()
-                    .map(|e| TextEdit {
-                        range: range(e.start, e.end),
-                        new_text: e.insert.clone(),
+                    .map(|e| {
+                        (!late()).then(|| TextEdit {
+                            range: range(e.start, e.end),
+                            new_text: e.insert.clone(),
+                        })
                     })
                     .collect();
-                actions.push(quick_fix(d, fix.title.clone(), edits));
+                let action = edits.map(|e| quick_fix(d, fix.title.clone(), e));
+                // an action is only offered when it was ready in time
+                let Some(action) = action.filter(|_| !late()) else {
+                    return actions;
+                };
+                actions.push(action);
             }
             for (d, title, e) in declarations {
                 let edits = vec![TextEdit {
                     range: range(e.start, e.end),
                     new_text: e.insert,
                 }];
-                actions.push(quick_fix(d, title, edits));
+                let action = quick_fix(d, title, edits);
+                if late() {
+                    return actions;
+                }
+                actions.push(action);
             }
         }
         if wanted(FIX_ALL)
             && linted.diagnostics.iter().any(safe)
             && let Some(fixed) = doc.fix(uri, linted.language, deadline)
-            && let Some(e) = text::minimal_edit(text, &fixed)
+            && let Some(Some(e)) = text::minimal_edit_by(text, &fixed, late)
+            && let Some(at) = text::positions(text, &[e.start, e.end], encoding, late)
         {
-            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            let pos = |b: usize| {
+                let (line, character) = at[&b];
+                Position { line, character }
+            };
+            let action = CodeActionOrCommand::CodeAction(CodeAction {
                 title: "Fix all safe lint problems".to_string(),
                 kind: Some(CodeActionKind::from(FIX_ALL.to_string())),
                 edit: Some(edit(vec![TextEdit {
-                    range: range(text, e.start, e.end, encoding),
+                    range: Range {
+                        start: pos(e.start),
+                        end: pos(e.end),
+                    },
                     new_text: e.insert,
                 }])),
                 ..CodeAction::default()
-            }));
+            });
+            if !late() {
+                actions.push(action);
+            }
         }
         actions
     }
@@ -607,10 +633,11 @@ impl Doc {
             // every position in one pass over the text
             let offsets: Vec<usize> = found.iter().flat_map(|d| [d.start, d.end]).collect();
             // within the request's time; past it, the findings are not shown
-            let Some(at) = text::positions(&self.text, &offsets, enc, Some(deadline)) else {
+            let late = || Instant::now() > deadline;
+            let Some(at) = text::positions(&self.text, &offsets, enc, &late) else {
                 return out;
             };
-            if Instant::now() > deadline {
+            if late() {
                 return out;
             }
             let pos = |b: usize| {
@@ -873,6 +900,17 @@ mod tests {
     }
 
     fn actions(text: &str, range: Range, only: &str, deadline: Instant) -> Vec<CodeAction> {
+        let late = || Instant::now() > deadline;
+        actions_by(text, range, only, deadline, &late)
+    }
+
+    fn actions_by(
+        text: &str,
+        range: Range,
+        only: &str,
+        deadline: Instant,
+        late: &dyn Fn() -> bool,
+    ) -> Vec<CodeAction> {
         let uri: Uri = "untitled:q.rq".parse().unwrap();
         let mut doc = Doc {
             text: text.to_string(),
@@ -897,7 +935,7 @@ mod tests {
             "context": {"diagnostics": [], "only": [only]},
         }))
         .unwrap();
-        let actions = server.code_actions_by(&params, deadline);
+        let actions = server.code_actions_by(&params, deadline, late);
         actions
             .into_iter()
             .map(|a| match a {
@@ -923,6 +961,36 @@ mod tests {
         let past = Instant::now() - Duration::from_millis(1);
         assert_eq!(titles("quickfix", past), [""; 0]);
         assert_eq!(titles(FIX_ALL, past), [""; 0]);
+    }
+
+    /// The deadline can pass while the last actions are built, after the lint and the fix
+    /// ended in time. The time is asked for at each step, and here it runs out at one step
+    /// after another: an action that is complete only then is left out.
+    #[test]
+    fn code_actions_finished_late_are_left_out() {
+        let text = "PREFIX u: <http://u/>\nPREFIX v: <http://v/>\nASK { ?s ex:p ?o }";
+        let all = range(text, 0, text.len(), Encoding::Utf16);
+        for (only, offered) in [("quickfix", 3), (FIX_ALL, 1)] {
+            let run = |late_at: usize| {
+                let asked = std::cell::Cell::new(0);
+                let late = || {
+                    asked.set(asked.get() + 1);
+                    asked.get() >= late_at
+                };
+                // the lint and the fix get all the time they need
+                let time = Instant::now() + DEADLINE;
+                let found = actions_by(text, all, only, time, &late);
+                (found.len(), asked.get())
+            };
+            let (found, asked) = run(usize::MAX);
+            assert_eq!(found, offered, "{only}");
+            // each action is checked once more when it is complete
+            assert!(asked > offered, "{only}: asked {asked} times");
+            let found: Vec<usize> = (1..=asked).map(|at| run(at).0).collect();
+            assert_eq!(found[0], 0, "{only}");
+            assert!(found.is_sorted(), "{only}: {found:?}");
+            assert_eq!(found[asked - 1], offered - 1, "{only}: {found:?}");
+        }
     }
 
     /// Only the findings that touch the requested range get a quick fix, at the positions
