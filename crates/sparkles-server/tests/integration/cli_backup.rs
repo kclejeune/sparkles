@@ -2615,7 +2615,11 @@ fn encrypted_offline_policy_validates_catalog_roots_and_overrides_before_open() 
     };
     std::fs::write(&config, file.to_text().unwrap()).unwrap();
     let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
-    bounded_policy(h, &config, &data, 1);
+    let held = bounded_policy(h, &config, &data, 1);
+    let err = stderr(&held);
+    assert!(err.contains("in use by another process"), "{err}");
+    assert!(!err.contains(s(&data)), "{err}");
+    assert!(!err.contains("pid "), "{err}");
     assert!(!repo.exists());
     catalog
         .repositories()

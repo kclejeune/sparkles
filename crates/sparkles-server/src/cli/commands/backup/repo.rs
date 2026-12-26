@@ -2866,7 +2866,8 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
             // requires a plain thread because it drives its own async runtime.
             let worker = std::thread::spawn(move || {
                 let result = (|| -> Result<_> {
-                    let catalog = sparkles::Catalog::open(&data, StoreOptions::default().into())?;
+                    let catalog = sparkles::Catalog::open(&data, StoreOptions::default().into())
+                        .map_err(busy_catalog)?;
                     // Preserve namespace collisions without projecting encrypted
                     // references into an ordinary plaintext registry entry.
                     let registered = catalog.repositories()?;
