@@ -273,20 +273,19 @@ pub(super) async fn run(
             GqlError::new(Code::BadRequest, format!("no such dataset: /{ds_name}")),
         ));
     };
-    let Some(schema) = compiled(&ds)? else {
-        return Ok(gql_error(
-            StatusCode::NOT_FOUND,
-            ct,
-            not_installed(&ds.name),
-        ));
-    };
+    let schema = compiled(&ds)?;
+    let absent = || gql_error(StatusCode::NOT_FOUND, ct, not_installed(&ds.name));
     let params = Params::from_query(&uri);
     let Asked { request, stored } = match request(&method, &params, &headers, &body) {
         Ok(r) => r,
+        Err(_) if schema.is_none() => return Ok(absent()),
         Err((status, e)) => return Ok(gql_error(status, ct, e)),
     };
-    let (req, stored) = match stored {
-        None => (request, None),
+    let (schema, req, stored) = match stored {
+        None => match schema {
+            Some(schema) => (schema, request, None),
+            None => return Ok(absent()),
+        },
         Some(name) => {
             // as `/{ds}/queries/{name}` resolves it: a hidden name answers as an unused one
             let Some(s) = ds
@@ -310,8 +309,11 @@ pub(super) async fn run(
                     bad_request("operationName: the stored query names its operation"),
                 ));
             }
+            let Some(schema) = schema else {
+                return Ok(refused(ct, unfit(&ds.name, &name)));
+            };
             match schema.stored_request(&name, &s.definition, request.variables) {
-                Ok(req) => (req, Some(s)),
+                Ok(req) => (schema, req, Some(s)),
                 Err(e) => return Ok(refused(ct, e)),
             }
         }
@@ -335,6 +337,11 @@ pub(super) async fn run(
         .await;
     }
     execute(st, ds, p, method, uri, headers, params, req, stored).await
+}
+
+/// The error of the stored query `name` on a dataset without a schema, on both routes.
+fn unfit(ds: &str, name: &str) -> GqlError {
+    GqlError::new(Code::StoredQueryInvalid, not_installed(ds).message).with("storedQuery", name)
 }
 
 /// The response of a request that fails before it runs, with the status of its code.
@@ -366,11 +373,7 @@ pub(super) async fn run_stored(
 ) -> ApiResult {
     let ct = media_type(&headers);
     let Some(schema) = compiled(&ds)? else {
-        return Ok(refused(
-            ct,
-            GqlError::new(Code::StoredQueryInvalid, not_installed(&ds.name).message)
-                .with("storedQuery", name),
-        ));
+        return Ok(refused(ct, unfit(&ds.name, name)));
     };
     let req = schema
         .stored_variables(name, &stored.definition, text)

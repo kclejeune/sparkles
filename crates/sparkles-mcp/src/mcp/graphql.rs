@@ -158,12 +158,49 @@ impl Tools<'_> {
         self.run_graphql(parse(args)?, None)
     }
 
+    /// `tool`, which is listed from the catalog of `main`, as the branch of the call defines
+    /// it. Each branch has a catalog and a schema of its own, so a definition and its
+    /// visibility on `main` say nothing about another branch.
+    fn on_called_branch(&self, tool: &StoredTool) -> Result<StoredTool, ToolError> {
+        let ds = self.dataset(Some(&tool.dataset.name))?;
+        if Arc::ptr_eq(&ds, &tool.dataset) {
+            return Ok(tool.clone());
+        }
+        let p = &self.call.principal;
+        // the caller's own view of the names, as the listing of the tools has it
+        let stored = ds
+            .dataset
+            .queries()
+            .list_own(p.identity())
+            .into_iter()
+            .find(|(name, s)| *name == tool.query && s.definition.is_graphql() && s.definition.mcp)
+            .map(|(_, s)| s)
+            .ok_or_else(|| {
+                ToolError::new(
+                    "unknown-query",
+                    404,
+                    format!(
+                        "branch {} of dataset {} has no stored GraphQL query {}",
+                        p.branch.as_deref().unwrap_or(sparkles::branch::MAIN),
+                        ds.name,
+                        tool.query
+                    ),
+                )
+            })?;
+        Ok(StoredTool {
+            dataset: ds,
+            stored,
+            ..tool.clone()
+        })
+    }
+
     /// Run the stored GraphQL query of `tool` with the variables in `args`.
     pub(super) fn stored_graphql(
         &self,
         tool: &StoredTool,
         mut args: Map<String, Value>,
     ) -> Result<Outcome, ToolError> {
+        let tool = &self.on_called_branch(tool)?;
         let schema = tool
             .dataset
             .dataset

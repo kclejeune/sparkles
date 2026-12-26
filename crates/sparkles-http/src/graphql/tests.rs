@@ -1175,6 +1175,30 @@ async fn stored_graphql_queries() {
     assert_eq!(r.json()["data"], want, "{}", r.body);
     let r = delete(&s.app, "/$/graphql/org?force=true").await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
-    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann").await;
-    assert_eq!(r.codes(), ["STORED_QUERY_INVALID"], "{}", r.body);
+    // both routes answer alike, for either media type
+    for accept in ["application/json", "application/graphql-response+json"] {
+        let named = Request::get("/org/queries/PeopleNamed?name=Ann");
+        let by_extension = Request::get(format!(
+            "/org/graphql?extensions={}&variables={}",
+            enc(json!({ "sparkles": { "storedQuery": "PeopleNamed" } })),
+            enc(json!({ "name": "Ann" }))
+        ));
+        for run in [named, by_extension] {
+            let run = run.header(header::ACCEPT, accept).body(Body::empty());
+            let r = send(&s.app, run.unwrap()).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+            assert_eq!(r.codes(), ["STORED_QUERY_INVALID"], "{}", r.body);
+            let e = &r.json()["errors"][0];
+            assert_eq!(e["extensions"]["storedQuery"], "PeopleNamed", "{e}");
+        }
+    }
+    // a hidden or unknown name and a document answer as before
+    for body in [
+        json!({ "extensions": { "sparkles": { "storedQuery": "Nobody" } } }),
+        json!({ "query": "{ __typename }" }),
+        json!({}),
+    ] {
+        let r = post(&s.app, "/org/graphql", body).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    }
 }

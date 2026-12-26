@@ -808,3 +808,79 @@ async fn a_metric_keeps_to_the_result_byte_limit() {
         }
     }
 }
+
+/// A stored GraphQL tool runs the definition that the branch of the call has, with its
+/// visibility there, and never the definition of `main` under the schema of the branch.
+#[cfg(feature = "graphql")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_graphql_tool_runs_the_definition_of_its_branch() {
+    let s = writable();
+    let main = s.state.get("t").unwrap();
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    let sdl = "extend schema @rdf(vocab: \"http://ex.org/\")\ntype Person { age: Int }\n";
+    for (ds, persisted_only) in [(&main, false), (&dev, true)] {
+        let mut config = sparkles_graphql::Config::new(sdl.to_string());
+        config.persisted_only = persisted_only;
+        ds.graphql
+            .put(config, Default::default(), &|_, _, _| true)
+            .unwrap();
+    }
+    let define = |ds: &Dataset, query: &str, visibility: &str, owner: Option<&str>| {
+        let mut d = json!({"language": "graphql", "query": query, "visibility": visibility});
+        if let Some(o) = owner {
+            d["owner"] = o.into();
+        }
+        let v = sparkles::stored::Viewer::TRUSTED;
+        ds.queries
+            .put(
+                "people",
+                serde_json::from_value(d).unwrap(),
+                sparkles::stored::Change::default(),
+                v.with_owner(owner),
+            )
+            .unwrap();
+    };
+    define(
+        &main,
+        "query($min: Int!) { allPerson(filter: { age: { gt: $min } }) { nodes { age } } }",
+        "dataset",
+        None,
+    );
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    let call = async |args: Value| -> Result<Value, ToolError> {
+        let args = args.as_object().cloned().unwrap();
+        match s.call("t__people", args, call_for(reader.clone())).await {
+            Ok(Ok(Outcome::Text(t))) => Ok(serde_json::from_str(&t).unwrap()),
+            Ok(Ok(_)) => panic!("not text"),
+            Ok(Err(e)) => Err(e),
+            Err(_) => panic!("unknown tool"),
+        }
+    };
+    let out = call(json!({"min": 0})).await.unwrap();
+    assert!(out["data"]["allPerson"]["nodes"].is_array(), "{out}");
+    // the branch, whose schema admits stored queries only, has none of this name
+    let e = call(json!({"min": 0, "branch": "dev"})).await.unwrap_err();
+    assert_eq!((e.status, e.code.as_ref()), (404, "unknown-query"));
+    // a private one of the caller is no query that the branch reviewed
+    define(
+        &dev,
+        "{ allPerson { totalCount } }",
+        "private",
+        reader.identity(),
+    );
+    let e = call(json!({"branch": "dev"})).await.unwrap_err();
+    assert_eq!((e.status, e.code.as_ref()), (403, "graphql-error"), "{e:?}");
+    // the definition of the branch runs, with its own variables
+    let own = sparkles::stored::Viewer::TRUSTED.with_owner(reader.identity());
+    dev.queries.delete("people", None, own).unwrap();
+    define(
+        &dev,
+        "query($n: Int!) { allPerson(first: $n) { totalCount } }",
+        "dataset",
+        None,
+    );
+    let out = call(json!({"n": 1, "branch": "dev"})).await.unwrap();
+    assert!(out["data"]["allPerson"]["totalCount"].is_u64(), "{out}");
+    assert!(out["data"]["allPerson"].get("nodes").is_none(), "{out}");
+    assert!(call(json!({"min": 0, "branch": "dev"})).await.is_err());
+}
