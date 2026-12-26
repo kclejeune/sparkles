@@ -177,54 +177,75 @@ pub(super) fn decode(bytes: &[u8], out: &mut [u64]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
-fn scalar(packed: &[u8], width: usize, out: &mut [u64]) {
-    let mask = (1u64 << width) - 1;
-    for (i, v) in out.iter_mut().enumerate() {
-        let bit = (i / 2) * width;
-        let start = (bit / 64) * 16 + (i % 2) * 8;
-        let read = |p: usize| u64::from_le_bytes(packed[p..p + 8].try_into().unwrap());
-        let shift = bit % 64;
-        let mut value = read(start) >> shift;
-        if shift + width > 64 {
-            value |= read(start + 16) << (64 - shift);
-        }
-        *v = value & mask;
+/// Unpack one group of 128 values of `W` bits from its two lanes. Every pair is written out
+/// with its shifts as constants, which the compiler turns into vector instructions of both
+/// lanes without branches or bounds checks. One loop over a variable width needs a branch
+/// for each pair that crosses a word.
+fn unpack_width<const W: usize>(packed: &[u8], out: &mut [u64; 128]) {
+    let words: &[[u8; 16]; W] = packed
+        .as_chunks()
+        .0
+        .try_into()
+        .expect("a group holds one 16-byte word per bit of its width");
+    let word = |at: usize| {
+        let word = u128::from_le_bytes(words[at]);
+        [word as u64, (word >> 64) as u64]
+    };
+    let mask = (1u64 << W) - 1;
+    let pairs = out.as_chunks_mut::<2>().0;
+    macro_rules! pairs {
+        ($($pair:literal)*) => {$({
+            const PAIR: usize = $pair;
+            let (at, shift) = (PAIR * W / 64, PAIR * W % 64);
+            let mut value = word(at).map(|lane| lane >> shift);
+            if shift + W > 64 {
+                // the shift is at least 1 here
+                let high = word(at + 1).map(|lane| lane << ((64 - shift) % 64));
+                value = [value[0] | high[0], value[1] | high[1]];
+            }
+            pairs[PAIR] = value.map(|lane| lane & mask);
+        })*};
     }
+    pairs!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+    );
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-use scalar as unpack;
-
-#[cfg(target_arch = "x86_64")]
+/// Unpack a group whose `width` is from 1 to 63.
 fn unpack(packed: &[u8], width: usize, out: &mut [u64]) {
-    use std::arch::x86_64::*;
-    assert!((1..64).contains(&width) && packed.len() == width * 16 && out.len() == 128);
-    // SAFETY: SSE2 is baseline on x86-64. Each lane has exactly width * 64
-    // bits. Pair i reads bits [i*width, (i+1)*width), so a crossing pair
-    // always has another complete 16-byte word. Stores cover disjoint pairs.
-    unsafe {
-        let mask = _mm_set1_epi64x(((1u64 << width) - 1) as i64);
-        for i in 0..64 {
-            let bit = i * width;
-            let p = packed.as_ptr().add(bit / 64 * 16).cast::<__m128i>();
-            let shift = bit % 64;
-            let mut v = _mm_srl_epi64(_mm_loadu_si128(p), _mm_cvtsi32_si128(shift as i32));
-            if shift + width > 64 {
-                let high = _mm_loadu_si128(p.add(1));
-                v = _mm_or_si128(
-                    v,
-                    _mm_sll_epi64(high, _mm_cvtsi32_si128((64 - shift) as i32)),
-                );
+    let out = out.try_into().expect("a packed group holds 128 values");
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_width::<$width>(packed, out),)*
+                _ => unreachable!("the caller checked the width"),
             }
-            _mm_storeu_si128(out.as_mut_ptr().add(i * 2).cast(), _mm_and_si128(v, mask));
-        }
+        };
     }
+    widths!(
+        1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unpack one value at a time.
+    fn scalar(packed: &[u8], width: usize, out: &mut [u64]) {
+        let mask = (1u64 << width) - 1;
+        for (i, v) in out.iter_mut().enumerate() {
+            let bit = (i / 2) * width;
+            let start = (bit / 64) * 16 + (i % 2) * 8;
+            let read = |p: usize| u64::from_le_bytes(packed[p..p + 8].try_into().unwrap());
+            let shift = bit % 64;
+            let mut value = read(start) >> shift;
+            if shift + width > 64 {
+                value |= read(start + 16) << (64 - shift);
+            }
+            *v = value & mask;
+        }
+    }
 
     #[test]
     fn every_width_matches_scalar_and_roundtrips() {
@@ -243,6 +264,11 @@ mod tests {
             assert_eq!(out, values);
             decode(&bytes, &mut out).unwrap();
             assert_eq!(out, values);
+            // the last pair ends at the last bit of the group, so no width reads past a
+            // group that is cut short
+            for end in 0..bytes.len() {
+                assert!(decode(&bytes[..end], &mut out).is_err());
+            }
         }
     }
 
