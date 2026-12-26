@@ -1224,6 +1224,14 @@ mod tests {
             }
             let head = ds.snapshot().commit;
             let mut writer = Some(ds.store().write());
+            // The update of a closure first compares commits, and reading the head for that
+            // waits for the writer without counting as a waiting write.
+            let reading = Arc::new(AtomicBool::new(false));
+            let hook = reading.clone();
+            ds.store().set_failpoint(
+                "head-commit-waiting",
+                Some(Arc::new(move |_| hook.store(true, Ordering::Release))),
+            );
             std::thread::scope(|scope| {
                 let ctl = Control {
                     deadline: timeout.map(|limit| std::time::Instant::now() + limit),
@@ -1235,8 +1243,15 @@ mod tests {
                     scope.spawn(move || ds.reasoning().preview(req, Default::default(), &ctl))
                 };
                 let end = std::time::Instant::now() + Duration::from_secs(20);
-                while ds.store().writers_waiting() == 0 && !preview.is_finished() {
-                    assert!(std::time::Instant::now() < end, "the preview never waited");
+                while ds.store().writers_waiting() == 0
+                    && !reading.load(Ordering::Acquire)
+                    && !preview.is_finished()
+                {
+                    if std::time::Instant::now() >= end {
+                        // the scope joins the preview, which ends once the lock is free
+                        drop(writer.take());
+                        panic!("{step}: the preview never waited");
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 if timeout.is_none() {

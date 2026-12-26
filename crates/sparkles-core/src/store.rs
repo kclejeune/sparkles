@@ -7908,6 +7908,8 @@ impl Store {
             if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(20)) {
                 break w;
             }
+            // this wait is a read's, so `writers_waiting` does not count it
+            self.failpoint("head-commit-waiting");
             if self.check_writer_callbacks().is_err()
                 && let Some(head) = self.published_head_under(o)?
             {
