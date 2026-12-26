@@ -2438,7 +2438,16 @@ fn counts_from_metadata_stay_exact_across_commits_and_reopens() {
             .test_application_rows()
             .len();
         assert_eq!(rows, total);
+        // the count comes from memory in every state of the store: it looks no term up
+        // and reads no block, so an idle drive has nothing to wake up for
+        let snap = s.snapshot();
+        let before = (crate::vocab::finds_on_this_thread(), snap.cache.misses());
         assert_eq!(count(s, all), total.to_string());
+        assert_eq!(
+            (crate::vocab::finds_on_this_thread(), snap.cache.misses()),
+            before,
+            "the count read the store"
+        );
         let of_classes = count(s, classes);
         assert!(
             of_classes.contains(&format!("Person {persons}")),
@@ -2482,6 +2491,74 @@ fn counts_from_metadata_stay_exact_across_commits_and_reopens() {
         "the count read a block"
     );
     check(&s, 20, 3);
+}
+
+/// The graph column that the block cache fills in follows the graphs of each generation:
+/// a store of one graph, one that gained a named graph in a commit and in a compaction,
+/// and one that lost it again.
+#[test]
+fn rows_keep_their_graph_across_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let quads: String = (0..20_000)
+        .map(|i| format!("<urn:s{i:05}> <urn:p> <urn:o{}> .\n", i % 7))
+        .collect();
+    let check = |s: &Store, named: usize| {
+        let of_default = "SELECT (COUNT(?o) AS ?n) WHERE { VALUES ?s { <urn:s00003> \
+            <urn:s09999> <urn:s19999> <urn:x> } ?s <urn:p> ?o }";
+        assert_eq!(count(s, of_default), "3");
+        assert_eq!(
+            count(
+                s,
+                "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s <urn:p> ?o }"
+            ),
+            "20000"
+        );
+        assert_eq!(
+            count(
+                s,
+                "SELECT (COUNT(?s) AS ?n) WHERE { GRAPH <urn:g> { ?s <urn:p> ?o } }"
+            ),
+            named.to_string()
+        );
+        assert_eq!(
+            count(s, "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } }"),
+            named.to_string()
+        );
+    };
+    let update = |s: &Store, text: &str| {
+        crate::sparql::update::update(s, text, &QueryOptions::default()).unwrap();
+    };
+    let reopen = |s: Store| {
+        drop(s);
+        Store::open(dir.path(), StoreOptions::default()).unwrap()
+    };
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    s.load(&[Source::from_bytes(
+        quads.into_bytes(),
+        RdfFormat::NTriples,
+        None,
+    )])
+    .unwrap();
+    s.compact().unwrap();
+    check(&s, 0);
+    let s = reopen(s);
+    check(&s, 0);
+    update(
+        &s,
+        "INSERT DATA { GRAPH <urn:g> { <urn:s00003> <urn:p> <urn:o9> . <urn:x> <urn:p> 1 } }",
+    );
+    check(&s, 2);
+    let s = reopen(s);
+    check(&s, 2);
+    s.compact().unwrap();
+    check(&s, 2);
+    let s = reopen(s);
+    check(&s, 2);
+    update(&s, "DROP GRAPH <urn:g>");
+    check(&s, 0);
+    s.compact().unwrap();
+    let s = reopen(s);
+    check(&s, 0);
 }
 
 /// Regression tests for two rows the engine dropped that SPARQL 1.1 produces (roadmap

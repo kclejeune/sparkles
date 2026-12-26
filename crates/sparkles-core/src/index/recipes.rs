@@ -466,6 +466,7 @@ pub(super) fn open<C: BudgetControl>(
         data: None,
         blocks: Arc::new(blocks),
         segs: Arc::new(segs),
+        graph: None,
         layer: Some(Arc::new(View {
             seed,
             runs,

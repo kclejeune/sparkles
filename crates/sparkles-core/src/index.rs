@@ -323,7 +323,8 @@ pub const fn read_window() -> usize {
 pub struct ReadAhead {
     /// Blocks before this one were examined, including decoded cache skips.
     requested: usize,
-    /// Actual requested compressed byte union still ahead of this pass.
+    /// Actual requested compressed byte union still ahead of this pass, as offsets in the
+    /// permutation's files laid end to end.
     covered: std::collections::VecDeque<(usize, usize)>,
     /// request more when the pass reaches this block
     refill_at: usize,
@@ -352,13 +353,11 @@ impl ReadAhead {
         if !io_hints() {
             return true;
         }
-        let Some(data) = idx.data.as_ref() else {
+        let Some(block) = idx.blocks.get(b).filter(|_| idx.hintable()) else {
             return true;
         };
-        let Some(block) = idx.blocks.get(b) else {
-            return true;
-        };
-        let at = block.offset as usize;
+        let mut file = idx.data_file(b);
+        let at = file.start + block.offset as usize;
         while self.covered.front().is_some_and(|&(_, z)| z <= at) {
             self.covered.pop_front();
         }
@@ -374,7 +373,8 @@ impl ReadAhead {
             let mut used = self.covered.iter().map(|&(a, z)| z - a).sum::<usize>();
             let mut examined = 0usize;
             let mut blk = b.max(self.requested);
-            let mut run: Option<(usize, usize)> = None;
+            // the run of bytes to ask for and the file that holds it
+            let mut run: Option<(DataFile, usize, usize)> = None;
             const GAP: usize = 64 << 10;
             // Existing outstanding advice consumes the budget. The one addition that
             // crosses it may extend through one next block and a bridged gap, never
@@ -382,29 +382,34 @@ impl ReadAhead {
             // spans, each of which consumes at least one unit of examined work.
             while blk < end && used < self.window && examined < self.window {
                 let mask = columns(blk);
-                let span = idx.span(blk, mask);
+                if blk >= file.end {
+                    file = idx.data_file(blk);
+                }
+                let span = (idx.span(blk, mask)).map(|(a, z)| (file.start + a, file.start + z));
                 examined = examined.saturating_add(span.map_or(1, |(a, z)| (z - a).max(1)));
                 if let Some((from, to)) = span
                     && !cache.has_cols(idx, blk, mask)
                 {
                     run = match run {
-                        Some((a, z)) if from <= z.saturating_add(GAP) => {
+                        Some((f, a, z))
+                            if f.start == file.start && from <= z.saturating_add(GAP) =>
+                        {
                             used = used.saturating_add(to.saturating_sub(z));
-                            Some((a, z.max(to)))
+                            Some((f, a, z.max(to)))
                         }
                         previous => {
-                            if let Some((a, z)) = previous {
-                                self.hint(idx, data, a, z);
+                            if let Some((f, a, z)) = previous {
+                                self.hint(idx, f, a, z);
                             }
                             used = used.saturating_add(to - from);
-                            Some((from, to))
+                            Some((file, from, to))
                         }
                     };
                 }
                 blk += 1;
             }
-            if let Some((a, z)) = run {
-                self.hint(idx, data, a, z);
+            if let Some((f, a, z)) = run {
+                self.hint(idx, f, a, z);
             }
             self.requested = blk;
             self.refill_at = if blk >= end {
@@ -415,8 +420,9 @@ impl ReadAhead {
         }
         // A cached column skipped at look-ahead may have been evicted since. Only
         // actual advice, not the examined endpoint, can suppress miss-time fallback.
+        let start = at - block.offset as usize;
         !idx.span(b, columns(b))
-            .is_none_or(|(a, z)| self.covers(a, z))
+            .is_none_or(|(a, z)| self.covers(start + a, start + z))
     }
 
     fn covers(&mut self, from: usize, to: usize) -> bool {
@@ -437,8 +443,8 @@ impl ReadAhead {
         false
     }
 
-    fn hint(&mut self, idx: &PermIndex, data: &Mmap, from: usize, to: usize) {
-        if will_need(IoFile::of_perm(idx.perm), data, from, to - from) {
+    fn hint(&mut self, idx: &PermIndex, file: DataFile, from: usize, to: usize) {
+        if idx.will_need(file.first, from - file.start, to - from) {
             if let Some((_, end)) = self.covered.back_mut()
                 && from <= *end
             {
@@ -448,6 +454,17 @@ impl ReadAhead {
             }
         }
     }
+}
+
+/// The data file that holds a block: one per permutation, or one per range of a
+/// partitioned generation, whose block offsets count from the start of their own file.
+#[derive(Clone, Copy)]
+struct DataFile {
+    /// the first block in the file, and the end of its blocks
+    first: usize,
+    end: usize,
+    /// the bytes of the permutation's files before this one
+    start: usize,
 }
 
 /// Position of each component in a quad array `[s, p, o, g]`.
@@ -1648,6 +1665,25 @@ pub struct PermIndex {
     pub uid: u64,
     /// Empty permutations have a directory with no entries.
     pub(crate) segs: Arc<Segments>,
+    /// the graph of every row, when the generation holds one graph (see [`share_graph`])
+    graph: Option<u64>,
+}
+
+/// Tell the permutations of a generation, in the order of [`Perm::ALL`], the graph that all
+/// their rows lie in, when the first and last keys of `gspo` agree on it. The block cache then
+/// fills their graph columns instead of reading them, so a point lookup on a cold server
+/// waits for one frame less. A logical view keeps reading its columns.
+pub(crate) fn share_graph(perms: &mut [PermIndex]) {
+    let Some(g) = perms.get(Perm::Gspo.index()) else {
+        return;
+    };
+    let graph = match (g.blocks.first(), g.blocks.last()) {
+        (Some(a), Some(z)) if a.first[0] == z.last[0] => Some(a.first[0]),
+        _ => None,
+    };
+    for p in perms {
+        p.graph = graph.filter(|_| p.layer.is_none());
+    }
 }
 
 impl PermIndex {
@@ -1692,6 +1728,7 @@ impl PermIndex {
             rows: 0,
             uid: next_uid(),
             segs: Arc::new(Segments::empty()),
+            graph: None,
         }
     }
 
@@ -1786,6 +1823,7 @@ impl PermIndex {
             rows,
             uid: next_uid(),
             segs,
+            graph: None,
         })
     }
 
@@ -1957,14 +1995,7 @@ impl PermIndex {
         if !missing || !io_hints() {
             return missing;
         }
-        if let Some(data) = self.data.as_ref() {
-            let mask = self.varying(b, mask);
-            for c in (0..4).filter(|c| mask & (1 << c) != 0) {
-                if let Ok((off, len)) = self.frames_span(b, c, s0, s1) {
-                    will_need(IoFile::of_perm(self.perm), data, off, len);
-                }
-            }
-        }
+        self.hint_segments(b, (s0, s1), mask);
         true
     }
 
@@ -2002,16 +2033,28 @@ impl PermIndex {
         }
     }
 
-    /// Ask the kernel for the frames of segment `s` of block `b` in the columns of `mask`.
-    pub(crate) fn hint_segment(&self, b: usize, s: usize, mask: ColMask) {
-        if let Some(data) = self.data.as_ref().filter(|_| io_hints()) {
-            let mask = self.varying(b, mask);
-            for c in (0..4).filter(|c| mask & (1 << c) != 0) {
-                if let Ok((off, len)) = self.frames_span(b, c, s, s + 1) {
-                    will_need(IoFile::of_perm(self.perm), data, off, len);
-                }
+    /// Ask the kernel for the frames of segments `[s0, s1)` of block `b` in the columns of
+    /// `mask` that a reader takes from the file.
+    pub(crate) fn hint_segments(&self, b: usize, (s0, s1): (usize, usize), mask: ColMask) {
+        let mask = self.stored(b, mask);
+        if mask == 0 || !io_hints() {
+            return;
+        }
+        let Some(data) = self.hint_map(b) else {
+            return;
+        };
+        for c in (0..4).filter(|c| mask & (1 << c) != 0) {
+            if let Ok((off, len)) = self.frames_span(b, c, s0, s1) {
+                will_need(IoFile::of_perm(self.perm), &data, off, len);
             }
         }
+    }
+
+    /// Ask the kernel for `len` bytes at `off` of the data file that holds block `b`.
+    /// Returns whether it was asked.
+    fn will_need(&self, b: usize, off: usize, len: usize) -> bool {
+        self.hint_map(b)
+            .is_some_and(|data| will_need(IoFile::of_perm(self.perm), &data, off, len))
     }
 
     /// Decode segment `s` of column `c` of block `b`, asking the kernel for its bytes
@@ -2102,8 +2145,8 @@ impl PermIndex {
         if !io_hints() {
             return true;
         }
-        if let (Some(data), Some((from, to))) = (self.data.as_ref(), self.span(b, mask)) {
-            will_need(IoFile::of_perm(self.perm), data, from, to - from);
+        if let Some((from, to)) = self.span(b, mask) {
+            self.will_need(b, from, to - from);
         }
         true
     }
@@ -2128,10 +2171,27 @@ impl PermIndex {
             .fold(0, |m, c| m | 1 << c)
     }
 
+    /// The value of column `c` when it is the graph and the generation holds one graph.
+    #[inline]
+    fn only_graph(&self, c: usize) -> Option<u64> {
+        self.graph.filter(|_| c == self.perm.col_of(G))
+    }
+
+    /// The columns of `mask` that a read of block `b` takes from the file: the
+    /// [`varying`](Self::varying) ones except the graph of a generation that holds one.
+    #[inline]
+    fn stored(&self, b: usize, mask: ColMask) -> ColMask {
+        let mask = self.varying(b, mask);
+        match self.graph {
+            Some(_) => mask & !(1 << self.perm.col_of(G)),
+            None => mask,
+        }
+    }
+
     /// The bytes of the file that hold the columns in `mask` of block `b` (and the columns
     /// between them): `[from, to)`. Columns that hold one value are not read.
     fn span(&self, b: usize, mask: ColMask) -> Option<(usize, usize)> {
-        let mask = self.varying(b, mask);
+        let mask = self.stored(b, mask);
         let m = self.blocks.get(b)?;
         if mask == 0 {
             return None;
@@ -2587,12 +2647,17 @@ impl BlockCache {
                 hook();
             }
             let _local = self.local_only.then(crate::store::tier::LocalOnly::enter);
+            if let Some(graph) = idx.only_graph(c) {
+                *col = self.keep(key, Col::from(vec![graph; r1 - r0]));
+                decoded = true;
+                continue;
+            }
             // the segment's frames lie apart, one per column: on a cold file, the first
             // missing one asks for it and the later columns' together, so their reads
             // overlap
             if !hinted {
                 hinted = true;
-                idx.hint_segment(b, s, mask & !((1 << c) - 1));
+                idx.hint_segments(b, (s, s + 1), mask & !((1 << c) - 1));
             }
             let v = match idx.decode_segment(b, c, s, false) {
                 Ok(v) => v,
@@ -2715,7 +2780,10 @@ impl BlockCache {
                         hook();
                     }
                     let _local = self.local_only.then(crate::store::tier::LocalOnly::enter);
-                    let v = idx.decode_col_hinted(b, c, hint);
+                    let v = match idx.only_graph(c) {
+                        Some(graph) => Ok(Col::from(vec![graph; idx.blocks[b].rows as usize])),
+                        None => idx.decode_col_hinted(b, c, hint),
+                    };
                     let v = match v {
                         Ok(v) => v,
                         Err(e) => {
@@ -3065,8 +3133,14 @@ pub(crate) struct PreparedCountWork {
 impl PermIndex {
     #[cfg(test)]
     pub(crate) fn trace_hints(&self) -> HintTrace {
+        self.trace_hints_in(0)
+    }
+
+    /// [`trace_hints`](Self::trace_hints) of the data file that holds block `b`.
+    #[cfg(test)]
+    pub(crate) fn trace_hints_in(&self, b: usize) -> HintTrace {
         let spans = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mapping = self.data.as_ref().unwrap().as_ptr() as usize;
+        let mapping = self.mapping(b).unwrap().as_ptr() as usize;
         let previous = HINT_TRACE.with(|trace| trace.replace(Some((mapping, spans.clone()))));
         HintTrace { spans, previous }
     }
