@@ -654,6 +654,54 @@ mod tests {
         assert!(matches!(run(8_000), Err(Error::BudgetExceeded(_))));
     }
 
+    /// The ids of a filter are found in its keys, which are the only copy of a literal.
+    #[test]
+    fn a_literal_of_a_filter_is_not_decoded_to_find_its_id() {
+        use oxrdf::Literal;
+        use oxrdf::vocab::xsd;
+        const LONG: usize = 1 << 20;
+        let s = Store::in_memory(StoreOptions::default());
+        let snap = s.snapshot();
+        let digits = "1".repeat(LONG);
+        let long = [
+            Literal::new_simple_literal("x".repeat(LONG)),
+            Literal::new_language_tagged_literal_unchecked("x".repeat(LONG), "en"),
+            Literal::new_typed_literal("x".repeat(LONG), NamedNode::new_unchecked("urn:t")),
+            Literal::new_typed_literal("x", NamedNode::new_unchecked("t".repeat(LONG))),
+            Literal::new_typed_literal(&digits, xsd::INTEGER),
+            Literal::new_typed_literal(&digits, xsd::DECIMAL),
+            Literal::new_typed_literal(&digits, xsd::DOUBLE),
+            Literal::new_typed_literal(&digits, xsd::DATE_TIME),
+        ];
+        for l in long {
+            let keys = Some(vec![crate::id::term_key(&Term::from(l))]);
+            let budget = MemoryBudget::new(1 << 10);
+            let mut held = budget.guard();
+            let mut found = None;
+            let largest = crate::test_alloc::record_largest(|| {
+                found = Some(ids(&snap, &keys, &|| Ok(()), &mut held));
+            });
+            assert_eq!(found.unwrap().unwrap(), Some(vec![]));
+            assert!(largest < 4 << 10, "{largest}");
+        }
+        // a literal in its canonical form has the same id as its term
+        for l in [
+            Literal::from(7),
+            Literal::from(-1.5),
+            Literal::from(true),
+            Literal::new_typed_literal("2.5", xsd::DECIMAL),
+            Literal::new_typed_literal("2026-01-02T03:04:05Z", xsd::DATE_TIME),
+            Literal::new_typed_literal("2026-01-02", xsd::DATE),
+            Literal::new_typed_literal("07", xsd::INTEGER),
+            Literal::new_simple_literal("7"),
+            Literal::new_language_tagged_literal_unchecked("7", "en"),
+        ] {
+            let t = Term::from(l);
+            let id = crate::id::inline_id(&t);
+            assert_eq!(key_id(&snap, &crate::id::term_key(&t)), id, "{t}");
+        }
+    }
+
     #[test]
     fn unknown_periods_keep_the_commits_they_may_cover() {
         let mut out = Vec::new();

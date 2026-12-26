@@ -215,6 +215,15 @@ pub fn inline_id(term: &Term) -> Option<Id> {
     }
 }
 
+/// [`inline_id`] of the literal that a vocabulary key holds. It reads the key's own
+/// bytes, so a long literal is not copied to find that it has no inline id.
+pub(crate) fn key_inline_id(key: &[u8]) -> Option<Id> {
+    match TextKey::parse(key)? {
+        TextKey::Typed(lex, datatype) => inline_literal(lex, datatype),
+        _ => None,
+    }
+}
+
 // Compare the canonical spelling as it is formatted. This also handles
 // doubles whose decimal expansion would overflow a fixed stack buffer.
 fn canonical(lex: &str, value: impl std::fmt::Display) -> bool {

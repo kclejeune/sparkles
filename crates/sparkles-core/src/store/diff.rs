@@ -231,7 +231,7 @@ impl Diff {
 }
 
 /// The id of a term (or graph) key of a [`Diff`] in `snap`, if the snapshot has it. The
-/// empty key is the default graph.
+/// empty key is the default graph. The key is read in place and never decoded into a term.
 pub fn key_id(snap: &Snapshot, key: &[u8]) -> Option<Id> {
     match key.first() {
         None => Some(Id::DEFAULT_GRAPH),
@@ -239,10 +239,7 @@ pub fn key_id(snap: &Snapshot, key: &[u8]) -> Option<Id> {
             let b: [u8; 8] = key.get(1..9)?.try_into().ok()?;
             Some(Id::new(Tag::BNode, u64::from_be_bytes(b)))
         }
-        Some(b'"') => match crate::id::key_to_term(key) {
-            t @ Term::Literal(_) => crate::id::inline_id(&t).or_else(|| snap.lookup_key(key)),
-            _ => None,
-        },
+        Some(b'"') => crate::id::key_inline_id(key).or_else(|| snap.lookup_key(key)),
         Some(_) => snap.lookup_key(key),
     }
 }
