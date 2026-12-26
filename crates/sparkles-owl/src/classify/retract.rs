@@ -98,24 +98,33 @@ pub(super) struct Retracted {
 }
 
 /// Whether [`retract`] knows every rule that a saturation over `ix` applies.
-pub(super) fn supported(ix: &Index) -> bool {
-    saturate::plain(ix)
+pub(super) fn supported(ix: &Index, work: &mut Work<'_>) -> Result<bool, Error> {
+    Ok(saturate::plain(ix)
         && ix.horn.is_none()
         && ix.dl.is_none()
         && ix.top_chain.is_none()
         && ix.universal.is_empty()
         && ix.keys.is_empty()
-        && !has_data(ix)
+        && !has_data(ix, work)?)
 }
 
 /// Whether an axiom of the index names a data range. Data restrictions that the datatype
 /// checker does not take stay on the lattice of the OWL 2 EL rules, which derive them
 /// from each other by their ranges, and the walk has no rule for that.
-fn has_data(ix: &Index) -> bool {
-    ix.dt.is_some()
-        || !ix.vals.is_empty()
-        || !ix.neg_data.is_empty()
-        || ix.roles.data_range.iter().any(Option::is_some)
+fn has_data(ix: &Index, work: &mut Work<'_>) -> Result<bool, Error> {
+    if ix.dt.is_some() || !ix.vals.is_empty() || !ix.neg_data.is_empty() {
+        return Ok(true);
+    }
+    #[cfg(test)]
+    let _at = probe::enter(probe::At::Ranges);
+    // an entry for each role, object roles included
+    for range in &ix.roles.data_range {
+        work.tick(1)?;
+        if range.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The entries that the invalidation has read since it last polled the run's deadline
@@ -210,8 +219,6 @@ pub(super) fn meets(
     marks: &Marks,
     work: &mut Work<'_>,
 ) -> Result<bool, Error> {
-    #[cfg(test)]
-    let _at = probe::enter(probe::At::Subsumers);
     subs.meets_poll(few, |e| marks.has(e), &mut |n| work.tick(n))
 }
 
@@ -625,11 +632,14 @@ pub(super) mod probe {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::classify) enum At {
         Idle,
+        /// the search of the roles for a data range
+        Ranges,
         /// the search of a left side's told subsumers for a removed one
         Told,
         /// the sort of the removed inclusions
         Removed,
-        /// the search of a context's subsumers for a changed left side
+        /// the read of all of a context's subsumers in a hash set for a changed left side,
+        /// which the short lists and the probes for a few left sides are not part of
         Subsumers,
         /// the walk, outside the places below
         Walk,

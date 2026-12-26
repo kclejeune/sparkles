@@ -441,7 +441,9 @@ fn audited_removal(rest: &str, edit: &str) -> (Option<scratch_audit::Audit>, boo
         .classify(&kinds(&rest), None, &limits(1))
         .unwrap();
     assert_eq!(got.taxonomy, want.taxonomy);
-    let covered = retract::supported(sat.index.as_ref().expect("a completed run"));
+    let free = limits(1);
+    let ix = sat.index.as_ref().expect("a completed run");
+    let covered = retract::supported(ix, &mut retract::Work::new(&free)).unwrap();
     (scratch_audit::take(), covered)
 }
 
@@ -487,8 +489,14 @@ fn wide(at: retract::probe::At) -> (String, String) {
             each(MANY, &|i| format!("SubClassOf(:X :C{i})\n")),
             "SubClassOf(:X :Gone)".into(),
         ),
+        // the object roles, none of which has a data range
+        At::Ranges => (
+            each(MANY, &|i| format!("SubObjectPropertyOf(:r{i} :top)\n")),
+            "SubClassOf(:A :Gone)".into(),
+        ),
         // more than a quarter as many left sides as `X` has subsumers, none of which is
-        // one, so that all the subsumers of `X` are read
+        // one, so that all the subsumers of `X` are read. The other contexts hold short
+        // lists, whose reads are not at this place
         At::Removed | At::Subsumers => (
             each(MANY, &|i| format!("SubClassOf(:X :C{i})\n")),
             each(MANY / 4 + 200, &|i| format!("SubClassOf(:L{i} :Gone{i})\n")),
@@ -571,6 +579,7 @@ fn a_cancellation_inside_a_scan_starts_the_next_run_again() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     for at in [
+        At::Ranges,
         At::Told,
         At::Removed,
         At::Subsumers,

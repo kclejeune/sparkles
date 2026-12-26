@@ -25180,7 +25180,7 @@ impl Saturation {
     ) -> Result<Invalidated, Error> {
         let nodes = &self.interner.nodes;
         let mut work = retract::Work::new(limits);
-        let narrow = retract::supported(ix);
+        let narrow = retract::supported(ix, &mut work)?;
         let ax = &changed.axioms;
         // the bit sets are in the budget's start, and the lists ask it as they grow
         let mut parts = Marks::new(nodes.len());

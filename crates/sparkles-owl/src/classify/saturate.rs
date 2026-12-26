@@ -547,6 +547,8 @@ impl Subs {
                 }
             }
             Subs::Set(set) => {
+                #[cfg(test)]
+                let _at = super::retract::probe::enter(super::retract::probe::At::Subsumers);
                 for &e in set {
                     tick(1)?;
                     if marked(e) {
