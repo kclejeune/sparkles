@@ -4720,7 +4720,7 @@ impl Store {
                         bytes = match crate::guard::quality::forked(f, bytes, start.commit.seq) {
                             Ok(b) => b,
                             Err(err) => {
-                                tracing::warn!("a branch starts without {f}: {err}");
+                                tracing::warn!(target: "sparkles::store::branching", "a branch starts without {f}: {err}");
                                 continue;
                             }
                         };

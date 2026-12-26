@@ -157,7 +157,7 @@ pub fn install_config(
         .and_then(|()| StatusFile::remove(root))
         .and_then(|()| status.write(root));
     if let Err(e) = cleaned {
-        tracing::warn!("cannot replace the files of the previous validation: {e}");
+        tracing::warn!(target: "sparkles::guard::config", "cannot replace the files of the previous validation: {e}");
     }
     Ok(())
 }
