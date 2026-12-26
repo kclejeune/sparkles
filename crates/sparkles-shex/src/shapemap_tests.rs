@@ -768,3 +768,47 @@ fn names_outside_the_grammar_are_refused() {
         assert!(parse(text, &schema_prefixes(), None).is_err(), "{text}");
     }
 }
+
+/// The `@` after a string starts a shape label when a whole prefix and `:` follow it, also
+/// where the prefix begins like a language tag.
+#[test]
+fn a_literal_is_told_from_the_prefix_of_its_shape_label() {
+    let plain = || Term::from(Literal::new_simple_literal("x"));
+    let tagged = |tag| Term::from(Literal::new_language_tagged_literal("x", tag).unwrap());
+    for prefix in [
+        "ex\u{e9}",
+        "\u{e9}x",
+        "e\u{301}x",
+        "en-\u{e9}",
+        "start\u{e9}",
+        "en_x",
+        "en.x",
+        "en-GB",
+        "en",
+    ] {
+        let shape = || ShapeLabel::Iri("http://p.org/S".into());
+        let object = |object| NodeSelector::Focus {
+            subject: None,
+            predicate: NamedNode::new_unchecked(ex("p")),
+            object: Some(object),
+            focus_is_subject: true,
+        };
+        let text = format!(
+            "PREFIX ex: <http://ex.org/> PREFIX {prefix}: <http://p.org/>\n\
+             \"x\"@{prefix}:S, \"x\"@fr@{prefix}:S, \"x\"@en-GB @{prefix}:S, \
+             {{FOCUS ex:p \"x\"@fr}}@{prefix}:S, {{FOCUS ex:p \"x\"}}@{prefix}:S"
+        );
+        let map = parse(&text, &PrefixMap::new(), None).unwrap_or_else(|e| panic!("{prefix}: {e}"));
+        assert_eq!(
+            map.0,
+            [
+                assoc(term(plain()), shape()),
+                assoc(term(tagged("fr")), shape()),
+                assoc(term(tagged("en-GB")), shape()),
+                assoc(object(tagged("fr")), shape()),
+                assoc(object(plain()), shape()),
+            ],
+            "{prefix}"
+        );
+    }
+}

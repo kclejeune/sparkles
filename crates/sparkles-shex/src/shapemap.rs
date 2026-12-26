@@ -555,10 +555,9 @@ impl<'a> Parser<'a> {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                 .unwrap_or(r.len());
             let tag = &r[..len];
-            let next = r[len..].chars().next();
             let after = r[len..].trim_start();
             // a prefixed name, or START not followed by the label
-            let label = matches!(next, Some(':' | '_' | '.'))
+            let label = r[scan_pn_prefix(r)..].starts_with(':')
                 || (tag.eq_ignore_ascii_case("start") && !after.starts_with(['@', '}']));
             if !tag.is_empty() && tag.starts_with(|c: char| c.is_ascii_alphabetic()) && !label {
                 let tag = tag.to_string();
