@@ -48,6 +48,9 @@ docker run --rm -i --memory 13g --memory-swap 15g --pids-limit 2048 \
 set -euo pipefail
 # The archive excludes cached runner targets and mutable compiler state.
 git -c safe.directory=/src -C /src archive HEAD | tar -x
+# The archive has no Git metadata, so the build scripts take the commit from here.
+SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/src -C /src rev-parse --verify HEAD)
+export SPARKLES_BUILD_COMMIT
 export PATH=/opt/python/cp313-cp313/bin:$HOME/.cargo/bin:$PWD/scripts:$PATH
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
 # shellcheck source=scripts/install-mbx-container.sh

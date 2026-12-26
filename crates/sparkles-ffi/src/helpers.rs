@@ -14,6 +14,29 @@ fn bad(e: impl ToString) -> FfiError {
 fn unsupported(name: &str) -> FfiError {
     FfiError::new(ErrorKind::Unsupported, format!("built without {name}"))
 }
+/// The build report of this library (spec X12 §2.4) as JSON.
+#[uniffi::export]
+pub fn build_info() -> FfiResult<Vec<u8>> {
+    const FEATURES: &[(&str, bool)] = &sparkles_binding_support::cargo_features![
+        "default",
+        "fmt",
+        "graphql",
+        "reasoning",
+        "ontology",
+        "shacl",
+        "shex",
+        "backup",
+        "text",
+        "geo",
+        "mimalloc",
+        "bindgen",
+        "algorithm-test-probe",
+    ];
+    encode(&sparkles_binding_support::build_info::build_info(
+        env!("CARGO_PKG_VERSION"),
+        FEATURES,
+    ))
+}
 #[uniffi::export]
 pub fn check_iri(iri: String) -> FfiResult<Vec<u8>> {
     let c = sparkles::terms::check_iri(&iri);

@@ -12,6 +12,9 @@ source scripts/install-mbx-container.sh
 npm install -g pnpm@10.34.5
 pnpm config set store-dir /work/.cache/musl/pnpm
 pnpm --dir js install --frozen-lockfile
+# Another user owns the mounted checkout, so Git refuses it in the build scripts.
+SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/work rev-parse --verify HEAD)
+export SPARKLES_BUILD_COMMIT
 bash scripts/node-native.sh
 pnpm --dir js build
 node --test js/common/test/*.test.mjs js/client/test/*.test.mjs js/engine/test/*.test.mjs

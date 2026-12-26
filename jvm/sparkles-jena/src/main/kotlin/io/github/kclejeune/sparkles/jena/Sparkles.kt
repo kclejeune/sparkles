@@ -3,6 +3,9 @@ package io.github.kclejeune.sparkles.jena
 import io.github.kclejeune.sparkles.jena.engine.QueryEngineSparkles
 import io.github.kclejeune.sparkles.jena.engine.UpdateEngineSparkles
 import io.github.kclejeune.sparkles.jena.internal.NativeLoader
+import io.github.kclejeune.sparkles.jena.internal.ffi
+import io.github.kclejeune.sparkles.jena.internal.ffi.buildInfo as nativeBuildInfo
+import org.apache.jena.atlas.json.JsonObject
 import org.apache.jena.sparql.util.Symbol
 import org.apache.jena.sys.JenaSubsystemLifecycle
 import org.apache.jena.sys.JenaSystem
@@ -89,6 +92,18 @@ public object Sparkles {
     /** The version of this library. */
     @JvmStatic
     public fun version(): String = NativeLoader.version
+
+    /**
+     * The build of the native library: `version`, `commit`, `target`, `profile`, `features`,
+     * `allocator`, `availableParallelism` and `formats`, as `sparkles version --format json`
+     * reports them for the server. `commit` is `unknown` in a build without Git metadata.
+     * The call loads the native library.
+     */
+    @JvmStatic
+    public fun buildInfo(): JsonObject {
+        NativeLoader.load()
+        return document(ffi { nativeBuildInfo() }).asObject
+    }
 
     /**
      * Initialize Jena and load the native library now, so that a missing or mismatched

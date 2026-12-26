@@ -8,6 +8,7 @@ that a binding depends on, so this test follows the path dependencies in cargo m
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import json
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -86,6 +87,15 @@ class BindingSources(unittest.TestCase):
                     self.assertIn(f"{rel}/{d}/**", group, binding)
             if (ROOT / rel / "build.rs").exists():
                 self.assertIn(f"{rel}/build.rs", group, binding)
+
+    def test_each_build_report_lists_every_cargo_feature(self):
+        for binding in BINDINGS:
+            manifest = tomllib.loads((ROOT / f"crates/{binding}/Cargo.toml").read_text())
+            source = "".join(p.read_text() for p in (ROOT / f"crates/{binding}/src").rglob("*.rs"))
+            lists = re.findall(r"cargo_features!\[(.*?)\]", source, re.S)
+            self.assertEqual(len(lists), 1, binding)
+            named = re.findall(r'"([^"]+)"', lists[0])
+            self.assertEqual(sorted(named), sorted(manifest["features"]), binding)
 
     def test_the_narrow_tasks_use_both_groups(self):
         tasks = self.mise["tasks"]

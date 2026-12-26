@@ -142,6 +142,7 @@ jobs:
             -e MBX_CACHE_DIR=${{ github.workspace }}/.cache/mbx
             -e MBX_SHIMS_DIR=${{ github.workspace }}/.cache/container-shims
             -e CI=true
+            -e SPARKLES_BUILD_COMMIT=${{ github.sha }}
           # Maturin first bootstraps Rust with its default Cargo home. Switch
           # only the build's downloads after that bootstrap has completed.
           before-script-linux: |

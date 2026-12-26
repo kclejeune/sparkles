@@ -14,6 +14,23 @@ import java.nio.file.Path
 
 @Timeout(30)
 class HelpersTest {
+    @Test fun build_info_describes_the_native_library() {
+        val info = Sparkles.buildInfo()
+        assertEquals(setOf("version", "commit", "target", "profile", "features", "allocator", "availableParallelism", "formats"), info.keys())
+        assertEquals(Sparkles.version(), info.getString("version"))
+        assertTrue(info.getString("commit").matches(Regex("unknown|[0-9a-f]{40}|[0-9a-f]{64}")))
+        assertTrue(info.getString("target").contains("-"))
+        assertTrue(info.getString("profile") in setOf("debug", "release"))
+        val features = info.get("features").asArray.map { it.asString.value() }
+        assertEquals(features.sorted(), features)
+        assertEquals(if ("mimalloc" in features) "mimalloc" else "system", info.getString("allocator"))
+        val parallelism = info.get("availableParallelism")
+        assertTrue(parallelism.isNull || parallelism.asNumber.value().toInt() >= 1)
+        val formats = info.get("formats").asObject
+        assertEquals(info.getString("version"), formats.getString("sparkles"))
+        val index = formats.get("kinds").asArray.map { it.asObject }.single { it.getString("id") == "index" }
+        assertTrue(index.get("reads").asArray.any { it.asNumber.value().toInt() == index.getNumber("writes").toInt() })
+    }
     @Test fun standalone_syntax_format_geo_schedule_helpers() {
         assertFalse(SparklesHelpers.checkIri("http://example/a b").get("errors").asArray.isEmpty())
         assertTrue(SparklesHelpers.checkIri("urn:valid").get("errors").asArray.isEmpty())

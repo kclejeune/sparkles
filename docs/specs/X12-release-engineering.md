@@ -8,8 +8,8 @@
 > with checksums and provenance attestations, and published container images. Phase 2
 > widens the platform matrix to Windows, Intel macOS, musl for the JVM, and PyPy and
 > free-threaded CPython wheels. Phase 4 is the HTTP, CLI and library compatibility
-> policy with its checks. Binding build reports and release comparisons remain
-> under item 60. Deprecation signals and MCP and metrics checks follow in Wave G.
+> policy with its checks and the build reports. Release comparisons remain under
+> item 60. Deprecation signals and MCP and metrics checks follow in Wave G.
 >
 > **User docs:** [USAGE: Upgrading databases](../USAGE.md#upgrading-databases) and
 > [DEVELOPMENT: Changing an on-disk format](../DEVELOPMENT.md#changing-an-on-disk-format).
@@ -978,12 +978,22 @@ The reports use the format registry from Phase 3. The server exposes the
 commit and target to callers who receive the version and formats. Anonymous
 callers with authentication enabled receive none of those fields.
 
-Item 60 retains the Python `build_info()` and JVM and Node `buildInfo()` calls
-in §2.4. First publication by items 58 and 59 supplies the artifacts for
-item 60's `release-install` checks, `cargo semver-checks` against published
-crates, comparisons with the last release's `.pyi` and `.d.ts` files and JVM
-binary compatibility checks against the published JAR. Extended deprecation
-signals and metric and MCP compatibility checks follow in Wave G.
+The Python `sparkles.build_info()`, the JVM `Sparkles.buildInfo()` and the Node
+`buildInfo()` calls of §2.4 return the members of `sparkles version --format json`:
+`version`, `commit`, `target`, `profile`, `features`, `allocator`,
+`availableParallelism` and `formats`. `sparkles-binding-support` builds the report for
+all three, and its build script records the commit, target and profile as the server's
+does. `features` lists the Cargo features of the binding's own crate, and a script test
+compares each list with the crate's manifest. The Python call returns a `dict`, the JVM
+call a Jena `JsonObject` and the Node call a typed `BuildInfo`. The containers that
+build release artifacts pass the commit in `SPARKLES_BUILD_COMMIT`, since they compile
+an archive or a checkout that Git refuses to read. A package built from the source
+distribution reports `unknown`.
+
+First publication by items 58 and 59 supplies the artifacts for item 60's
+`release-install` checks, `cargo semver-checks` against published crates, comparisons
+with the last release's `.pyi` and `.d.ts` files and JVM binary compatibility checks
+against the published JAR. Extended deprecation signals and metric and MCP compatibility checks follow in Wave G.
 
 ### Roadmap follow-ups
 

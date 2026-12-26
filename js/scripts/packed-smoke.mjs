@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   Dataset,
   Catalog,
+  buildInfo,
   factory,
   checkIri,
   checkData,
@@ -37,5 +38,6 @@ assert.equal(
   (await previewSchedule('every 1h', { count: 1, after: '2026-01-01T00:00:00Z' })).length,
   1,
 );
+assert.match(buildInfo().version, /^\d+\.\d+\.\d+/);
 assert(SparklesClient);
 console.log('Packed engine/client/common runtime smoke passed');

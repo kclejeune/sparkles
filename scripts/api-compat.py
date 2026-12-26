@@ -742,7 +742,7 @@ def inventory(path, root=ROOT):
     if set(data) != {'schema_version', 'enforced', 'pending', 'baseline', 'http', 'cli', 'core'}:
         raise InputError('unknown or missing inventory fields')
     expected_pending = {'mcp', 'metrics', 'deprecation', 'release-install', 'rust-semver',
-                        'published-pyi', 'published-dts', 'jvm-binary', 'binding-build-info'}
+                        'published-pyi', 'published-dts', 'jvm-binary'}
     enforced = ['http', 'cli', 'rust-source', 'binding-source', 'cli-json-exit']
     if (data.get('enforced') != enforced or not isinstance(data.get('pending'), list)
             or set(data['pending']) != expected_pending):

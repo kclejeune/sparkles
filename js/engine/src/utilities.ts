@@ -13,6 +13,43 @@ function timeout(value?: number) {
     throw new InvalidInputError('timeout must be a nonnegative integer');
   return value;
 }
+/** The versions of one file kind that this build reads and writes. */
+export interface FileFormat {
+  id: string;
+  files: string;
+  marker: string;
+  class: string;
+  writes: number;
+  reads: number[];
+}
+/** The on-disk formats that this build reads and writes. */
+export interface FormatReport {
+  sparkles: string;
+  kinds: FileFormat[];
+  settings: { name: string; scope: 'dataset' | 'server'; member: string; writes: number }[];
+  definitions: { id: string; dir: string; file: string; writes: number; paused: number }[];
+  backupManifestFeatures: string[];
+  unmarkedSettings: { name: string; reason: string }[];
+}
+/** What `sparkles version --format json` reports for the server, for this addon. */
+export interface BuildInfo {
+  version: string;
+  /** The full Git commit ID, or `unknown` in a build without Git metadata. */
+  commit: string;
+  /** The Rust target triple. */
+  target: string;
+  profile: string;
+  /** The enabled Cargo features of the addon. */
+  features: string[];
+  allocator: string;
+  /** The threads the process can run at once, or null when the system does not say. */
+  availableParallelism: number | null;
+  formats: FormatReport;
+}
+/** Describe the build of the installed native addon. */
+export function buildInfo(): BuildInfo {
+  return JSON.parse(native.buildInfo());
+}
 export interface IriCheck {
   errors: string[];
   warnings: string[];

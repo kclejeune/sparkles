@@ -76,6 +76,25 @@ fn formatter_options(args: &Value) -> sparkles::Result<sparkles_fmt::Options> {
     }
     Ok(opts)
 }
+/// The build report of this addon (spec X12 §2.4) as JSON text.
+#[napi]
+pub fn build_info() -> String {
+    const FEATURES: &[(&str, bool)] = &sparkles_binding_support::cargo_features![
+        "failpoints",
+        "default",
+        "reasoning",
+        "ontology",
+        "shacl",
+        "shex",
+        "text",
+        "geo",
+        "backup",
+        "graphql",
+        "mimalloc",
+    ];
+    sparkles_binding_support::build_info::build_info(env!("CARGO_PKG_VERSION"), FEATURES)
+        .to_string()
+}
 #[napi]
 pub async fn utility(op: String, args: String) -> napi::Result<String> {
     let args = parse(&args)?;

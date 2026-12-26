@@ -261,6 +261,10 @@ The vector embedding executor accepts
 
 ## Standalone tools
 
+`buildInfo()` returns the version, commit, target, enabled Cargo features and readable
+file formats of the installed addon, with the members that
+`sparkles version --format json` prints for the server. It is synchronous.
+
 Standalone `parseQuery` and `parseUpdate` validate with the engine's SPARQL parser
 and return normalized documents. Both accept `baseIri` and `prefixes`. `checkData`
 checks RDF syntax and returns the first issue (with `bigint` line/column), or

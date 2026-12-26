@@ -28,6 +28,9 @@ flowchart TD
 All four language bindings open the engine in process under `sparkles.lock`, whereas
 HTTP clients route requests through `sparkles serve`.
 
+`sparkles.build_info()`, `Sparkles.buildInfo()` on the JVM and `buildInfo()` in Node.js
+return the [build report](../USAGE.md#inspect-a-build) of the loaded native library.
+
 Worked tutorials and recipes live in
 [Embedded libraries and clients](../USAGE.md#embedded-libraries-and-clients).
 
@@ -286,7 +289,7 @@ admin methods and plain SPARQL 1.1 support.
 
 ### Ownership, locking, and errors
 
-The Node.js addon uses the system allocator instead of mimalloc. Close datasets with
+The Node.js addon uses mimalloc for its own allocations by default. Close datasets with
 `await ds.close()` (in `finally`) and close iterators stopped early to release native
 handles and `sparkles.lock`. After a disconnected HTTP write, inspect commit history
 before retrying. See [JavaScript and TypeScript](../USAGE.md#javascript-and-typescript).

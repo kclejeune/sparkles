@@ -1379,7 +1379,7 @@ class InventoryIntegrity(unittest.TestCase):
             (self.root / f'docs/{surface}.json').write_text(json.dumps(value))
         self.text = '''schema_version = 1
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]
-pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary", "binding-build-info"]
+pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary"]
 [baseline]
 id = "bootstrap-abcdef"
 kind = "bootstrap"

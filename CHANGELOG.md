@@ -5718,6 +5718,10 @@ and `sparkles version --format json` report the build and supported file
 versions. The server information response includes the commit and target
 for callers who can see the version.
 
+Python `sparkles.build_info()`, JVM `Sparkles.buildInfo()` and Node.js `buildInfo()`
+return the same report for the binding's native library. The release workflow's Linux
+server archives now report their commit instead of `unknown`.
+
 The API checks protect the current HTTP and CLI contracts alongside the
 earlier development baseline. They also check Rust facade exports, library
 operation mappings and mapped Python, Node and JVM signatures.

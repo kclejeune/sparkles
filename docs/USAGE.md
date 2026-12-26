@@ -70,8 +70,8 @@ memory resident and faults more pages back in. `MIMALLOC_PURGE_DELAY` sets anoth
 milliseconds.
 
 The `sparkles` library leaves the allocator to the application that embeds it. The Python
-extension and the JVM library use mimalloc for their own allocations by default, and the
-Node.js addon uses the system allocator.
+extension, the JVM library and the Node.js addon use mimalloc for their own allocations by
+default.
 
 The binary includes EPSG-derived definitions of projected coordinate reference systems,
 so GeoSPARQL literals can name codes such as `EPSG:27700` without a `--geo-crs` file.
@@ -1244,6 +1244,23 @@ each file kind and the version range for each settings file.
 `formats` registry used by [migration checks](#upgrading-databases). It needs
 no database. A source archive without Git metadata reports `unknown` for
 `commit` unless the builder sets `SPARKLES_BUILD_COMMIT` to the full commit ID.
+
+The language bindings report the same members for their own native library.
+`features` lists the Cargo features of the binding, whose names match the server's
+for shared features.
+
+| Binding | Call | Result |
+|---|---|---|
+| Python | `sparkles.build_info()` | A `dict` |
+| JVM | `Sparkles.buildInfo()` | A Jena `JsonObject` |
+| Node.js | `buildInfo()` from `@sparkles-rdf/engine` | A typed `BuildInfo` object |
+
+```python
+import sparkles
+
+info = sparkles.build_info()
+print(info["version"], info["commit"], info["target"], info["features"])
+```
 
 ### Load and query RDF
 

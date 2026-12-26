@@ -43,7 +43,7 @@ schema_version = 1
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]
-pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary", "binding-build-info"]
+pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary"]
 
 # Compare the newer source as well. The original bootstrap exceptions do not
 # waive changes to this contract. The checker also pins cli-parsers.json.

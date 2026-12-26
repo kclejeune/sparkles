@@ -34,8 +34,8 @@ mod helpers;
 mod ontology;
 pub use helpers::{
     DiagnosticsRequest, EmbeddingEnvironment, GeoFeaturesRequest, RecallRequest, TextSearchRequest,
-    check_data, check_iri, check_langtag, convert_geometries, format_document, lint_document,
-    preview_schedule,
+    build_info, check_data, check_iri, check_langtag, convert_geometries, format_document,
+    lint_document, preview_schedule,
 };
 mod history;
 mod settings;

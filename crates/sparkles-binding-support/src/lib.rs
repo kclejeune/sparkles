@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build_info;
 pub mod callbacks;
 pub mod export;
 pub mod live_wire;

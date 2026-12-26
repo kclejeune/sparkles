@@ -98,6 +98,7 @@ binding-deps = [
   "crates/sparkles/src/**",
   "crates/sparkles/resources/**",
   "crates/sparkles-binding-support/*.toml",
+  "crates/sparkles-binding-support/build.rs",
   "crates/sparkles-binding-support/src/**",
   "crates/sparkles-alloc/*.toml",
   "crates/sparkles-alloc/src/**",

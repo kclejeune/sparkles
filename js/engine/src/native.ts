@@ -266,6 +266,7 @@ export interface NativeModule {
   };
   NativeRdfParser: new (options: string, cancel: NativeCancellation) => NativeRdfParser;
   NativeRdfSerializer: new (options: string, cancel: NativeCancellation) => NativeRdfSerializer;
+  buildInfo(): string;
   utility(op: string, args: string): Promise<string>;
   setMaxConcurrentQueries(limit: number): void;
 }

@@ -2382,8 +2382,8 @@ profile). Review the source diff and captured file before installing it into the
 inventory, and hold the managed-target lease if a capture launches compiled binaries
 outside `mbx test`.
 
-Item 60 owns the Python `build_info()` and JVM and Node `buildInfo()` reports.
-First publication by items 58 and 59 supplies its baselines for
+The binding test suites check the members of the Python `build_info()` and JVM and Node
+`buildInfo()` reports. First publication by items 58 and 59 supplies item 60's baselines for
 `cargo semver-checks`, released `.pyi` and `.d.ts` comparisons, JVM binary
 compatibility and the `release-install` checks. Item 60 retains deprecation
 signals and MCP and metrics compatibility checks in

@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   Catalog,
+  buildInfo,
   checkIri,
   checkLangtag,
   checkData,
@@ -21,6 +22,31 @@ import {
   UnsupportedError,
 } from '../dist/index.js';
 
+test('buildInfo describes the installed addon', async () => {
+  const info = buildInfo();
+  assert.deepEqual(Object.keys(info).sort(), [
+    'allocator',
+    'availableParallelism',
+    'commit',
+    'features',
+    'formats',
+    'profile',
+    'target',
+    'version',
+  ]);
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(info.version, manifest.version);
+  assert.match(info.commit, /^(unknown|[0-9a-f]{40}|[0-9a-f]{64})$/);
+  assert.ok(info.target.includes('-'));
+  assert.match(info.profile, /^(debug|release)$/);
+  assert.deepEqual(info.features, [...info.features].sort());
+  assert.equal(info.allocator, info.features.includes('mimalloc') ? 'mimalloc' : 'system');
+  assert.ok(info.availableParallelism === null || info.availableParallelism >= 1);
+  assert.equal(info.formats.sparkles, info.version);
+  const index = info.formats.kinds.find((kind) => kind.id === 'index');
+  assert.ok(index.reads.includes(index.writes));
+  assert.ok(info.formats.settings.length > 0);
+});
 test('standalone term checks distinguish errors and warnings', async () => {
   assert.deepEqual((await checkIri('urn:s')).errors, []);
   assert.ok((await checkIri('../relative')).warnings.length > 0);

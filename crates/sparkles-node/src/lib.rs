@@ -20,7 +20,7 @@ mod streams;
 mod terms;
 mod utilities;
 mod wire;
-pub use utilities::utility;
+pub use utilities::{build_info, utility};
 
 use credit::Budget;
 use napi::bindgen_prelude::*;

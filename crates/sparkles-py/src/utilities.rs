@@ -5,6 +5,27 @@ use crate::{
 };
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
+/// The package version, commit, target, profile, Cargo features, allocator, available
+/// parallelism and format versions of this build (spec X12 §2.4).
+#[pyfunction]
+fn build_info(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    const FEATURES: &[(&str, bool)] = &sparkles_binding_support::cargo_features![
+        "default",
+        "reasoning",
+        "ontology",
+        "shacl",
+        "shex",
+        "text",
+        "geo",
+        "backup",
+        "graphql",
+        "mimalloc",
+    ];
+    admin::to_py(
+        py,
+        &sparkles_binding_support::build_info::build_info(env!("CARGO_PKG_VERSION"), FEATURES),
+    )
+}
 #[pyfunction]
 fn check_iri<'py>(py: Python<'py>, iri: &str) -> PyResult<Bound<'py, PyAny>> {
     let c = sparkles::terms::check_iri(iri);
@@ -141,6 +162,7 @@ fn skos_shapes() -> &'static str {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(build_info, m)?)?;
     m.add_function(wrap_pyfunction!(check_iri, m)?)?;
     m.add_function(wrap_pyfunction!(check_langtag, m)?)?;
     m.add_function(wrap_pyfunction!(skos_shapes, m)?)?;
