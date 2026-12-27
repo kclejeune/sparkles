@@ -45,6 +45,24 @@ export default defineConfig({
   worker: { format: 'es', plugins: () => [licensesWorker()] },
   server: { port: 5173, proxy },
   preview: { port: 4173, proxy },
-  // Unit tests for the pure modules under src/lib and the build scripts (`pnpm test`).
-  test: { include: ['src/**/*.test.ts', 'scripts/**/*.test.ts'], environment: 'node' },
+  // Unit tests (`pnpm test`): the pure modules under src/lib and the build scripts run in
+  // Node, and `*.dom.test.ts` mounts components with Svelte's client build in happy-dom.
+  test: {
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          include: ['src/**/*.test.ts', 'scripts/**/*.test.ts'],
+          exclude: ['src/**/*.dom.test.ts'],
+          environment: 'node',
+        },
+      },
+      {
+        extends: true,
+        resolve: { conditions: ['browser'] },
+        test: { name: 'dom', include: ['src/**/*.dom.test.ts'], environment: 'happy-dom' },
+      },
+    ],
+  },
 });

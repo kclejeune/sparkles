@@ -43,7 +43,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     inherit (finalAttrs) pname version src;
     pnpm = pnpm_10;
     fetcherVersion = 4;
-    hash = "sha256-UvFmzzdRH97y6x3FK5OyHIxR3e8ljAXBcyrKALk5mWc=";
+    hash = "sha256-hNEjonpIVdduhzHtIWtl6DRrny5Ca3HviIv1mrYGc9c=";
   };
 
   preBuild = lib.optionalString (fmtWasm != null) ''
