@@ -26,6 +26,7 @@
 # remain optional. `--build-arg NO_DEFAULT_FEATURES=1` starts from
 # no default features at all. The default `backup` feature also seals the model keys that
 # administrators store at runtime, so a build without it keeps them as plaintext files.
+# `--build-arg DEBIAN_RELEASE=bookworm` builds on Debian 12 instead of Debian 13.
 # `docker build --target ocr -t sparkles:ocr .` builds the OCR variant. Its server finds
 # PDFium and ONNX Runtime through PDFIUM_LIB_PATH and ORT_DYLIB_PATH, and OCR is on when
 # `--pdf-ocr-models DIR` names a directory of PP-OCR models, usually a mounted volume.
@@ -37,9 +38,10 @@ ARG NODE_VERSION=24.21.0
 ARG PNPM_VERSION=10.34.5
 # must equal the wasm-bindgen crate's version in Cargo.lock (scripts/build-fmt-wasm.sh checks)
 ARG WASM_BINDGEN_VERSION=0.2.130
-# the builders and the runtime use the same Debian release, so the binary finds the glibc
-# it was linked against
-ARG DEBIAN_RELEASE=bookworm
+# The builders and the runtime use the same Debian release, so the binary finds the glibc it
+# was linked against. `trixie` (Debian 13, glibc 2.41) is the default, and `bookworm`
+# (Debian 12, glibc 2.36) builds the same targets. CI checks both.
+ARG DEBIAN_RELEASE=trixie
 # The OCR variant's libraries. PDFium is the bblanchon/pdfium-binaries release that the
 # firecrawl-pdfium crate pins for pdf-inspector, whose pdfium.lock.json lists the same
 # checksums. ONNX Runtime is Microsoft's CPU build, and ort 2.0.0-rc.13 needs 1.17 or
@@ -74,13 +76,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
 COPY crates crates
 
+# A cargo target cache holds build scripts and C objects linked against the builder's glibc,
+# so each Debian release has target caches of its own.
 FROM sources AS fmt-wasm
+ARG DEBIAN_RELEASE
 ARG BUILD_JOBS
 COPY --from=wasm-bindgen /opt/wasm-bindgen/bin/wasm-bindgen /usr/local/bin/wasm-bindgen
 COPY scripts/build-fmt-wasm.sh scripts/build-fmt-wasm.sh
 RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=sparkles-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=sparkles-target-wasm,target=/src/target,sharing=locked \
+    --mount=type=cache,id=sparkles-target-wasm-${DEBIAN_RELEASE},target=/src/target,sharing=locked \
     CARGO_BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" scripts/build-fmt-wasm.sh /out/wasm
 
 # -------------------------------------------------------------------------------- UI ----
@@ -101,6 +106,7 @@ RUN pnpm build
 # ---------------------------------------------------------------------------- server ----
 
 FROM sources AS server
+ARG DEBIAN_RELEASE
 ARG BUILD_JOBS
 # The workspace's release profile keeps line tables (`debug = 1`), which make up most of
 # the binary's 450 MB. The image drops them and keeps the symbol table, so backtraces
@@ -112,7 +118,7 @@ ARG NO_DEFAULT_FEATURES
 COPY --from=ui /src/ui/build ui/build
 RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=sparkles-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=sparkles-target-server,target=/src/target,sharing=locked \
+    --mount=type=cache,id=sparkles-target-server-${DEBIAN_RELEASE},target=/src/target,sharing=locked \
     CARGO_BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" cargo build --release --locked -p sparkles-server \
       ${NO_DEFAULT_FEATURES:+--no-default-features} ${FEATURES:+--features "${FEATURES}"} \
     && install -D target/release/sparkles /out/sparkles \
@@ -121,6 +127,7 @@ RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/regist
 # The OCR variant's binary, the same build with `pdf-ocr`. Its target directory is a cache
 # of its own, so that the two builds do not throw away each other's compiled crates.
 FROM sources AS server-ocr
+ARG DEBIAN_RELEASE
 ARG BUILD_JOBS
 ARG KEEP_DEBUGINFO
 ARG FEATURES=
@@ -128,7 +135,7 @@ ARG NO_DEFAULT_FEATURES
 COPY --from=ui /src/ui/build ui/build
 RUN --mount=type=cache,id=sparkles-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=sparkles-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=sparkles-target-server-ocr,target=/src/target,sharing=locked \
+    --mount=type=cache,id=sparkles-target-server-ocr-${DEBIAN_RELEASE},target=/src/target,sharing=locked \
     CARGO_BUILD_JOBS="${BUILD_JOBS:-$(nproc)}" cargo build --release --locked -p sparkles-server \
       ${NO_DEFAULT_FEATURES:+--no-default-features} --features "pdf-ocr ${FEATURES}" \
     && install -D target/release/sparkles /out/sparkles \

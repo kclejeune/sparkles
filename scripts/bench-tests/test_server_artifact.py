@@ -739,6 +739,14 @@ class ReleasePreflight(unittest.TestCase):
                          "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
             self.assertIn(required, release)
 
+    def test_cargo_target_caches_are_kept_apart_by_debian_release(self):
+        stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text())
+        caching = [stage for stage in stages if "id=sparkles-target-" in stage]
+        self.assertEqual(len(caching), 3)
+        for stage in caching:
+            self.assertRegex(stage, r"id=sparkles-target-[\w-]+-\$\{DEBIAN_RELEASE\},")
+            self.assertIn("\nARG DEBIAN_RELEASE\n", stage)
+
     def test_candidates_build_daily_and_for_packaging_files_only(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
