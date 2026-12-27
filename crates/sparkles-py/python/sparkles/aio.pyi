@@ -1203,6 +1203,9 @@ class Transaction:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> QuerySolutions: ...
     async def ask(
         self,
@@ -1223,6 +1226,9 @@ class Transaction:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> bool: ...
     async def construct(
         self,
@@ -1243,6 +1249,9 @@ class Transaction:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> QueryTriples: ...
     async def update(
         self,
