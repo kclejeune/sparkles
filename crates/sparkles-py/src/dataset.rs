@@ -1,17 +1,14 @@
 //! `sparkles.Dataset`: a persistent or in-memory dataset. Every call that reads or
 //! writes the store runs without the GIL.
 
-use crate::errors::{EngineResult, invalid, new_err};
+use crate::errors::{EngineResult, invalid};
 use crate::io::{
     codec_from_py, format_from_py, format_of_output, output_from_py, source_from_py, write_checked,
 };
-use crate::results::{
-    PyPatchStats, PyQuadIterator, PyQuerySolutions, PyQueryTriples, PyUpdateStats,
-};
+use crate::results::{PyPatchStats, PyQuadIterator, PyUpdateStats};
 use crate::terms::{
-    PyBlankNode, PyDefaultGraph, PyLiteral, PyNamedNode, PyQuad, PyTriple, PyVariable,
-    graph_from_py, graph_to_py, iri_from_py, named_node_from_py, opt, quad_from_py,
-    subject_from_py, term_from_py,
+    PyBlankNode, PyDefaultGraph, PyLiteral, PyNamedNode, PyQuad, PyTriple, graph_from_py,
+    graph_to_py, iri_from_py, named_node_from_py, opt, quad_from_py, subject_from_py, term_from_py,
 };
 use crate::txn::{PyTransaction, WriterSlot};
 use crate::{admin, interrupt};
@@ -21,13 +18,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 use sparkles::embed::{IdGraph, IdPattern, term_id_in};
 use sparkles::history::{At, HistoryOptions};
-use sparkles::sparql::describe::{DescribeMode, DescribeOptions};
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::{Snapshot, Store, StoreOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 /// The longest batch that `Dataset.contains_all` answers on a dataset in memory without
@@ -137,301 +133,13 @@ impl<'a> NativePattern<'a> {
     }
 }
 
-/// Arguments shared by the query methods of datasets and transactions.
-#[derive(Default)]
-pub struct QueryArgs<'py> {
-    pub base_iri: Option<String>,
-    pub prefixes: Option<BTreeMap<String, String>>,
-    pub bindings: Option<Bound<'py, PyAny>>,
-    pub default_graph: Option<Bound<'py, PyAny>>,
-    pub named_graphs: Option<Bound<'py, PyAny>>,
-    pub include_inferred: Option<bool>,
-    pub inference: Option<Bound<'py, PyAny>>,
-    pub timeout: Option<f64>,
-    pub max_rows: Option<usize>,
-    pub max_memory_bytes: Option<u64>,
-    pub max_rows_produced: Option<u64>,
-    pub cancel: Option<Bound<'py, PyAny>>,
-    pub at: Option<Bound<'py, PyAny>>,
-    /// DESCRIBE options over the dataset's setting: a mode, or a dict of options.
-    pub describe: Option<Bound<'py, PyAny>>,
-    /// How the query's aggregates treat errors: `"jena"`, `"sparkles"` or `"spec"`
-    /// (`None`: the dataset's setting).
-    pub aggregate_errors: Option<String>,
-    /// Bypass the query result cache when `True`.
-    pub no_cache: bool,
-}
-
-/// The DESCRIBE options of a query: `base` (the dataset's setting) with the `describe`
-/// argument over it, which is a mode (`"cbd"`, `"scbd"`, `"outgoing"` or `"query:NAME"`) or a dict of
-/// `mode`, `labels`, `reifiers`, `max_triples` and `max_depth` (`None` or `0`: no limit).
-pub fn describe_options(
-    base: DescribeOptions,
-    ob: Option<&Bound<'_, PyAny>>,
-) -> PyResult<DescribeOptions> {
-    let Some(ob) = ob.filter(|o| !o.is_none()) else {
-        return Ok(base);
-    };
-    let py = ob.py();
-    let mut o = base;
-    if let Ok(s) = ob.cast::<PyString>() {
-        o.mode = DescribeMode::parse(s.to_str()?).py(py)?;
-        return Ok(o);
-    }
-    let Ok(d) = ob.cast::<PyDict>() else {
-        return Err(PyTypeError::new_err(
-            "describe must be a mode (str) or a dict of DESCRIBE options",
-        ));
-    };
-    for (k, v) in d.iter() {
-        let k: String = k
-            .extract()
-            .map_err(|_| PyTypeError::new_err("DESCRIBE option names are str"))?;
-        let key = match k.as_str() {
-            "max_triples" => "maxTriples",
-            "max_depth" => "maxDepth",
-            other => other,
-        };
-        let value = if v.is_none() {
-            "none".to_string()
-        } else if let Ok(b) = v.cast::<pyo3::types::PyBool>() {
-            b.is_true().to_string()
-        } else if let Ok(n) = v.extract::<u64>() {
-            n.to_string()
-        } else if let Ok(s) = v.cast::<PyString>() {
-            s.to_str()?.to_string()
-        } else {
-            return Err(PyTypeError::new_err(format!(
-                "DESCRIBE option {k}: expected a str, bool, int or None"
-            )));
-        };
-        o.set(key, &value).py(py)?;
-    }
-    Ok(o)
-}
-
-/// The engine's options for a query's arguments, and the state it reads (`None`: the
-/// last commit). The options always carry a cancellation flag.
-pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>)> {
-    build_options(args, true)
-}
-
-pub(crate) fn build_options(
-    args: &QueryArgs<'_>,
-    require_flag: bool,
-) -> PyResult<(QueryOptions, Option<At>)> {
-    let deadline = interrupt::parse_deadline(args.timeout)?;
-    if args.max_rows == Some(0)
-        || args.max_rows_produced == Some(0)
-        || args.max_memory_bytes == Some(0)
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "query resource limits must be positive",
-        ));
-    }
-    let mut opts = QueryOptions {
-        deadline,
-        base_iri: args.base_iri.clone(),
-        prefixes: args
-            .prefixes
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        cancel: (require_flag || args.cancel.is_some())
-            .then(|| interrupt::flag(args.cancel.as_ref()))
-            .transpose()?,
-        cancellation: interrupt::additional(args.cancel.as_ref())?,
-        no_cache: args.no_cache,
-        ..Default::default()
-    };
-    sparkles::Budgets {
-        timeout: None,
-        max_rows: args.max_rows,
-        max_memory_bytes: args.max_memory_bytes,
-        max_rows_produced: args.max_rows_produced,
-        max_spill_bytes: None,
-    }
-    .apply(&mut opts);
-    if let Some(b) = &args.bindings {
-        let items = b.call_method0("items")?;
-        for item in items.try_iter()? {
-            let item = item?;
-            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
-            let name = if let Ok(var) = k.cast::<PyVariable>() {
-                var.get().name.clone()
-            } else if let Ok(s) = k.cast::<PyString>() {
-                s.to_str()?.trim_start_matches(['?', '$']).to_string()
-            } else {
-                return Err(PyTypeError::new_err("binding names are str or Variable"));
-            };
-            // a list or tuple of terms binds the variable to each of them, as one
-            // VALUES block joined at the top of the WHERE clause
-            if v.is_instance_of::<pyo3::types::PyList>()
-                || v.is_instance_of::<pyo3::types::PyTuple>()
-            {
-                let terms = v
-                    .try_iter()?
-                    .map(|t| term_from_py(&t?))
-                    .collect::<PyResult<Vec<_>>>()?;
-                opts.list_bindings.push((name, terms));
-            } else {
-                opts.initial_bindings.push((name, term_from_py(&v)?));
-            }
-        }
-    }
-    let iris = |ob: &Option<Bound<'_, PyAny>>| -> PyResult<Vec<String>> {
-        match ob {
-            None => Ok(Vec::new()),
-            Some(ob) => ob
-                .try_iter()?
-                .map(|g| Ok(iri_from_py(&g?)?.into_string()))
-                .collect(),
-        }
-    };
-    opts.default_graph_uris = iris(&args.default_graph)?;
-    opts.named_graph_uris = iris(&args.named_graphs)?;
-    opts.aggregate_errors = match &args.aggregate_errors {
-        Some(m) => Some(m.parse().map_err(|e: sparkles::Error| {
-            pyo3::exceptions::PyValueError::new_err(e.to_string())
-        })?),
-        None => None,
-    };
-    let at = args.at.as_ref().map(at_from_py).transpose()?;
-    Ok((opts, at))
-}
-
-impl QueryArgs<'_> {
-    pub fn overrides(&self) -> PyResult<crate::inference::Overrides> {
-        self.inference
-            .as_ref()
-            .map(|o| admin::from_py(o, "inference options"))
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
-}
-
-pub fn apply_defaults(
-    py: Python<'_>,
-    ds: &sparkles::Dataset,
-    opts: &mut QueryOptions,
-    args: &QueryArgs<'_>,
-) -> PyResult<crate::inference::Effective> {
-    let defaults = ds.query_options();
-    apply_base(opts, &defaults, args)?;
-    ds.select_describe_handler(opts);
-    opts.views = defaults.views;
-    args.overrides()?
-        .apply(ds, args.include_inferred, opts)
-        .py(py)
-}
-
-/// The options of the `describe` argument of one query, and its callable when it has one:
-/// a callable alone, or the `handler` of a dict of options. A handler takes the place of
-/// a mode, so a dict may not name both.
-fn describe_request<'py>(
-    base: DescribeOptions,
-    ob: Option<&Bound<'py, PyAny>>,
-) -> PyResult<(DescribeOptions, Option<Bound<'py, PyAny>>)> {
-    let Some(ob) = ob.filter(|o| !o.is_none()) else {
-        return Ok((base, None));
-    };
-    if let Ok(d) = ob.cast::<PyDict>() {
-        let Some(handler) = d.get_item("handler")? else {
-            return Ok((describe_options(base, Some(ob))?, None));
-        };
-        if !handler.is_callable() {
-            return Err(PyTypeError::new_err(
-                "DESCRIBE option handler: expected a callable",
-            ));
-        }
-        if d.contains("mode")? {
-            return Err(invalid(
-                ob.py(),
-                "DESCRIBE options take a mode or a handler, not both",
-            ));
-        }
-        let rest = d.copy()?;
-        rest.del_item("handler")?;
-        return Ok((describe_options(base, Some(rest.as_any()))?, Some(handler)));
-    }
-    if ob.is_callable() {
-        return Ok((base, Some(ob.clone())));
-    }
-    Ok((describe_options(base, Some(ob))?, None))
-}
-
-/// A transaction inherits the sampled defaults but has no committed view source.
-pub fn apply_base(
-    opts: &mut QueryOptions,
-    defaults: &QueryOptions,
-    args: &QueryArgs<'_>,
-) -> PyResult<()> {
-    opts.default_graph_extra
-        .clone_from(&defaults.default_graph_extra);
-    opts.rdfs = defaults.rdfs.clone();
-    if opts.pool.is_none() && opts.grant.is_none() {
-        opts.pool = defaults.pool.clone();
-    }
-    opts.algo_projections = defaults.algo_projections.clone();
-    let (describe, callable) = describe_request(defaults.describe.clone(), args.describe.as_ref())?;
-    opts.describe = describe;
-    opts.describe_handler = None;
-    if let Some(callable) = callable {
-        let handler =
-            crate::describe::handler(&callable, opts.prefixes.clone()).py(callable.py())?;
-        opts.describe.mode = handler.mode();
-        opts.describe_handler = Some(Arc::new(handler));
-    }
-    if opts.aggregate_errors.is_none() {
-        opts.aggregate_errors = defaults.aggregate_errors;
-    }
-    opts.defaults_applied = true;
-    Ok(())
-}
-
-/// A point in a dataset's history: a commit number, or `head`, `commit:N`,
-/// `time:<RFC 3339>` or `snapshot:<name>`.
-pub fn at_from_py(ob: &Bound<'_, PyAny>) -> PyResult<At> {
-    if let Ok(n) = ob.extract::<u64>() {
-        return Ok(At::Commit(n));
-    }
-    let s: String = ob
-        .extract()
-        .map_err(|_| PyTypeError::new_err("at must be an int or a str"))?;
-    s.parse::<At>().py(ob.py())
-}
-
-/// A query's result as Python objects, after checking its form against `want`.
-pub fn result_to_py<'py>(
-    py: Python<'py>,
-    r: QueryResult,
-    want: Option<&[QueryKind]>,
-) -> PyResult<Bound<'py, PyAny>> {
-    if let Some(want) = want
-        && !want.contains(&r.kind)
-    {
-        let name = |k: &QueryKind| format!("{k:?}").to_uppercase();
-        let names: Vec<String> = want.iter().map(name).collect();
-        return Err(invalid(
-            py,
-            format!(
-                "not a {} query (it is a {} query)",
-                names.join(" or "),
-                name(&r.kind)
-            ),
-        ));
-    }
-    Ok(match r.kind {
-        QueryKind::Select => PyQuerySolutions::new(r).into_pyobject(py)?.into_any(),
-        QueryKind::Ask => pyo3::types::PyBool::new(py, r.boolean)
-            .to_owned()
-            .into_any(),
-        QueryKind::Construct | QueryKind::Describe => {
-            PyQueryTriples::new(r).into_pyobject(py)?.into_any()
-        }
-    })
-}
+pub(crate) use crate::query_options::build_options;
+pub use crate::query_options::{
+    QueryArgs, apply_base, apply_defaults, at_from_py, describe_options, query_args, query_options,
+    result_to_py,
+};
+use crate::writer_slots::{StreamWrite, writer_slot};
+pub(crate) use crate::writer_slots::{check_family_transactions, check_transaction};
 
 /// A quad that `Dataset.extend` writes: a `Quad` or `Triple` object read where it is, or
 /// a quad converted from another object.
@@ -599,46 +307,6 @@ fn query_at(
     match at {
         None => ds.query_with(query, opts),
         Some(_) => sparkles::sparql::query(query_snapshot(ds, at, opts)?, query, opts),
-    }
-}
-
-/// The arguments of a query method.
-#[allow(clippy::too_many_arguments)]
-pub fn query_args<'py>(
-    base_iri: Option<String>,
-    prefixes: Option<BTreeMap<String, String>>,
-    bindings: Option<Bound<'py, PyAny>>,
-    default_graph: Option<Bound<'py, PyAny>>,
-    named_graphs: Option<Bound<'py, PyAny>>,
-    include_inferred: Option<bool>,
-    inference: Option<Bound<'py, PyAny>>,
-    timeout: Option<f64>,
-    max_rows: Option<usize>,
-    max_memory_bytes: Option<u64>,
-    max_rows_produced: Option<u64>,
-    cancel: Option<Bound<'py, PyAny>>,
-    at: Option<Bound<'py, PyAny>>,
-    describe: Option<Bound<'py, PyAny>>,
-    aggregate_errors: Option<String>,
-    no_cache: bool,
-) -> QueryArgs<'py> {
-    QueryArgs {
-        base_iri,
-        prefixes,
-        bindings,
-        default_graph,
-        named_graphs,
-        include_inferred,
-        inference,
-        timeout,
-        max_rows,
-        max_memory_bytes,
-        max_rows_produced,
-        cancel,
-        at,
-        describe,
-        aggregate_errors,
-        no_cache,
     }
 }
 
@@ -2169,137 +1837,4 @@ impl PyDataset {
         let path = ds.store().root().map(|p| p.display().to_string());
         crate::catalog::owned(py, ds, path, self.group.clone())
     }
-}
-
-/// Dataset aliases share the transaction owner slot while any alias or transaction
-/// lives, so an alias cannot wait for a writer lock held by its own Python thread.
-/// Keying by `(state_ptr, dataset_id, owner_dataset_id)` prevents an uncollected
-/// closed handle at a reused heap address from shadowing a new dataset's family id,
-/// and lets family-wide guards detect open transactions on any live or retained
-/// deleted branch without taking store or branch-table locks.
-type SlotKey = (usize, u128, u128);
-type Slots =
-    std::collections::HashMap<SlotKey, std::sync::Weak<Mutex<Option<std::thread::ThreadId>>>>;
-
-fn slot_key(ds: &sparkles::Dataset) -> SlotKey {
-    (
-        ds.state() as *const _ as usize,
-        ds.store().dataset_id().as_u128(),
-        ds.store().owner_dataset_id().as_u128(),
-    )
-}
-
-fn writer_slots() -> std::sync::MutexGuard<'static, Slots> {
-    static SLOTS: std::sync::OnceLock<Mutex<Slots>> = std::sync::OnceLock::new();
-    SLOTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-fn writer_slot(ds: &sparkles::Dataset) -> WriterSlot {
-    let mut slots = writer_slots();
-    slots.retain(|_, v| v.strong_count() > 0);
-    let key = slot_key(ds);
-    if let Some(slot) = slots.get(&key).and_then(std::sync::Weak::upgrade) {
-        return slot;
-    }
-    let slot = Arc::new(Mutex::new(None));
-    slots.insert(key, Arc::downgrade(&slot));
-    slot
-}
-
-/// The threads with a load or replacement from a file object in flight on each dataset,
-/// by `(slot_key, thread_id)`, with how many each has. Kept apart from the transaction
-/// owner, which another thread can hold while a stream write waits for it.
-type StreamCallers = std::collections::HashMap<(SlotKey, std::thread::ThreadId), usize>;
-
-fn stream_callers() -> std::sync::MutexGuard<'static, StreamCallers> {
-    static CALLERS: std::sync::OnceLock<Mutex<StreamCallers>> = std::sync::OnceLock::new();
-    CALLERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-/// The calling thread registered as a stream caller of the dataset while a load or
-/// replacement from a file object runs on its own thread. Its signal handlers run on this
-/// thread while the write may hold the writer lock and wait for them, so a write that a
-/// handler makes to the same dataset is refused by [`check_transaction`] instead of
-/// waiting for that lock. The registration ends when this is dropped, on every path,
-/// including an error or a panic.
-struct StreamWrite {
-    key: (SlotKey, std::thread::ThreadId),
-}
-
-impl StreamWrite {
-    fn begin(ds: &sparkles::Dataset) -> StreamWrite {
-        let key = (slot_key(ds), std::thread::current().id());
-        *stream_callers().entry(key).or_insert(0) += 1;
-        StreamWrite { key }
-    }
-}
-
-impl Drop for StreamWrite {
-    fn drop(&mut self) {
-        let mut callers = stream_callers();
-        if let Some(n) = callers.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                callers.remove(&self.key);
-            }
-        }
-    }
-}
-
-/// Reject waiting for a store lock owned by this Python thread's transaction.
-/// Checking the shared state also covers aliases obtained through a catalog.
-pub(crate) fn check_transaction(py: Python<'_>, ds: &sparkles::Dataset) -> PyResult<()> {
-    let me = std::thread::current().id();
-    let streaming = stream_callers().contains_key(&(slot_key(ds), me));
-    if streaming || *writer_slot(ds).lock().unwrap() == Some(me) {
-        return Err(new_err(
-            py,
-            "ConflictError",
-            "this thread has an open transaction on the dataset, or a load or replacement from a file object: finish it before this operation",
-        ));
-    }
-    Ok(())
-}
-
-/// Reject waiting for any writer lock in `ds`'s dataset family owned by this Python
-/// thread (including `main`, live branches, aliases, and retained deleted branches)
-/// without acquiring any store or branch-table lock.
-pub(crate) fn check_family_transactions(py: Python<'_>, ds: &sparkles::Dataset) -> PyResult<()> {
-    let me = std::thread::current().id();
-    let owner = ds.store().owner_dataset_id().as_u128();
-    let streaming = stream_callers()
-        .keys()
-        .any(|((_, _, family), tid)| *family == owner && *tid == me);
-    if streaming {
-        return Err(new_err(
-            py,
-            "ConflictError",
-            "this thread has an open transaction on the dataset family, or a load or replacement from a file object: finish it before this operation",
-        ));
-    }
-    let family_slots: Vec<WriterSlot> = {
-        let mut slots = writer_slots();
-        slots.retain(|_, v| v.strong_count() > 0);
-        slots
-            .iter()
-            .filter(|((_, _, family), _)| *family == owner)
-            .filter_map(|(_, weak)| weak.upgrade())
-            .collect()
-    };
-    for slot in family_slots {
-        if *slot.lock().unwrap_or_else(|e| e.into_inner()) == Some(me) {
-            return Err(new_err(
-                py,
-                "ConflictError",
-                "this thread has an open transaction on the dataset family, or a load or replacement from a file object: finish it before this operation",
-            ));
-        }
-    }
-    Ok(())
 }

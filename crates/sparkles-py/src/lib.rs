@@ -37,6 +37,7 @@ mod prepared;
 mod projection_export;
 mod queries;
 mod query_cursor;
+mod query_options;
 mod querybuilder;
 mod rdflib_nodes;
 mod reasoning;
@@ -48,6 +49,7 @@ mod utilities;
 mod validate;
 mod validation;
 mod views;
+mod writer_slots;
 
 use pyo3::prelude::*;
 use pyo3::types::PyFrozenSet;
