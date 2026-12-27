@@ -74,14 +74,17 @@ fn statement_body(
     dot: Option<crate::tree::TokenId>,
 ) -> (DocId, bool) {
     let entries = nodes_of(tx, n, NodeKind::PropertyListEntry);
-    let subject = tx.children(n).first().copied();
+    let subject = tx.tree.children(n).first().copied();
     let dot_doc = |tx: &mut Tx<'_, '_>| match dot {
         Some(t) => tx.tok(t),
         None => tx.text("."),
     };
+    if tx.minified() {
+        return statement_body_minified(tx, n, subject, &entries, dot);
+    }
     let single = match entries.as_slice() {
         [] => true,
-        [e] => nodes_of(tx, *e, NodeKind::Object).len() == 1,
+        [e] => count_nodes_of(tx, *e, NodeKind::Object) == 1,
         _ => false,
     };
     if single && !tx.inner_comments(n) {
@@ -168,6 +171,99 @@ fn statement_body(
             .is_some_and(|(w, newline)| !newline && indent + w <= usize::from(tx.opts.line_width));
     let doc = tx.concat(std::iter::once(doc).chain(trailing));
     (doc, !one_line)
+}
+
+/// Compact single-line-per-statement printing (`OutputStyle::Minified`): no indentation,
+/// `;` without surrounding spaces between entries, `,` without spaces between objects,
+/// ` .` at the end (breaking onto a newline only when internal comments require it).
+fn statement_body_minified(
+    tx: &mut Tx<'_, '_>,
+    n: NodeId,
+    subject: Option<Element>,
+    entries: &[NodeId],
+    dot: Option<TokenId>,
+) -> (DocId, bool) {
+    let dot_doc = |tx: &mut Tx<'_, '_>| match dot {
+        Some(t) => tx.tok(t),
+        None => tx.text("."),
+    };
+    let subject = match subject {
+        Some(s) => element(tx, s),
+        None => tx.nil(),
+    };
+    if entries.is_empty() {
+        let dot = dot_doc(tx);
+        if tx.comments.dangling(n).is_empty() {
+            let sp = tx.space();
+            return (tx.concat([subject, sp, dot]), false);
+        }
+        return (block(tx, n, subject, None, dot), true);
+    }
+    let order = entry_order(tx, entries, true, has_trailing(tx, n));
+    let last = order.last().map(|p| p.node);
+    let has_dangling = tx
+        .comments
+        .dangling(n)
+        .iter()
+        .any(|&c| !tx.comments.copied(c));
+    let trailing_conflict = last.is_some_and(|e| has_trailing(tx, e)) && has_trailing(tx, n);
+    let mut parts = Vec::with_capacity(order.len() * 2 + 4);
+    parts.push(subject);
+    let mut trailing_after_dot = Vec::new();
+    let mut prev_trailed = false;
+    for (i, p) in order.iter().enumerate() {
+        let is_last = i + 1 == order.len();
+        let opening = run_opening(tx, p);
+        let leading = opening.is_some() || tx.has_leading(p.node);
+        if leading || prev_trailed {
+            parts.push(tx.hard_line());
+        } else if i == 0 {
+            parts.push(tx.space());
+        }
+        if let Some(o) = opening {
+            parts.push(o);
+        }
+        let semi = match is_last && !has_dangling && !trailing_conflict {
+            true => Semi::Never,
+            false => Semi::Always,
+        };
+        if is_last && !has_dangling && !trailing_conflict {
+            let body = entry_body(tx, p.node, Semi::Never);
+            parts.push(wrap_leading(tx, p.node, body));
+            let tr: Vec<DocId> = tx
+                .comments
+                .trailing(p.node)
+                .iter()
+                .filter(|&&c| !tx.comments.copied(c))
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|c| {
+                    let cx = &mut tx.cx;
+                    trivia::trailing_comment(&mut cx.arena, cx.comments, c)
+                })
+                .collect();
+            trailing_after_dot = tr;
+        } else {
+            parts.push(entry(tx, p.node, semi));
+            prev_trailed = has_trailing(tx, p.node);
+        }
+    }
+    if has_dangling {
+        if let Some(d) = tx.dangling(n, true) {
+            parts.push(d);
+        }
+        parts.push(tx.hard_line());
+        parts.push(dot_doc(tx));
+    } else if trailing_conflict {
+        parts.push(tx.hard_line());
+        parts.push(dot_doc(tx));
+    } else {
+        parts.push(tx.space());
+        parts.push(dot_doc(tx));
+        parts.extend(trailing_after_dot);
+    }
+    (tx.concat(parts), false)
 }
 
 /// The entries of a subject block or a `[ … ]` or `{| … |}` block in printing order,
@@ -340,14 +436,15 @@ pub fn entry(tx: &mut Tx<'_, '_>, n: NodeId, semi: Semi) -> DocId {
 fn entry_body(tx: &mut Tx<'_, '_>, n: NodeId, semi: Semi) -> DocId {
     let source_semi = tx.child_token(n, TokenKind::Semicolon);
     let mut parts = Vec::new();
+    let minified = tx.minified();
     if tx.comments.ignored(n) {
         parts.push(tx.verbatim(n));
         if source_semi.is_none() && semi == Semi::Always {
-            parts.push(tx.text(" ;"));
+            parts.push(tx.text(if minified { ";" } else { " ;" }));
         }
     } else {
-        let verb = match tx.children(n).first() {
-            Some(&Element::Token(t)) => tx.verb(t),
+        let verb = match tx.tree.children(n).first().copied() {
+            Some(Element::Token(t)) => tx.verb(t),
             _ => tx.nil(),
         };
         parts.push(verb);
@@ -356,12 +453,17 @@ fn entry_body(tx: &mut Tx<'_, '_>, n: NodeId, semi: Semi) -> DocId {
             parts.push(object_list(tx, &objects));
         }
         if semi != Semi::Never {
-            let sp = tx.space();
             let s = match source_semi {
                 Some(t) => tx.tok(t),
                 None => tx.text(";"),
             };
-            let s = tx.concat([sp, s]);
+            let s = match minified {
+                true => s,
+                false => {
+                    let sp = tx.space();
+                    tx.concat([sp, s])
+                }
+            };
             parts.push(match semi {
                 Semi::IfBreak => {
                     let nil = tx.nil();
@@ -401,6 +503,21 @@ fn object_list(tx: &mut Tx<'_, '_>, objects: &[NodeId]) -> DocId {
             Some(o) => tx.concat([o, doc]),
             None => doc,
         });
+    }
+    if tx.minified() {
+        let mut parts = Vec::with_capacity(order.len() * 2);
+        let mut prev_trailed = false;
+        for (i, (p, d)) in order.iter().zip(docs).enumerate() {
+            let has_lead = p.run_head.is_some_and(|h| h != p.node) || tx.has_leading(p.node);
+            if has_lead || prev_trailed {
+                parts.push(tx.hard_line());
+            } else if i == 0 {
+                parts.push(tx.space());
+            }
+            parts.push(d);
+            prev_trailed = has_trailing(tx, p.node);
+        }
+        return tx.concat(parts);
     }
     if !leading && (docs.len() == 1 || hug) {
         let mut parts = Vec::new();
@@ -476,9 +593,17 @@ fn moved_object(tx: &mut Tx<'_, '_>, n: NodeId, comma: bool) -> DocId {
 /// `Object`: the term, its reifiers and annotation blocks one space apart, then the `,`
 /// when another object follows.
 pub fn object(tx: &mut Tx<'_, '_>, n: NodeId) -> DocId {
-    let mut parts = Vec::new();
+    let len = tx.tree.children(n).len();
+    if len == 1 {
+        let e = tx.tree.children(n)[0];
+        if !matches!(e, Element::Token(t) if tx.tree.token_kind(t) == TokenKind::Comma) {
+            return element(tx, e);
+        }
+    }
+    let mut parts = Vec::with_capacity(len);
     let mut comma = None;
-    for e in tx.children(n) {
+    for i in 0..len {
+        let e = tx.tree.children(n)[i];
         match e {
             Element::Token(t) if tx.tree.token_kind(t) == TokenKind::Comma => {
                 comma = Some(tx.tok(t));
@@ -500,6 +625,42 @@ pub fn property_block(tx: &mut Tx<'_, '_>, n: NodeId, open: TokenKind, close: To
     let entries = nodes_of(tx, n, NodeKind::PropertyListEntry);
     let open = bracket(tx, n, open);
     let close = bracket(tx, n, close);
+    if tx.minified() {
+        let dangling = tx.dangling(n, !entries.is_empty());
+        if entries.is_empty() {
+            return block(tx, n, open, None, close);
+        }
+        let reorder = tx.tree.kind(n) == NodeKind::BNodePropertyList;
+        let order = entry_order(tx, &entries, reorder, false);
+        let mut parts = Vec::with_capacity(order.len() * 2 + 3);
+        parts.push(open);
+        let mut prev_trailed = false;
+        for (i, p) in order.iter().enumerate() {
+            let is_last = i + 1 == order.len();
+            let opening = run_opening(tx, p);
+            let leading = opening.is_some() || tx.has_leading(p.node);
+            if leading || prev_trailed {
+                parts.push(tx.hard_line());
+            }
+            if let Some(o) = opening {
+                parts.push(o);
+            }
+            let semi = match is_last && dangling.is_none() {
+                true => Semi::Never,
+                false => Semi::Always,
+            };
+            parts.push(entry(tx, p.node, semi));
+            prev_trailed = has_trailing(tx, p.node);
+        }
+        if let Some(d) = dangling {
+            parts.push(d);
+            parts.push(tx.hard_line());
+        } else if prev_trailed {
+            parts.push(tx.hard_line());
+        }
+        parts.push(close);
+        return tx.concat(parts);
+    }
     // the conventional layout drops the last entry's `;`
     let last = match tx.opts.turtle_layout {
         TurtleLayout::Diff => Semi::Always,
@@ -533,10 +694,11 @@ pub fn collection(tx: &mut Tx<'_, '_>, n: NodeId) -> DocId {
         .collect();
     let open = bracket(tx, n, TokenKind::LParen);
     let close = bracket(tx, n, TokenKind::RParen);
+    let pad = !tx.minified();
     match items.is_empty() {
         // `(` `)` with a comment between
         true => block(tx, n, open, None, close),
-        false => tx.delimited(n, open, &items, close, true),
+        false => tx.delimited(n, open, &items, close, pad),
     }
 }
 
@@ -553,6 +715,14 @@ fn nodes_of(tx: &Tx<'_, '_>, n: NodeId, kind: NodeKind) -> Vec<NodeId> {
         .child_nodes(n)
         .filter(|&c| tx.tree.kind(c) == kind)
         .collect()
+}
+
+/// Count `n`'s child nodes of `kind` without allocating.
+fn count_nodes_of(tx: &Tx<'_, '_>, n: NodeId, kind: NodeKind) -> usize {
+    tx.tree
+        .child_nodes(n)
+        .filter(|&c| tx.tree.kind(c) == kind)
+        .count()
 }
 
 /// `n`'s bracket token of `kind` (the parser always has it).

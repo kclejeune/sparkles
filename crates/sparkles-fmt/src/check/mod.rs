@@ -71,6 +71,16 @@ pub trait LangImpl {
 
 /// Format `text` with `lang`, checking the result.
 pub fn run<L: LangImpl>(lang: &L, text: &str, opts: &Options) -> Result<Formatted, FormatError> {
+    run_with_tokens(lang, text, opts).map(|(f, _)| f)
+}
+
+/// Like [`run`], also returning the formatted output's token stream (already lexed during
+/// the safety checks; `None` when `# sparkles-fmt: ignore-file` skipped lexing the output).
+pub(crate) fn run_with_tokens<L: LangImpl>(
+    lang: &L,
+    text: &str,
+    opts: &Options,
+) -> Result<(Formatted, Option<Vec<Token>>), FormatError> {
     // a cursor inside a character means the start of that character
     let snapped = opts
         .cursor
@@ -83,13 +93,16 @@ pub fn run<L: LangImpl>(lang: &L, text: &str, opts: &Options) -> Result<Formatte
     let tokens = lex(text, mode);
     // kept byte for byte, without even a reference parse
     if crate::pragma::ignore_file(text, &tokens) {
-        return Ok(Formatted {
-            text: text.to_string(),
-            changed: false,
-            cursor: opts.cursor.map(|c| c.min(text.len())),
-            language: lang.language(),
-            warnings: Vec::new(),
-        });
+        return Ok((
+            Formatted {
+                text: text.to_string(),
+                changed: false,
+                cursor: opts.cursor.map(|c| c.min(text.len())),
+                language: lang.language(),
+                warnings: Vec::new(),
+            },
+            None,
+        ));
     }
     let r = lang.reference(text, &tokens)?;
     let mut warnings = lang.warnings(&r);
@@ -99,38 +112,44 @@ pub fn run<L: LangImpl>(lang: &L, text: &str, opts: &Options) -> Result<Formatte
     let (tree, printed, moved) = format_once(lang, text, tokens, &r, opts)?;
     warnings.extend(moved);
     let changed = printed.text != text;
-    if changed {
+    let out_tokens = if changed {
         deadline(opts.deadline)?;
         lang.equivalent_by(&r, &printed.text, opts.deadline)?;
-        comments::same(text, &printed.text, mode)?;
+        let out_tokens = lex(&printed.text, mode);
+        comments::same_tokens(text, &tree.tokens, &printed.text, &out_tokens)?;
         deadline(opts.deadline)?;
         // the output formats to itself
         let again =
-            format_once(lang, &printed.text, lex(&printed.text, mode), &r, opts).map_err(|e| {
-                match e {
-                    FormatError::Timeout => FormatError::Timeout,
-                    _ => FormatError::Unsafe {
-                        check: Check::Idempotence,
-                    },
-                }
+            format_once(lang, &printed.text, out_tokens, &r, opts).map_err(|e| match e {
+                FormatError::Timeout => FormatError::Timeout,
+                _ => FormatError::Unsafe {
+                    check: Check::Idempotence,
+                },
             })?;
         if again.1.text != printed.text {
             return Err(FormatError::Unsafe {
                 check: Check::Idempotence,
             });
         }
-    }
+        Some(again.0.tokens)
+    } else {
+        None
+    };
     let cursor = opts.cursor.map(|c| match changed {
         false => c.min(text.len()),
         true => crate::cursor::map(&tree, &printed, c),
     });
-    Ok(Formatted {
-        text: printed.text,
-        changed,
-        cursor,
-        language: lang.language(),
-        warnings,
-    })
+    let final_tokens = out_tokens.or(Some(tree.tokens));
+    Ok((
+        Formatted {
+            text: printed.text,
+            changed,
+            cursor,
+            language: lang.language(),
+            warnings,
+        },
+        final_tokens,
+    ))
 }
 
 /// Lossless parse, comments, printing: the tree, the output and the `comment-moved`

@@ -104,18 +104,19 @@ struct Labels<'t> {
 
 impl<'t> Parser<'t> {
     pub fn new(src: &'t str, tokens: &'t [Token]) -> Parser<'t> {
-        let sig = tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.kind.is_trivia())
-            .map(|(i, _)| i as u32)
-            .collect();
+        let mut sig = Vec::with_capacity(tokens.len() / 2 + 1);
+        for (i, t) in tokens.iter().enumerate() {
+            if !t.kind.is_trivia() {
+                sig.push(i as u32);
+            }
+        }
+        let events = Vec::with_capacity(sig.len().saturating_mul(3));
         Parser {
             src,
             tokens,
             sig,
             pos: 0,
-            events: Vec::new(),
+            events,
             error: None,
             ground: Ground::default(),
             labels: Labels::default(),
@@ -431,14 +432,16 @@ impl Completed {
 
 /// Turn the events into a tree: re-kind the tokens, link the nodes, compute the ranges.
 pub fn build<'s>(src: &'s str, mut tokens: Vec<Token>, mut events: Vec<Event>) -> Tree<'s> {
-    let sig: Vec<u32> = tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !t.kind.is_trivia())
-        .map(|(i, _)| i as u32)
-        .collect();
-    let mut nodes: Vec<NodeData> = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
+    let mut sig = Vec::with_capacity(tokens.len() / 2 + 1);
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.kind.is_trivia() {
+            sig.push(i as u32);
+        }
+    }
+    let mut nodes: Vec<NodeData> = Vec::with_capacity(sig.len());
+    let mut children_pool: Vec<Element> = Vec::with_capacity(sig.len().saturating_mul(2));
+    let mut child_scratch: Vec<Element> = Vec::new();
+    let mut stack: Vec<(NodeId, usize)> = Vec::new();
     let mut next = 0usize;
     let mut kinds = Vec::new();
     for i in 0..events.len() {
@@ -467,31 +470,29 @@ pub fn build<'s>(src: &'s str, mut tokens: Vec<Token>, mut events: Vec<Event>) -
                 }
                 for &kind in kinds.iter().rev() {
                     let id = NodeId(nodes.len() as u32);
-                    let parent = stack.last().copied();
+                    let parent = stack.last().map(|&(n, _)| n);
                     nodes.push(NodeData {
                         kind,
                         parent,
-                        children: Vec::new(),
+                        children: 0..0,
                         range: 0..0,
                     });
-                    if let Some(p) = parent {
-                        nodes[p.0 as usize].children.push(Element::Node(id));
-                    }
-                    stack.push(id);
+                    stack.push((id, child_scratch.len()));
                 }
             }
             Event::Token { kind } => {
                 let t = sig[next];
                 next += 1;
                 tokens[t as usize].kind = kind;
-                if let Some(&n) = stack.last() {
-                    nodes[n.0 as usize]
-                        .children
-                        .push(Element::Token(TokenId(t)));
+                if !stack.is_empty() {
+                    child_scratch.push(Element::Token(TokenId(t)));
                 }
             }
             Event::Finish => {
-                let n = stack.pop().expect("a Finish closes a Start");
+                let (n, scratch_start) = stack.pop().expect("a Finish closes a Start");
+                let pool_start = children_pool.len() as u32;
+                children_pool.extend(child_scratch.drain(scratch_start..));
+                let pool_end = children_pool.len() as u32;
                 let range = {
                     let child_range = |e: &Element| match *e {
                         Element::Node(c) => nodes[c.0 as usize].range.clone(),
@@ -500,7 +501,7 @@ pub fn build<'s>(src: &'s str, mut tokens: Vec<Token>, mut events: Vec<Event>) -
                             t.start..t.start + t.len
                         }
                     };
-                    let children = &nodes[n.0 as usize].children;
+                    let children = &children_pool[pool_start as usize..pool_end as usize];
                     match (children.first(), children.last()) {
                         (Some(a), Some(b)) => child_range(a).start..child_range(b).end,
                         _ => {
@@ -511,7 +512,11 @@ pub fn build<'s>(src: &'s str, mut tokens: Vec<Token>, mut events: Vec<Event>) -
                         }
                     }
                 };
+                nodes[n.0 as usize].children = pool_start..pool_end;
                 nodes[n.0 as usize].range = range;
+                if !stack.is_empty() {
+                    child_scratch.push(Element::Node(n));
+                }
             }
             Event::Tombstone => {}
         }
@@ -521,7 +526,12 @@ pub fn build<'s>(src: &'s str, mut tokens: Vec<Token>, mut events: Vec<Event>) -
         let bom = if src.starts_with('\u{feff}') { 3 } else { 0 };
         root.range = bom..src.len() as u32;
     }
-    Tree { src, tokens, nodes }
+    Tree {
+        src,
+        tokens,
+        nodes,
+        children_pool,
+    }
 }
 
 #[cfg(test)]

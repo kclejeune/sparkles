@@ -165,7 +165,7 @@ fn run(
         return Err(FormatError::unsupported_language(lang));
     }
     let mut reader = ChunkReader::new(r);
-    let mut w = std::io::BufWriter::with_capacity(64 << 10, w);
+    let mut w = std::io::BufWriter::with_capacity(256 << 10, w);
     // the header is read ahead: `# sparkles-fmt: ignore-file` there keeps the input as
     // it is, without even a reference parse
     let mut pending: VecDeque<RawChunk> = VecDeque::new();

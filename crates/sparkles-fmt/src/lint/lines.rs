@@ -83,9 +83,11 @@ fn flat_tree(src: &str, tokens: Vec<Token>) -> Tree<'_> {
     let mut nodes = vec![NodeData {
         kind: NodeKind::TurtleDoc,
         parent: None,
-        children: Vec::new(),
+        children: 0..0,
         range: bom..src.len() as u32,
     }];
+    let mut children_pool: Vec<Element> = Vec::new();
+    let mut root_children: Vec<Element> = Vec::new();
     let sig: Vec<usize> = (0..tokens.len())
         .filter(|&i| !tokens[i].kind.is_trivia())
         .collect();
@@ -111,23 +113,36 @@ fn flat_tree(src: &str, tokens: Vec<Token>) -> Tree<'_> {
             }
         };
         if len == 0 {
-            nodes[0].children.push(Element::Token(TokenId(i as u32)));
+            root_children.push(Element::Token(TokenId(i as u32)));
             at += 1;
             continue;
         }
         let id = NodeId(nodes.len() as u32);
         let last = sig[at + len];
+        let cstart = children_pool.len() as u32;
+        children_pool.extend(
+            sig[at..=at + len]
+                .iter()
+                .map(|&j| Element::Token(TokenId(j as u32))),
+        );
+        let cend = children_pool.len() as u32;
         nodes.push(NodeData {
             kind: NodeKind::Literal,
             parent: Some(NodeId(0)),
-            children: sig[at..=at + len]
-                .iter()
-                .map(|&j| Element::Token(TokenId(j as u32)))
-                .collect(),
+            children: cstart..cend,
             range: tokens[i].start..tokens[last].start + tokens[last].len,
         });
-        nodes[0].children.push(Element::Node(id));
+        root_children.push(Element::Node(id));
         at += len + 1;
     }
-    Tree { src, tokens, nodes }
+    let rstart = children_pool.len() as u32;
+    children_pool.extend(root_children);
+    let rend = children_pool.len() as u32;
+    nodes[0].children = rstart..rend;
+    Tree {
+        src,
+        tokens,
+        nodes,
+        children_pool,
+    }
 }

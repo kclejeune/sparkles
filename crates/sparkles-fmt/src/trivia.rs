@@ -635,7 +635,9 @@ pub(crate) mod test_tree {
             .filter(|&i| !tokens[i as usize].kind.is_trivia())
             .collect();
         let mut nodes: Vec<NodeData> = Vec::new();
-        let mut stack: Vec<NodeId> = Vec::new();
+        let mut children_pool: Vec<Element> = Vec::new();
+        let mut scratch: Vec<Element> = Vec::new();
+        let mut stack: Vec<(NodeId, usize)> = Vec::new();
         let mut next = 0;
         let spaced = shape.replace('(', " ( ").replace(')', " ) ");
         let mut words = spaced.split_whitespace();
@@ -644,26 +646,30 @@ pub(crate) mod test_tree {
                 "(" => {
                     let k = kind(words.next().expect("a kind"));
                     let id = NodeId(nodes.len() as u32);
-                    let parent = stack.last().copied();
+                    let parent = stack.last().map(|&(n, _)| n);
                     nodes.push(NodeData {
                         kind: k,
                         parent,
-                        children: Vec::new(),
+                        children: 0..0,
                         range: 0..0,
                     });
-                    if let Some(p) = parent {
-                        nodes[p.0 as usize].children.push(Element::Node(id));
-                    }
-                    stack.push(id);
+                    stack.push((id, scratch.len()));
                 }
                 ")" => {
-                    stack.pop();
+                    let (id, start) = stack.pop().expect("a node");
+                    let pstart = children_pool.len() as u32;
+                    children_pool.extend(scratch.drain(start..));
+                    let pend = children_pool.len() as u32;
+                    nodes[id.0 as usize].children = pstart..pend;
+                    if !stack.is_empty() {
+                        scratch.push(Element::Node(id));
+                    }
                 }
                 "_" => {
                     let t = TokenId(sig[next]);
                     next += 1;
-                    let n = *stack.last().expect("a node");
-                    nodes[n.0 as usize].children.push(Element::Token(t));
+                    assert!(!stack.is_empty(), "a node");
+                    scratch.push(Element::Token(t));
                 }
                 other => panic!("shape: {other}"),
             }
@@ -673,7 +679,12 @@ pub(crate) mod test_tree {
             crate::lex::TokenKind::Eof,
             "the shape leaves tokens over"
         );
-        let mut t = Tree { src, tokens, nodes };
+        let mut t = Tree {
+            src,
+            tokens,
+            nodes,
+            children_pool,
+        };
         for i in (0..t.nodes.len()).rev() {
             let n = NodeId(i as u32);
             let range = match (t.first_token(n), t.last_token(n)) {

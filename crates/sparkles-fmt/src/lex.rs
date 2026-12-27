@@ -294,11 +294,47 @@ fn next(rest: &str) -> (TokenKind, usize) {
             n => (LangDir, n),
         },
         b'"' | b'\'' => string(rest).unwrap_or((Unknown, 1)),
-        b'_' if at(1) == b':' => match scan_blank_node_label(&rest[2..]) {
-            0 => (Unknown, 1),
-            n => (BlankNodeLabel, n + 2),
-        },
-        b':' => pname(rest, 0),
+        b'_' if at(1) == b':' => {
+            if b.get(2)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                let mut i = 3;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-')
+                {
+                    i += 1;
+                }
+                if b.get(i).is_none_or(|&c| c < 0x80 && c != b'.') {
+                    return (BlankNodeLabel, i);
+                }
+            }
+            match scan_blank_node_label(&rest[2..]) {
+                0 => (Unknown, 1),
+                n => (BlankNodeLabel, n + 2),
+            }
+        }
+        b':' => pname_fast(rest, 0),
+        b'A'..=b'Z' | b'a'..=b'z' => {
+            let mut i = 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            match b.get(i) {
+                Some(&b':') => pname_fast(rest, i),
+                Some(&c) if c == b'-' || c == b'.' || c >= 0x80 => {
+                    let prefix = scan_pn_prefix(rest);
+                    if rest[prefix..].starts_with(':') {
+                        pname_fast(rest, prefix)
+                    } else {
+                        let n = rest
+                            .char_indices()
+                            .find(|&(_, ch)| !(is_pn_chars_u(ch) || ch.is_ascii_digit()))
+                            .map_or(rest.len(), |(idx, _)| idx);
+                        (Word, n)
+                    }
+                }
+                _ => (Word, i),
+            }
+        }
         _ => {
             let c = rest.chars().next().expect("not empty");
             if !is_pn_chars_base(c) {
@@ -306,7 +342,7 @@ fn next(rest: &str) -> (TokenKind, usize) {
             }
             let prefix = scan_pn_prefix(rest);
             if rest[prefix..].starts_with(':') {
-                return pname(rest, prefix);
+                return pname_fast(rest, prefix);
             }
             // a word: letters, digits and `_`
             let n = rest
@@ -422,32 +458,43 @@ fn langdir(b: &[u8]) -> usize {
 
 /// One of the four string forms, escapes skipped; `None` when unterminated.
 fn string(rest: &str) -> Option<(TokenKind, usize)> {
-    let q = rest.as_bytes()[0];
-    let long = rest.as_bytes().get(..3) == Some(&[q, q, q]);
+    let b = rest.as_bytes();
+    let q = b[0];
+    let long = b.get(..3) == Some(&[q, q, q]);
     let kind = match (q, long) {
         (b'\'', false) => TokenKind::String1,
         (b'"', false) => TokenKind::String2,
         (b'\'', true) => TokenKind::StringLong1,
         _ => TokenKind::StringLong2,
     };
-    let open = if long { 3 } else { 1 };
-    let mut chars = rest[open..].char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
+    let mut i = if long { 3 } else { 1 };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            // Skip the backslash and the full UTF-8 character that follows it.
+            i += 1;
+            if i < b.len() {
+                let first = b[i];
+                i += if first < 0x80 {
+                    1
+                } else {
+                    rest[i..].chars().next().map_or(1, char::len_utf8)
+                };
             }
-            '\n' | '\r' if !long => return None,
-            c if c as u32 == u32::from(q) => {
-                if !long {
-                    return Some((kind, open + i + 1));
-                }
-                if rest.as_bytes().get(open + i..open + i + 3) == Some(&[q, q, q]) {
-                    return Some((kind, open + i + 3));
-                }
-            }
-            _ => {}
+            continue;
         }
+        if !long && (c == b'\n' || c == b'\r') {
+            return None;
+        }
+        if c == q {
+            if !long {
+                return Some((kind, i + 1));
+            }
+            if b.get(i..i + 3) == Some(&[q, q, q]) {
+                return Some((kind, i + 3));
+            }
+        }
+        i += 1;
     }
     // an unterminated `"""` is no long string: the longest match is the empty `""`
     long.then_some((
@@ -457,6 +504,32 @@ fn string(rest: &str) -> Option<(TokenKind, usize)> {
         },
         2,
     ))
+}
+
+/// Fast ASCII path for [`pname`], falling back to [`scan_pn_local`] on `.`, `%`, `\`, or non-ASCII.
+#[inline]
+fn pname_fast(rest: &str, colon: usize) -> (TokenKind, usize) {
+    let b = rest.as_bytes();
+    let start = colon + 1;
+    let Some(&first) = b.get(start) else {
+        return (TokenKind::PnameNs, start);
+    };
+    if first.is_ascii_alphanumeric() || first == b'_' || first == b':' {
+        let mut i = start + 1;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b':')) {
+            i += 1;
+        }
+        if b.get(i)
+            .is_none_or(|&c| c < 0x80 && !matches!(c, b'.' | b'%' | b'\\'))
+        {
+            return (TokenKind::PnameLn, i);
+        }
+        return pname(rest, colon);
+    }
+    if first < 0x80 && !matches!(first, b'%' | b'\\') {
+        return (TokenKind::PnameNs, start);
+    }
+    pname(rest, colon)
 }
 
 /// A prefixed name whose `:` is at byte `colon`: `PNAME_NS`, or `PNAME_LN` when a

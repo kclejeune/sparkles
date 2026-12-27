@@ -183,11 +183,29 @@ impl<'a, 's> Ctx<'a, 's> {
     // ------------------------------------------------------------- documents ------
 
     pub fn text(&mut self, s: &str) -> DocId {
-        self.arena.text(s)
+        match s {
+            " " => self.arena.space(),
+            "." => self.arena.static_text("."),
+            ";" => self.arena.static_text(";"),
+            "," => self.arena.static_text(","),
+            " ;" => self.arena.static_text(" ;"),
+            " ." => self.arena.static_text(" ."),
+            "{" => self.arena.static_text("{"),
+            "}" => self.arena.static_text("}"),
+            "[" => self.arena.static_text("["),
+            "]" => self.arena.static_text("]"),
+            "(" => self.arena.static_text("("),
+            ")" => self.arena.static_text(")"),
+            "()" => self.arena.static_text("()"),
+            "[]" => self.arena.static_text("[]"),
+            "GRAPH" => self.arena.static_text("GRAPH"),
+            "a" => self.arena.static_text("a"),
+            _ => self.arena.text(s),
+        }
     }
 
     pub fn space(&mut self) -> DocId {
-        self.arena.text(" ")
+        self.arena.space()
     }
 
     pub fn nil(&mut self) -> DocId {
@@ -785,6 +803,7 @@ mod tests {
             src,
             tokens,
             nodes: Vec::new(),
+            children_pool: Vec::new(),
         };
         let comments = Comments::default();
         let opts = Options::default();

@@ -154,6 +154,7 @@ pub fn flat_text(tx: &Tx<'_, '_>, d: DocId) -> String {
         match arena.get(d) {
             Doc::Nil | Doc::SoftLine | Doc::LineSuffix(_) | Doc::BreakParent => {}
             Doc::Line | Doc::HardLine | Doc::EmptyLine => out.push(' '),
+            Doc::Static(s) => out.push_str(s),
             Doc::Text(s) => out.push_str(s),
             Doc::Token { id, printed } => out.push_str(match printed {
                 Some(p) => p,
@@ -162,7 +163,9 @@ pub fn flat_text(tx: &Tx<'_, '_>, d: DocId) -> String {
             Doc::Verbatim(r) => out.push_str(&src[r.clone()]),
             Doc::Indent(x) | Doc::Group { doc: x, .. } => stack.push(*x),
             Doc::IfBreak { flat, .. } => stack.push(*flat),
-            Doc::Concat(ds) => stack.extend(ds.iter().rev()),
+            Doc::Concat { start, len } => {
+                stack.extend(arena.concat_slice(*start, *len).iter().rev())
+            }
         }
     }
     out

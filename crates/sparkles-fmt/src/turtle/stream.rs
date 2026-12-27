@@ -74,16 +74,19 @@ use crate::doc::Printed;
 use crate::lex::{self, LexMode, Token, TokenKind};
 use crate::lines::assemble::io_error;
 use crate::normalize::{PrefixScope, prune};
+use crate::sparql::keywords::Kw;
 use crate::syntax::NodeKind;
 use crate::tree::{NodeId, TokenId, Tree};
 use crate::trivia::{CommentRules, Comments};
 use crate::{Check, FormatError, Language, LineStats, Options, Warning};
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// What streaming needs beyond the [`Options`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,15 +98,77 @@ pub struct StreamConfig {
     pub max_statement_bytes: u64,
     /// bytes read from the input at a time
     pub read_bytes: usize,
+    /// threads formatting windows in parallel (0: one per core; 1: single-threaded)
+    pub threads: usize,
 }
 
 impl Default for StreamConfig {
     fn default() -> StreamConfig {
         StreamConfig {
-            window_bytes: 64 << 10,
+            window_bytes: 128 << 10,
             max_statement_bytes: 256 << 20,
-            read_bytes: 64 << 10,
+            read_bytes: 128 << 10,
+            threads: 0,
         }
+    }
+}
+
+/// Thread pool for formatting streaming windows across cores.
+struct Pool {
+    #[cfg(feature = "parallel")]
+    own: Option<rayon::ThreadPool>,
+    threads: usize,
+}
+
+impl Pool {
+    fn single() -> Pool {
+        Pool {
+            #[cfg(feature = "parallel")]
+            own: None,
+            threads: 1,
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    fn new(threads: usize) -> Pool {
+        if threads == 1 {
+            return Pool::single();
+        }
+        let current = rayon::current_num_threads();
+        let own = (threads > 0 && threads != current)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+        Pool {
+            threads: if own.is_some() { threads } else { current },
+            own,
+        }
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    fn new(_threads: usize) -> Pool {
+        Pool::single()
+    }
+
+    fn batch_size(&self) -> usize {
+        self.threads.max(1)
+    }
+
+    fn map<T: Send, U: Send>(&self, items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
+        #[cfg(feature = "parallel")]
+        if items.len() > 1 && self.threads > 1 {
+            use rayon::prelude::*;
+            let go = || items.into_par_iter().map(&f).collect();
+            return match &self.own {
+                Some(p) => p.install(go),
+                None => go(),
+            };
+        }
+        items.into_iter().map(f).collect()
     }
 }
 
@@ -151,11 +216,21 @@ pub fn format_stream<R: BufRead>(
         read_bytes: cfg.read_bytes.max(1),
         ..cfg.clone()
     };
+    // When a caller picks a very small window (<= 16 KiB) without explicitly setting
+    // `threads`, stay single-threaded so tight heap budgets avoid thread-pool overhead.
+    let pool = if cfg.threads == 0 && cfg.window_bytes <= 16 << 10 {
+        Pool::single()
+    } else {
+        Pool::new(cfg.threads)
+    };
+    let batch_size = pool.batch_size();
     let mut facts = None;
     if reads_twice(&opts) {
         let mut a = Analysis {
             trig,
             opts: &opts,
+            pool: &pool,
+            batch_size,
             used: HashSet::new(),
         };
         let scanned = drive(open().map_err(io_error)?, trig, true, &cfg, &mut a)?;
@@ -170,6 +245,8 @@ pub fn format_stream<R: BufRead>(
         trig,
         lang,
         opts: &opts,
+        pool: &pool,
+        batch_size,
         w,
         facts: facts.as_ref(),
         out_state: Prologue::default(),
@@ -309,7 +386,7 @@ struct Prologue {
     /// in the order of their latest declaration
     prefixes: Vec<Prefix>,
     /// the base in force, resolved (`None`: the synthetic base of the reference parse)
-    base: Option<Rc<str>>,
+    base: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -318,7 +395,7 @@ struct Prefix {
     /// as written, `<` `>` included
     iri: String,
     /// the base it was declared under
-    base: Option<Rc<str>>,
+    base: Option<Arc<str>>,
     /// the declaration's number in the document
     id: u64,
 }
@@ -378,8 +455,8 @@ impl Prologue {
     /// The directives, one per line, a relative namespace after the base it was declared
     /// under.
     fn write(&self, out: &mut String) {
-        let mut written: Option<Rc<str>> = None;
-        let base = |out: &mut String, b: &Option<Rc<str>>| {
+        let mut written: Option<Arc<str>> = None;
+        let base = |out: &mut String, b: &Option<Arc<str>>| {
             out.push_str("BASE ");
             out.push_str(&iri_ref(b.as_deref().unwrap_or(RDF_BASE)));
             out.push('\n');
@@ -412,7 +489,7 @@ fn absolute(iri: &str) -> bool {
 }
 
 /// `written` (`<…>`) resolved against `base` by the reference parser itself.
-fn resolve(base: Option<&str>, written: &str) -> Option<Rc<str>> {
+fn resolve(base: Option<&str>, written: &str) -> Option<Arc<str>> {
     let text = format!("<urn:s> <urn:p> {written} .");
     let t = oxttl::TurtleParser::new()
         .with_base_iri(base.unwrap_or(RDF_BASE))
@@ -483,8 +560,8 @@ struct Cut {
     /// the document's first top-level item
     first: bool,
     /// the prologue before and after the item
-    before: Rc<Prologue>,
-    after: Rc<Prologue>,
+    before: Arc<Prologue>,
+    after: Arc<Prologue>,
     /// the prefix declarations of a directive block: where their IRI starts, their id
     decls: Vec<(u64, u64)>,
 }
@@ -522,11 +599,12 @@ enum Top {
     },
     /// after a directive: the run goes on if another one follows
     Run,
-    /// in a statement: bracket depth, significant tokens, the first two
+    /// in a statement: bracket depth, significant tokens, the first two (inline, no alloc)
     Statement {
         depth: u32,
         sig: u32,
-        first: Vec<(TokenKind, Range<u64>)>,
+        first_len: u8,
+        first: [(TokenKind, Range<u64>); 2],
     },
     /// after `GRAPH`: the label's tokens
     Head {
@@ -542,7 +620,7 @@ struct Run {
     gap: u64,
     after_item: bool,
     first: bool,
-    before: Rc<Prologue>,
+    before: Arc<Prologue>,
     decls: Vec<(u64, u64)>,
 }
 
@@ -575,7 +653,7 @@ struct Scanner {
     after_item: bool,
     run: Option<Run>,
     block: Option<Open>,
-    state: Rc<Prologue>,
+    state: Arc<Prologue>,
     next_id: u64,
     /// the last comment between items is an ignore pragma
     pragma: bool,
@@ -670,7 +748,7 @@ impl Scanner {
             after_item: false,
             run: None,
             block: None,
-            state: Rc::new(Prologue::default()),
+            state: Arc::new(Prologue::default()),
             next_id: 0,
             pragma: false,
             items: 0,
@@ -816,7 +894,8 @@ impl Scanner {
                     self.top = Top::Statement {
                         depth: step(0, k),
                         sig: 1,
-                        first: vec![(k, r.clone())],
+                        first_len: 1,
+                        first: [(k, r.clone()), (TokenKind::Eof, 0..0)],
                     };
                     if k == TokenKind::Dot {
                         self.finish_statement(r.end);
@@ -838,7 +917,7 @@ impl Scanner {
                     let words: Vec<(TokenKind, &str)> =
                         toks.iter().map(|(k, r)| (*k, text(r))).collect();
                     let id = self.next_id;
-                    let state = Rc::make_mut(&mut self.state);
+                    let state = Arc::make_mut(&mut self.state);
                     if state.apply(&words, id) {
                         self.next_id += 1;
                         let run = self.run.as_mut().expect("a directive run");
@@ -848,22 +927,29 @@ impl Scanner {
                     self.top = Top::Run;
                 }
             }
-            Top::Statement { depth, sig, first } => {
-                let label_like = match first.as_slice() {
+            Top::Statement {
+                depth,
+                sig,
+                first_len,
+                first,
+            } => {
+                let first_slice = &first[..*first_len as usize];
+                let label_like = match first_slice {
                     [(k0, _)] => *sig == 1 && is_label(*k0),
                     [(TokenKind::LBracket, _), (TokenKind::RBracket, _)] => *sig == 2,
                     _ => false,
                 };
                 if self.trig && *depth == 0 && k == TokenKind::LBrace && label_like {
-                    let label: String = first.iter().map(|(_, r)| text(r)).collect();
+                    let label: String = first_slice.iter().map(|(_, r)| text(r)).collect();
                     let (start, pragma) = (self.item_start, self.item_pragma);
                     self.open_block(format!("GRAPH {label} {{"), start, r.end, pragma);
                     return Ok(());
                 }
                 *depth = step(*depth, k);
                 *sig += 1;
-                if first.len() < 2 {
-                    first.push((k, r.clone()));
+                if (*first_len as usize) < 2 {
+                    first[*first_len as usize] = (k, r.clone());
+                    *first_len += 1;
                 }
                 if k == TokenKind::Dot && *depth == 0 {
                     self.finish_statement(r.end);
@@ -1026,17 +1112,19 @@ impl Scanner {
 
 // ------------------------------------------------------------------ the windows ------
 
-/// One window: the previous window's last item, the new items, where its text starts.
-struct Window<'a> {
-    ctx: Option<&'a Cut>,
-    new: &'a [Cut],
+/// One window queued for a pass: the previous window's last item, the new items, where
+/// its text starts and ends, and its optional same-line trailing comment at `last.gap`.
+struct OwnedWindow {
+    ctx: Option<Cut>,
+    new: Vec<Cut>,
     /// where the window's text starts in the input
     g: u64,
     /// where it ends (`None`: the end of the input)
     end: Option<u64>,
+    c0: Option<Range<u64>>,
 }
 
-impl Window<'_> {
+impl OwnedWindow {
     fn last(&self) -> Option<&Cut> {
         match self.end {
             Some(_) => self.new.last(),
@@ -1050,37 +1138,47 @@ impl Window<'_> {
 
     /// Where the input slice of the window's own items starts: after the context item.
     fn from(&self) -> u64 {
-        self.ctx.map_or(0, |c| c.end)
+        self.ctx.as_ref().map_or(0, |c| c.end)
     }
+}
 
-    /// The same-line comment after the gap of the last item, which may trail the item
-    /// before it.
-    fn c0(&self, buf: &Buffer) -> Option<Range<u64>> {
-        let last = self.last()?;
-        if !last.after_item {
-            return None;
-        }
-        let gap = buf.bytes(last.gap..last.start);
-        let at = gap.iter().position(|&b| b != b' ' && b != b'\t')?;
-        if gap[at] != b'#' {
-            return None;
-        }
-        let len = gap[at..]
-            .iter()
-            .position(|&b| b == b'\n' || b == b'\r')
-            .unwrap_or(gap.len() - at);
-        let start = last.gap + at as u64;
-        Some(start..start + len as u64)
+/// The same-line comment after the gap of `last`, which may trail the item before it.
+fn window_c0(buf: &Buffer, last: Option<&Cut>) -> Option<Range<u64>> {
+    let last = last?;
+    if !last.after_item {
+        return None;
     }
+    let gap = buf.bytes(last.gap..last.start);
+    let at = gap.iter().position(|&b| b != b' ' && b != b'\t')?;
+    if gap[at] != b'#' {
+        return None;
+    }
+    let len = gap[at..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(gap.len() - at);
+    let start = last.gap + at as u64;
+    Some(start..start + len as u64)
 }
 
 /// The barrier between a window's prologue and its context item.
 const BARRIER: &str = "[] <#b> <#b> # b\n. ";
 
-/// What a pass does with each window.
+/// What a pass does with each batch of windows.
 trait Pass {
-    /// Handle a window; whether the comment [`Window::c0`] trails the item before.
-    fn window(&mut self, buf: &Buffer, w: &Window<'_>) -> Result<bool, FormatError>;
+    /// Maximum windows accepted per batch (1 = sequential).
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    /// Whether the pass must flush right after a window that changes output directive state.
+    fn flush_on_directives(&self) -> bool {
+        false
+    }
+
+    /// Handle a non-empty batch of consecutive windows in document order; returns whether
+    /// `c0` of the last window in the batch trails the item before it.
+    fn windows(&mut self, buf: &Buffer, batch: &[OwnedWindow]) -> Result<bool, FormatError>;
 
     /// Copy input as it is (`ignore-file`); whether to go on.
     fn verbatim(&mut self, bytes: &[u8]) -> Result<bool, FormatError>;
@@ -1100,10 +1198,10 @@ struct Texts {
 /// block), the input from `w.g`, then the closer of a graph block left open and the
 /// trailer using the prefixes `uses`. A statement using the prefixes `kept` (each
 /// `label:`) follows the prologue: with `prune-prefixes`, their declarations there stay.
-fn window_text(buf: &Buffer, w: &Window<'_>, kept: &[String], uses: &[String]) -> Texts {
+fn window_text(buf: &Buffer, w: &OwnedWindow, kept: &[String], uses: &[String]) -> Texts {
     let end = w.end(buf);
     let mut text = String::with_capacity((end - w.g) as usize + 512);
-    if let Some(ctx) = w.ctx {
+    if let Some(ctx) = &w.ctx {
         ctx.before.write(&mut text);
         if !kept.is_empty() {
             text.push_str("<#b> <#b> ");
@@ -1137,7 +1235,7 @@ fn window_text(buf: &Buffer, w: &Window<'_>, kept: &[String], uses: &[String]) -
     }
 }
 
-/// Read, scan and hand windows to `pass`.
+/// Read, scan and hand batches of windows to `pass`.
 fn drive(
     mut r: impl BufRead,
     trig: bool,
@@ -1162,7 +1260,15 @@ fn drive(
     };
     let mut sc = Scanner::new(trig, prune, bom);
     let mut ctx: Option<Cut> = None;
-    let mut g = 0;
+    let mut g = 0u64;
+    let mut batch: Vec<OwnedWindow> = Vec::new();
+    let mut batch_start = 0u64;
+    let batch_limit = pass.batch_size().max(1);
+    let flush_directives = pass.flush_on_directives();
+    let max_batch_bytes = (cfg.window_bytes as u64)
+        .saturating_mul(batch_limit as u64)
+        .saturating_mul(2)
+        .max(128 << 10);
     loop {
         sc.scan(&buf)?;
         if sc.ignore_file && (sc.started || buf.eof) {
@@ -1186,9 +1292,28 @@ fn drive(
                 true => 0,
                 false => cfg.window_bytes,
             };
-            let Some(k) = sc.pick(from, budget) else {
+            let Some(mut k) = sc.pick(from, budget) else {
                 break;
             };
+            // when batching large windows, avoid splitting right after a trailing comment
+            // when a nearby cut has none, so parallel batches stay full
+            if batch_limit > 1
+                && cfg.window_bytes >= 1024
+                && window_c0(&buf, Some(&sc.cuts[k])).is_some()
+            {
+                let max_end = from.saturating_add((cfg.window_bytes as u64).saturating_mul(2));
+                let look_end = (k + 9).min(sc.cuts.len());
+                for j in k + 1..look_end {
+                    let c = &sc.cuts[j];
+                    if c.end > max_end || c.end - c.start > cfg.max_statement_bytes {
+                        break;
+                    }
+                    if c.allowed(prune) && window_c0(&buf, Some(c)).is_none() {
+                        k = j;
+                        break;
+                    }
+                }
+            }
             let new: Vec<Cut> = sc.cuts.drain(..=k).collect();
             // a split graph block is held a part at a time
             let whole = |c: &&Cut| {
@@ -1199,6 +1324,10 @@ fn drive(
                 .filter(whole)
                 .any(|c| c.end - c.start > cfg.max_statement_bytes)
             {
+                if !batch.is_empty() {
+                    pass.windows(&buf, &batch)?;
+                    batch.clear();
+                }
                 return Err(FormatError::TooLarge);
             }
             let last = new.last().expect("a cut").clone();
@@ -1207,39 +1336,58 @@ fn drive(
             {
                 b.split.set(true);
             }
-            let w = Window {
-                ctx: ctx.as_ref(),
-                new: &new,
+            let c0 = window_c0(&buf, Some(&last));
+            let has_directives = ctx.is_none() || new.iter().any(|c| c.kind == Kind::Directives);
+            let must_flush = c0.is_some()
+                || batch.len() + 1 >= batch_limit
+                || (flush_directives && has_directives)
+                || buf.end().saturating_sub(batch_start) >= max_batch_bytes;
+            batch.push(OwnedWindow {
+                ctx: ctx.take(),
+                new,
                 g,
                 end: Some(last.end),
-            };
-            let c0 = w.c0(&buf);
-            let trails = pass.window(&buf, &w)?;
-            g = match (c0, trails) {
-                (Some(c), true) => c.end,
-                _ => last.gap,
-            };
-            ctx = Some(last);
-            buf.discard(g);
+                c0: c0.clone(),
+            });
+            ctx = Some(last.clone());
+            if must_flush {
+                let trails = pass.windows(&buf, &batch)?;
+                batch.clear();
+                g = match (c0, trails) {
+                    (Some(c), true) => c.end,
+                    _ => last.gap,
+                };
+                batch_start = g;
+                buf.discard(g);
+            } else {
+                // `c0` is `None`, so the next window always starts at `last.gap`
+                g = last.gap;
+            }
         }
         if buf.eof && sc.pos >= buf.end() {
             break;
         }
         let from = ctx.as_ref().map_or(0, |c| c.end);
         if buf.end() - from > cfg.max_statement_bytes {
+            if !batch.is_empty() {
+                pass.windows(&buf, &batch)?;
+                batch.clear();
+                buf.discard(g);
+            }
             return Err(too_large(&buf, ctx.as_ref(), g, trig));
         }
         fill(&mut r, &mut buf, cfg.read_bytes)?;
     }
     sc.finish_run();
     let new: Vec<Cut> = sc.cuts.drain(..).collect();
-    let w = Window {
-        ctx: ctx.as_ref(),
-        new: &new,
+    batch.push(OwnedWindow {
+        ctx: ctx.take(),
+        new,
         g,
         end: None,
-    };
-    pass.window(&buf, &w)?;
+        c0: None,
+    });
+    pass.windows(&buf, &batch)?;
     Ok(Scanned {
         statements: sc.statements,
         any_statement: sc.any_statement,
@@ -1298,42 +1446,97 @@ struct Facts {
 struct Analysis<'a> {
     trig: bool,
     opts: &'a Options,
+    pool: &'a Pool,
+    batch_size: usize,
     used: HashSet<u64>,
 }
 
+struct AnalysisJob {
+    texts: Texts,
+    prologue: Option<Arc<Prologue>>,
+    decls: HashMap<u64, u64>,
+    g: u64,
+    c0_at: Option<u64>,
+}
+
+struct AnalysisResult {
+    used: Vec<u64>,
+    trails: bool,
+}
+
 impl Pass for Analysis<'_> {
-    fn window(&mut self, buf: &Buffer, w: &Window<'_>) -> Result<bool, FormatError> {
-        let t = window_text(buf, w, &[], &[]);
-        let text = t.window.as_str();
-        let tokens = lex::lex(text, LexMode::Turtle);
-        let tree = match super::parse::parse(text, tokens, self.trig) {
-            Ok(tree) => tree,
-            // the formatting pass reports it (as the reference parser's syntax error)
-            Err(_) => return Ok(false),
-        };
-        let comments = Comments::attach(&tree, &print::RULES);
-        let scope = PrefixScope::from_tree(&tree);
-        let unused =
-            prune::unused_declarations_with(&tree, &scope, self.opts, |n| comments.ignored(n));
-        let mut decls: HashMap<u64, u64> = HashMap::new();
-        for c in w.ctx.into_iter().chain(w.new) {
-            decls.extend(c.decls.iter().copied());
-        }
-        let prologue = w.ctx.map(|c| &c.before);
-        for d in tree.child_nodes(tree.root()) {
-            if tree.kind(d) != NodeKind::PrefixDecl || unused.contains(&d) {
-                continue;
-            }
-            let (label, iri_at) = decl_parts(&tree, d);
-            let id = match iri_at < t.head {
-                true => prologue
-                    .and_then(|p| p.prefixes.iter().find(|p| p.label == label))
-                    .map(|p| p.id),
-                false => decls.get(&(w.g + (iri_at - t.head) as u64)).copied(),
+    fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    fn windows(&mut self, buf: &Buffer, batch: &[OwnedWindow]) -> Result<bool, FormatError> {
+        let jobs: Vec<AnalysisJob> = batch
+            .iter()
+            .map(|w| {
+                let texts = window_text(buf, w, &[], &[]);
+                let mut decls: HashMap<u64, u64> = HashMap::new();
+                for c in w.ctx.iter().chain(&w.new) {
+                    decls.extend(c.decls.iter().copied());
+                }
+                let c0_at = w.c0.as_ref().map(|c| texts.head as u64 + (c.start - w.g));
+                AnalysisJob {
+                    texts,
+                    prologue: w.ctx.as_ref().map(|c| c.before.clone()),
+                    decls,
+                    g: w.g,
+                    c0_at,
+                }
+            })
+            .collect();
+        let trig = self.trig;
+        let opts = self.opts;
+        let results = self.pool.map(jobs, |job| {
+            let text = job.texts.window.as_str();
+            let tokens = lex::lex(text, LexMode::Turtle);
+            let tree = match super::parse::parse(text, tokens, trig) {
+                Ok(tree) => tree,
+                // the formatting pass reports it (as the reference parser's syntax error)
+                Err(_) => {
+                    return AnalysisResult {
+                        used: Vec::new(),
+                        trails: false,
+                    };
+                }
             };
-            self.used.extend(id);
+            let comments = Comments::attach(&tree, &print::RULES);
+            let scope = PrefixScope::from_tree(&tree);
+            let unused =
+                prune::unused_declarations_with(&tree, &scope, opts, |n| comments.ignored(n));
+            let mut used = Vec::new();
+            for d in tree.child_nodes(tree.root()) {
+                if tree.kind(d) != NodeKind::PrefixDecl || unused.contains(&d) {
+                    continue;
+                }
+                let (label, iri_at) = decl_parts(&tree, d);
+                let id = match iri_at < job.texts.head {
+                    true => job
+                        .prologue
+                        .as_ref()
+                        .and_then(|p| p.prefixes.iter().find(|p| p.label == label))
+                        .map(|p| p.id),
+                    false => job
+                        .decls
+                        .get(&(job.g + (iri_at - job.texts.head) as u64))
+                        .copied(),
+                };
+                if let Some(id) = id {
+                    used.push(id);
+                }
+            }
+            let trails = trails_at(&tree, &comments, job.c0_at);
+            AnalysisResult { used, trails }
+        });
+        let mut last_trails = false;
+        for r in results {
+            self.used.extend(r.used);
+            last_trails = r.trails;
         }
-        Ok(trails(&tree, &comments, w, buf, t.head))
+        Ok(last_trails)
     }
 
     fn verbatim(&mut self, _: &[u8]) -> Result<bool, FormatError> {
@@ -1359,12 +1562,11 @@ fn decl_parts(tree: &Tree<'_>, d: NodeId) -> (String, usize) {
     (label, at)
 }
 
-/// Whether the comment [`Window::c0`] trails a node of the window's tree.
-fn trails(tree: &Tree<'_>, comments: &Comments, w: &Window<'_>, buf: &Buffer, head: usize) -> bool {
-    let Some(c) = w.c0(buf) else {
+/// Whether the comment at `c0_at` trails a node of the window's tree.
+fn trails_at(tree: &Tree<'_>, comments: &Comments, c0_at: Option<u64>) -> bool {
+    let Some(at) = c0_at else {
         return false;
     };
-    let at = head as u64 + (c.start - w.g);
     let Ok(i) = tree
         .tokens
         .binary_search_by_key(&at, |t| u64::from(t.start))
@@ -1382,6 +1584,8 @@ struct Formatter<'a, W: Write> {
     trig: bool,
     lang: Language,
     opts: &'a Options,
+    pool: &'a Pool,
+    batch_size: usize,
     w: W,
     facts: Option<&'a Facts>,
     /// the prefixes and base the output declared so far
@@ -1514,180 +1718,370 @@ impl LangImpl for WindowLang<'_> {
     }
 }
 
+struct PreparedWindow {
+    texts: Texts,
+    check_in: String,
+    check_head: usize,
+    opener: Option<String>,
+    closer: bool,
+    ctx: Option<Range<usize>>,
+    last: Option<Range<usize>>,
+    trailer: Option<usize>,
+    slice: Range<usize>,
+    c0: Option<usize>,
+    from: u64,
+    end: u64,
+    g: u64,
+    has_ctx: bool,
+    has_last: bool,
+    in_state: Option<Arc<Prologue>>,
+}
+
+struct Stage1Done {
+    formatted: crate::Formatted,
+    tokens: Option<Vec<Token>>,
+    stash: Stash,
+}
+
+struct GraphCheckJob<'a> {
+    input: Vec<Quad>,
+    in_labels: HashSet<String>,
+    out_state: Prologue,
+    out: &'a str,
+    out_labels: HashSet<String>,
+    opener: Option<&'a str>,
+    closer: bool,
+}
+
+/// Reuse tokens already lexed for `full` on the subrange `cut..body_end` when no
+/// non-whitespace token crosses either boundary; otherwise lex `out` directly.
+fn slice_out_tokens<'a>(
+    full: &str,
+    full_tokens: Option<&'a [Token]>,
+    cut: usize,
+    body_end: usize,
+) -> Cow<'a, [Token]> {
+    let out = &full[cut..body_end];
+    if let Some(toks) = full_tokens {
+        let lo = toks.partition_point(|t| (t.start as usize) < cut);
+        let prev_ok =
+            lo == 0 || toks[lo - 1].end() <= cut || toks[lo - 1].kind == TokenKind::Whitespace;
+        let hi = toks.partition_point(|t| (t.start as usize) < body_end);
+        let end_ok =
+            hi == 0 || toks[hi - 1].end() <= body_end || toks[hi - 1].kind == TokenKind::Whitespace;
+        if prev_ok && end_ok {
+            let clean_end = if hi > lo && toks[hi - 1].end() > body_end {
+                hi - 1
+            } else {
+                hi
+            };
+            return Cow::Borrowed(&toks[lo..clean_end]);
+        }
+    }
+    Cow::Owned(lex::lex(out, LexMode::Turtle))
+}
+
 impl<W: Write> Pass for Formatter<'_, W> {
-    fn window(&mut self, buf: &Buffer, w: &Window<'_>) -> Result<bool, FormatError> {
+    fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    fn flush_on_directives(&self) -> bool {
+        self.facts.is_some()
+    }
+
+    fn windows(&mut self, buf: &Buffer, batch: &[OwnedWindow]) -> Result<bool, FormatError> {
         check::deadline(self.opts.deadline)?;
-        let end = w.end(buf);
-        let last = w.last();
-        // the labels whose declarations the output printed (their bindings in the
-        // prologue stay), and the prefixes used after the window
-        let (kept, uses) = match self.facts {
-            None => (Vec::new(), Vec::new()),
-            Some(f) => {
-                let kept = w
+        let prepared: Vec<PreparedWindow> = batch
+            .iter()
+            .map(|w| {
+                let end = w.end(buf);
+                let last = w.last();
+                // the labels whose declarations the output printed (their bindings in the
+                // prologue stay), and the prefixes used after the window
+                let (kept, uses) = match self.facts {
+                    None => (Vec::new(), Vec::new()),
+                    Some(f) => {
+                        let kept = w
+                            .ctx
+                            .as_ref()
+                            .map(|c| {
+                                c.before
+                                    .prefixes
+                                    .iter()
+                                    .filter(|p| {
+                                        self.out_state.prefixes.iter().any(|q| q.label == p.label)
+                                    })
+                                    .map(|p| format!("{}:", p.label))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let uses = last
+                            .map(|l| {
+                                l.after
+                                    .prefixes
+                                    .iter()
+                                    .filter(|p| f.used.contains(&p.id))
+                                    .map(|p| format!("{}:", p.label))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (kept, uses)
+                    }
+                };
+                let texts = window_text(buf, w, &kept, &uses);
+                let at = |abs: u64| texts.head + (abs - w.g) as usize;
+                let from = w.from();
+                let mut check_in = String::with_capacity((end - from) as usize + 256);
+                let opener = w
                     .ctx
-                    .map(|c| {
-                        c.before
-                            .prefixes
-                            .iter()
-                            .filter(|p| self.out_state.prefixes.iter().any(|q| q.label == p.label))
-                            .map(|p| format!("{}:", p.label))
-                            .collect()
+                    .as_ref()
+                    .and_then(Cut::inner)
+                    .map(|b| b.opener.clone());
+                if let Some(ctx) = &w.ctx {
+                    ctx.after.write(&mut check_in);
+                }
+                if let Some(o) = &opener {
+                    check_in.push_str(o);
+                    check_in.push(' ');
+                }
+                let check_head = check_in.len();
+                check_in.push_str(buf.text(from..end));
+                let closer = last.is_some_and(|l| l.kind == Kind::Inner);
+                if closer {
+                    check_in.push_str("\n}");
+                }
+                PreparedWindow {
+                    ctx: w.ctx.as_ref().map(|c| at(c.start)..at(c.end)),
+                    last: last.map(|c| at(c.start)..at(c.end)),
+                    trailer: last.map(|_| texts.body_end),
+                    slice: match &w.ctx {
+                        Some(c) => at(c.end)..texts.body_end,
+                        None => 0..texts.body_end,
+                    },
+                    c0: w.c0.as_ref().map(|c| at(c.start)),
+                    texts,
+                    check_in,
+                    check_head,
+                    opener,
+                    closer,
+                    from,
+                    end,
+                    g: w.g,
+                    has_ctx: w.ctx.is_some(),
+                    has_last: last.is_some(),
+                    in_state: w.ctx.as_ref().map(|c| c.after.clone()),
+                }
+            })
+            .collect();
+
+        // Stage 1: parse, print, comment-check and idempotence-check windows in parallel.
+        let trig = self.trig;
+        let opts = self.opts;
+        let stage1: Vec<Result<Stage1Done, FormatError>> =
+            self.pool
+                .map(prepared.iter().enumerate().map(|(i, _)| i).collect(), |i| {
+                    let p = &prepared[i];
+                    let lang = WindowLang {
+                        trig,
+                        check: &p.check_in,
+                        ctx: p.ctx.clone(),
+                        last: p.last.clone(),
+                        trailer: p.trailer,
+                        slice: p.slice.clone(),
+                        c0: p.c0,
+                        stash: RefCell::new(Stash::default()),
+                    };
+                    let (formatted, tokens) = check::run_with_tokens(&lang, &p.texts.window, opts)?;
+                    let stash = lang.stash.into_inner();
+                    Ok(Stage1Done {
+                        formatted,
+                        tokens,
+                        stash,
                     })
-                    .unwrap_or_default();
-                let uses = last
-                    .map(|l| {
-                        l.after
-                            .prefixes
-                            .iter()
-                            .filter(|p| f.used.contains(&p.id))
-                            .map(|p| format!("{}:", p.label))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (kept, uses)
-            }
+                });
+
+        // Stage 2: sequentially verify tail continuity, update comments/out_state, and
+        // collect slices that need the graph check.
+        let unstable = FormatError::Unsafe {
+            check: Check::Idempotence,
         };
-        let t = window_text(buf, w, &kept, &uses);
-        let at = |abs: u64| t.head + (abs - w.g) as usize;
-        let from = w.from();
-        // the input slice after the prologue in force
-        let mut check_in = String::new();
-        let opener = w.ctx.and_then(Cut::inner).map(|b| b.opener.as_str());
-        if let Some(ctx) = w.ctx {
-            ctx.after.write(&mut check_in);
-        }
-        if let Some(o) = opener {
-            check_in.push_str(o);
-            check_in.push(' ');
-        }
-        let check_head = check_in.len();
-        check_in.push_str(buf.text(from..end));
-        let closer = last.is_some_and(|l| l.kind == Kind::Inner);
-        if closer {
-            check_in.push_str("\n}");
-        }
-        let lang = WindowLang {
-            trig: self.trig,
-            check: &check_in,
-            ctx: w.ctx.map(|c| at(c.start)..at(c.end)),
-            last: last.map(|c| at(c.start)..at(c.end)),
-            trailer: last.map(|_| t.body_end),
-            slice: match w.ctx {
-                Some(c) => at(c.end)..t.body_end,
-                None => 0..t.body_end,
-            },
-            c0: w.c0(buf).map(|c| at(c.start)),
-            stash: RefCell::new(Stash::default()),
-        };
-        let f = check::run(&lang, &t.window, self.opts).map_err(|e| match e {
-            FormatError::Syntax {
-                message, offset, ..
-            } => {
-                let abs = from + offset.saturating_sub(check_head) as u64;
-                syntax(buf, message, abs.min(end))
-            }
-            FormatError::Unsupported {
-                message,
-                line,
-                column,
-            } => {
-                let off = crate::offset_of(&t.window, line, column);
-                let abs = w.g + off.saturating_sub(t.head) as u64;
-                let (line, column) = buf.position(abs.min(end));
+        let mut done: Vec<Stage1Done> = Vec::with_capacity(stage1.len());
+        for (p, res) in prepared.iter().zip(stage1) {
+            let d = res.map_err(|e| match e {
+                FormatError::Syntax {
+                    message, offset, ..
+                } => {
+                    let abs = p.from + offset.saturating_sub(p.check_head) as u64;
+                    syntax(buf, message, abs.min(p.end))
+                }
                 FormatError::Unsupported {
                     message,
                     line,
                     column,
-                }
-            }
-            e => e,
-        })?;
-        let s = lang.stash.into_inner();
-        let o = f.text.as_str();
-        let unstable = FormatError::Unsafe {
-            check: Check::Idempotence,
-        };
-        // the output after the context item: where the previous window stopped
-        let cut = match w.ctx {
-            None => 0,
-            Some(_) => {
-                let lt = s.ctx_last.ok_or(unstable.clone())?;
-                if o.get(lt..lt + self.tail.len()) != Some(self.tail.as_str()) {
-                    return Err(unstable);
-                }
-                lt + self.tail.len()
-            }
-        };
-        let body_end = match (last, s.trailer) {
-            (None, _) => o.len(),
-            (Some(_), Some(t)) => o[..t].trim_end_matches(['\n', ' ']).len(),
-            (Some(_), None) => return Err(unstable),
-        };
-        if body_end < cut {
-            return Err(unstable);
-        }
-        if last.is_some() {
-            let lt = s.last_last.ok_or(unstable.clone())?;
-            if lt > body_end {
-                return Err(unstable);
-            }
-            self.tail = o[lt..body_end].to_string();
-        }
-        let out = &o[cut..body_end];
-        let input = buf.text(from..end);
-        let in_state = w.ctx.map(|c| &*c.after);
-        let same_context = match in_state {
-            Some(p) => p.same(&self.out_state),
-            None => self.out_state.prefixes.is_empty() && self.out_state.base.is_none(),
-        };
-        let out_tokens = lex::lex(out, LexMode::Turtle);
-        if !(same_context && out == input) {
-            self.changed = true;
-            let quads = s.quads.as_deref().unwrap_or_default();
-            self.check_graph(quads, &s.labels, out, &out_tokens, opener, closer)?;
-        }
-        // the comments, as one multiset over the whole document
-        for c in s.comments {
-            *self.comments.entry(c).or_default() += 1;
-        }
-        for t in out_tokens.iter().filter(|t| t.kind == TokenKind::Comment) {
-            let c = t.text(out).trim_end();
-            match self.comments.get_mut(c) {
-                Some(n) => {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.comments.remove(c);
+                } => {
+                    let off = crate::offset_of(&p.texts.window, line, column);
+                    let abs = p.g + off.saturating_sub(p.texts.head) as u64;
+                    let (line, column) = buf.position(abs.min(p.end));
+                    FormatError::Unsupported {
+                        message,
+                        line,
+                        column,
                     }
                 }
-                None => {
-                    self.comments.insert(c.to_string(), -1);
-                }
-            }
+                e => e,
+            })?;
+            done.push(d);
         }
-        // the directives the output declared
-        let sig: Vec<(TokenKind, &str)> = out_tokens
-            .iter()
-            .filter(|t| !t.kind.is_trivia() && t.kind != TokenKind::Eof)
-            .map(|t| (t.kind, t.text(out)))
-            .collect();
-        for (i, &(k, word)) in sig.iter().enumerate() {
-            let directive = match k {
-                TokenKind::LangDir => matches!(word, "@prefix" | "@base"),
-                TokenKind::Word => {
-                    word.eq_ignore_ascii_case("prefix") || word.eq_ignore_ascii_case("base")
+
+        let mut slices: Vec<Range<usize>> = Vec::with_capacity(done.len());
+        let mut graph_jobs: Vec<GraphCheckJob<'_>> = Vec::new();
+        let mut last_trails = false;
+
+        for (p, d) in prepared.iter().zip(&mut done) {
+            let o = d.formatted.text.as_str();
+            let s = &mut d.stash;
+            let cut = match p.has_ctx {
+                false => 0,
+                true => {
+                    let lt = s.ctx_last.ok_or(unstable.clone())?;
+                    if o.get(lt..lt + self.tail.len()) != Some(self.tail.as_str()) {
+                        return Err(unstable);
+                    }
+                    lt + self.tail.len()
                 }
-                _ => false,
             };
-            if directive {
-                self.out_state.apply(&sig[i..sig.len().min(i + 3)], 0);
+            let body_end = match (p.has_last, s.trailer) {
+                (false, _) => o.len(),
+                (true, Some(t)) => o[..t].trim_end_matches(['\n', ' ']).len(),
+                (true, None) => return Err(unstable),
+            };
+            if body_end < cut {
+                return Err(unstable);
+            }
+            if p.has_last {
+                let lt = s.last_last.ok_or(unstable.clone())?;
+                if lt > body_end {
+                    return Err(unstable);
+                }
+                self.tail = o[lt..body_end].to_string();
+            }
+            let out = &o[cut..body_end];
+            let input = buf.text(p.from..p.end);
+            let same_context = match &p.in_state {
+                Some(st) => st.same(&self.out_state),
+                None => self.out_state.prefixes.is_empty() && self.out_state.base.is_none(),
+            };
+            let out_tokens = slice_out_tokens(o, d.tokens.as_deref(), cut, body_end);
+            // token offsets in `out_tokens` are into `o` when borrowed, or into `out` when owned
+            let tok_src = match &out_tokens {
+                Cow::Borrowed(_) => o,
+                Cow::Owned(_) => out,
+            };
+            if !(same_context && out == input) {
+                self.changed = true;
+                let mut out_labels = HashSet::new();
+                for t in out_tokens.iter() {
+                    if t.kind == TokenKind::BlankNodeLabel {
+                        out_labels.insert(t.text(tok_src)[2..].to_string());
+                    }
+                }
+                graph_jobs.push(GraphCheckJob {
+                    input: s.quads.take().unwrap_or_default(),
+                    in_labels: std::mem::take(&mut s.labels),
+                    out_state: self.out_state.clone(),
+                    out,
+                    out_labels,
+                    opener: p.opener.as_deref(),
+                    closer: p.closer,
+                });
+            }
+            // the comments, as one multiset over the whole document: fast-path when this
+            // window's input and output comments already match in order (no HashMap churn)
+            let in_comments = std::mem::take(&mut s.comments);
+            let out_comments: Vec<&str> = out_tokens
+                .iter()
+                .filter(|t| t.kind == TokenKind::Comment)
+                .map(|t| t.text(tok_src).trim_end())
+                .collect();
+            let same_comments = in_comments.len() == out_comments.len()
+                && in_comments
+                    .iter()
+                    .zip(&out_comments)
+                    .all(|(a, b)| a.as_str() == *b);
+            if !same_comments {
+                for c in in_comments {
+                    *self.comments.entry(c).or_default() += 1;
+                }
+                for c in out_comments {
+                    match self.comments.get_mut(c) {
+                        Some(n) => {
+                            *n -= 1;
+                            if *n == 0 {
+                                self.comments.remove(c);
+                            }
+                        }
+                        None => {
+                            self.comments.insert(c.to_string(), -1);
+                        }
+                    }
+                }
+            }
+            // the directives the output declared (zero-alloc scan over out_tokens)
+            let mut idx = 0usize;
+            while idx < out_tokens.len() {
+                let t = out_tokens[idx];
+                idx += 1;
+                if t.kind.is_trivia() || t.kind == TokenKind::Eof {
+                    continue;
+                }
+                let word = t.text(tok_src);
+                let directive = match t.kind {
+                    TokenKind::LangDir => matches!(word, "@prefix" | "@base"),
+                    TokenKind::Word => {
+                        word.eq_ignore_ascii_case("prefix") || word.eq_ignore_ascii_case("base")
+                    }
+                    TokenKind::Kw(Kw::Prefix | Kw::Base) => true,
+                    _ => false,
+                };
+                if directive {
+                    let mut group = [(t.kind, word); 3];
+                    let mut n = 1usize;
+                    let mut look = idx;
+                    while n < 3 && look < out_tokens.len() {
+                        let next = out_tokens[look];
+                        look += 1;
+                        if !next.kind.is_trivia() && next.kind != TokenKind::Eof {
+                            group[n] = (next.kind, next.text(tok_src));
+                            n += 1;
+                        }
+                    }
+                    self.out_state.apply(&group[..n], 0);
+                }
+            }
+            for warning in std::mem::take(&mut d.formatted.warnings) {
+                self.warn(warning, &p.texts, p.g, buf, p.end);
+            }
+            slices.push(cut..body_end);
+            last_trails = s.c0_trails;
+        }
+
+        // Stage 3: verify graph equivalence for changed slices in parallel.
+        if !graph_jobs.is_empty() {
+            let lang = self.lang;
+            let checks = self.pool.map(graph_jobs, |job| check_graph_job(lang, job));
+            for r in checks {
+                r?;
             }
         }
-        for warning in f.warnings {
-            self.warn(warning, &t, w, buf, end);
+
+        // Stage 4: emit verified slices in exact document order.
+        for (d, r) in done.iter().zip(slices) {
+            self.w
+                .write_all(d.formatted.text[r].as_bytes())
+                .map_err(io_error)?;
         }
-        self.w.write_all(out.as_bytes()).map_err(io_error)?;
-        Ok(s.c0_trails)
+        Ok(last_trails)
     }
 
     fn verbatim(&mut self, bytes: &[u8]) -> Result<bool, FormatError> {
@@ -1696,60 +2090,56 @@ impl<W: Write> Pass for Formatter<'_, W> {
     }
 }
 
-impl<W: Write> Formatter<'_, W> {
-    /// The graph check of an output slice: its quads, after the prologue the output
-    /// declared, isomorphic to the input slice's with every labeled blank node fixed.
-    fn check_graph(
-        &self,
-        input: &[Quad],
-        in_labels: &HashSet<String>,
-        out: &str,
-        out_tokens: &[Token],
-        opener: Option<&str>,
-        closer: bool,
-    ) -> Result<(), FormatError> {
-        let differs = FormatError::Unsafe {
-            check: Check::Graph,
-        };
-        let mut text = String::new();
-        self.out_state.write(&mut text);
-        let mut labels: HashSet<String> = HashSet::new();
-        if let Some(o) = opener {
-            text.push_str(o);
-            text.push(' ');
-            labels.extend(
-                lex::lex(o, LexMode::Turtle)
-                    .iter()
-                    .filter(|t| t.kind == TokenKind::BlankNodeLabel)
-                    .map(|t| t.text(o)[2..].to_string()),
-            );
-        }
-        text.push_str(out);
-        if closer {
-            text.push_str("\n}");
-        }
-        labels.extend(
-            out_tokens
+/// The graph check of an output slice: its quads, after the prologue the output declared,
+/// isomorphic to the input slice's with every labeled blank node fixed.
+fn check_graph_job(lang: Language, mut job: GraphCheckJob<'_>) -> Result<(), FormatError> {
+    let differs = FormatError::Unsafe {
+        check: Check::Graph,
+    };
+    let mut text = String::with_capacity(job.out.len() + 256);
+    job.out_state.write(&mut text);
+    if let Some(o) = job.opener {
+        text.push_str(o);
+        text.push(' ');
+        job.out_labels.extend(
+            lex::lex(o, LexMode::Turtle)
                 .iter()
                 .filter(|t| t.kind == TokenKind::BlankNodeLabel)
-                .map(|t| t.text(out)[2..].to_string()),
+                .map(|t| t.text(o)[2..].to_string()),
         );
-        let output = graph::parse(&text, self.lang).map_err(|_| differs.clone())?;
-        if graph::isomorphic(&fixed(input, in_labels), &fixed(&output, &labels)) {
-            Ok(())
-        } else {
-            Err(differs)
-        }
     }
+    text.push_str(job.out);
+    if job.closer {
+        text.push_str("\n}");
+    }
+    let output = graph::parse(&text, lang).map_err(|_| differs.clone())?;
+    if graph::same_order_isomorphic_fixed(
+        &job.input,
+        Some(&job.in_labels),
+        &output,
+        Some(&job.out_labels),
+    ) {
+        return Ok(());
+    }
+    if graph::isomorphic(
+        &fixed(&job.input, &job.in_labels),
+        &fixed(&output, &job.out_labels),
+    ) {
+        Ok(())
+    } else {
+        Err(differs)
+    }
+}
 
+impl<W: Write> Formatter<'_, W> {
     /// Record a warning at its place in the input (once).
-    fn warn(&mut self, mut warning: Warning, t: &Texts, w: &Window<'_>, buf: &Buffer, end: u64) {
+    fn warn(&mut self, mut warning: Warning, t: &Texts, g: u64, buf: &Buffer, end: u64) {
         if warning.line > 0 {
             let off = crate::offset_of(&t.window, warning.line, warning.column);
             if off < t.head {
                 return;
             }
-            let abs = (w.g + (off - t.head) as u64).min(end);
+            let abs = (g + (off - t.head) as u64).min(end);
             let (line, column) = buf.position(abs);
             warning.message = warning.message.replacen(
                 &format!("at {}:{} ", warning.line, warning.column),
@@ -1786,7 +2176,10 @@ fn syntax(buf: &Buffer, message: String, at: u64) -> FormatError {
 const LABELED: &str = "http://sparkles-fmt.invalid/label/";
 
 /// `quads` with the blank nodes labeled `labels` as fixed IRIs.
-fn fixed(quads: &[Quad], labels: &HashSet<String>) -> Vec<Quad> {
+fn fixed<'a>(quads: &'a [Quad], labels: &HashSet<String>) -> Cow<'a, [Quad]> {
+    if labels.is_empty() {
+        return Cow::Borrowed(quads);
+    }
     let blank = |b: &BlankNode| -> Option<NamedNode> {
         labels
             .contains(b.as_str())
@@ -1810,20 +2203,22 @@ fn fixed(quads: &[Quad], labels: &HashSet<String>) -> Vec<Quad> {
             t => t.clone(),
         }
     }
-    quads
-        .iter()
-        .map(|q| Quad {
-            subject: subject(&q.subject),
-            predicate: q.predicate.clone(),
-            object: term(&q.object, &subject),
-            graph_name: match &q.graph_name {
-                GraphName::BlankNode(b) => {
-                    blank(b).map_or_else(|| q.graph_name.clone(), Into::into)
-                }
-                g => g.clone(),
-            },
-        })
-        .collect()
+    Cow::Owned(
+        quads
+            .iter()
+            .map(|q| Quad {
+                subject: subject(&q.subject),
+                predicate: q.predicate.clone(),
+                object: term(&q.object, &subject),
+                graph_name: match &q.graph_name {
+                    GraphName::BlankNode(b) => {
+                        blank(b).map_or_else(|| q.graph_name.clone(), Into::into)
+                    }
+                    g => g.clone(),
+                },
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1934,8 +2329,10 @@ mod tests {
         // for more lines, and every statement still ends an item
         struct Count(Vec<usize>);
         impl Pass for Count {
-            fn window(&mut self, _: &Buffer, w: &Window<'_>) -> Result<bool, FormatError> {
-                self.0.push(w.new.len());
+            fn windows(&mut self, _: &Buffer, batch: &[OwnedWindow]) -> Result<bool, FormatError> {
+                for w in batch {
+                    self.0.push(w.new.len());
+                }
                 Ok(false)
             }
 

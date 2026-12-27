@@ -23,12 +23,21 @@ pub struct Declared {
     pub iri: String,
     /// the declaration's token: it is in scope after it
     pub at: TokenId,
+    /// whether `iri` is a plain absolute IRI (eligible for IRI compaction / `rdf:type`)
+    plain_absolute: bool,
 }
 
 /// The prefix declarations of a document, to know which are in scope at a token.
 #[derive(Clone, Debug, Default)]
 pub struct PrefixScope {
     declared: Vec<Declared>,
+    /// true when no two declarations share a label (enables zero-alloc compaction)
+    no_shadowing: bool,
+    /// the token id of the last declaration
+    max_at: Option<TokenId>,
+    /// indices into `declared` with `plain_absolute`, ordered longest namespace first,
+    /// breaking ties by earliest declaration
+    compact_order: Vec<usize>,
 }
 
 impl PrefixScope {
@@ -36,33 +45,70 @@ impl PrefixScope {
     /// scope from its IRI token on: in an update request a prologue's prefixes stay
     /// declared for the later operations.
     pub fn from_tree(tree: &Tree<'_>) -> PrefixScope {
-        let sig: Vec<TokenId> = (0..tree.tokens.len() as u32)
-            .map(TokenId)
-            .filter(|&t| !tree.token_kind(t).is_trivia())
-            .collect();
         let mut declared = Vec::new();
-        for w in sig.windows(3) {
-            let is_prefix = match tree.token_kind(w[0]) {
-                TokenKind::Kw(Kw::Prefix) => true,
-                TokenKind::Word => tree.token_text(w[0]).eq_ignore_ascii_case("prefix"),
-                // Turtle's `@prefix` (case-sensitive)
-                TokenKind::LangDir => tree.token_text(w[0]) == "@prefix",
-                _ => false,
-            };
-            if is_prefix
-                && tree.token_kind(w[1]) == TokenKind::PnameNs
-                && tree.token_kind(w[2]) == TokenKind::IriRef
+        let mut prev2: Option<TokenId> = None;
+        let mut prev1: Option<TokenId> = None;
+        for (i, t) in tree.tokens.iter().enumerate() {
+            if t.kind.is_trivia() {
+                continue;
+            }
+            let cur = TokenId(i as u32);
+            if let (Some(w0), Some(w1)) = (prev2, prev1)
+                && t.kind == TokenKind::IriRef
+                && tree.token_kind(w1) == TokenKind::PnameNs
             {
-                let label = tree.token_text(w[1]);
-                let iri = tree.token_text(w[2]);
-                declared.push(Declared {
-                    label: label[..label.len() - 1].to_string(),
-                    iri: iri[1..iri.len() - 1].to_string(),
-                    at: w[2],
-                });
+                let is_prefix = match tree.token_kind(w0) {
+                    TokenKind::Kw(Kw::Prefix) => true,
+                    TokenKind::Word => tree.token_text(w0).eq_ignore_ascii_case("prefix"),
+                    // Turtle's `@prefix` (case-sensitive)
+                    TokenKind::LangDir => tree.token_text(w0) == "@prefix",
+                    _ => false,
+                };
+                if is_prefix {
+                    let label = tree.token_text(w1);
+                    let iri = tree.token_text(cur);
+                    let iri_inner = &iri[1..iri.len() - 1];
+                    declared.push(Declared {
+                        label: label[..label.len() - 1].to_string(),
+                        iri: iri_inner.to_string(),
+                        at: cur,
+                        plain_absolute: plain_absolute(iri_inner),
+                    });
+                }
+            }
+            prev2 = prev1;
+            prev1 = Some(cur);
+        }
+        let max_at = declared.last().map(|d| d.at);
+        let mut no_shadowing = true;
+        if declared.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(declared.len());
+            for d in &declared {
+                if !seen.insert(d.label.as_str()) {
+                    no_shadowing = false;
+                    break;
+                }
             }
         }
-        PrefixScope { declared }
+        let mut compact_order: Vec<usize> = declared
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.plain_absolute)
+            .map(|(i, _)| i)
+            .collect();
+        compact_order.sort_by(|&a, &b| {
+            declared[b]
+                .iri
+                .len()
+                .cmp(&declared[a].iri.len())
+                .then_with(|| a.cmp(&b))
+        });
+        PrefixScope {
+            declared,
+            no_shadowing,
+            max_at,
+            compact_order,
+        }
     }
 
     /// The declarations in scope at `token`, a later one of a label shadowing an earlier
@@ -207,15 +253,33 @@ fn plan_run(decls: &[PrefixDecl], run: std::ops::Range<usize>, groups: &[Vec<Str
 /// longest namespace wins, a tie goes to the earliest declaration. Printers never call
 /// it for the IRI of a `PREFIX` or `BASE`.
 pub fn compact_iri(iri_token: &str, scope: &PrefixScope, at: TokenId) -> Option<String> {
+    if scope.compact_order.is_empty() {
+        return None;
+    }
     let iri = iri_token.strip_prefix('<')?.strip_suffix('>')?;
     if !plain_absolute(iri) {
+        return None;
+    }
+    // Fast path: no shadowed labels and every declaration precedes `at`.
+    // `compact_order` is already sorted longest-namespace-first, earliest-declaration-first.
+    if scope.no_shadowing && scope.max_at.is_some_and(|m| m < at) {
+        for &idx in &scope.compact_order {
+            let d = &scope.declared[idx];
+            if iri.starts_with(d.iri.as_str()) && is_pn_local(&iri[d.iri.len()..]) {
+                let mut out = String::with_capacity(d.label.len() + 1 + iri.len() - d.iri.len());
+                out.push_str(&d.label);
+                out.push(':');
+                out.push_str(&iri[d.iri.len()..]);
+                return Some(out);
+            }
+        }
         return None;
     }
     let mut best: Option<&Declared> = None;
     for d in scope.at(at) {
         let longer = best.is_none_or(|b| d.iri.len() > b.iri.len());
         if longer
-            && plain_absolute(&d.iri)
+            && d.plain_absolute
             && iri.starts_with(d.iri.as_str())
             && is_pn_local(&iri[d.iri.len()..])
         {

@@ -24,7 +24,7 @@ pub enum Element {
 pub(crate) struct NodeData {
     pub(crate) kind: NodeKind,
     pub(crate) parent: Option<NodeId>,
-    pub(crate) children: Vec<Element>,
+    pub(crate) children: Range<u32>,
     pub(crate) range: Range<u32>,
 }
 
@@ -35,6 +35,7 @@ pub struct Tree<'s> {
     pub src: &'s str,
     pub tokens: Vec<Token>,
     pub(crate) nodes: Vec<NodeData>,
+    pub(crate) children_pool: Vec<Element>,
 }
 
 impl<'s> Tree<'s> {
@@ -42,12 +43,15 @@ impl<'s> Tree<'s> {
         NodeId(0)
     }
 
+    #[inline]
     pub fn kind(&self, n: NodeId) -> NodeKind {
         self.nodes[n.0 as usize].kind
     }
 
+    #[inline]
     pub fn children(&self, n: NodeId) -> &[Element] {
-        &self.nodes[n.0 as usize].children
+        let r = &self.nodes[n.0 as usize].children;
+        &self.children_pool[r.start as usize..r.end as usize]
     }
 
     /// The child nodes of `n`, without its tokens.

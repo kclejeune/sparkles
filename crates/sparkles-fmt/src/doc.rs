@@ -24,6 +24,8 @@ pub struct GroupId(pub u32);
 pub enum Doc {
     /// nothing
     Nil,
+    /// static text that is not a source token (zero heap allocation)
+    Static(&'static str),
     /// text that is not a source token (a space, an inserted `.` or `WHERE`)
     Text(Box<str>),
     /// a source token: its own text, or `printed` when a normalization changed it
@@ -42,10 +44,7 @@ pub enum Doc {
     /// one more indentation level for the lines inside
     Indent(DocId),
     /// flat when it fits in the rest of the line, else broken
-    Group {
-        doc: DocId,
-        id: GroupId,
-    },
+    Group { doc: DocId, id: GroupId },
     /// `broken` when the group (by default the enclosing one) is broken, else `flat`
     IfBreak {
         broken: DocId,
@@ -56,7 +55,8 @@ pub enum Doc {
     LineSuffix(DocId),
     /// breaks the enclosing groups
     BreakParent,
-    Concat(Vec<DocId>),
+    /// slice into [`DocArena::concat_pool`]
+    Concat { start: u32, len: u32 },
     /// a source range copied byte for byte (a pragma-ignored node, or an unfinished
     /// printer's node)
     Verbatim(Range<usize>),
@@ -67,14 +67,34 @@ pub enum Doc {
 pub struct DocArena<'t> {
     tokens: &'t [Token],
     docs: Vec<Doc>,
+    concat_pool: Vec<DocId>,
     groups: u32,
 }
 
+const NIL_ID: DocId = DocId(0);
+const LINE_ID: DocId = DocId(1);
+const SOFT_LINE_ID: DocId = DocId(2);
+const HARD_LINE_ID: DocId = DocId(3);
+const EMPTY_LINE_ID: DocId = DocId(4);
+const BREAK_PARENT_ID: DocId = DocId(5);
+const SPACE_ID: DocId = DocId(6);
+
 impl<'t> DocArena<'t> {
     pub fn new(tokens: &'t [Token]) -> DocArena<'t> {
+        let mut docs = Vec::with_capacity(tokens.len().saturating_add(16));
+        docs.extend([
+            Doc::Nil,
+            Doc::Line,
+            Doc::SoftLine,
+            Doc::HardLine,
+            Doc::EmptyLine,
+            Doc::BreakParent,
+            Doc::Static(" "),
+        ]);
         DocArena {
             tokens,
-            docs: Vec::new(),
+            docs,
+            concat_pool: Vec::with_capacity(tokens.len().saturating_mul(2)),
             groups: 0,
         }
     }
@@ -83,8 +103,15 @@ impl<'t> DocArena<'t> {
         self.tokens
     }
 
+    #[inline]
     pub fn get(&self, id: DocId) -> &Doc {
         &self.docs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn concat_slice(&self, start: u32, len: u32) -> &[DocId] {
+        let s = start as usize;
+        &self.concat_pool[s..s + len as usize]
     }
 
     fn push(&mut self, d: Doc) -> DocId {
@@ -92,8 +119,22 @@ impl<'t> DocArena<'t> {
         DocId(self.docs.len() as u32 - 1)
     }
 
+    #[inline]
     pub fn nil(&mut self) -> DocId {
-        self.push(Doc::Nil)
+        NIL_ID
+    }
+
+    #[inline]
+    pub fn space(&mut self) -> DocId {
+        SPACE_ID
+    }
+
+    #[inline]
+    pub fn static_text(&mut self, s: &'static str) -> DocId {
+        if s == " " {
+            return SPACE_ID;
+        }
+        self.push(Doc::Static(s))
     }
 
     pub fn text(&mut self, s: impl Into<Box<str>>) -> DocId {
@@ -104,20 +145,24 @@ impl<'t> DocArena<'t> {
         self.push(Doc::Token { id, printed })
     }
 
+    #[inline]
     pub fn line(&mut self) -> DocId {
-        self.push(Doc::Line)
+        LINE_ID
     }
 
+    #[inline]
     pub fn soft_line(&mut self) -> DocId {
-        self.push(Doc::SoftLine)
+        SOFT_LINE_ID
     }
 
+    #[inline]
     pub fn hard_line(&mut self) -> DocId {
-        self.push(Doc::HardLine)
+        HARD_LINE_ID
     }
 
+    #[inline]
     pub fn empty_line(&mut self) -> DocId {
-        self.push(Doc::EmptyLine)
+        EMPTY_LINE_ID
     }
 
     pub fn indent(&mut self, d: DocId) -> DocId {
@@ -142,12 +187,23 @@ impl<'t> DocArena<'t> {
         self.push(Doc::LineSuffix(d))
     }
 
+    #[inline]
     pub fn break_parent(&mut self) -> DocId {
-        self.push(Doc::BreakParent)
+        BREAK_PARENT_ID
     }
 
     pub fn concat(&mut self, ds: impl IntoIterator<Item = DocId>) -> DocId {
-        self.push(Doc::Concat(ds.into_iter().collect()))
+        let start = self.concat_pool.len();
+        self.concat_pool.extend(ds);
+        let len = self.concat_pool.len() - start;
+        match len {
+            0 => NIL_ID,
+            1 => self.concat_pool.pop().expect("len is 1"),
+            _ => self.push(Doc::Concat {
+                start: start as u32,
+                len: len as u32,
+            }),
+        }
     }
 
     pub fn verbatim(&mut self, r: Range<usize>) -> DocId {
@@ -193,7 +249,10 @@ pub fn print(
         indent: u32::from(indent),
         hard: forced_breaks(arena),
         modes: vec![None; arena.groups as usize],
-        out: Printed::default(),
+        out: Printed {
+            text: String::with_capacity(src.len() + src.len() / 8 + 16),
+            tok_out: Vec::with_capacity(arena.tokens.len()),
+        },
         pos: 0,
         pending: None,
         suffix: Vec::new(),
@@ -218,7 +277,7 @@ fn forced_breaks(arena: &DocArena<'_>) -> Vec<bool> {
             Doc::HardLine | Doc::EmptyLine | Doc::BreakParent => true,
             Doc::Indent(x) | Doc::Group { doc: x, .. } => at(x),
             Doc::IfBreak { flat, .. } => at(flat),
-            Doc::Concat(ds) => ds.iter().any(at),
+            Doc::Concat { start, len } => arena.concat_slice(*start, *len).iter().any(at),
             _ => false,
         };
         hard.push(h);
@@ -245,8 +304,22 @@ fn token_text<'a>(
     }
 }
 
+/// Fast display width for printable ASCII strings (no control chars, no newlines).
+#[inline]
+pub(crate) fn ascii_printable_width(s: &str) -> Option<usize> {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
 /// The display width of `s` up to its first line break, and whether it has one.
+#[inline]
 fn measure(s: &str) -> (i64, bool) {
+    if let Some(w) = ascii_printable_width(s) {
+        return (w as i64, false);
+    }
     match s.find(['\n', '\r']) {
         Some(i) => (s[..i].width() as i64, true),
         None => (s.width() as i64, false),
@@ -336,6 +409,12 @@ impl<'a> Printer<'a, '_> {
                 Doc::Nil | Doc::BreakParent => {}
                 // spaces at the start of a line go (a line suffix that moved to a line of
                 // its own starts with one): indentation is the printer's
+                Doc::Static(s) if self.pending.is_some() => {
+                    self.write(s.trim_start_matches(' '), mode);
+                }
+                Doc::Static(s) => {
+                    self.write(s, mode);
+                }
                 Doc::Text(s) if self.pending.is_some() => {
                     self.write(s.trim_start_matches(' '), mode);
                 }
@@ -350,8 +429,8 @@ impl<'a> Printer<'a, '_> {
                         .push((*id, start as u32, text.len() as u32));
                 }
                 Doc::Verbatim(r) => self.verbatim(r.clone(), ind, mode, &mut stack),
-                Doc::Concat(ds) => {
-                    for &x in ds.iter().rev() {
+                Doc::Concat { start, len } => {
+                    for &x in arena.concat_slice(*start, *len).iter().rev() {
                         push(&mut stack, ind, mode, x);
                     }
                 }
@@ -466,13 +545,20 @@ impl<'a> Printer<'a, '_> {
             };
             let text = match arena.get(d) {
                 Doc::Nil | Doc::BreakParent | Doc::LineSuffix(_) => continue,
+                Doc::Static(s) => s,
                 Doc::Text(s) => &**s,
                 Doc::Token { id, printed } => {
                     token_text(arena.tokens, src, *id, printed.as_deref())
                 }
                 Doc::Verbatim(r) => &src[r.clone()],
-                Doc::Concat(ds) => {
-                    cmds.extend(ds.iter().rev().map(|&x| (mode, Work::Doc(x))));
+                Doc::Concat { start, len } => {
+                    cmds.extend(
+                        arena
+                            .concat_slice(*start, *len)
+                            .iter()
+                            .rev()
+                            .map(|&x| (mode, Work::Doc(x))),
+                    );
                     continue;
                 }
                 Doc::Indent(x) => {
@@ -534,14 +620,18 @@ impl<'a> Printer<'a, '_> {
         }
         let start = self.out.text.len();
         self.out.text.push_str(s);
-        match s.rfind('\n') {
-            Some(i) => {
-                self.pos = s[i + 1..].width() as i64;
-                if mode == Mode::Flat {
-                    self.remeasure = true;
+        if let Some(w) = ascii_printable_width(s) {
+            self.pos += w as i64;
+        } else {
+            match s.rfind('\n') {
+                Some(i) => {
+                    self.pos = s[i + 1..].width() as i64;
+                    if mode == Mode::Flat {
+                        self.remeasure = true;
+                    }
                 }
+                None => self.pos += s.width() as i64,
             }
-            None => self.pos += s.width() as i64,
         }
         start
     }

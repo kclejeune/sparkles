@@ -227,7 +227,7 @@ pub fn format_chunk(raw: RawChunk, lang: Language, keep_quads: bool) -> Result<C
             ));
         }
     };
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(text.len() / 64 + 1);
     let mut versions = Vec::new();
     let mut at = 0;
     for (line, eol) in split_lines(&text) {
@@ -307,9 +307,7 @@ pub fn format_chunk(raw: RawChunk, lang: Language, keep_quads: bool) -> Result<C
 
     // the check: the printed lines parse to the same quads and scan to the same comments
     let unsafe_ = |check| FormatError::Unsafe { check };
-    let again =
-        parse(&blanked(&printed, &out_versions), lang).map_err(|_| unsafe_(Check::Graph))?;
-    if again != quads {
+    if !matches_quads(&blanked(&printed, &out_versions), lang, &quads) {
         return Err(unsafe_(Check::Graph));
     }
     for l in lines.iter().filter(|l| l.out.end > l.out.start) {
@@ -346,6 +344,42 @@ fn blanked<'t>(text: &'t str, ranges: &[Range<usize>]) -> Cow<'t, str> {
     }
     // spaces replace whole lines' UTF-8 sequences
     Cow::Owned(String::from_utf8(b).expect("whole lines blanked"))
+}
+
+/// Verify that `text` parses (as `lang`) to the exact same sequence of quads as `expected`,
+/// without allocating a second `Vec<Quad>`.
+fn matches_quads(text: &str, lang: Language, expected: &[Quad]) -> bool {
+    let mut exp = expected.iter();
+    match lang {
+        Language::NTriples => {
+            for res in NTriplesParser::new().for_slice(text) {
+                let Ok(t) = res else {
+                    return false;
+                };
+                let Some(q) = exp.next() else {
+                    return false;
+                };
+                if q.graph_name != GraphName::DefaultGraph
+                    || q.subject != t.subject
+                    || q.predicate != t.predicate
+                    || q.object != t.object
+                {
+                    return false;
+                }
+            }
+        }
+        _ => {
+            for res in NQuadsParser::new().for_slice(text) {
+                let Ok(got) = res else {
+                    return false;
+                };
+                if exp.next() != Some(&got) {
+                    return false;
+                }
+            }
+        }
+    }
+    exp.next().is_none()
 }
 
 /// The quads of `text` (N-Triples or N-Quads), or the first error's offset and message.

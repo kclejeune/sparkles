@@ -57,9 +57,10 @@ mod tests {
             nodes: vec![NodeData {
                 kind: crate::syntax::NodeKind::QueryUnit,
                 parent: None,
-                children: Vec::new(),
+                children: 0..0,
                 range: 0..src.len() as u32,
             }],
+            children_pool: Vec::new(),
         }
     }
 

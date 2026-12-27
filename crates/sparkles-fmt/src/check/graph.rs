@@ -92,9 +92,13 @@ pub fn parse(text: &str, lang: Language) -> Result<Vec<Quad>, FormatError> {
 }
 
 /// Whether `a` and `b` denote isomorphic datasets (duplicates do not count). The fast
-/// path relabels blank nodes in order of first occurrence and compares the sets of quads;
-/// when a reordering moved first occurrences, both sides are canonicalized.
+/// path checks lockstep order-preserving isomorphism without hashing, then relabels blank
+/// nodes in order of first occurrence and compares the sets of quads; when a reordering
+/// moved first occurrences, both sides are canonicalized.
 pub fn isomorphic(a: &[Quad], b: &[Quad]) -> bool {
+    if same_order_isomorphic_fixed(a, None, b, None) {
+        return true;
+    }
     // without a limit neither fails
     if relabeled(a, Stop::default()) == relabeled(b, Stop::default()) {
         return true;
@@ -105,6 +109,129 @@ pub fn isomorphic(a: &[Quad], b: &[Quad]) -> bool {
         d
     };
     canonical(a) == canonical(b)
+}
+
+/// Fast path for [`isomorphic`] and streaming slice verification: checks whether `a` and
+/// `b` have the same length and match quad-for-quad under a bijection on unlabeled blank
+/// nodes that keeps every blank node in `a_labels`/`b_labels` fixed to its own label.
+/// Returns `true` only when isomorphism is guaranteed; returns `false` to fall back to
+/// set-based comparison.
+pub(crate) fn same_order_isomorphic_fixed(
+    a: &[Quad],
+    a_labels: Option<&HashSet<String>>,
+    b: &[Quad],
+    b_labels: Option<&HashSet<String>>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut a_to_b: HashMap<&str, &str> = HashMap::new();
+    let mut b_to_a: HashMap<&str, &str> = HashMap::new();
+    fn match_blank<'a>(
+        ba: &'a BlankNode,
+        bb: &'a BlankNode,
+        a_labels: Option<&HashSet<String>>,
+        b_labels: Option<&HashSet<String>>,
+        a_to_b: &mut HashMap<&'a str, &'a str>,
+        b_to_a: &mut HashMap<&'a str, &'a str>,
+    ) -> bool {
+        let (sa, sb) = (ba.as_str(), bb.as_str());
+        let fa = a_labels.is_some_and(|l| l.contains(sa));
+        let fb = b_labels.is_some_and(|l| l.contains(sb));
+        if fa || fb {
+            return fa && fb && sa == sb;
+        }
+        match a_to_b.get(sa) {
+            Some(&mapped) => mapped == sb,
+            None => {
+                if b_to_a.contains_key(sb) {
+                    return false;
+                }
+                a_to_b.insert(sa, sb);
+                b_to_a.insert(sb, sa);
+                true
+            }
+        }
+    }
+    fn match_subject<'a>(
+        sa: &'a NamedOrBlankNode,
+        sb: &'a NamedOrBlankNode,
+        a_labels: Option<&HashSet<String>>,
+        b_labels: Option<&HashSet<String>>,
+        a_to_b: &mut HashMap<&'a str, &'a str>,
+        b_to_a: &mut HashMap<&'a str, &'a str>,
+    ) -> bool {
+        match (sa, sb) {
+            (NamedOrBlankNode::NamedNode(na), NamedOrBlankNode::NamedNode(nb)) => na == nb,
+            (NamedOrBlankNode::BlankNode(ba), NamedOrBlankNode::BlankNode(bb)) => {
+                match_blank(ba, bb, a_labels, b_labels, a_to_b, b_to_a)
+            }
+            _ => false,
+        }
+    }
+    fn match_term<'a>(
+        ta: &'a Term,
+        tb: &'a Term,
+        a_labels: Option<&HashSet<String>>,
+        b_labels: Option<&HashSet<String>>,
+        a_to_b: &mut HashMap<&'a str, &'a str>,
+        b_to_a: &mut HashMap<&'a str, &'a str>,
+    ) -> bool {
+        match (ta, tb) {
+            (Term::NamedNode(na), Term::NamedNode(nb)) => na == nb,
+            (Term::Literal(la), Term::Literal(lb)) => la == lb,
+            (Term::BlankNode(ba), Term::BlankNode(bb)) => {
+                match_blank(ba, bb, a_labels, b_labels, a_to_b, b_to_a)
+            }
+            (Term::Triple(tra), Term::Triple(trb)) => {
+                tra.predicate == trb.predicate
+                    && match_subject(
+                        &tra.subject,
+                        &trb.subject,
+                        a_labels,
+                        b_labels,
+                        a_to_b,
+                        b_to_a,
+                    )
+                    && match_term(&tra.object, &trb.object, a_labels, b_labels, a_to_b, b_to_a)
+            }
+            _ => false,
+        }
+    }
+    for (qa, qb) in a.iter().zip(b.iter()) {
+        if qa.predicate != qb.predicate {
+            return false;
+        }
+        let graph_ok = match (&qa.graph_name, &qb.graph_name) {
+            (GraphName::DefaultGraph, GraphName::DefaultGraph) => true,
+            (GraphName::NamedNode(na), GraphName::NamedNode(nb)) => na == nb,
+            (GraphName::BlankNode(ba), GraphName::BlankNode(bb)) => {
+                match_blank(ba, bb, a_labels, b_labels, &mut a_to_b, &mut b_to_a)
+            }
+            _ => false,
+        };
+        if !graph_ok
+            || !match_subject(
+                &qa.subject,
+                &qb.subject,
+                a_labels,
+                b_labels,
+                &mut a_to_b,
+                &mut b_to_a,
+            )
+            || !match_term(
+                &qa.object,
+                &qb.object,
+                a_labels,
+                b_labels,
+                &mut a_to_b,
+                &mut b_to_a,
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The work [`isomorphic_bounded`] spends searching for a blank node mapping, counted in

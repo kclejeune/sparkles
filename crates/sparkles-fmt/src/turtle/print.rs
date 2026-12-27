@@ -32,7 +32,7 @@ use crate::sparql::print::Ctx;
 use crate::syntax::NodeKind;
 use crate::tree::{Element, NodeId, TokenId, Tree};
 use crate::trivia::{self, CommentRules, Comments};
-use crate::{DirectiveStyle, FormatError, Options};
+use crate::{DirectiveStyle, FormatError, Options, OutputStyle};
 use prune::Pruned;
 use std::ops::{Deref, DerefMut};
 use unicode_width::UnicodeWidthStr;
@@ -82,6 +82,10 @@ impl<'a, 's> Tx<'a, 's> {
         }
     }
 
+    pub fn minified(&self) -> bool {
+        self.opts.style == OutputStyle::Minified
+    }
+
     /// `doc` with `n`'s comments around it (detached, leading and trailing).
     pub fn wrap(&mut self, n: NodeId, doc: DocId) -> DocId {
         let cx = &mut self.cx;
@@ -101,6 +105,7 @@ impl<'a, 's> Tx<'a, 's> {
                 Doc::Nil | Doc::SoftLine | Doc::LineSuffix(_) => continue,
                 Doc::HardLine | Doc::EmptyLine | Doc::BreakParent => return None,
                 Doc::Line => " ",
+                Doc::Static(s) => s,
                 Doc::Text(s) => s,
                 Doc::Token { id, printed } => match printed {
                     Some(p) => p,
@@ -115,14 +120,18 @@ impl<'a, 's> Tx<'a, 's> {
                     stack.push(*flat);
                     continue;
                 }
-                Doc::Concat(ds) => {
-                    stack.extend(ds.iter().rev());
+                Doc::Concat { start, len } => {
+                    stack.extend(arena.concat_slice(*start, *len).iter().rev());
                     continue;
                 }
             };
-            match text.find(['\n', '\r']) {
-                Some(i) => return Some((width + text[..i].width(), true)),
-                None => width += text.width(),
+            if let Some(w) = doc::ascii_printable_width(text) {
+                width += w;
+            } else {
+                match text.find(['\n', '\r']) {
+                    Some(i) => return Some((width + text[..i].width(), true)),
+                    None => width += text.width(),
+                }
             }
         }
         Some((width, false))
@@ -159,14 +168,11 @@ pub fn print(
         tx.keys = Some(Box::new(Tx::new(tree, &plain, opts, trig)));
     }
     let root = node(&mut tx, tree.root());
-    doc::print(
-        &tx.arena,
-        root,
-        tree.src,
-        opts.line_width,
-        opts.indent_width,
-        opts.deadline,
-    )
+    let (width, indent) = match opts.style {
+        OutputStyle::Pretty => (opts.line_width, opts.indent_width),
+        OutputStyle::Minified => (u16::MAX, 0),
+    };
+    doc::print(&tx.arena, root, tree.src, width, indent, opts.deadline)
 }
 
 /// The document of node `n`, with its comments; a node under `# sparkles-fmt: ignore`
@@ -299,16 +305,18 @@ fn document(tx: &mut Tx<'_, '_>, n: NodeId) -> DocId {
             }
         });
     }
+    let minified = tx.minified();
     let mut prev: Option<(bool, bool)> = None;
     for (i, &(doc, blank_before, directives, multi, only_blocks)) in printed.iter().enumerate() {
         if let Some((prev_directives, prev_multi)) = prev {
             // comment blocks alone are detached before the next statement the next time,
             // and spaced like one: a blank line next to a multi-line statement
             let next_multi = printed.get(i + 1).is_some_and(|n| n.3);
-            let blank = blank_before
-                || (prev_directives && !directives)
-                || (only_blocks && !prev_directives && (prev_multi || next_multi))
-                || (!prev_directives && !directives && (prev_multi || multi));
+            let blank = !minified
+                && (blank_before
+                    || (prev_directives && !directives)
+                    || (only_blocks && !prev_directives && (prev_multi || next_multi))
+                    || (!prev_directives && !directives && (prev_multi || multi)));
             parts.push(match blank {
                 true => tx.empty_line(),
                 false => tx.hard_line(),
@@ -514,10 +522,11 @@ fn end_blocks(tx: &mut Tx<'_, '_>, pruned: &Pruned, items: &mut Vec<(NodeId, Doc
 /// The documents one per line, a blank line before those that ask for one (never before
 /// the first).
 fn lines(tx: &mut Tx<'_, '_>, items: &[(NodeId, DocId, bool)]) -> DocId {
+    let minified = tx.minified();
     let mut parts = Vec::new();
     for (k, &(_, doc, blank)) in items.iter().enumerate() {
         if k > 0 {
-            parts.push(match blank {
+            parts.push(match !minified && blank {
                 true => tx.empty_line(),
                 false => tx.hard_line(),
             });
@@ -560,6 +569,22 @@ fn directive(tx: &mut Tx<'_, '_>, n: NodeId) -> DocId {
             Some(t) => tx.tok(t),
             None => tx.text("."),
         });
+    }
+    if tx.minified() {
+        let mut parts = Vec::with_capacity(words.len() * 2);
+        let is_prefix = tx.tree.kind(n) == NodeKind::PrefixDecl;
+        for (idx, d) in words.into_iter().enumerate() {
+            // In `PREFIX ex:<iri>` / `@prefix ex:<iri>.`, omit spaces around `:`/`<` and `.`
+            if idx > 0 {
+                let no_space =
+                    (is_prefix && idx == 2) || (turtle && idx == if is_prefix { 3 } else { 2 });
+                if !no_space {
+                    parts.push(tx.space());
+                }
+            }
+            parts.push(d);
+        }
+        return tx.concat(parts);
     }
     tx.spaced(words)
 }
@@ -607,7 +632,11 @@ fn graph_block(tx: &mut Tx<'_, '_>, n: NodeId) -> (DocId, bool) {
         Some(t) => tx.tok(t),
         None => tx.text("}"),
     };
-    let indent = usize::from(tx.opts.indent_width);
+    let minified = tx.minified();
+    let indent = match minified {
+        true => 0,
+        false => usize::from(tx.opts.indent_width),
+    };
     let body = statement_list(tx, &statements, indent);
     let dangling = tx.dangling(n, !statements.is_empty());
     let multi = body.is_some() || dangling.is_some();
@@ -626,6 +655,11 @@ fn graph_block(tx: &mut Tx<'_, '_>, n: NodeId) -> (DocId, bool) {
             tx.concat([open, inner, hl, close])
         }
     };
+    if minified && !head.is_empty() {
+        let h = tx.spaced(head);
+        let doc = tx.concat([h, block]);
+        return (tx.wrap(n, doc), multi);
+    }
     head.push(block);
     let doc = tx.spaced(head);
     (tx.wrap(n, doc), multi)
@@ -635,6 +669,7 @@ fn graph_block(tx: &mut Tx<'_, '_>, n: NodeId) -> (DocId, bool) {
 /// between two of them where the source had one or where either prints on several
 /// lines; `None` when there are none.
 fn statement_list(tx: &mut Tx<'_, '_>, statements: &[NodeId], indent: usize) -> Option<DocId> {
+    let minified = tx.minified();
     let mut parts = Vec::new();
     let mut prev_multi = None;
     for p in statement_order(tx, statements) {
@@ -645,7 +680,7 @@ fn statement_list(tx: &mut Tx<'_, '_>, statements: &[NodeId], indent: usize) -> 
             None => doc,
         };
         if let Some(prev_multi) = prev_multi {
-            let blank = prev_multi || multi || p.blank;
+            let blank = !minified && (prev_multi || multi || p.blank);
             parts.push(match blank {
                 true => tx.empty_line(),
                 false => tx.hard_line(),
@@ -1016,6 +1051,21 @@ mod tests {
                 "PREFIX ex: <http://example.org/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n<http://example.org/s> ex:p '1'^^xsd:integer, \"1\"^^xsd:decimal, '''a\nb''', 'it\\'s' ; ex:q <http://example.org/a.>, \"x\"@EN ."
             ),
             "PREFIX ex: <http://example.org/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n\nex:s\n  ex:p 1, \"1\"^^xsd:decimal, \"\"\"a\nb\"\"\", \"it's\" ;\n  ex:q <http://example.org/a.>, \"x\"@EN ;\n.\n"
+        );
+    }
+
+    #[test]
+    fn minified_style_is_compact_comment_safe_and_idempotent() {
+        let min = Options::minified();
+        let src = "@prefix ex: <http://example.org/> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\nex:s ex:p 1, 2 ; rdf:type ex:C ; ex:b [ ex:x 1 ; ex:y ( 1 2 3 ) ] .\n\n# keep me\nex:t ex:p 'ok' . # trail\n";
+        assert_eq!(
+            fmt_with(src, false, &min),
+            "PREFIX ex:<http://example.org/>\nPREFIX rdf:<http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nex:s a ex:C;ex:p 1,2;ex:b [ex:x 1;ex:y (1 2 3)] .\n# keep me\nex:t ex:p \"ok\" . # trail\n"
+        );
+        let trig_src = "PREFIX ex: <http://example.org/>\n\nGRAPH ex:g {\n  ex:a ex:p 1 ; ex:q 2 .\n  ex:b ex:p 3 .\n}\n";
+        assert_eq!(
+            fmt_with(trig_src, true, &min),
+            "PREFIX ex:<http://example.org/>\nGRAPH ex:g{\nex:a ex:p 1;ex:q 2 .\nex:b ex:p 3 .\n}\n"
         );
     }
 }

@@ -117,6 +117,7 @@ fn option_sets() -> Vec<(&'static str, Options)> {
                 ..Options::default()
             },
         ),
+        ("minified", Options::minified()),
     ]
 }
 
@@ -772,4 +773,134 @@ fn memory_child() {
 #[test]
 fn memory_stays_bounded() {
     common::run_memory_child(MEMORY_CHILD);
+}
+
+/// Large (> 256 KiB) Turtle and TriG inputs formatted via transparent chunking in
+/// `format()` and via parallel `format_turtle_stream()` match single-shot whole-document
+/// formatting (`check::run`) byte-for-byte, including comments, blank-line groups,
+/// multiline strings, `[...]`/`(...)` lists, `GRAPH { ... }` blocks, mid-file directive
+/// redefinitions, and both `pretty` and `minified` styles.
+#[test]
+fn large_chunked_and_parallel_match_single_shot() {
+    use sparkles_fmt::format_turtle_stream;
+    use sparkles_fmt::turtle::Turtle;
+
+    let mut ttl = String::from(
+        "# Large Turtle equivalence fixture\n\n@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\n",
+    );
+    let mut i = 0u64;
+    while ttl.len() < 320 << 10 {
+        match i % 6 {
+            0 => ttl.push_str(&format!(
+                "<http://example.org/s{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ex:C ; ex:n \"{i}\"^^xsd:integer ; ex:list ( 1 2 {i} ) .\n\n"
+            )),
+            1 => ttl.push_str(&format!(
+                "# group {i}\nex:s{i} ex:p [ ex:a 1 ; ex:b 'single' ] ; ex:q ex:x, ex:y . # trail {i}\n"
+            )),
+            2 => ttl.push_str(&format!(
+                "_:b{i} ex:note '''line 1 of {i}\nline 2 of {i}''' .\n\n\n"
+            )),
+            3 if i % 600 == 3 => ttl.push_str(&format!(
+                "BASE <http://example.org/base{i}/>\nPREFIX rel: <rel/>\n<local> rel:p <http://example.org/s{i}> .\n"
+            )),
+            4 => ttl.push_str(&format!(
+                "# sparkles-fmt: ignore\nex:raw{i}   ex:p   'kept' .\n"
+            )),
+            _ => ttl.push_str(&format!("ex:t{i} ex:p ex:o{i} .\n")),
+        }
+        i += 1;
+    }
+
+    let mut trig =
+        String::from("# Large TriG equivalence fixture\n\nPREFIX ex: <http://example.org/>\n\n");
+    let mut g = 0u64;
+    while trig.len() < 320 << 10 {
+        trig.push_str(&format!("GRAPH ex:g{g} {{\n"));
+        for j in 0..40u64 {
+            let id = g * 40 + j;
+            match j % 3 {
+                0 => trig.push_str(&format!(
+                    "  ex:s{id} a ex:Item ; ex:val [ ex:k {id} ] ; ex:seq ( 1 {id} ) .\n"
+                )),
+                1 => trig.push_str(&format!("  # note {id}\n  ex:s{id} ex:p \"v{id}\" . # t\n")),
+                _ => trig.push_str(&format!("  _:n{id} ex:p '''a\nb{id}''' .\n")),
+            }
+        }
+        trig.push_str("}\n\n");
+        g += 1;
+    }
+
+    for (name, text, trig_flag) in [("turtle", &ttl, false), ("trig", &trig, true)] {
+        let language = lang(trig_flag);
+        for (label, opts) in [
+            ("pretty", Options::default()),
+            ("minified", Options::minified()),
+            (
+                "pruned",
+                Options {
+                    prune_prefixes: true,
+                    ..Options::default()
+                },
+            ),
+        ] {
+            let single_shot =
+                sparkles_fmt::check::run(&Turtle { trig: trig_flag }, text, &opts).unwrap();
+            let chunked = format(text, language, &opts).unwrap();
+            assert_eq!(
+                chunked.text, single_shot.text,
+                "{name}/{label}: transparent chunked format() differed from single-shot"
+            );
+            assert_eq!(chunked.changed, single_shot.changed);
+
+            let mut par_out = Vec::new();
+            let par_cfg = StreamConfig {
+                window_bytes: 32 << 10,
+                read_bytes: 32 << 10,
+                threads: 4,
+                ..StreamConfig::default()
+            };
+            format_turtle_stream(
+                || Ok(text.as_bytes()),
+                &mut par_out,
+                language,
+                &opts,
+                &par_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(par_out).unwrap(),
+                single_shot.text,
+                "{name}/{label}: parallel stream differed from single-shot"
+            );
+
+            let mut seq_out = Vec::new();
+            let seq_cfg = StreamConfig {
+                window_bytes: 32 << 10,
+                read_bytes: 32 << 10,
+                threads: 1,
+                ..StreamConfig::default()
+            };
+            format_turtle_stream(
+                || Ok(text.as_bytes()),
+                &mut seq_out,
+                language,
+                &opts,
+                &seq_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(seq_out).unwrap(),
+                single_shot.text,
+                "{name}/{label}: single-threaded stream differed from single-shot"
+            );
+
+            // Idempotence on the formatted output through transparent chunking.
+            let again = format(&chunked.text, language, &opts).unwrap();
+            assert_eq!(again.text, chunked.text, "{name}/{label}: not idempotent");
+            assert!(
+                !again.changed,
+                "{name}/{label}: second format reported changed"
+            );
+        }
+    }
 }
