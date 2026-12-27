@@ -22,6 +22,7 @@
   import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
+  import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import {
     MAIN,
@@ -163,11 +164,16 @@
     void target;
     void includeReasoning;
     void analysisProfile;
-    const key = `${name}\0${source}\0${target}`;
+    if (!auth.loaded) return;
+    // what one caller compared and chose is not the next one's
+    const key = `${name}\0${source}\0${target}\0${principalKey(auth.who)}`;
     untrack(() => {
       preview = null;
       dry = null;
       if (key !== comparisonKey) {
+        runs.claim('merge');
+        merging = false;
+        message = '';
         lastPair = '';
         moved = false;
         changeLimit = CHANGE_LIMIT;
@@ -312,37 +318,49 @@
       (!renew || reviewed) &&
       !loading &&
       !merging &&
-      canMerge,
+      canMerge &&
+      auth.holder(name, 'write') !== null,
   );
 
   async function merge() {
     if (!preview || !ready) return;
+    const [ds, from, into] = [name, source, target];
+    const owns = runs.claim('merge');
+    const lease = auth.lease(ds, 'write', () => owns() && !readOnly);
+    if (!lease) return;
     merging = true;
     error = null;
     refused = null;
     note = null;
     try {
-      const r = await api.merge(name, {
-        source,
-        target,
-        resolutions: resolutions.length ? resolutions : undefined,
-        onConflict: onConflict !== 'fail' ? onConflict : undefined,
-        expect,
-        ...override,
-        message: message.trim() || undefined,
-      });
+      const r = await api.merge(
+        ds,
+        {
+          source: from,
+          target: into,
+          resolutions: resolutions.length ? resolutions : undefined,
+          onConflict: onConflict !== 'fail' ? onConflict : undefined,
+          expect,
+          ...override,
+          message: message.trim() || undefined,
+        },
+        lease.beforeSend,
+      );
       if (r.upToDate) {
-        preview = r;
+        if (owns()) preview = r;
         return;
       }
-      toasts.push(
-        'success',
-        `Merged ${source} into ${target}`,
-        r.commit ? `commit ${r.commit.seq} · ${mergeChanges(r)}` : mergeChanges(r),
-      );
-      goto(datasetHref(target));
+      if (lease.mine())
+        toasts.push(
+          'success',
+          `Merged ${from} into ${into}`,
+          r.commit ? `commit ${r.commit.seq} · ${mergeChanges(r)}` : mergeChanges(r),
+        );
+      if (owns()) goto(datasetHref(into));
     } catch (e) {
-      if (e instanceof api.ApiError && e.code === 'head-moved') {
+      if (!owns()) {
+        if (lease.mine()) toasts.error(`Could not merge ${from} into ${into}`, e);
+      } else if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = `${source} or ${target} changed while you were reviewing. Check the conflicts and changes again, then merge.`;
         void load();
       } else if (gateFailure(e)) {
@@ -358,7 +376,7 @@
         void load();
       } else error = api.errorMessage(e);
     } finally {
-      merging = false;
+      if (owns()) merging = false;
     }
   }
 

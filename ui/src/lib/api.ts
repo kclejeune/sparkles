@@ -1016,7 +1016,8 @@ export const deleteDataset = (ds: string) =>
 export const datasetStats = (ds: string, at?: string, signal?: AbortSignal, retry?: PollRetry) =>
   json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, { signal, retry });
 
-export const compact = (ds: string) => json<Task>(`/$/compact/${enc(ds)}`, { method: 'POST' });
+export const compact = (ds: string, beforeSend?: () => void) =>
+  json<Task>(`/$/compact/${enc(ds)}`, { method: 'POST', beforeSend });
 
 /** `GET /$/compaction/{ds}`. */
 export const compactionStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
@@ -2856,19 +2857,27 @@ export const updateBranch = (
   ds: string,
   name: string,
   body: { name?: string; protected?: boolean; note?: string | null },
+  beforeSend?: () => void,
 ) =>
   json<Branch & { grantsChanged?: number }>(`/$/branches/${enc(ds)}/${enc(name)}`, {
     ...jsonBody(body),
     method: 'PATCH',
+    beforeSend,
   });
 
 /**
  * `DELETE /$/branches/{ds}/{name}`. Without `force`, a branch with unmerged commits answers
  * `409` `unmerged`, and a branch that others start from answers `409` `has-children`.
  */
-export async function deleteBranch(ds: string, name: string, force = false): Promise<void> {
+export async function deleteBranch(
+  ds: string,
+  name: string,
+  force = false,
+  beforeSend?: () => void,
+): Promise<void> {
   await request(`/$/branches/${enc(ds)}/${enc(name)}${force ? '?force=true' : ''}`, {
     method: 'DELETE',
+    beforeSend,
   });
 }
 
@@ -2936,8 +2945,8 @@ export function mergePreview(
  * since answers `409` `head-moved`. Conflicts answer `409` `merge-conflict` with the
  * report as the error's `body`.
  */
-export const merge = (ds: string, body: MergeRequest) =>
-  json<MergeOutcome>(`/$/merge/${enc(ds)}`, jsonBody(body));
+export const merge = (ds: string, body: MergeRequest, beforeSend?: () => void) =>
+  json<MergeOutcome>(`/$/merge/${enc(ds)}`, { ...jsonBody(body), beforeSend });
 
 /** A choice for conflicts: per graph, per subject or per cell (terms in N-Triples). */
 export type Resolution = {

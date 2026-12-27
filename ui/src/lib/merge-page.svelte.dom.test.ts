@@ -1,0 +1,160 @@
+// The merge page's Merge button when the caller, the branches or the page change under it.
+import { mount, unmount } from 'svelte';
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import { setAuthHooks } from './api';
+import { toasts } from './app.svelte';
+import { auth } from './auth.svelte';
+import { may, reply, settle, signIn, SimServer, type, type Grant, type Request } from './auth-sim';
+import MergePage from '../routes/datasets/[name]/merge/+page.svelte';
+
+const compare = (source: string) =>
+  new URL(`http://localhost/ui/datasets/wiki/merge?source=${source}&target=main`);
+const location = $state({ url: compare('dev') });
+const visited: string[] = [];
+vi.mock('$app/navigation', () => ({ goto: (to: string) => void visited.push(to) }));
+vi.mock('$app/state', () => ({
+  page: {
+    params: { name: 'wiki' },
+    get url() {
+      return location.url;
+    },
+  },
+}));
+
+class MergeServer extends SimServer {
+  merges: string[] = [];
+
+  constructor() {
+    super(['wiki']);
+  }
+
+  protected answer({ method, path, url, body }: Request): Response {
+    const sent = body as { source: string; target: string; dryRun?: boolean } | null;
+    const source = sent?.source ?? url.searchParams.get('source');
+    const outcome = {
+      source: { branch: source, seq: 3 },
+      target: { branch: 'main', seq: 2 },
+      base: { branch: 'main', seq: 1 },
+      changes: { inserted: 1, deleted: 0 },
+      conflictCount: 0,
+    };
+    if (path === '/$/server') return reply({ readOnly: false });
+    if (path.startsWith('/$/branches/')) return reply({ branches: [] });
+    if (path !== '/$/merge/wiki') return reply({ error: 'not here' }, 404);
+    if (method === 'GET') return reply(outcome);
+    if (sent?.dryRun) {
+      const changes = { total: 0, limit: 500, truncated: false, quads: [] };
+      return reply({ dryRun: true, wouldCommit: true, outcome: 'commit', head: 2, changes });
+    }
+    this.merges.push(`${source} for ${this.confirmed?.name}`);
+    if (!may(this.confirmed, 'write')) this.faults.push('a merge without write access');
+    return reply(outcome);
+  }
+}
+
+let server = new MergeServer();
+beforeAll(async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  const first = auth.ensure();
+  await settle(server);
+  server.answerRead();
+  await first;
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+beforeEach(() => document.body.replaceChildren());
+
+const mergeButton = () =>
+  [...document.querySelectorAll<HTMLButtonElement>('button.primary')].find((b) =>
+    b.textContent?.includes('Merge'),
+  );
+/** The dry run follows a moment after the comparison. */
+async function reviewed() {
+  await settle(server);
+  vi.advanceTimersByTime(300);
+  await settle(server);
+}
+async function open() {
+  server = new MergeServer();
+  toasts.items = [];
+  visited.length = 0;
+  location.url = compare('dev');
+  await signIn(server);
+  const component = mount(MergePage, { target: document.body });
+  await reviewed();
+  expect(mergeButton()?.disabled).toBe(false);
+  let mounted = true;
+  return async () => {
+    if (mounted) await unmount(component);
+    mounted = false;
+  };
+}
+
+const takeOver = async (grant: Grant, name: 'alice' | 'bob') => {
+  server.caller = { name, grant };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+};
+const ENDINGS: [string, (close: () => Promise<void>) => Promise<void>][] = [
+  ['another caller', () => takeOver('write', 'bob')],
+  ['a new read of the caller', async () => void auth.recheck()],
+  ['a lost grant', () => takeOver('read', 'alice')],
+  ['another comparison', async () => void (location.url = compare('other'))],
+  ['the page closing', (close) => close()],
+];
+
+test.each(ENDINGS)('%s stops a merge before it is sent', async (_, end) => {
+  const close = await open();
+  const token = Promise.withResolvers<void>();
+  setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+  try {
+    mergeButton()?.click();
+    await settle(server);
+    await end(close);
+    await settle(server);
+    token.resolve();
+    await settle(server);
+    expect(server.merges).toEqual([]);
+    expect(visited).toEqual([]);
+  } finally {
+    setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+    await close();
+  }
+});
+
+test.each([ENDINGS[3], ENDINGS[4]])('%s keeps a late merge from navigating', async (_, end) => {
+  const close = await open();
+  server.holding = true;
+  mergeButton()?.click();
+  await settle(server);
+  expect(server.merges).toEqual(['dev for alice']);
+  await end(close);
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(visited).toEqual([]);
+  expect(toasts.items.map((t) => t.text)).toEqual(['Merged dev into main']);
+  await close();
+});
+
+test('a merge message does not pass to another caller', async () => {
+  const close = await open();
+  const message = () => document.querySelector<HTMLInputElement>('.message input')!;
+  type(message(), 'from alice');
+  await takeOver('write', 'alice');
+  await reviewed();
+  expect(message().value).toBe('from alice');
+  await takeOver('write', 'bob');
+  await reviewed();
+  expect(message().value).toBe('');
+  mergeButton()?.click();
+  await settle(server);
+  expect(server.merges).toEqual(['dev for bob']);
+  expect(server.faults).toEqual([]);
+  expect(visited).toHaveLength(1);
+  await close();
+});

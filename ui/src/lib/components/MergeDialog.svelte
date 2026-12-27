@@ -5,10 +5,11 @@
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import { MAIN, mergeChanges, remainingConflicts } from '$lib/branches';
   import { mergeHref } from '$lib/merge-page';
   import { LatestRun } from '$lib/supersede';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
 
@@ -37,13 +38,23 @@
   let loading = $state(false);
   let merging = $state(false);
   const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
+  endWithCaller({
+    open: () => open,
+    access: () => ({ ds: name, need: 'write' }),
+    end: () => (open = false),
+  });
+  const holds = $derived(auth.holder(name, 'write') !== null);
 
   const targets = $derived(branches.filter((b) => b.name !== source));
 
   /** Resolve the conflicts on the merge page. */
   function openPage() {
+    // closing the dialog clears the source
+    const href = mergeHref(resolve('/datasets/[name]', { name }), source, target);
     open = false;
-    goto(mergeHref(resolve('/datasets/[name]', { name }), source, target));
+    goto(href);
   }
 
   // a new source starts at its upstream
@@ -52,15 +63,19 @@
     const from = source;
     untrack(() => {
       target = branches.find((b) => b.name === from)?.upstream ?? MAIN;
-      note = null;
+      preview = null;
+      error = note = null;
+      merging = false;
     });
+    // a closed dialog waits for no preview and no merge
+    return () => runs.abortAll();
   });
 
   async function load() {
     const owns = runs.claim('preview');
     loading = true;
     try {
-      const p = await api.mergePreview(name, source, target);
+      const p = await api.mergePreview(name, source, target, runs.signal('preview'));
       if (!owns()) return;
       preview = p;
       error = null;
@@ -75,42 +90,60 @@
   }
 
   $effect(() => {
-    if (open && source && target) void load();
+    if (!open || !source || !target || !holds) return;
+    void load();
+    return () => void runs.claim('preview');
   });
 
   const conflicts = $derived(preview ? remainingConflicts(preview) > 0 : false);
-  const canMerge = $derived(!!preview && !preview.upToDate && !conflicts && !loading && !merging);
+  const canMerge = $derived(
+    !!preview && !preview.upToDate && !conflicts && !loading && !merging && holds,
+  );
 
   async function merge() {
-    if (!preview) return;
+    if (!preview || !canMerge) return;
+    const [ds, from, into] = [name, source, target];
+    const owns = runs.claim('merge');
+    const lease = auth.lease(ds, 'write', owns);
+    if (!lease) return;
     merging = true;
     note = null;
     try {
-      const r = await api.merge(name, {
-        source,
-        target,
-        expect: { source: preview.source.seq, target: preview.target.seq },
-      });
+      const r = await api.merge(
+        ds,
+        {
+          source: from,
+          target: into,
+          expect: { source: preview.source.seq, target: preview.target.seq },
+        },
+        lease.beforeSend,
+      );
       if (r.upToDate) {
-        preview = r;
+        if (owns()) preview = r;
         return;
       }
-      toasts.push(
-        'success',
-        `Merged ${source} into ${target}`,
-        r.commit ? `commit ${r.commit.seq} · ${mergeChanges(r)}` : mergeChanges(r),
-      );
-      open = false;
-      onmerged?.(r);
+      if (lease.mine())
+        toasts.push(
+          'success',
+          `Merged ${from} into ${into}`,
+          r.commit ? `commit ${r.commit.seq} · ${mergeChanges(r)}` : mergeChanges(r),
+        );
+      if (owns()) open = false;
+      if (!destroyed && name === ds) onmerged?.(r);
     } catch (e) {
-      if (e instanceof api.ApiError && (e.code === 'merge-conflict' || e.code === 'gate-failed'))
+      if (!owns()) {
+        if (lease.mine()) toasts.error(`Could not merge ${from} into ${into}`, e);
+      } else if (
+        e instanceof api.ApiError &&
+        (e.code === 'merge-conflict' || e.code === 'gate-failed')
+      )
         openPage();
       else if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = `${source} or ${target} changed since the preview. Check the new preview and merge again.`;
         void load();
       } else error = api.errorMessage(e);
     } finally {
-      merging = false;
+      if (owns()) merging = false;
     }
   }
 </script>
@@ -119,7 +152,12 @@
   <div class="merge">
     <label class="target">
       <span>Merge <strong class="mono">{source}</strong> into</span>
-      <select class="select sm mono" bind:value={target} aria-label="Target branch">
+      <select
+        class="select sm mono"
+        bind:value={target}
+        disabled={merging}
+        aria-label="Target branch"
+      >
         {#each targets as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
       </select>
     </label>

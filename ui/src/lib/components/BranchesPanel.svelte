@@ -2,8 +2,10 @@
   import BranchGate from './BranchGate.svelte';
   let gateBranch = $state('');
   import { resolve } from '$app/paths';
+  import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import {
     aheadBehind,
     deleteWarning,
@@ -15,6 +17,7 @@
   import { fmtCommitTime } from '$lib/commits';
   import { fmtInt, fmtRelative } from '$lib/format';
   import { normalizeAt, validAt } from '$lib/history';
+  import { LatestRun } from '$lib/supersede';
   import Icon from './Icon.svelte';
   import MergeDialog from './MergeDialog.svelte';
   import Modal from './Modal.svelte';
@@ -49,7 +52,59 @@
     onselect?: (branch: string) => void;
   } = $props();
 
+  // --- the actions: each acts on the dataset it started on, for the caller who started it ---
+  const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+  });
   let busy = $state(false);
+  /** Whether a confirmed caller may change the branches now. */
+  const holds = $derived(canEdit && auth.holder(name, 'admin') !== null);
+
+  /** One change of a branch, or null when the present caller may not make it. */
+  function action() {
+    const ds = name;
+    const shown = () => !destroyed && name === ds;
+    const lease = auth.lease(ds, 'admin', () => shown() && canEdit);
+    if (!lease || !canEdit || busy) return null;
+    const owns = runs.claim('action');
+    busy = true;
+    return {
+      ds,
+      /** Whether the panel still shows the dataset. */
+      shown,
+      mine: lease.mine,
+      beforeSend: lease.beforeSend,
+      done: () => {
+        if (owns()) busy = false;
+      },
+    };
+  }
+
+  // a change is read back once a caller is confirmed
+  let changed = $state<string | null>(null);
+  $effect(() => {
+    if (changed === null || auth.caller === null) return;
+    const current = changed === name;
+    changed = null;
+    if (current) untrack(() => onchange?.());
+  });
+
+  // another dataset has none of the forms and dialogs of this one
+  $effect(() => {
+    void name;
+    return () => {
+      runs.abortAll();
+      busy = formOpen = false;
+      renaming = deleting = merging = null;
+      gateBranch = '';
+    };
+  });
+  const ends = (open: () => boolean, end: () => void) =>
+    endWithCaller({ open, access: () => ({ ds: name, need: 'admin' }), may: () => canEdit, end });
+
   let formOpen = $state(false);
   let form = $state({ name: '', from: MAIN, at: '', note: '', protected: false });
   const formName = $derived(form.name.trim());
@@ -62,42 +117,56 @@
     if (formOpen) form = { name: '', from: current, at: '', note: '', protected: false };
   }
 
+  ends(
+    () => formOpen,
+    () => (formOpen = false),
+  );
+
   async function create(e: Event) {
     e.preventDefault();
     if (!nameOk || taken || !atOk) return;
-    busy = true;
+    const act = action();
+    if (!act) return;
+    const submitted = form;
     try {
-      const b = await api.createBranch(name, {
-        name: formName,
-        from: form.from,
-        at: normalizeAt(form.at) ?? undefined,
-        protected: form.protected || undefined,
-        note: form.note.trim() || undefined,
-      });
-      toasts.push('success', `Created branch ${b.name}`, `from ${fromLabel(b)}`);
-      formOpen = false;
-      onchange?.();
+      const b = await api.createBranch(
+        act.ds,
+        {
+          name: formName,
+          from: form.from,
+          at: normalizeAt(form.at) ?? undefined,
+          protected: form.protected || undefined,
+          note: form.note.trim() || undefined,
+        },
+        act.beforeSend,
+      );
+      if (act.mine()) toasts.push('success', `Created branch ${b.name}`, `from ${fromLabel(b)}`);
+      if (form === submitted) formOpen = false;
+      changed = act.ds;
     } catch (e) {
-      toasts.error('Could not create the branch', e);
+      if (act.mine()) toasts.error('Could not create the branch', e);
     } finally {
-      busy = false;
+      act.done();
     }
   }
 
   async function setProtected(b: api.Branch, on: boolean) {
-    busy = true;
+    const act = action();
+    if (!act) return;
     try {
-      await api.updateBranch(name, b.name, { protected: on });
-      toasts.push(
-        'success',
-        on ? `${b.name} is protected` : `${b.name} is no longer protected`,
-        on ? 'It takes changes through merges only.' : undefined,
-      );
-      onchange?.();
+      await api.updateBranch(act.ds, b.name, { protected: on }, act.beforeSend);
+      if (act.mine())
+        toasts.push(
+          'success',
+          on ? `${b.name} is protected` : `${b.name} is no longer protected`,
+          on ? 'It takes changes through merges only.' : undefined,
+        );
+      changed = act.ds;
     } catch (e) {
-      toasts.error(on ? 'Could not protect the branch' : 'Could not unprotect the branch', e);
+      if (act.mine())
+        toasts.error(on ? 'Could not protect the branch' : 'Could not unprotect the branch', e);
     } finally {
-      busy = false;
+      act.done();
     }
   }
 
@@ -107,26 +176,33 @@
     validBranchName(renameName) && !list?.some((b) => b.name === renameName),
   );
 
+  ends(
+    () => renaming != null,
+    () => (renaming = null),
+  );
+
   async function rename() {
     if (!renaming || !renameOk) return;
     const r = renaming;
-    busy = true;
+    const act = action();
+    if (!act) return;
     try {
-      const b = await api.updateBranch(name, r.branch.name, { name: renameName });
-      renaming = null;
-      toasts.push('success', `Renamed ${r.branch.name} to ${b.name}`);
-      if (b.grantsChanged)
+      const b = await api.updateBranch(act.ds, r.branch.name, { name: renameName }, act.beforeSend);
+      if (renaming === r) renaming = null;
+      if (act.mine()) toasts.push('success', `Renamed ${r.branch.name} to ${b.name}`);
+      if (act.mine() && b.grantsChanged)
         toasts.push(
           'info',
           'Update access grants',
           `${b.grantsChanged} grants still use the old name. Update them to give access to ${b.name}.`,
         );
-      if (current === r.branch.name) onselect?.(b.name);
-      onchange?.();
+      if (act.shown() && current === r.branch.name) onselect?.(b.name);
+      changed = act.ds;
     } catch (e) {
-      renaming = { ...r, error: api.errorMessage(e) };
+      if (renaming === r) r.error = api.errorMessage(e);
+      else if (act.mine()) toasts.error(`Could not rename ${r.branch.name}`, e);
     } finally {
-      busy = false;
+      act.done();
     }
   }
 
@@ -137,6 +213,11 @@
     error: string | null;
   } | null>(null);
 
+  ends(
+    () => deleting != null,
+    () => (deleting = null),
+  );
+
   function askDelete(b: api.Branch) {
     deleting = { branch: b, warning: deleteWarning(b), error: null };
   }
@@ -144,19 +225,23 @@
   async function remove() {
     if (!deleting) return;
     const d = deleting;
-    busy = true;
+    const act = action();
+    if (!act) return;
     try {
-      await api.deleteBranch(name, d.branch.name, d.warning != null);
-      toasts.push('success', `Deleted branch ${d.branch.name}`);
-      deleting = null;
-      if (current === d.branch.name) onselect?.(MAIN);
-      onchange?.();
+      await api.deleteBranch(act.ds, d.branch.name, d.warning != null, act.beforeSend);
+      if (act.mine()) toasts.push('success', `Deleted branch ${d.branch.name}`);
+      if (deleting === d) deleting = null;
+      if (act.shown() && current === d.branch.name) onselect?.(MAIN);
+      changed = act.ds;
     } catch (e) {
-      if (e instanceof api.ApiError && e.code === 'unmerged')
-        deleting = { ...d, warning: api.errorMessage(e), error: null };
-      else deleting = { ...d, error: api.errorMessage(e) };
+      if (deleting !== d) {
+        if (act.mine()) toasts.error(`Could not delete ${d.branch.name}`, e);
+      } else if (e instanceof api.ApiError && e.code === 'unmerged') {
+        d.warning = api.errorMessage(e);
+        d.error = null;
+      } else d.error = api.errorMessage(e);
     } finally {
-      busy = false;
+      act.done();
     }
   }
 
@@ -166,12 +251,7 @@
     return b === MAIN ? path : `${path}?branch=${encodeURIComponent(b)}`;
   };
 
-  let mergeOpen = $state(false);
-  let mergeSource = $state('');
-  function askMerge(b: api.Branch) {
-    mergeSource = b.name;
-    mergeOpen = true;
-  }
+  let merging = $state.raw<{ ds: string; source: string } | null>(null);
 
   const unsupported = $derived(
     error instanceof api.ApiError && (error.status === 404 || error.status === 501) && !list,
@@ -247,7 +327,7 @@
         <label class="check">
           <input type="checkbox" bind:checked={form.protected} /> Protected
         </label>
-        <button class="btn sm primary" disabled={busy || !nameOk || taken || !atOk}>
+        <button class="btn sm primary" disabled={busy || !holds || !nameOk || taken || !atOk}>
           {#if busy}<span class="spinner"></span>{/if} Create
         </button>
         {#if formName && (!nameOk || taken)}
@@ -346,7 +426,8 @@
                       class="btn ghost sm"
                       aria-label="Merge {b.name}"
                       title="Merge {b.name} into {b.upstream ?? MAIN}"
-                      onclick={() => askMerge(b)}><Icon name="merge" size={12} /> Merge</button
+                      onclick={() => (merging = { ds: name, source: b.name })}
+                      ><Icon name="merge" size={12} /> Merge</button
                     >
                   {/if}
                   {#if canEdit}
@@ -357,7 +438,7 @@
                         ? 'Unprotect: accept updates, uploads and loads again'
                         : 'Protect: take changes through merges only'}
                       aria-pressed={b.protected}
-                      disabled={busy}
+                      disabled={busy || !holds}
                       onclick={() => setProtected(b, !b.protected)}
                       ><Icon name="lock" size={12} /></button
                     >
@@ -413,7 +494,9 @@
   {/if}
   {#snippet actions()}
     <button class="btn" onclick={() => (renaming = null)}>Cancel</button>
-    <button class="btn primary" onclick={rename} disabled={busy || !renameOk}>Rename</button>
+    <button class="btn primary" onclick={rename} disabled={busy || !holds || !renameOk}
+      >Rename</button
+    >
   {/snippet}
 </Modal>
 
@@ -437,7 +520,7 @@
   {/if}
   {#snippet actions()}
     <button class="btn" onclick={() => (deleting = null)}>Cancel</button>
-    <button class="btn danger solid" onclick={remove} disabled={busy}>
+    <button class="btn danger solid" onclick={remove} disabled={busy || !holds}>
       {#if busy}<span class="spinner"></span>{/if}
       {deleting?.warning ? 'Delete anyway' : `Delete ${deleting?.branch.name ?? ''}`}
     </button>
@@ -446,11 +529,11 @@
 
 {#if list}
   <MergeDialog
-    bind:open={mergeOpen}
+    bind:open={() => merging?.ds === name, (open) => open || (merging = null)}
     {name}
-    source={mergeSource}
+    source={merging?.source ?? ''}
     branches={list}
-    onmerged={() => onchange?.()}
+    onmerged={() => (changed = name)}
   />
 {/if}
 

@@ -232,3 +232,16 @@ export function type(field: HTMLInputElement | null | undefined, value: string) 
   field.value = value;
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
+
+/** Choose an option of a menu by its place, as a user does. */
+export function choose(select: HTMLSelectElement | null | undefined, nth: number) {
+  if (!select || select.disabled || !select.options.length) return;
+  select.selectedIndex = nth % select.options.length;
+  // Svelte reads the choice with `:checked`, which happy-dom matches on no option
+  const chosen = select.options[select.selectedIndex];
+  select.querySelector = ((query: string) =>
+    query === ':checked'
+      ? chosen
+      : HTMLElement.prototype.querySelector.call(select, query)) as typeof select.querySelector;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+}
