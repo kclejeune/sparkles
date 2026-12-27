@@ -72,20 +72,27 @@ A bulk load reads several compressed N-Triples or N-Quads files at a time when t
 more large ones follow each other and hold most of the bytes of their run. One thread
 decompresses a file and cuts it into chunks, so a single file cannot keep a large
 parser pool busy. The number of files read at a time is at most a third of the build
-workers, and also depends on the memory plan's share for input chunks. All of them
+workers. It also depends on the memory plan, which must hold the input chunks of every
+file and the decompressors of all files but one. Each decompressor counts with the most
+memory that its format can ask for, which is 256 MiB for xz, 129 MiB for zstd and 1 MiB
+for gzip. A plan of 2 GiB therefore reads xz and zstd files one at a time. All files
 parse on the same workers and fill the same batches, so the batches need no more memory
-than those of one file. Large files start first. Blank node labels stay local to
-their file, and prefixes are taken in the order of the input. Sorting the terms of a
+than those of one file. Large files start first. Blank node labels stay local to their
+file and are freed when it ends, and prefixes are taken in the order of the input. The
+error reported for damaged files is that of the first one in the order of the input, so
+the files before a damaged one are read before the load fails. Sorting the terms of a
 batch holds 16 bytes per term until the sort ends.
 
 A build with memory for at least two sort orders at once also collects statistics and
-writes blocks on separate threads, and gives each sorted run its own reader thread
-when an order has at most eight runs. These readers hold up to about 4 MiB per run. While a large predicate is
-written in object order, the rows of the next predicates are already collected. Both
-share the same row allowance. Up to two predicates that exceeded it can have their
-temporary runs on disk at a time. A 62M-quad DBpedia
-sample with a budget of 7,000 MiB peaked at about 2.5 GiB of resident memory on `atlas`
-instead of 2.0 GiB, in a test build that cut its sorts into chunks of 16.5M rows.
+writes blocks on separate threads, and gives each sorted run its own reader thread when
+an order has at most eight runs. These readers hold up to about 4 MiB per run. While a
+large predicate is written in object order, the rows of the next predicates are already
+collected. All of them share the same row allowance, which also counts the queue of
+waiting predicates. Temporary runs of up to three predicates that exceeded it can be on
+disk at a time, which are the one being written, one that waits and the one being
+collected. A 62M-quad DBpedia sample with a budget of 7,000 MiB peaked at about 2.5 GiB
+of resident memory on `atlas` instead of 2.0 GiB, in a test build that cut its sorts into
+chunks of 16.5M rows.
 
 For a default graph that fits in memory, the builder can sort and write up to three
 orders at once. When the subject and predicate fit in 31 bits each plus a tag, a

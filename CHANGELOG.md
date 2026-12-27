@@ -11,8 +11,11 @@
   the keys less often than comparing them.
 - Permutation builds decode sorted runs, collect statistics and write blocks on separate
   threads, and collect the next predicates while a large one is written in object order.
-- A 62M-quad sample of DBpedia in 37 zstd files loads in 22.9 s instead of 31.8 s with 12
-  threads on `atlas`, with identical index files. The parse takes 10.7 s instead of 16.5 s.
+- The number of files read at a time also depends on the memory that their decompressors
+  can ask for. A load of damaged files reports the first one in the order of the input.
+- A 62M-quad sample of DBpedia in 37 zstd files loads in 23.0 s instead of 32.9 s with 12
+  threads and a budget of 7,700 MiB on `atlas`, with identical index files. The parse takes
+  10.8 s instead of 17.5 s.
 
 ### Resource catalog grants
 
