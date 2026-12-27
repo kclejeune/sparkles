@@ -77,9 +77,13 @@
   /**
    * Whether the caller may withdraw `t` here. The tab belongs to the catalog, so it takes a
    * grant to load every known source of what is withdrawn beside write access to the dataset.
-   * A source or a claim can reach any graph, so it takes the grant on all of them.
+   * A source or a claim can reach any graph, so it takes the grant on all of them. A source
+   * whose usage is not known yet could also be one of the graph's, so nothing is allowed
+   * before the provenance is complete.
    */
+  const provenance = $derived(sourceCatalog.knows(ids));
   function mayWithdraw(t: WithdrawalTarget): boolean {
+    if (!provenance) return false;
     const known = [
       ...graphs.map((g) => [g.graph, g.resource] as const),
       ...(shown?.plan.files ?? []).map((f) => [f.graph, f.source.resource] as const),
@@ -287,7 +291,9 @@
     target={withdrawal}
     {prefixes}
     canWrite={mayWithdraw}
-    needs="write access to this dataset and to its sources in the catalog"
+    needs={provenance || !auth.can(ds, 'write')
+      ? 'write access to this dataset and to its sources in the catalog'
+      : 'the complete provenance of this dataset, which has not been read'}
     suggestions={{
       graph: [
         ...new Set([

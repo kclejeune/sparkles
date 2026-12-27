@@ -12,6 +12,7 @@
     addressable,
     allows,
     allowsVersion,
+    bundleResources,
     currentVersion,
     pinnedBy,
     sourceError,
@@ -63,13 +64,19 @@
   type Dialog = { is: 'load' | 'mirror' | 'bundle' } | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
-  const NEEDS = { load: 'load', mirror: 'mirror', bundle: 'load' } as const;
-  /** The open dialog while the caller still has its action. A lost action closes it for good. */
-  const shown = $derived(
-    dialog && allows(resource, dialog.is === 'remove' ? dialog.removal.action : NEEDS[dialog.is])
-      ? dialog
-      : null,
+  /** An install loads the pinned imports beside the version, so it needs the grant on each. */
+  const mayInstall = $derived(
+    resource.kind === 'vocabulary' &&
+      addressable(v) &&
+      allowsVersion(resource, version, 'load') &&
+      sourceCatalog.permits(bundleResources(sourceCatalog.resources, id, v), 'load'),
   );
+  function offers(d: Dialog): boolean {
+    if (d.is === 'bundle') return mayInstall;
+    return allows(resource, d.is === 'remove' ? d.removal.action : d.is);
+  }
+  /** The open dialog while the caller still has its action. A lost action closes it for good. */
+  const shown = $derived(dialog && offers(dialog) ? dialog : null);
   $effect(() => {
     if (dialog && !shown) dialog = null;
   });
@@ -122,7 +129,7 @@
       {#if allowsVersion(resource, version, 'mirror')}
         <button class="btn" onclick={() => (dialog = { is: 'mirror' })}>Mirror…</button>
       {/if}
-      {#if resource.kind === 'vocabulary' && addressable(v) && allowsVersion(resource, version, 'load')}
+      {#if mayInstall}
         <button class="btn" onclick={() => (dialog = { is: 'bundle' })}>Install bundle…</button>
       {/if}
       {#if allowsVersion(resource, version, 'retire')}

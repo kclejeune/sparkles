@@ -53,7 +53,8 @@ grant on each of its sources as starting it.
 
 The **Sources** tab of a dataset links each graph to its source version, and reads and
 reloads the manifest of a load. It previews a withdrawal for callers with write access to
-the dataset, and confirms one only when they can also load the sources of the graph. Server administrators
+the dataset, and confirms one only when they can also load the sources of the graph and the
+usage of every visible source has been read. Server administrators
 find the savings, pinned and reclaimable bytes of the source store under **Admin > Storage**.
 
 The dataset tab reads the usage of each visible resource in turn, and a source page shows

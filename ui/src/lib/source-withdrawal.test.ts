@@ -683,6 +683,7 @@ function serve(o: Server = {}) {
 }
 
 const live = () => new AbortController().signal;
+const yes = () => true;
 const graph = { kind: 'graph' as const, iri: G };
 const verdicts = (p: WithdrawalPreview, kind: string) =>
   Object.fromEntries(
@@ -813,11 +814,11 @@ describe('a preview', () => {
     // its route cannot check the branch identity, so nothing is written, on a draft either
     expect(p).toMatchObject({ canApply: false, blocked: CLAIM_PREVIEW_ONLY });
     const calls = server.calls.length;
-    expect(await confirmWithdrawal('ds', p, live())).toMatchObject({
+    expect(await confirmWithdrawal('ds', p, live(), yes)).toMatchObject({
       ok: false,
       failure: { state: 'unsupported' },
     });
-    await expect(compareAnswers('ds', p, live(), () => {})).rejects.toThrow('draft branch');
+    await expect(compareAnswers('ds', p, live(), yes, () => {})).rejects.toThrow('draft branch');
     expect(server.calls).toHaveLength(calls);
   });
 });
@@ -835,7 +836,7 @@ describe('registered answers', () => {
     const p = await previewWithdrawal('ds', graph, live());
     expect(verdicts(p, 'answer')).toEqual({ all: 'unknown', 'by-id': 'unknown' });
     let draft = '';
-    const done = await compareAnswers('ds', p, live(), (name) => (draft = name));
+    const done = await compareAnswers('ds', p, live(), yes, (name) => (draft = name));
     expect(draft).toMatch(/^withdrawal-/);
     expect(verdicts(done, 'answer')).toEqual({ all: 'lost', 'by-id': 'unknown' });
     const applied = server.calls.filter((c) => c.headers.get('Content-Type') === APPLY);
@@ -849,7 +850,7 @@ describe('registered answers', () => {
   it('reads every state at its commit', async () => {
     const server = serve({ inferred: 0, queries: [{ name: 'all' }] });
     const p = await previewWithdrawal('ds', graph, live());
-    await compareAnswers('ds', p, live(), () => {});
+    await compareAnswers('ds', p, live(), yes, () => {});
     const reads = server.calls.filter((c) => c.body === 'SELECT ?x { ?x ?p ?o }');
     expect(reads.map((c) => /at=commit(?::|%3A)(\d+)/.exec(c.path)?.[1])).toEqual(['3', '3', '4']);
   });
@@ -858,7 +859,7 @@ describe('registered answers', () => {
     const answer = async (over: Partial<Server>, during: Partial<Server> = {}) => {
       const server = serve({ inferred: 0, queries: [{ name: 'all' }], ...over });
       const p = await previewWithdrawal('ds', graph, live());
-      const done = await compareAnswers('ds', p, live(), () => server.set(during));
+      const done = await compareAnswers('ds', p, live(), yes, () => server.set(during));
       return done.items.find((i) => i.kind === 'answer')!;
     };
     expect((await answer({})).verdict).toBe('lost');
@@ -885,7 +886,7 @@ describe('registered answers', () => {
       if (path.includes('/sparql')) res.headers.set('Sparkles-Inferences', 'stale');
       return res;
     });
-    const done = await compareAnswers('ds', p, live(), () => {});
+    const done = await compareAnswers('ds', p, live(), yes, () => {});
     expect(done.items.find((i) => i.kind === 'answer')).toMatchObject({
       verdict: 'unknown',
       reason: expect.stringContaining('out of date'),
@@ -896,15 +897,38 @@ describe('registered answers', () => {
     const server = serve({ inferred: 0, queries: [{ name: 'all' }] });
     const p = await previewWithdrawal('ds', graph, live());
     await expect(
-      compareAnswers('ds', p, live(), () => server.set({ draftId: datasetId })),
+      compareAnswers('ds', p, live(), yes, () => server.set({ draftId: datasetId })),
     ).rejects.toThrow('removed or replaced');
+  });
+
+  it('writes nothing more once the access ends', async () => {
+    const server = serve({ inferred: 0, queries: [{ name: 'all' }] });
+    const p = await previewWithdrawal('ds', graph, live());
+    const stub = globalThis.fetch;
+    let may = true;
+    let ends = 'GET';
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+      const res = await stub(path, init);
+      if (path.startsWith('/$/branches/') && (init.method ?? 'GET') === ends) may = false;
+      return res;
+    });
+    const draft = vi.fn();
+    const compare = () => compareAnswers('ds', p, live(), () => may, draft);
+    // during the read of the head, no branch is created
+    await expect(compare()).rejects.toThrow('Your access changed');
+    expect(draft).not.toHaveBeenCalled();
+    // during the creation of the branch, nothing is withdrawn on it
+    [may, ends] = [true, 'POST'];
+    await expect(compare()).rejects.toThrow('Your access changed');
+    expect(draft).toHaveBeenCalledOnce();
+    expect(server.calls.filter((c) => c.headers.get('Content-Type') === APPLY)).toEqual([]);
   });
 
   it('leaves queries past the limit unknown', async () => {
     const queries = Array.from({ length: ANSWER_LIMIT + 1 }, (_, i) => ({ name: `q${i}` }));
     serve({ inferred: 0, queries });
     const p = await previewWithdrawal('ds', graph, live());
-    const done = await compareAnswers('ds', p, live(), () => {});
+    const done = await compareAnswers('ds', p, live(), yes, () => {});
     expect(bucket(done, 'lost').total).toBe(1 + ANSWER_LIMIT);
     expect(verdicts(done, 'answer')[`q${ANSWER_LIMIT}`]).toBe('unknown');
   });
@@ -917,7 +941,7 @@ describe('confirming', () => {
   it('sends the previewed update under the previewed revision', async () => {
     const server = serve();
     const p = await previewWithdrawal('ds', graph, live());
-    expect(await confirmWithdrawal('ds', p, live())).toEqual({ ok: true, commit: 4 });
+    expect(await confirmWithdrawal('ds', p, live(), yes)).toEqual({ ok: true, commit: 4 });
     const [sent] = applies(server);
     expect(sent.headers.get('If-Match')).toBe(`W/"${datasetId}:3:ttl"`);
     expect(JSON.parse(sent.body)).toEqual({ applyUpdate: 'DROP GRAPH <urn:g>', datasetId });
@@ -927,10 +951,28 @@ describe('confirming', () => {
     const server = serve();
     const p = await previewWithdrawal('ds', graph, live());
     server.set({ head: 4 });
-    expect(await confirmWithdrawal('ds', p, live())).toMatchObject({
+    expect(await confirmWithdrawal('ds', p, live(), yes)).toMatchObject({
       ok: false,
       uncertain: false,
       failure: { state: 'stale' },
+    });
+    expect(applies(server)).toHaveLength(0);
+  });
+
+  it('writes nothing when the access ends while the head is read', async () => {
+    const server = serve();
+    const p = await previewWithdrawal('ds', graph, live());
+    let may = true;
+    const stub = globalThis.fetch;
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      const res = await stub(path, init);
+      if (path.startsWith('/$/branches/')) may = false;
+      return res;
+    });
+    expect(await confirmWithdrawal('ds', p, live(), () => may)).toMatchObject({
+      ok: false,
+      uncertain: false,
+      failure: { state: 'unauthorized' },
     });
     expect(applies(server)).toHaveLength(0);
   });
@@ -939,7 +981,7 @@ describe('confirming', () => {
     const server = serve();
     const p = await previewWithdrawal('ds', graph, live());
     server.set({ onapply: () => Response.json({ error: 'moved' }, { status: 412 }) });
-    expect(await confirmWithdrawal('ds', p, live())).toMatchObject({
+    expect(await confirmWithdrawal('ds', p, live(), yes)).toMatchObject({
       uncertain: false,
       failure: { state: 'stale' },
     });
@@ -948,6 +990,6 @@ describe('confirming', () => {
         throw new TypeError('network');
       },
     });
-    expect(await confirmWithdrawal('ds', p, live())).toMatchObject({ uncertain: true });
+    expect(await confirmWithdrawal('ds', p, live(), yes)).toMatchObject({ uncertain: true });
   });
 });

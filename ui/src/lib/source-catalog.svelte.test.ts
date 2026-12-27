@@ -146,3 +146,36 @@ it('reads usage once for each resource and four at a time', async () => {
   sourceCatalog.readUsage(['r0'], true);
   await vi.waitFor(() => expect(asked.filter((p) => p.endsWith('/usage'))).toHaveLength(10));
 });
+
+it('knows the usage of sources only once every read succeeded in full', async () => {
+  show([go, chebi]);
+  await sourceCatalog.refresh();
+  const ids = ['obo-go', 'obo-chebi'];
+  const settled = () =>
+    vi.waitFor(() => expect(ids.some((id) => sourceCatalog.usage(id).loading)).toBe(false));
+  expect(sourceCatalog.knows(ids)).toBe(false);
+  const held = Promise.withResolvers<Answer>();
+  usageAnswer = (id) =>
+    id === 'obo-chebi' ? held.promise : { body: usage(sourceCatalog.find(id)!) };
+  sourceCatalog.readUsage(ids);
+  await drain();
+  expect(sourceCatalog.knows(['obo-go'])).toBe(true);
+  expect(sourceCatalog.knows(ids)).toBe(false);
+  held.resolve({ body: usage(chebi) });
+  await settled();
+  expect(sourceCatalog.knows(ids)).toBe(true);
+
+  usageAnswer = (id) => ({
+    body: { ...usage(sourceCatalog.find(id)!), complete: id !== 'obo-go' },
+  });
+  sourceCatalog.readUsage(ids, true);
+  expect(sourceCatalog.knows(ids)).toBe(false);
+  await settled();
+  expect(sourceCatalog.knows(ids)).toBe(false);
+  // a failure keeps the earlier answer, which may be out of date
+  usageAnswer = () => ({ status: 500, body: { error: 'broken' } });
+  sourceCatalog.readUsage(['obo-chebi'], true);
+  await settled();
+  expect(sourceCatalog.usage('obo-chebi').data).not.toBeNull();
+  expect(sourceCatalog.knows(['obo-chebi'])).toBe(false);
+});

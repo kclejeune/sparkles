@@ -5,7 +5,7 @@
   import { auth } from '$lib/auth.svelte';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
-  import { currentVersion, graphProblem, sourceError } from '$lib/sources';
+  import { allowsVersion, graphProblem, sourceError } from '$lib/sources';
   import { promoteVersion, type Resource } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
@@ -22,7 +22,10 @@
     onclose: () => void;
   } = $props();
 
-  let chosen = $state(untrack(() => version || currentVersion(resource)?.version || ''));
+  /** The versions that a promotion can name. */
+  const versions = $derived(resource.versions.filter((v) => allowsVersion(resource, v, 'mirror')));
+  let chosen = $state(untrack(() => version || versions.at(-1)?.version || ''));
+  const valid = $derived(versions.some((v) => v.version === chosen));
   let dataset = $state(untrack(() => target?.dataset ?? ''));
   let graph = $state(untrack(() => target?.graph ?? ''));
   let busy = $state(false);
@@ -58,7 +61,7 @@
     <label class="field"
       >Version of {resource.id}
       <select class="select" bind:value={chosen} required>
-        {#each resource.versions.filter((v) => !v.retired) as v (v.version)}
+        {#each versions as v (v.version)}
           <option value={v.version}
             >{v.version}{target?.version === v.version ? ' (in the mirror now)' : ''}</option
           >
@@ -95,7 +98,7 @@
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#snippet actions()}
     <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
-    <button class="btn primary" form="mirror-source" disabled={busy || !chosen}
+    <button class="btn primary" form="mirror-source" disabled={busy || !valid}
       >{target ? 'Promote' : 'Create mirror'}</button
     >
   {/snippet}

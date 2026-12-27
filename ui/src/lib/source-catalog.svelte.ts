@@ -63,7 +63,7 @@ class SourceCatalog {
   #usage = new Map<string, DatasetRead<ResourceUsage>>();
   /** Bumped when `#usage` gains or loses entries, so that views take the new ones. */
   #entries = $state(0);
-  #queue: string[] = [];
+  #queue = $state<string[]>([]);
   #reading = 0;
 
   get visible(): boolean {
@@ -162,6 +162,22 @@ class SourceCatalog {
   /** The usage answers read so far for the visible resources. */
   usages(ids: readonly string[] = this.resources.map((r) => r.id)): ResourceUsage[] {
     return ids.flatMap((id) => this.usage(id).data ?? []);
+  }
+
+  /**
+   * Whether the usage of every one of `ids` is known in full. A read that waits, runs or
+   * failed, or an answer that the server calls incomplete, may lack a source of a graph.
+   */
+  knows(ids: readonly string[]): boolean {
+    return ids.every((id) => {
+      const read = this.usage(id);
+      return (
+        read.data?.complete === true &&
+        read.error === null &&
+        !read.loading &&
+        !this.#queue.includes(id)
+      );
+    });
   }
 
   /** Read the usage of `ids`: those not asked for yet, or all of them with `again`. */

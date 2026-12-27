@@ -499,6 +499,7 @@ export const STALE =
 
 export function failureOf(e: unknown): Failure {
   const message = api.errorMessage(e);
+  if (e instanceof AccessLost) return { state: 'unauthorized', message };
   if (e instanceof Error && e.message === changed) return { state: 'stale', message: STALE };
   if (e instanceof api.ApiError) {
     if (e.status === 401 || e.status === 403)
@@ -1031,6 +1032,14 @@ export async function previewStands(ds: string, p: WithdrawalPreview, signal: Ab
   return headStands(ds, p.revision, signal);
 }
 
+/** The caller's access ended before a write, which was then not sent. */
+class AccessLost extends Error {}
+
+/** Refuse a write that the caller may no longer make. Nothing may be awaited after it. */
+function demand(may: () => boolean) {
+  if (!may()) throw new AccessLost('Your access changed, so the withdrawal was not written.');
+}
+
 // --- registered answers -------------------------------------------------------------
 
 /** Read one exact state, or fail when the server does not confirm that it did. */
@@ -1099,18 +1108,21 @@ async function compareAnswer(
  * Every read names the commit it is of, and the draft and the queries are identified again
  * after the last one. The draft is a real branch, reported through `ondraft` as soon as it
  * exists, and stays after the comparison because a branch cannot be deleted conditionally
- * on its identity.
+ * on its identity. `may` is asked again right before the branch and before the write on it,
+ * since the caller's access can end while a read runs.
  */
 export async function compareAnswers(
   ds: string,
   p: WithdrawalPreview,
   signal: AbortSignal,
+  may: () => boolean,
   ondraft: (branch: string) => void,
 ): Promise<WithdrawalPreview> {
   if (!p.canApply) throw new Error('This withdrawal cannot be written to a draft branch.');
   const { name, branch: source } = splitTarget(ds);
   await headStands(ds, p.revision, signal);
   const requested = `withdrawal-${crypto.randomUUID().slice(0, 13)}`;
+  demand(may);
   const branch = await api.createBranch(name, {
     name: requested,
     from: source,
@@ -1126,6 +1138,7 @@ export async function compareAnswers(
   signal.throwIfAborted();
   const draft = `${name}@${branch.name}`;
   const created = { ...p.revision, branchId: branch.id };
+  demand(may);
   const at = { ...created, commit: await write(draft, p, created) };
   const judged = await pool(p.queries.slice(0, ANSWER_LIMIT), (q) =>
     compareAnswer(ds, draft, at, q, p, signal),
@@ -1182,12 +1195,14 @@ export type Applied =
 /**
  * Confirm a preview. The head is read first for an early answer, and the server checks it
  * again as it publishes. Once the write is sent, only a refusal proves that nothing was
- * written, so any other failure is uncertain.
+ * written, so any other failure is uncertain. `may` is asked again after the read of the
+ * head, since the caller's access can end during it.
  */
 export async function confirmWithdrawal(
   ds: string,
   p: WithdrawalPreview,
   signal: AbortSignal,
+  may: () => boolean,
 ): Promise<Applied> {
   if (!p.update)
     return {
@@ -1197,6 +1212,7 @@ export async function confirmWithdrawal(
     };
   try {
     await headStands(ds, p.revision, signal);
+    demand(may);
   } catch (e) {
     if (isAbort(e)) throw e;
     return { ok: false, failure: failureOf(e), uncertain: false };

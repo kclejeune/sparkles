@@ -3,6 +3,7 @@
 // leave the rest of each page to the mock.
 
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { list, readOnly, resource, usage } from '../../src/lib/sources-fixture';
 import { expectNoSidewaysScroll, phone } from '../phone';
 
 const NOTES = 'https://example.org/notes/2026-10-08';
@@ -506,6 +507,106 @@ test('the graphs of a dataset and of a source load offer the preview', async ({ 
   await expect(page.getByRole('checkbox', { name: /I want to withdraw/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Compare answers/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toHaveCount(0);
+});
+
+/** The Sources tab of `org`, whose withdrawn graph was loaded from `obo-go` and `obo-chebi`. */
+async function catalog(page: Page) {
+  const at = { dataset: 'org', graph: `${EX}withdrawn` };
+  const records = ['obo-go', 'obo-chebi'].map((id) => resource(id));
+  const c = {
+    readers: [] as string[],
+    chebi: Promise.resolve() as Promise<unknown>,
+    fails: false,
+  };
+  const seen = () => records.map((r) => (c.readers.includes(r.id) ? readOnly(r) : r));
+  await page.route('**/$/resources', (route) => route.fulfill({ json: list(seen(), []) }));
+  await page.route('**/$/resources/*/usage', async (route) => {
+    const r = records.find((x) => route.request().url().includes(`/${x.id}/`))!;
+    if (r.id === 'obo-chebi') {
+      await c.chebi;
+      if (c.fails) return route.fulfill({ status: 500, json: { error: 'broken' } });
+    }
+    return route.fulfill({ json: usage(r, [at]) });
+  });
+  return c;
+}
+const previewGraph = (page: Page) =>
+  page
+    .getByRole('button', { name: `Preview withdrawal of ${EX}withdrawn`, exact: true })
+    .first()
+    .click();
+
+test('a withdrawal waits for the complete provenance of the graph', async ({ page }) => {
+  await serve(page, { queries: [{ name: 'members', kind: 'SELECT' }] });
+  const c = await catalog(page);
+  let answer = () => {};
+  c.chebi = new Promise<void>((resolve) => (answer = resolve));
+  const consent = page.getByRole('checkbox', { name: /I want to withdraw/ });
+  const compare = page.getByRole('button', { name: /Compare answers/ });
+  const none = async () => {
+    await settled(page, 'incomplete');
+    await expect(explorer(page)).toContainText('the complete provenance of this dataset');
+    await expect(consent).toHaveCount(0);
+    await expect(compare).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toHaveCount(0);
+  };
+  await page.goto('/ui/datasets/org?tab=sources');
+  await previewGraph(page);
+  await none();
+  answer();
+  await expect(consent).toBeVisible();
+  await expect(compare).toBeVisible();
+
+  c.fails = true;
+  await page.reload();
+  await expect(page.locator('main')).toContainText('Some provenance could not be read');
+  await previewGraph(page);
+  await none();
+});
+
+test('a grant lost during the last read of the head stops the withdrawal', async ({ page }) => {
+  const { applied } = await serve(page);
+  await page.clock.install();
+  const c = await catalog(page);
+  await page.goto('/ui/datasets/org?tab=sources');
+  await previewGraph(page);
+  await settled(page, 'ready');
+  const consent = page.getByRole('checkbox', { name: /I want to withdraw/ });
+  const withdraw = page.getByRole('button', { name: 'Withdraw', exact: true });
+  const read = page.waitForResponse((r) => r.url().endsWith('/$/branches/org'));
+  await consent.check();
+  await read;
+
+  // a loss takes the consent back, and a later grant does not return it
+  c.readers = ['obo-chebi'];
+  await page.clock.runFor(61_000);
+  await expect(consent).toHaveCount(0);
+  await expect(withdraw).toHaveCount(0);
+  c.readers = [];
+  await page.clock.runFor(61_000);
+  await expect(consent).not.toBeChecked();
+  await expect(withdraw).toBeDisabled();
+
+  const again = page.waitForResponse((r) => r.url().endsWith('/$/branches/org'));
+  await consent.check();
+  await again;
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  let asked = false;
+  await page.route('**/$/branches/org', async (route) => {
+    asked = true;
+    await held;
+    return route.fallback();
+  });
+  await withdraw.click();
+  await expect.poll(() => asked).toBe(true);
+  c.readers = ['obo-chebi'];
+  await page.clock.runFor(61_000);
+  await expect(withdraw).toHaveCount(0);
+  answer();
+  await settled(page, 'unauthorized');
+  await expect(page.getByRole('alert')).toContainText('the withdrawal was not written');
+  expect(applied).toEqual([]);
 });
 
 test.describe('on a phone', () => {

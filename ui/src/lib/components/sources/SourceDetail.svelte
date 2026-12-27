@@ -51,10 +51,14 @@
     | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
+  /** Whether any version can be promoted. */
+  const mayMirror = $derived(resource.versions.some((v) => allowsVersion(resource, v, 'mirror')));
   const NEEDS = { edit: 'edit', version: 'add-version', load: 'load', mirror: 'mirror' } as const;
   /** The open dialog while the caller still has its action. A lost action closes it for good. */
   const shown = $derived(
-    dialog && allows(resource, dialog.is === 'remove' ? dialog.removal.action : NEEDS[dialog.is])
+    dialog &&
+      allows(resource, dialog.is === 'remove' ? dialog.removal.action : NEEDS[dialog.is]) &&
+      (dialog.is !== 'mirror' || mayMirror)
       ? dialog
       : null,
   );
@@ -356,7 +360,7 @@
         <h2 id="mirrors-title">Mirrors</h2>
         <span class="count-badge">{mirrors.length}</span>
         <span class="spacer"></span>
-        {#if allows(resource, 'mirror')}
+        {#if mayMirror}
           <button class="btn sm" onclick={() => (dialog = { is: 'mirror' })}>Create mirror</button>
         {/if}
       </div>
@@ -383,7 +387,7 @@
                   >
                   <td class="actions">
                     <div class="cell-actions">
-                      {#if allows(resource, 'mirror')}
+                      {#if mayMirror}
                         <button
                           class="btn sm"
                           aria-label="Promote a version to {m.dataset}"

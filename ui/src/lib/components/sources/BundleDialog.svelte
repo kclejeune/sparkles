@@ -3,8 +3,9 @@
   // namespaces as prefixes of the dataset.
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
-  import { sourceError } from '$lib/sources';
+  import { bundleResources, sourceError } from '$lib/sources';
   import { installBundle } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
@@ -20,7 +21,9 @@
     error = null;
     try {
       const [r, v, ds] = [id, version, dataset];
-      await startSourceTask([r], 'load', () => installBundle(r, v, ds));
+      // the server loads every pinned import too, so each of them needs the grant
+      const resources = bundleResources(sourceCatalog.resources, r, v);
+      await startSourceTask(resources, 'load', () => installBundle(r, v, ds));
       onclose();
     } catch (e) {
       error = sourceError(e);

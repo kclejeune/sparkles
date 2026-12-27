@@ -309,6 +309,29 @@ export function pinnedBy(
   );
 }
 
+/**
+ * The resources that installing `version` of `id` loads: its own and those of every import,
+ * each once. The server leaves hidden imports out of a record and refuses such an install.
+ */
+export function bundleResources(
+  resources: readonly Resource[],
+  id: string,
+  version: string,
+): string[] {
+  const seen = new Set<string>();
+  const ids = new Set<string>();
+  const pending = [{ resource: id, version }];
+  for (let pin = pending.pop(); pin; pin = pending.pop()) {
+    const key = `${pin.resource} ${pin.version}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ids.add(pin.resource);
+    const r = resources.find((x) => x.id === pin.resource);
+    pending.push(...((r && findVersion(r, pin.version)?.imports) ?? []));
+  }
+  return [...ids];
+}
+
 // --- loads -----------------------------------------------------------------------------
 
 export type LoadInput = { resource: string; version: string; graph: string; files: string };

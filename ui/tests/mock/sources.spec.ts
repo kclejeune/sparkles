@@ -22,6 +22,15 @@ const DS = ['org', 'lab'];
 
 type Binding = { dataset: string; graph: string; version?: string; mirror?: boolean };
 
+/** The body of a request, which is a form for a new dataset. */
+const parsed = (text: string) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+};
+
 /** A server with one catalog, whose tier for the caller a test changes at any time. */
 async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
   const s = {
@@ -34,6 +43,9 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
     admin: false,
     /** Holds the answer to a load plan until it resolves. */
     plan: Promise.resolve() as Promise<unknown>,
+    /** Holds the answer to the creation of a dataset. */
+    creation: Promise.resolve() as Promise<unknown>,
+    created: [] as string[],
     proposal: true,
     /** Every request about the catalog, as `METHOD path`. */
     asked: [] as string[],
@@ -59,13 +71,18 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
       const url = new URL(request.url());
       const path = decodeURIComponent(url.pathname);
       const method = request.method();
-      const body = request.postData() ? JSON.parse(request.postData()!) : undefined;
+      const body = request.postData() ? parsed(request.postData()!) : undefined;
       const at = /^\/\$\/resources\/([^/]+)(?:\/versions\/([^/]+))?(?:\/([a-z]+))?$/.exec(path);
 
       if (path === '/$/datasets' && method === 'GET')
         return route.fulfill({
           json: { datasets: DS.map((name) => ({ name, type: 'persistent', quads: 3, head: 7 })) },
         });
+      if (path === '/$/datasets') {
+        s.created.push(request.postData() ?? url.search);
+        await s.creation;
+        return route.fulfill({ json: {} });
+      }
       if (path.startsWith('/$/branches/'))
         return route.fulfill({
           json: { datasetId: ID, branches: [{ name: 'main', id: ID, head: 7, from: null }] },
@@ -141,6 +158,13 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
         const { resource: id, version } = body.inputs[0].source;
         return route.fulfill(start({ dataset: load[1], progress: { resource: id, version } }));
       }
+      if (path.includes('/bundle/'))
+        return route.fulfill(
+          start({
+            dataset: path.split('/').at(-1),
+            progress: { resource: 'obo-go', version: '1' },
+          }),
+        );
       const record = at && seen().find((r) => r.id === at[1]);
       if (!record) return route.fulfill(gone);
       const [, id, version, action] = at;
@@ -402,6 +426,77 @@ test('a load sends what was reviewed, though the form changed during the review'
   expect(sent.path).toBe('/$/sources/lab/load');
   expect(JSON.stringify(sent.body)).toContain('urn:reviewed');
   expect(JSON.stringify(sent.body)).not.toContain(GRAPH);
+});
+
+test('a grant lost while the dataset is created ends the load without its review', async ({
+  page,
+}) => {
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  let answer = () => {};
+  s.creation = new Promise<void>((resolve) => (answer = resolve));
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/ui/sources/obo-go');
+  await page.getByRole('button', { name: 'Load…' }).click();
+  await page.getByLabel('Target graph').fill('urn:g');
+  // a second source, so that losing it leaves the dialog open
+  await page.getByRole('button', { name: 'Add another graph' }).click();
+  await page.getByRole('combobox', { name: 'Source' }).nth(1).selectOption('obo-chebi');
+  await page.getByLabel('Target graph').nth(1).fill('urn:chebi');
+  await page.getByRole('checkbox', { name: 'Create a new dataset' }).check();
+  await page.getByRole('textbox', { name: 'New dataset' }).fill('fresh');
+  await page.getByRole('button', { name: 'Review load' }).click();
+  await page.getByRole('button', { name: 'Create and load' }).click();
+  await expect.poll(() => s.created).toHaveLength(1);
+  s.readers = ['obo-chebi'];
+  await page.clock.runFor(61_000);
+  const form = page.getByRole('dialog', { name: 'Load into a dataset' });
+  await expect(form).toBeVisible();
+  answer();
+  await expect(form.getByRole('alert')).toContainText('The dataset fresh was created, but');
+  await expect(form.getByRole('button', { name: 'Review load' })).toBeEnabled();
+  await expect(page.getByRole('dialog', { name: 'Review the load' })).toHaveCount(0);
+  expect(s.bodies.filter((b) => b.path.endsWith('/load'))).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('a bundle takes the grant on every import, when it starts and when it is retried', async ({
+  page,
+}) => {
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  const [root, imported] = s.records;
+  root.kind = imported.kind = 'vocabulary';
+  root.versions[0].imports = [{ resource: imported.id, version: '1' }];
+  await page.goto('/ui/sources/obo-go/versions/1');
+  const install = page
+    .getByRole('button', { name: 'Install bundle…' })
+    .or(page.getByRole('menuitem', { name: 'Install bundle…' }));
+  const more = page.getByRole('button', { name: 'More actions', exact: true });
+  const open = async () => {
+    await install.or(more).first().waitFor();
+    if (!(await install.isVisible())) await more.click();
+    await install.click();
+  };
+  const dialog = page.getByRole('dialog', { name: 'Install obo-go 1' });
+  await open();
+  await dialog.getByRole('combobox').selectOption('org');
+  await dialog.getByRole('button', { name: 'Install' }).click();
+  const task = page.getByRole('article', { name: /^Load, task/ });
+  await task.getByRole('button', { name: 'Cancel' }).click();
+  await expect(task.getByRole('button', { name: 'Retry' })).toBeVisible();
+
+  await open();
+  await expect(dialog).toBeVisible();
+  s.readers = [imported.id];
+  await page.clock.runFor(61_000);
+  await expect(dialog).toHaveCount(0);
+  await expect(task).toBeVisible();
+  await expect(task.getByRole('button')).toHaveCount(0);
+  if (await more.isVisible()) await more.click();
+  await expect(install).toHaveCount(0);
+  expect(s.bodies.filter((b) => b.path.includes('/bundle/'))).toHaveLength(1);
 });
 
 test('a downgrade to read-only closes every open dialog', async ({ page }) => {

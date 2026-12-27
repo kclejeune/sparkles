@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import Layout from '../routes/sources/+layout.svelte';
 import Index from '../routes/sources/+page.svelte';
+import MirrorDialog from './components/sources/MirrorDialog.svelte';
 import SourceDetail from './components/sources/SourceDetail.svelte';
 import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
 import VersionDetail from './components/sources/VersionDetail.svelte';
@@ -142,4 +143,43 @@ it('sends no request about a version that a path cannot name', async () => {
   await see(200, list([r]));
   const shown = buttons(render(VersionDetail, { props: { resource: r, version } }).body);
   expect(shown.filter((b) => CHANGES.test(b))).toEqual(['Load…']);
+});
+
+it('offers a mirror only for the versions that a path can name', async () => {
+  const [one, two] = go.versions;
+  const dots = {
+    ...go,
+    versions: [
+      { ...one, version: '.' },
+      { ...two, version: '..' },
+    ],
+  };
+  await see(200, list([dots]));
+  const shown = buttons(render(SourceDetail, { props: { resource: dots } }).body);
+  expect(shown).toContain('Add version');
+  expect(shown.join()).not.toMatch(/mirror|Promote/i);
+
+  const mixed = { ...go, versions: [one, ...dots.versions] };
+  await see(200, list([mixed]));
+  expect(buttons(render(SourceDetail, { props: { resource: mixed } }).body)).toContain(
+    'Create mirror',
+  );
+  const html = render(MirrorDialog, { props: { resource: mixed, onclose: () => {} } }).body;
+  const options = [...html.matchAll(/<option value="([^"]*)"/g)].map((m) => m[1]);
+  expect(options).toContain('1');
+  expect(options).not.toContain('.');
+  expect(options).not.toContain('..');
+});
+
+it('offers a bundle only with a grant on every import', async () => {
+  const skos = resource('skos', { kind: 'vocabulary' });
+  const root = resource('vocab', { kind: 'vocabulary' });
+  root.versions[0].imports = [{ resource: 'skos', version: '1' }];
+  const shown = () =>
+    buttons(render(VersionDetail, { props: { resource: root, version: root.versions[0] } }).body);
+  await see(200, list([root, skos]));
+  expect(shown()).toContain('Install bundle…');
+  await see(200, list([root, readOnly(skos)]));
+  expect(shown()).not.toContain('Install bundle…');
+  expect(shown()).toContain('Load…');
 });

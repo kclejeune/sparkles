@@ -144,8 +144,13 @@
         // a refusal from here on leaves the new dataset, which the form then names
         target = ds;
         create = false;
-        review = { ...review, request: { ...request, create: false } };
+        // a lost grant drops the review, and its spread would bring back only a part of it
+        if (review) review = { ...review, request: { ...request, create: false } };
         await app.refreshDatasets();
+        if (!review || !sourceCatalog.permits(resources, 'load'))
+          throw new Error(
+            `The dataset ${ds} was created, but your access to a source of this load changed, so nothing was loaded.`,
+          );
       }
       await startSourceTask(resources, 'load', () => loadRecipe(ds, recipe, ifMatch));
       onclose();

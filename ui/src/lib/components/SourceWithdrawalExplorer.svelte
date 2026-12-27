@@ -116,9 +116,12 @@
   );
   const branch = $derived(splitTarget(ds));
   /** Without this the dialog only previews, and offers neither a draft branch nor a write. */
-  const writable = $derived(
-    typeof canWrite === 'function' ? canWrite({ kind, iri: iri.trim() }) : canWrite,
-  );
+  const may = (t: WithdrawalTarget) => (typeof canWrite === 'function' ? canWrite(t) : canWrite);
+  const writable = $derived(may({ kind, iri: iri.trim() }));
+  // consent given before a loss of access does not return with a later grant
+  $effect(() => {
+    if (!writable) consent = false;
+  });
   const canConfirm = $derived(
     writable && !!preview?.canApply && !preview.blocked && !failure && !busy && applied === null,
   );
@@ -171,9 +174,15 @@
     answersError = '';
     consent = false;
     try {
-      const result = await compareAnswers(ds, from, runs.signal('work')!, (name) => {
-        if (owns()) draft = name;
-      });
+      const result = await compareAnswers(
+        ds,
+        from,
+        runs.signal('work')!,
+        () => may(from.target),
+        (name) => {
+          if (owns()) draft = name;
+        },
+      );
       if (owns()) preview = result;
     } catch (e) {
       if (!owns() || isAbort(e)) return;
@@ -201,10 +210,13 @@
 
   async function confirm() {
     if (!canConfirm || !consent || !preview) return;
+    const from = preview;
     const owns = runs.claim('work');
     busy = 'confirm';
     try {
-      const result = await confirmWithdrawal(ds, preview, runs.signal('work')!);
+      const result = await confirmWithdrawal(ds, from, runs.signal('work')!, () =>
+        may(from.target),
+      );
       if (!owns()) return;
       busy = '';
       if (result.ok) {

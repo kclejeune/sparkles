@@ -981,7 +981,11 @@ probe repeats every minute, and also when a request finds a source missing or re
 Navigation, routes and controls follow that one state and the `access.actions` of each
 record. A dialog closes when its action is lost, and each request checks the action again
 as it is sent. A change of the grants also discards the manifest on screen and reads it
-again, since the server leaves hidden sources out of it. The task feed of the shell polls source tasks, and a retry starts the same operation
+again, since the server leaves hidden sources out of it. Installing a bundle and retrying it
+take the load grant on every pinned import, as the server's expansion of the bundle does.
+The dataset tab offers a withdrawal and its draft branch only after the usage of every
+visible source has been read in full. Each write of a withdrawal checks the access again
+after the read of the head, and a loss of access takes back the consent. The task feed of the shell polls source tasks, and a retry starts the same operation
 again, which resumes from the partial file.
 
 A load reviews the plan of the server first and names the graphs that hold data. A load that

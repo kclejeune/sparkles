@@ -3,6 +3,7 @@ import { ApiError } from './api';
 import {
   allows,
   allowsVersion,
+  bundleResources,
   currentVersion,
   emptyVersion,
   graphProblem,
@@ -205,6 +206,18 @@ describe('storage', () => {
     expect(pinnedBy([go, user], 'obo-go', '1')).toEqual([{ resource: 'mix', version: '1' }]);
     expect(pinnedBy([go, user], 'obo-go', '2')).toEqual([{ resource: 'mix', version: '2' }]);
   });
+});
+
+it('collects the resources of a bundle through every import', () => {
+  const vocab = (id: string, ...imports: string[]) => {
+    const r = resource(id, { kind: 'vocabulary' });
+    r.versions[0].imports = imports.map((x) => ({ resource: x, version: '1' }));
+    return r;
+  };
+  // the imports of `b` and `c` meet again, and `c` returns to the root
+  const all = [vocab('a', 'b', 'c'), vocab('b', 'd'), vocab('c', 'd', 'a'), vocab('d', 'gone')];
+  expect(bundleResources(all, 'a', '1').sort()).toEqual(['a', 'b', 'c', 'd', 'gone']);
+  expect(bundleResources(all, 'a', '2')).toEqual(['a']);
 });
 
 describe('tasks', () => {
