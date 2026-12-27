@@ -279,6 +279,14 @@
   episode`. They record a message with the facts it states as evidence claims in one
   commit, and assert nothing before a review.
 
+### Lookups and exports in the bindings
+
+- `Graph.contains` in the JVM keeps the engine's ids of the terms a thread probed last and
+  sends them in place of the terms. It uses up to about 1 MiB for each thread.
+- Node.js results and quads make the terms of a batch at once without a caller's data
+  factory. A kept term can keep up to 256 UTF-16 units of other text alive.
+- Python pattern lookups on a dataset in memory copy the pattern's IRIs into the quads.
+
 ### Small transaction writes in the bindings
 
 - `sparkles::embed::TxnWorker::try_here` runs its closure on the transaction's thread and

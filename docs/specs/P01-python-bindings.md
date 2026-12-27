@@ -1261,6 +1261,16 @@ lie in their Python objects and scans by their ids. It copies no term. An rdflib
 before, with the same errors. The effect has not been timed, and item 33 keeps that
 measurement.
 
+### Pattern IRIs copied into quads
+
+`quads_for_pattern` on a dataset in memory passes the IRIs of its pattern along with their
+ids. Each quad gets a copy of them, where the engine used to read the same terms from the
+vocabulary for every quad. In a
+[paired run on atlas](../benchmarks/bindings/RESULTS.md#paired-run-of-the-per-call-paths),
+the first object of a subject and predicate takes 2.35 µs against 2.54 before and 1.78 for
+pyoxigraph, and a pattern of a predicate and object takes 0.90 times its earlier time.
+Item 33 keeps the remaining difference.
+
 ### Graph overview
 
 `Dataset.graph.groups(within, *, by=None, limit=None, at=None, ...)` binds the library's

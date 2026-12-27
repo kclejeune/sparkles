@@ -1652,6 +1652,24 @@ at 0.67, of `has()` at 0.87 and of a value lookup at 0.88. Those figures leave o
 changes to the addon and only show a direction. Items 33 and 329 keep the comparison on a
 quiet Intel host.
 
+### Result terms without closures
+
+A result batch used to give each entry of its dictionary a function that made the term on
+its first read, and each term's text was a separate call into the runtime. Without a
+caller's data factory, the engine now makes the terms of a batch once, as it arrives, as
+its own classes. An unknown reference or term kind still fails the read. A term's text is a
+slice of a copied piece of at most 256 UTF-16 units, so a kept term can keep that much
+other text alive in a batch of any size. A longer text is copied alone. A caller's factory
+still makes only the terms that are read.
+
+In a [paired run on atlas](../benchmarks/bindings/RESULTS.md#paired-run-of-the-per-call-paths),
+the export of 105,300 rows takes 82.4 ms against 89.9 before and 390.9 for N3.js with
+Comunica, and an export of 500,000 rows takes 386 ms against 407 and 1,853. The earlier
+published gap to N3.js, 586.8 against 406.8 ms, was a measurement of an older build at
+105,300 rows. The target of 350 ms for 500,000 rows is not met. Iterating every quad takes
+0.81 times its earlier time. Item 33 keeps the target, and item 329 keeps the controls of
+the byte streams, which this run did not time.
+
 ### Graph overview
 
 `ds.graph.groups(request, options?)` binds the library's `ds.graph().groups` from
