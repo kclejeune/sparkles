@@ -1949,7 +1949,6 @@ fn the_comparison_of_two_proxies_counts_every_entry_and_asks_the_caller() {
                     children: Vec::new(),
                     anchor_slots: anchor_slots.clone(),
                     enum_complete: true,
-                    plan_dep: 0,
                     interface_sig: 0,
                     bytes: 0,
                     live: Rc::default(),
