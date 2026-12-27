@@ -37,10 +37,12 @@ from rdflib import (  # noqa: E402
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, QuotedGraph  # noqa: E402
 from rdflib.plugins import sparql  # noqa: E402
 from rdflib.plugins.sparql import prepareQuery, prepareUpdate  # noqa: E402
+from rdflib.plugins.sparql.algebra import translateUpdate  # noqa: E402
 from rdflib.plugins.sparql.operators import (  # noqa: E402
     register_custom_function,
     unregister_custom_function,
 )
+from rdflib.plugins.sparql.parser import parseUpdate  # noqa: E402
 from rdflib.store import NO_STORE, VALID_STORE, Store  # noqa: E402
 from rdflib.term import Identifier  # noqa: E402
 
@@ -567,12 +569,89 @@ def test_a_rejected_update_writes_nothing(store: SparklesStore, target: str, req
     rejected(request_text, initBindings={"v": PIZZA})
     if "?v" in request_text:
         rejected(prepareUpdate(request_text))
+        # this one has no text that Sparkles could parse
+        rejected(translateUpdate(parseUpdate(request_text)))
+        rejected(translateUpdate(parseUpdate(request_text)), initBindings={"v": PIZZA})
     register_custom_function(EX.triple, triple)
     try:
         rejected(request_text)
         rejected("INSERT { ?s ?p ?v } WHERE { ?s ?p ?o BIND(<urn:example:triple>(?o) AS ?v) } ; " + request_text)
     finally:
         unregister_custom_function(EX.triple, triple)
+
+
+def test_a_parsed_update_needs_its_text(store: SparklesStore) -> None:
+    g = Graph(store)
+    text = "INSERT DATA { <urn:s> <urn:p> 1 }"
+    with pytest.raises(ParseException, match="prepareUpdate"):
+        g.update(translateUpdate(parseUpdate(text)))
+    with pytest.raises(ParseException, match="prepareUpdate"):
+        g.update(translateUpdate(parseUpdate("LOAD <http://127.0.0.1:1/data.ttl>")))
+    assert len(g) == 0
+    g.update(prepareUpdate(text))
+    assert len(g) == 1
+
+
+def test_an_undeclared_prefix_in_an_update_is_a_parse_error(store: SparklesStore) -> None:
+    ds = rdflib.Dataset(store)
+    ds.add((BOB, LIKES, PIZZA))
+    before = set(ds.quads())
+    text = "INSERT DATA { <urn:s> <urn:p> 1 } ; INSERT DATA { nope:s <urn:p> 1 }"
+    for g in (ds, ds.graph(C1), Graph(store)):
+        for options in ({}, {"initNs": {"my": "urn:my:"}}, {"initBindings": {"x": BOB}}):
+            with pytest.raises(ParseException, match="nope"):
+                g.update(text, **options)
+    assert set(ds.quads()) == before
+
+
+def test_requests_in_rdflib_know_the_bound_prefixes(store: SparklesStore) -> None:
+    """`initNs` adds to the bound prefixes and overrides them, also in rdflib's evaluator."""
+
+    def shout(x: Identifier) -> Literal:
+        return Literal(str(x).upper())
+
+    ds = rdflib.Dataset(store)
+    ds.bind("ex", EX)
+    # rdflib gives every evaluation its own foaf
+    ds.bind("foaf", "urn:my-foaf:", override=True, replace=True)
+    ds.add((BOB, LIKES, PIZZA))
+    ds.graph(C1).add((BOB, LIKES, PIZZA))
+    shouted = Literal("URN:EXAMPLE:PIZZA")
+    my = {"my": "urn:my:"}
+    register_custom_function(EX.shout, shout)
+    try:
+        for g in (ds, ds.graph(C1), rdflib.Dataset(store, default_union=True)):
+            query = "SELECT (ex:shout(?o) AS ?v) { ?s ex:likes ?o }"
+            assert list(g.query(query, initNs=my)) == [(shouted,)]
+            # two prefixes of one namespace
+            query = "SELECT (e:shout(?o) AS ?v) { ?s ex:likes ?o }"
+            assert list(g.query(query, initNs={"e": EX})) == [(shouted,)]
+            # initNs and PREFIX win over a bound prefix
+            query = "SELECT (<urn:example:shout>(?o) AS ?v) { ?s ex:likes ?o }"
+            assert list(g.query(query, initNs={"ex": "urn:other:"})) == []
+            assert list(g.query("PREFIX ex: <urn:other:> " + query, initNs=my)) == []
+            query = "SELECT (ex:shout(?o) AS ?v) ?x { ?s ex:likes ?o }"
+            assert list(g.query(query, initNs=my, initBindings={"x": BOB})) == [(shouted, BOB)]
+            with pytest.raises(Exception, match="nope"):
+                g.query("SELECT (ex:shout(?o) AS ?v) { ?s nope:likes ?o }", initNs=my)
+        assert my == {"my": "urn:my:"}
+
+        update = "INSERT { ?s foaf:said ?v ; my:said ?v } WHERE { ?s ex:likes ?o BIND(ex:shout(?o) AS ?v) }"
+        union = ConjunctiveGraph(store)
+        for g, written in ((ds, ds), (ds.graph(C1), ds.graph(C1)), (union, union.default_context)):
+            before = len(ds.graph(C1)), len(Graph(store))
+            g.update(update, initNs=my)
+            for predicate in ("urn:my-foaf:said", "urn:my:said"):
+                assert (BOB, URIRef(predicate), shouted) in written
+            if g is union:
+                # its default graph is one of its own, and no other graph is written
+                assert (len(ds.graph(C1)), len(Graph(store))) == before
+        with pytest.raises(ServiceError):
+            ds.query("SELECT (ex:shout(1) AS ?v) { SERVICE ex:s { ?s ?p ?o } }", initNs=my)
+        with pytest.raises(PermissionDeniedError):
+            ds.graph(C1).update("LOAD foaf:data", initNs=my)
+    finally:
+        unregister_custom_function(EX.shout, shout)
 
 
 def test_custom_functions_are_found_by_their_resolved_iri(store: SparklesStore) -> None:

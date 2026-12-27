@@ -687,7 +687,10 @@ class SparklesStore(Store):
             return self._engine_query(query, initNs, initBindings, queryGraph, base)
         except (SparqlSyntaxError, NotImplementedError) as e:
             # UnsupportedError is a NotImplementedError
-            self._refuse_external_access(_algebra(query, initNs, base), queryGraph)
+            translated, added = self._translate(query, initNs, base)
+            self._refuse_external_access(getattr(translated, "algebra", None), queryGraph)
+            if added and (graph := _calling_graph(self)) is not None:
+                return Graph.query(graph, translated, initBindings=initBindings, use_store_provided=False, **kwargs)
             raise NotImplementedError(str(e)) from e
 
     def _engine_query(
@@ -743,17 +746,57 @@ class SparklesStore(Store):
                         f"FROM <{name}>: the dataset has no such graph, and rdflib's evaluator would load it"
                     )
 
+    def _translate(self, request: Any, init_ns: Mapping[str, Any], base: Any, *, update: bool = False) -> Any:
+        """What rdflib's evaluator runs for a query or update, and whether the request uses
+        bound prefixes that `init_ns` lacks. rdflib knows only `init_ns` when it is given, so
+        it would not find those. Raises rdflib's own error for a request that it cannot
+        parse, and a ParseException for any other failure of an update."""
+        if not isinstance(request, str):
+            return request, False
+        from pyparsing import ParseException
+        from rdflib.plugins.sparql.algebra import translateQuery, translateUpdate, traverse
+        from rdflib.plugins.sparql.parser import parseQuery, parseUpdate
+
+        tree = parseUpdate(request) if update else parseQuery(request)
+        known = {str(prefix) for prefix in init_ns or {}}
+        known.update(part.prefix or "" for part in _parts(tree) if part.name == "PrefixDecl")
+        bound = {prefix: ns for prefix, ns in self._prefixes(None).items() if prefix not in known}
+        added = False
+
+        def resolve(part: Any) -> URIRef | None:
+            nonlocal added
+            if getattr(part, "name", None) != "pname" or (ns := bound.get(part.prefix or "")) is None:
+                return None
+            added = True
+            return URIRef(ns + (part.localname or ""))
+
+        # The names are resolved here. rdflib's prologue holds one prefix for a namespace,
+        # so a bound prefix added to it could displace one of `init_ns`.
+        tree = traverse(tree, visitPost=resolve)
+        if not update:
+            return translateQuery(tree, base, init_ns), added
+        try:
+            return translateUpdate(tree, base, init_ns), added
+        except ParseException:
+            raise
+        except Exception as e:
+            raise ParseException(request, msg=str(e)) from e
+
     def _query_prefixes(self, init_ns: Mapping[str, Any] | None) -> dict[str, str]:
+        """The prefixes of a request that the engine takes. rdflib also binds prefixes to
+        relative IRIs, which only a query that uses them needs."""
+        return {prefix: iri for prefix, iri in self._prefixes(init_ns).items() if _is_iri(iri)}
+
+    def _prefixes(self, init_ns: Mapping[str, Any] | None) -> dict[str, str]:
         """The prefixes of a request: `initNs`, then the bound ones, then those that
-        rdflib gives every query, which `initNs` adds to and does not replace. rdflib
-        also binds prefixes to relative IRIs, which only a query that uses them needs."""
+        rdflib gives every query, which `initNs` adds to and does not replace."""
         self._load_namespaces()
         prefixes = {str(k): str(v) for k, v in (init_ns or {}).items()}
         for prefix, ns in self._ns.items():
             prefixes.setdefault(prefix, str(ns))
         for prefix, iri in _DEFAULT_PREFIXES.items():
             prefixes.setdefault(prefix, iri)
-        return {prefix: iri for prefix, iri in prefixes.items() if _is_iri(iri)}
+        return prefixes
 
     def _query_dataset(self, reader: Dataset | Transaction, query_graph: Any) -> dict[str, Any]:
         """The default and named graphs of a query on `query_graph`."""
@@ -814,7 +857,8 @@ class SparklesStore(Store):
         graph. Otherwise this raises NotImplementedError, and rdflib runs it itself. A
         request that Sparkles cannot parse is a ParseException and never runs, since
         rdflib's parser also takes some that are no SPARQL, such as INSERT DATA with a
-        variable. One that would reach the network from rdflib's evaluator is refused."""
+        variable. The same holds for a parsed update without its text, which Sparkles cannot
+        check. One that would reach the network from rdflib's evaluator is refused."""
         base = kwargs.get("base")
         options: dict[str, Any] = {"prefixes": self._query_prefixes(initNs)}
         if base is not None:
@@ -829,11 +873,17 @@ class SparklesStore(Store):
             from pyparsing import ParseException
 
             # rdflib's own error, when it refuses the request as well
-            _algebra(update, initNs, base, update=True)
-            raise ParseException(str(update), msg=str(e)) from e
+            self._translate(update, initNs, base, update=True)
+            text = update if isinstance(update, str) else update._original_args[0]
+            raise ParseException(text, msg=str(e)) from e
         except NotImplementedError as e:
             reason = str(e)
-        self._refuse_external_access(_algebra(update, initNs, base, update=True), queryGraph)
+        translated, added = self._translate(update, initNs, base, update=True)
+        # an empty request translates to a list and no Update
+        self._refuse_external_access(getattr(translated, "algebra", None), queryGraph)
+        if added and (graph := _calling_graph(self)) is not None:
+            Graph.update(graph, translated, initBindings=initBindings, use_store_provided=False, **kwargs)
+            return
         raise NotImplementedError(reason)
 
     def _delegated_update(
@@ -842,11 +892,17 @@ class SparklesStore(Store):
         """Why rdflib's evaluator has to run an update, or None for the engine. Raises
         SparqlSyntaxError for one that rdflib would run and Sparkles cannot parse."""
         if not isinstance(update, str):
+            original = getattr(update, "_original_args", None)
+            if original is None:
+                from pyparsing import ParseException
+
+                raise ParseException(
+                    "", msg="a parsed update without its text cannot be checked: pass the text, or use prepareUpdate"
+                )
             # what prepareUpdate parsed
-            if original := getattr(update, "_original_args", None):
-                text, init_ns, base = original
-                prefixes = self._query_prefixes(init_ns)
-                parse_update(text, base_iri=None if base is None else str(base), prefixes=prefixes)
+            text, init_ns, base = original
+            prefixes = self._query_prefixes(init_ns)
+            parse_update(text, base_iri=None if base is None else str(base), prefixes=prefixes)
             return "prepared updates run in rdflib's evaluator"
         if _extends_rdflib(lambda: parse_update(update, **options)):
             reason = "rdflib's custom functions run in rdflib's evaluator"
@@ -904,18 +960,12 @@ def _extends_rdflib(parse: Callable[[], str]) -> bool:
     return bool(custom) and not custom.isdisjoint(_STRING_OR_CALL.findall(parse()))
 
 
-def _algebra(request: Any, init_ns: Mapping[str, Any], base: Any, *, update: bool = False) -> Any:
-    """The algebra that rdflib's evaluator runs for a query or update. Raises rdflib's own
-    error for one that it cannot parse."""
-    if not isinstance(request, str):
-        return getattr(request, "algebra", None)
-    from rdflib.plugins.sparql.algebra import translateQuery, translateUpdate
-    from rdflib.plugins.sparql.parser import parseQuery, parseUpdate
-
-    if update:
-        # an empty request gives a list and no Update
-        return getattr(translateUpdate(parseUpdate(request), base, init_ns), "algebra", None)
-    return translateQuery(parseQuery(request), base, init_ns).algebra
+def _calling_graph(store: SparklesStore) -> Graph | None:
+    """The graph whose `query` or `update` called the store's. rdflib passes only an
+    identifier, which does not tell the default graph of a ConjunctiveGraph, where an
+    update writes, from that of a Dataset."""
+    caller = sys._getframe(2).f_locals.get("self")
+    return caller if isinstance(caller, Graph) and caller.store is store else None
 
 
 def _parts(algebra: Any) -> Iterator[Any]:

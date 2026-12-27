@@ -9224,8 +9224,14 @@ normalizes them. These requests fall back to rdflib's evaluator over the store:
   rdflib raises.
 
 An update that Sparkles cannot parse raises `ParseException` and never runs, also when it
-is prepared. rdflib's own parser accepts some updates that are not SPARQL, such as
-`INSERT DATA` with a variable, which its evaluator would store.
+is prepared or uses an undeclared prefix. rdflib's own parser accepts some updates that are
+not SPARQL, such as `INSERT DATA` with a variable, which its evaluator would store. An
+update that was parsed with rdflib's `translateUpdate` keeps no text that Sparkles could
+check, so it is refused in the same way, and `prepareUpdate` takes its place.
+
+The text of a query or update may use the prefixes that are bound in the store beside those
+of `initNs`, which take precedence, wherever it runs. A prepared request has only the
+prefixes that it was prepared with.
 
 Sparkles' engine refuses `SERVICE` and reads the graphs of `FROM`, `FROM NAMED` and `USING`
 from the dataset. rdflib's evaluator would call remote endpoints and load missing graphs
