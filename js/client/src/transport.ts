@@ -41,18 +41,28 @@ export function operationSignal(options: OperationOptions): AbortSignal | undefi
   const deadline = AbortSignal.timeout(options.timeout);
   return options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 }
-/** Enforce cancellation even when an injected fetch ignores its signal. */
+/**
+ * Enforce cancellation even when an injected fetch ignores its signal.
+ *
+ * `signal` is the caller's own. A `Request` follows the signal that it was made with through
+ * a weak reference, so its copy stops following once the request is garbage collected, which
+ * can happen while a response body is still being read.
+ */
 export async function fetchControlled(
   fetcher: typeof fetch,
   request: Request,
+  signal: AbortSignal,
   idle?: number,
 ): Promise<Response> {
-  const signal = request.signal;
   checkSignal(signal);
   let aborted = false;
   let listener: () => void = () => {};
   const pending = Promise.resolve()
-    .then(() => fetcher(request))
+    .then(() => {
+      // An abort that came right after the call must not send the request.
+      checkSignal(signal);
+      return fetcher(request);
+    })
     .then((response) => {
       if (aborted || signal.aborted) {
         void response.body?.cancel().catch(() => {});

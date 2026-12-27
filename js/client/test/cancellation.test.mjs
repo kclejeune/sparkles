@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { CancelledError, QueryTimeoutError, SparklesClient } from '../dist/index.js';
+
+setFlagsFromString('--expose-gc');
+const collectGarbage = runInNewContext('gc');
+const UPDATE = 'INSERT DATA { <urn:s> <urn:p> 1 }';
+/** A JSON response whose body never ends. */
+const stalled = () =>
+  new Response(new ReadableStream({ pull: () => new Promise(() => {}) }), {
+    headers: { 'content-type': 'application/json' },
+  });
+
+test(
+  'an abort and a deadline hold after the requests behind them are collected',
+  { timeout: 20_000 },
+  async (t) => {
+    // the timer of a deadline does not keep the process alive, as a socket would
+    const alive = setInterval(() => {}, 1000);
+    t.after(() => clearInterval(alive));
+    for (const fetch of [() => new Promise(() => {}), async () => stalled()]) {
+      const client = new SparklesClient('http://example.test', { fetch });
+      const ds = client.dataset('wiki');
+      const calls = {
+        update: (o) => ds.update(UPDATE, o),
+        explain: (o) => ds.explain('ASK {}', o),
+        commits: (o) => ds.commits(o),
+        ask: (o) => ds.ask('ASK {}', o),
+        api: ({ signal }) => client.api.GET('/$/ping', { signal, parseAs: 'text' }),
+      };
+      for (const [name, call] of Object.entries(calls)) {
+        const controller = new AbortController();
+        const pending = [assert.rejects(call({ signal: controller.signal }), CancelledError, name)];
+        if (name !== 'api')
+          pending.push(assert.rejects(call({ timeout: 200 }), QueryTimeoutError, name));
+        await sleep(10);
+        collectGarbage();
+        await sleep(10);
+        collectGarbage();
+        controller.abort();
+        await Promise.all(pending);
+      }
+    }
+  },
+);
+
+test('an abort right after a write sends nothing and leaves no doubt about it', async () => {
+  let calls = 0;
+  const fetch = async () => {
+    calls++;
+    return new Response(null, { status: 204 });
+  };
+  const ds = new SparklesClient('http://example.test', { fetch }).dataset('wiki');
+  const controller = new AbortController();
+  const update = ds.update(UPDATE, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(update, (error) => {
+    assert(error instanceof CancelledError);
+    assert.equal(error.details.writeOutcome, undefined);
+    return true;
+  });
+  assert.equal(calls, 0);
+});
+
+test('the transfer idle clock bounds the read of the CSRF token', { timeout: 5_000 }, async () => {
+  const paths = [];
+  const fetch = async (request) => {
+    paths.push(new URL(request.url).pathname);
+    return stalled();
+  };
+  const options = { fetch, credentials: 'include', transferIdleTimeout: 20 };
+  const ds = new SparklesClient('http://example.test', options).dataset('wiki');
+  await assert.rejects(ds.update(UPDATE), (error) => {
+    assert(error instanceof QueryTimeoutError);
+    assert.equal(error.details.writeOutcome, undefined);
+    return true;
+  });
+  assert.deepEqual(paths, ['/$/whoami']);
+});
+
+test('a retry sends the request that was made, not what became of its options', async () => {
+  const sent = [];
+  const fetch = async (request) => {
+    sent.push([request.method, request.headers.get('x-test'), await request.text()]);
+    return new Response('pong', {
+      status: sent.length === 1 ? 503 : 200,
+      headers: { 'retry-after': '0' },
+    });
+  };
+  const client = new SparklesClient('http://example.test', { fetch });
+  const init = { method: 'POST', headers: { 'x-test': 'a' }, body: 'a' };
+  const pending = client.request('/$/ping', init, true);
+  init.headers['x-test'] = 'b';
+  Object.assign(init, { body: 'b', method: 'PUT', signal: AbortSignal.abort() });
+  assert.equal(await (await pending).text(), 'pong');
+  assert.deepEqual(sent, [
+    ['POST', 'a', 'a'],
+    ['POST', 'a', 'a'],
+  ]);
+});

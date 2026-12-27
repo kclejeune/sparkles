@@ -412,6 +412,15 @@ function writeHeaders(options: UpdateOptions, sparkles: boolean): Headers {
   return h;
 }
 
+/** The caller's signal of each typed administration request, which the request holds weakly. */
+const requestSignals = new WeakMap<Request, AbortSignal>();
+class ApiRequest extends Request {
+  constructor(input: RequestInfo | URL, init?: RequestInit) {
+    super(input, init);
+    if (init?.signal) requestSignals.set(this, init.signal);
+  }
+}
+
 export class SparklesClient {
   readonly api;
   private readonly defaults: QueryDefaults;
@@ -475,7 +484,11 @@ export class SparklesClient {
       const requestInit: (RequestInit & { duplex?: 'half' }) | undefined =
         init?.body instanceof ReadableStream ? { ...init, duplex: 'half' } : init;
       const request = new Request(input, requestInit);
-      checkSignal(request.signal);
+      const signal =
+        init?.signal ??
+        (input instanceof Request ? requestSignals.get(input) : undefined) ??
+        request.signal;
+      checkSignal(signal);
       const mutatingMethod = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
       const write = !safe && mutatingMethod;
       const headers = new Headers(request.headers);
@@ -487,7 +500,7 @@ export class SparklesClient {
         const provider = options.csrfToken;
         const supplied =
           typeof provider === 'function'
-            ? await controlled(Promise.resolve().then(provider), request.signal)
+            ? await controlled(Promise.resolve().then(provider), signal)
             : provider;
         // Re-fetch rather than caching a session-bound token across login/logout.
         let token = supplied;
@@ -497,8 +510,10 @@ export class SparklesClient {
             new Request(this.baseUrl + '/$/whoami', {
               credentials: 'include',
               headers: auth(options),
-              signal: request.signal,
+              signal,
             }),
+            signal,
+            options.transferIdleTimeout,
           );
           if (who.ok) token = ((await who.json()) as { csrfToken?: string }).csrfToken;
           else await who.body?.cancel();
@@ -512,8 +527,13 @@ export class SparklesClient {
         // Preserve the stricter redirect mode on batch and preview requests.
         redirect: write && request.redirect === 'follow' ? 'manual' : request.redirect,
       });
+      let sent = false;
+      const send: typeof fetch = (input) => {
+        sent = true;
+        return fetcher(input);
+      };
       try {
-        const response = await fetchControlled(fetcher, outgoing, options.transferIdleTimeout);
+        const response = await fetchControlled(send, outgoing, signal, options.transferIdleTimeout);
         if (
           write &&
           (response.type === 'opaqueredirect' ||
@@ -528,7 +548,7 @@ export class SparklesClient {
         return response;
       } catch (cause) {
         // A lost write response cannot establish whether the server committed.
-        if (!write) throw cause;
+        if (!write || !sent) throw cause;
         const failure =
           cause instanceof SparklesError
             ? cause
@@ -543,6 +563,7 @@ export class SparklesClient {
     };
     this.api = createOpenApiClient<paths>({
       baseUrl: this.baseUrl,
+      Request: ApiRequest,
       fetch: async (request) => {
         const response = await this.transport(request);
         if (response.ok || !response.body) return response;
@@ -591,6 +612,8 @@ export class SparklesClient {
     acceptError?: (response: Response) => boolean,
   ): Promise<Response> {
     const url = /^https?:\/\//.test(path) ? path : this.baseUrl + path;
+    // A retry must send what the caller asked for, whatever becomes of its object meanwhile.
+    init = { ...init, headers: new Headers(init.headers) };
     const retries = safe ? (this.options.maxRetries ?? 3) : 0;
     for (let attempt = 0; ; attempt++) {
       checkSignal(init.signal);
