@@ -268,6 +268,7 @@ impl HttpService for Transport {
 }
 
 pub(crate) struct Controls {
+    pub(crate) bulk_delete: bool,
     signing: Arc<Signing>,
     permits: tokio::sync::Semaphore,
 }
@@ -280,6 +281,10 @@ impl Controls {
                 "true" | "1" | "on" | "yes" | "y"
             )
         };
+        let bulk_delete = builder
+            .get_config_value(&AmazonS3ConfigKey::DisableBulkDelete)
+            .as_deref()
+            == Some("false");
         let signing = Arc::new(Signing {
             credentials: OnceLock::new(),
             region: builder
@@ -300,6 +305,7 @@ impl Controls {
         Ok((
             store,
             Self {
+                bulk_delete,
                 signing,
                 permits: tokio::sync::Semaphore::new(concurrency),
             },

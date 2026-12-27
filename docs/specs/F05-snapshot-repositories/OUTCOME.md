@@ -211,6 +211,12 @@ return `repository-locked` if the lease disappears or expires, as do create and
 copy at publication and GC during a sweep. Time spent suspended counts toward the
 30-minute expiry.
 
+An unversioned sweep checks the exclusive lease before each delete request.
+S3 bulk deletion batches up to 1,000 keys per request. Backends that issue
+separate deletes now receive one key at a time. This adds a lease HEAD per
+key on those backends. A paused stream used to resume deleting keys that
+a new backup had claimed after the sweep lost its lease.
+
 Repository zstd remains reserved, and fixed 32 MiB chunking remains the repository
 default with FastCDC vocabulary chunking opt-in. Wave D4 (`8def2b1d9`) added
 reproducible measurement harnesses for both decisions (`compaction_upload_gate` in

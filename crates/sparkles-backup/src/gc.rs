@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Keys per `delete_stream` batch (S3 `DeleteObjects` takes up to 1000).
+#[cfg(feature = "s3")]
 const DELETE_BATCH: usize = 1000;
 
 /// A test hook run between the mark and the sweep of the repository with this id.
@@ -430,7 +431,18 @@ impl Repository {
         keys.sort();
         let total = keys.len().max(1);
         let (mut deleted, mut deleted_bytes) = (0u64, 0u64);
-        for (i, batch) in keys.chunks(DELETE_BATCH).enumerate() {
+        // Only S3 bulk delete sends the entire batch as one request. Other
+        // streams may start another delete each time they are polled, well
+        // after the lease expired and another backup reused the next key.
+        #[cfg(feature = "s3")]
+        let batch_size = if self.s3_controls.as_ref().is_some_and(|s| s.bulk_delete) {
+            DELETE_BATCH
+        } else {
+            1
+        };
+        #[cfg(not(feature = "s3"))]
+        let batch_size = 1;
+        for (i, batch) in keys.chunks(batch_size).enumerate() {
             o.ctl.check()?;
             lock.check_live().await?;
             req.delete += 1;
@@ -446,7 +458,7 @@ impl Repository {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let done = (i * DELETE_BATCH + batch.len()) as f32 / total as f32;
+            let done = (i * batch_size + batch.len()) as f32 / total as f32;
             o.ctl.report(
                 0.65 + 0.25 * done,
                 &counted("deleting", deleted, total as u64, "blobs"),

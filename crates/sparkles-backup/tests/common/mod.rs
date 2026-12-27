@@ -199,6 +199,7 @@ pub struct Faulty {
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
     pub interrupted_put: Option<InterruptedPut>,
+    pub deleted_blob: Option<mpsc::UnboundedSender<(Key, oneshot::Sender<()>)>>,
     pub before_delete: Option<Arc<KeyHook>>,
     /// may fail a listing
     pub list_hook: Option<Box<KeyHook>>,
@@ -219,6 +220,7 @@ impl Faulty {
             overwrite_then_conflict: false,
             hook: None,
             interrupted_put: None,
+            deleted_blob: None,
             before_delete: None,
             list_hook: None,
             ignore_create: false,
@@ -379,7 +381,25 @@ impl ObjectStore for Faulty {
                     .boxed(),
             );
         }
-        self.inner.delete_stream(locations)
+        let deleted = self.inner.delete_stream(locations);
+        let Some(tx) = self.deleted_blob.clone() else {
+            return deleted;
+        };
+        deleted
+            .then(move |result| {
+                let tx = tx.clone();
+                async move {
+                    let key = result?;
+                    if key.as_ref().starts_with("blobs/") {
+                        let (resume, wait) = oneshot::channel();
+                        if tx.send((key.clone(), resume)).is_ok() {
+                            wait.await.unwrap();
+                        }
+                    }
+                    Ok(key)
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {

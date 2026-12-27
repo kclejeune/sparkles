@@ -176,6 +176,10 @@ of that key offline and supports post-quantum key wrapping. A
 [write-only repository](../USAGE.md#write-only-repositories) keeps the backing-up host from
 reading the backups it creates.
 
+Garbage collection checks the exclusive lease before each delete request.
+Breaking a lease cannot cancel a request already sent to storage. Stop
+the previous collector before breaking its lease.
+
 | Task | Command or route |
 |---|---|
 | Live single-dataset backup | UI **Backups**, or `POST /$/backups/{ds}` returning `202` ([task](../API.md#backup-routes)). |
