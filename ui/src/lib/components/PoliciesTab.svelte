@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { retentionSentence } from '$lib/backups-format';
   import { fmtRelative, fmtTime } from '$lib/format';
@@ -36,21 +38,38 @@
   let retentionError = $state<string | null>(null);
   let applying = $state(false);
 
+  const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+    previews.abortAll();
+  });
+  /** The server administrator's access for one action, while the tab is open. */
+  const lease = () => auth.lease(null, 'admin', () => !destroyed);
+
   async function load() {
+    const access = lease();
+    if (!access?.stands()) return;
+    const latest = runs.claim('policies');
+    const owns = () => latest() && access.stands();
     try {
-      policies = await b.listPolicies();
+      const next = await b.listPolicies(runs.signal('policies'));
+      if (!owns()) return;
+      policies = next;
       error = null;
       onloaded?.(policies);
     } catch (e) {
-      error = api.errorMessage(e);
+      if (owns()) error = api.errorMessage(e);
     } finally {
-      loaded = true;
+      if (owns()) loaded = true;
     }
   }
 
   $effect(() => {
     void refreshKey;
-    void load();
+    void auth.caller;
+    untrack(() => void load());
   });
 
   function open(p: b.Policy | null) {
@@ -66,27 +85,32 @@
   }
 
   async function toggle(p: b.Policy) {
+    const access = lease();
+    if (!access) return;
     busy[p.name] = true;
     try {
-      await b.updatePolicy(p.name, { ...inputOf(p), enabled: !p.enabled });
-      toasts.push('success', `${p.enabled ? 'Paused' : 'Enabled'} ${p.name}`);
+      await b.updatePolicy(p.name, { ...inputOf(p), enabled: !p.enabled }, access.beforeSend);
+      if (access.mine()) toasts.push('success', `${p.enabled ? 'Paused' : 'Enabled'} ${p.name}`);
       await load();
     } catch (e) {
-      toasts.error(`Could not change ${p.name}`, e);
+      if (access.mine()) toasts.error(`Could not change ${p.name}`, e);
     } finally {
       busy[p.name] = false;
     }
   }
 
   async function run(p: b.Policy) {
+    const access = lease();
+    if (!access) return;
     busy[p.name] = true;
     try {
-      const t = await b.runPolicy(p.name);
-      toasts.push('info', `Running ${p.name}`, `Task ${t.id}. The schedule is unchanged.`);
-      onstarted?.(t);
+      const t = await b.runPolicy(p.name, access.beforeSend);
+      if (access.mine())
+        toasts.push('info', `Running ${p.name}`, `Task ${t.id}. The schedule is unchanged.`);
+      if (!destroyed) onstarted?.(t);
       await load();
     } catch (e) {
-      toasts.error(`Could not run ${p.name}`, e);
+      if (access.mine()) toasts.error(`Could not run ${p.name}`, e);
     } finally {
       busy[p.name] = false;
     }
@@ -99,12 +123,13 @@
 
   async function remove() {
     const p = deleting;
-    if (!p) return;
+    const access = lease();
+    if (!p || deleteBusy || !access) return;
     deleteBusy = true;
     deleteError = null;
     try {
-      await b.deletePolicy(p.name);
-      toasts.push('success', `Deleted ${p.name}`);
+      await b.deletePolicy(p.name, access.beforeSend);
+      if (access.mine()) toasts.push('success', `Deleted ${p.name}`);
       if (deleting === p) deleting = null;
       await load();
     } catch (e) {
@@ -123,12 +148,15 @@
   }
 
   async function previewRetention(p: b.Policy) {
-    const owns = previews.claim('retention');
+    const access = lease();
+    if (!access) return;
+    const latest = previews.claim('retention');
+    const owns = () => latest() && access.stands();
     retention = { policy: p, result: null };
     retentionError = null;
     confirmApply = false;
     try {
-      const result = await b.applyRetention(p.name, true);
+      const result = await b.applyRetention(p.name, true, access.beforeSend);
       if (owns() && retention) retention.result = result;
     } catch (e) {
       if (owns()) retentionError = api.errorMessage(e);
@@ -139,19 +167,24 @@
   let confirmApply = $state(false);
 
   async function applyNow() {
-    if (!retention?.result) return;
-    const p = retention.policy;
+    const access = lease();
+    if (!retention?.result || !access) return;
+    const shown = retention;
+    const p = shown.policy;
     confirmApply = false;
     applying = true;
     try {
-      const r = await b.applyRetention(p.name, false);
-      toasts.push('success', `Retention of ${p.name}: deleted ${r.delete.length}`);
-      if (r.errors?.length)
-        toasts.push('error', 'Could not delete some backups', r.errors.join('; '));
-      retention = null;
+      const r = await b.applyRetention(p.name, false, access.beforeSend);
+      if (access.mine()) {
+        toasts.push('success', `Retention of ${p.name}: deleted ${r.delete.length}`);
+        if (r.errors?.length)
+          toasts.push('error', 'Could not delete some backups', r.errors.join('; '));
+      }
+      // another policy's preview can be open by now
+      if (retention === shown) retention = null;
       await load();
     } catch (e) {
-      retentionError = api.errorMessage(e);
+      if (retention === shown) retentionError = api.errorMessage(e);
     } finally {
       applying = false;
     }

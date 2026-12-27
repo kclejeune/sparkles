@@ -1,6 +1,7 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtBytesPerSec, fmtRatio, insecureEndpoint, repoLocation } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtRelative, fmtTime } from '$lib/format';
@@ -37,6 +38,14 @@
   let gc = $state<b.Repository | null>(null);
   let locks = $state<string | null>(null);
 
+  // Every dialog here acts as the server's administrator, and ends with that access: another
+  // administrator starts from the list.
+  $effect(() => {
+    if (admin) return;
+    dialogOpen = false;
+    editing = test = verify = gc = locks = removing = null;
+  });
+
   const full = $derived(repositories.filter(b.isFull));
   const taken = $derived([...repositories.map((r) => r.name), ...policyNames]);
 
@@ -51,12 +60,15 @@
   }
 
   async function runTest(r: b.Repository) {
+    const lease = auth.lease(null, 'admin');
+    if (!lease) return;
     testing = r.name;
     try {
-      test = { repo: r.name, report: await b.testRepository(r.name) };
+      const report = await b.testRepository(r.name, lease.beforeSend);
+      if (lease.stands()) test = { repo: r.name, report };
       onchanged();
     } catch (e) {
-      toasts.error(`Could not test ${r.name}`, e);
+      if (lease.mine()) toasts.error(`Could not test ${r.name}`, e);
     } finally {
       testing = null;
     }
@@ -69,16 +81,17 @@
 
   async function remove() {
     const r = removing;
-    if (!r) return;
+    const lease = auth.lease(null, 'admin');
+    if (!r || !lease) return;
     removeBusy = true;
     removeError = null;
     try {
-      await b.removeRepository(r.name);
-      toasts.push('success', `Removed ${r.name}`);
+      await b.removeRepository(r.name, lease.beforeSend);
+      if (lease.mine()) toasts.push('success', `Removed ${r.name}`);
       if (removing === r) removing = null;
       onchanged();
     } catch (e) {
-      removeError = `Could not remove ${r.name}: ${api.errorMessage(e)}`;
+      if (removing === r) removeError = `Could not remove ${r.name}: ${api.errorMessage(e)}`;
     } finally {
       removeBusy = false;
     }

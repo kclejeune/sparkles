@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { BACKUP_NAME, fmtTimeToken } from '$lib/backups-format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
 
   let {
@@ -34,8 +36,24 @@
       name = '';
       note = '';
       error = null;
+      busy = false;
+      runs.abortAll();
     });
   });
+
+  /** The request of the open dialog. One of an earlier dialog leaves this one alone. */
+  const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+  });
+  endWithCaller({
+    open: () => dataset != null,
+    access: () => ({ ds: dataset ?? '', need: 'admin' }),
+    end: () => (dataset = null),
+  });
+  const allowed = $derived(dataset != null && auth.holder(dataset, 'admin') !== null);
 
   const placeholder = $derived(`${dataset ?? 'dataset'}-${fmtTimeToken(new Date())}`);
   const nameOk = $derived(!name || BACKUP_NAME.test(name));
@@ -43,21 +61,29 @@
   async function submit(e: Event) {
     e.preventDefault();
     if (busy || !dataset || !repository || !nameOk) return;
+    const owns = runs.claim('submit');
+    const lease = auth.lease(dataset, 'admin', owns);
+    if (!lease) return;
     busy = true;
     error = null;
     try {
-      const t = await b.createBackup(dataset, {
-        repository,
-        ...(name ? { name } : {}),
-        ...(note.trim() ? { note: note.trim() } : {}),
-      });
-      toasts.push('info', `Backing up ${dataset} into ${repository}`, `Task ${t.id}`);
-      onstarted?.(t);
-      dataset = null;
+      const what = `Backing up ${dataset} into ${repository}`;
+      const t = await b.createBackup(
+        dataset,
+        {
+          repository,
+          ...(name ? { name } : {}),
+          ...(note.trim() ? { note: note.trim() } : {}),
+        },
+        lease.beforeSend,
+      );
+      if (lease.mine()) toasts.push('info', what, `Task ${t.id}`);
+      if (!destroyed) onstarted?.(t);
+      if (owns()) dataset = null;
     } catch (err) {
-      error = api.errorMessage(err);
+      if (owns()) error = api.errorMessage(err);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 </script>
@@ -118,7 +144,7 @@
       class="btn primary"
       type="submit"
       form="backup-now"
-      disabled={busy || !repository || !nameOk}
+      disabled={busy || !allowed || !repository || !nameOk}
     >
       {#if busy}<span class="spinner"></span>{/if} Back up
     </button>

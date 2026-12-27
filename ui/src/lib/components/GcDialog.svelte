@@ -1,5 +1,6 @@
 <script lang="ts">
   import * as api from '$lib/api';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative } from '$lib/format';
   import Modal from './Modal.svelte';
@@ -31,15 +32,18 @@
   });
 
   async function start(dryRun: boolean) {
-    if (!repository) return;
+    const lease = auth.lease(null, 'admin');
+    if (!repository || busy || !lease) return;
     busy = true;
     error = null;
     try {
-      const task = await b.runGc(repository.name, { dryRun, graceHours });
+      const task = await b.runGc(repository.name, { dryRun, graceHours }, lease.beforeSend);
+      // the dialog closed with the access
+      if (!lease.stands()) return;
       if (dryRun) dry = { task, report: null };
       else real = { task, report: null };
     } catch (e) {
-      error = api.errorMessage(e);
+      if (lease.stands()) error = api.errorMessage(e);
     } finally {
       busy = false;
     }

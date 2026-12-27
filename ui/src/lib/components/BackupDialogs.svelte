@@ -1,10 +1,12 @@
 <script lang="ts">
   // The dialogs of a backup row: details drawer, restore, verify and delete (typed
   // confirmation). Pages call `show(kind, backup)` (bind:this) and get `onchanged`.
+  import { onDestroy } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
+  import { LatestRun } from '$lib/supersede';
   import BackupDrawer from './BackupDrawer.svelte';
   import Modal from './Modal.svelte';
   import RestoreDialog from './RestoreDialog.svelte';
@@ -39,13 +41,16 @@
     else if (kind === 'restore') restore = bk;
     else if (kind === 'verify') verify = { kind: 'backup', backup: bk };
     else {
+      runs.abortAll();
       del = bk;
       confirmText = '';
+      deleting = false;
       error = null;
     }
   }
 
-  const canAdmin = (bk: b.BackupSummary | null) => !!bk && auth.can(bk.dataset.name, 'admin');
+  const canAdmin = (bk: b.BackupSummary | null) =>
+    !!bk && auth.holder(bk.dataset.name, 'admin') !== null;
   const canDelete = (bk: b.BackupSummary | null) =>
     canAdmin(bk) && !!bk && !readonlyRepos.includes(bk.repository);
 
@@ -57,24 +62,42 @@
       : [],
   );
 
+  /** The delete of the open dialog. One of an earlier dialog leaves this one alone. */
+  const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+  });
+  endWithCaller({
+    open: () => del != null,
+    access: () => ({ ds: del?.dataset.name ?? '', need: 'admin' }),
+    end: () => (del = null),
+    revoke: () => (confirmText = ''),
+  });
+
   async function remove() {
-    if (!del) return;
+    if (!del || deleting || !canDelete(del) || confirmText !== del.name) return;
     const target = del;
+    const owns = runs.claim('delete');
+    const lease = auth.lease(target.dataset.name, 'admin', owns);
+    if (!lease) return;
     deleting = true;
     error = null;
     try {
-      await b.deleteBackup(...b.pathOf(target));
-      toasts.push(
-        'success',
-        `Deleted ${target.name}`,
-        'Its blobs are removed by the next garbage collection.',
-      );
-      del = null;
-      onchanged?.();
+      await b.deleteBackup(...b.pathOf(target), lease.beforeSend);
+      if (lease.mine())
+        toasts.push(
+          'success',
+          `Deleted ${target.name}`,
+          'Its blobs are removed by the next garbage collection.',
+        );
+      if (owns()) del = null;
+      if (!destroyed) onchanged?.();
     } catch (e) {
-      error = api.errorMessage(e);
+      if (owns()) error = api.errorMessage(e);
     } finally {
-      deleting = false;
+      if (owns()) deleting = false;
     }
   }
 </script>
@@ -122,7 +145,7 @@
     <button
       class="btn danger solid"
       onclick={remove}
-      disabled={deleting || !del || confirmText !== del.name}
+      disabled={deleting || !canDelete(del) || confirmText !== del?.name}
     >
       {#if deleting}<span class="spinner"></span>{/if} Delete backup
     </button>

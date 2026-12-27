@@ -2,8 +2,9 @@
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
+  import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import ActivityTab from '$components/ActivityTab.svelte';
@@ -16,11 +17,20 @@
 
   type Tab = 'backups' | 'repositories' | 'policies' | 'activity';
 
-  let repositories = $state<(b.Repository | b.RepositoryBrief)[]>([]);
-  let loaded = $state(false);
-  let error = $state<api.ApiError | Error | null>(null);
+  /**
+   * Whose page this is. What was read for one caller is not shown to another, or to the same
+   * one without the server's administration.
+   */
+  const reader = $derived(JSON.stringify([principalKey(auth.who), auth.hasServer('server-admin')]));
+  type Read = { by: string; list: (b.Repository | b.RepositoryBrief)[]; error: Error | null };
+  let read = $state.raw<Read | null>(null);
+  const own = $derived(read?.by === reader ? read : null);
+  const repositories = $derived(own?.list ?? []);
+  const loaded = $derived(own !== null);
+  const error = $derived(own?.error ?? null);
   let readOnly = $state(false);
-  let policyNames = $state<string[]>([]);
+  let policies = $state.raw<{ by: string; names: string[] } | null>(null);
+  const policyNames = $derived(policies?.by === reader ? policies.names : []);
   /** Bumped when a backup task finishes or data changes: tabs reload. */
   let kick = $state(0);
 
@@ -41,27 +51,35 @@
   );
 
   let request = 0;
+  let closed = false;
   async function loadRepositories() {
+    if (closed) return;
     const id = ++request;
+    const by = reader;
     try {
-      const next = await b.listRepositories();
+      const list = await b.listRepositories();
       if (id !== request) return;
-      repositories = next;
-      error = null;
+      read = { by, list, error: null };
       // repositories and policies share one namespace; the count shows on the tab
       if (admin)
         b.listPolicies().then(
           (p) => {
-            if (id === request) policyNames = p.map((x) => x.name);
+            if (id === request) policies = { by, names: p.map((x) => x.name) };
           },
           () => {},
         );
     } catch (e) {
-      if (id === request) error = e as Error;
-    } finally {
-      if (id === request) loaded = true;
+      if (id === request) read = { by, list: own?.list ?? [], error: e as Error };
     }
   }
+
+  // every caller confirmed after the first read reads them anew
+  let confirmed = auth.caller !== null;
+  $effect(() => {
+    const now = auth.caller !== null;
+    if (now && !confirmed && request > 0) untrack(() => void loadRepositories());
+    confirmed = now;
+  });
 
   function reload() {
     kick++;
@@ -90,7 +108,10 @@
   });
 
   onMount(() => {
-    void auth.ensure().then(loadRepositories);
+    void auth.ensure().then(() => {
+      confirmed = auth.caller !== null;
+      void loadRepositories();
+    });
     api.cachedServerInfo().then(
       (s) => (readOnly = s?.readOnly === true),
       () => {},
@@ -100,6 +121,7 @@
     // page reloads when a backup task finishes, which the shared task poller reports.
     const stop = followTasks(reload, b.isBackupTask);
     return () => {
+      closed = true;
       request++;
       stop();
     };
@@ -186,7 +208,7 @@
           repositories={repositories.filter(b.isFull)}
           {readOnly}
           refreshKey={kick}
-          onloaded={(p) => (policyNames = p.map((x) => x.name))}
+          onloaded={(p) => (policies = { by: reader, names: p.map((x) => x.name) })}
           onstarted={() => kick++}
         />
       {:else}

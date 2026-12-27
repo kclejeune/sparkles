@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import * as api from '$lib/api';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import Modal from './Modal.svelte';
   import TaskRecovery from './TaskRecovery.svelte';
   import TaskProgress from './TaskProgress.svelte';
@@ -27,7 +30,21 @@
     task = null;
     report = null;
     error = null;
+    busy = false;
+    runs.abortAll();
   });
+
+  /** The request of the open dialog. One of an earlier dialog leaves this one alone. */
+  const runs = new LatestRun();
+  onDestroy(() => runs.abortAll());
+  /** A repository needs the server's administrator, and a backup its dataset's. */
+  const scope = $derived(target?.kind === 'backup' ? target.backup.dataset.name : null);
+  endWithCaller({
+    open: () => target != null,
+    access: () => ({ ds: scope, need: 'admin' }),
+    end: () => (target = null),
+  });
+  const allowed = $derived(auth.holder(scope, 'admin') !== null);
 
   const LEVELS: { value: b.VerifyLevel; label: string; cost: string }[] = [
     {
@@ -58,22 +75,34 @@
   );
 
   async function start() {
-    if (!target) return;
+    if (!target || busy) return;
+    const owns = runs.claim('start');
+    const lease = auth.lease(scope, 'admin', owns);
+    if (!lease) return;
     busy = true;
     error = null;
     try {
-      task =
+      const started =
         target.kind === 'repository'
-          ? await b.verifyRepository(target.repository, level === 'data' ? 'data' : 'exists')
-          : await b.verifyBackup(...b.pathOf(target.backup), level);
+          ? await b.verifyRepository(
+              target.repository,
+              level === 'data' ? 'data' : 'exists',
+              lease.beforeSend,
+            )
+          : await b.verifyBackup(...b.pathOf(target.backup), level, lease.beforeSend);
+      if (owns()) task = started;
     } catch (e) {
-      error = api.errorMessage(e);
+      if (owns()) error = api.errorMessage(e);
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 
+  let reported: string | null = null;
   function finished(t: api.Task) {
+    // the task is followed again after a read of the caller
+    if (reported === t.id) return;
+    reported = t.id;
     task = t;
     if (t.state === 'done' && t.detail) report = t.detail as b.VerifyReport;
     onfinished?.();
@@ -162,7 +191,7 @@
   {#snippet actions()}
     <button class="btn" disabled={busy} onclick={dismiss}>{task ? 'Close' : 'Cancel'}</button>
     {#if !task}
-      <button class="btn primary" onclick={start} disabled={busy}>
+      <button class="btn primary" onclick={start} disabled={busy || !allowed}>
         {#if busy}<span class="spinner"></span>{/if} Verify
       </button>
     {/if}

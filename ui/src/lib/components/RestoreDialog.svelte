@@ -1,13 +1,14 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { auth } from '$lib/auth.svelte';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import { datasetNameHint, validDatasetName } from '$lib/dataset-name';
   import * as b from '$lib/backups';
   import { defaultRestoreName, fmtCommitAge, restoreLoss } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtTime } from '$lib/format';
+  import { LatestRun } from '$lib/supersede';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import TaskRecovery from './TaskRecovery.svelte';
@@ -66,9 +67,26 @@
     task = null;
     result = null;
     submitted = null;
+    busy = false;
+    runs.abortAll();
   }
 
+  /** The request of the open dialog. One of an earlier dialog leaves this one alone. */
+  const runs = new LatestRun();
+  onDestroy(() => runs.abortAll());
+
   const cur = $derived(chosen ?? backup);
+  // Closing here keeps no task: it belongs to the caller who may no longer see it.
+  endWithCaller({
+    open: () => backup != null,
+    access: () => ({ ds: cur?.dataset.name ?? '', need: 'admin' }),
+    end: () => (backup = null),
+    revoke: () => {
+      confirmText = '';
+      keepReplaced = false;
+    },
+  });
+  const allowed = $derived(!!cur && auth.holder(cur.dataset.name, 'admin') !== null);
   const options = $derived(
     cur && !choices.some((c) => c.name === cur.name && c.repository === cur.repository)
       ? [cur, ...choices]
@@ -129,27 +147,37 @@
 
   async function submit() {
     if (!cur || busy || readOnly || !targetOk) return;
+    const owns = runs.claim('submit');
+    const lease = auth.lease(cur.dataset.name, 'admin', owns);
+    if (!lease) return;
     const sub = { backup: cur, replace: mode === 'replace', target: finalTarget };
     submitted = sub;
     busy = true;
     error = null;
     try {
-      task = await b.restoreBackup(...b.pathOf(sub.backup), {
-        target: sub.target,
-        replace: sub.replace,
-        identity,
-        check,
-        ...(sub.replace ? { keepReplaced } : {}),
-      });
+      const started = await b.restoreBackup(
+        ...b.pathOf(sub.backup),
+        {
+          target: sub.target,
+          replace: sub.replace,
+          identity,
+          check,
+          ...(sub.replace ? { keepReplaced } : {}),
+        },
+        lease.beforeSend,
+      );
+      if (owns()) task = started;
     } catch (e) {
+      if (!owns()) return;
       error = api.errorMessage(e);
       submitted = null;
     } finally {
-      busy = false;
+      if (owns()) busy = false;
     }
   }
 
   function finished(t: api.Task) {
+    if (result) return;
     task = t;
     result = t;
     if (t.state === 'done') {
@@ -405,7 +433,7 @@
         class:danger={mode === 'replace'}
         class:solid={mode === 'replace'}
         onclick={submit}
-        disabled={busy || readOnly || !targetOk}
+        disabled={busy || readOnly || !allowed || !targetOk}
       >
         {#if busy}<span class="spinner"></span>{/if}
         {mode === 'replace' ? `Replace ${live?.name}` : 'Restore'}

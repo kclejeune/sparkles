@@ -1,0 +1,595 @@
+// Randomized action sequences over the Backups page and the Backups panel of a dataset,
+// with their dialogs. The caller changes, loses the grant or is read again at any moment,
+// and the server answers late, out of order or not at all (`auth-sim.ts`).
+//
+// The server names everything it returns after the caller it answered, so what one caller
+// read is recognizable on the screen and in the requests of the next one.
+
+import { gen, property } from '@anomaly/tear/pbt';
+import { propTest } from '@anomaly/tear/pbt/vitest';
+import { mount, unmount } from 'svelte';
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import { setAuthHooks } from './api';
+import { app, toasts } from './app.svelte';
+import { auth } from './auth.svelte';
+import {
+  may,
+  reply,
+  settle,
+  signIn,
+  simActions,
+  simOptions,
+  SimServer,
+  simulate,
+  type,
+  type Grant,
+  type Request,
+  type SimAction,
+} from './auth-sim';
+import type { BackupSummary, Policy, PolicyRun, Repository } from './backups';
+import BackupsPanel from './components/BackupsPanel.svelte';
+import BackupsPage from '../routes/admin/backups/+page.svelte';
+
+const location = $state({ url: new URL('http://localhost/ui/admin/backups') });
+vi.mock('$app/navigation', () => ({
+  goto: vi.fn(async (to: string) => void (location.url = new URL(to, 'http://localhost'))),
+}));
+vi.mock('$app/state', () => ({
+  page: {
+    params: {},
+    get url() {
+      return location.url;
+    },
+  },
+}));
+
+const DS = 'wiki';
+const AT = '2026-01-01T00:00:00Z';
+
+const backup = (name: string, repository: string): BackupSummary => ({
+  name,
+  repository,
+  dataset: { name: DS, id: 'id-wiki', type: 'persistent' },
+  commit: { seq: 3, timestamp: AT, quads: 5, ref: 'c3' },
+  created: AT,
+  completed: AT,
+  millis: 1,
+  logicalBytes: 10,
+  addedBytes: 10,
+  policy: null,
+  run: null,
+  note: null,
+});
+const policy = (name: string, repository: string): Policy => ({
+  name,
+  repository,
+  datasets: ['*'],
+  schedule: '30 2 * * *',
+  timezone: 'UTC',
+  nameTemplate: '{dataset}-{time}',
+  retention: { expireAfter: null, minCount: 1, maxCount: 2 },
+  skipUnchanged: false,
+  gcAfterRetention: false,
+  catchUp: 'one',
+  enabled: true,
+  source: 'api',
+  state: {
+    nextRun: null,
+    lastScheduledFor: null,
+    lastRun: null,
+    lastSuccess: null,
+    consecutiveFailures: 0,
+    runningTask: null,
+  },
+});
+const policyRun = (name: string): PolicyRun => ({
+  id: `run-${name}`,
+  policy: name,
+  trigger: 'manual',
+  scheduledFor: null,
+  started: AT,
+  finished: AT,
+  result: 'ok',
+  datasets: [],
+  retention: null,
+  gc: null,
+});
+
+class BackupServer extends SimServer {
+  /** Whoever gave the confirmation that a destructive request needs. */
+  consent: string | null = null;
+  writes: string[] = [];
+  task = 0;
+  /** What a poll of a task answers. */
+  taskState = 'done';
+  log: string[] = [];
+
+  constructor() {
+    super([DS]);
+  }
+
+  /** What the request needs, as docs/API.md has it, or null when anyone may ask. */
+  #needs({ method, path }: Request): Grant | null {
+    if (path === '/$/repositories' && method === 'GET') return null;
+    if (/^\/\$\/(server|tasks|datasets|prefixes\/\w+)$/.test(path)) return null;
+    if (path.startsWith('/$/tasks/')) return 'read';
+    if (path.startsWith('/$/backups/')) return method === 'GET' ? 'read' : 'admin';
+    return 'server-admin';
+  }
+
+  protected answer(r: Request): Response {
+    const { method, path } = r;
+    const { confirmed } = this;
+    const need = this.#needs(r);
+    const line = `${method} ${path}`;
+    const by = confirmed?.name ?? 'nobody';
+    this.log.push(line);
+    if (need && !may(confirmed, need)) this.faults.push(`${line} for ${by}`);
+    const other = path.match(/-(alice|bob)\b/)?.[1];
+    if (other && other !== by) this.faults.push(`${line} of ${other} for ${by}`);
+    const body = r.body as { replace?: boolean } | null;
+    if (method !== 'GET' && !path.endsWith('/preview') && !r.url.searchParams.has('dryRun')) {
+      this.writes.push(line);
+      if ((method === 'DELETE' && !path.startsWith('/$/tasks/')) || body?.replace)
+        if (this.consent !== by) this.faults.push(`${line} without consent of ${by}`);
+    }
+
+    const repo = `vault-${by}`;
+    if (path === '/$/server') return reply({ readOnly: false });
+    if (path === '/$/tasks') return reply({ tasks: [] });
+    if (path === '/$/datasets') return reply({ datasets: app.datasets });
+    if (path.startsWith('/$/prefixes/')) return reply({ prefixes: {} });
+    if (path === '/$/repositories') {
+      if (may(confirmed, 'server-admin')) {
+        const full: Repository = {
+          name: repo,
+          type: 'fs',
+          path: '/srv/backups',
+          source: 'api',
+          id: 'id',
+          status: { reachable: true, checked: AT, singleWriter: false },
+          stats: null,
+        };
+        return reply({ repositories: [full] });
+      }
+      const brief = { name: repo, type: 'fs', readonly: false, reachable: true };
+      return reply({ repositories: may(confirmed, 'admin') ? [brief] : [] });
+    }
+    if (path.startsWith('/$/repositories/') && path.endsWith('/backups')) {
+      const older = r.url.searchParams.has('before');
+      return reply({
+        backups: [backup(older ? `old-${by}` : `new-${by}`, repo)],
+        next: older ? null : `cursor-${by}`,
+      });
+    }
+    if (path.startsWith('/$/tasks/'))
+      return method === 'DELETE'
+        ? reply(null, 202)
+        : reply(this.#task(path.split('/')[3], this.taskState));
+    if (path === `/$/backups/${DS}` && method === 'GET')
+      return reply({ dataset: DS, datasetId: 'id-wiki', backups: [backup(`new-${by}`, repo)] });
+    if (path.startsWith('/$/backups/') && method === 'GET')
+      return reply({
+        ...backup(path.split('/')[5], repo),
+        generation: `generation-${by}`,
+        indexFormat: 1,
+        parent: null,
+        server: { version: '1' },
+        files: [],
+        derived: { text: null },
+      });
+    if (path === '/$/backup-policies' && method === 'GET')
+      return reply({ policies: [policy(`nightly-${by}`, repo)] });
+    if (path.endsWith('/preview')) return reply({ next: [AT], description: 'daily' });
+    if (path.endsWith('/runs')) return reply({ runs: [policyRun(`nightly-${by}`)] });
+    if (path.endsWith('/retention'))
+      return reply({ dryRun: false, delete: [backup(`old-${by}`, repo)], keep: [] });
+    if (path.endsWith('/locks')) {
+      const lock = { id: `lock-${by}`, kind: 'shared', operation: 'gc', created: AT, stale: true };
+      const holder = { host: 'h', pid: 1, server: 's', version: '1' };
+      return reply({ locks: [{ ...lock, lastModified: AT, holder }] });
+    }
+    if (path.endsWith('/test')) return reply({ ok: true, conditionalWrites: true, steps: [] });
+    if (method === 'DELETE') return reply(null, 204);
+    if (method === 'PUT') return reply(policy(`nightly-${by}`, repo));
+    if (method === 'POST') return reply(this.#task(`${++this.task}-${by}`, 'running'));
+    this.faults.push(`${line} is unknown`);
+    return reply(null, 404);
+  }
+
+  #task(id: string, state: string) {
+    return { id, kind: 'backup-restore', dataset: DS, state, startedAt: AT, target: DS };
+  }
+}
+
+let server = new BackupServer();
+
+beforeAll(async () => {
+  // task polls and the preview of a schedule run as the sequence moves the clock
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    now: Date.parse(AT),
+  });
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  const first = auth.ensure();
+  await settle(server);
+  server.answerRead();
+  await first;
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+beforeEach(() => {
+  app.datasets = [
+    { name: DS, id: 'id-wiki', type: 'persistent', head: 9, quads: 5 },
+  ] as typeof app.datasets;
+});
+
+const openDialog = () => [...document.querySelectorAll('dialog')].filter((d) => d.open).at(-1);
+
+type Action =
+  | SimAction
+  | { do: 'tab'; tab: string }
+  /** Press a button, and with `through` also confirm and submit the dialog it opens. */
+  | { do: 'press'; text: string; nth: number; through: boolean }
+  | { do: 'confirm' | 'submit' | 'close' | 'tick' };
+
+/** What a page offers: buttons by their text, or by their label when they show an icon. */
+const PRESSED = {
+  page: [
+    ['Restore', 4],
+    ['Verify', 2],
+    ['Delete', 4],
+    ['new-', 2],
+    ['nightly-', 1],
+    ['Run now', 2],
+    ['Retention', 2],
+    ['Remove', 1],
+    ['Test connection', 1],
+    ['Run GC', 1],
+    ['Locks', 1],
+    ['Apply now', 2],
+    ['Edit', 2],
+    ['Reload', 2],
+    ['Refresh', 1],
+  ],
+  panel: [
+    ['Restore…', 4],
+    ['Verify…', 2],
+    ['Delete', 3],
+    ['new-', 3],
+    ['Back up now', 4],
+    ['Reload', 2],
+  ],
+} as const;
+
+const tab = gen.constantFrom('backups', 'policies', 'activity', 'repositories');
+const actions = (kind: keyof typeof PRESSED) =>
+  gen.array(
+    gen.frequency([
+      ...simActions(['server-admin', 'server-admin', 'admin', 'read', 'none']),
+      ...(kind === 'page'
+        ? ([
+            [
+              2,
+              gen.record({
+                do: gen.constant('tab'),
+                tab,
+              }),
+            ],
+          ] as const)
+        : []),
+      [
+        10,
+        gen.record({
+          do: gen.constant('press'),
+          text: gen.frequency(PRESSED[kind].map(([text, n]) => [n, gen.constant(text)])),
+          nth: gen.int(0, 1),
+          through: gen.bool(0.4),
+        }),
+      ],
+      [5, gen.record({ do: gen.constant('confirm') })],
+      [6, gen.record({ do: gen.constant('submit') })],
+      [1, gen.record({ do: gen.constant('close') })],
+      [2, gen.record({ do: gen.constant('tick') })],
+    ] as [number, ReturnType<typeof gen.constant<Action>>][]),
+    { minLength: 1, maxLength: 40 },
+  );
+
+/** Give the confirmation the open dialog asks for. */
+function confirm() {
+  const dialog = openDialog();
+  if (!dialog) return;
+  const replace = dialog.querySelector<HTMLInputElement>('input[value=replace]');
+  if (replace && !replace.checked) replace.click();
+  return settle(server).then(() => {
+    const field = [...dialog.querySelectorAll<HTMLInputElement>('label input.mono')].find((i) =>
+      i.closest('label')?.textContent?.includes('to confirm'),
+    );
+    if (!field || field.disabled) return;
+    type(field, field.placeholder);
+    server.consent = server.confirmed?.name ?? null;
+  });
+}
+
+/** A dialog that only asks takes the press on its button as the consent. */
+function press(target: HTMLButtonElement | undefined) {
+  const dialog = target?.closest('dialog');
+  if (dialog && !dialog.querySelector('input.mono') && target?.matches('.danger.solid'))
+    server.consent = server.confirmed?.name ?? null;
+  target?.click();
+}
+
+function submit() {
+  const dialog = openDialog();
+  if (!dialog) return;
+  press(
+    [...dialog.querySelectorAll<HTMLButtonElement>('.actions .primary, .actions .solid')].at(-1),
+  );
+}
+
+/** Everything on the screen that a server answer named after its caller. */
+const shownNames = () => [
+  ...new Set(
+    [...(document.body.textContent ?? '').matchAll(/-(alice|bob|nobody)\b/g)].map((m) => m[1]),
+  ),
+];
+
+type Kind = keyof typeof PRESSED;
+/** Open the page on a tab, or the panel, for Alice, who administers the server. */
+async function open(kind: Kind, from = 'backups') {
+  server = new BackupServer();
+  toasts.items = [];
+  location.url = new URL(`http://localhost/ui/admin/backups?tab=${from}`);
+  await signIn(server);
+  const timers = vi.getTimerCount();
+  const component =
+    kind === 'page'
+      ? mount(BackupsPage, { target: document.body })
+      : mount(BackupsPanel, { target: document.body, props: { name: DS, info: app.datasets[0] } });
+  await settle(server);
+  let mounted = true;
+  const close = async () => {
+    if (mounted) await unmount(component);
+    mounted = false;
+  };
+  return {
+    close,
+    /** Close it, and let every answer and timer that is left arrive. */
+    async end() {
+      await close();
+      const { requests } = server;
+      server.releaseAll();
+      await settle(server);
+      vi.advanceTimersByTime(60_000);
+      await settle(server);
+      document.body.replaceChildren();
+      return { requests: server.requests - requests, timers: vi.getTimerCount() - timers };
+    },
+  };
+}
+
+async function run(
+  kind: Kind,
+  from: string,
+  sequence: Action[],
+  honorsAbort: boolean,
+  collect: (tag: string) => void = () => {},
+) {
+  const view = await open(kind, from);
+  server.honorsAbort = honorsAbort;
+  try {
+    for (const action of sequence) {
+      const told = toasts.items.length;
+      const writes = server.writes.length;
+      switch (action.do) {
+        case 'tab':
+          location.url = new URL(`http://localhost/ui/admin/backups?tab=${action.tab}`);
+          break;
+        case 'press': {
+          const root = openDialog() ?? document;
+          const found = [...root.querySelectorAll('button')].filter(
+            (b) =>
+              b.textContent?.trim().startsWith(action.text) ||
+              b.getAttribute('aria-label')?.startsWith(action.text),
+          );
+          const pressed = found[action.nth % found.length || 0];
+          press(pressed);
+          if (!pressed || !action.through) break;
+          await settle(server);
+          await confirm();
+          await settle(server);
+          submit();
+          break;
+        }
+        case 'confirm':
+          await confirm();
+          break;
+        case 'submit':
+          submit();
+          break;
+        case 'close':
+          openDialog()?.querySelector<HTMLButtonElement>('[aria-label=Close]')?.click();
+          break;
+        case 'tick':
+          vi.advanceTimersByTime(1000);
+          break;
+        default:
+          await simulate(server, action);
+      }
+      await settle(server);
+      if (server.writes.length > writes) collect('written');
+      const now = server.confirmed;
+      // the consent ends with the caller, the grant and every new read of the caller
+      if (!now || now.name !== server.consent) server.consent = null;
+      expect(server.faults, 'a request').toEqual([]);
+      if (now) {
+        expect(
+          shownNames().filter((n) => n !== now.name),
+          `what ${now.name} is shown`,
+        ).toEqual([]);
+        for (const t of toasts.items.slice(told))
+          expect(`${t.text} ${t.detail ?? ''}`).not.toMatch(
+            now.name === 'alice' ? /-bob\b/ : /-alice\b/,
+          );
+        if (!may(now, 'admin')) expect(openDialog()?.textContent ?? '').not.toContain('to confirm');
+      }
+    }
+    const left = await view.end();
+    expect(left.requests, 'requests after the page closed').toBe(0);
+    expect(left.timers, 'timers after the page closed').toBeLessThanOrEqual(0);
+  } finally {
+    await view.end();
+  }
+}
+
+for (const kind of ['page', 'panel'] as const)
+  propTest(
+    `the backups ${kind} asks and shows only what the present caller may have`,
+    { ...simOptions, maxRuns: 60 },
+    property(tab, actions(kind), gen.bool(0.7), (from, sequence, honorsAbort, cx) =>
+      run(kind, from, sequence, honorsAbort, (tag) => cx.collect(tag)),
+    ).cover('written', 1),
+  );
+
+const takeOver = async (grant: Grant, name: 'alice' | 'bob' = 'bob') => {
+  server.caller = { name, grant };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+};
+/** What takes an action away from Alice. */
+const ENDINGS = {
+  'another caller': () => takeOver('server-admin'),
+  'a new read of the caller': async () => void auth.recheck(),
+  'a lost grant': () => takeOver('read', 'alice'),
+  'the view closing': (close: () => Promise<void>) => close(),
+};
+/** The dialogs that write, up to the press that sends the request. */
+const DIALOGS = [
+  ['deletion', 'page', 'Delete'],
+  ['replacement', 'page', 'Restore'],
+  ['verification', 'page', 'Verify'],
+  ['backup', 'panel', 'Back up now'],
+  ['policy deletion', 'policies', 'Delete'],
+] as const;
+const named = (text: string) =>
+  [...document.querySelectorAll('button')].find((b) =>
+    (b.getAttribute('aria-label') ?? b.textContent?.trim())?.startsWith(text),
+  );
+async function prepare(from: (typeof DIALOGS)[number][1], text: string) {
+  const view = await open(from === 'panel' ? 'panel' : 'page', from);
+  named(text)?.click();
+  await settle(server);
+  expect(openDialog()).toBeDefined();
+  await confirm();
+  await settle(server);
+  return view;
+}
+
+for (const [ending, end] of Object.entries(ENDINGS)) {
+  // A session without a CSRF token waits for one before every write.
+  test.each(DIALOGS)(`${ending} stops a %s that waits for its token`, async (_, from, text) => {
+    const view = await prepare(from, text);
+    const token = Promise.withResolvers<void>();
+    setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+    try {
+      submit();
+      await settle(server);
+      expect(server.writes).toEqual([]);
+      // nothing runs between the end and the token
+      const ended = end(view.close);
+      if (ending !== 'another caller' && ending !== 'a lost grant') token.resolve();
+      await ended;
+      token.resolve();
+      await settle(server);
+      expect(server.writes).toEqual([]);
+      expect(server.faults).toEqual([]);
+    } finally {
+      setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+      await view.end();
+    }
+  });
+
+  test.each(DIALOGS)(`${ending} leaves no %s to submit`, async (_, from, text) => {
+    const view = await prepare(from, text);
+    await end(view.close);
+    await settle(server);
+    submit();
+    await settle(server);
+    expect(server.writes).toEqual([]);
+    expect(server.faults).toEqual([]);
+    await view.end();
+  });
+}
+
+test('the confirmed dialogs write once for the caller who confirmed them', async () => {
+  for (const [, from, text] of DIALOGS) {
+    const view = await prepare(from, text);
+    server.holding = true;
+    submit();
+    submit();
+    await settle(server);
+    expect(server.writes, text).toHaveLength(1);
+    server.releaseAll();
+    await settle(server);
+    expect(server.faults).toEqual([]);
+    expect(toasts.items.some((t) => t.kind === 'error')).toBe(false);
+    await view.end();
+  }
+});
+
+test('the same caller types the confirmation again after a new read', async () => {
+  const view = await prepare('page', 'Delete');
+  await takeOver('server-admin', 'alice');
+  await settle(server);
+  expect(openDialog()?.querySelector('input')?.value).toBe('');
+  submit();
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  await confirm();
+  await settle(server);
+  submit();
+  await settle(server);
+  expect(server.writes).toEqual(['DELETE /$/backups/wiki/vault-alice/new-alice']);
+  expect(server.faults).toEqual([]);
+  await view.end();
+});
+
+test('a policy change answered after the tab closed reads nothing more', async () => {
+  const view = await open('page', 'policies');
+  server.holding = true;
+  document.querySelector<HTMLInputElement>('[role=switch]')?.click();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  await takeOver('read', 'alice');
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(server.faults).toEqual([]);
+  await view.end();
+});
+
+test('a restore is followed again after the same caller is confirmed, and reported once', async () => {
+  const view = await prepare('page', 'Restore');
+  server.taskState = 'running';
+  submit();
+  await settle(server);
+  const polls = () => server.log.filter((l) => l.startsWith('GET /$/tasks/')).length;
+  expect(polls()).toBe(1);
+  void auth.recheck();
+  await settle(server);
+  vi.advanceTimersByTime(5000);
+  await settle(server);
+  expect(polls(), 'polls while the caller is read').toBe(1);
+  server.taskState = 'done';
+  server.answerRead();
+  await settle(server);
+  expect(polls()).toBe(2);
+  expect(document.body.textContent).toContain(`/${DS} is ready.`);
+  await takeOver('server-admin', 'alice');
+  await settle(server);
+  expect(toasts.items.filter((t) => t.text.startsWith('Restored'))).toHaveLength(1);
+  await view.end();
+});

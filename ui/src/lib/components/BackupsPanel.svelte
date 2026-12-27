@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { auth } from '$lib/auth.svelte';
@@ -43,11 +43,20 @@
   let showAll = $state(false);
   let now = $state(Date.now());
   const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+  });
 
   async function load() {
-    const owns = runs.claim('backups');
+    // while the caller is read again, nobody is known to read them
+    if (destroyed || reader === null) return;
+    const { tenure } = auth;
+    const latest = runs.claim('backups');
+    const owns = () => latest() && !tenure.aborted;
     try {
-      const list = await b.datasetBackups(name);
+      const list = await b.datasetBackups(name, AbortSignal.any([tenure, runs.signal('backups')!]));
       if (!owns()) return;
       loaded = { kind: 'ok', list };
       error = null;
@@ -59,9 +68,12 @@
     }
   }
 
+  /** The confirmed caller, whose list this is. */
+  const reader = $derived(auth.holder(name, 'read'));
   $effect(() => {
     void name;
     void branch;
+    void reader;
     loaded = null;
     error = null;
     backupFor = null;
@@ -72,6 +84,7 @@
 
   $effect(() => {
     void branch;
+    void reader;
     void refreshKey;
     void load();
   });
@@ -81,7 +94,7 @@
     return () => clearInterval(t);
   });
 
-  const admin = $derived(auth.can(name, 'admin'));
+  const admin = $derived(auth.holder(name, 'admin') !== null);
   const inMemory = $derived(info?.type === 'mem');
   const list = $derived(loaded?.kind === 'ok' ? loaded.list.backups : []);
   const shown = $derived(showAll ? list : list.slice(0, SHOWN));
@@ -92,7 +105,10 @@
   );
 
   async function backupNow() {
-    const owns = runs.claim('backup-now');
+    if (!admin) return;
+    const { tenure } = auth;
+    const latest = runs.claim('backup-now');
+    const owns = () => latest() && !tenure.aborted;
     const dataset = name;
     try {
       const list = await b.listRepositories();

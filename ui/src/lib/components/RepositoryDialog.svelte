@@ -1,6 +1,7 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { REPO_NAME } from '$lib/backups-format';
   import Modal from './Modal.svelte';
@@ -111,18 +112,20 @@
 
   async function submit(e: Event) {
     e.preventDefault();
-    if (!valid || busy) return;
+    const lease = auth.lease(null, 'admin');
+    if (!valid || busy || !lease) return;
     busy = true;
     error = null;
     try {
       if (editing) {
-        const r = await b.updateRepository(editing.name, config());
-        toasts.push('success', `Saved repository ${editing.name}`);
+        const r = await b.updateRepository(editing.name, config(), lease.beforeSend);
+        if (lease.mine()) toasts.push('success', `Saved repository ${r.name}`);
         onsaved?.(r);
-        open = false;
+        if (lease.stands()) open = false;
       } else {
-        const r = await b.addRepository(config(), verify);
+        const r = await b.addRepository(config(), verify, lease.beforeSend);
         onsaved?.(r);
+        if (!lease.stands()) return;
         if (r.test) added = r;
         else {
           toasts.push('success', `Added repository ${r.name}`);
@@ -130,22 +133,25 @@
         }
       }
     } catch (err) {
-      error = api.errorMessage(err);
+      if (lease.stands()) error = api.errorMessage(err);
     } finally {
       busy = false;
     }
   }
 
   async function removeAgain() {
-    if (!added) return;
+    const lease = auth.lease(null, 'admin');
+    if (!added || !lease) return;
     busy = true;
     try {
-      await b.removeRepository(added.name);
-      toasts.push('info', `Removed ${added.name}`, 'Its location was not changed.');
-      onsaved?.(added);
-      added = null;
+      const gone = added;
+      await b.removeRepository(gone.name, lease.beforeSend);
+      if (lease.mine())
+        toasts.push('info', `Removed ${gone.name}`, 'Its location was not changed.');
+      onsaved?.(gone);
+      if (added === gone) added = null;
     } catch (err) {
-      error = api.errorMessage(err);
+      if (lease.stands()) error = api.errorMessage(err);
     } finally {
       busy = false;
     }

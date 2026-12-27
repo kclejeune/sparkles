@@ -1,5 +1,6 @@
 <script lang="ts">
   import * as api from '$lib/api';
+  import { auth, endWithCaller } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtDedup } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative, fmtTime } from '$lib/format';
@@ -31,20 +32,30 @@
     else if (!backup && dialog.open) dialog.close();
   });
 
+  endWithCaller({
+    open: () => backup != null,
+    access: () => ({ ds: backup?.dataset.name ?? '', need: 'read' }),
+    end: () => (backup = null),
+  });
+
   $effect(() => {
     const cur = backup;
     manifest = null;
     error = null;
     filesShown = 12;
-    if (!cur) return;
-    b.getBackup(...b.pathOf(cur)).then(
+    // not while the caller is read again, whose answer decides who reads it next
+    if (!cur || auth.holder(cur.dataset.name, 'read') === null) return;
+    const ctl = new AbortController();
+    const { signal } = ctl;
+    b.getBackup(...b.pathOf(cur), signal).then(
       (m) => {
-        if (backup === cur) manifest = m;
+        if (!signal.aborted) manifest = m;
       },
       (e) => {
-        if (backup === cur) error = api.errorMessage(e);
+        if (!signal.aborted) error = api.errorMessage(e);
       },
     );
+    return () => ctl.abort();
   });
 
   const kinds = $derived.by(() => {

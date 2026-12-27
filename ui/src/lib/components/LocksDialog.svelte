@@ -1,6 +1,7 @@
 <script lang="ts">
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import { fmtRelative, fmtTime } from '$lib/format';
   import { LatestRun } from '$lib/supersede';
@@ -20,7 +21,7 @@
   const runs = new LatestRun();
 
   async function load() {
-    if (!repository) return;
+    if (!repository || auth.lease(null, 'admin') === null) return;
     const owns = runs.claim('locks');
     try {
       const list = await b.listLocks(repository);
@@ -49,13 +50,15 @@
       : '\n\nThis lock is not stale. Its holder may still be working, and breaking the lock can let garbage collection delete blobs the holder needs.';
     if (!confirm(`Break the ${l.kind} ${l.operation} lock held by ${l.holder.host}?${warn}`))
       return;
+    const lease = auth.lease(null, 'admin');
+    if (!lease) return;
     breaking = l.id;
     try {
-      await b.breakLock(repository, l.id);
-      toasts.push('success', 'Lock broken', l.id);
+      await b.breakLock(repository, l.id, lease.beforeSend);
+      if (lease.mine()) toasts.push('success', 'Lock broken', l.id);
       await load();
     } catch (e) {
-      toasts.error('Could not break the lock', e);
+      if (lease.mine()) toasts.error('Could not break the lock', e);
     } finally {
       breaking = null;
     }

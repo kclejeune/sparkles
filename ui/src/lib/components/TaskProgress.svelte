@@ -2,6 +2,8 @@
   import { untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
+  import { principalKey } from '$lib/auth';
   import { cancelTask, followTask, isActive } from '$lib/backups';
   import { fmtRemaining } from '$lib/format';
 
@@ -36,10 +38,14 @@
     untrack(() => onfinish?.(task));
   }
 
+  // Only the caller who was shown the task follows it, and not while the caller is read again.
+  const shownTo = untrack(() => principalKey(auth.who));
+  const follows = $derived(auth.caller === shownTo);
   let retry = $state(0);
   $effect(() => {
     void retry;
     if (!isActive(task)) return finish(task);
+    if (!follows) return;
     error = null;
     const ctl = new AbortController();
     followTask(task.id, (x) => (current = x), { signal: ctl.signal }).then(
@@ -55,11 +61,13 @@
   });
 
   async function cancel() {
+    if (!follows) return;
+    const { tenure } = auth;
     cancelling = true;
     try {
-      await cancelTask(t.id);
+      await cancelTask(t.id, () => tenure.throwIfAborted());
     } catch (e) {
-      toasts.error('Could not cancel the task', e);
+      if (follows) toasts.error('Could not cancel the task', e);
     } finally {
       cancelling = false;
     }
@@ -83,7 +91,7 @@
     <span class="faint mono small">task {t.id}</span>
     <span class="spacer"></span>
     {#if isActive(t) && t.cancellable}
-      <button class="btn sm" onclick={cancel} disabled={cancelling}>Cancel</button>
+      <button class="btn sm" onclick={cancel} disabled={cancelling || !follows}>Cancel</button>
     {/if}
   </div>
   {#if t.state === 'running'}

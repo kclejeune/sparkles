@@ -6,10 +6,18 @@ import { whenVisible } from './poll';
 
 const enc = encodeURIComponent;
 
-const send = (method: string, body?: unknown): RequestInit =>
+/** Runs right before a write is sent, and stops it by throwing (`Lease.beforeSend`). */
+type Guard = () => void;
+
+const send = (method: string, body?: unknown, beforeSend?: Guard) =>
   body === undefined
-    ? { method }
-    : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    ? { method, beforeSend }
+    : {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        beforeSend,
+      };
 
 // --- types -----------------------------------------------------------------------
 
@@ -321,22 +329,25 @@ export async function listRepositories(): Promise<(Repository | RepositoryBrief)
 export const getRepository = (repo: string) => json<Repository>(`/$/repositories/${enc(repo)}`);
 
 /** Registers (initializing or attaching the location) and tests the connection. */
-export const addRepository = (config: RepositoryConfig, verify = true) =>
-  json<Repository>(`/$/repositories${verify ? '' : '?verify=false'}`, send('POST', config));
+export const addRepository = (config: RepositoryConfig, verify = true, beforeSend?: Guard) =>
+  json<Repository>(
+    `/$/repositories${verify ? '' : '?verify=false'}`,
+    send('POST', config, beforeSend),
+  );
 
 /** Replaces the settings; the location cannot change. */
-export const updateRepository = (repo: string, config: RepositoryConfig) =>
-  json<Repository>(`/$/repositories/${enc(repo)}`, send('PUT', config));
+export const updateRepository = (repo: string, config: RepositoryConfig, beforeSend?: Guard) =>
+  json<Repository>(`/$/repositories/${enc(repo)}`, send('PUT', config, beforeSend));
 
 /** Unregisters; the repository's contents stay. */
-export const removeRepository = (repo: string) =>
-  json<unknown>(`/$/repositories/${enc(repo)}`, send('DELETE'));
+export const removeRepository = (repo: string, beforeSend?: Guard) =>
+  json<unknown>(`/$/repositories/${enc(repo)}`, send('DELETE', undefined, beforeSend));
 
-export const testRepository = (repo: string) =>
-  json<TestReport>(`/$/repositories/${enc(repo)}/test`, send('POST'));
+export const testRepository = (repo: string, beforeSend?: Guard) =>
+  json<TestReport>(`/$/repositories/${enc(repo)}/test`, send('POST', undefined, beforeSend));
 
-export const verifyRepository = (repo: string, level: 'exists' | 'data') =>
-  json<Task>(`/$/repositories/${enc(repo)}/verify`, send('POST', { level }));
+export const verifyRepository = (repo: string, level: 'exists' | 'data', beforeSend?: Guard) =>
+  json<Task>(`/$/repositories/${enc(repo)}/verify`, send('POST', { level }, beforeSend));
 
 export type BackupFilter = {
   dataset?: string;
@@ -384,45 +395,60 @@ export async function allRepositoryBackups(
   return out;
 }
 
-export const runGc = (repo: string, opts: { dryRun?: boolean; graceHours?: number } = {}) =>
-  json<Task>(`/$/repositories/${enc(repo)}/gc`, send('POST', opts));
+export const runGc = (
+  repo: string,
+  opts: { dryRun?: boolean; graceHours?: number } = {},
+  beforeSend?: Guard,
+) => json<Task>(`/$/repositories/${enc(repo)}/gc`, send('POST', opts, beforeSend));
 
 export async function listLocks(repo: string): Promise<LockInfo[]> {
   const body = await json<{ locks: LockInfo[] }>(`/$/repositories/${enc(repo)}/locks`);
   return body?.locks ?? [];
 }
 
-export const breakLock = (repo: string, id: string) =>
-  json<unknown>(`/$/repositories/${enc(repo)}/locks/${enc(id)}`, send('DELETE'));
+export const breakLock = (repo: string, id: string, beforeSend?: Guard) =>
+  json<unknown>(
+    `/$/repositories/${enc(repo)}/locks/${enc(id)}`,
+    send('DELETE', undefined, beforeSend),
+  );
 
 // --- backups of a dataset -------------------------------------------------------------
 
-export const datasetBackups = (ds: string, repository?: string) =>
-  json<DatasetBackups>(
-    `/$/backups/${enc(ds)}${repository ? `?repository=${enc(repository)}` : ''}`,
-  );
+export const datasetBackups = (ds: string, signal?: AbortSignal) =>
+  json<DatasetBackups>(`/$/backups/${enc(ds)}`, { signal });
 
 /** Sent as JSON: `POST /$/backups/{ds}` without a JSON body is Fuseki's N-Quads dump. */
 export const createBackup = (
   ds: string,
   body: { repository: string; name?: string; note?: string },
-) => json<Task>(`/$/backups/${enc(ds)}`, send('POST', body));
+  beforeSend?: Guard,
+) => json<Task>(`/$/backups/${enc(ds)}`, send('POST', body, beforeSend));
 
 const backupPath = (ds: string, repo: string, backup: string) =>
   `/$/backups/${enc(ds)}/${enc(repo)}/${enc(backup)}`;
 
 /** `{ds}` is the backup's dataset name (the server checks that the backup belongs to it). */
-export const getBackup = (ds: string, repo: string, backup: string) =>
-  json<Backup>(backupPath(ds, repo, backup));
+export const getBackup = (ds: string, repo: string, backup: string, signal?: AbortSignal) =>
+  json<Backup>(backupPath(ds, repo, backup), { signal });
 
-export const deleteBackup = (ds: string, repo: string, backup: string) =>
-  json<unknown>(backupPath(ds, repo, backup), send('DELETE'));
+export const deleteBackup = (ds: string, repo: string, backup: string, beforeSend?: Guard) =>
+  json<unknown>(backupPath(ds, repo, backup), send('DELETE', undefined, beforeSend));
 
-export const restoreBackup = (ds: string, repo: string, backup: string, req: RestoreRequest) =>
-  json<Task>(`${backupPath(ds, repo, backup)}/restore`, send('POST', req));
+export const restoreBackup = (
+  ds: string,
+  repo: string,
+  backup: string,
+  req: RestoreRequest,
+  beforeSend?: Guard,
+) => json<Task>(`${backupPath(ds, repo, backup)}/restore`, send('POST', req, beforeSend));
 
-export const verifyBackup = (ds: string, repo: string, backup: string, level: VerifyLevel) =>
-  json<Task>(`${backupPath(ds, repo, backup)}/verify`, send('POST', { level }));
+export const verifyBackup = (
+  ds: string,
+  repo: string,
+  backup: string,
+  level: VerifyLevel,
+  beforeSend?: Guard,
+) => json<Task>(`${backupPath(ds, repo, backup)}/verify`, send('POST', { level }, beforeSend));
 
 /** The same backup call for a summary. */
 export const pathOf = (b: BackupSummary) => [b.dataset.name, b.repository, b.name] as const;
@@ -436,22 +462,23 @@ export async function listPolicies(signal?: AbortSignal): Promise<Policy[]> {
 
 export const getPolicy = (name: string) => json<Policy>(`/$/backup-policies/${enc(name)}`);
 
-export const createPolicy = (p: PolicyInput) => json<Policy>('/$/backup-policies', send('POST', p));
+export const createPolicy = (p: PolicyInput, beforeSend?: Guard) =>
+  json<Policy>('/$/backup-policies', send('POST', p, beforeSend));
 
-export const updatePolicy = (name: string, p: PolicyInput) =>
-  json<Policy>(`/$/backup-policies/${enc(name)}`, send('PUT', p));
+export const updatePolicy = (name: string, p: PolicyInput, beforeSend?: Guard) =>
+  json<Policy>(`/$/backup-policies/${enc(name)}`, send('PUT', p, beforeSend));
 
-export const deletePolicy = (name: string) =>
-  json<unknown>(`/$/backup-policies/${enc(name)}`, send('DELETE'));
+export const deletePolicy = (name: string, beforeSend?: Guard) =>
+  json<unknown>(`/$/backup-policies/${enc(name)}`, send('DELETE', undefined, beforeSend));
 
 /** Runs now; the schedule does not move. */
-export const runPolicy = (name: string) =>
-  json<Task>(`/$/backup-policies/${enc(name)}/run`, send('POST'));
+export const runPolicy = (name: string, beforeSend?: Guard) =>
+  json<Task>(`/$/backup-policies/${enc(name)}/run`, send('POST', undefined, beforeSend));
 
-export const applyRetention = (name: string, dryRun: boolean) =>
+export const applyRetention = (name: string, dryRun: boolean, beforeSend?: Guard) =>
   json<RetentionResult>(
     `/$/backup-policies/${enc(name)}/retention${dryRun ? '?dryRun=true' : ''}`,
-    send('POST'),
+    send('POST', undefined, beforeSend),
   );
 
 export async function policyRuns(
@@ -494,8 +521,8 @@ export const previewSchedule = (req: PreviewRequest, signal?: AbortSignal) =>
 // --- tasks -------------------------------------------------------------------------
 
 /** Asks a task to stop (`202`); `409` when it cannot be cancelled or has finished. */
-export async function cancelTask(id: string): Promise<void> {
-  await request(`/$/tasks/${enc(id)}`, send('DELETE'));
+export async function cancelTask(id: string, beforeSend?: Guard): Promise<void> {
+  await request(`/$/tasks/${enc(id)}`, send('DELETE', undefined, beforeSend));
 }
 
 /**

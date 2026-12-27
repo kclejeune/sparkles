@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -42,17 +42,34 @@
   let now = $state(Date.now());
   let dialogs: BackupDialogs | undefined = $state();
   const runs = new LatestRun();
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    runs.abortAll();
+  });
 
   async function load() {
+    if (destroyed) return;
     const latest = runs.claim('backups');
+    // the rows go with the caller who read them, and nobody reads them for the next one yet
+    if (auth.caller === null) {
+      backups = [];
+      problems = [];
+      loading = loaded = false;
+      return;
+    }
+    const { tenure } = auth;
     const repositoryView = admin && !fallback;
-    const owns = () => latest() && repositoryView === (admin && !fallback);
+    const owns = () => latest() && !tenure.aborted && repositoryView === (admin && !fallback);
+    const view = {
+      signal: AbortSignal.any([tenure, runs.signal('backups')!]),
+      active: owns,
+    };
     loading = true;
     const errors: string[] = [];
     const all = new Map<string, b.BackupSummary>();
     const sources: { name: string; read: () => Promise<b.BackupSummary[]> }[] = [];
     if (repositoryView) {
-      const view = { signal: runs.signal('backups')!, active: owns };
       for (const r of repositories.filter(b.isFull)) {
         if (!r.status.reachable)
           errors.push(`${r.name} is unreachable${r.status.error ? ': ' + r.status.error : ''}`);
@@ -60,7 +77,10 @@
       }
     } else {
       for (const name of mine)
-        sources.push({ name, read: async () => (await b.datasetBackups(name)).backups });
+        sources.push({
+          name,
+          read: async () => (await b.datasetBackups(name, view.signal)).backups,
+        });
     }
     backups = [];
     problems = [...errors];
@@ -82,9 +102,14 @@
     now = Date.now();
   }
 
-  const mine = $derived(app.datasets.filter((d) => auth.can(d.name, 'admin')).map((d) => d.name));
+  const mine = $derived(
+    app.datasets.filter((d) => auth.holder(d.name, 'admin') !== null).map((d) => d.name),
+  );
   const inventory = $derived(
-    JSON.stringify(admin && !fallback ? repositories.map((r) => [r.name, b.reachable(r)]) : mine),
+    JSON.stringify([
+      auth.caller,
+      admin && !fallback ? repositories.map((r) => [r.name, b.reachable(r)]) : mine,
+    ]),
   );
   $effect(() => {
     void refreshKey;
@@ -134,7 +159,7 @@
     return null;
   }
 
-  const canAdmin = (x: b.BackupSummary) => auth.can(x.dataset.name, 'admin');
+  const canAdmin = (x: b.BackupSummary) => auth.holder(x.dataset.name, 'admin') !== null;
 </script>
 
 <div class="bar">

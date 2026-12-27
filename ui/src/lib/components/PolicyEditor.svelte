@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import * as b from '$lib/backups';
   import {
     DEFAULT_NAME_TEMPLATE,
@@ -196,16 +197,22 @@
     };
   }
 
+  let destroyed = false;
+  onDestroy(() => (destroyed = true));
+
   async function save(e: Event) {
     e.preventDefault();
     if (!valid || busy || fromConfig) return;
+    const lease = auth.lease(null, 'admin');
+    if (!lease) return;
     busy = true;
     error = null;
     try {
       const p = editing
-        ? await b.updatePolicy(editing.name, input())
-        : await b.createPolicy(input());
-      toasts.push('success', `${editing ? 'Saved' : 'Created'} policy ${p.name}`);
+        ? await b.updatePolicy(editing.name, input(), lease.beforeSend)
+        : await b.createPolicy(input(), lease.beforeSend);
+      if (lease.mine()) toasts.push('success', `${editing ? 'Saved' : 'Created'} policy ${p.name}`);
+      if (destroyed) return;
       onsaved?.(p);
       open = false;
     } catch (err) {
