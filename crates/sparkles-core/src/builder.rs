@@ -1323,26 +1323,28 @@ impl Builder {
                     if i >= end.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let result = self.interrupted().map_err(AddSourceError::Sink);
-                    let result = result.and_then(|()| {
-                        let parse = || {
+                    let parse = || {
+                        let result = self.interrupted().map_err(AddSourceError::Sink);
+                        let result = result.and_then(|()| {
                             self.report(&format!("parsing {}", sources[i].name));
                             self.parse_document(&sources[i], 1, Some(&shared))
-                        };
-                        // Caught here, a panic still tells its document.
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
-                            .unwrap_or_else(|_| Err(AddSourceError::Sink(panicked())))
-                    });
-                    if let Err(e) = &result {
-                        let stop = match e {
-                            AddSourceError::Sink(
+                        });
+                        let stop = match &result {
+                            Ok(_) => usize::MAX,
+                            Err(AddSourceError::Sink(
                                 Error::Cancelled | Error::StorageFull(_) | Error::Io(_),
-                            ) => 0,
-                            _ if self.interrupted().is_err() => 0,
-                            _ => i,
+                            )) => 0,
+                            Err(_) if self.interrupted().is_err() => 0,
+                            Err(_) => i,
                         };
-                        end.fetch_min(stop, Ordering::Relaxed);
-                    }
+                        (result, stop)
+                    };
+                    // Caught here, a panic still tells its document. The callbacks for
+                    // interrupts and progress are the caller's and can panic too.
+                    let (result, stop) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
+                            .unwrap_or_else(|_| (Err(AddSourceError::Sink(panicked())), i));
+                    end.fetch_min(stop, Ordering::Relaxed);
                     results.push((i, result));
                 }
                 results

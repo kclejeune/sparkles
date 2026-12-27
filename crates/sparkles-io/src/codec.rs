@@ -230,10 +230,11 @@ impl Codec {
     }
 
     /// The most memory that a decoder of [`reader`](Self::reader) holds, whatever its input
-    /// declares. The window of a format is most of it.
-    pub fn decoder_bytes(self) -> usize {
+    /// declares. The window of a format is most of it. `None` for Brotli, whose decoder
+    /// accepts large windows of up to 1 GiB, too much to plan several decoders with.
+    pub fn decoder_bytes(self) -> Option<usize> {
         const MIB: usize = 1 << 20;
-        match self {
+        Some(match self {
             Codec::None => 0,
             // a window of 32 KiB and the input buffers
             Codec::Gzip => MIB,
@@ -242,11 +243,10 @@ impl Codec {
             Codec::Bzip2 => 4 * MIB,
             // libzstd refuses windows above 128 MiB unless it is told otherwise
             Codec::Zstd => 129 * MIB,
-            // a window of 16 MiB, its ring buffer's tail and the prefix code tables
-            Codec::Brotli => 24 * MIB,
+            Codec::Brotli => return None,
             // two blocks of 8 MiB in the legacy frames, or three of 4 MiB
             Codec::Lz4 => 17 * MIB,
-        }
+        })
     }
 
     /// Whether this build can read the codec.
@@ -569,6 +569,13 @@ pub fn io_error(e: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_brotli_decoders_have_no_planned_bound() {
+        for codec in Codec::ALL {
+            assert_eq!(codec.decoder_bytes().is_none(), codec == Codec::Brotli);
+        }
+    }
+
     #[test]
     fn buffered_reads_return_remaining_budget_and_distinguish_eof() {
         for data in [b"abc".as_slice(), b"abcd".as_slice()] {

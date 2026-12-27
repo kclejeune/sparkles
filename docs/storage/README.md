@@ -75,7 +75,8 @@ parser pool busy. The number of files read at a time is at most a third of the b
 workers. It also depends on the memory plan, which must hold the input chunks of every
 file and the decompressors of all files but one. Each decompressor counts with the most
 memory that its format can ask for, which is 256 MiB for xz, 129 MiB for zstd and 1 MiB
-for gzip. A plan of 2 GiB therefore reads xz and zstd files one at a time. All files
+for gzip. A plan of 2 GiB therefore reads xz and zstd files one at a time. Brotli files
+are always read one at a time, since a Brotli stream can ask for a window of 1 GiB. All files
 parse on the same workers and fill the same batches, so the batches need no more memory
 than those of one file. Large files start first. Blank node labels stay local to their
 file and are freed when it ends, and prefixes are taken in the order of the input. The

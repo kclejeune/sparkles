@@ -124,7 +124,7 @@ impl Codec {
     }
 
     /// The most memory that a decoder of [`reader`](Self::reader) holds.
-    pub(crate) fn decoder_bytes(self) -> usize {
+    pub(crate) fn decoder_bytes(self) -> Option<usize> {
         self.to_io().decoder_bytes()
     }
 

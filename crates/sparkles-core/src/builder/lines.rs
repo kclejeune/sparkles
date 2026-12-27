@@ -83,7 +83,8 @@ pub(super) struct Lanes {
 ///
 /// The plan covers one decompressor. The decoders of the other readers must fit in what
 /// the line streams and the rest of the parse leave of the plan, each with the most
-/// memory that its format can ask for.
+/// memory that its format can ask for. A Brotli file is read on its own, since its decoder
+/// has no bound that a plan could count.
 pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
     // Each reader has the chunks in flight of a whole parser pool, and may instead grow
     // one buffer to the longest record.
@@ -104,7 +105,7 @@ pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
         // Never open a FIFO ahead of its turn, and leave errors to the file's own turn.
         let meta = path.metadata().ok().filter(|m| m.is_file())?;
         let codec = src.codec().ok().filter(|&c| c != Codec::None)?;
-        Some((meta.len(), codec.decoder_bytes()))
+        Some((meta.len(), codec.decoder_bytes()?))
     };
     let mut start = 0;
     while start < sources.len() {
@@ -2169,6 +2170,44 @@ mod tests {
     }
 
     #[test]
+    fn lanes_name_the_document_of_a_panicking_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = lane_sources(dir.path(), false);
+        let build =
+            |name: &str, interrupt: crate::builder::InterruptFn, order: Vec<usize>, readers| {
+                let opts = BuildOptions {
+                    threads: 4,
+                    ..Default::default()
+                };
+                let run = Lanes {
+                    sources: 0..5,
+                    order,
+                    readers,
+                };
+                let builder = Builder::new(&dir.path().join(name), opts)
+                    .unwrap()
+                    .with_interrupt(interrupt);
+                let (i, e) = builder.add_lanes(&sources, &run).err().unwrap();
+                assert!(matches!(e, AddSourceError::Sink(Error::Corrupt(_))));
+                i
+            };
+        // Before a document, every earlier one is still tried.
+        let always: crate::builder::InterruptFn = Arc::new(|| panic!("test panic"));
+        assert_eq!(build("before", always, vec![3, 1, 4, 2, 0], 2), 0);
+        // After the failure of document 2, which one reader takes first.
+        std::fs::write(dir.path().join("2.nt.gz"), gzip(b"broken\n")).unwrap();
+        let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = failed.clone();
+        let after: crate::builder::InterruptFn = Arc::new(move || {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            assert!(call != 1, "test panic");
+            Ok(())
+        });
+        assert_eq!(build("after", after, vec![2, 3, 4, 0, 1], 1), 2);
+        assert!(failed.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
     fn idle_encoders_release_the_labels_of_finished_documents() {
         let dir = tempfile::tempdir().unwrap();
         let opts = BuildOptions {
@@ -2238,7 +2277,7 @@ mod tests {
             for (sources, codec) in [(&gzip, Codec::Gzip), (&zstd, Codec::Zstd), (&xz, Codec::Xz)] {
                 let n = readers(sources, plan);
                 if n > 1 {
-                    let held = n * stream + (n - 1) * codec.decoder_bytes();
+                    let held = n * stream + (n - 1) * codec.decoder_bytes().unwrap();
                     assert!(
                         held <= plan.share(128) + plan.parse_spare(),
                         "{mib} {codec:?}"
@@ -2250,6 +2289,15 @@ mod tests {
         let mut mixed = sources("gz", &[0x1f, 0x8b, 8]);
         mixed.extend(xz.into_iter().take(2));
         assert_eq!(readers(&mixed, plan(2048 * MIB)), 1);
+        // Brotli has no bound to count, so its files are read one at a time on any plan.
+        // Builds without the feature cannot read them and leave the error to their turn.
+        assert_eq!(Codec::Brotli.decoder_bytes(), None);
+        let brotli = sources("br", b"");
+        #[cfg(feature = "brotli")]
+        assert_eq!(brotli[0].codec().unwrap(), Codec::Brotli);
+        for mib in (512..64 << 10).step_by(1024) {
+            assert!(lanes(&brotli, plan(mib * MIB)).is_empty(), "{mib}");
+        }
     }
 
     #[test]
