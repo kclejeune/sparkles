@@ -1522,6 +1522,9 @@ impl AppState {
         store_opts: StoreOptions,
         default_timeout: std::time::Duration,
     ) -> AppState {
+        if let Err(error) = crate::http::tasks_ctx::recover_backups(data_dir) {
+            tracing::warn!(%error, "could not clean up interrupted N-Quads backups");
+        }
         let settings = crate::settings::Settings::in_dir(data_dir);
         settings.configure_index_settings(&catalog, &store_opts.build);
         AppState {

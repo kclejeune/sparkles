@@ -61,3 +61,49 @@ pub fn redact_paths(msg: &str) -> String {
     out.push_str(rest);
     out
 }
+
+const RANDOM_CHARS: usize = 12;
+
+/// Two catalogs may write to the same backup mount. Only the holder of the
+/// originating catalog lock may discard a server's interrupted dumps.
+fn staging_prefix(data_dir: &std::path::Path) -> std::io::Result<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let root = data_dir.canonicalize()?;
+    let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    Ok(format!(".sparkles-nq-{key}-"))
+}
+
+/// Stage a dump beside its destination so publication is a single rename.
+pub fn stage_backup(data_dir: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&staging_prefix(data_dir)?)
+        .rand_bytes(RANDOM_CHARS)
+        .tempfile_in(data_dir.join("backups"))
+}
+
+/// Called once after catalog lock acquisition, before admitting any backup workers.
+/// Other backup writers use the unscoped `.backup-` prefix, which we cannot reclaim.
+pub(crate) fn recover_backups(data_dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(data_dir.join("backups")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let prefix = staging_prefix(data_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .is_some_and(|tail| {
+                tail.len() == RANDOM_CHARS && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            && entry.file_type()?.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}

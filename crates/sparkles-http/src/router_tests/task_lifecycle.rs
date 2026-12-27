@@ -87,3 +87,65 @@ async fn accepted_backup_cancellation_prevents_publication() {
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].extension().unwrap(), "nq");
 }
+
+#[tokio::test]
+async fn restart_removes_an_interrupted_backup() {
+    const CHILD: &str = "SPARKLES_TEST_INTERRUPTED_HTTP_BACKUP";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let st = open_app_state(Path::new(&root), StoreOptions::default(), |_| {});
+        let ds = st.create("ds", DbType::Persistent).unwrap();
+        load_rdf(&ds.store, DATA, oxrdfio::RdfFormat::TriG);
+        let app = router(st.clone());
+        let (ready, _release) = pause(&st, "http-backup-publish");
+        let path = start(&app, BACKUP).await;
+        tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+        assert_eq!(get_json(&app, &path).await["state"], "running");
+        // Exit without running the temp file, worker or catalog destructors.
+        std::process::exit(73);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "router_tests::task_lifecycle::restart_removes_an_interrupted_backup",
+        ])
+        .env(CHILD, root.path())
+        .env("TMPDIR", root.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let dir = root.path().join("backups");
+    let staged = files(&dir);
+    assert_eq!(staged.len(), 1);
+    assert!(staged[0].metadata().unwrap().len() > 0);
+    for name in ["saved.nq", ".backup-manual"] {
+        std::fs::write(dir.join(name), b"keep").unwrap();
+    }
+
+    // A second catalog may use the same backup mount.
+    #[cfg(unix)]
+    {
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&dir, other.path().join("backups")).unwrap();
+        drop(open_app_state(
+            other.path(),
+            StoreOptions::default(),
+            |_| {},
+        ));
+        assert!(staged[0].is_file());
+    }
+    let st = open_app_state(root.path(), StoreOptions::default(), |_| {});
+    let app = router(st.clone());
+    assert!(!staged[0].exists(), "abandoned backup {staged:?}");
+    for name in ["saved.nq", ".backup-manual"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep");
+    }
+    assert_eq!(get_json(&app, "/$/tasks").await, serde_json::json!([]));
+    load_rdf(
+        &st.get("ds").unwrap().store,
+        "<urn:new> <urn:p> 1 .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    terminal(&app, &start(&app, BACKUP).await, "done").await;
+}

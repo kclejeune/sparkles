@@ -120,7 +120,8 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
     })
     .await?;
     task_start_check(&st, Some("backup"), &name)?;
-    let dir = st.data_dir.join("backups");
+    let data_dir = st.data_dir.clone();
+    let dir = data_dir.join("backups");
     let reserve = st.limits.min_free_disk_bytes;
     // The backup directory can be a separate mount. Keep the first
     // reservation from the HTTP preflight through the first task write.
@@ -144,9 +145,7 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
         };
         let path = dir.join(format!("{}_{ts}{at_part}.nq{}", ds.name, codec.extension()));
         // written under a temporary name, so a failed backup leaves no partial file
-        let tmp = tempfile::Builder::new()
-            .prefix(".backup-")
-            .tempfile_in(&dir)?;
+        let tmp = sparkles_runtime::http::tasks_ctx::stage_backup(&data_dir)?;
         let out = GuardedFile {
             inner: std::io::BufWriter::new(tmp.as_file()),
             dir: dir.clone(),
