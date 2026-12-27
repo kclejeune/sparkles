@@ -26,6 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod bp128;
+mod encode;
 mod patch;
 pub(crate) mod ranges;
 mod recipes;
@@ -880,6 +881,7 @@ pub(crate) fn encode_column(col: &[u64], scratch: &mut Vec<u8>) -> Vec<u8> {
 
 /// Encode `col` as one frame per `seg_rows` rows, each with its deltas restarting at 0,
 /// appended to `out`. Pushes each frame's length to `lens`.
+#[cfg(test)]
 pub(crate) fn encode_segmented(
     col: &[u64],
     seg_rows: usize,
@@ -1151,12 +1153,10 @@ pub struct PermWriter {
     meta: Vec<u8>,
     pos: u64,
     rows: u64,
-    buf: [Vec<u64>; 4],
+    block: encode::Block,
     last: Option<Key>,
-    scratch: Vec<u8>,
-    /// one block's encoded columns and their frame lengths, reused
-    enc: Vec<u8>,
-    lens: [Vec<u32>; 4],
+    /// full blocks that other threads encode, `None` when this thread encodes them
+    ahead: Option<encode::Ahead>,
 }
 
 impl PermWriter {
@@ -1205,12 +1205,16 @@ impl PermWriter {
             meta: Vec::new(),
             pos: 0,
             rows: 0,
-            buf: Default::default(),
+            block: Default::default(),
             last: None,
-            scratch: Vec::new(),
-            enc: Vec::new(),
-            lens: Default::default(),
+            ahead: None,
         })
+    }
+
+    /// Let the threads of `pool` encode full blocks, which this thread still writes in
+    /// order, so the files are the same. The caller must not run in `pool`.
+    pub(crate) fn encode_on(&mut self, pool: Arc<rayon::ThreadPool>) {
+        self.ahead = Some(encode::Ahead::new(pool));
     }
 
     /// Push a key; exact duplicates of the previous key are dropped.
@@ -1221,11 +1225,24 @@ impl PermWriter {
         }
         debug_assert!(self.last.is_none_or(|l| l < key), "keys out of order");
         self.last = Some(key);
-        for (col, v) in self.buf.iter_mut().zip(key) {
+        for (col, v) in self.block.cols.iter_mut().zip(key) {
             col.push(v);
         }
-        if self.buf[0].len() == BLOCK_ROWS {
-            self.flush_block()?;
+        if self.block.cols[0].len() == BLOCK_ROWS {
+            self.full_block()?;
+        }
+        Ok(())
+    }
+
+    fn full_block(&mut self) -> Result<()> {
+        let Some(ahead) = &mut self.ahead else {
+            return self.flush_block();
+        };
+        debug_assert!(self.seg.is_some());
+        let (shift, packed) = (self.shift, self.packed);
+        if let Some(done) = ahead.submit(&mut self.block, shift, packed)? {
+            self.append(&done)?;
+            self.ahead.as_mut().unwrap().recycle(done);
         }
         Ok(())
     }
@@ -1235,99 +1252,49 @@ impl PermWriter {
     }
 
     fn flush_reusing(&mut self, reuse: Option<patch::Reuse<'_>>) -> Result<()> {
-        let n = self.buf[0].len();
-        if n == 0 {
+        while let Some(done) = self.ahead.as_mut().and_then(encode::Ahead::next) {
+            self.append(&done?)?;
+        }
+        if self.block.cols[0].is_empty() {
             return Ok(());
         }
-        let first = [
-            self.buf[0][0],
-            self.buf[1][0],
-            self.buf[2][0],
-            self.buf[3][0],
-        ];
-        let last = [
-            self.buf[0][n - 1],
-            self.buf[1][n - 1],
-            self.buf[2][n - 1],
-            self.buf[3][n - 1],
-        ];
-        let mut col_len = [0u32; 4];
-        let offset = self.pos;
-        for (c, ((col, lens), len)) in self
-            .buf
-            .iter()
-            .zip(&mut self.lens)
-            .zip(&mut col_len)
-            .enumerate()
-        {
-            self.enc.clear();
-            lens.clear();
-            if self.seg.is_some() {
-                if self.shift != 0 || reuse.is_some() {
-                    for (s, frame) in col.chunks(SEG_ROWS).enumerate() {
-                        let from = self.enc.len();
-                        if let Some(r) = &reuse
-                            && r.mask & (1 << s) != 0
-                        {
-                            let bytes =
-                                r.source.bounded_frame(&r.data, r.block, c, s, || Ok(()))?;
-                            // A directory length is untrusted. Keep a raw
-                            // copy inside the ordinary writer's frame bound.
-                            if bytes.len()
-                                > 4 + lz4_flex::block::get_maximum_output_size(SEG_ROWS * 10)
-                            {
-                                return Err(Error::Corrupt("oversized patch frame".into()));
-                            }
-                            self.enc.extend_from_slice(bytes);
-                        } else if self.shift != 0 && self.packed {
-                            bp128::encode(frame, self.shift, &mut self.enc);
-                        } else if self.shift != 0 {
-                            self.scratch.clear();
-                            encode_deltas(
-                                frame.iter().map(|&v| ranges::rotate(v, self.shift)),
-                                &mut self.scratch,
-                            );
-                            append_lz4_column(&self.scratch, &mut self.enc);
-                        } else {
-                            self.scratch.clear();
-                            encode_deltas(frame.iter().copied(), &mut self.scratch);
-                            append_lz4_column(&self.scratch, &mut self.enc);
-                        }
-                        lens.push((self.enc.len() - from) as u32);
-                    }
-                } else {
-                    encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
-                }
-            } else {
-                self.enc = encode_column(col, &mut self.scratch);
-            }
-            self.data.write_all(&self.enc)?;
-            *len = self.enc.len() as u32;
-            self.pos += self.enc.len() as u64;
+        let mut block = std::mem::take(&mut self.block);
+        if self.seg.is_some() {
+            block.encode(self.shift, self.packed, reuse)?;
+        } else {
+            block.encode_whole();
         }
+        self.append(&block)?;
+        block.clear();
+        self.block = block;
+        Ok(())
+    }
+
+    /// Write an encoded block after those written before.
+    fn append(&mut self, block: &encode::Block) -> Result<()> {
+        let n = block.cols[0].len();
+        self.data.write_all(&block.enc)?;
         if let Some(seg) = self.seg.as_mut() {
             let mut entry = [0u8; SEG_ENTRY];
             for s in 0..n.div_ceil(SEG_ROWS) {
                 for c in 0..4 {
                     entry[c * 8..c * 8 + 8]
-                        .copy_from_slice(&self.buf[c][s * SEG_ROWS].to_le_bytes());
-                    entry[32 + c * 4..36 + c * 4].copy_from_slice(&self.lens[c][s].to_le_bytes());
+                        .copy_from_slice(&block.cols[c][s * SEG_ROWS].to_le_bytes());
+                    entry[32 + c * 4..36 + c * 4].copy_from_slice(&block.lens[c][s].to_le_bytes());
                 }
                 seg.write_all(&entry)?;
             }
         }
-        for col in self.buf.iter_mut() {
-            col.clear();
-        }
         BlockMeta {
-            first,
-            last,
-            offset,
-            col_len,
+            first: std::array::from_fn(|c| block.cols[c][0]),
+            last: std::array::from_fn(|c| block.cols[c][n - 1]),
+            offset: self.pos,
+            col_len: block.col_len,
             rows: n as u32,
             row_start: self.rows,
         }
         .write(&mut self.meta);
+        self.pos += block.enc.len() as u64;
         self.rows += n as u64;
         Ok(())
     }
@@ -1368,11 +1335,11 @@ impl PermWriter {
             for s in 0..src.segs.count(b) {
                 let frame = src.bounded_frame(&data, b, c, s, || Ok(()))?;
                 let (start, end) = src.segment_rows(b, s);
-                self.buf[c].resize(end - start, 0);
-                decode_frame_with_scratch(frame, &mut self.buf[c], &mut self.scratch)?;
+                self.block.cols[c].resize(end - start, 0);
+                decode_frame_with_scratch(frame, &mut self.block.cols[c], &mut self.block.scratch)?;
                 covered += frame.len();
             }
-            self.buf[c].clear();
+            self.block.cols[c].clear();
             if covered != m.col_len[c] as usize {
                 return Err(Error::Corrupt("copied frames do not cover column".into()));
             }

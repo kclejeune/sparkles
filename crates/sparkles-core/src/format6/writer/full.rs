@@ -273,6 +273,7 @@ pub(crate) struct Output<'a> {
     interrupt: &'a (dyn Fn() -> Result<()> + Sync),
     perm: Perm,
     writer: Option<PermWriter>,
+    encoders: Option<std::sync::Arc<rayon::ThreadPool>>,
     ranges: Vec<Range>,
     first: Key,
     last: Key,
@@ -290,11 +291,16 @@ impl<'a> Output<'a> {
             interrupt,
             perm,
             writer: None,
+            encoders: None,
             ranges: Vec::new(),
             first: [0; 4],
             last: [0; 4],
             count: 0,
         }
+    }
+    /// Let the threads of `pool` encode the blocks of every range.
+    pub(crate) fn encode_on(&mut self, pool: std::sync::Arc<rayon::ThreadPool>) {
+        self.encoders = Some(pool);
     }
     pub(crate) fn push(&mut self, key: Key) -> Result<()> {
         if self.full.default_gspo
@@ -306,6 +312,9 @@ impl<'a> Output<'a> {
         if self.writer.is_none() {
             let mut writer = PermWriter::create(&self.full.scratch, self.perm)?;
             writer.shift = self.full.shift;
+            if let Some(pool) = &self.encoders {
+                writer.encode_on(pool.clone());
+            }
             self.writer = Some(writer);
             self.first = key;
         }

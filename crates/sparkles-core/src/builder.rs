@@ -738,7 +738,9 @@ impl AddSourceError {
 /// or themselves occupy the last worker of an unrelated Rayon pool.
 pub(crate) struct BulkWorkers {
     count: usize,
-    pool: std::sync::OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>>,
+    pool: std::sync::OnceLock<
+        std::result::Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError>,
+    >,
 }
 
 impl BulkWorkers {
@@ -749,13 +751,14 @@ impl BulkWorkers {
         }
     }
 
-    pub(crate) fn get(&self) -> Result<&rayon::ThreadPool> {
+    pub(crate) fn get(&self) -> Result<&Arc<rayon::ThreadPool>> {
         self.pool
             .get_or_init(|| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(self.count)
                     .thread_name(|i| format!("bulk-{i}"))
                     .build()
+                    .map(Arc::new)
             })
             .as_ref()
             .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
@@ -2583,6 +2586,14 @@ impl Builder {
             (Some(full), true) => Some(EitherWriter::Ranges(Output::new(full, perm, &interrupt))),
             (None, true) => Some(EitherWriter::Flat(PermWriter::create(&self.dir, perm)?)),
         };
+        if self.memory.orders > 1 {
+            let pool = self.workers.get()?.clone();
+            match &mut writer {
+                Some(EitherWriter::Ranges(w)) => w.encode_on(pool),
+                Some(EitherWriter::Flat(w)) => w.encode_on(pool),
+                None => {}
+            }
+        }
         feed(&mut |k| {
             if let Some(c) = &mut stats {
                 c.push(&k)?;
