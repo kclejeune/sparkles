@@ -2,7 +2,7 @@
 //! `prune-prefixes`) in bounded memory, printing what [`crate::format`] prints, byte for
 //! byte. `sort` needs the whole document and does not stream ([`can_stream`]).
 //!
-//! **Splitting.** A scanner lexes the input a line at a time and finds where top-level
+//! **Splitting.** A scanner lexes each read up to a safe token boundary and finds where top-level
 //! items end: a run of directives, a statement (its `.` outside any bracket), a TriG graph
 //! block (its `}`); inside a graph block, each statement. Statements are formatted in
 //! windows of about [`StreamConfig::window_bytes`] of input, each a document of its own:
@@ -338,19 +338,6 @@ struct Buffer {
 impl Buffer {
     fn end(&self) -> u64 {
         self.base + self.bytes.len() as u64
-    }
-
-    /// The end of the complete lines read (at the end of the input: the end).
-    fn lines_end(&self) -> u64 {
-        if self.eof {
-            return self.end();
-        }
-        let n = self
-            .bytes
-            .iter()
-            .rposition(|&b| b == b'\n' || b == b'\r')
-            .map_or(0, |i| i + 1);
-        self.base + n as u64
     }
 
     fn bytes(&self, r: Range<u64>) -> &[u8] {
@@ -821,35 +808,14 @@ impl Scanner {
         }
     }
 
-    /// Lex complete lines read since the last call and push the items that end in them.
-    /// Stops before a token more input may change. A genuine UTF-8 error is stored in
-    /// `pending_error` after scanning any valid prefix before it, so earlier queued
-    /// windows are always checked and reported first regardless of thread count.
+    /// Scan through the last stable token boundary, even on a line without a newline.
+    /// Defer a UTF-8 error until the earlier windows have been checked.
     fn scan(&mut self, buf: &Buffer) -> Result<(), FormatError> {
-        let end = buf.lines_end();
-        if self.pos >= end {
-            return Ok(());
-        }
-        self.scan_range(buf, end, false)
-    }
-
-    /// Scan unambiguous completed tokens in a trailing partial line (`self.pos..buf.end()`,
-    /// with no line break yet) so short statements packed onto a long physical line can be
-    /// emitted before `--max-bytes` rejects the buffer.
-    fn scan_partial(&mut self, buf: &Buffer) -> Result<(), FormatError> {
-        let end = buf.end();
-        if buf.eof || self.pos >= end || self.pending_error.is_some() {
-            return Ok(());
-        }
-        self.scan_range(buf, end, true)
-    }
-
-    fn scan_range(&mut self, buf: &Buffer, end: u64, partial: bool) -> Result<(), FormatError> {
         let from = self.pos;
-        let bytes = buf.bytes(from..end);
+        let bytes = buf.bytes(from..buf.end());
         let (valid_len, deferred_err) = match std::str::from_utf8(bytes) {
             Ok(_) => (bytes.len(), None),
-            Err(e) if partial && e.error_len().is_none() => {
+            Err(e) if !buf.eof && e.error_len().is_none() => {
                 // incomplete trailing UTF-8 codepoint at the end of a partial line read
                 (e.valid_up_to(), None)
             }
@@ -865,91 +831,96 @@ impl Scanner {
                 (e.valid_up_to(), Some(err))
             }
         };
-        let scan_end = from + valid_len as u64;
         if valid_len > 0 {
             let text = std::str::from_utf8(&bytes[..valid_len]).expect("valid UTF-8 prefix");
             let tokens = lex::lex(text, LexMode::Turtle);
-            let stop_on_partial = partial && deferred_err.is_none();
-            // On a partial line (no trailing `\n` yet), never commit tokens that could
-            // still merge with incoming bytes (e.g. `1.e+` + `2`, `_:a...` + `b`,
-            // `ex:a...` + `b`). Only commit tokens strictly before the last unambiguous
-            // token boundary (Whitespace or a closed IRI/string/closer before any
-            // incomplete comment/unknown/non-Turtle/unsure token).
-            let limit = if stop_on_partial {
-                let mut hard_stop = tokens.len().saturating_sub(1);
-                for (i, t) in tokens.iter().enumerate() {
-                    if t.kind == TokenKind::Eof {
-                        hard_stop = i;
-                        break;
-                    }
-                    let incomplete = t.kind == TokenKind::Comment
-                        || t.kind == TokenKind::Unknown
-                        || (!t.kind.is_trivia() && !turtle_token(t.kind, t.text(text)))
-                        || self.unsure(text, &tokens, i);
-                    if incomplete {
-                        hard_stop = i;
-                        break;
-                    }
-                }
-                let mut boundary = 0usize;
-                for (i, t) in tokens[..hard_stop].iter().enumerate() {
-                    if matches!(
-                        t.kind,
-                        TokenKind::Whitespace
-                            | TokenKind::IriRef
-                            | TokenKind::StringLong1
-                            | TokenKind::StringLong2
-                    ) {
-                        boundary = i;
-                    }
-                }
-                boundary
+            let limit = if buf.eof || deferred_err.is_some() {
+                tokens.len() - 1 // exclude EOF
             } else {
-                tokens.len()
+                Self::stable_prefix(text, &tokens)
             };
-            for (i, t) in tokens.iter().enumerate() {
-                if t.kind == TokenKind::Eof {
-                    break;
-                }
+            for t in &tokens[..limit] {
                 let at = from + u64::from(t.start);
-                if stop_on_partial && i >= limit {
-                    self.pos = at;
-                    return Ok(());
-                }
                 let r = at..at + u64::from(t.len);
-                if !buf.eof && deferred_err.is_none() && self.unsure(text, &tokens, i) {
-                    self.pos = at;
-                    return Ok(());
-                }
                 match t.kind {
                     TokenKind::Whitespace => {}
                     TokenKind::Comment => self.comment(t.text(text)),
                     k => self.significant(buf, k, r)?,
                 }
             }
+            self.pos = from + u64::from(tokens[limit].start);
         }
-        self.pos = scan_end;
         if let Some(err) = deferred_err {
             self.pending_error = Some(err);
         }
         Ok(())
     }
 
-    /// Whether token `i` may lex differently once more input is read.
-    fn unsure(&self, text: &str, tokens: &[Token], i: usize) -> bool {
-        let t = tokens[i];
-        match t.kind {
-            TokenKind::Unknown => t.text(text).starts_with(['"', '\'']),
-            // a long string not closed yet lexes as an empty string and a lone quote
-            TokenKind::String1 | TokenKind::String2 => {
-                let s = t.text(text);
-                s.len() == 2 && text[t.start as usize + 2..].starts_with(&s[..1])
+    /// Index of the first token to re-lex on the next read. A run of apparent
+    /// tokens can still become one name or number (`_:a...`, `ex:a...`, `1.e+`).
+    /// Only advance past a delimiter that cannot be part of such a run.
+    fn stable_prefix(text: &str, tokens: &[Token]) -> usize {
+        use TokenKind as T;
+        let complete = text.rfind(['\r', '\n']).map_or(0, |i| i + 1);
+        let mut limit = 0;
+        for (i, t) in tokens.iter().enumerate() {
+            let rest = &text[t.end()..];
+            match t.kind {
+                T::Eof => break,
+                // A long string can span complete lines. Until closed it lexes as
+                // an empty string followed by a quote. Even two quotes at the end
+                // of a read could be the start of a long string.
+                T::String1 | T::String2
+                    if t.len == 2 && (rest.is_empty() || rest.starts_with(&t.text(text)[..1])) =>
+                {
+                    return i;
+                }
+                T::Unknown if t.text(text).starts_with(['"', '\'']) => return i,
+                // Whitespace (including newlines) can still lead to [] or ().
+                T::LBracket | T::LParen
+                    if tokens[i + 1..]
+                        .iter()
+                        .all(|t| matches!(t.kind, T::Whitespace | T::Eof)) =>
+                {
+                    return i;
+                }
+                _ if t.end() <= complete => limit = i + 1,
+                // These delimit a preceding name or number, but need more input
+                // themselves (a comment, IRI, or multi-character punctuation).
+                T::Comment | T::Lt | T::Le => return i,
+                T::LBrace | T::LtLt if rest.is_empty() => return i,
+                T::RParen if matches!(rest, "" | ">") => return i,
+                T::Whitespace
+                | T::IriRef
+                | T::String1
+                | T::String2
+                | T::StringLong1
+                | T::StringLong2
+                | T::Anon
+                | T::Nil
+                | T::LBracket
+                | T::RBracket
+                | T::LParen
+                | T::RParen
+                | T::LBrace
+                | T::RBrace
+                | T::Comma
+                | T::Semicolon
+                | T::HatHat
+                | T::LtLt
+                | T::GtGt
+                | T::LtLtParen
+                | T::ParenGtGt
+                | T::LBracePipe
+                | T::PipeRBrace
+                | T::Tilde => limit = i + 1,
+                // A fragment such as the "e" in 1.e+ or an unfinished escape
+                // may look invalid until the next read.
+                k if !turtle_token(k, t.text(text)) => break,
+                _ => {}
             }
-            TokenKind::LBracket | TokenKind::LParen => tokens[i + 1..]
-                .iter()
-                .all(|t| matches!(t.kind, TokenKind::Whitespace | TokenKind::Eof)),
-            _ => false,
         }
+        limit
     }
 
     fn comment(&mut self, text: &str) {
@@ -1589,19 +1560,12 @@ fn drive(
         }
         let from = ctx.as_ref().map_or(0, |c| c.end);
         if buf.end() - from > cfg.max_statement_bytes {
-            // Before rejecting as TooLarge, scan any unambiguous completed statements
-            // inside a trailing partial line (after the last `\n`).
-            let before_cuts = sc.cuts.len();
-            sc.scan_partial(&buf)?;
-            if sc.cuts.len() > before_cuts || sc.pending_error.is_some() {
-                continue;
-            }
             if !batch.is_empty() {
                 pass.windows(&buf, &batch)?;
                 batch.clear();
                 buf.discard(g);
             }
-            return Err(too_large(&buf, ctx.as_ref(), g, trig));
+            return Err(too_large(&buf, ctx.as_ref(), sc.pos, trig));
         }
         if let Err(err) = fill(&mut r, &mut buf, cfg.read_bytes) {
             if !batch.is_empty() {
@@ -1631,8 +1595,8 @@ fn drive(
 
 /// A statement over the size limit: the reference parser's error when it finds one
 /// before the end of what was read, else [`FormatError::TooLarge`].
-fn too_large(buf: &Buffer, ctx: Option<&Cut>, g: u64, trig: bool) -> FormatError {
-    let from = ctx.map_or(g, |c| c.end);
+fn too_large(buf: &Buffer, ctx: Option<&Cut>, end: u64, trig: bool) -> FormatError {
+    let from = ctx.map_or(0, |c| c.end);
     let mut text = String::new();
     if let Some(c) = ctx {
         c.after.write(&mut text);
@@ -1642,50 +1606,16 @@ fn too_large(buf: &Buffer, ctx: Option<&Cut>, g: u64, trig: bool) -> FormatError
         }
     }
     let head = text.len();
-    let end = if buf.lines_end() > from {
-        buf.lines_end()
-    } else {
-        buf.end()
-    };
-    let raw = buf.bytes(from..end);
-    let valid_len = match std::str::from_utf8(raw) {
-        Ok(_) => raw.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    let Ok(rest) = std::str::from_utf8(&raw[..valid_len]) else {
-        return FormatError::TooLarge;
-    };
-    text.push_str(rest);
+    // A truncated token can produce errors arbitrarily far from the read's end
+    // (e.g. a blank node label followed by thousands of dots). Check only the
+    // stable prefix already accepted by the scanner, including for nesting.
+    text.push_str(buf.text(from..end));
     let tokens = lex::lex(&text, LexMode::Turtle);
-    // Only check nesting on complete tokens before any unclosed string literal, IRI, or
-    // trailing comment (a truncated `"""...` lexes as `""` + Unknown(`"`) and would
-    // otherwise count brackets that live inside the string literal).
-    let mut safe_toks = tokens.len();
-    for (i, t) in tokens.iter().enumerate() {
-        if t.kind == TokenKind::Eof {
-            safe_toks = i;
-            break;
-        }
-        let unclosed_long = matches!(t.kind, TokenKind::String1 | TokenKind::String2) && {
-            let s = t.text(&text);
-            s.len() == 2 && text[t.start as usize + 2..].starts_with(&s[..1])
-        };
-        let unclosed = matches!(t.kind, TokenKind::Unknown | TokenKind::Lt | TokenKind::Le)
-            || unclosed_long
-            || (t.kind == TokenKind::Comment && t.end() == text.len());
-        if unclosed {
-            safe_toks = i;
-            break;
-        }
-    }
-    let safe_end = tokens
-        .get(safe_toks)
-        .map_or(text.len(), |t| t.start as usize);
     if let Err(FormatError::Unsupported {
         message,
         line,
         column,
-    }) = crate::sparql::nesting(&text, &tokens[..safe_toks])
+    }) = crate::sparql::nesting(&text, &tokens)
     {
         let off = crate::offset_of(&text, line, column);
         let abs = from + off.saturating_sub(head) as u64;
@@ -1703,7 +1633,7 @@ fn too_large(buf: &Buffer, ctx: Option<&Cut>, g: u64, trig: bool) -> FormatError
     match graph::parse(&text, lang) {
         Err(FormatError::Syntax {
             message, offset, ..
-        }) if offset < safe_end && offset + 64 < text.len() => {
+        }) if offset + 64 < text.len() => {
             let at = from + offset.saturating_sub(head) as u64;
             let (line, column) = buf.position(at);
             FormatError::Syntax {
@@ -1917,10 +1847,8 @@ struct WindowLang<'a> {
     check: &'a str,
     /// byte offset in `check` where the window's input slice begins
     check_head: usize,
-    /// byte offsets in `check` where each completed item in this window ends
-    check_cut_ends: &'a [usize],
-    /// whether `check` was opened with a resumed TriG graph block opener
-    in_graph: bool,
+    /// End offsets and kinds of completed items in `check`.
+    check_cuts: &'a [(usize, Kind)],
     /// byte offset in `window` (`text`) where the input slice begins (`slice.start`)
     slice_head: usize,
     /// window offsets: the context item, the last item, the trailer, the input slice
@@ -1956,15 +1884,15 @@ impl LangImpl for WindowLang<'_> {
                 let nest_off_check = self
                     .check_head
                     .saturating_add(nest_off_window.saturating_sub(self.slice_head));
-                if let Some(&prefix_end) = self
-                    .check_cut_ends
+                if let Some(&(prefix_end, kind)) = self
+                    .check_cuts
                     .iter()
                     .rev()
-                    .find(|&&e| e < nest_off_check)
+                    .find(|&&(end, _)| end < nest_off_check)
                     && prefix_end > self.check_head
                 {
                     let mut prefix = self.check[..prefix_end].to_string();
-                    if self.in_graph {
+                    if kind == Kind::Inner {
                         prefix.push_str("\n}");
                     }
                     graph::parse(&prefix, self.language())?;
@@ -2047,7 +1975,7 @@ struct PreparedWindow {
     texts: Texts,
     check_in: String,
     check_head: usize,
-    check_cut_ends: Vec<usize>,
+    check_cuts: Vec<(usize, Kind)>,
     opener: Option<String>,
     closer: bool,
     ctx: Option<Range<usize>>,
@@ -2177,11 +2105,11 @@ impl<W: Write> Pass for Formatter<'_, W> {
                 if closer {
                     check_in.push_str("\n}");
                 }
-                let check_cut_ends: Vec<usize> = w
+                let check_cuts: Vec<(usize, Kind)> = w
                     .new
                     .iter()
                     .filter(|c| c.end >= from && c.end <= end)
-                    .map(|c| check_head + (c.end - from) as usize)
+                    .map(|c| (check_head + (c.end - from) as usize, c.kind))
                     .collect();
                 let slice = match &w.ctx {
                     Some(c) => at(c.end)..texts.body_end,
@@ -2196,7 +2124,7 @@ impl<W: Write> Pass for Formatter<'_, W> {
                     texts,
                     check_in,
                     check_head,
-                    check_cut_ends,
+                    check_cuts,
                     opener,
                     closer,
                     from,
@@ -2222,8 +2150,7 @@ impl<W: Write> Pass for Formatter<'_, W> {
                         style,
                         check: &p.check_in,
                         check_head: p.check_head,
-                        check_cut_ends: &p.check_cut_ends,
-                        in_graph: p.opener.is_some(),
+                        check_cuts: &p.check_cuts,
                         slice_head: p.slice.start,
                         ctx: p.ctx.clone(),
                         last: p.last.clone(),

@@ -1337,3 +1337,95 @@ fn too_large_ignores_brackets_inside_unclosed_triple_quoted_literal() {
         assert_eq!(err, FormatError::TooLarge, "read_bytes={read_bytes}");
     }
 }
+
+#[test]
+fn trig_nesting_after_inner_cut_is_independent_of_threads() {
+    let text = format!(
+        "GRAPH <g> {{ <s> <p> 1 . # c\n{}<x> <p> 2 .\n<s> <p> {}1{} .\n}}",
+        " ".repeat(131_072),
+        "(".repeat(257),
+        ")".repeat(257),
+    );
+    let expected = format(&text, Language::TriG, &Options::default()).unwrap_err();
+    assert!(
+        matches!(&expected, FormatError::Unsupported { line: 3, column: 264, message } if message.contains("nesting deeper"))
+    );
+    for threads in [1, 2, 4] {
+        let err = format_stream_with_options(
+            || Ok(text.as_bytes()),
+            io::sink(),
+            Language::TriG,
+            &Options::default(),
+            &TurtleStreamOptions::new(StreamConfig::default()).with_threads(threads),
+        )
+        .unwrap_err();
+        assert_eq!(err, expected, "threads={threads}");
+    }
+}
+
+#[test]
+fn compact_statements_without_newlines_respect_max_bytes() {
+    let opts = Options::default();
+    for statement in ["[]a[].", "[]a().", "[]a'x'.", "[]a[<p>1]."] {
+        let text = statement.repeat(5);
+        let expected = format(&text, Language::Turtle, &opts).unwrap();
+        for read_bytes in [1, 6, 24, 128 << 10] {
+            let config = StreamConfig {
+                max_statement_bytes: 24,
+                read_bytes,
+                ..StreamConfig::default()
+            };
+            assert_eq!(
+                stream(&text, false, &opts, &config).unwrap(),
+                expected.text,
+                "{statement} read_bytes={read_bytes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn truncated_dotted_labels_report_too_large() {
+    for start in ["<s> <p> _:a", "PREFIX ex: <http://e/> <s> <p> ex:a"] {
+        let text = format!("{start}{}b .\n", ".".repeat(8500));
+        let opts = Options::default();
+        format(&text, Language::Turtle, &opts).unwrap();
+        for read_bytes in [1024, 4096, 8192] {
+            let config = StreamConfig {
+                max_statement_bytes: 1024,
+                read_bytes,
+                ..StreamConfig::default()
+            };
+            assert_eq!(
+                stream(&text, false, &opts, &config).unwrap_err(),
+                FormatError::TooLarge,
+                "{start} read_bytes={read_bytes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_line_emits_a_window_before_the_next_read() {
+    let text = "<s> <p> 1 . ".repeat(12_000);
+    // The writer must be reached while the reader still has no newline or EOF.
+    let err = format_stream_with_options(
+        || {
+            Ok(BufReader::new(FailingReader::new(
+                text.as_bytes(),
+                text.len(),
+                "read past window",
+            )))
+        },
+        FailingWriter::other("wrote window"),
+        Language::Turtle,
+        &Options::default(),
+        &TurtleStreamOptions::new(StreamConfig {
+            max_statement_bytes: u64::MAX,
+            ..StreamConfig::default()
+        })
+        .with_threads(1),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("wrote window"), "{err}");
+}
