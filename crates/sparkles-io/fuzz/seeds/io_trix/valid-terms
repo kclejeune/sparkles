@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TriX xmlns="http://www.w3.org/2004/03/trix/trix-1/">
+  <graph>
+    <triple><uri>http://example.org/s</uri><uri>http://example.org/p</uri><plainLiteral xml:lang="fr">chat &amp; chien</plainLiteral></triple>
+    <triple><id>b0</id><uri>http://example.org/p</uri><typedLiteral datatype="http://www.w3.org/2001/XMLSchema#integer">42</typedLiteral></triple>
+    <triple><uri>http://example.org/s</uri><uri>http://example.org/p</uri><triple><id>b0</id><uri>http://example.org/p</uri><plainLiteral><![CDATA[<raw>]]></plainLiteral></triple></triple>
+  </graph>
+  <graph><uri>http://example.org/g</uri><triple><uri>relative</uri><uri>http://example.org/p</uri><id>b0</id></triple></graph>
+</TriX>

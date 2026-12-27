@@ -15,6 +15,9 @@
 /crates/sparkles-owl/tests/fixtures/*/oracles.sha256 -text
 /crates/sparkles-owl/tests/fixtures/*/oracles/*.ofn -text
 
+# Fuzzing seeds are inputs of decoders, binary or with deliberate damage.
+/crates/*/fuzz/seeds/** -text -whitespace
+
 # Verbatim benchmark evidence records preserve raw tool whitespace and line endings.
 /docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md -whitespace
 /docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log -text -whitespace

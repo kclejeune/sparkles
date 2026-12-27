@@ -1,0 +1,70 @@
+# The cargo-fuzz targets of the decoders of `sparkles-io`. A workspace of its own, with its
+# own lockfile, so libfuzzer-sys and the nightly toolchain stay out of the repository's
+# workspace, its lockfile and its third-party license notices. See README.md.
+[package]
+name = "sparkles-io-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+sparkles-io = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+# the root workspace's patches
+[patch.crates-io]
+spargebra = { path = "../../../vendor/spargebra" }
+oxrdfxml = { path = "../../../vendor/oxrdfxml" }
+
+[[bin]]
+name = "io_thrift"
+path = "fuzz_targets/io_thrift.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_protobuf"
+path = "fuzz_targets/io_protobuf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_trix"
+path = "fuzz_targets/io_trix.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_rdf_json"
+path = "fuzz_targets/io_rdf_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_nesting"
+path = "fuzz_targets/io_nesting.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_results"
+path = "fuzz_targets/io_results.rs"
+test = false
+doc = false
+bench = false

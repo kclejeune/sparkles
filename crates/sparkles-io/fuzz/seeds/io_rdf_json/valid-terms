@@ -1,0 +1,11 @@
+{
+  "http://example.org/s": {
+    "http://example.org/p": [
+      { "type": "uri", "value": "http://example.org/o" },
+      { "type": "bnode", "value": "_:b0" },
+      { "type": "literal", "value": "chat \u00e9 \ud83e\udd80", "lang": "fr" },
+      { "type": "literal", "value": "42", "datatype": "http://www.w3.org/2001/XMLSchema#integer" }
+    ]
+  },
+  "_:b0": { "http://example.org/p": [{ "type": "literal", "value": "" }] }
+}

@@ -1,0 +1,5 @@
+?x	?y
+<http://example.org/o>	"chat"@fr
+_:b0	
+42	"a\tb"^^<http://example.org/d>
+1.5e3	<<( <urn:s> <urn:p> "o" )>>

@@ -491,6 +491,15 @@ flag "--jobs <n>" help="fuzzing processes per target" default="2"
 '''
 run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-bolt/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
 
+[tasks."io:fuzz"]
+description = "Fuzz the RDF and SPARQL results decoders with cargo-fuzz (needs a nightly toolchain and cargo-fuzz; see crates/sparkles-io/fuzz/README.md); not part of ci"
+usage = '''
+arg "[target]..." help="io_thrift, io_protobuf, io_trix, io_rdf_json, io_nesting or io_results (default: all six)" var=#true
+flag "--time <seconds>" help="seconds per target" default="1800"
+flag "--jobs <n>" help="fuzzing processes per target" default="2"
+'''
+run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-io/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
+
 [tasks."fmt:wasm"]
 sources = ["@group:rust"]
 outputs = []
