@@ -94,7 +94,14 @@ fn bindings(
         Ok(false) => return Ok(true),
         Err(_) => return Ok(false),
     }
-    let mirrored = mirror::settings(store).ok().flatten().map(|m| m.graph);
+    let mirrored = mirror::settings(store).ok().flatten();
+    // a mirror can hold an empty version
+    let promoted = |graph: &str, seq: u64| {
+        mirrored
+            .as_ref()
+            .is_some_and(|m| m.graph == graph && seq > m.since)
+            && access.as_ref().is_none_or(|v| v.read.allows_iri(graph))
+    };
     let snapshot = store.snapshot();
     let mut through = store.head_commit().seq;
     let mut complete = !store.source_provenance_unknown_at(through)
@@ -119,7 +126,7 @@ fn bindings(
                 if !resolved.insert(graph.clone()) || !pins.iter().any(wanted) {
                     continue;
                 }
-                if current(Graphs::Named(graph))? {
+                if promoted(graph, seq) || current(Graphs::Named(graph))? {
                     matched.insert(graph.as_str());
                 }
             }
@@ -139,7 +146,7 @@ fn bindings(
                         version: f.source.version.clone(),
                         sha256: f.sha256.to_ascii_lowercase(),
                         logical_bytes: f.byte_size,
-                        mirror: mirrored.as_ref() == Some(&f.graph),
+                        mirror: mirrored.as_ref().is_some_and(|m| m.graph == f.graph),
                     });
                 }
             }
@@ -165,7 +172,7 @@ pub(super) fn retained(st: &AppState, opts: &WriteOptions) -> ApiResult<BTreeSet
         let Ok(Some(mirrored)) = mirror::settings(&ds.store) else {
             continue;
         };
-        match mirror::current(st, &ds.store, &mirrored.graph, opts) {
+        match mirror::current(st, &ds.store, &mirrored, opts) {
             Ok(Some((_, plan))) => {
                 out.extend(plan.files.iter().map(|f| f.sha256.to_ascii_lowercase()));
             }

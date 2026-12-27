@@ -1178,8 +1178,10 @@ fn needed(
         .collect())
 }
 
-/// Whether the durable run that a load belongs to may still publish.
-pub(super) type Lease = Arc<dyn Fn() -> sparkles::Result<()> + Send + Sync>;
+/// Whether the durable run that a load belongs to may still publish. Returns its requester
+/// with the roles of this moment, since a durable principal does not expire with a change of
+/// the access policy.
+pub(super) type Lease = Arc<dyn Fn() -> sparkles::Result<Principal> + Send + Sync>;
 
 /// The durable run that a load belongs to.
 pub(super) struct Promotion {
@@ -1307,11 +1309,10 @@ pub(super) fn execute_with(
         .collect();
     let held = lease.clone();
     opts.before_publish = Some(sparkles::guard::PublishHook::new(move || {
-        if let Some(held) = &held {
-            held()?;
-        }
-        let view = authority.resources.grants.view(&principal);
-        if authority.access_current(&principal) && pins.iter().all(|id| view.writes(id)) {
+        let now = held.as_ref().map(|held| held()).transpose()?;
+        let principal = now.as_ref().unwrap_or(&principal);
+        let view = authority.resources.grants.view(principal);
+        if authority.access_current(principal) && pins.iter().all(|id| view.writes(id)) {
             publication.begin_publication()
         } else {
             Err(sparkles::Error::NotPermitted(
@@ -1324,7 +1325,8 @@ pub(super) fn execute_with(
         memory: &st.resources.loads,
         bytes,
     };
-    let view = st.resources.grants.view(p);
+    let now = lease.as_ref().map(|held| held()).transpose()?;
+    let view = st.resources.grants.view(now.as_ref().unwrap_or(p));
     let current = read_catalog(st, &opts)?;
     if planned(&view, &current, &manifest.recipe, &opts)? != manifest.plan {
         return Err(err_code(

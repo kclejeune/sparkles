@@ -8,8 +8,13 @@ const GRAPH: &str = "urn:mirror";
 
 /// `open` with the versions 1 and 2, which `carol` may change. She administers `wiki-db`.
 async fn versions(origin: &Origin, first: &str, second: &str) -> AuthServer {
+    versions_with("", origin, first, second).await
+}
+
+/// [`versions`] with more access policy.
+async fn versions_with(extra: &str, origin: &Origin, first: &str, second: &str) -> AuthServer {
     let s = build_with_dataset(
-        "",
+        extra,
         "wiki-db",
         DbType::Persistent,
         TRIPLE,
@@ -454,4 +459,85 @@ async fn a_transfer_does_not_evict_what_a_mirror_got_meanwhile() {
     assert_eq!(pinned(&s).await, 1);
     let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
     assert!(usage.json()["storedBytes"].as_u64() > Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_needs_the_source_roles_of_its_requester_when_it_publishes() {
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let s = versions_with(&curator(true), &origin, TRIPLE, &body).await;
+    let grants = [
+        ("role:curators", "open", "read-write"),
+        ("user:carol", "open", "read-only"),
+    ];
+    grant(&s, &grants).await;
+    let to = target("wiki-db", GRAPH);
+    let r = mirrored(&s, "dan", "1", &to).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Served {
+        gate: Some(gate.clone()),
+        ..file("\"two\"", &body)
+    };
+    origin.serve("/2.nt", held);
+    let uri = "/$/resources/open/versions/2/mirror?async=true";
+    let r = send(&s, "dan", "POST", uri, Some(&to)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    until(&s, "alice", &task, |t| {
+        t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+    })
+    .await;
+    // dan still administers the dataset
+    s.write_config(&Fixture {
+        extra: curator(false),
+        ..Default::default()
+    });
+    s.auth().reload().unwrap();
+    gate.add_permits(100);
+    let end = until(&s, "alice", &task, ended).await;
+    assert_eq!(end["state"], "failed", "{end}");
+    assert_eq!(bindings(&s).await, holds("1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mirror_of_an_empty_version_is_held_and_pinned() {
+    let origin = Origin::new().await;
+    let s = versions(&origin, "# nothing\n", TRIPLE).await;
+    let to = target("wiki-db", GRAPH);
+    let first = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["changed"], true);
+    let s = s.restart();
+    let before = head(&s.state, "wiki-db");
+    let again = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(again.json()["changed"], false, "{}", again.text());
+    assert_eq!(again.json()["commit"], first.json()["commit"]);
+    assert_eq!(head(&s.state, "wiki-db"), before);
+    assert_eq!(pinned(&s).await, 1);
+    assert_eq!(bindings(&s).await, holds("1"));
+    // it moves on like any other
+    let r = mirrored(&s, "carol", "2", &to).await;
+    assert_eq!(r.json()["changed"], true, "{}", r.text());
+    let r = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(r.json()["changed"], true, "{}", r.text());
+    assert_eq!(bindings(&s).await, holds("1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_load_before_the_mirror_is_no_promotion() {
+    let origin = Origin::new().await;
+    let s = versions(&origin, TRIPLE, &triples(0..3)).await;
+    let load = json!({"format": 1, "kind": "recipe", "inputs": [
+        {"source": {"resource": "open", "version": "1"}, "graph": GRAPH}]});
+    let r = send(&s, "carol", "POST", "/$/sources/wiki-db/load", Some(&load)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = update(&s, &format!("CLEAR GRAPH <{GRAPH}>")).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    // the graph is empty, and its newest manifest names the version
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["changed"], true);
+    assert_eq!(bindings(&s).await, holds("1"));
 }

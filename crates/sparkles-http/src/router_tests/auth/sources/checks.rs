@@ -587,7 +587,7 @@ async fn a_check_records_nothing_once_its_schedule_or_resource_changed() {
     let origin = Origin::new().await;
     let body = triples(0..5_000);
     monitored(&s, &origin.at("/a.nt")).await;
-    for change in ["schedule", "resource"] {
+    for change in ["schedule", "schedule and back", "resource"] {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let held = Served {
             gate: Some(gate.clone()),
@@ -604,6 +604,11 @@ async fn a_check_records_nothing_once_its_schedule_or_resource_changed() {
         .await;
         if change == "schedule" {
             schedule(&s, "open", json!({"intervalSeconds": 900})).await;
+        } else if change == "schedule and back" {
+            for plan in [json!({}), json!({"intervalSeconds": 900})] {
+                let r = schedule(&s, "open", plan).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            }
         } else {
             let version = json!({"version": "2", "distributions": [
                 {"url": origin.at("/b.nt"), "sha256": sha256("else")}]});
@@ -682,4 +687,107 @@ async fn a_cancelled_check_counts_the_files_that_it_completed() {
     let now = state(&s, "open").await;
     assert_eq!(now["fetchedToday"], small.len(), "{now}");
     assert_eq!(now["lastCheck"], J::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_of_a_removed_resource_leaves_nothing_to_a_new_one_with_its_id() {
+    let s = auth_server();
+    let origin = Origin::new().await;
+    let url = origin.at("/a.nt");
+    monitored(&s, &url).await;
+    for early in [false, true] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Served {
+            gate: Some(gate.clone()),
+            ..file("\"two\"", &triples(0..5_000))
+        };
+        origin.serve("/a.nt", held);
+        let route = "/$/resources/open/check?async=true";
+        let r = send(&s, "bob", "POST", route, None).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let task = r.json();
+        until(&s, "alice", &task, |t| {
+            t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+        })
+        .await;
+        let r = send(&s, "alice", "DELETE", "/$/resources/open", None).await;
+        assert!(r.status.is_success(), "{}", r.text());
+        if early {
+            add(&s, source("open", &url)).await;
+        }
+        gate.add_permits(100);
+        let end = until(&s, "alice", &task, ended).await;
+        assert_eq!(end["state"], "failed", "{early}: {end}");
+        if !early {
+            add(&s, source("open", &url)).await;
+        }
+        assert_eq!(state(&s, "open").await["fetchedToday"], 0, "{early}");
+
+        origin.serve("/a.nt", file("\"one\"", TRIPLE));
+        assert_eq!(checked(&s, "open").await["result"], "unchanged", "{early}");
+        let now = state(&s, "open").await;
+        assert_eq!(now["fetchedToday"], TRIPLE.len(), "{early}: {now}");
+        assert_eq!(now["lastCheck"]["result"], "unchanged", "{early}: {now}");
+    }
+}
+
+/// The user `dan`, who administers `wiki-db` and has the role `curators` or not.
+fn curator(member: bool) -> String {
+    let password = hash_password_with("dan-pw", 8, 1, 1).unwrap();
+    let roles = if member {
+        "roles = [\"curators\"]\n"
+    } else {
+        ""
+    };
+    format!(
+        "[roles.curators]\ndatasets = {{ wiki = \"read\" }}\n\n[[users]]\nname = \"dan\"\n\
+         password = \"{password}\"\n{roles}datasets = {{ \"wiki-*\" = \"admin\" }}\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_check_needs_the_roles_of_its_creator_when_it_adds_a_version() {
+    let fixture = |member| Fixture {
+        extra: curator(member),
+        ..Default::default()
+    };
+    let s = AuthServer::build(fixture(true), |d, c, f| {
+        configured(d, c, f, |st, _| {
+            st.source_store.source_insecure_promotion = vec!["open".into()];
+        })
+    });
+    let origin = Origin::new().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Served {
+        gate: Some(gate.clone()),
+        ..file("\"two\"", &triples(0..5_000))
+    };
+    origin.serve("/a.nt", held);
+    add(&s, source("open", &origin.at("/a.nt"))).await;
+    let grants = [
+        ("role:curators", "open", "read-write"),
+        ("user:bob", "open", "read-write"),
+    ];
+    grant(&s, &grants).await;
+    let uri = "/$/resources/open/schedule";
+    let plan = json!({"intervalSeconds": 900, "promote": true});
+    let r = send(&s, "dan", "PUT", uri, Some(&plan)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    monitor::tick(&s.state, &tokio::runtime::Handle::current());
+    // the probe and the transfer
+    let mut requests = 0;
+    for _ in 0..2_000 {
+        requests += origin.requests().len();
+        if requests >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(requests, 2);
+    s.write_config(&fixture(false));
+    s.auth().reload().unwrap();
+    gate.add_permits(100);
+    let done = scheduled(&s).await;
+    assert_eq!(done["lastCheck"]["result"], "proposed", "{done}");
+    assert_eq!(version_count(&s).await, 1);
 }

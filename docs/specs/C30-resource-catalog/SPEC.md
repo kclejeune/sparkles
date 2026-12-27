@@ -711,12 +711,14 @@ unknown format disables checks and schedules and is never rewritten.
 * Only completed files count against the byte budget. Scheduled checks show in the state of
   the source and are not listed as tasks. A completed file is counted before the next one
   starts, whatever becomes of the check.
-* A check records its result, and adds a version, only while the schedule and the resource are
-  the ones it started with. Both are compared under the lock of the state file. A failure
-  counts as long as the watched entry and the resource are the same, so that the origin's
-  `Retry-After` is kept.
+* A check records its result, and adds a version, only while the schedule and the resource
+  are the ones it started with. Both are compared under the lock of the state file, and
+  each replacement of the schedule counts as a change, also when the members come back. The
+  state of a removed resource is not written again. A failure counts as long as the watched
+  entry and the resource are the same, so that the origin's `Retry-After` is kept.
 * A schedule runs with the authority of its creator. Each run evaluates the creator's tier
-  and does nothing when it is below read-write.
+  and does nothing when it is below read-write. The roles and the tier are evaluated again
+  before the run adds a version.
 
 ### Mirrors and retirement
 
@@ -733,20 +735,24 @@ the proposal and never a pointer. A restart during promotion leaves either the o
 new snapshot, and running the job again is idempotent. A failed check or promotion leaves
 the previous snapshot available.
 
-* `mirror.json` format 1 names the resource and the graph, and the managed registry holds
-  its digest. A dataset mirrors one resource in one graph, which has to be empty before the
-  first promotion. The current version is the one of the newest source manifest that names
-  the graph, because the ledger commits after it.
+* `mirror.json` format 1 names the resource, the graph and the head commit when the graph
+  became the mirror, and the managed registry holds its digest. A dataset mirrors one
+  resource in one graph, which has to be empty before the first promotion. The current
+  version is the one of the newest source manifest that names the graph after that commit,
+  because the ledger commits after it. The graph itself does not tell, since a version can
+  be empty.
 * The job kind `source-mirror` is reserved for the route and its worker. The commit of the
   graph and the end of the run are two commits. The first is fenced by the run's lease, which
   a promotion renews during a long transfer and checks before it publishes. A run that is
   claimed again finds its own commit and ends without another one.
 * The newest request decides, so it cancels the unfinished runs for other files, also when
-  the mirror already holds its version. A run stores a digest of the files that the version
-  named, since a removed version can come back with others. An unchanged answer and the
-  commit both need the same files. A run stores its requester, whose grants on the source
-  and the dataset count when it executes and when it publishes. Only identities that the
-  server can resolve without a credential can request one.
+  the mirror already holds its version. It finds them in one scan in the order of
+  submission, so a run that a worker claims meanwhile is not missed. A run stores a digest
+  of the files that the version named, since a removed version can come back with others.
+  An unchanged answer and the commit both need the same files. A run stores its requester,
+  whose roles and grants on the source and the dataset are resolved when it executes and
+  again when it publishes. Only identities that the server can resolve without a credential
+  can request one.
 * A promotion is transactional and holds the parsed version in memory, because a bulk
   rebuild carries no managed-write capability.
 

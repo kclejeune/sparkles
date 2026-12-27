@@ -3,11 +3,12 @@
 //! A mirror is a dataset whose graph holds one version of a catalog resource. The graph
 //! belongs to the managed owner [`crate::managed::OwnerKind::Mirror`], so only a promotion
 //! writes it. The settings file names the resource and the graph and never a version: the
-//! current version is the one of the newest source manifest, which commits together with
-//! the graph.
+//! current version is the one of the newest source manifest after the commit `since`, and
+//! that manifest commits together with the graph.
 //!
 //! ```json
-//! {"format": 1, "profile": 1, "resource": "go", "graph": "http://example.org/go"}
+//! {"format": 1, "profile": 1, "resource": "go", "graph": "http://example.org/go",
+//!  "since": 7}
 //! ```
 
 use crate::error::{Error, Result};
@@ -30,16 +31,26 @@ pub struct Settings {
     pub resource: String,
     /// The IRI of the graph that holds it.
     pub graph: String,
+    /// The head commit when the mirror got the empty graph. Only a promotion writes the
+    /// graph after it, so a later source manifest tells what the mirror holds, also when
+    /// that is an empty version. An earlier one belongs to an ordinary load.
+    pub since: u64,
 }
 
 impl Settings {
-    pub fn new(resource: &str, graph: &str) -> Settings {
+    pub fn new(resource: &str, graph: &str, since: u64) -> Settings {
         Settings {
             format: FORMAT,
             profile: PROFILE,
             resource: resource.into(),
             graph: graph.into(),
+            since,
         }
+    }
+
+    /// Whether these are the settings of a mirror of `resource` in `graph`.
+    pub fn mirrors(&self, resource: &str, graph: &str) -> bool {
+        self.resource == resource && self.graph == graph
     }
 
     /// Parse the settings, and refuse a format or profile this build does not know.
@@ -89,7 +100,7 @@ mod tests {
     }
 
     fn enable(store: &Store) {
-        let settings = Settings::new("src", GRAPH).to_vec();
+        let settings = Settings::new("src", GRAPH, 0).to_vec();
         let entry = OwnerEntry::for_settings(PROFILE, vec![GRAPH.into()], &settings);
         store
             .enable_managed(OwnerKind::Mirror, entry, &settings)

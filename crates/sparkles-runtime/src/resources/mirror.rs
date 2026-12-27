@@ -3,7 +3,7 @@
 //! A mirror is a dataset whose graph holds one version of a resource and which only a
 //! promotion writes ([`sparkles::mirror`]). A promotion is a run of the dataset's durable
 //! jobs. It replaces the graph in one commit with a source manifest, under the run's lease,
-//! and then ends the run. The newest manifest that names the graph is the mirror's current
+//! and then ends the run. The newest manifest since the graph became the mirror is its current
 //! version, so a run that is repeated after a crash finds its own commit and changes
 //! nothing.
 
@@ -26,8 +26,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sparkles::guard::WriteOptions;
 use sparkles::jobs::{
-    Caller, Claimed, Definition, Failure, KIND_SOURCE_MIRROR, ListFilter, Publication,
-    SOURCE_MIRROR_SUBMITTER, SOURCE_MIRROR_WORKER, State as RunState, Submission,
+    Caller, Claimed, Definition, Failure, Jobs, KIND_SOURCE_MIRROR, ListFilter, Publication,
+    RunView, SOURCE_MIRROR_SUBMITTER, SOURCE_MIRROR_WORKER, State as RunState, Submission,
 };
 use sparkles::managed::{OwnerEntry, OwnerKind};
 use sparkles::mirror::{PROFILE, Settings};
@@ -42,6 +42,8 @@ use uuid::Uuid;
 const DEFINITION: &str = KIND_SOURCE_MIRROR;
 /// How often a promotion checks that it still holds its run.
 const CHECK: Duration = Duration::from_secs(1);
+/// The most runs that a scan reads at once.
+const PAGE: usize = 1_000;
 /// How often it renews the lease, which is several times longer.
 const RENEW: Duration = Duration::from_secs(120);
 
@@ -103,8 +105,9 @@ impl Payload {
         }
     }
 
-    fn settings(&self) -> Settings {
-        Settings::new(&self.resource, &self.graph)
+    /// Whether `settings` are those of the mirror that the run writes.
+    fn writes(&self, settings: Option<&Settings>) -> bool {
+        settings.is_some_and(|s| s.mirrors(&self.resource, &self.graph))
     }
 
     fn recipe(&self) -> Recipe {
@@ -162,17 +165,14 @@ fn holds(store: &Store, graph: &str) -> sparkles::Result<bool> {
     covered(Graphs::Named(graph))
 }
 
-/// The commit and the plan that the content of a mirror's graph comes from. An empty graph
-/// has none.
+/// The commit and the plan of the promotion that wrote a mirror last. The graph itself does
+/// not tell, since a version can be empty.
 pub(super) fn current(
     st: &AppState,
     store: &Store,
-    graph: &str,
+    mirrored: &Settings,
     opts: &WriteOptions,
 ) -> ApiResult<Option<(u64, Plan)>> {
-    if !holds(store, graph)? {
-        return Ok(None);
-    }
     let mut through = store.head_commit().seq;
     loop {
         let commits = store.source_manifest_commits(through, 128);
@@ -181,8 +181,11 @@ pub(super) fn current(
         };
         for seq in commits {
             opts.check()?;
+            if seq <= mirrored.since {
+                return Ok(None);
+            }
             let manifest = load::read_manifest_for_export(&st.resources, store, seq)?;
-            if manifest.graphs.iter().any(|(g, _)| g == graph) {
+            if manifest.graphs.iter().any(|(g, _)| *g == mirrored.graph) {
                 return Ok(Some((seq, load::read_manifest(store, seq)?.plan)));
             }
         }
@@ -200,10 +203,10 @@ fn held(
     wanted: &Payload,
     opts: &WriteOptions,
 ) -> ApiResult<Option<u64>> {
-    if settings(&ds.store)?.as_ref() != Some(&wanted.settings()) {
+    let Some(mirrored) = settings(&ds.store)?.filter(|s| wanted.writes(Some(s))) else {
         return Ok(None);
-    }
-    Ok(current(st, &ds.store, &wanted.graph, opts)?
+    };
+    Ok(current(st, &ds.store, &mirrored, opts)?
         .filter(|(_, plan)| recipe::identity(&plan.files) == wanted.files)
         .map(|(commit, _)| commit))
 }
@@ -248,7 +251,7 @@ fn requester(st: &AppState, name: &str, id: &str) -> Option<Principal> {
 /// data, and a graph with other data never becomes a mirror.
 fn vacant(store: &Store, wanted: &Payload) -> ApiResult<()> {
     let old = settings(store)?;
-    if old.as_ref() == Some(&wanted.settings()) {
+    if wanted.writes(old.as_ref()) {
         return Ok(());
     }
     if let Some(old) = old
@@ -294,10 +297,11 @@ fn enable(ds: &Dataset, wanted: &Payload) -> ApiResult<()> {
     let store = &ds.store;
     let revision = store.managed_revision()?;
     let old = settings(store)?;
-    let new = wanted.settings();
-    if old.as_ref() == Some(&new) {
+    if wanted.writes(old.as_ref()) {
         return Ok(());
     }
+    let since = store.head_commit().seq;
+    let new = Settings::new(&wanted.resource, &wanted.graph, since);
     let bytes = new.to_vec();
     let entry = OwnerEntry::for_settings(PROFILE, vec![new.graph.clone()], &bytes);
     store.enable_managed_when(
@@ -315,6 +319,13 @@ fn enable(ds: &Dataset, wanted: &Payload) -> ApiResult<()> {
                     )));
                 }
             }
+            // an ordinary load meanwhile would pass for a promotion
+            let newest = store.source_manifest_commits(u64::MAX, 1);
+            if newest.first().is_some_and(|seq| *seq > since) {
+                return Err(sparkles::Error::Conflict(
+                    "a source was loaded into the dataset meanwhile".into(),
+                ));
+            }
             Ok(())
         },
     )?;
@@ -326,6 +337,32 @@ enum Submitted {
     /// The mirror already holds the version since this commit.
     Held(u64),
     Run(Uuid),
+}
+
+/// Show `visit` every run of the definition that has not ended. The pages follow the order of
+/// submission, which never changes, so a run whose state changes during the scan is still
+/// seen. One scan for each state would miss a run that moves to a state already scanned.
+fn unfinished(
+    jobs: &Jobs,
+    limit: usize,
+    mut visit: impl FnMut(&RunView) -> ApiResult<()>,
+) -> ApiResult<()> {
+    let filter = ListFilter {
+        definition: Some(DEFINITION.into()),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    let mut cursor = None;
+    loop {
+        let page = jobs.list_page(&filter, &submitter(), cursor)?;
+        for run in page.runs.iter().filter(|run| !run.state.terminal()) {
+            visit(run)?;
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 /// Queue the run, or join the one that promotes the same files. The newest request
@@ -343,44 +380,23 @@ fn submit(
     let caller = submitter();
     let mut same = None;
     let mut others = Vec::new();
-    for state in [
-        RunState::Leased,
-        RunState::Queued,
-        RunState::RetryWait,
-        RunState::Paused,
-    ] {
-        let filter = ListFilter {
-            state: Some(state),
-            definition: Some(DEFINITION.into()),
-            ..Default::default()
-        };
-        let mut cursor = None;
-        loop {
-            let page = jobs.list_page(&filter, &caller, cursor)?;
-            for run in page.runs {
-                let runs_now = matches!(state, RunState::Leased | RunState::Queued);
-                let matches = runs_now
-                    && same.is_none()
-                    && jobs
-                        .payload(run.id, &caller)?
-                        .and_then(|v| serde_json::from_value::<Payload>(v).ok())
-                        .is_some_and(|p| {
-                            p.pin() == wanted.pin()
-                                && p.graph == wanted.graph
-                                && p.files == wanted.files
-                        });
-                if matches {
-                    same = Some(run.id);
-                } else {
-                    others.push(run.id);
-                }
-            }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
+    unfinished(&jobs, PAGE, |run| {
+        let runs_now = matches!(run.state, RunState::Leased | RunState::Queued);
+        let matches = runs_now
+            && same.is_none()
+            && jobs
+                .payload(run.id, &caller)?
+                .and_then(|v| serde_json::from_value::<Payload>(v).ok())
+                .is_some_and(|p| {
+                    p.pin() == wanted.pin() && p.graph == wanted.graph && p.files == wanted.files
+                });
+        if matches {
+            same = Some(run.id);
+        } else {
+            others.push(run.id);
         }
-    }
+        Ok(())
+    })?;
     for run in others {
         cancel(ds, run)?;
     }
@@ -567,7 +583,7 @@ fn run(
     }
     let wanted: Payload = serde_json::from_value(job.payload.clone())
         .map_err(|_| refuse("the run has an unknown payload"))?;
-    if settings(&ds.store)?.as_ref() != Some(&wanted.settings()) {
+    if !wanted.writes(settings(&ds.store)?.as_ref()) {
         return Err(refuse(
             "the dataset no longer mirrors this resource and graph",
         ));
@@ -578,22 +594,19 @@ fn run(
         return Ok((commit, false));
     }
 
-    // Checked again right before the commit publishes.
+    // Checked again right before the commit publishes, with the roles of that moment.
     let lease: load::Lease = {
         let (st, jobs, name) = (Arc::downgrade(st), jobs.clone(), name.to_owned());
         let (run, token, by) = (job.run, job.token.clone(), wanted.requested_by.clone());
         Arc::new(move || {
             jobs.check_lease_live(run, &token, None, &worker())?;
-            if st
-                .upgrade()
-                .is_some_and(|st| requester(&st, &name, &by).is_some())
-            {
-                Ok(())
-            } else {
-                Err(sparkles::Error::NotPermitted(
-                    "the requester may no longer administer the dataset".into(),
-                ))
-            }
+            st.upgrade()
+                .and_then(|st| requester(&st, &name, &by))
+                .ok_or_else(|| {
+                    sparkles::Error::NotPermitted(
+                        "the requester may no longer administer the dataset".into(),
+                    )
+                })
         })
     };
     let promotion = load::Promotion {
@@ -720,4 +733,46 @@ pub(super) async fn mirror(
         move |st, p, opts, progress| promote(st, p, &name, &wanted, opts, progress),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_is_claimed_during_the_scan_is_still_found() {
+        let ds = sparkles::Dataset::memory();
+        let jobs = ds.jobs();
+        let mut defined = jobs.settings().unwrap().settings;
+        defined.enabled = true;
+        defined
+            .definitions
+            .insert(DEFINITION.into(), Definition::source_mirror());
+        jobs.configure(&defined).unwrap();
+        let queue = |key: &str| {
+            let submission = Submission::new(DEFINITION, serde_json::json!({}), key);
+            jobs.submit(&submission, &submitter()).unwrap().run
+        };
+        let (older, newer) = (queue("older"), queue("newer"));
+        let mut seen = Vec::new();
+        unfinished(&jobs, 1, |run| {
+            if seen.is_empty() {
+                // the background worker takes the older run between two pages
+                let claimed = jobs
+                    .claim_run_with_fence(
+                        older,
+                        DEFINITION,
+                        &worker(),
+                        KIND_SOURCE_MIRROR,
+                        |_, _| Ok(Some(())),
+                    )
+                    .unwrap();
+                assert_eq!(claimed.map(|c| c.run), Some(older));
+            }
+            seen.push((run.id, run.state));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(newer, RunState::Queued), (older, RunState::Leased)]);
+    }
 }

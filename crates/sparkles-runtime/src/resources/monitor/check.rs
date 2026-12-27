@@ -4,6 +4,7 @@ use super::super::load::{self, Failed, Seen};
 use super::super::{Distribution, MAX_FILE_BYTES, Pin, message, valid_version};
 use super::*;
 use crate::resources::task::Progress;
+use crate::watches::follow::owner_principal;
 use std::result::Result;
 
 /// The most files that one check reads.
@@ -90,10 +91,18 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     let Ok(before) = monitor.read(&r) else {
         return;
     };
+    if before.schedule.is_none() {
+        // what is due belongs to a removed resource with this id
+        let stale = monitor.change(id, |old| old.filter(|s| s.since == r.created.at));
+        if let Err(e) = stale {
+            tracing::warn!(target: "sparkles::resources", error = %message(&e), "cannot drop the upstream state of a removed resource");
+        }
+        return;
+    }
     let creator = before.schedule.as_ref().and_then(|s| s.creator.as_ref());
-    let principal = creator.and_then(|o| crate::watches::follow::owner_principal(st, o));
+    let principal = creator.and_then(|o| owner_principal(st, o));
     let view = principal.as_ref().map(|p| st.resources.grants.view(p));
-    let (Some(p), Some(view)) = (principal, view.filter(|v| v.writes(id))) else {
+    let (Some(creator), Some(view)) = (creator, view.filter(|v| v.writes(id))) else {
         let same = |s: &Source| s.schedule == before.schedule;
         let skipped = monitor.finish(st, &r, same, |s| {
             let now = Utc::now();
@@ -112,7 +121,7 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     };
     let opts = stoppable(st, &WriteOptions::default());
     let progress = Progress::default();
-    match run(st, &view, &r, &before, Some(&p), &opts, &progress) {
+    match run(st, &view, &r, &before, Some(creator), &opts, &progress) {
         Ok(report) => {
             tracing::info!(target: "sparkles::resources", resource = id, result = ?report.checked.result, "checked a source");
         }
@@ -130,7 +139,7 @@ fn run(
     view: &View,
     r: &Resource,
     before: &Source,
-    promoter: Option<&Principal>,
+    promoter: Option<&Owner>,
     opts: &WriteOptions,
     progress: &Progress,
 ) -> ApiResult<Report> {
@@ -208,32 +217,29 @@ fn run(
     })
 }
 
-/// Add a proposal to the catalog with the grants that `p` has now, or say why it waits for
-/// a person. `None` means that the resource changed.
+/// Add a proposal to the catalog with the roles and grants that `creator` has now, or say why
+/// it waits for a person. `None` means that the resource changed.
 fn promote(
     st: &AppState,
     r: &Resource,
     proposal: &Proposal,
-    p: &Principal,
+    creator: &Owner,
 ) -> Result<Option<()>, String> {
     let insecure = proposal
         .hops
         .values()
         .flatten()
         .any(|hop| hop.starts_with("http://"));
-    if insecure
-        && !st
-            .source_store
-            .source_insecure_promotion
-            .iter()
-            .any(|x| *x == r.id)
-    {
+    if insecure && !st.source_store.source_insecure_promotion.contains(&r.id) {
         return Err("the file was reached without HTTPS".into());
     }
+    let Some(p) = owner_principal(st, creator) else {
+        return Err("the creator of the schedule may not change the resource".into());
+    };
     let by = p.id();
     let added = st
         .resources
-        .acting(st.resources.grants.view(p))
+        .acting(st.resources.grants.view(&p))
         .add_version_to(r, proposal.version.clone(), &by)
         .map_err(|e| message(&e))?;
     if added.is_none() {
@@ -414,7 +420,7 @@ fn upstream(
                 }
                 let new = load::fetch_new(st, &d.url, limited, &validators, left, opts, progress)?;
                 *today += new.byte_size;
-                monitor.charge(r, spent).map_err(api)?;
+                monitor.charge(st, r, spent).map_err(api)?;
                 Known {
                     validators,
                     sha256: new.sha256,
