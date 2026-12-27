@@ -71,7 +71,9 @@ class CiProfiles(unittest.TestCase):
             result = subprocess.run(["bash", str(script), "--jobs", "2", *args],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=20)
             lines = calls.read_text().splitlines()
-            tasks = [line.split()[-1] for line in lines if "--skip-deps" in line]
+            receipts = {"fmt:rust:check": "fmt:check", "clippy": "lint", "licenses:ui:check": "licenses:check"}
+            tasks = [receipts.get(line.split()[-1], line.split()[-1]) for line in lines
+                     if line.startswith("run --output interleave")]
             return result, tasks, lines
 
     def test_default_preserves_full_suite_without_exhaustive_feature_builds(self):
@@ -101,6 +103,15 @@ class CiProfiles(unittest.TestCase):
                 self.assertEqual(tasks.count("lint:features"), 1)
                 self.assertEqual(tasks.count("test:features"), 1)
                 self.assertNotIn("py:test", tasks)
+
+    def test_check_graphs_run_their_leaves_without_expanding_fast(self):
+        result, _, lines = self.run_profile("--fast")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for task in ("api:check", "lint:shell", "lint:doc-paths"):
+            line, = [line for line in lines if line.endswith(" " + task)]
+            self.assertNotIn("--skip-deps", line)
+        for task in ("fmt:rust:check", "clippy"):
+            self.assertTrue(any(line.endswith("--skip-deps " + task) for line in lines))
 
     def test_default_fast_preserves_its_exact_suite(self):
         result, tasks, _ = self.run_profile("--fast")

@@ -130,7 +130,7 @@ where background collection can remove build outputs such as
 `scripts/ci.sh` closes that gap by holding `mbx sparkles-task` across preparation and all
 checks until the script exits, including on batch-gate hosts. Tasks that consume a build
 also build inside their own lease: `jvm:test`, `jvm:build` and `jvm:sample` run
-`scripts/jvm-native.sh` first; `node:test` and `ui:e2e` build the server; benchmark and
+`scripts/jvm-native.sh` first. `node:test:client` and `ui:e2e` build the server. Benchmark and
 screenshot tasks rebuild the release binary. Binding lint and test tasks that pass
 `--target-dir target` also run under `mbx sparkles-task` so a fresh target is placed
 beforehand instead of failing on a dangling `target` symlink. While a lease is held,
@@ -276,11 +276,17 @@ it writes each task's output to `.artifacts/ci/logs/<task>.log`. While it runs,
 their times. Every task runs to the end, and the final summary repeats the last lines of
 each failed task's log. `--fail-fast` stops after the first failure, `--jobs N` runs more
 tasks at once, and naming tasks runs only those, as in `mise run ci lint test`. Only
-one run at a time can use a checkout. `test`, `test:features`, `test:quickstart` and `node:test:client` take turns
-whatever the `--jobs` value, because each links `target/debug/sparkles` with other
-features. The binary of `test` has the formatter's fault injection, which its
-refused-output tests need, and a concurrent `node:test:client` would replace it with a build
-without it.
+one run at a time can use a checkout. `test`, `test:features`, `test:quickstart` and
+`node:test:client` take turns whatever the `--jobs` value, because each links
+`target/debug/sparkles` with different features. The `test` binary includes the
+formatter's fault injection for its refused-output tests. A concurrent
+`node:test:client` would replace it with a build without that feature.
+
+The Rust-only checks are `fmt:rust:check` and `clippy`. The public `fmt:check` and
+`lint` tasks also run the frontend checks. Fast CI keeps the Rust checks and runs
+`lint:shell`, `lint:doc-paths` and `api:check` with their independent checks in
+parallel when job slots are available. The individual tasks include `doc:paths`,
+`doc:links`, `doc:style`, `api:fixtures`, `api:compat` and `api:parity`.
 
 The checks run on every invocation. Boxington, Gradle and pnpm still reuse their own
 cached work. The input lists in `mise.toml` include build profiles and test settings,
@@ -355,7 +361,8 @@ in parallel. `.config/nextest.toml` starts the slowest tests first.
 
 ### Checks of a change
 
-`scripts/ci.sh --fast --changed <base>` narrows the `lint` and `test` tasks to the
+`mise run ci --changed <base>` and `scripts/ci.sh --fast --changed <base>` narrow the
+`lint` and `test` tasks to the
 workspace packages that the change since the merge base of `<base>` and `HEAD` can
 affect. `scripts/changed-crates.py` maps each changed, uncommitted or untracked file to
 the packages that read it. A file in a package's directory belongs to that package, and a
@@ -1140,14 +1147,22 @@ separate lines.
 
 ## Batch gate
 
-`scripts/premerge.sh` runs on the merged batch before the gate starts and takes a few
-minutes. It checks that the TypeScript and Rust clients match `docs/openapi.json`, that
+`mise run premerge` and `scripts/premerge.sh` run the same ten checks before the batch
+gate. Two checks run at a time by default. The command
+`mise run premerge --jobs 3 client-ts client-rust doc-paths` runs three checks together.
+Each check writes a log under `.artifacts/premerge/`. A failed prerequisite stops its own check while the
+independent checks continue. The managed target stays leased until the graph exits.
+
+Premerge checks that the TypeScript and Rust clients match `docs/openapi.json`, that
 the Cargo.lock files of the Python, Node.js and JVM binding workspaces resolve as they are,
 that every planned Python binding in `crates/sparkles/bindings.toml` is on the parity
 test's deferred list and no deferred key is stale, and that the third-party licence files
-match the Cargo locks. It also runs the doc-path check and the script tests, which include
-the CI task-profile test. Each failure names its fix, and `--fix` regenerates the clients,
-lock files and licence files and lists the files to commit.
+match the Cargo locks. It evaluates Nix pins when Nix is installed and runs the
+documentation and script tests. The Rust notice check needs no UI build. The separate
+`licenses:ui:check` compares the built bundle with its checked-in notice. Each failure
+names its fix. Even for a subset, `--fix` regenerates the clients, lock files and
+licence files in order before any check starts and lists the files to commit. If a
+generator fails, premerge reports the failed repair and stops before the checks.
 
 The batch gate before a push runs `scripts/ci.sh --jobs 1`, `test:w3c`, `test:shacl`,
 `test:shex` and the plain and encrypted spill matrices on the build hosts rather than the
@@ -1372,7 +1387,7 @@ and the commit to the checks it calls for, and writes the choice and its reasons
 | Documentation, scripts other than the CI scripts, `.github/`, deployment and Nix files | The cheap checks: `fmt:check`, `lint:shell`, `lint:doc-paths`, `api:check`, `test:bench-scripts` and `client:types:check`. These run in every gate. |
 | A workspace crate, `testsuite/`, `ui/`, `docs/openapi.json` and the other files that `scripts/changed-crates.py` maps to packages | `lint` and `test` for the packages that read the files and every package that depends on them, through `scripts/ci.sh --changed`. `test:quickstart` runs when the server is among them, `fmt:wasm` when the browser formatter is, and `licenses:check` with any of them. |
 | `ui/` | The UI checks. |
-| A binding's crate or its own directory and scripts | That binding's checks. `crates/sparkles-py` and `scripts/py-test.sh` run `py:lint` and `py:test`, `crates/sparkles-ffi` and `jvm/` the JVM checks, and `crates/sparkles-node` and `js/` the Node checks. |
+| A binding's crate or its own directory and scripts | The gate runs that binding's checks. Node client and engine edits select their own suites, and shared JavaScript inputs select all three. |
 | The public surface: `crates/sparkles`, the OpenAPI description and the baselines that `api:check` compares | Every binding's checks. |
 | A binding workflow in `.github/workflows` or a release script that only it runs, such as `scripts/py-wheel-test.sh` or `scripts/ci-node-musl.sh` | That binding's checks. The workflows' crate paths keep the rows above, so an engine change does not run every binding. |
 | SPARQL parsing, algebra and evaluation in `crates/sparkles-core/src/sparql`, the RDF parsers, the XSD functions, GeoSPARQL, the SHACL, SHACLC and ShEx crates and the suites' own files | `test:w3c`, `test:shacl` and `test:shex`. Unit-test files inside `src` do not count. |

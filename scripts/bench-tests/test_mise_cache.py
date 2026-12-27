@@ -43,6 +43,22 @@ class CacheKeys(unittest.TestCase):
             path.write_text("#!/bin/sh\necho fixture\n")
             path.chmod(0o755)
 
+    def test_node_graph_builds_only_the_required_products(self):
+        (self.root / "mise.toml").write_text(CONFIG)
+        for folder in ("js", "ui"):
+            (self.root / folder).mkdir()
+        for suite, server, addon in [
+            (":common", 0, 0), (":client", 1, 0), (":engine", 0, 1), ("", 1, 1),
+        ]:
+            with self.subTest(suite=suite):
+                run = subprocess.run(["mise", "run", "--skip-tools", "--dry-run", "node:test" + suite],
+                                     cwd=self.root, env=self.env, text=True, capture_output=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                commands = run.stdout + run.stderr
+                self.assertEqual(commands.count("pnpm --dir js/common build"), 1)
+                self.assertEqual(commands.count("sparkles-server"), server)
+                self.assertEqual(commands.count("scripts/node-native.sh"), addon)
+
     def key(self, name):
         result = subprocess.run(
             ["mise", "run", "--skip-tools", "--skip-deps", "--dry-run", "--task-cache-explain-json", name],
@@ -60,7 +76,7 @@ class CacheKeys(unittest.TestCase):
         for task, variable in [
             ("jvm:test", "JVM_PROFILE"), ("node:test:engine", "NODE_PROFILE"),
             ("py:test", "PY_PROFILE"), ("py:test", "SPARKLES_PY_OLDEST"),
-            ("py:test", "SPARKLES_TEST_NETWORK"), ("lint", "CARGO_PROFILE_DEV_LTO"),
+            ("py:test", "SPARKLES_TEST_NETWORK"), ("clippy", "CARGO_PROFILE_DEV_LTO"),
             ("test", "SPARKLES_TEST_NETWORK"),
         ]:
             with self.subTest(task=task, variable=variable):
@@ -77,7 +93,7 @@ class CacheKeys(unittest.TestCase):
             ("website:check", "docs/guides/example.md"), ("ui:test", "testsuite/read-receipt/v1.json"),
             ("jvm:test", "scripts/jvm-native.sh"), ("jvm:test", "testsuite/jena-clients/Example.java"),
             ("node:test:engine", "scripts/node-native.sh"), ("node:test:client", "docs/openapi.json"),
-            ("py:test", "testsuite/consolidation/results.json"), ("lint", "clippy.toml"),
+            ("py:test", "testsuite/consolidation/results.json"), ("clippy", "clippy.toml"),
         ]:
             with self.subTest(task=task, source=source):
                 path = self.root / source

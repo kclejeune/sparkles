@@ -17,27 +17,50 @@
 #                 refresh moves a crate that a Nix file pins, such as wasm-bindgen in
 #                 nix/fmt-wasm.nix
 #   doc-paths     cited source paths and documentation entry-page links (lint:doc-paths)
-#   licenses      the third-party licence files match the Cargo locks (licenses:check)
+#   licenses      the third-party licence files match the Cargo locks (licenses:rust:check)
 #   bench-scripts the script unit tests, which include the CI task-profile test, and the
 #                 crash harness's tests (test:bench-scripts)
 #
 # Before the checks, a `target` link that Boxington's collection left dangling is repaired
 # by placing a fresh managed target with `mbx sparkles-task`.
 #
-# Usage: scripts/premerge.sh [--fix] [check...]
+# Usage: scripts/premerge.sh [--fix] [--jobs N] [check...]
 #   --fix   regenerate what can be regenerated (client:gen, client:types, py:lock, node:lock,
 #           jvm:lock and licenses) before checking, and list the files that changed, to commit
+#   --jobs N   run up to N independent checks together (default 2)
 #   check   run only these checks
 set -euo pipefail
 
 main() {
   cd "$(dirname "$0")/.."
   all=(client-ts client-rust lock-py lock-node lock-ffi nix-pins py-parity doc-paths licenses bench-scripts)
+  out=.artifacts/premerge
+  if [ "${1:-}" = --record ]; then
+    # Only the leased supervisor creates the run directory. A missing receipt,
+    # including a task that mise never started, must fail the whole run.
+    local name=$2 task=$3
+    [[ " ${all[*]} " == *" $name "* && -d $out/state ]] || return 2
+    if mise run "$task" > "$out/$name.log" 2>&1; then
+      echo "$SECONDS" > "$out/state/$name"
+      printf 'PASS %-14s %4ds\n' "$name" "$SECONDS"
+    else
+      printf 'FAIL %-14s %4ds  log: %s\n' "$name" "$SECONDS" "$out/$name.log"
+      return 1
+    fi
+    return 0
+  fi
+
+  jobs=2
   fix=
   checks=()
   while [ $# -gt 0 ]; do
     case $1 in
       --fix) fix=1 ;;
+      --jobs)
+        jobs=${2:?--jobs needs a positive integer}
+        [[ $jobs =~ ^[1-9][0-9]*$ ]] || return 2
+        shift
+        ;;
       -h | --help)
         sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
         exit 0
@@ -50,7 +73,16 @@ main() {
     esac
     shift
   done
-  [ ${#checks[@]} -gt 0 ] || checks=("${all[@]}")
+  graph=()
+  if [ ${#checks[@]} -eq 0 ]; then
+    checks=("${all[@]}")
+    graph=(_premerge:checks)
+  else
+    for c in "${checks[@]}"; do
+      [ ${#graph[@]} -eq 0 ] || graph+=(:::)
+      graph+=("_premerge:$c")
+    done
+  fi
   for c in "${checks[@]}"; do
     [[ " ${all[*]} " == *" $c "* ]] || {
       echo "premerge.sh: unknown check $c (one of: ${all[*]})" >&2
@@ -58,17 +90,27 @@ main() {
     }
   done
 
-  out=.artifacts/premerge
+  mkdir -p .artifacts
+  exec 9> .artifacts/premerge.lock
+  # The parent holds fd 9 across repairs and checks. macOS has no flock command.
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2> /dev/null || {
+    echo "another premerge is active in this checkout" >&2
+    return 1
+  }
   rm -rf "$out"
-  mkdir -p "$out"
+  mkdir -p "$out/state"
   start=$SECONDS
   repair_target || return 1
 
   if [ -n "$fix" ]; then
+    local fix_failed=0
     before=$(git status --porcelain)
     for t in node:client:gen client:types py:lock node:lock jvm:lock licenses; do
       echo "fix: mise run $t"
-      mise run "$t" > "$out/fix-${t//:/_}.log" 2>&1 || echo "fix: $t failed, see $out/fix-${t//:/_}.log"
+      if ! mise run "$t" > "$out/fix-${t//:/_}.log" 2>&1; then
+        echo "fix: $t failed, see $out/fix-${t//:/_}.log"
+        fix_failed=1
+      fi
     done
     after=$(git status --porcelain)
     if [ "$before" != "$after" ]; then
@@ -78,19 +120,24 @@ main() {
     else
       echo "fix: nothing changed"
     fi
+    [ "$fix_failed" -eq 0 ] || return 1
   fi
 
+  local status=0
+  PATH="$PWD/scripts:$PATH" mbx sparkles-task -- mise run --output interleave --continue-on-error \
+    --jobs "$jobs" "${graph[@]}" || status=$?
   failed=()
   for c in "${checks[@]}"; do
-    t0=$SECONDS
-    if "check_${c//-/_}" > "$out/$c.log" 2>&1; then
-      printf 'PASS %-14s %4ds\n' "$c" "$((SECONDS - t0))"
-    else
-      printf 'FAIL %-14s %4ds  log: %s\n' "$c" "$((SECONDS - t0))" "$out/$c.log"
+    if [ ! -s "$out/state/$c" ]; then
       failed+=("$c")
+      [ -f "$out/$c.log" ] || echo "check did not run" > "$out/$c.log"
     fi
   done
   if [ ${#failed[@]} -eq 0 ]; then
+    if [ "$status" -ne 0 ]; then
+      echo "premerge graph failed with status $status" >&2
+      return 1
+    fi
     echo "premerge passed in $((SECONDS - start))s"
     return 0
   fi
@@ -130,37 +177,5 @@ hint() {
     bench-scripts) echo "fix the failing script test that the log names (scripts/bench-tests)" ;;
   esac
 }
-
-# Evaluating a package checks the pins its Nix file asserts against Cargo.lock without
-# building anything. A host without Nix skips the check.
-check_nix_pins() {
-  if ! command -v nix > /dev/null; then
-    echo "nix not found, skipping"
-    return 0
-  fi
-  local sys
-  sys=$(nix eval --raw --impure --expr builtins.currentSystem) || return 1
-  nix eval --raw ".#packages.$sys.sparkles-fmt-wasm.drvPath"
-}
-
-check_client_ts() { mise run node:client:check; }
-check_client_rust() { mise run client:types:check; }
-
-# The lock of a binding workspace, resolved offline first and online when a crate it names
-# is not downloaded yet.
-binding_lock() {
-  local m=crates/$1/Cargo.toml
-  if mbx metadata --locked --offline --format-version 1 --manifest-path "$m" > /dev/null; then return 0; fi
-  echo "retrying online"
-  mbx metadata --locked --format-version 1 --manifest-path "$m" > /dev/null
-}
-check_lock_py() { binding_lock sparkles-py; }
-check_lock_node() { binding_lock sparkles-node; }
-check_lock_ffi() { binding_lock sparkles-ffi; }
-
-check_py_parity() { python3 scripts/check-python-parity.py; }
-check_doc_paths() { mise run lint:doc-paths; }
-check_licenses() { python3 scripts/third-party-licenses.py --check; }
-check_bench_scripts() { mise run test:bench-scripts; }
 
 main "$@"

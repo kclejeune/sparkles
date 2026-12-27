@@ -11,7 +11,7 @@
 #
 # GATE_BASE, when set, names the commit the batch is compared with. The run then chooses
 # its checks with the commit's scripts/gate/select-checks.py and writes the choice to
-# selection.txt, and the task cache of mise skips a check whose inputs already passed.
+# selection.txt.
 # GATE_FULL=1 runs every check with --force, as the nightly gate does. A commit without
 # the selection script, or a run without a base, runs every check without --force.
 #

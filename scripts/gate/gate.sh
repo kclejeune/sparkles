@@ -28,8 +28,7 @@
 #
 # The gate host chooses the checks from the files that changed between the merge base and
 # the commit, with the commit's scripts/gate/select-checks.py, and records them in
-# selection.txt. The task cache of mise then skips a chosen check whose inputs already
-# passed on that host. Build configuration, the CI scripts and files that no rule covers
+# selection.txt. Build configuration, the CI scripts and files that no rule covers
 # run everything. --full and the nightly gate (scripts/gate/nightly.sh) run every check.
 #
 # scripts/ci.sh runs on the primary host. When the batch changes code that the

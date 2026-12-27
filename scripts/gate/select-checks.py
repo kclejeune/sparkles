@@ -450,6 +450,10 @@ def select(files, packages, read=None):
                 why.setdefault(name, f"{f} changed")
         chosen |= g
         for name, wf in sorted(workflow_groups(f).items()):
+            # A binding's own scripts have precise local rules. The workflow
+            # also covers shared packaging scripts, which need the full group.
+            if name == "node" and g & {"node-client", "node-engine"}:
+                continue
             if name not in chosen:
                 why.setdefault(name, f"{f} changed, which {wf} tests")
             chosen.add(name)

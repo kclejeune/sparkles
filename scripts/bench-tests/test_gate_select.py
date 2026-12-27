@@ -187,6 +187,7 @@ class Selection(unittest.TestCase):
         for path, selected, excluded in [
             ("js/client/src/index.ts", "client", "engine"),
             ("js/engine/src/index.ts", "engine", "client"),
+            ("scripts/node-native.sh", "engine", "client"),
         ]:
             ci = self.ci([path])
             self.assertIn("node:test:" + selected, ci)

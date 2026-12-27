@@ -216,6 +216,16 @@ jvm = [
 # The documents that tests and the doc-path check read. docs/plans is left out.
 docs = ["README.md", "docs/*.md", "docs/*.json", "docs/specs/**", "docs/internals/**"]
 
+[vars]
+# Both shell checks read the Git index and exclude immutable benchmark captures.
+shell_files = "git ls-files -z -- '*.sh' scripts/cargo-sparkles-task ':(glob,exclude)docs/benchmarks/*/runs/**'"
+binding_lock_check = """
+set -- metadata --locked --format-version 1 --manifest-path "$1"
+if mbx "$@" --offline >/dev/null; then exit 0; fi
+echo "retrying online"
+mbx "$@" >/dev/null
+"""
+
 # ---------------------------------------------------------------------- build caches ----
 
 [tasks."cache:adopt"]
@@ -301,8 +311,22 @@ run = "pnpm --dir ui test"
 description = "Chromium for the UI end-to-end tests: the flake's (`nix develop`) or a Playwright download"
 depends = ["ui:install"]
 dir = "ui"
+shell = "bash -c"
 run = '''
-../scripts/check-chromium.sh
+set -euo pipefail
+browser=$(pnpm exec node -p 'require("@playwright/test").chromium.executablePath()')
+if [[ ! -f $browser || ! -x $browser ]]; then
+  if [[ -e /etc/NIXOS ]]; then
+    echo "No executable Chromium at $browser. Unset stale PLAYWRIGHT_BROWSERS_PATH and run 'nix develop -c mise run ui:e2e'." >&2
+    exit 1
+  fi
+  pnpm exec playwright install chromium
+fi
+[[ -f $browser && -x $browser ]] || {
+  echo "Playwright did not install an executable Chromium at $browser" >&2
+  exit 1
+}
+echo "Chromium: $browser"
 '''
 
 [tasks."ui:e2e"]
@@ -423,10 +447,13 @@ run = [
 ]
 
 [tasks."fmt:check"]
-sources = ["@group:rust"]
+description = "Check Rust, UI and JavaScript formatting"
+depends = ["fmt:rust:check", "ui:fmt:check", "node:fmt:check"]
+
+[tasks."fmt:rust:check"]
+description = "Check Rust formatting in the main workspace and the three bindings"
+sources = ["@group:rust", "rustfmt.toml", ".rustfmt.toml"]
 outputs = []
-description = "Check formatting (CI)"
-depends = ["ui:fmt:check", "node:fmt:check"]
 run = [
   "mbx fmt --all --check",
   "mbx fmt --manifest-path crates/sparkles-py/Cargo.toml --check",
@@ -480,11 +507,14 @@ run = [
 ]
 
 [tasks.lint]
+description = "Check Clippy warnings and UI types"
+depends = ["clippy", "ui:check"]
+
+[tasks.clippy]
+description = "Check workspace Clippy warnings, optionally narrowed by changed packages"
 sources = ["@group:rust", "@group:ui", "scripts/changed-crates.py"]
 outputs = []
-description = "Clippy (warnings are errors) + svelte-check"
-# ui:build first: the server embeds ui/build, which a concurrent UI build rewrites
-depends = ["ui:check", "ui:build"]
+depends = ["ui:build"]
 # SPARKLES_CHANGED_PACKAGES, which `scripts/ci.sh --changed BASE` sets, narrows it to the
 # packages a lane's change can affect (scripts/changed-crates.py).
 run = '''
@@ -511,51 +541,56 @@ depends = ["ui:build"]
 run = "scripts/test-features.sh"
 
 [tasks."lint:shell"]
-# Read the Git index each time so newly tracked scripts cannot reuse an older pass.
-cache = { enabled = false }
-description = "Check formatting and ShellCheck for tracked shell scripts outside immutable benchmark run captures"
-run = "bash scripts/check-shell.sh"
+description = "Check formatting and ShellCheck for tracked shell scripts"
+depends = ["fmt:shell:check", "lint:shellcheck"]
+
+[tasks."fmt:shell:check"]
+description = "Check tracked shell formatting"
+sources = ["**/*.sh", "scripts/cargo-sparkles-task", ".editorconfig"]
+outputs = []
+shell = "bash -o pipefail -c"
+run = "{{vars.shell_files}} | xargs -0 shfmt --diff --indent 2 --case-indent --space-redirects"
+
+[tasks."lint:shellcheck"]
+description = "Run ShellCheck on tracked scripts"
+sources = ["**/*.sh", "scripts/cargo-sparkles-task", ".shellcheckrc"]
+outputs = []
+shell = "bash -o pipefail -c"
+run = "{{vars.shell_files}} | xargs -0 shellcheck"
 
 [tasks."lint:doc-paths"]
-# The link check resolves anchors in the guides, and the style check reads the section
-# landing pages, so the subdirectories of docs/ count too. docs/plans is left out.
-sources = [
-  "@group:rust",
-  "@group:docs",
-  "docs/ai/**/*.md",
-  "docs/benchmarks/*.md",
-  "docs/benchmarks/*/*.md",
-  "docs/compare/**/*.md",
-  "docs/contributing/**/*.md",
-  "docs/deploy/**/*.md",
-  "docs/examples/**/*.md",
-  "docs/get-started/**/*.md",
-  "docs/guides/**/*.md",
-  "docs/integrations/**/*.md",
-  "docs/learn/**/*.md",
-  "docs/operations/**/*.md",
-  "docs/querying/**/*.md",
-  "docs/reasoning/**/*.md",
-  "docs/reference/**/*.md",
-  "docs/search/**/*.md",
-  "docs/server/**/*.md",
-  "docs/storage/**/*.md",
-  "docs/use-cases/**/*.md",
-  "docs/visualization/**/*.md",
-  "CONTRIBUTING.md",
-  "scripts/check-doc-paths.py",
-  "scripts/check-doc-links.py",
-  "scripts/check-doc-style.py",
-]
+description = "Check cited source paths, documentation links and page style"
+depends = ["doc:paths", "doc:links", "doc:style"]
+
+[tasks."doc:paths"]
+description = "Check cited paths in documentation and Rust sources"
+sources = ["scripts/check-doc-paths.py", "README.md", "AGENTS.md", "CLAUDE.md", "docs/**/*.md", "crates/**/README.md", "crates/**/*.rs"]
 outputs = []
-description = "Check cited source paths, public documentation links and the style of the pages that meet the style guide"
-run = [
-  "python3 scripts/check-doc-paths.py --code",
-  "python3 scripts/check-doc-links.py",
-  "python3 scripts/check-doc-style.py",
-]
+run = "python3 scripts/check-doc-paths.py --code"
+
+[tasks."doc:links"]
+description = "Check documentation entry links and anchors"
+sources = ["scripts/check-doc-links.py", "README.md", "docs/**/*.md"]
+outputs = []
+run = "python3 scripts/check-doc-links.py"
+
+[tasks."doc:style"]
+description = "Check the pages covered by the style guide"
+sources = ["scripts/check-doc-style.py", "docs/**/*.md"]
+outputs = []
+run = "python3 scripts/check-doc-style.py"
+
+[tasks."doc:style:changed"]
+description = "Check documentation style since a base revision"
+usage = 'arg "[base]" default="origin/main"'
+run = 'python3 scripts/check-doc-style.py --changed "$usage_base"'
+
+[tasks."bench:docs:check"]
+description = "Check generated benchmark reports against their selected records"
+run = "python3 scripts/bench-docs.py --check"
 
 [tasks."test:quickstart"]
+depends = ["ui:build"]
 description = "Exercise subprocess harnesses and build the server for the README quick start"
 run = [
   "python3 scripts/test-sparkles-test-server.py",
@@ -764,9 +799,98 @@ run = "python3 scripts/advisories.py"
 description = "Apache Jena's own HTTP clients (RDFConnectionRemote, RDFConnectionFuseki, GSP, DSP, QueryExecHTTP, UpdateExecHTTP) and Fuseki admin calls against a debug server on a temporary directory; Jena and a JDK come from nixpkgs unless JENA_HOME and JAVA are set (not part of ci; also the flake's jena-clients check)"
 run = "mbx sparkles-task -- scripts/test-jena-clients.sh"
 
+[tasks.premerge]
+description = "Run the batch's independent premerge checks with per-check logs and repair hints"
+usage = '''
+flag "--fix" help="Run all generators in order before checking"
+flag "--jobs <n>" default="2" help="Maximum concurrent checks"
+arg "[check]..." var=#true help="Subset of premerge checks"
+'''
+run = 'python3 scripts/mise-args.py usage_check "" scripts/premerge.sh --jobs "$usage_jobs" ${usage_fix:+--fix}'
+
+# The outer graph may collect failures. Each logged check runs its own prerequisites
+# fail-fast, so a failed install never releases a consumer on stale files.
+[tasks."_premerge:checks"]
+hide = true
+depends = [
+  "_premerge:client-ts", "_premerge:client-rust", "_premerge:lock-py", "_premerge:lock-node",
+  "_premerge:lock-ffi", "_premerge:nix-pins", "_premerge:py-parity", "_premerge:doc-paths",
+  "_premerge:licenses", "_premerge:bench-scripts",
+]
+
+[tasks."_premerge:client-ts"]
+hide = true
+run = "scripts/premerge.sh --record client-ts node:client:check"
+
+[tasks."_premerge:client-rust"]
+hide = true
+run = "scripts/premerge.sh --record client-rust client:types:check"
+
+[tasks."_premerge:lock-py"]
+hide = true
+run = "scripts/premerge.sh --record lock-py lock:py:check"
+
+[tasks."_premerge:lock-node"]
+hide = true
+run = "scripts/premerge.sh --record lock-node lock:node:check"
+
+[tasks."_premerge:lock-ffi"]
+hide = true
+run = "scripts/premerge.sh --record lock-ffi lock:ffi:check"
+
+[tasks."_premerge:nix-pins"]
+hide = true
+run = "scripts/premerge.sh --record nix-pins nix:pins"
+
+[tasks."_premerge:py-parity"]
+hide = true
+run = "scripts/premerge.sh --record py-parity api:parity"
+
+[tasks."_premerge:doc-paths"]
+hide = true
+run = "scripts/premerge.sh --record doc-paths lint:doc-paths"
+
+[tasks."_premerge:licenses"]
+hide = true
+run = "scripts/premerge.sh --record licenses licenses:rust:check"
+
+[tasks."_premerge:bench-scripts"]
+hide = true
+run = "scripts/premerge.sh --record bench-scripts test:bench-scripts"
+
+[tasks."nix:pins"]
+description = "Evaluate Nix dependency pins without building, when Nix is installed"
+sources = ["flake.nix", "flake.lock", "nix/**", "Cargo.lock"]
+outputs = []
+run = '''
+set -e
+if ! command -v nix >/dev/null; then echo "nix not found, skipping"; exit 0; fi
+sys=$(nix eval --raw --impure --expr builtins.currentSystem)
+nix eval --raw ".#packages.$sys.sparkles-fmt-wasm.drvPath"
+'''
+
+[tasks."lock:py:check"]
+description = "Verify the sparkles-py Cargo lockfile, offline first"
+sources = ["@group:binding-deps", "crates/sparkles-py/Cargo.*"]
+outputs = []
+run = "set -- crates/sparkles-py/Cargo.toml\n{{vars.binding_lock_check}}"
+
+[tasks."lock:node:check"]
+description = "Verify the sparkles-node Cargo lockfile, offline first"
+sources = ["@group:binding-deps", "crates/sparkles-node/Cargo.*"]
+outputs = []
+run = "set -- crates/sparkles-node/Cargo.toml\n{{vars.binding_lock_check}}"
+
+[tasks."lock:ffi:check"]
+description = "Verify the sparkles-ffi Cargo lockfile, offline first"
+sources = ["@group:binding-deps", "crates/sparkles-ffi/Cargo.*"]
+outputs = []
+run = "set -- crates/sparkles-ffi/Cargo.toml\n{{vars.binding_lock_check}}"
+
 [tasks.ci]
 description = "The default CI gate: formatting, lints, cited paths in the docs, the formatter's browser build, Rust, UI, Python, JVM and Node binding tests, third-party license notices up to date. Logs go to .artifacts/ci/logs, and .artifacts/ci/summary.txt shows each task's state while it runs"
 usage = '''
+flag "--changed <base>" help="Narrow Clippy and Rust tests to packages affected since this base"
 flag "--exhaustive-features" help="also run optional-feature Clippy and stripped-server tests"
 flag "--fail-fast" help="stop the remaining tasks after the first failure"
 flag "--force" help="run every check even when the task cache has a pass for it"
@@ -774,7 +898,7 @@ flag "--jobs <n>" help="tasks run at once" default="2"
 arg "[task]..." help="run only these CI tasks" var=#true
 '''
 # scripts/ci.sh holds the managed target's lease for the whole run itself.
-run = 'python3 scripts/mise-args.py usage_task "" scripts/ci.sh --jobs "$usage_jobs" ${usage_exhaustive_features:+--exhaustive-features} ${usage_fail_fast:+--fail-fast} ${usage_force:+--force}'
+run = 'python3 scripts/mise-args.py usage_task "" scripts/ci.sh --jobs "$usage_jobs" ${usage_changed:+--changed "$usage_changed"} ${usage_exhaustive_features:+--exhaustive-features} ${usage_fail_fast:+--fail-fast} ${usage_force:+--force}'
 
 [tasks."ci:fast"]
 description = "The quick CI subset for iterating: formatting, cited doc paths, Clippy on the workspace and the Rust tests"
@@ -904,17 +1028,17 @@ run = "mbx sparkles-task -- scripts/node-native.sh"
 [tasks."node:build:common"]
 description = "Build the shared RDF/JS contracts"
 depends = ["node:install"]
-run = "pnpm --dir js/common build"
+run = "pnpm --dir js/common build && test -s js/common/dist/index.js"
 
 [tasks."node:build:client"]
 description = "Build the remote TypeScript client"
 depends = ["node:build:common"]
-run = "pnpm --dir js/client build"
+run = "pnpm --dir js/client build && test -s js/client/dist/index.js && test -s js/client/dist/openapi.d.ts"
 
 [tasks."node:build:engine"]
 description = "Build the TypeScript engine wrapper"
 depends = ["node:build:common"]
-run = "pnpm --dir js/engine build"
+run = "pnpm --dir js/engine build && test -s js/engine/dist/index.js"
 
 [tasks."node:build"]
 description = "Build the shared RDF/JS contracts, remote client and native engine packages"
@@ -1069,14 +1193,27 @@ run = [
 ]
 
 [tasks."licenses:check"]
-sources = ["@group:rust", "@group:ui", "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES-UI.md", "scripts/third-party-licenses.py"]
-outputs = []
-description = "Check that THIRD_PARTY_LICENSES.md matches Cargo.lock and THIRD_PARTY_LICENSES-UI.md the UI bundle (the UI build fails on a non-permissive license)"
-depends = ["ui:build"]
-run = [
-  "python3 scripts/third-party-licenses.py --check",
-  "cmp -s ui/build/licenses.txt THIRD_PARTY_LICENSES-UI.md || { echo 'THIRD_PARTY_LICENSES-UI.md is out of date: run `mise run licenses`' >&2; exit 1; }",
+description = "Check native and UI third-party notices"
+depends = ["licenses:rust:check", "licenses:ui:check"]
+
+[tasks."licenses:rust:check"]
+description = "Check the Rust and binding notices against the Cargo locks"
+sources = [
+  "Cargo.*", "crates/*/Cargo.*", "vendor/**", "scripts/third-party-licenses.py", "THIRD_PARTY_LICENSES.md",
+  "crates/sparkles-py/THIRD_PARTY_LICENSES.md", "jvm/sparkles-jena/THIRD_PARTY_LICENSES.md", "js/engine/THIRD_PARTY_LICENSES.md",
 ]
+outputs = []
+run = "python3 scripts/third-party-licenses.py --check"
+
+[tasks."licenses:ui:check"]
+description = "Compare the UI bundle's notice to the checked-in copy"
+depends = ["ui:build"]
+sources = ["ui/build/licenses.txt", "THIRD_PARTY_LICENSES-UI.md"]
+outputs = []
+run = '''
+test -s ui/build/licenses.txt || { echo "UI build produced no license notice" >&2; exit 1; }
+cmp -s ui/build/licenses.txt THIRD_PARTY_LICENSES-UI.md || { echo 'THIRD_PARTY_LICENSES-UI.md is out of date: run `mise run licenses`' >&2; exit 1; }
+'''
 
 [tasks.serve]
 description = "Run the server (UI at http://localhost:3030/ui/); extra args go to `sparkles serve`"
@@ -1088,9 +1225,25 @@ description = "API docs for the library crates"
 run = "mbx doc --workspace --no-deps --exclude sparkles-server"
 
 [tasks."api:check"]
-description = "Check HTTP, CLI baselines, Rust facade exports and binding parity without compiling Rust"
+description = "Check API fixtures, compatibility and binding parity"
+depends = ["api:fixtures", "api:compat", "api:parity"]
+
+[tasks."api:fixtures"]
+description = "Exercise API compatibility fixtures"
+sources = ["scripts/api-compat.py", "scripts/api-compat-tests/**", "scripts/binding_sources.py"]
+outputs = []
+run = "python3 -m unittest discover -s scripts/api-compat-tests"
+
+[tasks."api:parity"]
+description = "Check Python binding exemptions against the parity test"
+sources = ["scripts/check-python-parity.py", "crates/sparkles/bindings.toml", "crates/sparkles-py/tests/test_parity.py"]
+outputs = []
+run = "python3 scripts/check-python-parity.py"
+
+[tasks."api:compat"]
+description = "Check HTTP, CLI and Rust facade compatibility against Git history"
 sources = [
-  "scripts/api-compat.py", "scripts/api-compat-tests/**", "scripts/check-python-parity.py",
+  "scripts/api-compat.py", "crates/sparkles/Cargo.toml", "crates/sparkles-client/Cargo.toml",
   "scripts/binding_sources.py", "js/engine/src/**/*.ts", "jvm/sparkles-jena/src/main/kotlin/**/*.kt",
   "crates/sparkles/src/lib.rs", "crates/sparkles-client/src/lib.rs",
   "crates/sparkles/bindings.toml", "crates/sparkles/tests/integration/parity.rs",
@@ -1099,11 +1252,7 @@ sources = [
   "CHANGELOG.md", "Cargo.toml", "crates/sparkles-server/Cargo.toml",
 ]
 outputs = []
-run = [
-  "python3 -m unittest discover -s scripts/api-compat-tests",
-  "python3 scripts/api-compat.py --check-manifest",
-  "python3 scripts/check-python-parity.py",
-]
+run = "python3 scripts/api-compat.py --check-manifest"
 
 [tasks.openapi]
 description = "Rewrite docs/openapi.json, the checked-in copy of the OpenAPI description (a test fails while it is out of date)"

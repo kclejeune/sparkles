@@ -2,7 +2,7 @@
 # Run the CI tasks of mise.toml with one log per task, a line for each task as it
 # finishes, and a summary at the end (`mise run ci`, `mise run ci:fast`).
 #
-# The UI and TypeScript builds run first. The checks then run with `mise run --skip-deps`, cheap ones first, so a
+# The UI and TypeScript builds run first. The checks then run cheap ones first, so a
 # formatting or lint failure shows up within minutes rather than after the test suites.
 # Every task runs to the end unless --fail-fast is given, and the summary lists every
 # failure with the tail of its log.
@@ -21,7 +21,7 @@
 #                passes it when its selection narrows the packages
 #                (scripts/gate/select-checks.py).
 #   --exhaustive-features
-#                also run optional-feature Clippy and the six stripped-server test sets
+#                also run optional-feature Clippy and the seven stripped-server test sets
 #   --fail-fast  stop the remaining tasks after the first failure
 #   --force      run every check even when the task cache has a pass for it
 #   --jobs N     tasks run at once (default 2). Cargo tasks share one build lock, so more
@@ -85,9 +85,8 @@ main() {
     shift
   done
   [ ${#tasks[@]} -gt 0 ] || tasks=("${full[@]}")
-  # The packages go to the lint and test tasks alone, whose cache keys include the
-  # variable. Every other task runs without it, so it keeps the cache key of a full run and
-  # no test of the scripts sees it.
+  # Keep the package selection private to Clippy and Rust tests. In particular,
+  # subprocess fixtures must see the same environment as a full run.
   changed_packages=
   if [ -n "$changed_base" ]; then
     changed=$(python3 scripts/changed-crates.py "$changed_base") || exit 1
@@ -193,7 +192,17 @@ main() {
       python3 scripts/ci-retain-junit.py before >> "$out/junit-retention.log" 2>&1 || true
     fi
     set +e
-    "${narrow[@]}" mise run --output interleave "$@" "$t" > "$log" 2>&1
+    # Keep public receipt names. Run only the Rust part of the mixed aggregates
+    # here, since full CI schedules UI and JS separately and fast CI omits them.
+    # Pure check graphs need their dependencies. Never repeat the UI build.
+    local command=(--skip-deps "$t")
+    case "$t" in
+      fmt:check) command=(--skip-deps fmt:rust:check) ;;
+      lint) command=(--skip-deps clippy) ;;
+      lint:shell | lint:doc-paths | api:check) command=("$t") ;;
+      licenses:check) command=(--skip-deps licenses:rust:check ::: licenses:ui:check) ;;
+    esac
+    "${narrow[@]}" mise run --output interleave --jobs "$jobs" "$@" "${command[@]}" > "$log" 2>&1
     rc=$?
     set -e
     if [ "$t" = test ]; then
@@ -328,7 +337,7 @@ main() {
     t=${queue[$next]}
     unset "queue[$next]"
     queue=("${queue[@]}")
-    run_task "$t" --skip-deps "${force[@]}" &
+    run_task "$t" "${force[@]}" &
     pids[$!]="$t"
     write_summary
   done

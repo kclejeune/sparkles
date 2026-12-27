@@ -1,10 +1,4 @@
-"""Check that the binding tasks' cache sources in mise.toml cover what the bindings compile.
-
-py:lint, py:test, jvm:lint, jvm:rust-test, jvm:test and node:lint list the binding-deps
-input group instead of every Rust file, so their cached passes survive changes to crates
-the bindings do not build. That is only sound while binding-deps names every root crate
-that a binding depends on, so this test follows the path dependencies in cargo metadata.
-"""
+"""Check the binding input groups in mise.toml against the path dependencies in Cargo metadata."""
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import json
 import os
@@ -19,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BINDINGS = {"sparkles-py": "py", "sparkles-ffi": "ffi", "sparkles-node": "node-addon"}
 NARROW = {
     "py:lint": "py", "py:test": "py", "jvm:lint": "ffi", "jvm:rust-test": "ffi", "jvm:test": "ffi",
-    "node:lint": "node-addon",
+    "node:lint": "node-addon", "node:test:engine": "node-addon",
 }
 # Directories besides src that a library reads at compile time (include_str! and the like).
 COMPILED_DIRS = ["resources", "rules", "vocab", "diagnostics"]

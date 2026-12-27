@@ -242,6 +242,8 @@ class BoxingtonContracts(unittest.TestCase):
         frontend = bin_dir / "mise"
         frontend.write_text(
             "#!/bin/sh\n"
+            '[ "$*" != "run --output interleave --continue-on-error --jobs 2 _premerge:bench-scripts" ] || '
+            'exec scripts/premerge.sh --record bench-scripts test:bench-scripts\n'
             f'[ "$*" = "run test:bench-scripts" ] && exec bash "{step}"\n'
             "exit 8\n"
         )
