@@ -198,6 +198,29 @@ pub(crate) struct Tombstone {
     pub merges: Arc<[MergeRec]>,
 }
 
+impl Tombstone {
+    // Apply the same checks to records from the resident cache, a cold
+    // member log and a previously published branch table.
+    fn validate_merges(&self) -> Result<()> {
+        let mut prev = self.from.seq;
+        for m in self.merges.iter() {
+            if m.seq <= prev || m.source.branch_id == self.id {
+                return Err(Error::Corrupt(format!(
+                    "{BRANCHES_FILE}: invalid deleted merge history for {}",
+                    self.id
+                )));
+            }
+            prev = m.seq;
+        }
+        Ok(())
+    }
+
+    fn archive(&mut self, records: Vec<MergeRec>) -> Result<()> {
+        self.merges = records.into();
+        self.validate_merges()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MainEntry {
@@ -496,16 +519,10 @@ fn read_table(root: &Path) -> Result<Option<TableFile>> {
             t.format
         )));
     }
-    if (t.format == 9) != t.deleted.iter().any(|d| !d.merges.is_empty())
-        || t.deleted.iter().any(|d| {
-            let mut prev = d.from.seq;
-            d.merges.iter().any(|m| {
-                let invalid = m.seq <= prev || m.source.branch_id == d.id;
-                prev = m.seq;
-                invalid
-            })
-        })
-    {
+    for tombstone in &t.deleted {
+        tombstone.validate_merges()?;
+    }
+    if (t.format == 9) != t.deleted.iter().any(|d| !d.merges.is_empty()) {
         return Err(Error::Corrupt(format!(
             "{BRANCHES_FILE}: invalid deleted merge history"
         )));
@@ -663,9 +680,8 @@ impl MergeLog {
         recs
     }
 
-    /// A cold branch can be deleted without opening its store. Never repair
-    /// its log here. Only records at or below a surviving merge's source
-    /// commit are traversed, so an uncommitted tail cannot add a parent.
+    /// A merge record reaches disk before its WAL commit. Apply the same
+    /// head cutoff as open, without repairing or opening a cold writer.
     fn archived(root: &Path, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
         let dir = root.join(BRANCHES_DIR);
         let member = dir.join(id.to_string());
@@ -674,8 +690,14 @@ impl MergeLog {
                 return Ok(Vec::new());
             }
         }
-        let bytes = super::read_real_file_opt(&member.join(MERGES_FILE), MERGES_FILE)?;
-        Ok(bytes.map_or_else(Vec::new, |b| Self::prefix(&b, u64::MAX)))
+        let Some(bytes) = super::read_real_file_opt(&member.join(MERGES_FILE), MERGES_FILE)? else {
+            return Ok(Vec::new());
+        };
+        if bytes.len() < MERGE_REC {
+            return Ok(Vec::new());
+        }
+        let head = readonly::committed_head(&member, id)?;
+        Ok(Self::prefix(&bytes, head))
     }
 
     /// Append a record durably (before the merge commit is written).
@@ -1190,14 +1212,25 @@ impl BranchSet {
             None => TableFile::new(dataset_id),
         };
         let mut table = table;
-        // retired branches nothing needs any more (a crash after the deletion that
-        // freed them): their directories go below, as unlisted ones
-        let deleted = table.deleted.len();
-        if !table.prune_retired().is_empty() {
-            for tombstone in &mut table.deleted[deleted..] {
-                tombstone.merges = MergeLog::archived(root, tombstone.id)?.into();
+        // Finish pruning retired branches whose last dependent disappeared
+        // before a crash. The directory sweep below removes unlisted members.
+        if !table.retired.is_empty() {
+            // Stage pruning so a damaged member log leaves the original
+            // table, directories and holds available for recovery.
+            let mut next = table.clone();
+            if !next.prune_retired().is_empty() {
+                let archived = next.deleted[table.deleted.len()..]
+                    .iter_mut()
+                    .try_for_each(|d| d.archive(MergeLog::archived(root, d.id)?));
+                match archived {
+                    Ok(()) => {
+                        write_table(root, &next)?;
+                        table = next;
+                    }
+                    Err(error) => tracing::warn!(target: "sparkles::store::branching",
+                        %error, "keeping retired branches whose merge history could not be archived"),
+                }
             }
-            write_table(root, &table)?;
         }
         let mut broken = HashSet::new();
         let dir = root.join(BRANCHES_DIR);
@@ -5224,12 +5257,11 @@ impl Store {
         // before releasing any directories. This includes pruned ancestors.
         for tombstone in &mut next.deleted[t.deleted.len()..] {
             let cached = set.merges.read().get(&tombstone.id).cloned();
-            tombstone.merges = match cached {
+            tombstone.archive(match cached {
                 Some(recs) => recs,
                 None if set.memory => Vec::new(),
                 None => MergeLog::archived(&root, tombstone.id)?,
-            }
-            .into();
+            })?;
         }
         set.save(&next)?;
         *t = next;

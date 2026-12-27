@@ -505,6 +505,20 @@ pub(in crate::store) fn authenticate_retained_generation(
     Ok(proven.head.seq)
 }
 
+/// Prove the committed prefix of a cold member before archiving its merges.
+/// The caller holds the branch table and excludes publication or is recovering
+/// the family at startup.
+pub(super) fn committed_head(root: &Path, id: uuid::Uuid) -> Result<u64> {
+    let options = crate::history::HistoryOptions::default();
+    let mut budget = ColdBudget::new(crate::history::ReadLimit {
+        options: &options,
+        memory: None,
+        held: 0,
+    })?;
+    let current = current_controlled(root, id, &mut budget)?;
+    head_controlled(root, id, &current.value, &mut budget)
+}
+
 fn head_controlled(
     root: &Path,
     id: uuid::Uuid,

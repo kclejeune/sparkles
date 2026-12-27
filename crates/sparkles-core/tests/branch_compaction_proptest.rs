@@ -76,6 +76,173 @@ fn deleting_an_intermediate_merge_preserves_transitive_ancestry() {
     }
 }
 
+#[test]
+fn cold_deletion_archives_only_committed_merge_records() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ds");
+    let store = Store::open(&root, Default::default()).unwrap();
+    let id = store
+        .create_branch("a", &BranchOptions::default())
+        .unwrap()
+        .id;
+    update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> <urn:v> }",
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.merge(MAIN, "a", &Default::default()).unwrap(),
+        MergeOutcome::Merged(_)
+    ));
+    update(
+        &store,
+        "INSERT DATA { <urn:t> <urn:p> <urn:v> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let branch = store.branch("a").unwrap();
+    let committed = branch.head_commit().seq;
+    let log = branch.root().unwrap().join("merges.bin");
+    let len = std::fs::metadata(&log).unwrap().len();
+    branch.set_failpoint(
+        "merge-recorded",
+        Some(Arc::new(|_| panic!("crash before WAL commit"))),
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| store.merge(
+            MAIN,
+            "a",
+            &Default::default()
+        )))
+        .is_err()
+    );
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 2 * len);
+    drop(branch);
+    drop(store);
+
+    let store = Store::open(&root, Default::default()).unwrap();
+    assert!(
+        store
+            .try_resident_branch(id, &Default::default())
+            .unwrap()
+            .is_none()
+    );
+    store.delete_branch("a", true).unwrap();
+    drop(store);
+    let table = sparkles_core::store::read_branch_table(&root)
+        .unwrap()
+        .unwrap();
+    let merges = table["deleted"][0]["merges"].as_array().unwrap();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(merges[0]["seq"], committed);
+    Store::open(&root, Default::default()).unwrap();
+}
+
+// Copy a valid merge record to a different member. It names that member
+// as its own parent, or predates its first possible commit.
+fn misplaced_log(root: &std::path::Path, self_parent: bool) {
+    let store = Store::open(root, Default::default()).unwrap();
+    let donor = store
+        .create_branch("donor", &BranchOptions::default())
+        .unwrap();
+    if self_parent {
+        store.create_branch("a", &BranchOptions::default()).unwrap();
+    }
+    let source = if self_parent { "a" } else { MAIN };
+    update(
+        &store.branch(source).unwrap(),
+        "INSERT DATA { <urn:s> <urn:p> <urn:v> }",
+        &Default::default(),
+    )
+    .unwrap();
+    if !self_parent {
+        store.create_branch("a", &BranchOptions::default()).unwrap();
+    }
+    assert!(matches!(
+        store.merge(source, "donor", &Default::default()).unwrap(),
+        MergeOutcome::Merged(_)
+    ));
+    let id = store.branch_id_of("a").unwrap();
+    drop(store);
+    let log = |id: Uuid| {
+        root.join("branches")
+            .join(id.to_string())
+            .join("merges.bin")
+    };
+    std::fs::copy(log(donor.id), log(id)).unwrap();
+}
+
+#[test]
+fn invalid_member_log_cannot_poison_the_branch_table_on_delete() {
+    for self_parent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ds");
+        misplaced_log(&root, self_parent);
+        let store = Store::open(&root, Default::default()).unwrap();
+        if self_parent {
+            // Exercise archival from the resident merge cache as well as disk.
+            drop(store.branch("a").unwrap());
+        }
+        let file = root.join("branches.json");
+        let before = std::fs::read(&file).unwrap();
+        assert!(matches!(
+            store.delete_branch("a", true),
+            Err(sparkles_core::error::Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(file).unwrap(), before);
+        drop(store);
+        Store::open(&root, Default::default())
+            .unwrap()
+            .branch_id_of("a")
+            .unwrap();
+    }
+}
+
+#[test]
+fn startup_keeps_an_unreferenced_retired_branch_with_invalid_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ds");
+    misplaced_log(&root, true);
+    // Simulate startup after the last dependent disappeared.
+    let path = root.join("branches.json");
+    let mut table = sparkles_core::store::read_branch_table(&root)
+        .unwrap()
+        .unwrap();
+    let retired = table["branches"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(retired["name"], "a");
+    let member = root.join("branches").join(retired["id"].as_str().unwrap());
+    table["retired"] = serde_json::json!([retired]);
+    table["format"] = 2.into();
+    std::fs::write(path, serde_json::to_vec_pretty(&table).unwrap()).unwrap();
+    for _ in 0..2 {
+        let store = Store::open(&root, Default::default()).unwrap();
+        assert!(member.join("merges.bin").is_file());
+        assert!(store.branch_id_of("a").is_err());
+        let table = sparkles_core::store::read_branch_table(&root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table["retired"][0]["name"], "a");
+    }
+}
+
+#[test]
+fn deleted_common_merge_base_is_gone_before_and_after_reopen() {
+    use Action::{Delete, Fork, Merge, Reopen};
+    run(&[
+        Fork(0), // b starts from main
+        Action::Write(1, Write::Add, Quad { cell: 1, value: 1 }),
+        Merge(1, 1, false), // a into main
+        Merge(1, 0, false), // a into b
+        Delete(0),          // a was the common second parent
+        Merge(0, 0, false),
+        Reopen,
+        Merge(1, 0, false),
+    ]);
+}
+
 // Two graphs share subjects and a predicate. A cell can hold several objects.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Quad {
@@ -361,14 +528,36 @@ impl Model {
             .copied()
             .collect::<BTreeSet<_>>();
         let base = &self.commits[*common.last().unwrap()];
-        if base.at.branch_id != self.ids[MAIN] && !self.directories().contains(&base.at.branch_id) {
-            // A deleted merge source can leave an unreadable second parent.
-            self.diff(store, source, target);
-            return;
-        }
         let mut opts = MergeOptions::default();
         if !common.is_subset(&base.ancestors) {
             opts.base = Some(base.at);
+        }
+        if base.at.branch_id != self.ids[MAIN] && !self.directories().contains(&base.at.branch_id) {
+            // A removed second parent remains an ancestor, even though its
+            // data is no longer available to compute the three-way merge.
+            let maximal: BTreeSet<_> = common
+                .iter()
+                .filter(|&&i| {
+                    !common
+                        .iter()
+                        .any(|&j| i != j && self.commits[j].ancestors.contains(&i))
+                })
+                .map(|&i| self.commits[i].at)
+                .collect();
+            assert_eq!(
+                store
+                    .merge_base(source, target)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                maximal
+            );
+            assert_eq!(
+                store.merge(source, target, &opts).unwrap_err().code(),
+                "merge-base-gone"
+            );
+            self.check(store);
+            return;
         }
         let (next, conflicts) = three_way(&base.data, &src.data, &dst.data);
         let up_to_date = base.at == src.at;

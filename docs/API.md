@@ -7991,10 +7991,11 @@ roles. Editors open change requests, which propose the edits of a source branch.
 Reviewers comment and ask for changes. Approvers approve, reject and merge. Once a
 branch is governed, it takes merges only through change requests that enough approvers
 approved at the source's current head. The server records this requirement in
-`branches.json`, which a build with governed branches stamps format 6, so every merge
-surface refuses other merges with `403 change-request-required` and older builds refuse
-the dataset. A replay into a governed branch answers `409 cannot-replay`, and removing the
-branch's protection answers `409 change-requests-required`.
+`branches.json`. Governed branches require at least format 6, so builds that predate
+format 6 refuse to open the dataset. Every merge surface refuses other merges with
+`403 change-request-required`. A replay into a governed branch answers
+`409 cannot-replay`, and removing the branch's protection answers
+`409 change-requests-required`.
 
 `PUT /$/vocabularies/{ds}/{id}` governs a branch or changes a vocabulary. Its body names
 the `branch`, an optional `title`, the `graphs` as IRIs, the `editors`, `reviewers` and
