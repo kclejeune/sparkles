@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Check the non-root image, its health probe and installed query path."""
+"""Check the non-root image, its health probe and installed query path.
+
+The checks run no shell in the container, so they also cover the Nix images, which have none."""
 import argparse
 import importlib.util
 import json
@@ -52,19 +54,32 @@ def smoke(image, version, ocr=False):
             if state["Health"]["Status"] == "healthy":
                 break
             time.sleep(2)
-        docker("exec", name, "sh", "-ec", 'test "$(id -u)" = 10001 && test -s /etc/ssl/certs/ca-certificates.crt')
+        config = json.loads(docker("inspect", "--format={{json .Config}}", name))
+        env = dict(entry.split("=", 1) for entry in config["Env"])
+        require(config["User"] == "10001:10001", "image does not run as uid 10001")
+
+        def holds(path):
+            with tempfile.TemporaryDirectory() as work:
+                copy = Path(work) / "copy"
+                docker("cp", "-L", f"{name}:{path}", copy)
+                require(copy.stat().st_size > 0, f"{path} is empty")
+
+        holds(env.get("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"))
         require(docker("exec", name, "sparkles", "--version") == f"sparkles {version}", "wrong version")
         queries = installed.Queries()
         queries.base = "http://" + docker("port", name, "3030/tcp")
         queries.request("/$/ready")
         installed.exercise(queries, 0)
         if ocr:
-            docker("exec", name, "sh", "-ec", 'test -s "$PDFIUM_LIB_PATH" && test -s "$ORT_DYLIB_PATH"')
+            holds(env["PDFIUM_LIB_PATH"])
+            holds(env["ORT_DYLIB_PATH"])
             with tempfile.TemporaryDirectory() as work:
                 path = Path(work) / "page.pdf"
                 path.write_bytes(pdf())
                 docker("cp", path, f"{name}:/tmp/page.pdf")
-                docker("exec", name, "sh", "-ec", "echo '<urn:a> <urn:b> <urn:c> .' > /tmp/init.nt")
+                triples = Path(work) / "init.nt"
+                triples.write_text("<urn:a> <urn:b> <urn:c> .\n")
+                docker("cp", triples, f"{name}:/tmp/init.nt")
                 docker("exec", name, "sparkles", "load", "--create", "--loc", "/tmp/document", "/tmp/init.nt")
                 result = json.loads(docker("exec", name, "sparkles", "ingest", "--loc", "/tmp/document",
                                            "--no-extract", "--json", "docs", "/tmp/page.pdf"))
