@@ -248,17 +248,18 @@ impl Module {
         Ok(OpenSession {
             module: self,
             handle,
+            slot,
             token: TokenId::new(self, slot, info),
         })
     }
 }
 
-/// A slot can hold different cards over the life of a process. Match the
-/// token selected at discovery before sending a PIN to the slot again.
+/// A card can move between readers. Only a token with no identifying
+/// metadata needs the slot to distinguish it from other anonymous tokens.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TokenId {
     module: usize,
-    slot: Slot,
+    fallback_slot: Option<Slot>,
     manufacturer: [u8; 32],
     model: [u8; 16],
     serial: [u8; 16],
@@ -267,13 +268,29 @@ struct TokenId {
 
 impl TokenId {
     fn new(module: Module, slot: Slot, info: &TokenInfo) -> Self {
+        // Treat blank and NUL padding alike, as for the URI fields.
+        fn normalized<const N: usize>(mut bytes: [u8; N]) -> [u8; N] {
+            for b in bytes.iter_mut().rev() {
+                if !matches!(*b, b' ' | 0) {
+                    break;
+                }
+                *b = 0;
+            }
+            bytes
+        }
+        let manufacturer = normalized(info.manufacturer);
+        let model = normalized(info.model);
+        let serial = normalized(info.serial);
+        let label = normalized(info.label);
+        let anonymous =
+            manufacturer == [0; 32] && model == [0; 16] && serial == [0; 16] && label == [0; 32];
         Self {
             module: std::ptr::from_ref(module.0).addr(),
-            slot,
-            manufacturer: info.manufacturer,
-            model: info.model,
-            serial: info.serial,
-            label: info.label,
+            fallback_slot: anonymous.then_some(slot),
+            manufacturer,
+            model,
+            serial,
+            label,
         }
     }
 
@@ -293,6 +310,7 @@ impl TokenId {
 struct OpenSession {
     module: Module,
     handle: Session,
+    slot: Slot,
     token: TokenId,
 }
 
@@ -509,8 +527,8 @@ impl OpenSession {
                 "a previous PIN failure disabled logins to this token in this process",
             ));
         }
-        let info = self.module.token(self.token.slot)?;
-        if TokenId::new(self.module, self.token.slot, &info) != self.token
+        let info = self.module.token(self.slot)?;
+        if TokenId::new(self.module, self.slot, &info) != self.token
             || info.flags & CKF_TOKEN_INITIALIZED == 0
             || (info.flags & CKF_PROTECTED_AUTHENTICATION_PATH != 0) != pin.is_none()
         {
@@ -860,6 +878,7 @@ mod tests {
         OpenSession {
             module,
             handle,
+            slot: 0,
             token: TokenId::new(module, 0, &TokenInfo::default()),
         }
     }
@@ -1028,6 +1047,66 @@ mod tests {
         let e = other.sign(b"independent session").unwrap_err();
         assert!(e.to_string().contains("previous PIN failure"), "{e}");
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_rejected_pin_follows_the_card_to_another_reader() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn token(_: Slot, info: *mut TokenInfo) -> Rv {
+            // The card identifies itself but withholds the retry flags.
+            // SAFETY: C_GetTokenInfo receives one writable token info structure.
+            unsafe {
+                (*info).serial = *b"1234567890      ";
+                (*info).flags = CKF_TOKEN_INITIALIZED | CKF_LOGIN_REQUIRED;
+            }
+            CKR_OK
+        }
+        unsafe extern "C" fn login(_: Session, _: Ulong, _: *const u8, _: Ulong) -> Rv {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            CKR_PIN_INCORRECT
+        }
+        let list = functions();
+        list.get_token_info = Some(token);
+        list.login = Some(login);
+        let module = Module(list);
+        let attempt = |slot| {
+            let info = module.token(slot).unwrap();
+            let session = OpenSession {
+                module,
+                handle: slot,
+                slot,
+                token: TokenId::new(module, slot, &info),
+            };
+            session
+                .login(&info, Some(Zeroizing::new("123456".into())), None)
+                .unwrap_err()
+        };
+        let first = attempt(1);
+        assert!(first.to_string().contains("PIN is wrong"), "{first}");
+        let second = attempt(2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1, "{second}");
+        assert!(
+            second.to_string().contains("previous PIN failure"),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn only_anonymous_tokens_use_the_slot_for_pin_failures() {
+        let module = Module(functions());
+        let mut info = TokenInfo {
+            manufacturer: [b' '; 32],
+            model: [b' '; 16],
+            ..TokenInfo::default()
+        };
+        let id = |slot, info: &TokenInfo| TokenId::new(module, slot, info);
+        assert!(id(1, &info) != id(2, &info));
+        info.label[0] = b'A';
+        let first = id(1, &info);
+        info.label[1..].fill(b' ');
+        assert!(first == id(2, &info));
+        info.label[0] = b'B';
+        assert!(first != id(1, &info));
     }
 
     #[test]
