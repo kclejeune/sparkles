@@ -81,11 +81,17 @@ craneLib.mkCargoDerivation (
     # the script writes the module and its bindings to $out
     buildPhaseCargoCommand = ''bash scripts/build-fmt-wasm.sh "$out"'';
     installPhaseCommand = "";
-    # The module's panic messages name the vendored sources' store paths, which would
-    # pull every crate's sources into the closure of the UI and of the server package.
+    # The module's panic messages name the store paths of the vendored sources and of the
+    # standard library's, which would pull every crate's sources and the Rust toolchain into
+    # the closure of the UI, the server package and the container images.
     postInstall = ''
-      find "$out" -type f -exec remove-references-to -t ${commonArgs.cargoVendorDir} '{}' +
+      find "$out" -type f -exec remove-references-to \
+        -t ${commonArgs.cargoVendorDir} -t ${craneLib.rustc} '{}' +
     '';
+    disallowedReferences = [
+      commonArgs.cargoVendorDir
+      craneLib.rustc
+    ];
     doInstallCargoArtifacts = false;
 
     passthru = { inherit cargoArtifacts; };
