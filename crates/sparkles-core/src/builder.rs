@@ -762,6 +762,8 @@ impl BulkWorkers {
 }
 
 pub struct Builder {
+    /// Rows the sorts hold at once, when they are to stay below the plan's share.
+    run_quads: Option<usize>,
     full: Option<Full>,
     workers: BulkWorkers,
     dir: PathBuf,
@@ -986,6 +988,7 @@ impl Builder {
             .tempdir_in(dir)?;
         Ok(Builder {
             full: None,
+            run_quads: None,
             workers: BulkWorkers::new(memory.workers),
             dir: dir.to_path_buf(),
             tmp,
@@ -1017,6 +1020,27 @@ impl Builder {
             stored_ordinals: 0,
             _grant: None,
         })
+    }
+
+    /// Hold about `quads` rows in the sorts instead of the share of the memory plan, and
+    /// spill the rest. The sorts take more where smaller runs would need a second merge
+    /// pass, and never more than the plan allows. The index is the same either way.
+    pub(crate) fn with_run_quads(mut self, quads: usize) -> Self {
+        self.run_quads = Some(quads);
+        self
+    }
+
+    /// The most rows one sort holds.
+    fn sort_quads(&self) -> usize {
+        let plan = self.memory.sort_mem_quads;
+        let Some(quads) = self.run_quads else {
+            return plan;
+        };
+        let one_pass = self
+            .input_quads()
+            .div_ceil(self.memory.fan_in.saturating_sub(1).max(1) as u64);
+        plan.min(quads.max(usize::try_from(one_pass).unwrap_or(usize::MAX)))
+            .max(1)
     }
 
     /// The estimate already includes parse scratch. Extend it only when the
@@ -1711,7 +1735,7 @@ impl Builder {
         // Decide once across all batches, before the first chunk is remapped.
         let narrow = terms <= 1 << 28
             && batches.iter().all(|b| b.narrow)
-            && (self.full.is_none() || (!named && !batches.iter().any(|b| b.has_vocab_id)));
+            && (self.full.is_none() || !batches.iter().any(|b| b.has_vocab_id));
         let triple = !narrow
             && !named
             && terms <= 1 << 31
@@ -1722,8 +1746,7 @@ impl Builder {
         let mut resident = None;
         let mut built = if total_in
             <= self
-                .memory
-                .sort_mem_quads
+                .sort_quads()
                 .min(self.memory.share(768) / size_of::<Key>()) as u64
         {
             let built = if narrow {
@@ -2036,7 +2059,7 @@ impl Builder {
         hot: &[u64],
         plan: &Plan,
     ) -> Result<Vec<Vec<tempfile::TempPath>>> {
-        let budget = self.memory.sort_mem_quads.max(1) as u64;
+        let budget = self.sort_quads() as u64;
         let mut chunks: Vec<&[BatchInfo]> = Vec::new();
         let mut start = 0;
         let mut size = 0;
@@ -2384,7 +2407,13 @@ impl Builder {
                     };
                     if regroup {
                         let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
-                        let rows = (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>());
+                        let mut rows =
+                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>());
+                        if self.run_quads.is_some() {
+                            // Several of these buffers fill beside each other, and each
+                            // holds two copies while it grows.
+                            rows = rows.min(self.sort_quads() / 2);
+                        }
                         if self.named_graphs.load(Ordering::Relaxed) {
                             self.regroup::<3>(rows, first, perm, rx, put)?;
                         } else {
@@ -3966,6 +3995,58 @@ mod tests {
         assert_eq!(hot_spent, big);
     }
 
+    /// Smaller sorts write more runs and spill the regrouped rows, and the index has the
+    /// same files.
+    #[test]
+    fn bounded_runs_build_the_same_index() {
+        let build = |run_quads: Option<usize>| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = BuildOptions::new().with_threads(2);
+            opts.batch_quads = Some(100);
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let log = messages.clone();
+            let mut b = Builder::new(dir.path(), opts)
+                .unwrap()
+                .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
+            if let Some(n) = run_quads {
+                b = b.with_run_quads(n);
+            }
+            let mut data = String::new();
+            for i in 0..3_000 {
+                let (s, o) = (i % 700, i * 7 % 1_000);
+                data += &format!(
+                    "<urn:s{s}> <urn:p{}> <urn:o{o}> <urn:g{}> .\n",
+                    i % 3,
+                    i % 2
+                );
+            }
+            b.add_source(&Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            ))
+            .unwrap();
+            let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
+            let chunks = messages
+                .lock()
+                .iter()
+                .filter(|s| s.starts_with("sorting chunk"))
+                .count();
+            let d = meta.directory.unwrap();
+            d.verify(dir.path(), true, || Ok(())).unwrap();
+            let files: Vec<_> = d.files().into_iter().map(|(_, f)| f.clone()).collect();
+            (chunks, files)
+        };
+        let (chunks, whole) = build(None);
+        assert_eq!(chunks, 0, "the plan keeps the rows in memory");
+        for n in [500, 1] {
+            let (chunks, files) = build(Some(n));
+            assert!(chunks > 1, "{chunks} chunks at {n} rows");
+            assert_eq!(files, whole, "{n} rows");
+        }
+        assert_eq!(build(Some(1 << 20)), (0, whole));
+    }
+
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn parallel_default_graph_orders_match_serial_members_and_statistics() {
@@ -4061,7 +4142,8 @@ _:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
                     messages.iter().any(|s| s.starts_with("sorting chunk")),
                     spill
                 );
-                let virtual_gspo = prefer_virtual && !extra.contains("<urn:g>");
+                let virtual_gspo =
+                    prefer_virtual && !extra.contains("<urn:g>") && !extra.ends_with("_:b .");
                 assert_eq!(meta.format_version, 6);
                 assert_eq!(meta.virtual_gspo(), virtual_gspo);
                 let floor = if virtual_gspo {
@@ -4111,10 +4193,13 @@ _:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
                 assert_eq!(build("", spill, prefer_virtual, false, 16), wide);
             }
         }
-        // A late named graph widens all earlier chunks. A wide object
-        // can stay in a 16-byte triple across both sort paths.
+        // The graph column takes the grid labels of its ranks like the other columns, also
+        // when the same triple is in two graphs and when a blank node names a graph. A wide
+        // object in the default graph stays in a 16-byte triple. A final batch with both a
+        // named graph and a wide object widens every earlier chunk.
         for (extra, width) in [
-            ("<urn:z> <urn:p> <urn:a> <urn:g> .", 32),
+            ("<urn:z> <urn:p> <urn:a> <urn:g> .", 16),
+            ("<urn:z> <urn:p> <urn:a> _:b .", 16),
             (
                 r#"<urn:z> <urn:p> "268435456"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
                 16,
@@ -4123,10 +4208,14 @@ _:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
                 r#"<urn:z> <urn:p> "-1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
                 16,
             ),
+            (
+                r#"<urn:z> <urn:p> "268435456"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:g> ."#,
+                32,
+            ),
         ] {
             let wide = build(extra, false, true, true, 32);
             for spill in [false, true] {
-                assert_eq!(build(extra, spill, true, false, width), wide);
+                assert_eq!(build(extra, spill, true, false, width), wide, "{extra}");
             }
         }
     }

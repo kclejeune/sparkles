@@ -1081,7 +1081,7 @@ fn format6_default_graph_clone_preserves_grid_and_first_named_write() {
     assert_eq!(cloned.compact_with(&opts).unwrap().mode, "full");
     assert_eq!(
         *widths.lock(),
-        ["sorting with 16-byte keys", "sorting with 32-byte keys"]
+        ["sorting with 16-byte keys", "sorting with 16-byte keys"]
     );
     drop(cloned);
     let reopened = checked(&copy);

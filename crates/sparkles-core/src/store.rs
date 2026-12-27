@@ -12833,6 +12833,9 @@ impl Store {
                 Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             };
             builder = builder.with_volume(volume.building(&dir));
+            if !extra_runs.is_empty() {
+                builder = builder.with_run_quads(REPLACEMENT_RUN_QUADS);
+            }
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);
             }
@@ -13300,6 +13303,11 @@ fn write_snapshot(
     let _ = write_snapshot_with_runs(builder, snap, graphs, keep, extra, &[], None)?;
     Ok(())
 }
+
+/// Rows a sort holds while a graph is replaced from [`SortedQuadRuns`]. The caller spooled
+/// its rows to bound its memory, and the share of the plan for a bulk load would hold tens
+/// of millions of them at once. Eight million rows take 128 MiB of 16-byte sort keys.
+const REPLACEMENT_RUN_QUADS: usize = 8 << 20;
 
 /// Like [`write_snapshot`], also streaming replayable bounded [`SortedQuadRuns`] directly
 /// into `builder` without materializing a `Vec<[Id; 4]>`, returning the exact total count
