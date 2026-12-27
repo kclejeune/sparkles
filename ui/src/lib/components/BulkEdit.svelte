@@ -8,6 +8,8 @@
   // of the type an edit reads (lib/bulk-edit.ts).
   import { onDestroy, untrack } from 'svelte';
   import * as api from '$lib/api';
+  import { principalKey } from '$lib/auth';
+  import { auth } from '$lib/auth.svelte';
   import {
     BULK_ENTITY_LIMIT,
     BULK_LIMIT,
@@ -81,19 +83,33 @@
   type Mode = 'replace' | 'set' | 'remove' | 'move';
   let mode = $state<Mode>('replace');
 
+  /** The confirmed caller. What one caller read plans no edit of another. */
+  const reader = $derived(auth.caller);
+  /** Stops a calculation whose caller is no longer the confirmed one. */
+  function readsAs(by: string | null) {
+    if (by === null || auth.caller !== by)
+      throw new DOMException('The caller changed.', 'AbortError');
+  }
+
   // --- reads of the graph's own axioms at the shown commit --------------------------------
   const cache = new Map<string, Promise<AxiomItem[]>>();
   let cacheKey = '';
-  const ctl = new AbortController();
+  let ctl = new AbortController();
   onDestroy(() => {
     ctl.abort();
     invalidate();
   });
 
   /** Every axiom of `type` in the edited graph without its imports, or an error to show. */
-  function read(type: 'AnnotationAssertion' | 'SubClassOf'): Promise<AxiomItem[]> {
-    const key = JSON.stringify([target, graph, commit]);
+  async function read(
+    type: 'AnnotationAssertion' | 'SubClassOf',
+    by: string | null,
+  ): Promise<AxiomItem[]> {
+    readsAs(by);
+    const key = JSON.stringify([target, graph, commit, by]);
     if (key !== cacheKey) {
+      ctl.abort();
+      ctl = new AbortController();
       cache.clear();
       cacheKey = key;
     }
@@ -115,7 +131,11 @@
           );
         return r.axioms;
       });
-      p.catch(() => cache.delete(type));
+      const mine = p;
+      p.catch(() => {
+        // a read that failed late leaves the one that replaced it
+        if (cache.get(type) === mine) cache.delete(type);
+      });
       cache.set(type, p);
     }
     return p;
@@ -127,10 +147,12 @@
    */
   async function kindsOfAll(
     iris: readonly string[],
+    by: string | null,
     signal: AbortSignal,
   ): Promise<Map<string, EntityKind[]>> {
     const out = new Map<string, EntityKind[]>();
     for (let i = 0; i < iris.length; i += 200) {
+      readsAs(by);
       const rows = await api.select(target, typesQuery(iris.slice(i, i + 200), graphs), {
         at: commit != null ? `commit:${commit}` : undefined,
         nocache: true,
@@ -147,7 +169,12 @@
    * The kinds the ontology gives one IRI, its imports included, at the shown commit, as its
    * own lenient read decides them, or none when it does not know the IRI.
    */
-  async function kindsOf(iri: string, signal: AbortSignal): Promise<EntityKind[]> {
+  async function kindsOf(
+    iri: string,
+    by: string | null,
+    signal: AbortSignal,
+  ): Promise<EntityKind[]> {
+    readsAs(by);
     const r = await ontologyEntity(
       target,
       { graph, imports: true },
@@ -202,14 +229,15 @@
   let subtreeRun = 0;
   async function addSubtree() {
     const root = subtreeOf;
+    const by = reader;
     if (!root || root.term.type !== 'uri') return;
     const my = ++subtreeRun;
     listBusy = true;
     listError = null;
     try {
-      const below = descendants(namedParents(await read('SubClassOf')), [root.term.value]);
+      const below = descendants(namedParents(await read('SubClassOf', by)), [root.term.value]);
       // the commit, the graph, the root or the list changed while the subclasses were read
-      if (my !== subtreeRun) return;
+      if (my !== subtreeRun || auth.caller !== by) return;
       if (addEntities([root.term.value, ...below])) subtreeOf = null;
     } catch (e) {
       if (my === subtreeRun) listError = api.errorMessage(e);
@@ -262,6 +290,8 @@
   let plan = $state<{
     commit: number | null;
     mode: Mode;
+    /** Who read it. */
+    by: string | null;
     op: Op | null;
     label: string;
     rows: Row[];
@@ -284,11 +314,25 @@
     plan = null;
     error = null;
   }
-  // a new commit, graph or branch makes the plan and every read in flight stale
+  // the entities one caller listed may be ones that another cannot see
+  let listed = untrack(() => principalKey(auth.who));
+  $effect(() => {
+    const who = principalKey(auth.who);
+    if (who === listed) return;
+    listed = who;
+    entities = [];
+    pasteBad = [];
+    paste = '';
+    listError = null;
+    picked = subtreeOf = parent = null;
+  });
+  // a new commit, graph or branch makes the plan and every read in flight stale, and so does
+  // a new read of the caller
   $effect(() => {
     void target;
     void graph;
     void commit;
+    void reader;
     untrack(() => {
       invalidate();
       dropSubtreeRead();
@@ -326,13 +370,14 @@
     const c = (runCtl = new AbortController());
     const at = commit;
     const m = mode;
+    const by = reader;
     busy = true;
     error = null;
     plan = null;
     try {
-      const p = await build(m, c.signal);
-      if (my !== run || m !== mode || at !== commit) return;
-      plan = { ...p, commit: at, mode: m };
+      const p = await build(m, by, c.signal);
+      if (my !== run || m !== mode || at !== commit || auth.caller !== by) return;
+      plan = { ...p, commit: at, mode: m, by };
     } catch (e) {
       if (my === run) error = api.errorMessage(e);
     } finally {
@@ -340,7 +385,7 @@
     }
   }
 
-  type Built = Omit<NonNullable<typeof plan>, 'commit' | 'mode'>;
+  type Built = Omit<NonNullable<typeof plan>, 'commit' | 'mode' | 'by'>;
   const refuse = (refusal: string): Built => ({
     op: null,
     label: '',
@@ -371,7 +416,7 @@
    * The plan of operation `m`. Every input is read before the first await, so a field changed
    * while the graph is read cannot mix into the plan.
    */
-  async function build(m: Mode, signal: AbortSignal): Promise<Built> {
+  async function build(m: Mode, by: string | null, signal: AbortSignal): Promise<Built> {
     const ents = [...entities];
     if (m === 'replace') {
       const props: PropertyScope =
@@ -393,7 +438,7 @@
       if (typeof re === 'string') return refuse(re);
       const label = (n: number) =>
         `Replace "${spec.find}" with "${spec.replace}" in ${fmtCount(n, 'annotation')}`;
-      const r = findMatches(await read('AnnotationAssertion'), spec, re);
+      const r = findMatches(await read('AnnotationAssertion', by), spec, re);
       if (r.zeroWidth != null)
         return refuse(
           `The pattern matches empty text inside "${r.zeroWidth}", where the replacement would be inserted between characters. Make it match at least one character.`,
@@ -416,12 +461,12 @@
             valueIri ? 'Name the value as a prefixed name or an IRI.' : 'Type the value to set.',
           );
         const how = setMode;
-        const kinds = await kindsOf(p, signal);
+        const kinds = await kindsOf(p, by, signal);
         if (kinds.length && !kinds.includes('AnnotationProperty'))
           return refuse(
             `${name(p)} is ${kindWords(kinds)} in this ontology, not an annotation property, so its values cannot be set as annotations.`,
           );
-        const r = setAnnotation(ents, p, v, how, await read('AnnotationAssertion'));
+        const r = setAnnotation(ents, p, v, how, await read('AnnotationAssertion', by));
         const notes = r.unchanged
           ? [
               `${fmtCount(r.unchanged, 'entity', 'entities')} already ${r.unchanged === 1 ? 'holds' : 'hold'} the value.`,
@@ -445,7 +490,7 @@
         if (!text) return refuse('Type the value to remove.');
         filter = { kind: 'value', text, iri: valueIri };
       } else filter = { kind: 'any' };
-      const changes = removeAnnotation(ents, p, filter, await read('AnnotationAssertion'));
+      const changes = removeAnnotation(ents, p, filter, await read('AnnotationAssertion', by));
       return ofChanges(
         changes,
         `Remove ${shorten(p, prefixes) ?? p} from ${fmtCount(new Set(changes.map((c) => c.subject)).size, 'entity', 'entities')}`,
@@ -460,7 +505,7 @@
     if (to === undefined) return refuse('Pick the new parent class, or move to the top.');
     const keep = keepParents && !toTop;
     if (to !== null && to !== OWL_THING) {
-      const kinds = await kindsOf(to, signal);
+      const kinds = await kindsOf(to, by, signal);
       if (!kinds.includes('Class'))
         return refuse(
           kinds.length
@@ -469,7 +514,7 @@
         );
     }
     // a known entity that is not a class would become one through its SubClassOf
-    const known = await kindsOfAll(ents, signal);
+    const known = await kindsOfAll(ents, by, signal);
     const notClasses = ents.flatMap((i): [string, EntityKind[]][] => {
       const k = known.get(i);
       return k && !k.includes('Class') ? [[i, k]] : [];
@@ -483,7 +528,7 @@
             ', ',
           )}${notClasses.length > 5 ? ` and ${notClasses.length - 5} more are not classes` : ''}. Only classes, or IRIs the ontology does not know, can be moved.`,
       );
-    const mv = planMove(ents, to, await read('SubClassOf'), keep, name);
+    const mv = planMove(ents, to, await read('SubClassOf', by), keep, name);
     if (!mv.ok) return { ...refuse(mv.reason), count: ents.length };
     const op = mv.op.kind === 'axioms' ? mv.op : null;
     const rows: Row[] = mv.moved.map((c) => ({
@@ -511,7 +556,7 @@
   }
 
   const ROWS_SHOWN = 200;
-  const current = $derived(!!plan && plan.commit === commit);
+  const current = $derived(!!plan && plan.commit === commit && plan.by === reader);
 </script>
 
 <div class="bulk">
@@ -691,7 +736,7 @@
           </div>
         {/if}
         <div class="row">
-          <button class="btn" type="submit" disabled={busy || commit == null}>
+          <button class="btn" type="submit" disabled={busy || commit == null || reader === null}>
             {busy ? 'Reading…' : mode === 'replace' ? 'Find' : 'List the changes'}
           </button>
         </div>
@@ -743,8 +788,11 @@
           {:else if plan.op && !readonly}
             <button
               class="btn primary"
-              onclick={() => plan?.op && plan.mode === mode && onedit(plan.op, plan.label)}
-              >Preview the edit</button
+              onclick={() =>
+                plan?.op &&
+                plan.mode === mode &&
+                plan.by === auth.caller &&
+                onedit(plan.op, plan.label)}>Preview the edit</button
             >
           {/if}
         </section>
@@ -782,8 +830,10 @@
             bind:value={subtreeOf}
             search={searchClasses}
           />
-          <button class="btn sm" disabled={!subtreeOf || listBusy} onclick={addSubtree}
-            >{listBusy ? 'Reading…' : 'Add subtree'}</button
+          <button
+            class="btn sm"
+            disabled={!subtreeOf || listBusy || reader === null}
+            onclick={addSubtree}>{listBusy ? 'Reading…' : 'Add subtree'}</button
           >
         </div>
         <label class="f">
