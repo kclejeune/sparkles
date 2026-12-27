@@ -105,6 +105,8 @@ pub enum Allow {
     /// [`OutboundPolicy::allow_private`]); a name resolving to a non-public address
     /// also needs a [`Allow::Net`] entry covering that address, so a hijacked or
     /// misconfigured name never reaches the metadata service.
+    /// A canonical IP string here matches only an IP-literal URL and grants no
+    /// exemption from address checks. Parsing an IP as an `Allow` yields `Net`.
     Host(String),
     /// Subdomains of this name (`*.example.org`, not `example.org` itself); their
     /// addresses must still be public unless [`OutboundPolicy::allow_private`].
@@ -1037,7 +1039,18 @@ impl OutboundPolicy {
                 }
             }
             if !self.allow.is_empty() && !by_name {
-                return Err(not_allowed(h.as_deref().unwrap_or(&ip.to_string())));
+                let Some(host) = &h else {
+                    let literal = ip.to_string();
+                    if self
+                        .allow
+                        .iter()
+                        .any(|a| matches!(a, Allow::Host(n) if *n == literal))
+                    {
+                        continue;
+                    }
+                    return Err(not_allowed(&literal));
+                };
+                return Err(not_allowed(host));
             }
         }
         Ok(())
@@ -2787,6 +2800,26 @@ mod tests {
         assert!(refused(open.check_host("metadata.test")).contains("refused"));
         assert!(refused(open.check_host("ll6.test")).contains("refused"));
         assert!(refused(open.check_url("http://169.254.169.254/")).contains("metadata"));
+    }
+
+    #[test]
+    fn literal_hosts_do_not_grant_network_access() {
+        let mut policy = OutboundPolicy {
+            allow: ["127.0.0.1", "::1", "169.254.169.254", "93.184.216.34"]
+                .map(|ip| Allow::Host(ip.into()))
+                .into(),
+            ..Default::default()
+        };
+        assert!(policy.check_url("https://93.184.216.34/").is_ok());
+        for url in ["http://127.0.0.1/", "http://[::1]/"] {
+            assert!(refused(policy.check_url(url)).contains("loopback"));
+        }
+        policy.allow_private = true;
+        assert!(policy.check_url("http://127.0.0.1/").is_ok());
+        assert!(policy.check_url("http://[::1]/").is_ok());
+        refused(policy.check_url("http://127.0.0.2/"));
+        refused(policy.check_url("http://localhost/"));
+        refused(policy.check_url("http://169.254.169.254/"));
     }
 
     #[test]
