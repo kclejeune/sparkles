@@ -136,6 +136,7 @@ pub(crate) fn parse_delta_with<'a, C: BudgetControl>(
     };
     match version {
         0 => return Ok(out),
+        VERSION if buf.len() < HEADER => return Ok(out),
         VERSION => {}
         v => {
             return Err(Error::Unsupported(format!(
@@ -1731,6 +1732,17 @@ mod tests {
                 0,
                 "{bytes:?}"
             );
+        }
+        // a header cut inside its reserved bytes is written again with the first chunk
+        for len in HEADER - 4..HEADER {
+            let header = [&MAGIC[..], &VERSION.to_le_bytes(), &[0; 4]].concat();
+            std::fs::write(&path, &header[..len]).unwrap();
+            assert_eq!(parse_delta(&header[..len]).unwrap().end, 0);
+            let v = DeltaVocab::open(&path).unwrap();
+            v.insert(b"Lterm").unwrap();
+            v.sync().unwrap();
+            drop(v);
+            assert_eq!(DeltaVocab::open(&path).unwrap().len(), 1);
         }
         // a byte that is neither zero nor the next byte of the magic is a key length
         for bytes in [

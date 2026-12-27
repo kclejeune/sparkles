@@ -1361,6 +1361,9 @@
   than the file can hold is refused before memory is allocated for them.
 - **`sparkles check`.** A block offset or first key length near the 64-bit limit is
   reported as damage instead of stopping the check with a panic.
+- **Delta vocabulary.** A `delta.vocab` file cut inside the reserved bytes of its header
+  reads as empty, as any other torn header does, instead of stopping `sparkles check` with
+  a panic.
 
 ### Failed writes, API descriptions and RDF names
 
