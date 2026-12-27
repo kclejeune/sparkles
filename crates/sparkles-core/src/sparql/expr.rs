@@ -2200,6 +2200,12 @@ fn arith_values(op: &ArithOp, x: &Value, y: &Value) -> EvalResult<Val> {
                 .map(|r| Val::V(Value::DateTime(r)))
                 .ok_or(TypeError);
         }
+        (Value::DateTime(d), Value::YearMonth(e), NumOp::Sub) => {
+            return d
+                .checked_sub_year_month_duration(*e)
+                .map(|r| Val::V(Value::DateTime(r)))
+                .ok_or(TypeError);
+        }
         (Value::DateTime(d), Value::Duration(e), NumOp::Add) => {
             return d
                 .checked_add_duration(*e)

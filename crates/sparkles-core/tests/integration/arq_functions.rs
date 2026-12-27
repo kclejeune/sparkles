@@ -323,6 +323,14 @@ fn library_functions_match_arq() {
             "\"2020-01-30\"^^xsd:date",
         ),
         (
+            "\"2020-03-31T10:00:00Z\"^^xsd:dateTime - \"P1M\"^^xsd:yearMonthDuration",
+            "\"2020-02-29T10:00:00Z\"^^xsd:dateTime",
+        ),
+        (
+            "\"2020-01-31T10:00:00\"^^xsd:dateTime - \"-P1M\"^^xsd:yearMonthDuration",
+            "\"2020-02-29T10:00:00\"^^xsd:dateTime",
+        ),
+        (
             "\"10:00:00\"^^xsd:time + \"PT90M\"^^xsd:dayTimeDuration",
             "\"11:30:00\"^^xsd:time",
         ),
