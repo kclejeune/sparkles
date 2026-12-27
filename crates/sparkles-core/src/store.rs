@@ -13327,6 +13327,10 @@ fn write_snapshot_with_runs(
         }
         Ok(())
     };
+    // Rows and vocabulary decode checkpoints share one counted poll. The check of a
+    // persistent store asks the file system for its free space, and a key passes several
+    // checkpoints, so an uncounted check costs more than the copy itself.
+    let inputs = RunPoll::new(&poll);
     let mut push = |q: &[Id; 4]| -> Result<()> {
         // Retire every stale allocation first. A later slot may have held
         // a large key that no longer belongs to this row.
@@ -13347,7 +13351,7 @@ fn write_snapshot_with_runs(
                 Tag::Vocab => generation.vocab.get_owned_admitted(
                     generation.vocab.rank_or_end(*id).0,
                     admit,
-                    |_| poll(),
+                    |_| inputs.step(),
                 )?,
                 Tag::Delta => generation.dvocab.get_admitted(id.payload(), admit)?,
                 _ => continue,
@@ -13364,7 +13368,6 @@ fn write_snapshot_with_runs(
         };
         enc.push_slots([slot(0), slot(1), slot(2), slot(3)])
     };
-    let inputs = RunPoll::new(&poll);
     let mut each = |q: &[Id; 4]| -> Result<()> {
         #[cfg(test)]
         tests::SNAPSHOT_ROWS_READ.with(|n| n.set(n.get() + 1));

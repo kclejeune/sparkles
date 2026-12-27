@@ -1572,3 +1572,62 @@ fn graph_edit_buffer_and_streaming_replay_have_the_same_wal_semantics() {
         }
     }
 }
+
+/// The check of a persistent store asks the file system for its free space, so a rebuild
+/// may run it once in a batch of rows but not at every key it decodes.
+#[test]
+fn a_rebuild_does_not_run_its_check_for_every_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_base_store(&dir.path().join("db"), 1_000_000);
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    for q in make_dataset_quads(&mut w, g, 0..2_000, false) {
+        w.insert(q).unwrap();
+    }
+    w.commit().unwrap();
+    store.compact().unwrap();
+    let snap = store.snapshot();
+    // The compaction gave the graph a new id.
+    let g = snap.lookup_iri(TARGET_GRAPH).unwrap();
+    let mut rows = Vec::new();
+    snap.scan(Perm::Gspo, &[g.0], |chunk| {
+        match chunk {
+            Chunk::Block(b, s, e) => {
+                rows.extend((s..e).map(|i| Perm::Gspo.to_quad(&b.key(i))));
+            }
+            Chunk::Row(k) => rows.push(Perm::Gspo.to_quad(&k)),
+        }
+        Ok(true)
+    })
+    .unwrap();
+    assert!(rows.len() > 4_000);
+    assert!(rows.iter().all(|q| q[0].tag() == Tag::Vocab));
+    let runs = build_runs(&rows, 500, 3, dir.path());
+
+    let builder = Builder::new(&dir.path().join("build"), BuildOptions::default()).unwrap();
+    let checks = std::cell::Cell::new(0usize);
+    let check = || {
+        checks.set(checks.get() + 1);
+        Ok(())
+    };
+    let written = write_snapshot_with_runs(
+        &builder,
+        &snap,
+        None,
+        |_| Ok(true),
+        &[],
+        &[runs],
+        Some(&check),
+    )
+    .unwrap();
+    assert_eq!(written, rows.len() as u64);
+    // Each target row is read twice, from the snapshot and from the runs, and decodes its
+    // subject both times. A decoded key passes several checkpoints.
+    assert!(checks.get() > 0);
+    assert!(
+        checks.get() < 2 * rows.len(),
+        "{} checks for {} rows",
+        checks.get(),
+        rows.len()
+    );
+}
