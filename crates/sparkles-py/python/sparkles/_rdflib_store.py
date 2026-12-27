@@ -24,7 +24,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any
 from urllib.parse import quote, unquote
@@ -108,11 +108,23 @@ class SparklesStore(Store):
         dataset: Dataset | None = None,
         autocommit: bool = True,
         batch_size: int = 10_000,
+        allow_service: bool = False,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool = False,
     ) -> None:
         super().__init__(None, identifier)
         self.identifier = identifier
         self.autocommit = autocommit
         self.transaction_aware = not autocommit
+        # A shared dataset may have more permissive defaults. The store must
+        # opt in independently, and a caller cannot mutate its allowlist later.
+        if not isinstance(allow_service, bool) or not isinstance(allow_private_service, bool):
+            raise TypeError("allow_service and allow_private_service must be bool")
+        if isinstance(service_allowlist, str):
+            raise TypeError("service_allowlist must be a sequence of hosts")
+        self._allow_service = allow_service
+        self._service_allowlist = None if service_allowlist is None else tuple(service_allowlist)
+        self._allow_private_service = allow_private_service
         self._ds = dataset
         self._owned = dataset is None
         self._batch = max(1, batch_size)
@@ -715,19 +727,27 @@ class SparklesStore(Store):
             raise NotImplementedError("a binding that is no RDF term runs in rdflib's evaluator") from e
         if not _FROM.search(query):
             options.update(self._query_dataset(reader, query_graph))
-        return self._result(reader.query(query, **options))
+        return self._result(
+            reader.query(
+                query,
+                allow_service=self._allow_service,
+                service_allowlist=self._service_allowlist,
+                allow_private_service=self._allow_private_service,
+                **options,
+            )
+        )
 
     def _refuse_external_access(self, algebra: Any, query_graph: Any) -> None:
         """Raise when rdflib's evaluator would read what the engine does not. The engine
-        refuses SERVICE, and takes the graphs of FROM and USING from the dataset, where
-        rdflib fetches a graph that the dataset lacks. The engine's LOAD keeps to public
+        enforces the SERVICE policy and takes FROM and USING graphs from the dataset.
+        rdflib would bypass the policy and fetch missing graphs. The engine's LOAD keeps to public
         addresses, which rdflib does not check, so only a local file is loaded there."""
         from rdflib.plugins import sparql
 
         dataset = query_graph == "__UNION__" or _is_default(query_graph)
         for part in _parts(algebra):
             if part.name == "ServiceGraphPattern":
-                raise ServiceError("SERVICE is disabled")
+                raise ServiceError("SERVICE is disabled in rdflib's evaluator")
             if part.name == "Load" and not str(part.iri).lower().startswith("file:"):
                 raise PermissionDeniedError(
                     f"LOAD <{part.iri}>: a request that runs in rdflib's evaluator loads local files only"

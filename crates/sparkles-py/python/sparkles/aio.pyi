@@ -664,6 +664,9 @@ class Dataset:
         *,
         union_default_graph: bool = False,
         group_commit: bool = True,
+        allow_service: bool = False,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool = False,
     ) -> None: ...
     @classmethod
     async def from_catalog(cls, catalog: Catalog, name: str) -> Dataset: ...
@@ -701,6 +704,9 @@ class Dataset:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> _QueryResult: ...
     async def select(
         self,
@@ -1174,6 +1180,9 @@ class Transaction:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> _QueryResult: ...
     async def select(
         self,

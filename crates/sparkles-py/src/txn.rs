@@ -5,6 +5,7 @@
 use crate::dataset::{QueryArgs, query_args, query_options, result_to_py};
 use crate::errors::{EngineResult, new_err};
 use crate::interrupt;
+use crate::query_options::ServiceOptions;
 use crate::results::PyUpdateStats;
 use crate::terms::{
     graph_from_py, named_node_from_py, opt, quad_from_py, subject_from_py, term_from_py,
@@ -47,6 +48,7 @@ pub struct PyTransaction {
     owner: ThreadId,
     /// the dataset's query defaults when the transaction began
     defaults: sparkles::sparql::QueryOptions,
+    service: ServiceOptions,
 }
 
 /// Refuse a transaction inside a callback of a query. The callback's own transaction
@@ -62,16 +64,12 @@ fn refuse_in_callback(py: Python<'_>) -> PyResult<()> {
 
 impl PyTransaction {
     /// Begin a transaction on `ds`: waits for the writer lock without the GIL.
-    pub fn begin(py: Python<'_>, ds: sparkles::Dataset, writer: WriterSlot) -> PyResult<Self> {
-        Self::begin_with(py, ds, writer, Default::default())
-    }
-
-    /// Binding-private controlled admission; the Rust worker still owns the guard.
     pub(crate) fn begin_with(
         py: Python<'_>,
         ds: sparkles::Dataset,
         writer: WriterSlot,
         options: sparkles::guard::WriteOptions,
+        service: ServiceOptions,
     ) -> PyResult<Self> {
         refuse_in_callback(py)?;
         let defaults = ds.query_options();
@@ -87,6 +85,7 @@ impl PyTransaction {
             writer,
             owner,
             defaults,
+            service,
         })
     }
 
@@ -269,10 +268,12 @@ impl PyTransaction {
         py: Python<'py>,
         query: &str,
         args: QueryArgs<'py>,
+        service: &ServiceOptions,
         want: Option<&[sparkles::sparql::QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (mut opts, at) = query_options(&args)?;
         crate::dataset::apply_base(&mut opts, &self.defaults, &args)?;
+        service.apply(&mut opts);
         if at.is_some() {
             return Err(crate::errors::invalid(
                 py,
@@ -471,7 +472,7 @@ impl PyTransaction {
 
     /// Run a SPARQL query that sees this transaction's changes: `QuerySolutions` for
     /// SELECT, `bool` for ASK, `QueryTriples` for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None, no_cache = false))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None, no_cache = false, allow_service = None, service_allowlist = None, allow_private_service = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -492,6 +493,9 @@ impl PyTransaction {
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
         no_cache: bool,
+        allow_service: Option<bool>,
+        service_allowlist: Option<Vec<String>>,
+        allow_private_service: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -511,7 +515,10 @@ impl PyTransaction {
             aggregate_errors,
             no_cache,
         );
-        self.run_query(py, query, args, None)
+        let service =
+            self.service
+                .with_overrides(allow_service, service_allowlist, allow_private_service)?;
+        self.run_query(py, query, args, &service, None)
     }
 
     /// Run a SPARQL Update request in this transaction. Its changes commit or roll back

@@ -8,10 +8,79 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use sparkles::history::At;
+use sparkles::outbound::Allow;
 use sparkles::sparql::describe::{DescribeMode, DescribeOptions};
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Per-handle settings for remote queries. Never apply these to UPDATE or LOAD.
+#[derive(Clone, Default)]
+pub(crate) struct ServiceOptions {
+    enabled: bool,
+    hosts: Option<Vec<Allow>>,
+    private: bool,
+}
+
+impl ServiceOptions {
+    pub(crate) fn with_overrides(
+        &self,
+        enabled: Option<bool>,
+        hosts: Option<Vec<String>>,
+        private: Option<bool>,
+    ) -> PyResult<Self> {
+        let hosts = match hosts {
+            None => self.hosts.clone(),
+            Some(entries) => {
+                let mut hosts = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let host = match entry
+                        .parse::<Allow>()
+                        .map_err(pyo3::exceptions::PyValueError::new_err)?
+                    {
+                        // Network grants bypass address checks and admit DNS aliases.
+                        Allow::Net(net) if !entry.contains('/') => {
+                            Allow::Host(net.addr().to_string())
+                        }
+                        Allow::Net(_) => {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "service_allowlist expects hosts, not CIDR networks",
+                            ));
+                        }
+                        name => name,
+                    };
+                    if let Some(defaults) = &self.hosts
+                        && !defaults.contains(&host)
+                    {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "service_allowlist must be a subset of the dataset's allowlist",
+                        ));
+                    }
+                    hosts.push(host);
+                }
+                Some(hosts)
+            }
+        };
+        Ok(Self {
+            enabled: enabled.unwrap_or(self.enabled),
+            hosts,
+            private: private.unwrap_or(self.private),
+        })
+    }
+
+    pub(crate) fn apply(&self, opts: &mut QueryOptions) {
+        // Core treats a disabled endpoint as a suppressible failure under SILENT.
+        // Use its mandatory permission check so even SILENT raises ServiceError.
+        opts.allow_service = true;
+        opts.forbid_service = !self.enabled || self.hosts.as_ref().is_some_and(Vec::is_empty);
+        if !opts.forbid_service {
+            opts.outbound.allow_private = self.private;
+            opts.outbound.allow = self.hosts.clone().unwrap_or_default();
+            // An explicit cache: SERVICE must not reuse a less restricted call.
+            opts.service_scope = Some(format!("python:{}:{:?}", self.private, self.hosts).into());
+        }
+    }
+}
 
 /// Arguments shared by the query methods of datasets and transactions.
 #[derive(Default)]

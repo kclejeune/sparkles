@@ -8813,6 +8813,32 @@ Patch from a `str` or `bytes` as the server's patch endpoint does, and returns a
 variable, and `row.get("name", default)` returns the default instead.
 `QuerySolutions.serialize` must come before the rows are iterated, and it consumes them.
 
+Remote `SERVICE` is off by default. A disabled call raises `ServiceError`, even with
+`SILENT`. A query can enable federation for one request and limit it to a trusted host.
+
+```python
+rows = ds.query(
+    "SELECT ?name { SERVICE <https://data.example.org/sparql> { <urn:alice> <urn:name> ?name } }",
+    allow_service=True,
+    service_allowlist=["data.example.org"],
+)
+```
+
+`Dataset`, `Dataset.memory`, `Dataset.open` and `aio.Dataset` take the same options as
+defaults for queries, including prepared reads, cursors and transactions. On
+`Dataset.query` and `Transaction.query`, omitted options and `None` inherit the defaults.
+An explicit list may narrow the dataset's list to a subset of its entries.
+These settings leave updates and `LOAD` unchanged.
+
+Without an allowlist, an enabled query can contact any public HTTP or HTTPS destination.
+`service_allowlist` takes host names, subdomain patterns such as `*.example.org` and
+literal IP addresses, without schemes, ports, paths or CIDR ranges. An empty list
+disables remote calls. A literal matches only that address in a URL. Loopback and private
+addresses require `allow_private_service=True` even when listed. Link-local addresses
+remain blocked. The [outbound policy](#outbound-requests-service-and-load) checks DNS
+answers and redirects. A blocked destination raises `PermissionDeniedError`, even with
+`SILENT`. A remote failure raises `ServiceError` unless `SILENT` preserves the input row.
+
 `RdfFormat` names oxrdfio's syntaxes and Jena's TriX (`RdfFormat.TRIX`), RDF Thrift
 (`RDF_THRIFT`), RDF Protobuf (`RDF_PROTOBUF`) and RDF/JSON (`RDF_JSON`). `load`, `dump`,
 `parse` and `serialize` take all of them, by name, extension or media type as well.
@@ -9233,11 +9259,21 @@ The text of a query or update may use the prefixes that are bound in the store b
 of `initNs`, which take precedence, wherever it runs. A prepared request has only the
 prefixes that it was prepared with.
 
-Sparkles' engine refuses `SERVICE` and reads the graphs of `FROM`, `FROM NAMED` and `USING`
-from the dataset. rdflib's evaluator would call remote endpoints and load missing graphs
-from the web, so a request that falls back to it is checked first and refused as follows:
+`SparklesStore` takes the [dataset's federation options](#datasets-loading-and-queries).
+The store requires its own opt-in even when a supplied dataset enables remote calls.
 
-- `SERVICE` raises `ServiceError`, also with `SILENT`.
+```python
+from sparkles.rdflib import SparklesStore
+
+store = SparklesStore(allow_service=True, service_allowlist=["data.example.org"])
+graph = rdflib.Graph(store=store)
+```
+
+Only the native engine enforces this policy. It reads the graphs of `FROM`, `FROM NAMED`
+and `USING` from the dataset. The store checks requests before falling back to rdflib's
+evaluator, which would call remote endpoints and load missing graphs from the web.
+
+- Fallback refuses `SERVICE` with `ServiceError`, even with `allow_service=True` or `SILENT`.
 - `LOAD` of anything but a `file:` IRI raises `PermissionDeniedError`. The engine's own
   `LOAD` also reads public web addresses, which rdflib's evaluator does not check.
 - `USING`, and `FROM` or `FROM NAMED` with a graph that the dataset lacks, raise

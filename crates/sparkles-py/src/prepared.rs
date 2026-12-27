@@ -68,6 +68,7 @@ impl PyPreparedQuery {
         let (mut opts, at) = crate::dataset::build_options(&args, false)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        self.owner.borrow(py).service.apply(&mut opts);
         let token = one_attempt(&args, &opts);
         let query = self.query.clone();
         let r = interrupt::run_again(py, token, move |flag| {
@@ -322,6 +323,7 @@ impl PyPreparedQuery {
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        self.owner.borrow(py).service.apply(&mut opts);
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = self.query.clone();
@@ -378,6 +380,7 @@ impl PyPreparedQuery {
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        self.owner.borrow(py).service.apply(&mut opts);
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = self.query.clone();

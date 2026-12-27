@@ -27,6 +27,13 @@ pub fn new_err(py: Python<'_>, class: &str, msg: impl Into<String>) -> PyErr {
 /// `sparkles::Error` as the exception of §5 of the spec.
 pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
     use sparkles::{Error as E, ErrorCategory as C, ErrorExt};
+    // Python uses the non-suppressible permission guard for disabled SERVICE.
+    let e = match e {
+        E::NotPermitted(ref reason) if reason == "SERVICE requires the federate permission" => {
+            E::Service("SERVICE is disabled".into())
+        }
+        other => other,
+    };
     let msg = e.to_string();
     let code = e.code().to_owned();
     let retryable = e.is_retryable();

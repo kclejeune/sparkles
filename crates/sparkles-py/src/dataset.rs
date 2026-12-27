@@ -5,6 +5,7 @@ use crate::errors::{EngineResult, invalid};
 use crate::io::{
     codec_from_py, format_from_py, format_of_output, output_from_py, source_from_py, write_checked,
 };
+use crate::query_options::ServiceOptions;
 use crate::results::{PyPatchStats, PyQuadIterator, PyUpdateStats};
 use crate::terms::{
     PyBlankNode, PyDefaultGraph, PyLiteral, PyNamedNode, PyQuad, PyTriple, graph_from_py,
@@ -39,6 +40,7 @@ pub struct PyDataset {
     inner: RwLock<Option<sparkles::Dataset>>,
     path: Option<String>,
     writer: WriterSlot,
+    pub(crate) service: ServiceOptions,
     pub(crate) group: Option<crate::catalog::DatasetGroup>,
 }
 
@@ -181,6 +183,7 @@ impl PyDataset {
             path,
             writer,
             group: None,
+            service: ServiceOptions::default(),
         }
     }
 
@@ -254,11 +257,13 @@ impl PyDataset {
         py: Python<'py>,
         query: &str,
         args: QueryArgs<'py>,
+        service: &ServiceOptions,
         want: Option<&[QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
         let (mut opts, at) = build_options(&args, false)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        service.apply(&mut opts);
         // a query may run again (interrupt::run_again), with the cancellation flag of
         // each attempt unless the caller passed a token
         let token = one_attempt(&args, &opts);
@@ -273,11 +278,12 @@ impl PyDataset {
 }
 
 /// The cancellation flag of a query that may run only once: the caller's token, or a new
-/// flag when the query calls back into the application, which would see a second attempt.
+/// flag when an application callback or remote endpoint could observe a second attempt.
 /// `None` lets [`interrupt::run_again`] repeat it.
 pub(crate) fn one_attempt(args: &QueryArgs<'_>, opts: &QueryOptions) -> Option<Arc<AtomicBool>> {
     let token = args.cancel.as_ref().is_some_and(|t| !t.is_none());
-    (token || opts.describe_handler.is_some()).then(|| opts.cancel.clone().unwrap_or_default())
+    (token || opts.describe_handler.is_some() || (opts.allow_service && !opts.forbid_service))
+        .then(|| opts.cancel.clone().unwrap_or_default())
 }
 
 /// Resolve the same selector with this attempt's cancellation and deadline
@@ -314,36 +320,72 @@ fn query_at(
 impl PyDataset {
     /// `Dataset()` is in memory; `Dataset(path)` opens or creates a database directory.
     #[new]
-    #[pyo3(signature = (path = None, *, union_default_graph = false, group_commit = true))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path = None, *, union_default_graph = false, group_commit = true, allow_service = false, service_allowlist = None, allow_private_service = false))]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
         union_default_graph: bool,
         group_commit: bool,
+        allow_service: bool,
+        service_allowlist: Option<Vec<String>>,
+        allow_private_service: bool,
     ) -> PyResult<Self> {
-        match path {
-            Some(p) => PyDataset::open_at(py, p, union_default_graph, group_commit),
-            None => Ok(PyDataset::in_memory(union_default_graph)),
-        }
+        let service = ServiceOptions::default().with_overrides(
+            Some(allow_service),
+            service_allowlist,
+            Some(allow_private_service),
+        )?;
+        let mut ds = match path {
+            Some(p) => Self::open_at(py, p, union_default_graph, group_commit)?,
+            None => Self::in_memory(union_default_graph),
+        };
+        ds.service = service;
+        Ok(ds)
     }
 
     /// A new, empty in-memory dataset.
     #[staticmethod]
-    #[pyo3(signature = (*, union_default_graph = false))]
-    fn memory(union_default_graph: bool) -> Self {
-        PyDataset::in_memory(union_default_graph)
+    #[pyo3(signature = (*, union_default_graph = false, allow_service = false, service_allowlist = None, allow_private_service = false))]
+    fn memory(
+        py: Python<'_>,
+        union_default_graph: bool,
+        allow_service: bool,
+        service_allowlist: Option<Vec<String>>,
+        allow_private_service: bool,
+    ) -> PyResult<Self> {
+        Self::new(
+            py,
+            None,
+            union_default_graph,
+            true,
+            allow_service,
+            service_allowlist,
+            allow_private_service,
+        )
     }
 
     /// Open (or create) a database directory; it stays locked while open.
     #[staticmethod]
-    #[pyo3(signature = (path, *, union_default_graph = false, group_commit = true))]
+    #[pyo3(signature = (path, *, union_default_graph = false, group_commit = true, allow_service = false, service_allowlist = None, allow_private_service = false))]
     fn open(
         py: Python<'_>,
         path: PathBuf,
         union_default_graph: bool,
         group_commit: bool,
+        allow_service: bool,
+        service_allowlist: Option<Vec<String>>,
+        allow_private_service: bool,
     ) -> PyResult<Self> {
-        PyDataset::open_at(py, path, union_default_graph, group_commit)
+        Self::new(
+            py,
+            Some(path),
+            union_default_graph,
+            group_commit,
+            allow_service,
+            service_allowlist,
+            allow_private_service,
+        )
     }
 
     /// The database directory, or `None` in memory.
@@ -580,7 +622,7 @@ impl PyDataset {
 
     /// Run a SPARQL query: `QuerySolutions` for SELECT, `bool` for ASK, `QueryTriples`
     /// for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, allow_service = None, service_allowlist = None, allow_private_service = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -602,6 +644,9 @@ impl PyDataset {
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
         no_cache: bool,
+        allow_service: Option<bool>,
+        service_allowlist: Option<Vec<String>>,
+        allow_private_service: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -621,7 +666,10 @@ impl PyDataset {
             aggregate_errors,
             no_cache,
         );
-        self.run_query(py, query, args, None)
+        let service =
+            self.service
+                .with_overrides(allow_service, service_allowlist, allow_private_service)?;
+        self.run_query(py, query, args, &service, None)
     }
 
     /// Run a SELECT query.
@@ -666,7 +714,7 @@ impl PyDataset {
             aggregate_errors,
             no_cache,
         );
-        self.run_query(py, query, args, Some(&[QueryKind::Select]))
+        self.run_query(py, query, args, &self.service, Some(&[QueryKind::Select]))
     }
 
     /// Open a fallible SELECT iterator over bounded engine batches.
@@ -717,6 +765,7 @@ impl PyDataset {
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        self.service.apply(&mut opts);
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
@@ -780,6 +829,7 @@ impl PyDataset {
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
+        self.service.apply(&mut opts);
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
@@ -837,7 +887,7 @@ impl PyDataset {
             aggregate_errors,
             no_cache,
         );
-        self.run_query(py, query, args, Some(&[QueryKind::Ask]))
+        self.run_query(py, query, args, &self.service, Some(&[QueryKind::Ask]))
     }
 
     /// Run a CONSTRUCT or DESCRIBE query.
@@ -886,6 +936,7 @@ impl PyDataset {
             py,
             query,
             args,
+            &self.service,
             Some(&[QueryKind::Construct, QueryKind::Describe]),
         )
     }
@@ -1298,7 +1349,13 @@ impl PyDataset {
     /// Begin a write transaction (a context manager).
     fn transaction(&self, py: Python<'_>) -> PyResult<PyTransaction> {
         let ds = self.ds_for_write(py)?;
-        PyTransaction::begin(py, ds, self.writer.clone())
+        PyTransaction::begin_with(
+            py,
+            ds,
+            self.writer.clone(),
+            Default::default(),
+            self.service.clone(),
+        )
     }
 
     /// Internal async admission path using existing controlled transaction semantics.
@@ -1326,7 +1383,7 @@ impl PyDataset {
             deadline,
             ..Default::default()
         };
-        PyTransaction::begin_with(py, ds, self.writer.clone(), options)
+        PyTransaction::begin_with(py, ds, self.writer.clone(), options, self.service.clone())
     }
 
     // ----------------------------------------------------------- output, admin ----

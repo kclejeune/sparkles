@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, final
 
 from ._aio_admin import (
@@ -284,8 +284,20 @@ class Dataset:
         *,
         union_default_graph: bool = False,
         group_commit: bool = True,
+        allow_service: bool = False,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool = False,
     ) -> None:
-        self._arguments = (path, union_default_graph, group_commit)
+        if isinstance(service_allowlist, str):
+            raise TypeError("service_allowlist must be a sequence of hosts")
+        self._arguments: dict[str, Any] = {
+            "path": path,
+            "union_default_graph": union_default_graph,
+            "group_commit": group_commit,
+            "allow_service": allow_service,
+            "service_allowlist": None if service_allowlist is None else tuple(service_allowlist),
+            "allow_private_service": allow_private_service,
+        }
         self._worker = _Worker(
             lambda: CancelledError("operation cancelled before native dispatch")
         )
@@ -324,11 +336,8 @@ class Dataset:
                     raise InvalidInputError("the dataset is closed")
                 if self._native is None:
                     owns_open = True
-                    path, union, group = self._arguments
                     native = await self._worker.call(
-                        lambda: _NativeDataset(
-                            path, union_default_graph=union, group_commit=group
-                        ),
+                        lambda: _NativeDataset(**self._arguments),
                         _token(),
                         discard=lambda value: value.close(),
                     )

@@ -478,6 +478,9 @@ class Transaction:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> _QueryResult: ...
     def update(
         self,
@@ -671,11 +674,11 @@ class Dataset:
     """An RDF dataset in memory (`Dataset()`) or in a database directory
     (`Dataset(path)`)."""
 
-    def __new__(cls, path: _Path | None = None, *, union_default_graph: bool = False, group_commit: bool = True) -> Dataset: ...
+    def __new__(cls, path: _Path | None = None, *, union_default_graph: bool = False, group_commit: bool = True, allow_service: bool = False, service_allowlist: Sequence[str] | None = None, allow_private_service: bool = False) -> Dataset: ...
     @staticmethod
-    def memory(*, union_default_graph: bool = False) -> Dataset: ...
+    def memory(*, union_default_graph: bool = False, allow_service: bool = False, service_allowlist: Sequence[str] | None = None, allow_private_service: bool = False) -> Dataset: ...
     @staticmethod
-    def open(path: _Path, *, union_default_graph: bool = False, group_commit: bool = True) -> Dataset: ...
+    def open(path: _Path, *, union_default_graph: bool = False, group_commit: bool = True, allow_service: bool = False, service_allowlist: Sequence[str] | None = None, allow_private_service: bool = False) -> Dataset: ...
     @property
     def path(self) -> str | None: ...
     @property
@@ -731,6 +734,9 @@ class Dataset:
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
         no_cache: bool = False,
+        allow_service: bool | None = None,
+        service_allowlist: Sequence[str] | None = None,
+        allow_private_service: bool | None = None,
     ) -> _QueryResult: ...
     def select(
         self,
