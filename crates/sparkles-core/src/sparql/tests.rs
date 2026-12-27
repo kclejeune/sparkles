@@ -2913,6 +2913,57 @@ mod generator_divergences {
         check(&s, &cases);
     }
 
+    // The join of the FILTER's group with the UNION is planned in each branch, where the
+    // path is one input of two patterns. The planner estimates its join on ?c from the
+    // pair of patterns that the path's middle links, and has to reach the same estimate
+    // for the plan as for the search that chose it.
+    #[test]
+    fn a_path_in_a_union_branch_is_estimated_as_its_plan_is() {
+        let s = store_with(":a :p false, :b . :b :q :a . :c :q :c .");
+        s.compact().unwrap();
+        let union = "{ { ?d :p false . ?b :p/:q ?x } UNION { ?b :p 0 } }";
+        let cases: Vec<(String, Vec<&str>)> = [
+            ("FILTER(EXISTS {})", vec!["a b", "a false"]),
+            ("FILTER(?y != :b)", vec!["a false"]),
+        ]
+        .into_iter()
+        .map(|(filter, want)| {
+            (
+                format!("SELECT ?x ?y WHERE {{ {{ ?x :p ?y {filter} }} {union} }}"),
+                want,
+            )
+        })
+        .collect();
+        check(&s, &cases);
+    }
+
+    // A pattern whose terms the store does not have is planned as an empty node without a
+    // graph column, under the BIND too.
+    #[test]
+    fn a_bind_over_an_impossible_pattern_in_each_graph_has_no_solution() {
+        let s = store_with("");
+        crate::sparql::update::update(
+            &s,
+            "PREFIX : <http://ex/> INSERT DATA { GRAPH :g { :a :p :a } GRAPH :h { :a :p :a } }",
+            &Default::default(),
+        )
+        .unwrap();
+        let cases: Vec<(String, Vec<&str>)> = [
+            "{ :none :p ?g } UNION { ?g :none ?g } BIND(?g AS ?x)",
+            ":none :p ?y BIND(?y AS ?x)",
+            "{ SELECT ?x { :none :p ?y BIND(?y AS ?x) } }",
+        ]
+        .into_iter()
+        .map(|group| {
+            (
+                format!("SELECT ?x WHERE {{ GRAPH ?g {{ {group} }} }}"),
+                vec![],
+            )
+        })
+        .collect();
+        check(&s, &cases);
+    }
+
     // A dataset of FROM NAMED clauses has an empty default graph, where a zero-length path
     // still joins a term to itself, whether or not the store has it. The graph has no
     // nodes, so a path between two variables has no solution, and neither has a graph

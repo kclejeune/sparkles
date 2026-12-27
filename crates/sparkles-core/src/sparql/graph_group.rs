@@ -90,7 +90,7 @@ pub(super) fn try_plan_graph_group(
     let self_ref = mentions_var(inner, gv_name);
     let ag = if self_ref { planner.ctx.fresh_var() } else { v };
     let node = planner.plan(inner, &ActiveGraph::Var(ag), Vec::new())?;
-    if node.is_empty() {
+    if no_rows(&node) {
         let mut out_vars = Vec::with_capacity(node.vars.len() + 1);
         for &var in &node.vars {
             let mapped = if var == ag { v } else { var };
@@ -115,6 +115,22 @@ pub(super) fn try_plan_graph_group(
         "set-oriented GRAPH ?g plan must bind its hidden active-graph variable"
     );
     Ok(Some(reconcile_graph_var(planner.ctx, node, ag, v)))
+}
+
+/// Whether a plan is empty by its shape. A pattern whose terms the store does not have is
+/// planned as an empty node, which has no graph column, and a BIND or a sub-select above
+/// it does not add one.
+fn no_rows(n: &Node) -> bool {
+    n.is_empty()
+        || (matches!(
+            n.kind,
+            Kind::Filter(_)
+                | Kind::Extend(..)
+                | Kind::Assign(..)
+                | Kind::Unfold { .. }
+                | Kind::Project(_)
+                | Kind::Distinct
+        ) && n.children.first().is_some_and(no_rows))
 }
 
 /// Check top-level eligibility for set-oriented `GRAPH ?g { inner }` execution.

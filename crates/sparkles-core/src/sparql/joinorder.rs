@@ -579,6 +579,10 @@ struct Models {
     /// per input, the star masks of its patterns by join variable index (see
     /// [`super::charsets`])
     stars: Vec<Vec<(u32, u64)>>,
+    /// per input, the star masks of its patterns on variables that no join of the group
+    /// is on, such as the middle of a path in an input of several patterns. A linked
+    /// pair reads them (see [`Models::far`]).
+    inner: Vec<Vec<(VarId, u64)>>,
     /// per input, how it holds the leaves on each probed join variable (see
     /// [`super::keyprobe`])
     sides: Vec<Vec<(u32, Side)>>,
@@ -614,6 +618,10 @@ impl Models {
         layout.slice(&self.stars)?;
         for stars in &self.stars {
             layout.slice(stars)?;
+        }
+        layout.slice(&self.inner)?;
+        for inner in &self.inner {
+            layout.slice(inner)?;
         }
         layout.slice(&self.sides)?;
         for sides in &self.sides {
@@ -660,6 +668,17 @@ impl Models {
             }
         }
         h
+    }
+
+    /// The star mask that the inputs `ins` hold on `v`, join variable `j` if it is one.
+    fn far<I: Iterator<Item = usize>>(&self, v: VarId, j: Option<u32>, ins: I) -> u64 {
+        match j {
+            Some(j) => self.held(j, ins).star,
+            None => ins
+                .flat_map(|i| &self.inner[i])
+                .filter(|x| x.0 == v)
+                .fold(0, |mask, x| super::charsets::merge(mask, x.1)),
+        }
     }
 
     /// What input `i` holds on each join variable, by join variable index.
@@ -961,12 +980,14 @@ impl<'a> Group<'a> {
                 pl.planning_scratch(|layout| {
                     let mut most = super::checked_layout::Layout::new(credit.preparation());
                     layout.slots::<Vec<(u32, u64)>>(items.len())?;
+                    layout.slots::<Vec<(VarId, u64)>>(items.len())?;
                     layout.slots::<Vec<(u32, Side)>>(items.len())?;
                     for (i, it) in items.iter().enumerate() {
                         let mut one = super::checked_layout::Layout::new(credit.preparation());
                         if ctx.opt.characteristic_sets {
                             let bound = super::charsets::of_node_bound(ctx, &it[0]);
                             layout.slots::<(u32, u64)>(bound)?;
+                            layout.slots::<(VarId, u64)>(bound)?;
                             one.slots::<(VarId, u64)>(bound)?;
                             one.map::<VarId, usize>(bound)?;
                         }
@@ -1007,6 +1028,7 @@ impl<'a> Group<'a> {
         let checked_cap = |n: usize| if checked { n } else { 0 };
         let mut models = Models {
             stars: Vec::with_capacity(checked_cap(items.len())),
+            inner: Vec::with_capacity(checked_cap(items.len())),
             sides: Vec::with_capacity(checked_cap(items.len())),
             ..Models::default()
         };
@@ -1025,6 +1047,10 @@ impl<'a> Group<'a> {
                 let j = join[*idx.get(&v)? as usize];
                 (j != u32::MAX).then_some((j, m))
             };
+            let alone = |x: &(VarId, u64)| star(*x).is_none();
+            let mut inner = Vec::with_capacity(masks.iter().filter(|x| alone(x)).count());
+            inner.extend(masks.iter().copied().filter(alone));
+            models.inner.push(inner);
             models.stars.push(if checked {
                 let kept = masks.iter().copied().filter_map(star).count();
                 let mut stars = Vec::with_capacity(kept);
@@ -1880,10 +1906,11 @@ impl<'a> Greedy<'a> {
                 let j = g.join[g.idx[&s.v] as usize];
                 g.models
                     .of_held(ctx, s.v, ua.held_on(j), ub.held_on(j), |f, left| {
-                        let Some(&l) = g.idx.get(&f) else { return 0 };
-                        (if left { ua } else { ub })
-                            .held_on(g.join[l as usize])
-                            .star
+                        let side = if left { ua } else { ub };
+                        match g.idx.get(&f).map(|&l| g.join[l as usize]) {
+                            Some(j) if j != u32::MAX => side.held_on(j).star,
+                            _ => g.models.far(f, None, side.inputs.ones()),
+                        }
                     })
                     .map(|m| (j, m))
             }
@@ -2779,13 +2806,10 @@ impl Dp {
                     bits_of(ia & self.holders[j as usize]),
                     bits_of(ib & self.holders[j as usize]),
                     |f, left| {
-                        let Some(&k) = self.jidx.get(&f) else {
-                            return 0;
-                        };
                         let ins = if left { ia } else { ib };
-                        self.models
-                            .held(k, bits_of(ins & self.holders[k as usize]))
-                            .star
+                        let k = self.jidx.get(&f).copied();
+                        let ins = k.map_or(ins, |k| ins & self.holders[k as usize]);
+                        self.models.far(f, k, bits_of(ins))
                     },
                 )
                 .map(|m| (j, m))
@@ -5606,12 +5630,9 @@ impl<'a> DpCcp<'a> {
                     bits_of_u64(s1),
                     bits_of_u64(s2),
                     |f, left| {
-                        let Some(k) = self.jvar.iter().position(|&v| v == f) else {
-                            return 0;
-                        };
-                        self.models
-                            .held(k as u32, bits_of_u64(if left { s1 } else { s2 }))
-                            .star
+                        let k = self.jvar.iter().position(|&v| v == f);
+                        let ins = bits_of_u64(if left { s1 } else { s2 });
+                        self.models.far(f, k.map(|k| k as u32), ins)
                     },
                 )
                 .map(|m| (j, m))
