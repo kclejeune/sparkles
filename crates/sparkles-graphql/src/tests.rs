@@ -329,6 +329,90 @@ fn limits() {
     assert_eq!(codes(&b), ["GRAPHQL_PARSE_FAILED"]);
 }
 
+#[test]
+fn protocol_limits_document_bytes_and_validation() {
+    let c = compiled(SDL);
+    let s = store();
+    let repeated = "query { ...A ...A } fragment A on Query { __typename }";
+    assert_eq!(data(&run(&c, &s, repeated))["__typename"], "Query");
+    let mut query = String::from("{ __typename } #");
+    query.push_str(&" ".repeat(MAX_DOCUMENT_BYTES - query.len()));
+    assert_eq!(data(&run(&c, &s, &query))["__typename"], "Query");
+    query.push(' ');
+    for (document, code) in [
+        (query.as_str(), "GRAPHQL_PARSE_FAILED"),
+        ("{ person(id: ) { name } }", "GRAPHQL_PARSE_FAILED"),
+        (
+            "query { ...A } fragment A on Query { ...B } fragment B on Query { ...A }",
+            "GRAPHQL_VALIDATION_FAILED",
+        ),
+        (
+            r#"{ __type(name: "Person") { fields { type { fields { type { fields { name } } } } } } }"#,
+            "QUERY_TOO_COMPLEX",
+        ),
+    ] {
+        let body = run(&c, &s, document);
+        assert_eq!(codes(&body), [code], "{body}");
+        assert!(body.get("data").is_none());
+        assert!(
+            body["errors"][0]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+}
+
+#[test]
+fn protocol_limits_selection_depth_and_aliased_groups() {
+    let c = compiled(SDL);
+    let s = store();
+    let execute = |query: &str| {
+        execute_on(
+            &c,
+            s.snapshot(),
+            &Request {
+                query: query.into(),
+                ..Default::default()
+            },
+            &Options {
+                limits: plan::Limits {
+                    max_depth: 2,
+                    max_groups: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    };
+    let ok = execute(r#"{ a: person(id: "ex:p1") { name } b: person(id: "ex:p2") { name } }"#);
+    assert_eq!(
+        data(&ok.body),
+        &json!({"a":{"name":"Ann"}, "b":{"name":"Bob"}})
+    );
+    for (query, path, depth) in [
+        (
+            r#"{ person(id: "ex:p1") { worksFor { name } } }"#,
+            "person.worksFor.name",
+            json!(3),
+        ),
+        (
+            r#"{ a: person(id: "ex:p1") { id } b: person(id: "ex:p2") { id } c: person(id: "ex:p3") { id } }"#,
+            "c",
+            J::Null,
+        ),
+    ] {
+        let r = execute(query);
+        assert_eq!(codes(&r.body), ["QUERY_TOO_COMPLEX"], "{}", r.body);
+        let details = &r.body["errors"][0]["extensions"];
+        assert_eq!(details["limit"], 2);
+        assert_eq!(details["estimate"], 3);
+        assert_eq!(details["path"], path);
+        assert_eq!(details["depth"], depth);
+        assert!(r.body.get("data").is_none());
+        assert_eq!(r.groups, 0);
+    }
+}
+
 fn groups(c: &Compiled, s: &Store, q: &str) -> usize {
     let r = execute_on(
         c,
