@@ -290,6 +290,27 @@ class ArchiveContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wasm"):
             artifact.ui_inputs(self.work)
 
+    def test_ui_evidence_rejects_drift_before_a_native_build(self):
+        def command(args, **kwargs):
+            return "" if "status" in args else "1.0"
+
+        output = io.StringIO()
+        with patch.object(artifact, "run", command), patch.object(artifact, "ui_inputs", return_value={"files": {"a": "hash"}}):
+            with contextlib.redirect_stdout(output):
+                artifact.check_ui(self.work)
+            evidence = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            artifact.check_ui(self.work, evidence["digest"], evidence["tools"])
+            with self.assertRaisesRegex(ValueError, "tool versions"):
+                artifact.check_ui(self.work, evidence["digest"], "{}")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                artifact.check_ui(self.work, "")
+            with patch.object(artifact, "ui_inputs", return_value={"files": {"b": "hash"}}):
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    artifact.check_ui(self.work, evidence["digest"])
+        with patch.object(artifact, "run", return_value=" M ui/changed.ts"):
+            with self.assertRaisesRegex(ValueError, "ui/changed.ts"):
+                artifact.check_ui(self.work)
+
     def test_debuglink_crc_and_name_must_match(self):
         debug = self.work / "sparkles.debug"
         debug.write_bytes(b"separate debug information")
@@ -739,6 +760,24 @@ class ReleasePreflight(unittest.TestCase):
                          "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
             self.assertIn(required, release)
 
+    def test_all_native_jobs_depend_only_on_the_production_ui(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        producer = workflow.split("\n  production-ui:\n")[1].split("\n  build:\n")[0]
+        self.assertIn("SPARKLES_ARTIFACT_STAGE: ui", producer)
+        self.assertIn("name: server-ui", producer)
+        self.assertNotIn("name: server-candidate-", producer)
+        for job in ("build", "linux", "desktop"):
+            block = re.split(r"^  [a-z-]+:$", workflow.split(f"\n  {job}:\n")[1], maxsplit=1, flags=re.M)[0]
+            self.assertIn("needs: production-ui", block)
+            self.assertIn("name: server-ui, path: ui/build", block)
+            self.assertIn("needs.production-ui.outputs.digest", block)
+            if job == "build":
+                self.assertIn("SPARKLES_ARTIFACT_STAGE: native", block)
+                self.assertIn("needs.production-ui.outputs.tools", block)
+            else:
+                self.assertIn('ui --verify "$UI_DIGEST"', block)
+        self.assertIn("collect:\n    needs: [installed, desktop]", workflow)
+
     def test_images_are_uploaded_and_checked_on_every_supported_base(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         docker, nix = workflow.split("\n  images:\n", 1)[1].split("\n  nix-image:\n", 1)
@@ -1110,7 +1149,7 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "180", "10", "330", "20", "30", "330"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "10", "330", "20", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),

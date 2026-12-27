@@ -364,14 +364,35 @@ def verify(archive_path, checksums, destination, version, target=TARGET):
             raise
 
 
+UI_TOOLS = ("node", "pnpm", "wasm-bindgen")
+
+
+def clean_source(source):
+    status = run(["git", "-C", source, "status", "--porcelain", "--untracked-files=normal"], text=True)
+    require(not status.strip(), f"candidate source must be committed and clean\n{status}")
+
+
+def check_ui(source, expected=None, tools=None):
+    clean_source(source)
+    digest = hashlib.sha256(json.dumps(ui_inputs(source)["files"], sort_keys=True).encode()).hexdigest()
+    if expected is not None:
+        require(digest == expected, "production UI digest mismatch")
+    if expected is None or tools is not None:
+        versions = {tool: run([tool, "--version"], text=True).splitlines()[0] for tool in UI_TOOLS}
+        if expected is None:
+            print(f"digest={digest}")
+            print("tools=" + json.dumps(versions, sort_keys=True))
+        else:
+            require(versions == json.loads(tools), "UI tool versions differ from the producer")
+
+
 def pack(binary, source, destination, builder, target=TARGET):
     source, binary, destination = Path(source).resolve(), Path(binary).resolve(), Path(destination).resolve()
     require(target in BUILDERS and builder == BUILDERS[target], "unrecognized builder image")
     require(not destination.exists(), "output directory already exists")
     require(not destination.is_relative_to((source / "target").resolve()),
             "artifact output must be outside the managed compiler target")
-    require(run(["git", "-C", source, "status", "--porcelain", "--untracked-files=normal"],
-                text=True).strip() == "", "candidate source must be committed and clean")
+    clean_source(source)
     version = tomllib.loads((source / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     commit = run(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
     epoch = int(run(["git", "-C", source, "show", "-s", "--format=%ct", "HEAD"], text=True))
@@ -380,7 +401,7 @@ def pack(binary, source, destination, builder, target=TARGET):
     elf, reports = audit_binary(binary, target)
     tools = ["rustc", "mbx"]
     if target == TARGET:
-        tools += ["node", "pnpm", "wasm-bindgen"]
+        tools.extend(UI_TOOLS)
     if elf:
         tools.append("objcopy")
         sections = run(["readelf", "--wide", "--section-headers", binary], text=True)
@@ -457,6 +478,9 @@ def pack(binary, source, destination, builder, target=TARGET):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    ui = commands.add_parser("ui", help="record or verify production assets before native compilation")
+    ui.add_argument("--verify")
+    ui.add_argument("--tools")
     assembly = commands.add_parser("pack")
     assembly.add_argument("--binary", type=Path, required=True)
     assembly.add_argument("--source", type=Path, default=ROOT)
@@ -475,7 +499,9 @@ def main():
     for command in (assembly, checking):
         command.add_argument("--target", choices=BUILDERS, default=TARGET)
     args = parser.parse_args()
-    if args.command == "pack":
+    if args.command == "ui":
+        check_ui(ROOT, args.verify, args.tools)
+    elif args.command == "pack":
         pack(args.binary, args.source, args.out, args.builder, args.target)
     elif args.command == "audit":
         print(json.dumps(audit_elf(args.binary, args.arch, args.kind)[0], sort_keys=True))

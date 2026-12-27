@@ -60,54 +60,96 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  build:
+  production-ui:
     # Set SPARKLES_RUNNER_LARGE to a 32 GiB runner for parallel builds on same-repository events.
-    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
-    # A cold single-job release build can still be linking after 75 minutes.
-    timeout-minutes: 120
-    # UI, Wasm and Rust use one workspace and one managed target in this container. On
-    # GitHub's runner the container is held to 4 CPUs and 14 GiB. Even with one
+    runs-on: &builder-runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.ui.outputs.digest }}
+      tools: ${{ steps.ui.outputs.tools }}
+    # On GitHub's runner the container is held to 4 CPUs and 14 GiB. Even with one
     # Cargo job, emitting debug info for the engine can exhaust that budget.
     # The 32 GiB runner leaves 2 GiB of memory for the host.
-    container:
+    container: &builder-container
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
       options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}
-    defaults:
+    defaults: &builder-defaults
       run:
         shell: bash
-    env:
+    env: &builder-env
       # The packaging script retains line tables for the server crate.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
       SPARKLES_ARTIFACT_BUILDER_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - &builder-checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - name: Trust and check the container workspace before setup
+      - &builder-trust
+        name: Trust and check the container workspace before setup
         run: |
           # Checkout's safe.directory entry uses a temporary HOME in containers.
           # BEGIN SERVER ARTIFACT WORKSPACE TRUST
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" status --porcelain --untracked-files=normal
           # END SERVER ARTIFACT WORKSPACE TRUST
-      - name: Admit builder capacity and tools before setup
+      - &builder-capacity
+        name: Admit builder capacity and tools before setup
         run: /opt/python/cp313-cp313/bin/python3 scripts/server_preflight.py capacity
-      - name: Use the builder's Python 3.13
+      - &builder-python
+        name: Use the builder's Python 3.13
         run: echo /opt/python/cp313-cp313/bin >> "$GITHUB_PATH"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - &builder-rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - &builder-mise
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: node pnpm mr-boxington
       # local mode: no remote cache and no link cache
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - &builder-boxington
+        uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           backend: local
           version: 1.29.1
           cache-links: false
       - name: Packaging regressions and tiny ELF fixture
         run: python3 -m unittest discover -s scripts/bench-tests -p test_server_artifact.py
+      - name: Build and validate the production UI and formatter Wasm
+        id: ui
+        env:
+          SPARKLES_ARTIFACT_STAGE: ui
+        run: mise run server:artifact
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server-ui
+          path: ui/build/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  build:
+    needs: production-ui
+    runs-on: *builder-runner
+    # A cold single-job release build can still be linking after 75 minutes.
+    timeout-minutes: 120
+    container: *builder-container
+    defaults: *builder-defaults
+    env: *builder-env
+    steps:
+      - *builder-checkout
+      - *builder-trust
+      - *builder-capacity
+      - *builder-python
+      - *builder-rust
+      - *builder-mise
+      - *builder-boxington
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: server-ui, path: ui/build}
       - name: Build and assemble the default-feature candidate
+        env:
+          SPARKLES_ARTIFACT_STAGE: native
+          UI_DIGEST: ${{ needs.production-ui.outputs.digest }}
+          UI_TOOLS: ${{ needs.production-ui.outputs.tools }}
         run: |
           log_cgroup_memory() {
             local phase=$1 cgroup metric
@@ -129,15 +171,8 @@ jobs:
           path: .artifacts/server-candidate/*
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: server-ui
-          path: ui/build/
-          include-hidden-files: true
-          if-no-files-found: error
-
   linux:
-    needs: build
+    needs: production-ui
     strategy:
       fail-fast: false
       matrix:
@@ -152,6 +187,10 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: server-ui, path: ui/build}
+      - name: Verify production UI before compilation
+        env:
+          UI_DIGEST: ${{ needs.production-ui.outputs.digest }}
+        run: python3 scripts/server-artifact.py ui --verify "$UI_DIGEST"
       - run: scripts/ci-linux-artifact.sh server ${{ matrix.abi }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -201,7 +240,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
-    needs: build
+    needs: production-ui
     strategy:
       fail-fast: false
       matrix:
@@ -229,6 +268,10 @@ jobs:
         with: {name: server-ui, path: ui/build}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: {python-version: '3.13'}
+      - name: Verify production UI before compilation
+        env:
+          UI_DIGEST: ${{ needs.production-ui.outputs.digest }}
+        run: python scripts/server-artifact.py ui --verify "$UI_DIGEST"
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
       - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3

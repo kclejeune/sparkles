@@ -38,15 +38,28 @@ fi
 source_status=$(git status --porcelain --untracked-files=normal)
 if [[ -n $source_status ]]; then
   echo 'server-artifact: source must be committed and clean' >&2
+  printf '%s\n' "$source_status" >&2
   exit 2
 fi
 
-# All compiler consumers stay under one managed-target lease. The UI and native
-# builds run sequentially in the same container/workspace; there is no host target.
+# Local runs still build both parts under one managed-target lease.
 export SPARKLES_ARTIFACT_OUT="$out"
 mbx sparkles-task -- bash -euo pipefail << 'BUILD'
-mise run ui:wasm
-mise run ui:build
+case ${SPARKLES_ARTIFACT_STAGE:-all} in
+  ui | all)
+    mise run ui:wasm
+    mise run ui:build
+    if [[ ${SPARKLES_ARTIFACT_STAGE:-all} == ui ]]; then
+      python3 scripts/server-artifact.py ui >> "${GITHUB_OUTPUT:?}"
+      exit 0
+    fi
+    python3 scripts/server-artifact.py ui
+    ;;
+  native)
+    python3 scripts/server-artifact.py ui --verify "${UI_DIGEST:?}" --tools "${UI_TOOLS:?}"
+    ;;
+  *) exit 2 ;;
+esac
 # Keep line tables for the ELF debug companion without emitting them for the engine.
 mbx build --locked --release --config profile.release.package.sparkles-server.debug=1 \
   -p sparkles-server --bin sparkles --target x86_64-unknown-linux-gnu

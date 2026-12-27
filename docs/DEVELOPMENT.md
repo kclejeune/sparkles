@@ -1935,8 +1935,11 @@ The read-only `server-artifacts.yml` workflow runs on demand, daily and for
 changes to the packaging files. Changes to the engine, the UI and the Cargo and pnpm lock
 files wait for the daily run. New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
 manual runs each have a separate concurrency group. The six archives cover GNU
-and static musl on x86_64 and arm64 Linux, Apple silicon macOS and Windows x64. The manylinux x86_64 job
-builds the UI and formatter Wasm once. Native builders package the same UI, generate
+and static musl on x86_64 and arm64 Linux, Apple silicon macOS and Windows x64. A dedicated manylinux x86_64 job
+builds the UI and formatter Wasm once. All six native builds can then start in parallel.
+Each verifies the digest of the downloaded assets before compilation. The GNU x86_64
+builder also checks the UI tool versions against the producer before recording them.
+Native builders package the same UI, generate
 documentation and separate debug symbols. The collector rejects missing targets,
 wrong executable architectures, mismatched commits or lockfiles and invalid checksums.
 Each installed server answers SELECT and ASK queries and reopens a persistent dataset.
