@@ -118,16 +118,17 @@ fn s3_encoded(response: &object_store::GetResult) -> bool {
         .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"))
 }
 
-/// Pause before attempt `attempt + 1`, or give the failure back. The caller's
+/// Pause before attempt `attempt + 1`, or give the failure back with the pause that the
+/// origin asked for. The caller's
 /// cancellation and deadline end the pause early.
 async fn back_off(
     attempt: u32,
     error: crate::http::ApiError,
     after: Option<Duration>,
-) -> ApiResult<()> {
+) -> Result<(), Stop> {
     let delay = after.unwrap_or(BACKOFF * 4u32.pow(attempt - 1));
     if attempt >= ATTEMPTS || delay > MAX_WAIT {
-        return Err(error);
+        return Err(Stop::Retry(error, after));
     }
     tokio::time::sleep(delay).await;
     Ok(())
@@ -346,7 +347,7 @@ impl Remote {
         dest: &mut Partial<'_>,
         ctx: &mut Context<'_>,
         digest: &str,
-    ) -> ApiResult<()> {
+    ) -> Result<(), Failed> {
         let whole = ctx.resume(dest, digest)?;
         ctx.progress.resumed(ctx.size);
         if whole {
@@ -366,13 +367,14 @@ impl Remote {
                     expired = true;
                     continue;
                 }
-                Err(Stop::Failed(e) | Stop::Retry(e, _)) => return Err(e),
+                Err(Stop::Failed(e)) => return Err(e.into()),
+                Err(Stop::Retry(error, retry_after)) => return Err(Failed { error, retry_after }),
                 Err(Stop::Changed) => {
                     ctx.restart(dest)?;
-                    return Err(fetch_error("the source kept changing during the transfer"));
+                    return Err(fetch_error("the source kept changing during the transfer").into());
                 }
                 Err(Stop::Unsupported | Stop::Expired) => {
-                    return Err(fetch_error("the source stopped answering the transfer"));
+                    return Err(fetch_error("the source stopped answering the transfer").into());
                 }
             }
             seen = None;

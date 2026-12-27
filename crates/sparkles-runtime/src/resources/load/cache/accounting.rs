@@ -24,7 +24,8 @@ pub(in crate::resources) struct Totals {
     pub manifest_bytes: u64,
     /// The bytes below `chunks/` and those of the object manifests, which the quota counts.
     pub stored_bytes: u64,
-    /// What the store would hold more if objects shared no chunk.
+    /// What the store would hold more if objects shared no chunk. Chunks that a crash left
+    /// without an object count as stored and never here.
     pub saved_bytes: u64,
     pub pinned_objects: u64,
     /// The unique chunks and the manifests of the pinned objects.
@@ -111,6 +112,7 @@ impl Cache {
         let _lock = self.lock(true, opts)?;
         let mut totals = Totals::default();
         let mut referenced = 0;
+        let mut lines = 0;
         let mut candidates = 0;
         for digest in self.objects().map_err(fetch_error)? {
             opts.check()?;
@@ -129,10 +131,12 @@ impl Cache {
             }
             chunks.each(opts, |c| {
                 referenced += c.stored;
+                lines += 1;
                 candidates += u64::from(pinned);
             })?;
         }
-        totals.pinned_bytes += self.unique(pins, candidates, meter, opts)?;
+        totals.pinned_bytes += self.unique(Some(pins), candidates, meter, opts)?;
+        totals.saved_bytes = referenced - self.unique(None, lines, meter, opts)?;
         for fan in fs::read_dir(self.dir.join(CHUNKS)).map_err(fetch_error)? {
             opts.check()?;
             let fan = fan.map_err(fetch_error)?.path();
@@ -148,17 +152,17 @@ impl Cache {
             }
         }
         totals.stored_bytes = totals.chunk_bytes + totals.manifest_bytes;
-        totals.saved_bytes = referenced.saturating_sub(totals.chunk_bytes);
         totals.reclaimable_bytes = totals.stored_bytes.saturating_sub(totals.pinned_bytes);
         Ok(totals)
     }
 
-    /// The stored bytes of the distinct chunks that `pins` reach. At most `candidates`
+    /// The stored bytes of the distinct chunks that the objects `only`, or all objects,
+    /// reach. At most `candidates`
     /// digests are read in as many passes as the available memory needs, and each pass
     /// takes the digests of one residue class.
     fn unique(
         &self,
-        pins: &BTreeSet<String>,
+        only: Option<&BTreeSet<String>>,
         candidates: u64,
         meter: &Meter,
         opts: &WriteOptions,
@@ -175,11 +179,13 @@ impl Cache {
         let mut bytes = 0;
         for pass in 0..passes {
             let mut seen = HashSet::new();
-            for digest in pins {
-                if !regular(&self.object_path(digest)).map_err(fetch_error)? {
+            for digest in self.objects().map_err(fetch_error)? {
+                opts.check()?;
+                let digest = digest.map_err(fetch_error)?;
+                if only.is_some_and(|only| !only.contains(&digest)) {
                     continue;
                 }
-                self.chunks(digest).map_err(fetch_error)?.each(opts, |c| {
+                self.chunks(&digest).map_err(fetch_error)?.each(opts, |c| {
                     let head = u32::from_le_bytes([c.id[0], c.id[1], c.id[2], c.id[3]]);
                     if u64::from(head) % passes == pass && seen.insert(c.id) {
                         bytes += c.stored;

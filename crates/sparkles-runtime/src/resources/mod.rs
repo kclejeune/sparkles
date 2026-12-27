@@ -1188,6 +1188,21 @@ impl Acting<'_> {
         })
     }
 
+    /// Add a version unless the resource changed since `seen` was read, which is `None`.
+    fn add_version_to(&self, seen: &Resource, v: VersionInput, by: &str) -> Result<Option<()>> {
+        self.view.changes(&seen.id)?;
+        self.view.registers(self.store.data_dir(), &v)?;
+        let mut same = true;
+        let added = self.update(|c| {
+            same = find(c, &seen.id) == Some(seen);
+            if !same {
+                return Err(Error::Conflict("resource-changed", String::new()));
+            }
+            add_version(c, &seen.id, v, by)
+        });
+        if same { added.map(Some) } else { Ok(None) }
+    }
+
     /// Keep a version and its provenance, and refuse new loads of it. Retiring it again
     /// changes nothing.
     pub fn retire(&self, id: &str, version: &str, by: &str) -> Result<Resource> {

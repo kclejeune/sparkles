@@ -96,14 +96,16 @@ impl Fixture {
         let limits = crate::state::Limits::default();
         let mut ctx = context(dir, &self.meter, &opts, &limits);
         let cache = Cache::open(dir, dir)?;
-        cache.install(
-            &self.transfers,
-            &digest,
-            &raw,
-            grant,
-            &self.config,
-            &mut ctx,
-        )?;
+        let pins = || -> ApiResult<BTreeSet<String>> {
+            let mut pins = self.transfers.needed();
+            pins.extend(self.config.source_pin.iter().cloned());
+            Ok(pins)
+        };
+        let room = cache::Room {
+            limit: self.config.source_store_bytes,
+            pins: &pins,
+        };
+        cache.install(&self.transfers, &digest, &raw, grant, &room, &mut ctx)?;
         Ok(digest)
     }
 
@@ -239,6 +241,29 @@ fn eviction_spares_pins_and_shared_chunks_and_refuses_when_nothing_is_left() {
     assert_eq!(refused.0, StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(f.files(), files, "a refused install left files");
     assert_eq!(ok(f.read(&pinned, "u")).unwrap(), kept);
+}
+
+#[test]
+fn a_file_that_a_running_operation_needs_stays_until_it_ends() {
+    let mut f = Fixture::new();
+    let a = ok(f.install(&noise(1, 2 * MIB), &public()));
+    let b = ok(f.install(&noise(2, 2 * MIB), &public()));
+    f.config.source_store_bytes = f.used();
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    let object = File::options().write(true).open(f.object(&a)).unwrap();
+    object.set_modified(epoch).unwrap();
+
+    let first = f.transfers.need([a.clone()].into());
+    let second = f.transfers.need([a.clone()].into());
+    drop(first);
+    let c = ok(f.install(&noise(3, MIB), &public()));
+    assert!(f.object(&a).exists(), "a needed file was evicted");
+    assert!(!f.object(&b).exists());
+    drop(second);
+    assert!(f.transfers.needed().is_empty());
+    ok(f.install(&noise(4, 2 * MIB), &public()));
+    assert!(!f.object(&a).exists());
+    assert!(f.object(&c).exists());
 }
 
 #[test]
@@ -630,6 +655,11 @@ impl Download {
 
     /// Returns the outcome and the prefix that the next attempt starts from.
     async fn run(&self, remote: &Remote) -> (ApiResult<()>, Vec<u8>) {
+        let (result, prefix) = self.transfer(remote).await;
+        (result.map_err(|e| e.error), prefix)
+    }
+
+    async fn transfer(&self, remote: &Remote) -> (Result<(), Failed>, Vec<u8>) {
         let opts = WriteOptions {
             deadline: Some(Instant::now() + Duration::from_secs(20)),
             ..Default::default()
@@ -639,7 +669,7 @@ impl Download {
         let result = remote
             .download(&mut partial, &mut ctx, &self.digest)
             .await
-            .and_then(|()| ctx.verify(&self.digest));
+            .and_then(|()| ctx.verify(&self.digest).map_err(Failed::from));
         (result, fs::read(&partial.path).unwrap())
     }
 }
@@ -865,10 +895,27 @@ async fn transient_statuses_are_retried_without_losing_the_prefix() {
         }
     });
     let d = Download::new(&bytes);
-    let (result, prefix) = d.run(&remote).await;
-    assert!(result.is_err());
+    let (result, prefix) = d.transfer(&remote).await;
+    let failed = result.err().unwrap();
+    assert_eq!(failed.retry_after, Some(Duration::from_secs(3600)));
     assert_eq!(prefix, bytes[..2 * n]);
     server.abort();
+
+    // The first request keeps the pause as well, also when the retries end it.
+    for (after, requests) in [(3600, 1), (0, 3)] {
+        let (listener, remote) = origin("/data.nt").await;
+        let server = tokio::spawn(async move {
+            for _ in 0..requests {
+                let (mut socket, _) = request(&listener).await;
+                let after = format!("Retry-After: {after}\r\n");
+                reply(&mut socket, "503 Service Unavailable", &after, b"").await;
+            }
+        });
+        let (result, _) = Download::new(&bytes).transfer(&remote).await;
+        let failed = result.err().unwrap();
+        assert_eq!(failed.retry_after, Some(Duration::from_secs(after)));
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1042,7 +1089,8 @@ mod s3 {
             let key = "b".repeat(64);
             let mut partial =
                 Partial::open(&transfers, dir.path(), &key, &public(), 1 << 30, &opts)?;
-            remote.download(&mut partial, &mut ctx, &key).await?;
+            let done = remote.download(&mut partial, &mut ctx, &key).await;
+            done.map_err(|e| e.error)?;
             ApiResult::Ok(ctx.digest.finalize())
         };
         assert!(run(&before.etag).await.is_err());
@@ -1405,4 +1453,29 @@ fn the_totals_equal_the_disk_and_a_shared_object_changes_no_other_size() {
     fs::write(&object, format!("{text}trailing\n")).unwrap();
     assert!(measure(&f, &b, "b").is_none());
     assert_eq!(measure(&f, &a, "a"), Some(size));
+}
+
+#[test]
+fn chunks_that_a_crash_left_count_as_stored_and_not_as_savings() {
+    let mut f = Fixture::new();
+    let first = noise(1, 4 * MIB);
+    let mut second = first.clone();
+    second.extend(noise(2, MIB));
+    ok(f.install(&first, &public()));
+    ok(f.install(&second, &public()));
+    let totals = |f: &Fixture| {
+        let cache = ok(Cache::existing(f.dir.path())).unwrap();
+        ok(cache.totals(&BTreeSet::new(), &f.meter, &WriteOptions::default()))
+    };
+    let before = totals(&f);
+    assert!(before.saved_bytes > 0);
+    f.crash("chunks-published", &noise(3, 6 * MIB));
+    f.restart();
+    let left = totals(&f);
+    assert!(left.chunk_bytes > before.chunk_bytes);
+    assert_eq!(left.stored_bytes, f.used());
+    assert_eq!(left.saved_bytes, before.saved_bytes);
+    // the next install sweeps them
+    ok(f.install(&first, &public()));
+    assert_eq!(totals(&f), before);
 }

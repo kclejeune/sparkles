@@ -3391,7 +3391,7 @@ export interface paths {
         put?: never;
         /**
          * Check upstream for a new version
-         * @description Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). Needs a read-write catalog grant for the resource and accepted terms.
+         * @description Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). When the schedule or the resource changes during the check, it records nothing but the bytes it fetched (`409 source-check-superseded`). Needs a read-write catalog grant for the resource and accepted terms.
          */
         post: operations["checkResource"];
         delete?: never;
@@ -3624,7 +3624,7 @@ export interface paths {
         put?: never;
         /**
          * Promote a version to a mirror
-         * @description Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the version that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.
+         * @description Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the files that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.
          */
         post: operations["mirrorResourceVersion"];
         delete?: never;
@@ -4135,7 +4135,7 @@ export interface paths {
         put?: never;
         /**
          * Plan a source load
-         * @description Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.
+         * @description Resolves pinned single-graph distributions without downloading. A retired version is refused (`409 version-retired`). Needs a catalog grant for each source, and a hidden source answers as one that does not exist.
          */
         post: operations["planCatalogLoad"];
         delete?: never;
@@ -30943,6 +30943,7 @@ export interface operations {
             429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -31410,6 +31411,7 @@ export interface operations {
             409: components["responses"]["Conflict"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -31577,6 +31579,7 @@ export interface operations {
             409: components["responses"]["Conflict"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -33134,6 +33137,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };

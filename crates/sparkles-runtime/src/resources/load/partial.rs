@@ -19,6 +19,26 @@ pub(in crate::resources) struct Transfers {
     /// The bytes in each store whose orphans are gone. A store is absent until its first
     /// install in this process, and while an install changes it.
     pub(super) stores: parking_lot::Mutex<BTreeMap<PathBuf, u64>>,
+    /// The digests that running operations need in the store until they end, with the
+    /// number of operations.
+    needed: parking_lot::Mutex<BTreeMap<String, usize>>,
+}
+
+/// Keeps digests from eviction until it is dropped.
+pub(super) struct Needed<'a>(&'a Transfers, BTreeSet<String>);
+
+impl Drop for Needed<'_> {
+    fn drop(&mut self) {
+        let mut needed = self.0.needed.lock();
+        for digest in &self.1 {
+            if let Some(n) = needed.get_mut(digest) {
+                *n -= 1;
+                if *n == 0 {
+                    needed.remove(digest);
+                }
+            }
+        }
+    }
 }
 
 /// The saved prefixes of a data directory.
@@ -32,6 +52,18 @@ pub(in crate::resources) struct Held {
 }
 
 impl Transfers {
+    pub(super) fn need(&self, digests: BTreeSet<String>) -> Needed<'_> {
+        let mut needed = self.needed.lock();
+        for digest in &digests {
+            *needed.entry(digest.clone()).or_default() += 1;
+        }
+        Needed(self, digests)
+    }
+
+    pub(super) fn needed(&self) -> BTreeSet<String> {
+        self.needed.lock().keys().cloned().collect()
+    }
+
     pub(super) fn held(&self, data: &Path, opts: &WriteOptions) -> ApiResult<Held> {
         let dir = data.join(PARTIALS);
         let mut held = Held {

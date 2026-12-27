@@ -709,7 +709,12 @@ unknown format disables checks and schedules and is never rewritten.
 * A stable URL can serve a new file while its registry document does not change, so a `304`
   for the document still checks the files of the entry.
 * Only completed files count against the byte budget. Scheduled checks show in the state of
-  the source and are not listed as tasks.
+  the source and are not listed as tasks. A completed file is counted before the next one
+  starts, whatever becomes of the check.
+* A check records its result, and adds a version, only while the schedule and the resource are
+  the ones it started with. Both are compared under the lock of the state file. A failure
+  counts as long as the watched entry and the resource are the same, so that the origin's
+  `Retry-After` is kept.
 * A schedule runs with the authority of its creator. Each run evaluates the creator's tier
   and does nothing when it is below read-write.
 
@@ -736,10 +741,12 @@ the previous snapshot available.
   graph and the end of the run are two commits. The first is fenced by the run's lease, which
   a promotion renews during a long transfer and checks before it publishes. A run that is
   claimed again finds its own commit and ends without another one.
-* The newest request decides, so it cancels the unfinished runs of other versions. A run
-  stores its requester, whose grants on the source and the dataset count when it executes
-  and when it publishes. Only identities that the server can resolve without a credential
-  can request one.
+* The newest request decides, so it cancels the unfinished runs for other files, also when
+  the mirror already holds its version. A run stores a digest of the files that the version
+  named, since a removed version can come back with others. An unchanged answer and the
+  commit both need the same files. A run stores its requester, whose grants on the source
+  and the dataset count when it executes and when it publishes. Only identities that the
+  server can resolve without a credential can request one.
 * A promotion is transactional and holds the parsed version in memory, because a bulk
   rebuild carries no managed-write capability.
 
@@ -750,8 +757,11 @@ removing its data from a dataset.
 
 A catalog with a retired version has format 4. A reload repeats an earlier load and stays
 allowed. The digests that mirrors and retired versions pin are computed from the bindings
-whenever the store is opened for a transfer, and nothing is stored. When the provenance of a
-dataset is not known, every retired version keeps its files.
+under the exclusive lock of the store when an installation has to evict, and nothing is
+stored. Retiring a version and writing a schedule hold the shared lock, so an eviction sees
+their pins. A promotion and a fetch name their digests in memory until they end, and a
+reload names those of retired versions. When the provenance of a dataset is not known, every
+retired version keeps its files.
 
 ### Accounting
 

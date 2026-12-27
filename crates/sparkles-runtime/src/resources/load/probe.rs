@@ -285,12 +285,16 @@ pub(in crate::resources) fn fetch_new(
     };
     context.check_size(now.byte_size.unwrap_or(0))?;
     let cache = cache::Cache::open(data, dir.path())?;
-    let config = pinned_config(st, &opts)?;
+    let keep = || pins(st, &opts);
+    let room = cache::Room {
+        limit: st.source_store.source_store_bytes,
+        pins: &keep,
+    };
     let transfers = &st.resources.transfers;
     let install = |raw: &Path, context: &mut Context<'_>| -> ApiResult<String> {
         let digest = recipe::hex(&context.digest.clone().finalize());
         progress.phase(Phase::Installing);
-        cache.install(transfers, &digest, raw, &grant, &config, context)?;
+        cache.install(transfers, &digest, raw, &grant, &room, context)?;
         Ok(digest)
     };
     let guard = |e: ApiError| {
@@ -330,13 +334,16 @@ pub(in crate::resources) fn fetch_new(
                     remote.download(&mut partial, &mut context, &key),
                     &opts,
                 ))
-                .map_err(ApiError::from)
+                .map_err(Failed::from)
                 .and_then(|r| r);
             if let Err(e) = result {
                 if tag.is_none() {
                     partial.discard()?;
                 }
-                return Err(guard(e).into());
+                return Err(Failed {
+                    error: guard(e.error),
+                    ..e
+                });
             }
             let digest = install(&partial.path, &mut context)?;
             partial.discard()?;
@@ -380,6 +387,9 @@ pub(in crate::resources) fn fetch(
         .prefix("fetch-")
         .tempdir_in(&staging)
         .map_err(sparkles::Error::from)?;
+    // a version that does not fit is refused instead of evicting its own files
+    let digests = plan.files.iter().map(|f| f.sha256.to_ascii_lowercase());
+    let _needed = st.resources.transfers.need(digests.collect());
     let paths = spool(st, &plan, data, dir.path(), &restricted, opts, progress)?;
     plan.files
         .into_iter()

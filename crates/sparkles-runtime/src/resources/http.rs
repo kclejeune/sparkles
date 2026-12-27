@@ -449,7 +449,9 @@ async fn retire(
     writable(&st)?;
     let by = p.id();
     blocking(move || {
-        let r = store(&st).acting(view.clone()).retire(&id, &version, &by)?;
+        // retiring pins the files that a graph still depends on
+        let retire = || store(&st).acting(view.clone()).retire(&id, &version, &by);
+        let r = super::load::unevicted(&st, retire)??;
         audit("resource_version_retire", &id, &by);
         Ok(answer(&st, &view, &r, StatusCode::OK))
     })

@@ -9,7 +9,7 @@
 
 use super::export::{self, GraphSelection, Graphs};
 use super::load;
-use super::recipe::{DocumentKind, Format, Input, Plan, Recipe};
+use super::recipe::{self, DocumentKind, Format, Input, Plan, Recipe};
 use super::task::{self, Progress};
 use super::{Error, Pin};
 use crate::auth::Principal;
@@ -88,6 +88,9 @@ struct Payload {
     resource: String,
     version: String,
     graph: String,
+    /// The [identity](recipe::identity) of the files that the version named when it was
+    /// asked for, since its name alone can come back with others.
+    files: String,
     /// The principal whose grants the run needs when it executes.
     requested_by: String,
 }
@@ -200,15 +203,19 @@ fn held(
     if settings(&ds.store)?.as_ref() != Some(&wanted.settings()) {
         return Ok(None);
     }
-    let pin = wanted.pin();
     Ok(current(st, &ds.store, &wanted.graph, opts)?
-        .filter(|(_, plan)| plan.files.iter().all(|f| f.source == pin))
+        .filter(|(_, plan)| recipe::identity(&plan.files) == wanted.files)
         .map(|(commit, _)| commit))
 }
 
 /// Refuse a promotion that `p` may not start or that the dataset cannot take, before a
-/// task is listed.
-fn admit(st: &AppState, p: &Principal, name: &str, wanted: &Payload) -> ApiResult<Arc<Dataset>> {
+/// task is listed. Returns the identity of the files that the version names now.
+fn admit(
+    st: &AppState,
+    p: &Principal,
+    name: &str,
+    wanted: &Payload,
+) -> ApiResult<(Arc<Dataset>, String)> {
     st.resources.grants.view(p).changes(&wanted.resource)?;
     // the refusal does not tell whether the dataset exists
     if !p.admin_everywhere(name) {
@@ -226,9 +233,10 @@ fn admit(st: &AppState, p: &Principal, name: &str, wanted: &Payload) -> ApiResul
             "a promotion outlives its request, so it needs a configured user or token",
         ));
     }
-    load::admit(st, &ds, p, &wanted.recipe(), None)?;
+    let opts = WriteOptions::default();
+    let (plan, _) = load::admitted(st, &ds, p, &wanted.recipe(), None, &opts)?;
     vacant(&ds.store, wanted)?;
-    Ok(ds)
+    Ok((ds, recipe::identity(&plan.files)))
 }
 
 /// The requester with the grants that it has now, while it administers the dataset.
@@ -313,9 +321,23 @@ fn enable(ds: &Dataset, wanted: &Payload) -> ApiResult<()> {
     Ok(())
 }
 
-/// Queue the run, or join the one that promotes the same version. The newest request
-/// decides, so every other unfinished run is cancelled.
-fn submit(st: &AppState, ds: &Dataset, wanted: &Payload) -> ApiResult<Uuid> {
+/// What a request leads to.
+enum Submitted {
+    /// The mirror already holds the version since this commit.
+    Held(u64),
+    Run(Uuid),
+}
+
+/// Queue the run, or join the one that promotes the same files. The newest request
+/// decides, so every other unfinished run is cancelled, also when the mirror already holds
+/// what is asked for. That is known only while no promotion runs, which `idle` tells.
+fn submit(
+    st: &AppState,
+    ds: &Dataset,
+    wanted: &Payload,
+    opts: &WriteOptions,
+    idle: bool,
+) -> ApiResult<Submitted> {
     let _one = st.resources.mirrors.submitting.lock();
     let jobs = ds.dataset.jobs();
     let caller = submitter();
@@ -342,7 +364,11 @@ fn submit(st: &AppState, ds: &Dataset, wanted: &Payload) -> ApiResult<Uuid> {
                     && jobs
                         .payload(run.id, &caller)?
                         .and_then(|v| serde_json::from_value::<Payload>(v).ok())
-                        .is_some_and(|p| p.pin() == wanted.pin() && p.graph == wanted.graph);
+                        .is_some_and(|p| {
+                            p.pin() == wanted.pin()
+                                && p.graph == wanted.graph
+                                && p.files == wanted.files
+                        });
                 if matches {
                     same = Some(run.id);
                 } else {
@@ -358,14 +384,17 @@ fn submit(st: &AppState, ds: &Dataset, wanted: &Payload) -> ApiResult<Uuid> {
     for run in others {
         cancel(ds, run)?;
     }
+    if idle && let Some(commit) = held(st, ds, wanted, opts)? {
+        return Ok(Submitted::Held(commit));
+    }
     if let Some(run) = same {
-        return Ok(run);
+        return Ok(Submitted::Run(run));
     }
     let payload = serde_json::to_value(wanted).map_err(|e| Error::Io(e.to_string()))?;
     let key = format!("source-mirror:{}", Uuid::new_v4());
     let mut submission = Submission::new(DEFINITION, payload, &key);
     submission.message = Some(format!("mirror {} {}", wanted.resource, wanted.version));
-    Ok(jobs.submit(&submission, &caller)?.run)
+    Ok(Submitted::Run(jobs.submit(&submission, &caller)?.run))
 }
 
 /// Cancel `run` unless it has ended meanwhile.
@@ -402,7 +431,11 @@ fn promote(
     opts: &WriteOptions,
     progress: &Progress,
 ) -> ApiResult<Mirrored> {
-    let ds = admit(st, p, name, wanted)?;
+    let (ds, files) = admit(st, p, name, wanted)?;
+    let wanted = &Payload {
+        files,
+        ..wanted.clone()
+    };
     let answer = |commit, changed| Mirrored {
         resource: wanted.resource.clone(),
         version: wanted.version.clone(),
@@ -414,12 +447,10 @@ fn promote(
     // With the turn first, the background worker leaves the run to this request.
     let mut turn = st.resources.mirrors.turn(&ds);
     enable(&ds, wanted)?;
-    if turn.is_some()
-        && let Some(commit) = held(st, &ds, wanted, opts)?
-    {
-        return Ok(answer(commit, false));
-    }
-    let run = submit(st, &ds, wanted)?;
+    let run = match submit(st, &ds, wanted, opts, turn.is_some())? {
+        Submitted::Held(commit) => return Ok(answer(commit, false)),
+        Submitted::Run(run) => run,
+    };
     tracing::info!(
         target: "sparkles::audit",
         event = "resource_mirror",
@@ -565,6 +596,10 @@ fn run(
             }
         })
     };
+    let promotion = load::Promotion {
+        files: wanted.files.clone(),
+        lease,
+    };
     let ended = sparkles::task::Cancellation::from_flags([lost.clone()]);
     let opts = WriteOptions {
         cancellation: Some(
@@ -601,7 +636,7 @@ fn run(
             None,
             opts,
             progress,
-            Some(lease),
+            Some(promotion),
         );
         drop(done);
         loaded
@@ -669,6 +704,8 @@ pub(super) async fn mirror(
         resource: resource.clone(),
         version,
         graph,
+        // known once the request is admitted
+        files: String::new(),
         requested_by: crate::evidence::principal_iri(&p).as_str().to_owned(),
     };
     let (asked, name) = (wanted.clone(), dataset.clone());

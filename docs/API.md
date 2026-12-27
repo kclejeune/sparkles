@@ -9326,10 +9326,12 @@ reached over plain HTTP at any hop stays a proposal with a `blocked` reason, unl
 `--source-insecure-promotion ID` exempts the resource.
 
 At most four checks run at once and one for each host. A failure pauses the schedule for 15
-minutes, doubling up to a day. An origin's `Retry-After`, up to a week, also makes requested checks
-answer `429 source-retry-later`. `--source-check-bytes` limits the completed files that
-checks fetch for one source in a UTC day to 32 GiB by default, and `429 source-check-budget`
-reports the limit.
+minutes, doubling up to a day. An origin's `Retry-After`, up to a week, also makes requested
+checks answer `429 source-retry-later`. Replacing the schedule or changing the resource ends
+a running check with `409 source-check-superseded`, which records nothing but the bytes it
+fetched and never adds a version. `--source-check-bytes` limits the completed files that
+checks fetch for one source in a UTC day, also those of cancelled checks, to 32 GiB by
+default, and `429 source-check-budget` reports the limit.
 
 The state is the file `source-state.json` in the data directory. A server that cannot read it
 answers `503 source-state-unreadable`, runs no checks and leaves the file unchanged. It holds
@@ -9358,29 +9360,34 @@ holds data (`409 mirror-exists`). A graph with other data is refused with
 A promotion verifies the files like a load and replaces the graph in one commit with a
 source manifest, so readers see the old or the new version and never a mixture. The answer
 names the `commit`, and `changed` is false when the mirror already held the version, which
-commits nothing. The `mirror` member of a binding in the [usage](#storage-accounting) marks
-the graph. A promotion parses the version in memory, so the version has to fit the memory
-budget of a transaction. Item [1816](ROADMAP-DETAILS.md#tier-3-big-bets) covers larger ones.
+commits nothing. A version that was removed and added again with other files is another
+promotion. The `mirror` member of a binding in the [usage](#storage-accounting) marks the
+graph. A promotion parses the version in memory, so the version has to fit the memory budget
+of a transaction. Item [1816](ROADMAP-DETAILS.md#tier-3-big-bets) covers larger ones.
 
 A promotion is a durable job of the dataset, so it enables the dataset's
 [jobs](#durable-jobs) and adds the definition `source-mirror`, which only the server submits
 and runs. A server that stops during a promotion keeps the old version, and the next server
-continues the job. The newest request decides which version a mirror gets, and an unfinished
-promotion of another version ends with `409 mirror-superseded`. Cancelling the task or the
-request cancels the job.
+continues the job with the files that the version named when it was requested. The newest
+request decides which version a mirror gets, and an unfinished promotion of other files ends
+with `409 mirror-superseded`, even when the mirror already holds the requested version.
+Cancelling the task or the request cancels the job.
 
 The request needs a read-write grant for the resource, accepted terms and `admin` on every
 branch and graph of the dataset. These are checked again before the commit. Because a
 promotion can outlive its request, the caller has to be a configured user or token, an owner
 of a token among them. Single sign-on and proxy identities are refused with `403`.
 
-`POST /$/resources/{id}/versions/{version}/retire` retires a version. Its record, digests and
-provenance stay, and a load that used it can be repeated from its manifest. Plans, new loads,
-fetches and promotions of the version answer `409 version-retired`. The current version is
-then the newest one that is not retired. The source store keeps the files of a retired
-version while a graph was last loaded from them, a mirror holds them or a schedule checks
-them, and it keeps the files of the version that each mirror holds. Retiring cannot be
-undone, and removing the version still removes its record.
+`POST /$/resources/{id}/versions/{version}/retire` retires a version. Its record, digests
+and provenance stay, and a load that used it can be repeated from its manifest. Plans, new
+loads, fetches and promotions of the version answer `409 version-retired`. The current
+version is then the newest one that is not retired. The source store keeps the files of a
+retired version while a graph was last loaded from them, a mirror holds them or a schedule
+checks them, and it keeps the files of the version that each mirror holds. A running
+promotion also keeps all of its files, so the quota needs room for the old and the new
+version, and `507 source-quota` ends a promotion that does not fit. A fetch keeps its files
+in the same way. Retiring cannot be undone, and removing the version still removes its
+record.
 
 #### Storage accounting
 
@@ -9396,10 +9403,12 @@ readable dataset is partly unknown, as after a merge, or cannot be read.
 
 `GET /$/sources/storage` needs server `admin`, since its figures count every resource.
 `storedBytes` is the size of all chunks and object manifests, which the quota limits.
-`savedBytes` is what sharing chunks saves, `pinnedBytes` covers the unique chunks and the
-manifests of pinned files, and `reclaimableBytes` is what evicting every other file would
-free. `partials` counts the saved prefixes of transfers. The request reads every object
-manifest and the size of every chunk file, and it delays new installations meanwhile.
+`savedBytes` is what sharing chunks saves, and chunks that a crash left without an object
+count only as stored until the next installation removes them. `pinnedBytes` covers the
+unique chunks and the manifests of pinned files, and `reclaimableBytes` is what evicting
+every other file would free. `partials` counts the saved prefixes of transfers. The request
+reads every object manifest and the size of every chunk file, and it delays new
+installations meanwhile.
 
 A manifest records the authoring dataset ID. The commit annotation binds its
 digest until pruning, when a checkpoint retains the digests needed to resolve

@@ -313,3 +313,145 @@ async fn a_catalog_with_a_retired_version_needs_format_4() {
     assert_eq!(r.json()["code"], "catalog-unreadable", "{}", r.text());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), older);
 }
+
+/// Stop the server during the promotion of version 2 and start it again.
+async fn interrupted(s: AuthServer, origin: &Origin, body: &str) -> AuthServer {
+    let task = stalled(&s, origin, body).await;
+    s.state.resources.stop.store(true, Ordering::Relaxed);
+    until(&s, "carol", &task, ended).await;
+    // the task's thread lets go of the dataset
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = s.restart();
+    origin.requests();
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_for_the_held_version_ends_an_older_promotion() {
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let s = versions(&origin, TRIPLE, &body).await;
+    let to = target("wiki-db", GRAPH);
+    let r = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let s = interrupted(s, &origin, &body).await;
+    let r = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["changed"], false);
+    // the promotion that the earlier process left does not come back
+    mirror::tick(&s.state, &tokio::runtime::Handle::current());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(origin.requests().is_empty());
+    assert_eq!(bindings(&s).await, holds("1"));
+}
+
+/// Remove a version of `open` and add it again with the file at `path`.
+async fn replaced(s: &AuthServer, origin: &Origin, version: &str, path: &'static str, body: &str) {
+    origin.serve(path, file(&format!("\"{path}\""), body));
+    let uri = format!("/$/resources/open/versions/{version}");
+    let r = send(s, "carol", "DELETE", &uri, None).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let new = json!({"version": version, "distributions": [
+        {"url": origin.at(path), "sha256": sha256(body)}]});
+    let uri = "/$/resources/open/versions";
+    let r = send(s, "carol", "POST", uri, Some(&new)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_names_other_files_is_another_promotion() {
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let s = versions(&origin, TRIPLE, &body).await;
+    let to = target("wiki-db", GRAPH);
+    let r = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let new = triples(0..3);
+    replaced(&s, &origin, "1", "/3.nt", &new).await;
+    let r = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["changed"], true);
+    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    assert_eq!(usage.json()["bindings"][0]["sha256"], sha256(&new));
+
+    // a promotion that continues after a restart takes only the files it was asked for
+    let s = interrupted(s, &origin, &body).await;
+    replaced(&s, &origin, "2", "/4.nt", &triples(0..4)).await;
+    mirror::tick(&s.state, &tokio::runtime::Handle::current());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(origin.requests().is_empty());
+    assert_eq!(bindings(&s).await, holds("1"));
+    let r = mirrored(&s, "carol", "2", &to).await;
+    assert_eq!(r.json()["changed"], true, "{}", r.text());
+    assert_eq!(bindings(&s).await, holds("2"));
+}
+
+/// A server whose store holds `BYTES`. `carol` administers its dataset `wiki-db`.
+fn bounded<const BYTES: u64>() -> AuthServer {
+    let s = AuthServer::build(Fixture::default(), |d, c, f| {
+        configured(d, c, f, |st, _| {
+            st.source_store.source_store_bytes = BYTES;
+        })
+    });
+    s.state.attach("wiki-db", DbType::Persistent, None).unwrap();
+    s
+}
+
+/// About half of the size of `triples` is incompressible, so 2,000 of them store between
+/// 125 and 200 KB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_that_does_not_fit_evicts_none_of_its_own_files() {
+    let s = bounded::<250_000>();
+    let origin = Origin::new().await;
+    let (a, b) = (triples(0..2_000), triples(2_000..4_000));
+    origin.serve("/1.nt", file("\"a\"", &a));
+    origin.serve("/2.nt", file("\"b\"", &b));
+    let mut two = source("open", &origin.at("/1.nt"));
+    two["versions"][0]["distributions"] = json!([
+        {"url": origin.at("/1.nt"), "sha256": sha256(&a)},
+        {"url": origin.at("/2.nt"), "sha256": sha256(&b)}]);
+    add(&s, two).await;
+    grant(&s, &[("user:carol", "open", "read-write")]).await;
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert_eq!(r.json()["code"], "source-quota");
+    assert!(bindings(&s).await.is_empty());
+    // an ordinary load keeps no file, so the second one replaces the first
+    let uri = "/$/sources/wiki-db/load";
+    let r = send(&s, "carol", "POST", uri, Some(&recipe("open"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_does_not_evict_what_a_mirror_got_meanwhile() {
+    // the big file fits alone and not beside the mirror
+    let s = bounded::<500_000>();
+    let origin = Origin::new().await;
+    let (kept, big) = (triples(0..4_000), triples(4_000..9_000));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Served {
+        gate: Some(gate.clone()),
+        ..file("\"big\"", &big)
+    };
+    origin.serve("/1.nt", file("\"kept\"", &kept));
+    origin.serve("/big.nt", held);
+    add(&s, source_of("open", &origin.at("/1.nt"), &kept)).await;
+    add(&s, source_of("big", &origin.at("/big.nt"), &big)).await;
+    grant(&s, &[("user:carol", "*", "read-write")]).await;
+    let uri = "/$/sources/wiki-db/load?async=true";
+    let r = send(&s, "carol", "POST", uri, Some(&recipe("big"))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    until(&s, "carol", &task, |t| {
+        t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+    })
+    .await;
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    gate.add_permits(100);
+    let end = until(&s, "carol", &task, ended).await;
+    assert_eq!(end["state"], "failed", "{end}");
+    assert_eq!(pinned(&s).await, 1);
+    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    assert!(usage.json()["storedBytes"].as_u64() > Some(0));
+}

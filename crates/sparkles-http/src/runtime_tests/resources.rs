@@ -410,7 +410,7 @@ fn a_file_of_an_unknown_format_is_refused_and_kept() {
         );
     }
     // a newer unknown format is refused and left untouched
-    let newer = br#"{"format": 4, "resources": []}"#;
+    let newer = br#"{"format": 5, "resources": []}"#;
     std::fs::write(&f, newer).unwrap();
     let e = r.read().unwrap_err();
     assert!(

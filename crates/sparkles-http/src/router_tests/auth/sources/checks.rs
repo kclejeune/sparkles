@@ -18,6 +18,10 @@ struct Served {
     stall: bool,
     /// Accept the request and never answer.
     silent: bool,
+    /// Send the rest of a whole answer once this has a permit.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// What the path serves after this answer.
+    next: Option<Box<Served>>,
 }
 
 fn file(etag: &str, body: &str) -> Served {
@@ -70,7 +74,15 @@ impl Origin {
                 key.eq_ignore_ascii_case(name).then(|| value.trim())
             })
         };
-        let served = self.files.lock().get(path.as_str()).cloned()?;
+        let served = {
+            let mut files = self.files.lock();
+            let entry = files.get_mut(path.as_str())?;
+            let served = entry.clone();
+            if let Some(next) = entry.next.take() {
+                *entry = *next;
+            }
+            served
+        };
         let range = header("range").unwrap_or_default();
         self.seen.lock().push(format!("{path} {range}"));
         if served.silent {
@@ -100,10 +112,19 @@ impl Origin {
             body.len(),
             served.headers
         );
-        let stalled = served.stall && from.is_none();
+        let gate = served.gate.clone().filter(|_| from.is_none());
+        let stalled = from.is_none() && (served.stall || gate.is_some());
         let sent = if stalled { &body[..BLOCK + 10] } else { body };
         socket.write_all(head.as_bytes()).await.ok()?;
         socket.write_all(sent.as_bytes()).await.ok()?;
+        if let Some(gate) = gate {
+            let rest = body[sent.len()..].to_owned();
+            tokio::spawn(async move {
+                let _permit = gate.acquire().await;
+                let _ = socket.write_all(rest.as_bytes()).await;
+            });
+            return None;
+        }
         stalled.then_some(socket)
     }
 
@@ -496,4 +517,169 @@ async fn a_pinned_fetch_fills_the_store_without_a_commit() {
     let uri = "/$/resources/other/versions/1/fetch";
     let r = send(&s, "bob", "POST", uri, None).await;
     assert!(!r.status.is_success(), "{}", r.text());
+}
+
+/// Wait until the check of `open` that runs now has ended, and check again.
+async fn after_the_running_check(s: &AuthServer) -> J {
+    for _ in 0..2_000 {
+        let r = check(s, "open").await;
+        if r.json()["code"] != "source-check-running" {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            return r.json();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the check did not end");
+}
+
+async fn version_count(s: &AuthServer) -> usize {
+    let r = send(s, "bob", "GET", "/$/resources/open", None).await;
+    r.json()["versions"].as_array().unwrap().len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_schedule_ends_the_check_of_the_earlier_one() {
+    let s = AuthServer::build(Fixture::default(), |d, c, f| {
+        configured(d, c, f, |st, _| {
+            st.source_store.source_insecure_promotion = vec!["open".into()];
+        })
+    });
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Served {
+        gate: Some(gate.clone()),
+        ..file("\"two\"", &body)
+    };
+    origin.serve("/a.nt", held);
+    origin.serve("/b.nt", file("\"one\"", TRIPLE));
+    monitored(&s, &origin.at("/a.nt")).await;
+    let plan = json!({"intervalSeconds": 900, "promote": true});
+    schedule(&s, "open", plan).await;
+    monitor::tick(&s.state, &tokio::runtime::Handle::current());
+    // the probe and the transfer
+    let mut requests = 0;
+    for _ in 0..2_000 {
+        requests += origin.requests().len();
+        if requests >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(requests, 2);
+    let watch = json!({"url": origin.at("/b.nt")});
+    let r = schedule(&s, "open", json!({"watch": watch, "promote": false})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    gate.add_permits(100);
+
+    let next = after_the_running_check(&s).await;
+    assert_eq!(next["result"], "unchanged", "{next}");
+    assert_eq!(version_count(&s).await, 1, "the old schedule promoted");
+    let now = state(&s, "open").await;
+    assert_eq!(now["proposal"], J::Null, "{now}");
+    // the bytes of the superseded check still count
+    assert_eq!(now["fetchedToday"], body.len() + TRIPLE.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_records_nothing_once_its_schedule_or_resource_changed() {
+    let s = auth_server();
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    monitored(&s, &origin.at("/a.nt")).await;
+    for change in ["schedule", "resource"] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Served {
+            gate: Some(gate.clone()),
+            ..file("\"two\"", &body)
+        };
+        origin.serve("/a.nt", held);
+        let route = "/$/resources/open/check?async=true";
+        let r = send(&s, "bob", "POST", route, None).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let task = r.json();
+        until(&s, "bob", &task, |t| {
+            t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+        })
+        .await;
+        if change == "schedule" {
+            schedule(&s, "open", json!({"intervalSeconds": 900})).await;
+        } else {
+            let version = json!({"version": "2", "distributions": [
+                {"url": origin.at("/b.nt"), "sha256": sha256("else")}]});
+            let uri = "/$/resources/open/versions";
+            let r = send(&s, "bob", "POST", uri, Some(&version)).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        }
+        gate.add_permits(100);
+        let end = until(&s, "bob", &task, ended).await;
+        assert_eq!(end["state"], "failed", "{change}: {end}");
+        let now = state(&s, "open").await;
+        assert_eq!(now["lastCheck"], J::Null, "{change}: {now}");
+        assert_eq!(now["proposal"], J::Null, "{change}: {now}");
+        assert_eq!(now["failures"], 0, "{change}: {now}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_transfer_keeps_the_pause_that_the_origin_asked_for() {
+    let s = auth_server();
+    let origin = Origin::new().await;
+    let busy = Served {
+        status: Some("429 Too Many Requests"),
+        headers: "Retry-After: 3600\r\n".into(),
+        ..file("\"none\"", "")
+    };
+    // the check itself is answered, and the transfer is not
+    let first = Served {
+        next: Some(Box::new(busy)),
+        ..file("\"two\"", &triples(0..3))
+    };
+    origin.serve("/a.nt", first);
+    monitored(&s, &origin.at("/a.nt")).await;
+    let r = check(&s, "open").await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.text());
+    assert_eq!(origin.requests().len(), 2);
+    let failed = state(&s, "open").await;
+    let retry = failed["retryAt"].as_str().expect("the origin's pause");
+    let retry = chrono::DateTime::parse_from_rfc3339(retry).unwrap();
+    assert!(retry > chrono::Utc::now() + chrono::Duration::minutes(50));
+    let r = check(&s, "open").await;
+    assert_eq!(r.json()["code"], "source-retry-later", "{}", r.text());
+    assert!(origin.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_check_counts_the_files_that_it_completed() {
+    let s = auth_server();
+    let origin = Origin::new().await;
+    let small = triples(0..3);
+    let stalled = Served {
+        stall: true,
+        ..file("\"big\"", &triples(0..5_000))
+    };
+    origin.serve("/a.nt", file("\"small\"", &small));
+    origin.serve("/b.nt", stalled);
+    let mut two = source("open", &origin.at("/a.nt"));
+    two["versions"][0]["distributions"] = json!([
+        {"url": origin.at("/a.nt"), "sha256": sha256("a")},
+        {"url": origin.at("/b.nt"), "sha256": sha256("b")}]);
+    add(&s, two).await;
+    grant(&s, &[("user:bob", "open", "read-write")]).await;
+    let route = "/$/resources/open/check?async=true";
+    let r = send(&s, "bob", "POST", route, None).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    until(&s, "bob", &task, |t| {
+        t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+    })
+    .await;
+    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    send(&s, "bob", "DELETE", &uri, None).await;
+    let cancelled = until(&s, "bob", &task, ended).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let s = s.restart();
+    let now = state(&s, "open").await;
+    assert_eq!(now["fetchedToday"], small.len(), "{now}");
+    assert_eq!(now["lastCheck"], J::Null);
 }

@@ -620,13 +620,15 @@ pub(super) use location::Location;
 pub use location::SourceConfig;
 pub(super) use partial::{Held, Transfers};
 pub(super) use probe::{
-    Failed, Found, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
+    Failed, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
 };
 
-/// The digests that the store never evicts: those of the operator, and those that mirrors
-/// and retired versions still need.
+/// The digests that the store does not evict now: those of the operator, those that mirrors
+/// and retired versions still need, and those of running promotions.
 pub(super) fn pins(st: &AppState, opts: &WriteOptions) -> ApiResult<BTreeSet<String>> {
-    let mut pins = super::usage::retained(st, opts)?;
+    // first, since a promotion that ends after this has published its manifest
+    let mut pins = st.resources.transfers.needed();
+    pins.extend(super::usage::retained(st, opts)?);
     pins.extend(
         st.source_store
             .source_pin
@@ -636,12 +638,16 @@ pub(super) fn pins(st: &AppState, opts: &WriteOptions) -> ApiResult<BTreeSet<Str
     Ok(pins)
 }
 
-/// The configuration of the store with every pinned digest.
-fn pinned_config(st: &AppState, opts: &WriteOptions) -> ApiResult<SourceConfig> {
-    Ok(SourceConfig {
-        source_pin: pins(st, opts)?.into_iter().collect(),
-        ..st.source_store.clone()
-    })
+/// Run a change that can pin files, such as the retirement of a version, while nothing is
+/// evicted. A store that cannot be opened evicts nothing.
+pub(super) fn unevicted<T>(st: &AppState, f: impl FnOnce() -> T) -> ApiResult<T> {
+    if st.data_dir.as_os_str().is_empty() {
+        return Ok(f());
+    }
+    match cache::Cache::existing(&st.data_dir) {
+        Ok(Some(cache)) => cache.unevicted(&WriteOptions::default(), f),
+        _ => Ok(f()),
+    }
 }
 
 /// The sizes of stored objects, each asked for by the SHA-256 digests of some URLs. An
@@ -771,7 +777,6 @@ struct Spool<'a> {
     data: &'a Path,
     dir: &'a Path,
     policy: &'a OutboundPolicy,
-    config: SourceConfig,
     deadline: Instant,
 }
 
@@ -808,7 +813,12 @@ impl Spool<'_> {
             return Ok(public);
         }
         let resources = &self.st.resources;
-        let config = &self.config;
+        let (st, opts) = (self.st, context.opts);
+        let keep = || pins(st, opts);
+        let room = cache::Room {
+            limit: st.source_store.source_store_bytes,
+            pins: &keep,
+        };
         let install = |raw: &Path, context: &mut Context<'_>| {
             context.progress.phase(Phase::Installing);
             cache.install(
@@ -816,7 +826,7 @@ impl Spool<'_> {
                 wanted.digest,
                 raw,
                 wanted.grant,
-                config,
+                &room,
                 context,
             )
         };
@@ -840,7 +850,7 @@ impl Spool<'_> {
                     self.data,
                     wanted.digest,
                     wanted.grant,
-                    config.source_partial_bytes,
+                    st.source_store.source_partial_bytes,
                     context.opts,
                 )?;
                 // Another load can have finished this distribution during the wait.
@@ -916,7 +926,7 @@ impl Spool<'_> {
                 opts,
             ))
             .map_err(|e| (crate::http::ApiError::from(e), false))?
-            .map_err(|e| (e, false))
+            .map_err(|e| (e.error, false))
     }
 }
 
@@ -988,7 +998,6 @@ fn spool(
         data,
         dir,
         policy: &policy,
-        config: pinned_config(st, opts)?,
         deadline,
     };
     let mut disk = BodyBudget::new(&st.limits);
@@ -1078,7 +1087,7 @@ pub struct Loaded {
 }
 
 /// The plan that `p` may load into `ds` now, and its pins with restricted terms.
-fn admitted(
+pub(super) fn admitted(
     st: &AppState,
     ds: &Dataset,
     p: &Principal,
@@ -1149,11 +1158,38 @@ pub fn execute(
     execute_with(st, ds, p, recipe, previous, opts, &progress, None)
 }
 
+/// The digests that a load needs in the store until its commit: all of a promotion, and
+/// otherwise those of retired versions, which the commit pins again.
+fn needed(
+    st: &AppState,
+    plan: &Plan,
+    promotes: bool,
+    opts: &WriteOptions,
+) -> ApiResult<BTreeSet<String>> {
+    let catalog = read_catalog(st, opts)?;
+    let kept = |pin: &Pin| {
+        promotes || recipe::resolve(&catalog, pin).is_ok_and(|(_, v)| v.retired.is_some())
+    };
+    Ok(plan
+        .files
+        .iter()
+        .filter(|f| kept(&f.source))
+        .map(|f| f.sha256.to_ascii_lowercase())
+        .collect())
+}
+
 /// Whether the durable run that a load belongs to may still publish.
 pub(super) type Lease = Arc<dyn Fn() -> sparkles::Result<()> + Send + Sync>;
 
-/// [`execute`] with its progress and cancellation in a task. With a lease the load is the
-/// promotion of a mirror, whose graph only it may write.
+/// The durable run that a load belongs to.
+pub(super) struct Promotion {
+    /// The [identity](recipe::identity) of the files that were asked for.
+    pub files: String,
+    pub lease: Lease,
+}
+
+/// [`execute`] with its progress and cancellation in a task. A promotion loads a mirror,
+/// whose graph only it may write.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_with(
     st: &Arc<AppState>,
@@ -1163,7 +1199,7 @@ pub(super) fn execute_with(
     previous: Option<(u64, Plan)>,
     mut opts: WriteOptions,
     progress: &Progress,
-    lease: Option<Lease>,
+    promotion: Option<Promotion>,
 ) -> ApiResult<Loaded> {
     let stop = sparkles::task::Cancellation::from_flags([st.resources.stop.clone()]);
     opts.cancellation = Some(
@@ -1174,6 +1210,19 @@ pub(super) fn execute_with(
     opts.check()?;
     let old = previous.as_ref().map(|(_, plan)| plan);
     let (plan, restricted) = admitted(st, ds, p, &recipe, old, &opts)?;
+    if promotion
+        .as_ref()
+        .is_some_and(|run| run.files != recipe::identity(&plan.files))
+    {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "source-plan-changed",
+            "the version no longer names the files that the promotion was asked for",
+        ));
+    }
+    let lease = promotion.map(|run| run.lease);
+    let needed = needed(st, &plan, lease.is_some(), &opts)?;
+    let _needed = st.resources.transfers.need(needed);
 
     let data_dir = if st.data_dir.as_os_str().is_empty() {
         ds.store

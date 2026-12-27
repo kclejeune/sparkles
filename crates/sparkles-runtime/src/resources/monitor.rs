@@ -419,6 +419,48 @@ impl Store {
         Ok(out.expect("the change ran"))
     }
 
+    /// Record what a check of `r` learned, unless the resource changed since or `fence`
+    /// refuses the state as it is now. A change of the schedule waits for `f`, which can
+    /// still give up by returning false. Returns `None` when nothing was recorded.
+    fn finish(
+        &self,
+        st: &AppState,
+        r: &Resource,
+        fence: impl FnOnce(&Source) -> bool,
+        f: impl FnOnce(&mut Source) -> bool,
+    ) -> Result<Option<Source>> {
+        let mut out = None;
+        self.change(&r.id, |old| {
+            let mut new = match &old {
+                Some(s) if s.since != r.created.at => return old,
+                Some(s) => s.clone(),
+                None => Source::new(r),
+            };
+            let same = st
+                .resources
+                .read()
+                .is_ok_and(|c| super::find(&c, &r.id) == Some(r));
+            if !same || !fence(&new) || !f(&mut new) {
+                return old;
+            }
+            out = Some(new.clone());
+            Some(new)
+        })?;
+        Ok(out)
+    }
+
+    /// Count the bytes of a file that a check completed, whatever becomes of the check.
+    fn charge(&self, r: &Resource, spent: &Spent) -> Result<()> {
+        self.change(&r.id, |old| match old {
+            // the id belongs to a new resource
+            Some(s) if s.since != r.created.at => Some(s),
+            old => Some(Source {
+                spent: spent.clone(),
+                ..old.unwrap_or_else(|| Source::new(r))
+            }),
+        })
+    }
+
     /// Drop the state of a removed resource. An entry that stays is ignored, since a new
     /// resource with the id has another creation time.
     pub(super) fn forget(&self, id: &str) {
@@ -630,20 +672,19 @@ pub(super) async fn write_schedule(
     }
     blocking(move || {
         let r = resource(&st, &id)?;
-        let s = st
-            .resources
-            .monitor
-            .update(&r, |s| {
-                if s.plan().watch != plan.watch {
-                    s.document = None;
-                }
-                // the first check runs now, or once the origin accepts requests again
-                let now = Utc::now();
-                let first = parsed(s.retry_at.as_ref()).map_or(now, |at| at.max(now));
-                s.due = plan.interval_seconds.map(|_| text(first));
-                s.schedule = Some(Schedule { plan, creator });
-            })
-            .map_err(api)?;
+        let replace = |s: &mut Source| {
+            if s.plan().watch != plan.watch {
+                s.document = None;
+            }
+            // the first check runs now, or once the origin accepts requests again
+            let now = Utc::now();
+            let first = parsed(s.retry_at.as_ref()).map_or(now, |at| at.max(now));
+            s.due = plan.interval_seconds.map(|_| text(first));
+            s.schedule = Some(Schedule { plan, creator });
+        };
+        // a schedule can pin the files of a retired version
+        let monitor = &st.resources.monitor;
+        let s = super::load::unevicted(&st, || monitor.update(&r, replace))?.map_err(api)?;
         st.resources.monitor.busy.lock().started.remove(&id);
         tracing::info!(
             target: "sparkles::audit",

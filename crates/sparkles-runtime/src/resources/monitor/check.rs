@@ -70,8 +70,11 @@ pub(super) fn requested(
     let opts = &stoppable(st, opts);
     let view = st.resources.grants.view(p);
     view.changes(id)?;
-    let _turn = st.resources.monitor.begin(id, opts)?;
-    run(st, &view, id, None, opts, progress)
+    let monitor = &st.resources.monitor;
+    let _turn = monitor.begin(id, opts)?;
+    let r = resource(st, id)?;
+    let before = monitor.read(&r).map_err(api)?;
+    run(st, &view, &r, &before, None, opts, progress)
 }
 
 /// A check that is due. It needs the grants that the schedule's creator has now.
@@ -84,16 +87,15 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
         }
         return;
     };
-    let creator = match monitor.read(&r) {
-        Ok(s) => s.schedule.and_then(|s| s.creator),
-        Err(_) => return,
+    let Ok(before) = monitor.read(&r) else {
+        return;
     };
-    let principal = creator
-        .as_ref()
-        .and_then(|o| crate::watches::follow::owner_principal(st, o));
+    let creator = before.schedule.as_ref().and_then(|s| s.creator.as_ref());
+    let principal = creator.and_then(|o| crate::watches::follow::owner_principal(st, o));
     let view = principal.as_ref().map(|p| st.resources.grants.view(p));
     let (Some(p), Some(view)) = (principal, view.filter(|v| v.writes(id))) else {
-        let skipped = monitor.update(&r, |s| {
+        let same = |s: &Source| s.schedule == before.schedule;
+        let skipped = monitor.finish(st, &r, same, |s| {
             let now = Utc::now();
             s.checked = Some(Checked {
                 at: text(now),
@@ -101,6 +103,7 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
                 message: Some("the creator of the schedule may not change the resource".into()),
             });
             s.succeed(now);
+            true
         });
         if let Err(e) = skipped {
             tracing::warn!(target: "sparkles::resources", error = %message(&e), "cannot record a source check");
@@ -108,8 +111,8 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
         return;
     };
     let opts = stoppable(st, &WriteOptions::default());
-    let by = p.id();
-    match run(st, &view, id, Some(&by), &opts, &Progress::default()) {
+    let progress = Progress::default();
+    match run(st, &view, &r, &before, Some(&p), &opts, &progress) {
         Ok(report) => {
             tracing::info!(target: "sparkles::resources", resource = id, result = ?report.checked.result, "checked a source");
         }
@@ -119,24 +122,24 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     }
 }
 
-/// Check `id` and record the result. `promoter` names the creator of a schedule, which
-/// may add the version it finds.
+/// Check `r` with the state `before` and record the result, unless the schedule or the
+/// resource changes meanwhile. The `promoter` is the creator of a schedule, for whom the
+/// check may add the version it finds.
 fn run(
     st: &Arc<AppState>,
     view: &View,
-    id: &str,
-    promoter: Option<&str>,
+    r: &Resource,
+    before: &Source,
+    promoter: Option<&Principal>,
     opts: &WriteOptions,
     progress: &Progress,
 ) -> ApiResult<Report> {
     crate::resources::http::writable(st)?;
     let monitor = &st.resources.monitor;
-    let r = resource(st, id)?;
-    let before = monitor.read(&r).map_err(api)?;
-    ready(&before)?;
+    ready(before)?;
     let mut spent = before.spent.clone();
     let start = *spent.today(Utc::now());
-    let result = upstream(st, view, &r, &before, &mut spent, opts, progress);
+    let result = upstream(st, view, r, before, &mut spent, opts, progress);
     let received_bytes = spent.bytes.saturating_sub(start);
     let now = Utc::now();
     let mut found = match result {
@@ -148,10 +151,12 @@ fn run(
                     .as_str()
                     .unwrap_or("the check failed")
                     .to_owned();
+                // it says nothing about another origin
+                let same = |s: &Source| s.plan().watch == before.plan().watch;
                 monitor
-                    .update(&r, |s| {
-                        s.spent = spent;
+                    .finish(st, r, same, |s| {
                         s.fail(now, text, failed.retry_after);
+                        true
                     })
                     .map_err(api)?;
             }
@@ -159,35 +164,43 @@ fn run(
         }
     };
     let mut version = None;
-    if let (Some(by), Some(proposal)) = (promoter, found.proposal.as_mut())
-        && before.plan().promote
-    {
-        match promote(st, view, id, proposal, by) {
-            Ok(()) => {
-                version = Some(proposal.version.version.clone());
-                found.verdict = Verdict::Promoted;
-                found.proposal = None;
-            }
-            Err(reason) => proposal.blocked = Some(reason),
-        }
-    }
-    let checked = Checked {
-        at: text(now),
-        result: found.verdict,
-        message: None,
-    };
+    let same = |s: &Source| s.schedule == before.schedule;
     let after = monitor
-        .update(&r, |s| {
+        .finish(st, r, same, |s| {
+            if let (Some(by), Some(proposal)) = (promoter, found.proposal.as_mut())
+                && before.plan().promote
+            {
+                match promote(st, r, proposal, by) {
+                    Ok(Some(())) => {
+                        version = Some(proposal.version.version.clone());
+                        found.verdict = Verdict::Promoted;
+                        found.proposal = None;
+                    }
+                    Ok(None) => return false,
+                    Err(reason) => proposal.blocked = Some(reason),
+                }
+            }
             s.files = found.files;
             s.document = found.document;
             s.proposal = found.proposal;
-            s.checked = Some(checked.clone());
-            s.spent = spent;
+            s.checked = Some(Checked {
+                at: text(now),
+                result: found.verdict,
+                message: None,
+            });
             s.succeed(now);
+            true
         })
         .map_err(api)?;
+    let Some((after, checked)) = after.and_then(|s| Some((s.clone(), s.checked?))) else {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "source-check-superseded",
+            "the schedule or the resource changed during the check",
+        ));
+    };
     Ok(Report {
-        resource: id.to_owned(),
+        resource: r.id.clone(),
         checked,
         received_bytes,
         version,
@@ -195,14 +208,14 @@ fn run(
     })
 }
 
-/// Add a proposal to the catalog, or say why it waits for a person.
+/// Add a proposal to the catalog with the grants that `p` has now, or say why it waits for
+/// a person. `None` means that the resource changed.
 fn promote(
     st: &AppState,
-    view: &View,
-    id: &str,
+    r: &Resource,
     proposal: &Proposal,
-    by: &str,
-) -> Result<(), String> {
+    p: &Principal,
+) -> Result<Option<()>, String> {
     let insecure = proposal
         .hops
         .values()
@@ -213,21 +226,26 @@ fn promote(
             .source_store
             .source_insecure_promotion
             .iter()
-            .any(|x| x == id)
+            .any(|x| *x == r.id)
     {
         return Err("the file was reached without HTTPS".into());
     }
-    st.resources
-        .acting(view.clone())
-        .add_version(id, proposal.version.clone(), by)
+    let by = p.id();
+    let added = st
+        .resources
+        .acting(st.resources.grants.view(p))
+        .add_version_to(r, proposal.version.clone(), &by)
         .map_err(|e| message(&e))?;
+    if added.is_none() {
+        return Ok(None);
+    }
     tracing::info!(
         target: "sparkles::audit",
         event = "resource_version_add",
-        resource = id,
-        principal = by
+        resource = r.id.as_str(),
+        principal = by.as_str()
     );
-    Ok(())
+    Ok(Some(()))
 }
 
 fn refused(detail: impl Into<String>) -> Failed {
@@ -396,6 +414,7 @@ fn upstream(
                 }
                 let new = load::fetch_new(st, &d.url, limited, &validators, left, opts, progress)?;
                 *today += new.byte_size;
+                monitor.charge(r, spent).map_err(api)?;
                 Known {
                     validators,
                     sha256: new.sha256,

@@ -159,6 +159,12 @@ pub struct LockedPin {
     pub sha256: String,
 }
 
+/// Names exactly these files. A version that was removed and added again with other files
+/// has another identity under the same name.
+pub(super) fn identity(files: &[File]) -> String {
+    hash(&serde_json::to_vec(files).expect("the files serialize"))
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }

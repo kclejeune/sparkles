@@ -231,11 +231,21 @@ impl Chunks {
     }
 }
 
+/// The quota of an install and the digests that it may not evict. They are asked for under
+/// the exclusive lock of the store once something has to go, so that they include what was
+/// pinned during the transfer.
+pub(super) struct Room<'a> {
+    pub limit: u64,
+    pub pins: &'a dyn Fn() -> ApiResult<BTreeSet<String>>,
+}
+
 /// The manifest of a running install. Its lines protect the chunks it already uses.
 struct Pending {
     out: BufWriter<File>,
     path: tempfile::TempPath,
     bytes: u64,
+    /// The answer of [`Room::pins`], which holds while the store stays locked.
+    pins: Option<BTreeSet<String>>,
 }
 
 impl Pending {
@@ -401,6 +411,13 @@ impl Cache {
         }
     }
 
+    /// Run `f` while nothing can be evicted. An eviction that waits for it sees what `f`
+    /// pinned, and one that ended before removed nothing that `f` had pinned.
+    pub(super) fn unevicted<T>(&self, opts: &WriteOptions, f: impl FnOnce() -> T) -> ApiResult<T> {
+        let _lock = self.lock(true, opts)?;
+        Ok(f())
+    }
+
     fn object_path(&self, digest: &str) -> PathBuf {
         self.dir.join(OBJECTS).join(format!("{digest}.{MANIFEST}"))
     }
@@ -512,7 +529,7 @@ impl Cache {
         digest: &str,
         raw: &Path,
         grant: &Grant,
-        config: &SourceConfig,
+        room: &Room<'_>,
         context: &mut Context<'_>,
     ) -> ApiResult<()> {
         let _lock = self.lock(false, context.opts)?;
@@ -525,7 +542,7 @@ impl Cache {
         let result = if regular(&self.object_path(digest)).map_err(fetch_error)? {
             self.bind(digest, grant)
         } else {
-            self.add(digest, raw, grant, config, &mut used, context)
+            self.add(digest, raw, grant, room, &mut used, context)
         };
         if result.is_err() {
             // The load may be over its deadline, and the cleanup still has to finish. A
@@ -549,7 +566,7 @@ impl Cache {
     }
 
     /// The object installed first among those that `pins` does not name.
-    fn oldest(&self, pins: &[String]) -> io::Result<Option<String>> {
+    fn oldest(&self, pins: &BTreeSet<String>) -> io::Result<Option<String>> {
         let mut oldest: Option<(std::time::SystemTime, String)> = None;
         for digest in self.objects()? {
             let digest = digest?;
@@ -714,7 +731,7 @@ impl Cache {
         digest: &str,
         raw: &Path,
         grant: &Grant,
-        config: &SourceConfig,
+        room: &Room<'_>,
         used: &mut u64,
         context: &mut Context<'_>,
     ) -> ApiResult<()> {
@@ -734,6 +751,7 @@ impl Cache {
             out: BufWriter::new(file),
             path,
             bytes: 0,
+            pins: None,
         };
         let header = serde_json::to_string(&Header {
             format: 1,
@@ -761,8 +779,7 @@ impl Cache {
                 chunk.extend_from_slice(&rest[..taken]);
                 rest = &rest[taken..];
                 if cut || (n == 0 && !chunk.is_empty()) {
-                    let new =
-                        self.put(&chunk, &mut encoder, &mut pending, config, used, context)?;
+                    let new = self.put(&chunk, &mut encoder, &mut pending, room, used, context)?;
                     unsynced.extend(new);
                     if unsynced.len() == GROUP {
                         sync_chunks(&mut unsynced).map_err(fetch_error)?;
@@ -786,8 +803,10 @@ impl Cache {
         sync_chunks(&mut unsynced).map_err(fetch_error)?;
         failpoint("chunks-published");
 
-        self.admit(used, pending.bytes, &mut pending, config, context)?;
-        let Pending { out, path, bytes } = pending;
+        self.admit(used, pending.bytes, &mut pending, room, context)?;
+        let Pending {
+            out, path, bytes, ..
+        } = pending;
         out.into_inner()
             .map_err(fetch_error)?
             .sync_all()
@@ -808,7 +827,7 @@ impl Cache {
         raw: &[u8],
         encoder: &mut zstd::bulk::Compressor<'_>,
         pending: &mut Pending,
-        config: &SourceConfig,
+        room: &Room<'_>,
         used: &mut u64,
         context: &mut Context<'_>,
     ) -> ApiResult<Option<PathBuf>> {
@@ -833,7 +852,7 @@ impl Cache {
         }
         let frame = encoder.compress(raw).map_err(fetch_error)?;
         let stored = frame.len() as u64;
-        self.admit(used, stored, pending, config, context)?;
+        self.admit(used, stored, pending, room, context)?;
         private_dir(&self.dir.join(CHUNKS), &id[..2]).map_err(fetch_error)?;
         context.disk.disk(context.dir, frame.len())?;
         let mut temp = tempfile::NamedTempFile::new_in(context.dir).map_err(fetch_error)?;
@@ -850,19 +869,19 @@ impl Cache {
         used: &mut u64,
         need: u64,
         pending: &mut Pending,
-        config: &SourceConfig,
+        room: &Room<'_>,
         context: &Context<'_>,
     ) -> ApiResult<()> {
-        let limit = config.source_store_bytes;
-        if need > limit {
+        if need > room.limit {
             return Err(full());
         }
-        while *used > limit - need {
+        while *used > room.limit - need {
             context.opts.check()?;
-            let victim = self
-                .oldest(&config.source_pin)
-                .map_err(fetch_error)?
-                .ok_or_else(full)?;
+            if pending.pins.is_none() {
+                pending.pins = Some((room.pins)()?);
+            }
+            let pins = pending.pins.as_ref().expect("asked for above");
+            let victim = self.oldest(pins).map_err(fetch_error)?.ok_or_else(full)?;
             pending.out.flush().map_err(fetch_error)?;
             *used -= self.evict(&victim, &pending.path, context)?;
         }

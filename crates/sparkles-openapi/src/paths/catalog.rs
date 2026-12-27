@@ -31,10 +31,10 @@ fn source_manager(p: &mut Paths) {
             .errors(&[408, 502, 503]);
 
         POST "/$/sources/plan" => "planCatalogLoad", "Plan a source load"
-            .doc("Resolves pinned single-graph distributions without downloading. Needs a catalog grant for each source, and a hidden source answers as one that does not exist.")
+            .doc("Resolves pinned single-graph distributions without downloading. A retired version is refused (`409 version-retired`). Needs a catalog grant for each source, and a hidden source answers as one that does not exist.")
             .json_req("SourceRecipe")
             .ok("Resolved plan.", "SourceLoadPlan")
-            .errors(&[400, 403, 404, 503]);
+            .errors(&[400, 403, 404, 409, 503]);
 
         POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
             .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs a read-write catalog grant.")
@@ -212,10 +212,10 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[404, 408, 503]);
 
         POST "/$/resources/{id}/check" => "checkResource", "Check upstream for a new version"
-            .doc("Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). Needs a read-write catalog grant for the resource and accepted terms.")
+            .doc("Asks the origin whether the watched files changed, with a conditional request where the origin gives validators, and reads a changed file into the source store. A digest that no version has becomes a proposal, which the check never adds itself. A source has one check at a time (`409 source-check-running`), and an origin's `Retry-After` is kept (`429 source-retry-later`). When the schedule or the resource changes during the check, it records nothing but the bytes it fetched (`409 source-check-superseded`). Needs a read-write catalog grant for the resource and accepted terms.")
             .see("source-checks")
             .ok("What the check found.", "SourceCheck")
-            .errors(&[400, 403, 404, 408, 409, 429, 502, 503])
+            .errors(&[400, 403, 404, 408, 409, 429, 502, 503, 507])
             .pipe(background);
 
         GET "/$/resources/{id}/schedule" => "getResourceSchedule", "Read a resource's check schedule"
@@ -235,15 +235,15 @@ pub(super) fn resources(p: &mut Paths) {
             .doc("Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.")
             .see("source-checks")
             .ok("The verified files.", "SourceFetch")
-            .errors(&[400, 403, 404, 408, 409, 502, 503])
+            .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
             .pipe(background);
 
         POST "/$/resources/{id}/versions/{version}/mirror" => "mirrorResourceVersion", "Promote a version to a mirror"
-            .doc("Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the version that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.")
+            .doc("Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the files that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.")
             .see("source-mirrors")
             .json_req("SourceMirrorInput")
             .ok("The mirror.", "SourceMirror")
-            .errors(&[400, 403, 404, 408, 409, 502, 503])
+            .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
             .pipe(background);
 
         POST "/$/resources/{id}/versions/{version}/retire" => "retireResourceVersion", "Retire a version"
