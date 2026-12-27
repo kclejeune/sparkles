@@ -904,9 +904,33 @@ impl Store {
             if dvocab.needs_sync_to(upto) {
                 dvocab.flush_to(upto)?;
             }
+            // Inject a real short prefix or a failed durability barrier while
+            // retaining the coordinator's ordinary error and revocation path.
+            #[cfg(feature = "failpoints")]
+            if self
+                .failpoints
+                .lock()
+                .contains_key("buffered-wal-short-write")
+            {
+                let complete = frames.len() - 1;
+                if complete > 0 {
+                    wal::write_prefix(&last.wal, at, &mut io.alloc, &mut frames[..complete], 0)?;
+                }
+                self.failpoint("buffered-wal-short-write");
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
             wal::write_prefix(&last.wal, at, &mut io.alloc, frames, prealloc)?;
             #[cfg(feature = "failpoints")]
             self.failpoint("buffered-wal-before-sync");
+            #[cfg(feature = "failpoints")]
+            if self
+                .failpoints
+                .lock()
+                .contains_key("buffered-wal-sync-error")
+            {
+                self.failpoint("buffered-wal-sync-error");
+                return Err(std::io::Error::other("injected WAL sync failure").into());
+            }
             let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
             let synced = sync_commit_reused(&last.wal, dvocab, worker, upto);
             if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {

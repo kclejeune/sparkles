@@ -1,6 +1,6 @@
 # X20: Formal verification
 
-> **Status:** implemented in part.
+> **Status:** Bounded checks cover recovery, overlapping group commits and backup collection. The remaining phases are open.
 >
 > **Roadmap:** [item 1223](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below
 > gets its own numbered roadmap item when it is ready to start.
@@ -160,5 +160,36 @@ uses two transactions of two quads each as its reference. It checks the
 reopened dataset, catalog and F06 digest chain at six crash cuts. The task
 checks each recorded JSONL trace against the same model with `everystate conform`.
 The existing WAL and MVCC tests retain their independent fault and corruption
-checks. The pilot covers serialized groups and buffered writes. Overlapping
-groups and the other candidate phases remain open.
+checks. The pilot covers serialized groups and buffered writes.
+
+### Backup collection and lease loss
+
+The [backup model](../../../formal/BackupGC.tla) checks three blob addresses,
+one backup writer, one reader and one collector. It permits retention pruning,
+reuse during the mark, lease renewal, expiry and forced loss. Every retained
+manifest and every live reader or writer lease must still have its blob.
+The model assumes each admitted backend request completes before a new
+lease holder can reuse its keys.
+
+Everystate 0.4.13 and TLC 2.19 each generate 17,641 states and find 3,399
+distinct states at depth 19. With the lease check disabled, a collector
+loses its lock and deletes a blob claimed by another writer. Both tools
+report `LiveChunks`. The [live test](../../../crates/sparkles-backup/tests/gc_lease.rs)
+breaks the lease after the first deletion and checks that a replacement
+backup keeps the next blob.
+
+### Overlapping group commits
+
+The [group model](../../../formal/GroupCommit.tla) checks four tickets,
+one syncing leader and one publisher through a crash and atomic recovery.
+A partial write or failed sync refuses the affected suffix while the
+earlier publisher can finish. Acknowledged payloads must survive in order.
+Recovery can retain complete records whose callers received an error.
+
+Both checkers generate 1,920 states and find 1,161 distinct states at
+depth 20. Both report `TicketSafety` when the second fence receives a
+successful ticket despite a failed sync. The [live test](../../../crates/sparkles-core/tests/wal_mvcc_model_check/group_commit.rs)
+checks a publisher overlapping a two-commit fence. It reopens four images
+covering success, a short write and both outcomes for the dirty suffix
+after a sync error. The gate checks the backup and group traces with
+`everystate conform` without hidden steps.

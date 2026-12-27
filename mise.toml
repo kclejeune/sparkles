@@ -698,7 +698,7 @@ mbx test --workspace
 '''
 
 [tasks."test:tla"]
-description = "Check WAL recovery, the early acknowledgement fault and live store traces with everystate"
+description = "Check recovery, overlapping commits and backup GC with everystate, TLC and live traces"
 run = "scripts/verify-tla.sh"
 
 [tasks."test:w3c"]

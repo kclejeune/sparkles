@@ -11,7 +11,7 @@ fn catalog(root: &Path) -> Vec<u64> {
     records.iter().skip(1).map(|c| c.seq).collect()
 }
 
-fn seals(root: &Path) -> Vec<u64> {
+pub(super) fn seals(root: &Path) -> Vec<u64> {
     let bytes = fs::read(current_gen_dir(root).join("wal.log")).unwrap();
     parse_wal_commits(&bytes).iter().map(|c| c.2).collect()
 }

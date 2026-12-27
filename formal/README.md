@@ -1,39 +1,69 @@
-# Commit acknowledgement and recovery
+# Protocol model checks
 
-[CommitRecovery.tla](CommitRecovery.tla) checks the buffered WAL commit path in
-[sparkles-core](../crates/sparkles-core/src/store/group.rs) and its
-[publication order](../crates/sparkles-core/src/store/publish.rs). The model and
-both configurations use standard TLA+ and TLC configuration syntax.
+The three bounded TLA+ models check [WAL recovery](CommitRecovery.tla),
+[overlapping group commits](GroupCommit.tla) and [backup collection](BackupGC.tla).
+The [gate](../scripts/check-tla.py) runs each model and a seeded fault with
+everystate and TLC. It checks the generated and distinct state counts and
+search depth, then requires exit 12, the named invariant and the expected
+counterexample from both checkers. Each Rust test records fresh observations
+for `everystate conform`. Missing traces fail the gate.
 
-## Run the gate
+## Running the gate
 
-Install [everystate](https://github.com/mattzcarey/everystate) at the version
-checked by the [verification script](../scripts/verify-tla.sh). Run the task
-from the repository root.
+Install [everystate](https://github.com/mattzcarey/everystate) 0.4.13 and
+download `tla2tools.jar` from the [official v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
+The script checks the jar digest for TLC 2.19. Set `TLA2TOOLS` to the jar
+path or place it at `.artifacts/tla2tools.jar`. The task prints the directory
+under `.artifacts` that holds the checker logs and JSONL files.
 
 ```sh
 mbx install --locked --version 0.4.13 everystate
 mise run test:tla
 ```
 
-The task prints the directory under `.artifacts` that holds its results. It
-requires the normal model to pass and [EarlyAck.cfg](EarlyAck.cfg) to fail
-with exit 12, the `Acknowledged` invariant and the expected counterexample.
-Then it runs the Rust test and checks each new trace with `everystate conform`.
-A missing checker, a missing trace or a different failure fails the task.
+## Overlapping group commits
 
-For an independent check, run TLC from the [TLA+ tools release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
-with `TLA2TOOLS` set to the absolute path of its `tla2tools.jar`. The fault
-configuration should exit with status 12.
+[GroupCommit.cfg](GroupCommit.cfg) bounds the [coordinator](../crates/sparkles-core/src/store/group.rs)
+at four unique tickets and one crash. A leader seals the queued prefix.
+The next leader can write and sync while the first publishes. A handoff
+waits for the prior publisher's last ticket. A short write or sync error
+poisons the queue and revokes the failed batch and later waiters. The
+earlier publisher can still finish.
 
-```sh
-mkdir -p .artifacts
-cd formal
-java -cp "$TLA2TOOLS" tlc2.TLC -metadir ../.artifacts/tlc-real CommitRecovery
-java -cp "$TLA2TOOLS" tlc2.TLC -metadir ../.artifacts/tlc-fault -config EarlyAck.cfg CommitRecovery
-```
+`TicketSafety` requires every successful ticket to belong to the visible,
+durable prefix and excludes refused tickets. `IntactPrefix` and `Preserved`
+check payload order and preservation across a crash. A complete unacknowledged
+suffix can survive. The WAL represents complete transactions with their
+required side data. The recovery pilot below separates the files.
+[FailedTicket.cfg](FailedTicket.cfg) wrongly acknowledges a failed second
+fence after the first publisher finishes.
 
-## What the model checks
+The [test](../crates/sparkles-core/tests/wal_mvcc_model_check/group_commit.rs)
+pauses the first publisher before its snapshot, then queues two writers.
+It observes the WAL, fence completion, publication and ticket notifications
+and checks each caller's result. It reopens copies after success, a short
+write and a failed sync with and without the dirty suffix. Each recovered
+quad set, catalog and digest chain must match the surviving transactions.
+
+## Backup collection
+
+[BackupGC.cfg](BackupGC.cfg) checks three content addresses with one
+manifest per address, zero grace, one writer, one reader and one collector.
+A reader may keep a blob pinned after pruning. A writer may reuse an orphan
+before the exclusive re-list or after a lease break. The sweep lease ages
+in two ticks and can renew while live. `LiveChunks` requires every retained
+or leased address to remain present. [StaleDelete.cfg](StaleDelete.cfg)
+lets an expired collector delete an orphan that another writer has claimed.
+
+The [test](../crates/sparkles-backup/tests/gc_lease.rs) prunes two manifests,
+pauses the delete stream after its first key, breaks the lease and publishes
+a replacement that uses the second key. The sweep must refuse the next
+delete and leave both retained blobs intact. The model treats a lease check
+and one backend request as a single step. It excludes a backend completing
+an already admitted request after ownership changes, versioned deletion
+and writers that bypass repository locks.
+
+## Buffered WAL recovery
 
 [CommitRecovery.cfg](CommitRecovery.cfg) allows four write attempts, with
 one or two transactions per fence. A crash can interrupt any normal step,
@@ -67,7 +97,7 @@ serializes groups and omits direct I/O, compaction and crashes inside
 recovery. The [Rust WAL suite](../crates/sparkles-core/tests/wal_mvcc_model_check.rs)
 separately exercises cross-file damage, byte cuts and corruption refusal.
 
-## Live observations
+### Live observations
 
 The [integration test](../crates/sparkles-core/tests/wal_mvcc_model_check/commit_recovery.rs)
 runs two buffered commits with two quads each. Its failpoints capture the WAL

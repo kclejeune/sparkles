@@ -85,7 +85,7 @@ query uses full-text search.
 | Task | What Sparkles provides |
 |---|---|
 | Isolate and review changes | [Branches](storage/versioning.md#branches-and-merges) hold proposed changes to data and schema. Compare the graphs, then merge. |
-| Check crash recovery | A [bounded model and store tests](storage/README.md#transactions-and-durability) check that acknowledged writes survive and a torn WAL tail leaves no partial transaction. |
+| Check crash recovery | [Bounded models and store tests](storage/README.md#transactions-and-durability) check that acknowledged writes survive overlapping fence failures and that recovery excludes torn WAL records. |
 | Copy a dataset | A [clone](API.md#clone) is an independent sandbox that keeps the source's write-time validation and stored queries, and its [job records](API.md#job-records-in-a-clone) on request. An [archive transfer](API.md#archive-transfer) copies a branch or commit to another server, and either side can cancel it. |
 | Follow changes | The [change feed and history queries](storage/versioning.md#diffs-change-feeds-and-history-queries) report what each commit added and removed, for a dataset or one graph, and the periods that each quad held. |
 | Work with Git | [Git sync](storage/versioning.md#git-serialization-and-export) exports a branch or imports a ref. Each dataset can use its own repository root, and signed webhooks can trigger a sync. |

@@ -1939,6 +1939,8 @@ fn bfs_mvcc_model_checker_catches_injected_protocol_bugs() {
 
 #[path = "wal_mvcc_model_check/commit_recovery.rs"]
 mod commit_recovery;
+#[path = "wal_mvcc_model_check/group_commit.rs"]
+mod group_commit;
 
 const WAL_REC: usize = 33;
 const WAL_INSERT: u8 = 1;

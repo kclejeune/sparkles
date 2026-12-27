@@ -270,7 +270,9 @@ checkpoint a control keyspace (default cap 256 MiB) to `control.bin` alongside W
 The [commit recovery model](../../formal/README.md) checks acknowledgement
 and recovery across four write attempts with up to two commits per fence.
 The Rust test reopens six crash images from buffered writes and checks the
-quads, catalog and digest chain. The model serializes groups and treats
+quads, catalog and digest chain. A [second model](../../formal/README.md#overlapping-group-commits)
+checks four tickets with overlapping publication and synchronization. Its
+tests reopen images after short writes and failed syncs. Both models treat
 recovery as one step.
 
 ## Encryption at rest
