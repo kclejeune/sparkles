@@ -75,6 +75,8 @@
     report: 'Report',
   } as const;
   const SHOWN = 20;
+  const ENDED =
+    'The caller or their access changed, so the comparison ended. A draft branch may remain.';
   const uid = $props.id();
 
   let open = $state(true);
@@ -126,13 +128,17 @@
     writable && !auth.rechecking && auth.error === null ? principalKey(auth.who) : null,
   );
   const agreed = $derived(consent !== null && consent === writer);
-  /** Counts the changes of writer, so that an action of an earlier one does not resume. */
-  let changes = 0;
-  // consent does not pass to another caller, or return with a later grant
+  // Consent does not pass to another caller, or return with a later grant, and a comparison
+  // does not go on.
   $effect(() => {
     void writer;
-    changes++;
     consent = null;
+    untrack(() => {
+      if (busy !== 'answers') return;
+      runs.claim('work');
+      busy = '';
+      answersError = ENDED;
+    });
   });
   const canConfirm = $derived(
     writer !== null &&
@@ -187,8 +193,9 @@
     if (writer === null || !preview || busy || failure) return;
     const from = preview;
     const by = writer;
-    const before = changes;
     const owns = runs.claim('work');
+    // `tenure` ends at once with the caller, and the run with the target or the page
+    const signal = AbortSignal.any([auth.tenure, runs.signal('work')!]);
     busy = 'answers';
     answersError = '';
     consent = null;
@@ -196,15 +203,20 @@
       const result = await compareAnswers(
         ds,
         from,
-        runs.signal('work')!,
-        () => changes === before && writer === by && may(from.target),
+        signal,
+        () => writer === by && may(from.target),
         (name) => {
           if (owns()) draft = name;
         },
       );
+      signal.throwIfAborted();
       if (owns()) preview = result;
     } catch (e) {
-      if (!owns() || isAbort(e)) return;
+      if (!owns()) return;
+      if (isAbort(e)) {
+        answersError = ENDED;
+        return;
+      }
       const f = failureOf(e);
       if (f.state === 'stale') await invalidate(f);
       else answersError = f.message;

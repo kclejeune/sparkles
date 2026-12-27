@@ -540,13 +540,15 @@ function envelope(body: Record<string, string | string[] | undefined>) {
 }
 
 /** Only the writer can check this condition atomically. Once sent, a write must
- * finish independently of the panel's abortable reads. */
+ * finish independently of the panel's abortable reads. `beforeSend` can still refuse it
+ * until then. */
 export function applyUpdate(
   ds: string,
   sparql: string,
   reviewed: Revision,
   graph?: string,
   signal?: AbortSignal,
+  beforeSend?: () => void,
 ) {
   return request(`/${enc(ds)}/update?receipt=true`, {
     method: 'POST',
@@ -558,6 +560,7 @@ export function applyUpdate(
     },
     body: envelope({ applyUpdate: sparql, datasetId: reviewed.datasetId, graph }),
     signal,
+    beforeSend,
   });
 }
 

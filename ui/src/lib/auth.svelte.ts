@@ -114,7 +114,19 @@ class AuthStore {
     } else await this.#start(true);
   }
 
+  #tenure = new AbortController();
+
+  /**
+   * Ends as soon as the caller is read again or signs out, before any answer. Work that
+   * belongs to the present caller runs under it, so that none of it continues as another.
+   */
+  get tenure(): AbortSignal {
+    return this.#tenure.signal;
+  }
+
   #invalidate() {
+    this.#tenure.abort();
+    this.#tenure = new AbortController();
     this.#pending?.resolve(null);
     this.#pending = null;
   }

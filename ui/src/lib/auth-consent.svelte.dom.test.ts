@@ -10,7 +10,7 @@ import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
-import { request } from './api';
+import { request, setAuthHooks } from './api';
 import type { Level, Whoami } from './auth';
 import { auth } from './auth.svelte';
 import CloneDialog from './components/CloneDialog.svelte';
@@ -21,6 +21,7 @@ vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/ui/dataset
 
 const DS = 'wiki';
 const ID = '12345678-0000-4000-a000-000000000001';
+const DRAFT_ID = '12345678-0000-4000-a000-000000000002';
 const GRAPH = 'urn:g';
 const APPLY = 'application/vnd.sparkles.update-apply+json';
 
@@ -48,6 +49,20 @@ const reply = (body: unknown, status = 200, headers: Record<string, string> = {}
     headers: { 'Content-Type': 'application/json', ...headers },
   });
 
+/** The answers that a test can hold back, in the order in which a comparison needs them. */
+const STAGES = ['head', 'branch', 'write', 'query', 'read'] as const;
+type Stage = (typeof STAGES)[number];
+
+const MEMBERS = 'SELECT ?member { ?member a ?type }';
+const VERSION = { version: 1, digest: 'sha256:v1', created: '2026-01-01T00:00:00Z' };
+const members = (iris: string[], commit: number, datasetId: string) =>
+  reply({
+    queryType: 'SELECT',
+    vars: ['member'],
+    rows: iris.map((value) => [{ type: 'uri', value }]),
+    meta: { totalRows: iris.length, status: 'complete', commit, datasetId },
+  });
+
 class Server {
   caller: Caller = { name: 'alice', grant: 'admin' };
   /** Every read of the caller, and those that still wait for their answer. */
@@ -61,17 +76,38 @@ class Server {
   /** Whether each write that arrived was one the test allows at that moment. */
   writes: boolean[] = [];
   allowed = () => false;
-  /** The same for each draft branch, which a comparison of answers writes to. */
+  /** The same for each request that only a comparison of answers makes. */
   drafts: boolean[] = [];
   draftAllowed = () => false;
-  /** While set, reads of the dataset's head wait. */
-  holdHead = false;
-  heads: (() => void)[] = [];
+  /** The branch that a comparison created, and whether the withdrawal is on it. */
+  draft = '';
+  drafted = false;
+  /** Every request about the dataset. */
+  log: string[] = [];
+  /** Answers of these kinds wait, after the server did what was asked. */
+  hold = new Set<Stage>();
+  waiting: (() => void)[] = [];
   readonly head = 7;
 
+  release() {
+    this.hold.clear();
+    for (const go of this.waiting.splice(0)) go();
+  }
+
+  async #answer(stage: Stage, response: Response) {
+    if (this.hold.has(stage)) await new Promise<void>((go) => this.waiting.push(go));
+    return response;
+  }
+
   fetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    // like `fetch`, which sends nothing for an aborted signal
+    init.signal?.throwIfAborted();
     this.requests++;
     const url = new URL(path, 'http://localhost');
+    if (!/^\/\$\/(auth|whoami|refused)/.test(url.pathname))
+      this.log.push(`${init.method ?? 'GET'} ${url.pathname}`);
+    if (this.draft && url.pathname.startsWith(`/${DS}@${this.draft}/`))
+      return this.#onDraft(url.pathname.endsWith('/update'));
     switch (url.pathname) {
       case '/$/auth/config':
         return reply({ enabled: true });
@@ -88,20 +124,30 @@ class Server {
       case `/$/branches/${DS}`:
         if (init.method === 'POST') {
           this.drafts.push(this.draftAllowed());
-          // refused, so that the comparison can be asked for again
-          return reply({ error: 'taken', code: 'branch-exists' }, 409);
+          this.draft = JSON.parse(String(init.body)).name;
+          this.drafted = false;
+          return this.#answer('branch', reply({ ...this.#row(this.draft), from: this.#from }));
         }
-        if (this.holdHead) await new Promise<void>((resolve) => this.heads.push(resolve));
-        return reply({
-          dataset: DS,
-          datasetId: ID,
-          branches: [{ name: 'main', id: ID, ordinal: 0, head: this.head, from: null }],
-        });
+        return this.#answer(
+          'head',
+          reply({
+            dataset: DS,
+            datasetId: ID,
+            branches: ['main', this.draft].filter(Boolean).map((name) => this.#row(name)),
+          }),
+        );
       case `/$/reason/${DS}`:
         return reply({ reasoning: null, head: this.head });
       case `/$/queries/${DS}`:
-        return reply({ queries: [{ name: 'members', kind: 'SELECT' }] });
+        return reply({ queries: [{ name: 'members', kind: 'SELECT', version: VERSION }] });
+      case `/$/queries/${DS}/members`:
+        this.drafts.push(this.draftAllowed());
+        return this.#answer('query', reply({ query: MEMBERS, version: VERSION }));
       case `/${DS}/sparql`:
+        if (init.body === MEMBERS) {
+          this.drafts.push(this.draftAllowed());
+          return this.#answer('read', members(['urn:a', 'urn:b'], this.head, ID));
+        }
         return reply({
           queryType: 'SELECT',
           vars: ['s', 'p', 'o', 'elsewhere'],
@@ -139,6 +185,33 @@ class Server {
       this.reads.push(read);
       this.held.push(read);
     });
+  }
+
+  get #from() {
+    return { branch: 'main', branchId: ID, seq: this.head };
+  }
+
+  #row(name: string) {
+    const main = name === 'main';
+    const head = this.head + (!main && this.drafted ? 1 : 0);
+    return { name, id: main ? ID : DRAFT_ID, ordinal: 0, head };
+  }
+
+  #onDraft(update: boolean) {
+    this.drafts.push(this.draftAllowed());
+    if (!update) return this.#answer('read', members(['urn:a'], this.head + 1, DRAFT_ID));
+    this.drafted = true;
+    const seq = this.head + 1;
+    const commit = { seq, parent: this.head, inserted: 0, deleted: 1 };
+    return this.#answer(
+      'write',
+      reply({ dataset: DS, datasetId: ID, commit, committed: true }, 200, {
+        'Sparkles-Dataset-Id': ID,
+        'Sparkles-Branch': this.draft,
+        'Sparkles-Branch-Id': DRAFT_ID,
+        'Sparkles-Commit': String(seq),
+      }),
+    );
   }
 
   #update(apply: boolean) {
@@ -321,15 +394,24 @@ async function start() {
 }
 
 /** Mount a dialog for one sequence, and remove it however the sequence ends. */
-async function withDialog(open: () => Record<string, unknown>, body: () => Promise<void>) {
+async function withDialog(
+  open: () => Record<string, unknown>,
+  body: (close: () => Promise<void>) => Promise<void>,
+) {
   await start();
+  page.allows = true;
   const component = open();
+  let mounted = true;
+  const close = async () => {
+    if (mounted) await unmount(component);
+    mounted = false;
+  };
   try {
     await settle();
-    await body();
+    await body(close);
   } finally {
-    await unmount(component);
-    for (const release of server.heads.splice(0)) release();
+    await close();
+    server.release();
     await settle();
     document.body.replaceChildren();
   }
@@ -343,7 +425,9 @@ const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
 
 // Enough sequences to reach each named case, in about a second for each property.
-const options = { failureDir: 'none', maxRuns: 150, timeout: 60_000 } as const;
+// The seed is fixed, so that a run of the suite always draws the same sequences.
+// `PBT_SEED` draws others and `PBT_REPLAY` replays one, and both win over it.
+const options = { seed: 20261227, failureDir: 'none', maxRuns: 150, timeout: 60_000 } as const;
 const sequence = { minLength: 1, maxLength: 40 };
 
 // --- properties ---------------------------------------------------------------------
@@ -476,104 +560,115 @@ propTest(
 
 type WithdrawAction =
   | AuthAction
-  | { do: 'consent' | 'confirm' | 'compare' | 'preview' | 'hold' | 'release' };
+  | { do: 'consent' | 'confirm' | 'compare' | 'preview' | 'release' }
+  | { do: 'hold'; stage: Stage };
+
+/** What the page asks for besides the caller's grant, as the Sources tab does. */
+const page = $state({ allows: true });
+const explorer = () =>
+  mount(SourceWithdrawalExplorer, {
+    target: document.body,
+    props: {
+      ds: DS,
+      target: { kind: 'graph' as const, iri: GRAPH },
+      // as the dataset and memory pages pass it
+      get canWrite() {
+        return page.allows && auth.can(DS, 'write');
+      },
+      onclose: () => {},
+    },
+  });
+const phase = () =>
+  document.querySelector<HTMLElement>('[data-testid=withdrawal-explorer]')?.dataset.state;
+const COMPARE = 'Compare answers on a draft branch';
 
 /** Run a sequence against the withdrawal explorer, after Alice gave her consent. */
 async function withdraw(actions: WithdrawAction[], collect: (tag: string) => void = () => {}) {
-  const props = {
-    ds: DS,
-    target: { kind: 'graph' as const, iri: GRAPH },
-    // as the dataset and memory pages pass it
-    get canWrite() {
-      return auth.can(DS, 'write');
-    },
-    onclose: () => {},
-  };
-  await withDialog(
-    () => mount(SourceWithdrawalExplorer, { target: document.body, props }),
-    async () => {
-      const newest = { seq: 1 };
-      /** Who gave the consent that still counts. */
-      let by: Name | null = null;
-      /** Who asked for the comparison that may still write its draft. */
-      let comparing: Name | null = null;
-      const box = () => labelled('I want to withdraw', 'input');
-      const state = () =>
-        document.querySelector<HTMLElement>('[data-testid=withdrawal-explorer]')?.dataset.state;
-      // the registered answer is unknown until it is compared
-      const previewed = () => state() === 'incomplete';
-      expect(state()).toBe('incomplete');
-      /** The confirmed caller, while the server grants it the write. */
-      const writer = () => {
-        const now = server.published?.caller;
-        if (auth.rechecking || auth.error !== null || !now) return null;
-        return ['write', 'admin'].includes(now.grant) ? now : null;
-      };
-      server.allowed = () => by !== null && writer()?.name === by;
-      server.draftAllowed = () => comparing !== null && writer()?.name === comparing;
-      box()?.click();
-      by = 'alice';
-      await settle();
-      for (const action of actions) {
-        const held = by;
-        const writes = server.writes.length;
-        const drafts = server.drafts.length;
-        switch (action.do) {
-          case 'consent': {
-            const input = box();
-            if (!input) break;
-            input.click();
-            by = by ? null : (writer()?.name ?? null);
-            break;
-          }
-          case 'confirm':
-            button('Withdraw')?.click();
-            break;
-          case 'compare': {
-            const compare = button('Compare answers on a draft branch');
-            if (!compare || compare.disabled) break;
-            comparing = writer()?.name ?? null;
-            by = null;
-            compare.click();
-            break;
-          }
-          case 'preview': {
-            const again = button('Preview again') ?? button('Preview withdrawal');
-            // off during a write, which keeps the consent it was given
-            if (!again || again.disabled) break;
-            again.click();
-            by = comparing = null;
-            break;
-          }
-          case 'hold':
-            server.holdHead = true;
-            break;
-          case 'release':
-            server.holdHead = false;
-            for (const release of server.heads.splice(0)) release();
-            break;
-          default:
-            await actOnAuth(action);
-            // the consent ends as the caller is read again, whatever the answer is
-            if (action.do === 'caller' && action.seen) by = comparing = null;
+  await withDialog(explorer, async () => {
+    const newest = { seq: 1 };
+    /** Who gave the consent that still counts. */
+    let by: Name | null = null;
+    /** Who asked for the comparison that may still write its draft. */
+    let comparing: Name | null = null;
+    const box = () => labelled('I want to withdraw', 'input');
+    // the registered answer is unknown until it is compared
+    const previewed = () => ['incomplete', 'ready'].includes(phase() ?? '');
+    let compared = false;
+    expect(phase()).toBe('incomplete');
+    /** The confirmed caller, while the server grants it the write. */
+    const writer = () => {
+      const now = server.published?.caller;
+      if (auth.rechecking || auth.error !== null || !now) return null;
+      return ['write', 'admin'].includes(now.grant) ? now : null;
+    };
+    server.allowed = () => by !== null && writer()?.name === by;
+    server.draftAllowed = () => comparing !== null && writer()?.name === comparing;
+    box()?.click();
+    by = 'alice';
+    await settle();
+    for (const action of actions) {
+      const held = by;
+      const writes = server.writes.length;
+      const drafts = server.drafts.length;
+      switch (action.do) {
+        case 'consent': {
+          const input = box();
+          if (!input) break;
+          input.click();
+          by = by ? null : (writer()?.name ?? null);
+          break;
         }
-        await settle();
-        checkAuth(newest);
-        expect(server.drafts.slice(drafts), 'a draft for another caller').not.toContain(false);
-        if (server.drafts.length > drafts) collect('drafted');
-        expect(server.writes.slice(writes), 'a write without consent').not.toContain(false);
-        if (server.writes.length > writes) collect('written');
-        const now = writer();
-        if (now?.name !== by || !previewed()) by = null;
-        if (now?.name !== comparing) comparing = null;
-        if (held && !by && (action.do === 'caller' || action.do === 'answer'))
-          collect('ended by the caller');
-        if (!now) expect(box(), 'the choice is offered').toBeNull();
-        if (box()) expect(box()?.checked, 'the consent').toBe(by !== null);
-        if (button('Withdraw')?.disabled === false) expect(by, 'the button').not.toBeNull();
+        case 'confirm':
+          button('Withdraw')?.click();
+          break;
+        case 'compare': {
+          const compare = button(COMPARE);
+          if (!compare || compare.disabled) break;
+          comparing = writer()?.name ?? null;
+          by = null;
+          compare.click();
+          break;
+        }
+        case 'preview': {
+          const again = button('Preview again') ?? button('Preview withdrawal');
+          // off during a write, which keeps the consent it was given
+          if (!again || again.disabled) break;
+          again.click();
+          by = comparing = null;
+          compared = false;
+          break;
+        }
+        case 'hold':
+          server.hold.add(action.stage);
+          break;
+        case 'release':
+          server.release();
+          break;
+        default:
+          await actOnAuth(action);
+          // the consent ends as the caller is read again, whatever the answer is
+          if (action.do === 'caller' && action.seen) by = comparing = null;
       }
-    },
-  );
+      await settle();
+      checkAuth(newest);
+      expect(server.drafts.slice(drafts), 'a comparison for another caller').not.toContain(false);
+      if (phase() === 'ready' && !compared) {
+        expect(comparing, 'the answers of an ended comparison').not.toBeNull();
+        compared = true;
+        collect('compared');
+      }
+      expect(server.writes.slice(writes), 'a write without consent').not.toContain(false);
+      if (server.writes.length > writes) collect('written');
+      const now = writer();
+      if (now?.name !== by || !previewed()) by = null;
+      if (now?.name !== comparing) comparing = null;
+      if (held && !by && (action.do === 'caller' || action.do === 'answer'))
+        collect('ended by the caller');
+      if (!now) expect(box(), 'the choice is offered').toBeNull();
+      if (box()) expect(box()?.checked, 'the consent').toBe(by !== null);
+      if (button('Withdraw')?.disabled === false) expect(by, 'the button').not.toBeNull();
+    }
+  });
 }
 
 /** Bob, who may also write, signs in elsewhere in the browser. */
@@ -581,7 +676,7 @@ const BOB: WithdrawAction = { do: 'caller', name: 'bob', grant: 'admin', seen: t
 const TAKEN_OVER: WithdrawAction[] = [BOB, { do: 'confirm' }];
 /** The same while a confirmed write, or a comparison, still reads the head. */
 const TAKEN_OVER_MIDWAY = (['confirm', 'compare'] as const).map((action): WithdrawAction[] => [
-  { do: 'hold' },
+  { do: 'hold', stage: 'head' },
   { do: action },
   BOB,
   { do: 'release' },
@@ -589,7 +684,7 @@ const TAKEN_OVER_MIDWAY = (['confirm', 'compare'] as const).map((action): Withdr
 
 /** The grant is lost and comes back while a confirmed write still reads the head. */
 const LOST_MIDWAY: WithdrawAction[] = [
-  { do: 'hold' },
+  { do: 'hold', stage: 'head' },
   { do: 'confirm' },
   { do: 'caller', name: 'alice', grant: 'read', seen: true },
   { do: 'caller', name: 'alice', grant: 'admin', seen: true },
@@ -609,8 +704,9 @@ propTest(
         [1, refuse],
         [1, signIn],
         [3, gen.record({ do: gen.constant('confirm') })],
-        [2, gen.record({ do: gen.constantFrom('hold', 'release') })],
-        [1, gen.record({ do: gen.constant('compare') })],
+        [1, gen.record({ do: gen.constant('hold'), stage: gen.constantFrom(...STAGES) })],
+        [1, gen.record({ do: gen.constant('release') })],
+        [2, gen.record({ do: gen.constant('compare') })],
         [2, gen.record({ do: gen.constant('preview') })],
       ]),
       sequence,
@@ -621,7 +717,7 @@ propTest(
     .example([LOST_MIDWAY])
     .cover('written', 5)
     .cover('ended by the caller', 3)
-    .cover('drafted', 1),
+    .cover('compared', 3),
 );
 
 test('a withdrawal is never sent for a caller who did not consent to it', async () => {
@@ -640,4 +736,122 @@ test('a withdrawal is never sent for a caller who did not consent to it', async 
     { do: 'confirm' },
   ]);
   expect(server.writes).toEqual([true]);
+});
+
+/** What takes the comparison or the write away from Alice. */
+const ENDINGS = {
+  'another caller': async () => {
+    server.caller = { name: 'bob', grant: 'admin' };
+    void auth.recheck();
+    await settle();
+    server.take(0)?.answer(true);
+  },
+  'a new read of the caller': async () => void auth.recheck(),
+  'a lost grant on a source': async () => void (page.allows = false),
+  'the page closing': (close: () => Promise<void>) => close(),
+};
+
+test('a comparison withdraws on its draft and publishes what it finds', async () => {
+  await withDialog(explorer, async () => {
+    server.draftAllowed = () => true;
+    server.hold.add('write');
+    button(COMPARE)?.click();
+    await settle();
+    // the draft has the withdrawal, and its receipt is on the way
+    expect(server.drafted).toBe(true);
+    expect(server.log.at(-1)).toBe(`POST /${DS}@${server.draft}/update`);
+    expect(phase()).toBe('incomplete');
+    server.release();
+    await settle();
+    expect(phase()).toBe('ready');
+    expect(document.body.textContent).toContain('Loses 1 of 2 rows.');
+    expect(document.body.textContent).toContain(`Draft branch ${server.draft}`);
+    expect(server.writes).toEqual([]);
+  });
+});
+
+for (const [name, end] of Object.entries(ENDINGS)) {
+  test.each(STAGES)(`${name} ends a comparison that waits for its %s`, async (stage) => {
+    await withDialog(explorer, async (close) => {
+      server.hold.add(stage);
+      button(COMPARE)?.click();
+      await settle();
+      expect(server.waiting.length).toBeGreaterThan(0);
+      const sent = [...server.log];
+      await end(close);
+      await settle();
+      server.release();
+      await settle();
+      expect(server.log, 'a later request').toEqual(sent);
+      expect(document.body.textContent).not.toContain('Loses 1 of 2 rows.');
+      if (name === 'the page closing') return;
+      expect(phase()).toBe('incomplete');
+      expect(document.body.textContent).toContain('so the comparison ended');
+      const known = document.body.textContent?.includes(`Draft branch ${server.draft} stays`);
+      expect(known, 'the draft is named once it is known').toBe(
+        !['head', 'branch'].includes(stage),
+      );
+    });
+  });
+
+  // A session without a CSRF token waits for one before every write.
+  test.each([
+    ['withdrawal', 'Withdraw', 1],
+    ['draft branch', COMPARE, 1],
+    ['write on the draft', COMPARE, 2],
+  ])(`${name} stops a %s that waits for its token`, async (_, action, waits) => {
+    await withDialog(explorer, async (close) => {
+      labelled('I want to withdraw', 'input')?.click();
+      await settle();
+      let left = waits;
+      const token = Promise.withResolvers<void>();
+      setAuthHooks({
+        csrf: () => undefined,
+        ready: async () => {
+          if (--left === 0) await token.promise;
+        },
+      });
+      try {
+        button(action)?.click();
+        await settle();
+        expect(left).toBe(0);
+        const sent = [...server.log];
+        // nothing runs between the end and the token
+        const ended = end(close);
+        token.resolve();
+        await ended;
+        await settle();
+        expect(server.log, 'a later request').toEqual(sent);
+        expect(server.writes).toEqual([]);
+        expect(server.drafted).toBe(false);
+        if (action === 'Withdraw' && name !== 'the page closing') {
+          expect(document.body.textContent).toContain('the withdrawal was not written');
+          expect(document.body.textContent).not.toContain('may have been published');
+        }
+      } finally {
+        setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+      }
+    });
+  });
+}
+
+// The caller can be read again between any two steps of a request, such as when another
+// request is refused. Each round starts that read one microtask later than the last.
+test.each(STAGES)('nothing follows a new read of the caller after the %s', async (stage) => {
+  let ended = 0;
+  for (let ticks = 0; ticks < 60; ticks++)
+    await withDialog(explorer, async () => {
+      server.hold.add(stage);
+      button(COMPARE)?.click();
+      await settle();
+      server.release();
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      const sent = [...server.log];
+      const done = phase() === 'ready';
+      void auth.recheck();
+      await settle();
+      expect(server.log, `a later request, after ${ticks} ticks`).toEqual(sent);
+      if (!done && phase() === 'incomplete') ended++;
+    });
+  expect(ended).toBeGreaterThan(0);
 });

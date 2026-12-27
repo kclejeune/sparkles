@@ -202,8 +202,11 @@ in happy-dom, and the test answers each request at the `fetch` boundary.
 
 ```sh
 PBT_REPLAY=tpbt2_… pnpm vitest run --project dom -t '<test name>'   # replay one failure
-PBT_MAX_RUNS=1000 pnpm vitest run --project dom                     # a longer search
+PBT_SEED=1 PBT_MAX_RUNS=1000 pnpm vitest run --project dom          # a longer search
 ```
+
+The suite draws the same sequences in every run, because the test fixes the seed.
+`PBT_SEED` draws others, and `PBT_REPLAY` replays a single one.
 
 Rules that hold for one input without any history belong in an ordinary unit test, and
 layout, focus and browser behaviour belong in the Playwright tests.

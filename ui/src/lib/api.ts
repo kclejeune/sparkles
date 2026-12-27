@@ -736,6 +736,11 @@ type ApiRequestInit = RequestInit & {
   retry?: PollRetry;
   /** Override the app-wide 401 hook when a caller owns the lifetime of its request. */
   onUnauthorized?: () => void;
+  /**
+   * Runs right before the request is sent, after the wait for a CSRF token. What it throws
+   * stops the request and reaches the caller unchanged, so it proves that nothing was sent.
+   */
+  beforeSend?: () => void;
 };
 
 /**
@@ -744,10 +749,11 @@ type ApiRequestInit = RequestInit & {
  */
 export async function request(
   path: string,
-  { onUnauthorized, retry, ...init }: ApiRequestInit = {},
+  { onUnauthorized, beforeSend, retry, ...init }: ApiRequestInit = {},
   maxResponseBytes?: number,
 ): Promise<Response> {
   const withToken = await withCsrf(init);
+  beforeSend?.();
   let res: Response;
   try {
     res = await fetch(branchPath(path), withToken);
@@ -2835,7 +2841,8 @@ export const branches = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
 export const createBranch = (
   ds: string,
   body: { name: string; from?: string; at?: string; protected?: boolean; note?: string },
-) => json<Branch>(`/$/branches/${enc(ds)}`, jsonBody(body));
+  beforeSend?: () => void,
+) => json<Branch>(`/$/branches/${enc(ds)}`, { ...jsonBody(body), beforeSend });
 
 /** `PATCH /$/branches/{ds}/{name}`: rename, change protection or edit its note. */
 export const updateBranch = (
