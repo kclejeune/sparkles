@@ -398,8 +398,9 @@ class AskThreadState {
         controller.signal,
       );
     } catch (e) {
-      error = e;
-      if (e instanceof DOMException && e.name === 'AbortError') {
+      // whatever ends the stream of a question that was given up, it is no failure of it
+      error = controller.signal.aborted ? controller.signal.reason : e;
+      if (error instanceof DOMException && error.name === 'AbortError') {
         t.status = 'stopped';
       } else {
         const err = e instanceof api.ApiError ? e : null;

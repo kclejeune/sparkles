@@ -505,7 +505,12 @@ export type AskEvent =
  */
 export class SseParser {
   private buf = '';
+  /** The last text ended in a carriage return, whose line feed may come with the next. */
+  private cr = false;
   push(text: string): { event: string; data: string }[] {
+    if (this.cr && text.startsWith('\n')) text = text.slice(1);
+    else if (!text) return [];
+    this.cr = text.endsWith('\r');
     this.buf += text.replace(/\r\n?/g, '\n');
     const out: { event: string; data: string }[] = [];
     let end: number;

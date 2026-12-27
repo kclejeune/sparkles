@@ -699,6 +699,9 @@ export function startCoeditRoom(
   let connection: AbortController | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let posted = false;
+  // An answer that comes after the one to a later heartbeat is out of date.
+  let sent = 0;
+  let answered = 0;
 
   function disconnect() {
     connection?.abort();
@@ -740,6 +743,7 @@ export function startCoeditRoom(
     const signal = connection?.signal;
     if (!signal || signal.aborted || heartbeatTimer === undefined || retry.deferred) return;
     posted = true;
+    const beat = ++sent;
     const access = editAccess;
     const mode: PresenceMode = access.canEdit && !access.denied && drafting ? 'editing' : 'viewing';
     void doJoin(
@@ -755,7 +759,9 @@ export function startCoeditRoom(
       retry,
     )
       .then((res) => {
-        if (!signal.aborted) opts.onEditors(res.editors);
+        if (signal.aborted || beat < answered) return;
+        answered = beat;
+        opts.onEditors(res.editors);
       })
       .catch((error) => {
         if (signal.aborted || !(error instanceof ApiError)) return;

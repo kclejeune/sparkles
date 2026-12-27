@@ -11,7 +11,8 @@ export type FeedCommit = { seq: number; timestamp?: string; kind?: string; messa
  * commit made since, including the ones made before the stream opened. Resolves with the
  * number of the last commit delivered (`after` when there was none) when the stream ends,
  * which the server does after five minutes, so that the next call resumes from it. Rejects
- * with the `ApiError` when it cannot be opened. Abort `signal` to stop.
+ * with the `ApiError` when it cannot be opened. Abort `signal` to stop. `on` is not called
+ * after that, even for the commits that arrived with the last one.
  */
 export async function followCommits(
   ds: string,
@@ -27,26 +28,31 @@ export async function followCommits(
   const parser = new SseParser();
   const deliver = (text: string) => {
     for (const { event, data } of parser.push(text)) {
+      if (signal.aborted) return;
       if (event !== 'commit') continue;
+      let body: ({ commit?: FeedCommit } & FeedCommit) | null;
       try {
-        const body = JSON.parse(data) as { commit?: FeedCommit } & FeedCommit;
-        const c = body.commit ?? body;
-        if (typeof c.seq === 'number') {
-          last = Math.max(last, c.seq);
-          on(c);
-        }
+        body = JSON.parse(data);
       } catch {
-        /* not JSON: skipped */
+        continue; // not JSON
       }
+      const c = body?.commit ?? body;
+      if (typeof c?.seq !== 'number') continue;
+      last = Math.max(last, c.seq);
+      on(c);
     }
   };
   const reader = res.body?.getReader();
   if (!reader) return last;
   const dec = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    deliver(dec.decode(value, { stream: true }));
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      deliver(dec.decode(value, { stream: true }));
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
   }
   return last;
 }
