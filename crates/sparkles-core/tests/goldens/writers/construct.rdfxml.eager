@@ -21,7 +21,7 @@ o</ex:q>
 		<ex:p xml:lang="en">en</ex:p>
 		<ex:p>plain</ex:p>
 		<ex:p>quote&quot; back\ nl
- tab	 cr end</ex:p>
+ tab	 cr&#13; end</ex:p>
 		<ex:p xml:lang="ar" rdf:version="1.2-basic" its:version="2.0" its:dir="rtl">rtl</ex:p>
 		<ex:p rdf:datatype="urn:ex:dt">x</ex:p>
 		<ex:p>😀 é ü</ex:p>
