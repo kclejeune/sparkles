@@ -436,6 +436,34 @@ tasks.withType<Test>().configureEach {
     }
 }
 
+// The JVM checks the JNI calls that the native library makes in this run. It also reports
+// JNA, which calls Java methods without looking for an exception afterwards, on nearly
+// every UniFFI call. Its output therefore goes to a file instead of the console, and the
+// task fails on any other report. The native library itself calls no Java method, so a
+// report about a `Call...Method` function is never about it. The file is kept on a failure.
+tasks.test {
+    val vmLog = temporaryDir.resolve("vm.log")
+    jvmArgs(
+        "-Xcheck:jni",
+        "-XX:+UnlockDiagnosticVMOptions",
+        "-XX:-DisplayVMOutput",
+        "-XX:+LogVMOutput",
+        "-XX:LogFile=${vmLog.relativeTo(projectDir)}",
+    )
+    doFirst { vmLog.delete() }
+    doLast {
+        val report = Regex("WARNING in native method|WARNING: JNI|FATAL ERROR in native method")
+        val fromJna = Regex("without checking exceptions when required to from Call\\w*Method")
+        val found = vmLog.useLines { lines ->
+            lines.filter { report.containsMatchIn(it) && !fromJna.containsMatchIn(it) }.take(20).toList()
+        }
+        if (found.isNotEmpty()) {
+            throw GradleException("-Xcheck:jni reported (see $vmLog):\n" + found.joinToString("\n"))
+        }
+        vmLog.delete()
+    }
+}
+
 // The suite again with the hand-written JNI calls off (SparklesJni), so that both paths
 // of every call they cover give the same answers and errors.
 val testUniffi = tasks.register<Test>("testUniffi") {

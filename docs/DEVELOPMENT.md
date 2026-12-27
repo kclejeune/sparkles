@@ -988,6 +988,10 @@ cells from the batch when they are read, so a binding that an application keeps 
 whole batch and the term table of that time in memory. `mise run jvm:test` runs the
 suite twice, as `test` with the JNI calls and as `testUniffi` without them, and
 `mise run bench:bindings --jvm-opts=-Dsparkles.jni=false` measures the UniFFI calls alone.
+The first run starts the JVM with `-Xcheck:jni`, which checks the arguments and the pending
+exceptions of every JNI call, and fails on any report about the native library. JNA causes
+about 100,000 reports of its own, so the JVM writes them to a file of about 1.2 GB under
+`jvm/sparkles-jena/build/tmp/test`, which the task deletes when it passes.
 
 `mise run bench:jena` compares realistic Jena work on Sparkles, TDB2 and Jena's in-memory
 dataset at one and four threads. Its cases are Model and Graph calls, Jena's RDFS
