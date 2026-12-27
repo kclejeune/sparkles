@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Upstream conformance suites of the bindings
+
+- The JVM, Python and Node.js test runs now include the contract tests that Apache Jena,
+  rdflib, `@rdfjs/data-model` and `@rdfjs/dataset` publish for their own stores.
+- An `xsd:dateTime` minus an `xsd:yearMonthDuration` is a dateTime. It was an error.
+- The Jena binding reads a literal whose datatype cannot parse it, such as a Java object
+  that a program stored. One such literal ended the whole read with an exception.
+- The rdflib store reads literals back in their stored lexical form, so a triple that was
+  read can be found and removed. It ran queries that call functions registered with rdflib in
+  Sparkles' engine, which lost their results, and now leaves them to rdflib. `initNs` adds to
+  the bound and default prefixes, a binding that cannot be stored matches nothing, and a
+  syntax error is rdflib's `ParseException`.
+- In `@sparkles-rdf/common`, `equals` accepts a quad without `termType`, `fromTerm(null)` and
+  `fromQuad(null)` return null, and `literal()` is the empty string.
+- The RDF/JS `store()` of `@sparkles-rdf/engine` emits an `error` event for a graph name that
+  is no IRI, where it threw an uncaught exception, and `import` and `remove` accept streams
+  that have only `read()` and events.
+
 ### Bulk loads of large compressed files
 
 - The bulk loader reads several large compressed N-Triples and N-Quads files at a time on

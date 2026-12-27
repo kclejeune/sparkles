@@ -857,6 +857,13 @@ Both scripts set `SPARKLES_PY_TEST_DEPS=required`, which makes a missing mypy or
 fail the run. Without that variable, as under a bare `pytest`, those tests skip. Extra
 arguments go to pytest, as in `mise run py:test -- -k transaction`.
 
+`test_rdflib_conformance.py` runs rdflib's own store, graph, dataset and SPARQL tests with
+Sparkles as rdflib's default store. The unmodified upstream files are in
+`crates/sparkles-py/tests/rdflib_upstream`, whose
+[README](../crates/sparkles-py/tests/rdflib_upstream/README.md) says what they cover and how
+to update them. `exclusions.py` there names each test that differs, with its reason, and an
+excluded test that starts to pass fails the run.
+
 `py:test` then runs the stub test again on the oldest Python that the package supports,
 which it reads from `requires-python` in `crates/sparkles-py/pyproject.toml`, since the
 stubs can differ there. The extension is built for the stable ABI, so the same build loads
@@ -1004,7 +1011,11 @@ loader also resolves a platform-specific npm package. Generated addons and packa
 archives are ignored by Git. `mise run node:lock` refreshes the native lockfile.
 
 The runtime suite checks transactions, cancellation, worker cleanup, streams, RDF/JS
-terms and adapters. Packed-package checks install concrete archives into a fresh
+terms and adapters. It also runs the test suites that `@rdfjs/data-model` and
+`@rdfjs/dataset` publish, on the term factory and on the engine's dataset. The second suite is
+synchronous, so a worker thread runs the engine for it. RDF/JS publishes no suite for the
+`Source`, `Sink` and `Store` interfaces, and `rdfjs-store.test.mjs` checks them against the
+specification. Packed-package checks install concrete archives into a fresh
 project and compile a consumer of their published declarations. The remote client has
 protocol and streaming-parser tests, and its generated administrative types are
 checked against the OpenAPI document. The release workflow builds the native target
