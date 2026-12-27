@@ -2170,36 +2170,85 @@ impl Builder {
         drop(hot);
         maps.remove()?;
         self.begin_index(plan);
-        let mut cur = Perm::Spo;
-        let mut out = Vec::new();
-        // Finish with SPO so the node and sampled-link passes can consume
-        // the deduplicated sort allocation directly, with no extra sort.
-        let orders = plan.orders.iter().skip(1).chain(plan.orders.first());
-        for (i, (first, derived)) in orders.enumerate() {
-            self.interrupted()?;
-            let names: Vec<&str> = std::iter::once(first)
-                .chain(derived)
-                .map(|p| p.name())
-                .collect();
-            self.report(&format!("building permutations {}", names.join(", ")));
+        let sort = |rows: &mut Vec<R>, from: Perm, to: Perm, dedup: bool| {
             let start = debug_start();
-            pool.install(|| R::sort_as(&mut buf, cur, *first));
-            cur = *first;
-            if i == 0 {
-                buf.dedup();
+            pool.install(|| R::sort_as(rows, from, to));
+            if dedup {
+                rows.dedup();
             }
-            let timing = start.map(|start| (start, Instant::now()));
-            out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
+            start.map(|t| t.elapsed())
+        };
+        let write = |rows: &[R],
+                     (first, derived): &(Perm, Vec<Perm>),
+                     sort_time: Option<std::time::Duration>| {
+            let start = debug_start();
+            let built = self.build_perms(*first, derived, rdf_type, |emit| {
                 let shift = self.full.as_ref().map(|f| f.shift);
-                buf.iter().try_for_each(|&k| emit(k.expand(shift)))
-            })?);
-            if let Some((start, sorted)) = timing {
-                tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
-                    sort_dedup_us = sorted.duration_since(start).as_micros(),
-                    write_us = sorted.elapsed().as_micros(), "bulk permutations");
+                rows.iter().try_for_each(|&k| emit(k.expand(shift)))
+            })?;
+            if let (Some(sort_time), Some(start)) = (sort_time, start) {
+                tracing::debug!(target: "sparkles::builder", order = first.name(), rows = rows.len(),
+                    sort_dedup_us = sort_time.as_micros(),
+                    write_us = start.elapsed().as_micros(), "bulk permutations");
             }
-        }
-        debug_assert_eq!(cur, Perm::Spo);
+            Ok::<_, Error>(built)
+        };
+
+        // Deduplicate once before any copy. Keep the original allocation
+        // for SPO so the node and sampled-link passes can consume it.
+        let [spo, osp, remaining @ ..] = plan.orders.as_slice() else {
+            unreachable!("every plan has SPO and OSP")
+        };
+        self.interrupted()?;
+        self.report(&format!("building permutations {}", plan.names()));
+        let osp_time = sort(&mut buf, Perm::Spo, osp.0, true);
+        let patterns = if self.opts.patterns {
+            self.opts.pattern_bytes
+        } else {
+            0
+        };
+        let limit = self
+            .memory
+            .parallel_sort_bytes(patterns, self.metadata.lock().bytes() as usize);
+        let mut other = Vec::new();
+        let out = if let [pso] = remaining
+            && buf.len() >= 1 << 16
+            && buf.capacity().saturating_add(buf.len()) <= limit / size_of::<R>()
+            && other.try_reserve_exact(buf.len()).is_ok()
+        {
+            // One extra feeder, outside the compute pool like merge_runs.
+            // POS may need that pool while the caller sorts or waits for SPO.
+            tracing::debug!(target: "sparkles::builder", rows = buf.len(),
+                copy_bytes = buf.len() * size_of::<R>(), "bulk parallel orders");
+            self.interrupted()?;
+            other.extend_from_slice(&buf);
+            std::thread::scope(|scope| -> Result<Vec<Built>> {
+                let predicate = scope.spawn(move || {
+                    let elapsed = sort(&mut other, osp.0, pso.0, false);
+                    write(&other, pso, elapsed)
+                });
+                let main = write(&buf, osp, osp_time).and_then(|mut out| {
+                    self.interrupted()?;
+                    let elapsed = sort(&mut buf, osp.0, spo.0, false);
+                    out.extend(write(&buf, spo, elapsed)?);
+                    Ok(out)
+                });
+                let predicate = predicate.join().map_err(|_| panicked())?;
+                let mut out = main?;
+                out.extend(predicate?);
+                Ok(out)
+            })?
+        } else {
+            let mut out = write(&buf, osp, osp_time)?;
+            let mut cur = osp.0;
+            for order in remaining.iter().chain([spo]) {
+                self.interrupted()?;
+                let elapsed = sort(&mut buf, cur, order.0, false);
+                out.extend(write(&buf, order, elapsed)?);
+                cur = order.0;
+            }
+            out
+        };
         *resident = R::retained_spo(buf);
         Ok(out)
     }
@@ -3791,6 +3840,47 @@ mod tests {
         assert_eq!(short, big);
         assert_eq!(no_hot, big);
         assert_eq!(hot_spent, big);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn parallel_default_graph_orders_match_serial_members_and_statistics() {
+        let build = |workers, wide| {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = BuildOptions::new()
+                .with_threads(workers)
+                .with_memory_budget(7 << 30);
+            let b = Builder::new(dir.path(), opts).unwrap();
+            let mut enc = b.encoder(b.new_scope());
+            // One full writer batch plus duplicates. All objects of a
+            // predicate land in the same POS regrouping sort.
+            for i in (0..65536u64).rev().chain(0..128) {
+                let subject = format!("<urn:s{}", i % 4096);
+                let object = format!("<urn:o{}", i / 4096);
+                enc.push_slots([
+                    Slot::Key(subject.as_bytes()),
+                    Slot::Key(b"<urn:p"),
+                    Slot::Key(object.as_bytes()),
+                    Slot::Id(Id::DEFAULT_GRAPH),
+                ])
+                .unwrap();
+            }
+            enc.finish().unwrap();
+            if wide {
+                b.batches.lock()[0].narrow = false;
+            }
+            let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
+            assert_eq!(meta.quads, 65536);
+            let d = meta.directory.unwrap();
+            d.verify(dir.path(), true, || Ok(())).unwrap();
+            d.files()
+                .into_iter()
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>()
+        };
+        let serial = build(1, false);
+        assert_eq!(build(6, false), serial);
+        assert_eq!(build(6, true), serial);
     }
 
     #[test]
