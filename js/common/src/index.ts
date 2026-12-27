@@ -679,9 +679,15 @@ export function wireCells(
   cache: (() => RDF.Term)[] = [],
 ) {
   const base = data[3] >>> 1;
+  const end = base + data[0];
+  /** The entry `i` that the entry `from` refers to. An entry refers to earlier ones only. */
+  function part(i: number, from: number) {
+    if (i >= from) throw new InvalidInputError('A term of a result batch refers to a later one');
+    return cell(i);
+  }
   function cell(i: number): () => RDF.Term {
     if (cache[i]) return cache[i];
-    if (i <= base) throw new InvalidInputError('Unknown continued term');
+    if (i <= base || i >= end) throw new InvalidInputError('Unknown term in a result batch');
     const m = 4 + 4 * (i - base);
     const kind = data[m],
       a = data[m + 1],
@@ -689,13 +695,13 @@ export function wireCells(
       c = data[m + 3];
     return (cache[i] =
       kind === 8
-        ? lazyTerm(kind, '', '', f, cell(a), cell(b), cell(c))
+        ? lazyTerm(kind, '', '', f, part(a, i), part(b, i), part(c, i))
         : lazyTerm(
             kind,
             copy(a, b),
             kind >= 4 && kind <= 6 ? copy(b, c) : '',
             f,
-            kind === 3 ? cell(c) : undefined,
+            kind === 3 ? part(c, i) : undefined,
           ));
   }
   return cell;

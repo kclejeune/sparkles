@@ -9,6 +9,7 @@ import {
   encodeTerm,
   InvalidInputError,
   receiptOf,
+  wireCells,
   wireTerms,
 } from '../dist/index.js';
 
@@ -103,12 +104,29 @@ test('a result batch with a wrong datatype reference is refused', () => {
   for (const datatype of [0, 2, 3, 9]) {
     assert.throws(() => own(typed(datatype)), InvalidInputError, `entry ${datatype}`);
   }
+  // the same through the lazy cells, which a caller's factory uses
+  const lazy = (data, f, cache) =>
+    wireCells((a, b) => text.slice(a, b), Uint32Array.from(data), f, cache);
   for (const f of [undefined, factory])
-    for (const datatype of [0, 2])
-      assert.throws(
-        () => wireTerms(text, Uint32Array.from(typed(datatype)), f)(3),
-        InvalidInputError,
-      );
+    for (const datatype of [0, 2, 3, 4, 9])
+      assert.throws(() => lazy(typed(datatype), f)(3)(), InvalidInputError, `entry ${datatype}`);
+  // The words after the entries are rows. These four would read as the IRI of an entry 4.
+  const rows = [...typed(4), 1, 0, 5, 0];
+  for (const f of [undefined, factory])
+    for (const id of [3, 4]) assert.throws(() => lazy(rows, f)(id)(), InvalidInputError);
+  // a triple term that refers to itself or to a later entry
+  for (const part of [3, 4])
+    for (const f of [undefined, factory])
+      assert.throws(() => lazy([...head(5), 8, 1, 1, part, 1, 0, 5, 0], f)(3), InvalidInputError);
+  // a second frame continues the first, and its entry 3 names entry 1 of the frame before
+  for (const f of [undefined, factory]) {
+    const cache = [];
+    const first = lazy(head(3), f, cache);
+    for (const id of [1, 2]) first(id);
+    const second = lazy([2, 0, 0, 2 << 1, 0, 0, 0, 0, 3, 5, 6, 1], f, cache);
+    assert.equal(second(3)().datatype.value, 'urn:d');
+    assert.throws(() => second(4), InvalidInputError);
+  }
   // also after a literal whose datatype was right
   for (const datatype of [0, 2])
     assert.throws(() => own([...head(5), 3, 5, 6, 1, 3, 5, 6, datatype]), InvalidInputError);
