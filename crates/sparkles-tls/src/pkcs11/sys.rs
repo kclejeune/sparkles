@@ -14,6 +14,7 @@ pub const TRUE: u8 = 1;
 pub const CKF_OS_LOCKING_OK: Ulong = 0x2;
 pub const CKF_SERIAL_SESSION: Ulong = 0x4;
 pub const CKF_LOGIN_REQUIRED: Ulong = 0x4;
+pub const CKF_TOKEN_INITIALIZED: Ulong = 0x400;
 pub const CKF_PROTECTED_AUTHENTICATION_PATH: Ulong = 0x100;
 pub const CKF_USER_PIN_FINAL_TRY: Ulong = 0x2_0000;
 pub const CKF_USER_PIN_LOCKED: Ulong = 0x4_0000;
@@ -33,6 +34,9 @@ pub const CKA_ID: Ulong = 0x102;
 pub const CKA_ALWAYS_AUTHENTICATE: Ulong = 0x202;
 
 pub const CKM_RSA_PKCS_PSS: Ulong = 0xd;
+pub const CKM_SHA256_RSA_PKCS: Ulong = 0x40;
+pub const CKM_SHA384_RSA_PKCS: Ulong = 0x41;
+pub const CKM_SHA512_RSA_PKCS: Ulong = 0x42;
 pub const CKM_SHA256: Ulong = 0x250;
 pub const CKM_SHA384: Ulong = 0x260;
 pub const CKM_SHA512: Ulong = 0x270;
@@ -42,6 +46,7 @@ pub const CKG_MGF1_SHA384: Ulong = 3;
 pub const CKG_MGF1_SHA512: Ulong = 4;
 
 pub const CKR_OK: Rv = 0;
+pub const CKR_ATTRIBUTE_TYPE_INVALID: Rv = 0x12;
 pub const CKR_CANT_LOCK: Rv = 0xa;
 pub const CKR_DEVICE_REMOVED: Rv = 0x32;
 pub const CKR_MECHANISM_INVALID: Rv = 0x70;
@@ -105,7 +110,8 @@ pub struct PssParams {
     pub salt_len: Ulong,
 }
 
-type Unused<const N: usize> = [*const c_void; N];
+type Unused<const N: usize> = [Option<unsafe extern "C" fn()>; N];
+type Notify = unsafe extern "C" fn(Session, Ulong, *mut c_void) -> Rv;
 
 /// `CK_FUNCTION_LIST` up to `C_Sign`. The order and the gaps are the specification's.
 #[repr(C)]
@@ -118,7 +124,7 @@ pub struct FunctionList {
     pub get_token_info: Option<unsafe extern "C" fn(Slot, *mut TokenInfo) -> Rv>,
     _get_mechanism_list_to_set_pin: Unused<5>,
     pub open_session:
-        Option<unsafe extern "C" fn(Slot, Ulong, *mut c_void, *const c_void, *mut Session) -> Rv>,
+        Option<unsafe extern "C" fn(Slot, Ulong, *mut c_void, Option<Notify>, *mut Session) -> Rv>,
     pub close_session: Option<unsafe extern "C" fn(Session) -> Rv>,
     _close_all_sessions_to_set_operation_state: Unused<4>,
     pub login: Option<unsafe extern "C" fn(Session, Ulong, *const u8, Ulong) -> Rv>,

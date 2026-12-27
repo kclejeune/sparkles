@@ -14,7 +14,8 @@ pub struct Uri {
     pub model: Option<String>,
     pub serial: Option<String>,
     pub slot_id: Option<u64>,
-    /// the label of the certificate (`CKA_LABEL`)
+    pub(super) private: bool,
+    /// The certificate label, or the private key label for `type=private`.
     pub object: Option<String>,
     /// the identifier the certificate shares with its key (`CKA_ID`)
     pub id: Option<Vec<u8>>,
@@ -32,6 +33,7 @@ impl fmt::Debug for Uri {
             .field("model", &self.model)
             .field("serial", &self.serial)
             .field("slot_id", &self.slot_id)
+            .field("private", &self.private)
             .field("object", &self.object)
             .field("id", &self.id)
             .field("module_path", &self.module_path)
@@ -50,14 +52,14 @@ impl Uri {
         let Some(path) = &self.pin_source else {
             return Ok(None);
         };
-        let text = std::fs::read_to_string(path)
-            .map(Zeroizing::new)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("reading the PIN of {}: {e}", path.display()),
-                )
-            })?;
+        let bytes = std::fs::read(path).map(Zeroizing::new).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("reading the PIN of {}: {e}", path.display()),
+            )
+        })?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the PIN is not UTF-8"))?;
         let pin = text.trim_end_matches(['\r', '\n']);
         Ok(Some(Zeroizing::new(pin.to_string())))
     }
@@ -90,12 +92,16 @@ impl FromStr for Uri {
                 "id" => set(&mut uri.id, value.to_vec()),
                 "slot-id" => {
                     let id = text(name, &value)?;
+                    if !id.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err("its slot-id is not a number".into());
+                    }
                     let id = id.parse().map_err(|_| "its slot-id is not a number")?;
                     set(&mut uri.slot_id, id)
                 }
                 // the certificate and its private key are used together
                 "type" => match &value[..] {
-                    b"cert" | b"private" => set(&mut kind, ()),
+                    b"cert" => set(&mut kind, false),
+                    b"private" => set(&mut kind, true),
                     _ => return Err("its type is neither cert nor private".into()),
                 },
                 _ => return Err(format!("the attribute {name:?} is not supported")),
@@ -104,6 +110,7 @@ impl FromStr for Uri {
                 return Err(format!("it has more than one {name}"));
             }
         }
+        uri.private = kind.unwrap_or(false);
         for part in query.split('&').filter(|p| !p.is_empty()) {
             let (name, value) = attribute(part)?;
             let twice = match name {
@@ -226,6 +233,7 @@ mod tests {
             "pkcs11:token=%zz",
             "pkcs11:token=%ff",
             "pkcs11:slot-id=one",
+            "pkcs11:slot-id=+1",
             "pkcs11:type=public",
             "pkcs11:type=cert;type=cert",
             "pkcs11:type=cert;type=private",

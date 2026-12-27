@@ -28,6 +28,13 @@ pub(crate) fn load(options: &ClientOptions) -> io::Result<CertifiedKey> {
             .map_err(|e| invalid(format!("invalid PKCS#11 URI: {e}")))?,
         None => Uri::default(),
     };
+    if let (Some(explicit), Some(path)) = (&options.pkcs11_module, &uri.module_path)
+        && explicit != path
+    {
+        return Err(invalid(
+            "the PKCS#11 module conflicts with the URI module-path".into(),
+        ));
+    }
     let module = options
         .pkcs11_module
         .as_ref()

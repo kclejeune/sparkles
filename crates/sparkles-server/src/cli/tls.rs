@@ -52,7 +52,7 @@ fn profile_parser() -> impl TypedValueParser<Value = Profile> {
 
 impl TlsArgs {
     /// Use these options for the process. Nothing is read until a command connects.
-    pub(crate) fn install(&self, non_interactive: bool) {
+    pub(crate) fn install(&mut self, non_interactive: bool) {
         let pin = std::env::var("SPARKLES_TLS_PKCS11_PIN")
             .ok()
             .filter(|p| !p.is_empty())
@@ -61,7 +61,7 @@ impl TlsArgs {
             profile: self.tls_profile,
             identity: self.tls_identity.clone(),
             pkcs11_module: self.tls_pkcs11_module.clone(),
-            pkcs11_uri: self.tls_pkcs11_uri.clone(),
+            pkcs11_uri: self.tls_pkcs11_uri.take(),
             pin,
             prompt: (!non_interactive).then_some(prompt),
             ..Default::default()

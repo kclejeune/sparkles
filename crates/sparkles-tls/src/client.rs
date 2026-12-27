@@ -13,7 +13,8 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use zeroize::Zeroize;
 pub use zeroize::Zeroizing;
 
 /// Asks a person for the PIN of the token it names.
@@ -211,11 +212,21 @@ impl ServerCertVerifier for AnyServer {
     }
 }
 
-static OPTIONS: OnceLock<ClientOptions> = OnceLock::new();
+// Keep the profile available after the first load without retaining a PIN or
+// a URI containing pin-value for the rest of the process.
+struct AmbientOptions {
+    profile: Profile,
+    pending: Mutex<Option<ClientOptions>>,
+}
+
+static OPTIONS: OnceLock<AmbientOptions> = OnceLock::new();
 
 /// Set what [`ambient`] uses in place of the environment. The first call counts.
 pub fn set_ambient(options: ClientOptions) {
-    let _ = OPTIONS.set(options);
+    let _ = OPTIONS.set(AmbientOptions {
+        profile: options.profile,
+        pending: Mutex::new(Some(options)),
+    });
 }
 
 /// The profile that [`set_ambient`] or the environment chose.
@@ -238,9 +249,19 @@ pub fn ambient() -> io::Result<&'static ClientTls> {
     static LOADED: OnceLock<Result<ClientTls, (io::ErrorKind, String)>> = OnceLock::new();
     LOADED
         .get_or_init(|| {
-            let load = || match OPTIONS.get() {
-                Some(options) => options.load(),
-                None => ClientOptions::from_env()?.load(),
+            let load = || {
+                let mut options = match OPTIONS.get() {
+                    Some(options) => options
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .ok_or_else(|| io::Error::other("TLS initialization was interrupted"))?,
+                    None => ClientOptions::from_env()?,
+                };
+                let result = options.load();
+                options.pkcs11_uri.zeroize();
+                result
             };
             load().map_err(|e| (e.kind(), e.to_string()))
         })

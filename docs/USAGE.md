@@ -306,7 +306,10 @@ sparkles query --server https://sparql.example.org --dataset wiki \
 be left out when one token is present with one certificate. Otherwise the error
 lists the candidates. The attributes `token`, `manufacturer`, `model`, `serial`,
 `slot-id`, `object`, `id` and `type` select, and the query takes `module-path`,
-`pin-source` and `pin-value`. Any other attribute is an error.
+`pin-source` and `pin-value`. Any other attribute is an error. The `object` label
+names the certificate by default or with `type=cert`. With `type=private` it names
+the key. The two objects must share an `id`. A `module-path` must agree with an
+explicit module path.
 
 | Flag | Environment variable |
 |---|---|
@@ -328,9 +331,11 @@ their root.
 The module is loaded when a command first connects, so neither the build nor a machine
 without a card needs any PKCS#11 library. The module's path must be absolute, and the
 module runs as code inside the process, so it must come from a trusted source. A module
-that cannot be used from several threads is refused. RSA, P-256 and P-384 keys on a card
-are supported on Unix. The `pkcs11` Cargo feature is on by default in the `sparkles` binary
-and off in the Rust client crate.
+that cannot be used from several threads is refused. On Unix the client signs with
+ECDSA on P-256 or P-384, or with RSA-PSS. The `legacy` profile also allows RSA
+PKCS#1 v1.5 when a TLS 1.2 peer requests it without offering PSS.
+The `pkcs11` Cargo feature is on by default in the `sparkles` binary and off in
+the Rust client crate.
 
 ### Behind a proxy
 

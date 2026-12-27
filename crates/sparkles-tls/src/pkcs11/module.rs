@@ -45,7 +45,7 @@ pub fn open(
         let Ok(info) = module.token(slot) else {
             continue;
         };
-        if matches(uri, &info) {
+        if info.flags & CKF_TOKEN_INITIALIZED != 0 && matches(uri, &info) {
             tokens.push((slot, info));
         }
     }
@@ -71,7 +71,21 @@ pub fn open(
         }
     };
     let session = module.session(slot)?;
-    let (cert, id) = session.certificate(uri)?;
+    // A private key and its certificate can have different labels. Only their
+    // CKA_ID is shared. Look up a private label after login.
+    let (cert, key, pin) = if uri.private && uri.object.is_some() {
+        let pin = session.login(&info, pin, prompt)?;
+        let key = session.private_key(uri.id.as_deref(), uri.object.as_deref())?;
+        let id = session.object_id(key)?;
+        let cert = session.certificate(Some(&id), None)?;
+        (cert, key, pin)
+    } else {
+        let cert = session.certificate(uri.id.as_deref(), uri.object.as_deref())?;
+        let id = session.object_id(cert)?;
+        let pin = session.login(&info, pin, prompt)?;
+        (cert, session.private_key(Some(&id), None)?, pin)
+    };
+    let cert = session.attribute(cert, CKA_VALUE)?;
     let parsed = Certificate::parse(&cert)
         .map_err(|e| error(format!("the certificate on the token is unusable: {e}")))?;
     let kind = match (&parsed.rsa_bits, parsed.curve.as_deref()) {
@@ -84,22 +98,18 @@ pub fn open(
             ));
         }
     };
-    let pin = session.login(&info, pin, prompt)?;
-    let key = session.private_key(&id)?;
-    let always_authenticate = session
-        .attribute(key, CKA_ALWAYS_AUTHENTICATE)
-        .is_ok_and(|v| v.first() == Some(&TRUE));
+    let always_authenticate = session.always_authenticate(key)?;
     if always_authenticate && pin.is_none() && info.flags & CKF_PROTECTED_AUTHENTICATION_PATH == 0 {
         return Err(error("the key needs its PIN for every signature"));
     }
     let key = TokenKey {
-        token: Arc::new(Token {
-            session: Mutex::new(session),
+        token: Arc::new(Mutex::new(Some(Token {
+            session,
             key,
             // kept only when the token asks for it again
             pin: pin.filter(|_| always_authenticate),
             always_authenticate,
-        }),
+        }))),
         kind,
     };
     Ok(CertifiedKey::new(
@@ -128,13 +138,28 @@ fn field(b: &[u8]) -> String {
 #[derive(Clone, Copy)]
 struct Module(&'static FunctionList);
 
-// SAFETY: the function list is read-only and lives as long as the process, and
-// `initialize` only lets through a module that locks for calls from several threads.
-unsafe impl Send for Module {}
-
 /// The addresses of the function lists that this process initialized for use from several
 /// threads. The lock also keeps two threads from initializing one module together.
 static INITIALIZED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Refuse a module initialized elsewhere, since its locking mode is unknown.
+fn initialize(list: &FunctionList) -> io::Result<bool> {
+    let f = function(list.initialize)?;
+    let address = std::ptr::from_ref(list).addr();
+    let mut initialized = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    if initialized.contains(&address) {
+        return Ok(false);
+    }
+    let mut args = InitializeArgs {
+        mutex: [null_mut(); 4],
+        flags: CKF_OS_LOCKING_OK,
+        reserved: null_mut(),
+    };
+    // SAFETY: `args` is a valid CK_C_INITIALIZE_ARGS for the call.
+    check(unsafe { f((&raw mut args).cast()) }, "C_Initialize")?;
+    initialized.push(address);
+    Ok(true)
+}
 
 impl Module {
     fn load(path: &Path) -> io::Result<Module> {
@@ -148,47 +173,31 @@ impl Module {
         // SAFETY: loading runs the library's initializers. It is code the operator chose.
         let library = unsafe { libloading::Library::new(path) }
             .map_err(|e| error(format!("loading the PKCS#11 module {shown}: {e}")))?;
-        let library = Box::leak(Box::new(library));
         // SAFETY: the specification gives this symbol this type.
         let get = unsafe { library.get::<GetFunctionList>(b"C_GetFunctionList\0") }
             .map_err(|_| error(format!("{shown} is not a PKCS#11 module")))?;
         let mut list: *const FunctionList = null();
         // SAFETY: `list` is valid for the write of one pointer.
         check(unsafe { get(&mut list) }, "C_GetFunctionList")?;
-        // SAFETY: on success the pointer is null or a list that the module keeps for as
-        // long as it is loaded, and it is never unloaded.
-        let list = unsafe { list.as_ref() }
-            .ok_or_else(|| error(format!("{shown} has no PKCS#11 functions")))?;
-        if list.version.major != 2 {
+        if list.is_null() {
+            return Err(error(format!("{shown} has no PKCS#11 functions")));
+        }
+        // SAFETY: the first member is CK_VERSION. Read only that until the
+        // version is known to provide the common 2.x/3.x prefix through C_Sign.
+        let version = unsafe { list.cast::<Version>().read() };
+        if !matches!(version.major, 2 | 3) {
             return Err(error(format!(
-                "{shown} has version {}.{} of PKCS#11 and not 2.x",
-                list.version.major, list.version.minor
+                "{shown} has unsupported PKCS#11 version {}.{}",
+                version.major, version.minor
             )));
         }
-        let module = Module(list);
-        module.initialize()?;
-        Ok(module)
-    }
-
-    /// Initialize the module for calls from several threads. Every connection signs on
-    /// its own thread, and a lock of ours would not cover other users of the library, so
-    /// a module that cannot lock by itself is refused.
-    fn initialize(self) -> io::Result<()> {
-        let f = function(self.0.initialize)?;
-        let address = std::ptr::from_ref(self.0).addr();
-        let mut initialized = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
-        if initialized.contains(&address) {
-            return Ok(());
+        // SAFETY: the module owns this immutable table. Keep exactly one library
+        // handle alive per initialized table, including across concurrent loads.
+        if initialize(unsafe { &*list })? {
+            std::mem::forget(library);
         }
-        let mut args = InitializeArgs {
-            mutex: [null_mut(); 4],
-            flags: CKF_OS_LOCKING_OK,
-            reserved: null_mut(),
-        };
-        // SAFETY: `args` is a valid CK_C_INITIALIZE_ARGS for the call.
-        check(unsafe { f((&raw mut args).cast()) }, "C_Initialize")?;
-        initialized.push(address);
-        Ok(())
+        // SAFETY: either this load or an earlier one retained the module for life.
+        Ok(Module(unsafe { &*list }))
     }
 
     /// The slots that hold a token.
@@ -204,7 +213,7 @@ impl Module {
             unsafe { f(TRUE, slots.as_mut_ptr(), &mut n) },
             "C_GetSlotList",
         )?;
-        slots.truncate(n as usize);
+        slots.truncate(size(n, slots.len())?);
         Ok(slots)
     }
 
@@ -219,6 +228,7 @@ impl Module {
     }
 
     fn session(self, slot: Slot) -> io::Result<OpenSession> {
+        function(self.0.close_session)?;
         let mut handle = 0;
         check(
             // SAFETY: no callback is given, and `handle` is valid for the write.
@@ -227,7 +237,7 @@ impl Module {
                     slot,
                     CKF_SERIAL_SESSION,
                     null_mut(),
-                    null(),
+                    None,
                     &mut handle,
                 )
             },
@@ -255,12 +265,11 @@ impl Drop for OpenSession {
 }
 
 impl OpenSession {
-    /// The certificate `uri` names, and the `CKA_ID` it shares with its key.
-    fn certificate(&self, uri: &Uri) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    fn certificate(&self, id: Option<&[u8]>, label: Option<&str>) -> io::Result<Object> {
         let mut class = CKO_CERTIFICATE;
         let mut kind = CKC_X_509;
-        let mut label = uri.object.clone().map(String::into_bytes);
-        let mut id = uri.id.clone();
+        let mut label = label.map(|l| l.as_bytes().to_vec());
+        let mut id = id.map(<[u8]>::to_vec);
         let mut template = vec![
             number(CKA_CLASS, &mut class),
             number(CKA_CERTIFICATE_TYPE, &mut kind),
@@ -292,19 +301,26 @@ impl OpenSession {
                 )));
             }
         };
+        Ok(object)
+    }
+
+    fn object_id(&self, object: Object) -> io::Result<Vec<u8>> {
         let id = self.attribute(object, CKA_ID)?;
         if id.is_empty() {
             return Err(error(
-                "the certificate on the token has no id to find its key by",
+                "the object on the token has no id to match its key and certificate",
             ));
         }
-        Ok((self.attribute(object, CKA_VALUE)?, id))
+        Ok(id)
     }
 
-    fn private_key(&self, id: &[u8]) -> io::Result<Object> {
+    fn private_key(&self, id: Option<&[u8]>, label: Option<&str>) -> io::Result<Object> {
         let mut class = CKO_PRIVATE_KEY;
-        let mut id = id.to_vec();
-        let mut template = [number(CKA_CLASS, &mut class), bytes(CKA_ID, &mut id)];
+        let mut label = label.map(|l| l.as_bytes().to_vec());
+        let mut id = id.map(<[u8]>::to_vec);
+        let mut template = vec![number(CKA_CLASS, &mut class)];
+        template.extend(label.as_mut().map(|l| bytes(CKA_LABEL, l)));
+        template.extend(id.as_mut().map(|i| bytes(CKA_ID, i)));
         match self.find(&mut template)?[..] {
             [] => Err(error("the token has no private key for the certificate")),
             [one] => Ok(one),
@@ -337,8 +353,10 @@ impl OpenSession {
             if let Err(e) = check(rv, "C_FindObjects") {
                 break Err(e);
             }
-            let n = (n as usize).min(some.len());
-            if n == 0 || found.len() >= MAX_ITEMS {
+            let Ok(n) = size(n, some.len().min(MAX_ITEMS - found.len())) else {
+                break Err(error("the module returned too many objects"));
+            };
+            if n == 0 {
                 break Ok(());
             }
             found.extend(&some[..n]);
@@ -367,8 +385,25 @@ impl OpenSession {
             unsafe { f(self.handle, object, &mut a, 1) },
             "C_GetAttributeValue",
         )?;
-        value.truncate(size(a.len, MAX_VALUE)?);
+        value.truncate(size(a.len, value.len())?);
         Ok(value)
+    }
+
+    fn always_authenticate(&self, key: Object) -> io::Result<bool> {
+        let mut flag = [0u8];
+        let mut a = bytes(CKA_ALWAYS_AUTHENTICATE, &mut flag);
+        let get = function(self.module.0.get_attribute_value)?;
+        // SAFETY: the one attribute points to one writable CK_BBOOL.
+        let rv = unsafe { get(self.handle, key, &mut a, 1) };
+        if rv == CKR_ATTRIBUTE_TYPE_INVALID {
+            return Ok(false);
+        }
+        check(rv, "C_GetAttributeValue")?;
+        match (a.len, flag[0]) {
+            (1, TRUE) => Ok(true),
+            (1, 0) => Ok(false),
+            _ => Err(error("invalid CKA_ALWAYS_AUTHENTICATE on the private key")),
+        }
     }
 
     /// Log in with the configured PIN, or else one that `prompt` asks for. A PIN is
@@ -379,19 +414,22 @@ impl OpenSession {
         pin: Option<Zeroizing<String>>,
         prompt: Option<PinPrompt>,
     ) -> io::Result<Option<Zeroizing<String>>> {
-        if info.flags & CKF_LOGIN_REQUIRED == 0 {
-            return Ok(pin);
-        }
         let name = field(&info.label);
         if info.flags & CKF_USER_PIN_LOCKED != 0 {
             return Err(error(format!("the PIN of the token {name} is locked")));
         }
+        let required = info.flags & CKF_LOGIN_REQUIRED != 0;
         if info.flags & CKF_PROTECTED_AUTHENTICATION_PATH != 0 {
-            // the reader has its own keypad
-            self.authenticate(CKU_USER, None)?;
+            // The reader has its own keypad, including for per-signature logins.
+            if required {
+                self.authenticate(CKU_USER, None)?;
+            }
             return Ok(None);
         }
         let last = info.flags & CKF_USER_PIN_FINAL_TRY != 0;
+        if !required && pin.is_none() {
+            return Ok(None);
+        }
         let pin = match (pin, prompt) {
             (Some(_), _) if last => {
                 return Err(error(format!(
@@ -413,7 +451,9 @@ impl OpenSession {
         if pin.is_empty() {
             return Err(error("the PIN is empty"));
         }
-        self.authenticate(CKU_USER, Some(&pin))?;
+        if required {
+            self.authenticate(CKU_USER, Some(&pin))?;
+        }
         Ok(Some(pin))
     }
 
@@ -427,12 +467,7 @@ impl OpenSession {
         check(rv, "C_Login")
     }
 
-    fn sign(&self, key: &Token, mechanism: &mut Mechanism, data: &[u8]) -> io::Result<Vec<u8>> {
-        check(
-            // SAFETY: the mechanism and its parameter live through the call.
-            unsafe { function(self.module.0.sign_init)?(self.handle, mechanism, key.key) },
-            "C_SignInit",
-        )?;
+    fn sign(&self, key: &Token, data: &[u8]) -> io::Result<Vec<u8>> {
         if key.always_authenticate {
             self.authenticate(CKU_CONTEXT_SPECIFIC, key.pin.as_deref().map(String::as_str))?;
         }
@@ -452,7 +487,7 @@ impl OpenSession {
             },
             "C_Sign",
         )?;
-        signature.truncate(len as usize);
+        signature.truncate(size(len, signature.len())?);
         Ok(signature)
     }
 }
@@ -465,7 +500,7 @@ fn number(kind: Ulong, value: &mut Ulong) -> sys::Attribute {
     }
 }
 
-fn bytes(kind: Ulong, value: &mut Vec<u8>) -> sys::Attribute {
+fn bytes(kind: Ulong, value: &mut [u8]) -> sys::Attribute {
     sys::Attribute {
         kind,
         value: value.as_mut_ptr().cast(),
@@ -474,7 +509,7 @@ fn bytes(kind: Ulong, value: &mut Vec<u8>) -> sys::Attribute {
 }
 
 struct Token {
-    session: Mutex<OpenSession>,
+    session: OpenSession,
     key: Object,
     pin: Option<Zeroizing<String>>,
     always_authenticate: bool,
@@ -488,13 +523,16 @@ enum KeyKind {
 }
 
 impl KeyKind {
-    /// What the key signs, the most preferred first. PKCS#1 v1.5 is left out.
+    /// Prefer PSS. rustls filters out PKCS#1 v1.5 for TLS 1.3.
     fn schemes(self) -> &'static [SignatureScheme] {
         match self {
             KeyKind::Rsa => &[
                 SignatureScheme::RSA_PSS_SHA384,
                 SignatureScheme::RSA_PSS_SHA512,
                 SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA384,
+                SignatureScheme::RSA_PKCS1_SHA512,
+                SignatureScheme::RSA_PKCS1_SHA256,
             ],
             KeyKind::P256 => &[SignatureScheme::ECDSA_NISTP256_SHA256],
             KeyKind::P384 => &[SignatureScheme::ECDSA_NISTP384_SHA384],
@@ -503,7 +541,7 @@ impl KeyKind {
 }
 
 struct TokenKey {
-    token: Arc<Token>,
+    token: Arc<Mutex<Option<Token>>>,
     kind: KeyKind,
 }
 
@@ -533,7 +571,7 @@ impl SigningKey for TokenKey {
 }
 
 struct TokenSigner {
-    token: Arc<Token>,
+    token: Arc<Mutex<Option<Token>>>,
     scheme: SignatureScheme,
 }
 
@@ -546,8 +584,47 @@ impl fmt::Debug for TokenSigner {
 }
 
 impl TokenSigner {
+    fn sign_with(&self, mechanism: &mut Mechanism, data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut state = self.token.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = state
+            .as_ref()
+            .ok_or_else(|| error("the signing session was closed after a failure"))?;
+        let session = &key.session;
+        let init = function(session.module.0.sign_init)?;
+        check(
+            // SAFETY: the session is locked for the entire operation. The mechanism
+            // and its parameter live through C_SignInit.
+            unsafe { init(session.handle, mechanism, key.key) },
+            "C_SignInit",
+        )?;
+        let result = session.sign(key, data);
+        if result.is_err() {
+            // A failed context login can leave an operation active. Close the
+            // session and erase the saved PIN so another handshake cannot retry it.
+            *state = None;
+        }
+        result
+    }
+
     fn signature(&self, message: &[u8]) -> io::Result<Vec<u8>> {
-        // the token gets the digest, so any size of message fits
+        // For legacy TLS 1.2 let the token encode DigestInfo and the padding.
+        let pkcs1 = match self.scheme {
+            SignatureScheme::RSA_PKCS1_SHA256 => Some(CKM_SHA256_RSA_PKCS),
+            SignatureScheme::RSA_PKCS1_SHA384 => Some(CKM_SHA384_RSA_PKCS),
+            SignatureScheme::RSA_PKCS1_SHA512 => Some(CKM_SHA512_RSA_PKCS),
+            _ => None,
+        };
+        if let Some(mechanism) = pkcs1 {
+            return self.sign_with(
+                &mut Mechanism {
+                    mechanism,
+                    parameter: null_mut(),
+                    len: 0,
+                },
+                message,
+            );
+        }
+        // PSS and ECDSA take a precomputed digest.
         let (digest, hash, mgf) = match self.scheme {
             SignatureScheme::RSA_PSS_SHA512 => (
                 Sha512::digest(message).to_vec(),
@@ -565,11 +642,6 @@ impl TokenSigner {
                 CKG_MGF1_SHA256,
             ),
         };
-        let session = self
-            .token
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if matches!(
             self.scheme,
             SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384
@@ -579,7 +651,7 @@ impl TokenSigner {
                 parameter: null_mut(),
                 len: 0,
             };
-            let raw = session.sign(&self.token, &mut mechanism, &digest)?;
+            let raw = self.sign_with(&mut mechanism, &digest)?;
             // r and s of the curve's size, which is the digest's for both curves
             return ecdsa_der(&raw, digest.len())
                 .ok_or_else(|| error("the token returned a malformed ECDSA signature"));
@@ -594,7 +666,7 @@ impl TokenSigner {
             parameter: (&raw mut pss).cast(),
             len: size_of::<PssParams>() as Ulong,
         };
-        session.sign(&self.token, &mut mechanism, &digest)
+        self.sign_with(&mut mechanism, &digest)
     }
 }
 
@@ -701,11 +773,139 @@ mod tests {
         assert!(!matches(&"pkcs11:token=PIV".parse().unwrap(), &info));
     }
 
+    fn functions() -> &'static mut FunctionList {
+        // SAFETY: zeros are a version and absent functions.
+        Box::leak(Box::new(unsafe { std::mem::zeroed() }))
+    }
+
     fn module(initialize: unsafe extern "C" fn(*mut c_void) -> Rv) -> Module {
-        // SAFETY: zeros are a version, null pointers and absent functions.
-        let mut list: FunctionList = unsafe { std::mem::zeroed() };
+        let list = functions();
         list.initialize = Some(initialize);
-        Module(Box::leak(Box::new(list)))
+        Module(list)
+    }
+
+    #[test]
+    fn a_configured_pin_never_uses_the_last_try() {
+        let session = OpenSession {
+            module: Module(functions()),
+            handle: 1,
+        };
+        for (flags, reason) in [
+            (CKF_USER_PIN_LOCKED, "locked"),
+            (CKF_USER_PIN_FINAL_TRY, "one wrong PIN"),
+        ] {
+            let info = TokenInfo {
+                flags: CKF_LOGIN_REQUIRED | flags,
+                ..TokenInfo::default()
+            };
+            let e = session
+                .login(&info, Some(Zeroizing::new("123456".into())), None)
+                .unwrap_err();
+            assert!(e.to_string().contains(reason), "{e}");
+            assert!(!e.to_string().contains("123456"));
+        }
+        assert!(
+            check(CKR_PIN_LOCKED, "C_Login")
+                .unwrap_err()
+                .to_string()
+                .contains("locked")
+        );
+    }
+
+    #[test]
+    fn a_module_cannot_increase_the_attribute_length_on_success() {
+        unsafe extern "C" fn grow(_: Session, _: Object, a: *mut sys::Attribute, _: Ulong) -> Rv {
+            // SAFETY: attribute supplies a single initialized attribute on each call.
+            unsafe { (*a).len += 1 };
+            CKR_OK
+        }
+        let list = functions();
+        list.get_attribute_value = Some(grow);
+        let session = OpenSession {
+            module: Module(list),
+            handle: 1,
+        };
+        assert!(session.attribute(1, CKA_ID).is_err());
+        assert!(session.always_authenticate(1).is_err());
+        assert!(size(Ulong::MAX, MAX_VALUE).is_err());
+    }
+
+    #[test]
+    fn a_session_needs_a_close_function_and_closes_once_on_error() {
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn open(
+            _: Slot,
+            _: Ulong,
+            _: *mut c_void,
+            _: Option<unsafe extern "C" fn(Session, Ulong, *mut c_void) -> Rv>,
+            handle: *mut Session,
+        ) -> Rv {
+            // SAFETY: session passes a writable CK_SESSION_HANDLE.
+            unsafe { *handle = 7 };
+            CKR_OK
+        }
+        unsafe extern "C" fn close(handle: Session) -> Rv {
+            CLOSED.fetch_add(usize::from(handle == 7), Ordering::Relaxed);
+            CKR_OK
+        }
+        let incomplete = functions();
+        incomplete.open_session = Some(open);
+        assert!(Module(incomplete).session(0).is_err());
+        let list = functions();
+        list.open_session = Some(open);
+        list.close_session = Some(close);
+        assert!(
+            Module(list)
+                .session(0)
+                .unwrap()
+                .certificate(None, None)
+                .is_err()
+        );
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_per_signature_login_disables_the_session() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn init(_: Session, _: *mut Mechanism, _: Object) -> Rv {
+            CKR_OK
+        }
+        unsafe extern "C" fn login(_: Session, user: Ulong, _: *const u8, _: Ulong) -> Rv {
+            if user == CKU_CONTEXT_SPECIFIC {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            CKR_PIN_INCORRECT
+        }
+        let list = functions();
+        list.sign_init = Some(init);
+        list.login = Some(login);
+        let signer = TokenSigner {
+            scheme: SignatureScheme::ECDSA_NISTP256_SHA256,
+            token: Arc::new(Mutex::new(Some(Token {
+                session: OpenSession {
+                    module: Module(list),
+                    handle: 1,
+                },
+                key: 2,
+                pin: Some(Zeroizing::new("123456".into())),
+                always_authenticate: true,
+            }))),
+        };
+        assert!(
+            signer
+                .sign(b"first")
+                .unwrap_err()
+                .to_string()
+                .contains("PIN is wrong")
+        );
+        assert!(
+            signer
+                .sign(b"second")
+                .unwrap_err()
+                .to_string()
+                .contains("closed")
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -717,13 +917,13 @@ mod tests {
                 CKR_CANT_LOCK
             }
         }
-        let refused = module(one_thread).initialize().unwrap_err().to_string();
+        let refused = initialize(module(one_thread).0).unwrap_err().to_string();
         assert!(refused.contains("several threads"), "{refused}");
 
         unsafe extern "C" fn taken(_: *mut c_void) -> Rv {
             CKR_CRYPTOKI_ALREADY_INITIALIZED
         }
-        let refused = module(taken).initialize().unwrap_err().to_string();
+        let refused = initialize(module(taken).0).unwrap_err().to_string();
         assert!(refused.contains("other code"), "{refused}");
     }
 
@@ -737,8 +937,8 @@ mod tests {
             }
         }
         let module = module(once);
-        module.initialize().unwrap();
-        module.initialize().unwrap();
+        initialize(module.0).unwrap();
+        initialize(module.0).unwrap();
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
