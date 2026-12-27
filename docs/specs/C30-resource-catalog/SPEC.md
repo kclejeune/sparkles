@@ -979,7 +979,9 @@ Phase 3C adds the Sources pages, the Sources tab of a dataset and the source sto
 read beside it, so an answer of `404` drops the records and aborts the reads together. The
 probe repeats every minute, and also when a request finds a source missing or refused.
 Navigation, routes and controls follow that one state and the `access.actions` of each
-record. The task feed of the shell polls source tasks, and a retry starts the same operation
+record. A dialog closes when its action is lost, and each request checks the action again
+as it is sent. A change of the grants also discards the manifest on screen and reads it
+again, since the server leaves hidden sources out of it. The task feed of the shell polls source tasks, and a retry starts the same operation
 again, which resumes from the partial file.
 
 A load reviews the plan of the server first and names the graphs that hold data. A load that
@@ -988,6 +990,11 @@ fails without a commit when the dataset changed since then. A retry sends the sa
 load into new graphs sends no tag, so an unrelated commit does not end it. Promotion, retirement, version removal and deletion list the
 affected graphs. The manifest reader, the reload and the withdrawal preview of the earlier
 administration page moved to the Sources tab.
+
+A version named `.` or `..` has no address of its own in a browser, which resolves the
+segment and its escapes away. Its page uses the segment `~.` or `~..`, and the controls whose
+routes would name it are absent. Item [1818](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers
+such versions.
 
 The usage route reports one resource, so the dataset tab reads the usage of every visible
 resource, four at a time. The state file keeps the last check of a source and no earlier

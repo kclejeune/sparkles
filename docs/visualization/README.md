@@ -40,18 +40,21 @@ The entry and its pages exist only for callers with a [catalog grant](../API.md#
 A reader inspects every record they may see, and controls that change a record appear only
 where the grant allows the change.
 
-- **Catalog:** the page lists resources with their licence, the graphs loaded from them and
-  their logical and stored bytes. **By dataset** groups the same figures by dataset, and
-  **Tasks** lists transfers and promotions.
-- **Source and version pages:** these show versions, files and pins, the graphs and mirrors
-  that use them, the schedule, the last check and a proposed version.
-- **Loads:** a load reviews its files and asks for a confirmation before it replaces a graph
-  that holds data. A task shows received and total bytes and can be cancelled. A retry
-  resumes the transfer and shows the offset it started from.
-- **Dataset tab:** **Sources** on a dataset page links each graph to its source version, and
-  reads and reloads the manifest of a load.
-- **Store totals:** **Admin > Storage** shows server administrators the savings, pinned and
-  reclaimable bytes of the source store.
+The Sources page lists resources with their licence, the graphs loaded from them and their
+logical and stored bytes. Its **By dataset** view groups the same figures by dataset, and its
+**Tasks** view lists transfers and promotions. The pages of a source and of a version show
+files and pins, the graphs and mirrors that use them, the schedule, the last check and a
+proposed version.
+
+A load reviews its files and asks for a confirmation before it replaces a graph that holds
+data. Its task shows the received and total bytes and can be cancelled. A retry resumes the
+transfer and shows the offset it started from. Cancelling and retrying a task take the same
+grant on each of its sources as starting it.
+
+The **Sources** tab of a dataset links each graph to its source version, and reads and
+reloads the manifest of a load. It previews a withdrawal for callers with write access to
+the dataset, and confirms one only when they can also load the sources of the graph. Server administrators
+find the savings, pinned and reclaimable bytes of the source store under **Admin > Storage**.
 
 The dataset tab reads the usage of each visible resource in turn, and a source page shows
 only the last check. Item [1817](../ROADMAP-DETAILS.md#tier-3-big-bets) covers both.
