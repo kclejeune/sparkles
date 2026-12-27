@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 fn metrics(url: &str) -> impl Fn(&str) -> u64 + '_ {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -27,15 +28,18 @@ fn connect(port: u16) -> TcpStream {
 }
 
 /// HEAD leaves no body to read before the next request on this socket.
-fn ping(mut s: &TcpStream) {
-    s.write_all(b"HEAD /$/ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
+fn ping(mut s: &TcpStream) -> std::io::Result<()> {
+    s.write_all(b"HEAD /$/ping HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
     let mut reader = BufReader::new(s);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
-        assert_ne!(reader.read_line(&mut head).unwrap(), 0, "{head}");
+        if reader.read_line(&mut head)? == 0 {
+            assert!(head.is_empty(), "truncated ping response: {head}");
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
     }
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    Ok(())
 }
 
 #[test]
@@ -58,7 +62,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
         let before = metric(timed_out);
         let mut slow = connect(port);
         if reused {
-            ping(&slow);
+            ping(&slow).unwrap();
         }
         let start = Instant::now();
         slow.write_all(b"GET /$/ping HTTP/1.1\r\nHost: localhost\r\nX-Test: ")
@@ -86,7 +90,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
             }
             drips += 1;
             if drips == 1 {
-                ping(&connect(port));
+                ping(&connect(port)).unwrap();
             }
         }
         let elapsed = start.elapsed();
@@ -95,7 +99,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
             "reused={reused}, {drips} writes in {elapsed:?}"
         );
         assert_eq!(metric(timed_out), before + 1);
-        ping(&connect(port));
+        ping(&connect(port)).unwrap();
     }
 }
 
@@ -130,8 +134,8 @@ fn check_connection_cap(flag: &str, limit: &str) {
     wait_open(0);
     let a = connect(port);
     let b = connect(port);
-    ping(&a);
-    ping(&b);
+    ping(&a).unwrap();
+    ping(&b).unwrap();
     wait_open(2);
     let refused = format!("sparkles_http_connections_refused_total{{limit=\"{limit}\"}}");
     let before = metric(&refused);
@@ -141,12 +145,34 @@ fn check_connection_cap(flag: &str, limit: &str) {
         other => panic!("expected an immediate close over {flag}: {other:?}"),
     }
     assert_eq!(metric(&refused), before + 1);
-    ping(&a);
+    ping(&a).unwrap();
     drop(b);
     wait_open(1);
-    let replacement = connect(port);
-    ping(&replacement);
-    wait_open(2);
+    // The gauge drops just before the peer slot is released. Retry only
+    // connections closed on admission, keeping the other slot occupied.
+    let start = Instant::now();
+    loop {
+        let replacement = connect(port);
+        match ping(&replacement) {
+            Ok(()) => {
+                wait_open(2);
+                ping(&a).unwrap();
+                break;
+            }
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                    ) && start.elapsed() < Duration::from_secs(5),
+                    "replacement connection failed under {flag}: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 #[test]
