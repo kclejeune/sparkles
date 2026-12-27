@@ -2397,9 +2397,13 @@ mod rdf_json {
 
 // ------------------------------------------------------------------- writers ------
 
-/// Writes Thrift compact-protocol values.
+/// Flush threshold for buffered binary writers (`RdfWriter` Thrift & Protobuf).
+const BINARY_FLUSH_THRESHOLD: usize = 64 << 10;
+
+/// Writes Thrift compact-protocol values into an internal byte buffer before flushing to `W`.
 struct TOut<W> {
     w: W,
+    buf: Vec<u8>,
     /// the last field id of each open struct (inline for normal nesting depth)
     inline: [i16; 8],
     depth: usize,
@@ -2410,34 +2414,56 @@ impl<W: Write> TOut<W> {
     fn new(w: W) -> Self {
         TOut {
             w,
+            buf: Vec::new(),
             inline: [0; 8],
             depth: 1,
             overflow: Vec::new(),
         }
     }
 
-    fn varint(&mut self, mut v: u64) -> io::Result<()> {
-        let mut buf = [0u8; 10];
+    #[inline]
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let r = self.w.write_all(&self.buf);
+            self.buf.clear();
+            r?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        if self.buf.len() >= BINARY_FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn varint(&mut self, mut v: u64) {
+        let mut tmp = [0u8; 10];
         let mut i = 0;
         loop {
             let b = (v & 0x7f) as u8;
             v >>= 7;
             if v == 0 {
-                buf[i] = b;
+                tmp[i] = b;
                 i += 1;
                 break;
             }
-            buf[i] = b | 0x80;
+            tmp[i] = b | 0x80;
             i += 1;
         }
-        self.w.write_all(&buf[..i])
+        self.buf.extend_from_slice(&tmp[..i]);
     }
 
-    fn zigzag(&mut self, v: i64) -> io::Result<()> {
-        self.varint(((v << 1) ^ (v >> 63)) as u64)
+    #[inline]
+    fn zigzag(&mut self, v: i64) {
+        self.varint(((v << 1) ^ (v >> 63)) as u64);
     }
 
-    fn field(&mut self, id: i16, ty: u8) -> io::Result<()> {
+    #[inline]
+    fn field(&mut self, id: i16, ty: u8) {
         let last = if self.depth <= self.inline.len() {
             &mut self.inline[self.depth - 1]
         } else {
@@ -2446,13 +2472,14 @@ impl<W: Write> TOut<W> {
         let delta = id - *last;
         *last = id;
         if (1..=15).contains(&delta) {
-            self.w.write_all(&[((delta as u8) << 4) | ty])
+            self.buf.push(((delta as u8) << 4) | ty);
         } else {
-            self.w.write_all(&[ty])?;
-            self.zigzag(i64::from(id))
+            self.buf.push(ty);
+            self.zigzag(i64::from(id));
         }
     }
 
+    #[inline]
     fn begin(&mut self) {
         if self.depth < self.inline.len() {
             self.inline[self.depth] = 0;
@@ -2462,75 +2489,88 @@ impl<W: Write> TOut<W> {
         self.depth += 1;
     }
 
-    fn end(&mut self) -> io::Result<()> {
+    #[inline]
+    fn end(&mut self) {
         debug_assert!(self.depth > 0, "closing without an open struct");
         self.depth -= 1;
         if self.depth >= self.inline.len() {
             self.overflow.pop();
         }
-        self.w.write_all(&[0])
+        self.buf.push(0);
     }
 
-    fn string_field(&mut self, id: i16, s: &str) -> io::Result<()> {
-        self.field(id, ttype::BINARY)?;
-        self.varint(s.len() as u64)?;
-        self.w.write_all(s.as_bytes())
+    #[inline]
+    fn string_field(&mut self, id: i16, s: &str) {
+        self.field(id, ttype::BINARY);
+        self.varint(s.len() as u64);
+        self.buf.extend_from_slice(s.as_bytes());
     }
 
     /// A struct field holding one string (`RDF_IRI`, `RDF_BNode`, `RDF_VAR`).
-    fn wrapped_string(&mut self, id: i16, s: &str) -> io::Result<()> {
-        self.field(id, ttype::STRUCT)?;
+    #[inline]
+    fn wrapped_string(&mut self, id: i16, s: &str) {
+        self.field(id, ttype::STRUCT);
         self.begin();
-        self.string_field(1, s)?;
-        self.end()
+        self.string_field(1, s);
+        self.end();
     }
 
     /// An `RDF_Term` (a struct whose one field is the term's kind).
-    fn term(&mut self, t: TermRef<'_>) -> io::Result<()> {
+    #[inline]
+    fn term(&mut self, t: TermRef<'_>) {
         self.begin();
         match t {
-            TermRef::NamedNode(n) => self.wrapped_string(1, n.as_str())?,
-            TermRef::BlankNode(b) => self.wrapped_string(2, b.as_str())?,
+            TermRef::NamedNode(n) => self.wrapped_string(1, n.as_str()),
+            TermRef::BlankNode(b) => self.wrapped_string(2, b.as_str()),
             TermRef::Literal(l) => {
-                self.field(3, ttype::STRUCT)?;
+                self.field(3, ttype::STRUCT);
                 self.begin();
-                self.string_field(1, l.value())?;
+                self.string_field(1, l.value());
                 if let Some(lang) = l.language() {
-                    self.string_field(2, lang)?;
+                    self.string_field(2, lang);
                     if let Some(d) = l.direction() {
-                        self.string_field(5, direction(d))?;
+                        self.string_field(5, direction(d));
                     }
                 } else if l.datatype() != xsd::STRING {
-                    self.string_field(3, l.datatype().as_str())?;
+                    self.string_field(3, l.datatype().as_str());
                 }
-                self.end()?;
+                self.end();
             }
             TermRef::Triple(t) => {
-                self.field(9, ttype::STRUCT)?;
-                self.triple_body(t.as_ref())?;
+                self.field(9, ttype::STRUCT);
+                self.triple_body(t.as_ref());
             }
         }
-        self.end()
+        self.end();
     }
 
-    fn undef(&mut self) -> io::Result<()> {
+    #[inline]
+    fn undef(&mut self) {
         self.begin();
-        self.field(7, ttype::STRUCT)?;
+        self.field(7, ttype::STRUCT);
         self.begin();
-        self.end()?;
-        self.end()
+        self.end();
+        self.end();
     }
 
     /// The fields of an `RDF_Triple` (S, P, O) as a struct.
-    fn triple_body(&mut self, t: TripleRef<'_>) -> io::Result<()> {
+    #[inline]
+    fn triple_body(&mut self, t: TripleRef<'_>) {
         self.begin();
-        self.field(1, ttype::STRUCT)?;
-        self.term(t.subject.into())?;
-        self.field(2, ttype::STRUCT)?;
-        self.term(t.predicate.into())?;
-        self.field(3, ttype::STRUCT)?;
-        self.term(t.object)?;
-        self.end()
+        self.field(1, ttype::STRUCT);
+        self.term(t.subject.into());
+        self.field(2, ttype::STRUCT);
+        self.term(t.predicate.into());
+        self.field(3, ttype::STRUCT);
+        self.term(t.object);
+        self.end();
+    }
+
+    #[inline]
+    fn reset_struct(&mut self) {
+        self.inline[0] = 0;
+        self.depth = 1;
+        self.overflow.clear();
     }
 }
 
@@ -2541,71 +2581,146 @@ fn direction(d: BaseDirection) -> &'static str {
     }
 }
 
-/// Writes protobuf messages into a buffer.
-#[derive(Default)]
-struct PbOut {
-    b: Vec<u8>,
+/// Zero-allocation length calculation and single-pass encoding for RDF Protobuf messages.
+#[inline]
+fn pb_varint_len(v: u64) -> usize {
+    (((64 - v.leading_zeros()).max(1) + 6) / 7) as usize
 }
 
-impl PbOut {
-    fn varint(&mut self, mut v: u64) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                self.b.push(b);
-                return;
+#[inline]
+fn pb_bytes_len(field: u64, len: usize) -> usize {
+    pb_varint_len((field << 3) | 2) + pb_varint_len(len as u64) + len
+}
+
+#[inline]
+fn pb_msg_len(field: u64, inner: usize) -> usize {
+    pb_varint_len((field << 3) | 2) + pb_varint_len(inner as u64) + inner
+}
+
+fn pb_term_inner_len(t: TermRef<'_>) -> usize {
+    match t {
+        TermRef::NamedNode(n) => pb_msg_len(1, pb_bytes_len(1, n.as_str().len())),
+        TermRef::BlankNode(b) => pb_msg_len(2, pb_bytes_len(1, b.as_str().len())),
+        TermRef::Literal(l) => {
+            let mut inner = pb_bytes_len(1, l.value().len());
+            if let Some(lang) = l.language() {
+                match l.direction() {
+                    Some(d) => inner += pb_bytes_len(5, lang.len() + 2 + direction(d).len()),
+                    None => inner += pb_bytes_len(2, lang.len()),
+                }
+            } else if l.datatype() != xsd::STRING {
+                inner += pb_bytes_len(3, l.datatype().as_str().len());
+            } else {
+                // `simple = true`: tag (9 << 3) + value 1 = 2 bytes
+                inner += 2;
             }
-            self.b.push(b | 0x80);
+            pb_msg_len(3, inner)
+        }
+        TermRef::Triple(t) => pb_msg_len(6, pb_triple_inner_len(t.as_ref())),
+    }
+}
+
+fn pb_triple_inner_len(t: TripleRef<'_>) -> usize {
+    pb_msg_len(1, pb_term_inner_len(t.subject.into()))
+        + pb_msg_len(2, pb_term_inner_len(t.predicate.into()))
+        + pb_msg_len(3, pb_term_inner_len(t.object))
+}
+
+#[inline]
+fn pb_write_varint(b: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            b.push(byte);
+            return;
+        }
+        b.push(byte | 0x80);
+    }
+}
+
+#[inline]
+fn pb_write_bytes(b: &mut Vec<u8>, field: u64, x: &[u8]) {
+    pb_write_varint(b, (field << 3) | 2);
+    pb_write_varint(b, x.len() as u64);
+    b.extend_from_slice(x);
+}
+
+#[inline]
+fn pb_write_msg_header(b: &mut Vec<u8>, field: u64, inner_len: usize) {
+    pb_write_varint(b, (field << 3) | 2);
+    pb_write_varint(b, inner_len as u64);
+}
+
+fn pb_write_term(b: &mut Vec<u8>, field: u64, t: TermRef<'_>) {
+    let inner = pb_term_inner_len(t);
+    pb_write_msg_header(b, field, inner);
+    match t {
+        TermRef::NamedNode(n) => {
+            let s = n.as_str().as_bytes();
+            pb_write_msg_header(b, 1, pb_bytes_len(1, s.len()));
+            pb_write_bytes(b, 1, s);
+        }
+        TermRef::BlankNode(bn) => {
+            let s = bn.as_str().as_bytes();
+            pb_write_msg_header(b, 2, pb_bytes_len(1, s.len()));
+            pb_write_bytes(b, 1, s);
+        }
+        TermRef::Literal(l) => {
+            let val = l.value().as_bytes();
+            let mut lit_inner = pb_bytes_len(1, val.len());
+            if let Some(lang) = l.language() {
+                match l.direction() {
+                    Some(d) => lit_inner += pb_bytes_len(5, lang.len() + 2 + direction(d).len()),
+                    None => lit_inner += pb_bytes_len(2, lang.len()),
+                }
+            } else if l.datatype() != xsd::STRING {
+                lit_inner += pb_bytes_len(3, l.datatype().as_str().len());
+            } else {
+                lit_inner += 2;
+            }
+            pb_write_msg_header(b, 3, lit_inner);
+            pb_write_bytes(b, 1, val);
+            if let Some(lang) = l.language() {
+                match l.direction() {
+                    Some(d) => {
+                        let dir = direction(d).as_bytes();
+                        let total = lang.len() + 2 + dir.len();
+                        pb_write_varint(b, (5 << 3) | 2);
+                        pb_write_varint(b, total as u64);
+                        b.extend_from_slice(lang.as_bytes());
+                        b.extend_from_slice(b"--");
+                        b.extend_from_slice(dir);
+                    }
+                    None => pb_write_bytes(b, 2, lang.as_bytes()),
+                }
+            } else if l.datatype() != xsd::STRING {
+                pb_write_bytes(b, 3, l.datatype().as_str().as_bytes());
+            } else {
+                pb_write_varint(b, 9 << 3);
+                pb_write_varint(b, 1);
+            }
+        }
+        TermRef::Triple(t) => {
+            let tr_inner = pb_triple_inner_len(t.as_ref());
+            pb_write_msg_header(b, 6, tr_inner);
+            pb_write_triple_body(b, t.as_ref());
         }
     }
+}
 
-    fn bytes(&mut self, field: u64, x: &[u8]) {
-        self.varint((field << 3) | 2);
-        self.varint(x.len() as u64);
-        self.b.extend_from_slice(x);
-    }
-
-    fn message(&mut self, field: u64, f: impl FnOnce(&mut PbOut)) {
-        let mut inner = PbOut::default();
-        f(&mut inner);
-        self.bytes(field, &inner.b);
-    }
-
-    fn term(&mut self, field: u64, t: TermRef<'_>) {
-        self.message(field, |m| match t {
-            TermRef::NamedNode(n) => m.message(1, |i| i.bytes(1, n.as_str().as_bytes())),
-            TermRef::BlankNode(b) => m.message(2, |i| i.bytes(1, b.as_str().as_bytes())),
-            TermRef::Literal(l) => m.message(3, |i| {
-                i.bytes(1, l.value().as_bytes());
-                if let Some(lang) = l.language() {
-                    match l.direction() {
-                        Some(d) => i.bytes(5, format!("{lang}--{}", direction(d)).as_bytes()),
-                        None => i.bytes(2, lang.as_bytes()),
-                    }
-                } else if l.datatype() != xsd::STRING {
-                    i.bytes(3, l.datatype().as_str().as_bytes());
-                } else {
-                    // `simple = true`
-                    i.varint(9 << 3);
-                    i.varint(1);
-                }
-            }),
-            TermRef::Triple(t) => m.message(6, |i| i.triple(t.as_ref())),
-        });
-    }
-
-    fn triple(&mut self, t: TripleRef<'_>) {
-        self.term(1, t.subject.into());
-        self.term(2, t.predicate.into());
-        self.term(3, t.object);
-    }
+fn pb_write_triple_body(b: &mut Vec<u8>, t: TripleRef<'_>) {
+    pb_write_term(b, 1, t.subject.into());
+    pb_write_term(b, 2, t.predicate.into());
+    pb_write_term(b, 3, t.object);
 }
 
 /// Writes triples or quads in one of this module's syntaxes.
 pub struct RdfWriter<W: Write> {
     fmt: JenaFormat,
     w: W,
+    /// Reusable output buffer for Thrift and Protobuf binary rows.
+    buf: Vec<u8>,
     /// RDF/JSON: subject → predicate → objects, written at the end
     json: BTreeMap<String, BTreeMap<String, Vec<serde_json::Value>>>,
     trix: crate::trix::TrixSerializer,
@@ -2616,9 +2731,28 @@ impl<W: Write> RdfWriter<W> {
         RdfWriter {
             fmt,
             w,
+            buf: Vec::new(),
             json: BTreeMap::new(),
             trix: crate::trix::TrixSerializer::new(),
         }
+    }
+
+    #[inline]
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let r = self.w.write_all(&self.buf);
+            self.buf.clear();
+            r?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn maybe_flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.len() >= BINARY_FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
     }
 
     pub fn triple(&mut self, t: &Triple) -> io::Result<()> {
@@ -2628,15 +2762,27 @@ impl<W: Write> RdfWriter<W> {
     fn triple_ref(&mut self, t: TripleRef<'_>) -> io::Result<()> {
         match self.fmt {
             JenaFormat::Thrift => {
-                let mut o = TOut::new(&mut self.w);
-                o.field(2, ttype::STRUCT)?;
-                o.triple_body(t)?;
-                o.end()
+                let mut o = TOut {
+                    w: &mut self.w,
+                    buf: std::mem::take(&mut self.buf),
+                    inline: [0; 8],
+                    depth: 1,
+                    overflow: Vec::new(),
+                };
+                o.field(2, ttype::STRUCT);
+                o.triple_body(t);
+                o.end();
+                let r = o.maybe_flush();
+                self.buf = o.buf;
+                r
             }
             JenaFormat::Protobuf => {
-                let mut row = PbOut::default();
-                row.message(2, |m| m.triple(t));
-                self.delimited(&row.b)
+                let triple_len = pb_triple_inner_len(t);
+                let row_len = pb_msg_len(2, triple_len);
+                pb_write_varint(&mut self.buf, row_len as u64);
+                pb_write_msg_header(&mut self.buf, 2, triple_len);
+                pb_write_triple_body(&mut self.buf, t);
+                self.maybe_flush_buf()
             }
             JenaFormat::RdfJson => {
                 let s = match t.subject {
@@ -2673,40 +2819,46 @@ impl<W: Write> RdfWriter<W> {
             JenaFormat::RdfJson => self.triple_ref(t),
             JenaFormat::TriX => self.trix.quad(&mut self.w, q),
             JenaFormat::Thrift => {
-                let mut o = TOut::new(&mut self.w);
-                o.field(3, ttype::STRUCT)?;
+                let mut o = TOut {
+                    w: &mut self.w,
+                    buf: std::mem::take(&mut self.buf),
+                    inline: [0; 8],
+                    depth: 1,
+                    overflow: Vec::new(),
+                };
+                o.field(3, ttype::STRUCT);
                 o.begin();
-                o.field(1, ttype::STRUCT)?;
-                o.term(t.subject.into())?;
-                o.field(2, ttype::STRUCT)?;
-                o.term(t.predicate.into())?;
-                o.field(3, ttype::STRUCT)?;
-                o.term(t.object)?;
+                o.field(1, ttype::STRUCT);
+                o.term(t.subject.into());
+                o.field(2, ttype::STRUCT);
+                o.term(t.predicate.into());
+                o.field(3, ttype::STRUCT);
+                o.term(t.object);
                 if let Some(g) = g {
-                    o.field(4, ttype::STRUCT)?;
-                    o.term(g)?;
+                    o.field(4, ttype::STRUCT);
+                    o.term(g);
                 }
-                o.end()?;
-                o.end()
+                o.end();
+                o.end();
+                let r = o.maybe_flush();
+                self.buf = o.buf;
+                r
             }
             JenaFormat::Protobuf => {
-                let mut row = PbOut::default();
-                row.message(3, |m| {
-                    m.triple(t);
-                    if let Some(g) = g {
-                        m.term(4, g);
-                    }
-                });
-                self.delimited(&row.b)
+                let mut quad_len = pb_triple_inner_len(t);
+                if let Some(g) = g {
+                    quad_len += pb_msg_len(4, pb_term_inner_len(g));
+                }
+                let row_len = pb_msg_len(3, quad_len);
+                pb_write_varint(&mut self.buf, row_len as u64);
+                pb_write_msg_header(&mut self.buf, 3, quad_len);
+                pb_write_triple_body(&mut self.buf, t);
+                if let Some(g) = g {
+                    pb_write_term(&mut self.buf, 4, g);
+                }
+                self.maybe_flush_buf()
             }
         }
-    }
-
-    fn delimited(&mut self, msg: &[u8]) -> io::Result<()> {
-        let mut len = PbOut::default();
-        len.varint(msg.len() as u64);
-        self.w.write_all(&len.b)?;
-        self.w.write_all(msg)
     }
 
     pub fn finish(self) -> io::Result<W> {
@@ -2717,6 +2869,7 @@ impl<W: Write> RdfWriter<W> {
     /// RDF/JSON subject once its bytes are written, so that a caller can count the
     /// triples that a writer failing partway, or on its flush, took.
     pub fn finish_counted(mut self, mut done: impl FnMut(u64)) -> io::Result<W> {
+        self.flush_buf()?;
         if self.fmt == JenaFormat::RdfJson {
             // the bytes of `serde_json::to_writer` on the whole map, one subject at a time
             self.w.write_all(b"{")?;
@@ -2779,14 +2932,15 @@ pub const RESULTS_THRIFT: &str = "application/sparql-results+thrift";
 impl<W: Write> ThriftResults<W> {
     pub fn new(w: W, vars: &[String]) -> io::Result<Self> {
         let mut out = TOut::new(w);
-        out.field(1, ttype::LIST)?;
-        list_header(&mut out, vars.len(), ttype::STRUCT)?;
+        out.field(1, ttype::LIST);
+        list_header(&mut out, vars.len(), ttype::STRUCT);
         for v in vars {
             out.begin();
-            out.string_field(1, v)?;
-            out.end()?;
+            out.string_field(1, v);
+            out.end();
         }
-        out.end()?;
+        out.end();
+        out.flush_buf()?;
         Ok(ThriftResults { out })
     }
 
@@ -2808,16 +2962,18 @@ impl<W: Write> ThriftResults<W> {
         width: usize,
         cells: impl IntoIterator<Item = Option<&'t Term>>,
     ) -> io::Result<()> {
+        self.out.reset_struct();
         self.out.begin();
-        self.out.field(1, ttype::LIST)?;
-        list_header(&mut self.out, width, ttype::STRUCT)?;
+        self.out.field(1, ttype::LIST);
+        list_header(&mut self.out, width, ttype::STRUCT);
         for t in cells {
             match t {
-                Some(t) => self.out.term(t.as_ref())?,
-                None => self.out.undef()?,
+                Some(t) => self.out.term(t.as_ref()),
+                None => self.out.undef(),
             }
         }
-        self.out.end()
+        self.out.end();
+        self.out.flush_buf()
     }
 
     /// The writer the rows go to, for a flush between rows.
@@ -2826,17 +2982,18 @@ impl<W: Write> ThriftResults<W> {
     }
 
     pub fn finish(mut self) -> io::Result<W> {
+        self.out.flush_buf()?;
         self.out.w.flush()?;
         Ok(self.out.w)
     }
 }
 
-fn list_header<W: Write>(out: &mut TOut<W>, n: usize, ty: u8) -> io::Result<()> {
+fn list_header<W: Write>(out: &mut TOut<W>, n: usize, ty: u8) {
     if n < 15 {
-        out.w.write_all(&[((n as u8) << 4) | ty])
+        out.buf.push(((n as u8) << 4) | ty);
     } else {
-        out.w.write_all(&[0xf0 | ty])?;
-        out.varint(n as u64)
+        out.buf.push(0xf0 | ty);
+        out.varint(n as u64);
     }
 }
 
@@ -3113,12 +3270,13 @@ mod tests {
     fn thrift_values_and_prefix_names() {
         let mut o = TOut::new(Vec::new());
         // prefixDecl ex: <http://example.org/>
-        o.field(1, ttype::STRUCT).unwrap();
+        o.field(1, ttype::STRUCT);
         o.begin();
-        o.string_field(1, "ex").unwrap();
-        o.string_field(2, "http://example.org/").unwrap();
-        o.end().unwrap();
-        o.end().unwrap();
+        o.string_field(1, "ex");
+        o.string_field(2, "http://example.org/");
+        o.end();
+        o.end();
+        o.flush_buf().unwrap();
         // Ordinary Thrift accepts this declaration. An archive block must
         // reject it even before the declaration's strings are available.
         for bytes in [&o.w[..1], &o.w[..]] {
@@ -3127,46 +3285,45 @@ mod tests {
         }
         // triple ex:s ex:p 42 (valInteger), then ex:s ex:p 1.50 (valDecimal), 2.5 (valDouble)
         for value in 0..3 {
-            o.inline[0] = 0;
-            o.depth = 1;
-            o.overflow.clear();
-            o.field(2, ttype::STRUCT).unwrap();
+            o.reset_struct();
+            o.field(2, ttype::STRUCT);
             o.begin();
             for (fid, local) in [(1, "s"), (2, "p")] {
-                o.field(fid, ttype::STRUCT).unwrap();
+                o.field(fid, ttype::STRUCT);
                 o.begin();
-                o.field(4, ttype::STRUCT).unwrap();
+                o.field(4, ttype::STRUCT);
                 o.begin();
-                o.string_field(1, "ex").unwrap();
-                o.string_field(2, local).unwrap();
-                o.end().unwrap();
-                o.end().unwrap();
+                o.string_field(1, "ex");
+                o.string_field(2, local);
+                o.end();
+                o.end();
             }
-            o.field(3, ttype::STRUCT).unwrap();
+            o.field(3, ttype::STRUCT);
             o.begin();
             match value {
                 0 => {
-                    o.field(10, ttype::I64).unwrap();
-                    o.zigzag(42).unwrap();
+                    o.field(10, ttype::I64);
+                    o.zigzag(42);
                 }
                 1 => {
-                    o.field(12, ttype::STRUCT).unwrap();
+                    o.field(12, ttype::STRUCT);
                     o.begin();
-                    o.field(1, ttype::I64).unwrap();
-                    o.zigzag(150).unwrap();
-                    o.field(2, ttype::I32).unwrap();
-                    o.zigzag(2).unwrap();
-                    o.end().unwrap();
+                    o.field(1, ttype::I64);
+                    o.zigzag(150);
+                    o.field(2, ttype::I32);
+                    o.zigzag(2);
+                    o.end();
                 }
                 _ => {
-                    o.field(11, ttype::DOUBLE).unwrap();
-                    o.w.write_all(&2.5f64.to_le_bytes()).unwrap();
+                    o.field(11, ttype::DOUBLE);
+                    o.buf.extend_from_slice(&2.5f64.to_le_bytes());
                 }
             }
-            o.end().unwrap();
-            o.end().unwrap();
-            o.end().unwrap();
+            o.end();
+            o.end();
+            o.end();
         }
+        o.flush_buf().unwrap();
         let mut out = Vec::new();
         transcode(JenaFormat::Thrift, &o.w[..], false, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -3251,51 +3408,57 @@ mod tests {
     fn decimal_row(fmt: JenaFormat, value: i64, scale: i64) -> Vec<u8> {
         let zigzag = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
         if fmt == JenaFormat::Protobuf {
-            let iri = |s: &str| {
-                let mut t = PbOut { b: Vec::new() };
-                t.message(1, |m| m.bytes(1, s.as_bytes()));
-                t.b
+            let pb_msg = |field: u64, inner: &[u8], out: &mut Vec<u8>| {
+                pb_write_bytes(out, field, inner);
             };
-            let mut row = PbOut { b: Vec::new() };
-            row.message(2, |t| {
-                t.bytes(1, &iri("urn:s"));
-                t.bytes(2, &iri("urn:p"));
-                t.message(3, |o| {
-                    o.message(22, |d| {
-                        d.varint(1 << 3);
-                        d.varint(zigzag(value));
-                        d.varint(2 << 3);
-                        d.varint(zigzag(scale));
-                    });
-                });
-            });
-            let mut out = PbOut { b: Vec::new() };
-            out.varint(row.b.len() as u64);
-            out.b.extend(row.b);
-            return out.b;
+            let iri = |s: &str| {
+                let mut inner = Vec::new();
+                pb_write_bytes(&mut inner, 1, s.as_bytes());
+                let mut t = Vec::new();
+                pb_msg(1, &inner, &mut t);
+                t
+            };
+            let mut dec = Vec::new();
+            pb_write_varint(&mut dec, 1 << 3);
+            pb_write_varint(&mut dec, zigzag(value));
+            pb_write_varint(&mut dec, 2 << 3);
+            pb_write_varint(&mut dec, zigzag(scale));
+            let mut obj = Vec::new();
+            pb_msg(22, &dec, &mut obj);
+            let mut triple = Vec::new();
+            pb_write_bytes(&mut triple, 1, &iri("urn:s"));
+            pb_write_bytes(&mut triple, 2, &iri("urn:p"));
+            pb_msg(3, &obj, &mut triple);
+            let mut row = Vec::new();
+            pb_msg(2, &triple, &mut row);
+            let mut out = Vec::new();
+            pb_write_varint(&mut out, row.len() as u64);
+            out.extend(row);
+            return out;
         }
         let mut o = TOut::new(Vec::new());
-        o.field(2, ttype::STRUCT).unwrap();
+        o.field(2, ttype::STRUCT);
         o.begin();
         for (id, iri) in [(1, "urn:s"), (2, "urn:p")] {
-            o.field(id, ttype::STRUCT).unwrap();
+            o.field(id, ttype::STRUCT);
             o.begin();
-            o.wrapped_string(1, iri).unwrap();
-            o.end().unwrap();
+            o.wrapped_string(1, iri);
+            o.end();
         }
-        o.field(3, ttype::STRUCT).unwrap();
+        o.field(3, ttype::STRUCT);
         o.begin();
-        o.field(12, ttype::STRUCT).unwrap();
+        o.field(12, ttype::STRUCT);
         o.begin();
-        o.field(1, ttype::I64).unwrap();
-        o.zigzag(value).unwrap();
-        o.field(2, ttype::I32).unwrap();
-        o.zigzag(scale).unwrap();
+        o.field(1, ttype::I64);
+        o.zigzag(value);
+        o.field(2, ttype::I32);
+        o.zigzag(scale);
         for _ in 0..3 {
-            o.end().unwrap();
+            o.end();
         }
         // the end of the row
-        o.w.push(0);
+        o.buf.push(0);
+        o.flush_buf().unwrap();
         o.w
     }
 
@@ -3385,12 +3548,13 @@ mod tests {
     fn a_skipped_thrift_map_of_booleans_reads_its_entries() {
         let map = |n: u64, entries: usize| {
             let mut o = TOut::new(Vec::new());
-            o.field(15, ttype::MAP).unwrap();
-            o.varint(n).unwrap();
-            o.w.push(ttype::TRUE << 4 | ttype::FALSE);
-            o.w.extend(std::iter::repeat_n(ttype::TRUE, 2 * entries));
+            o.field(15, ttype::MAP);
+            o.varint(n);
+            o.buf.push(ttype::TRUE << 4 | ttype::FALSE);
+            o.buf.extend(std::iter::repeat_n(ttype::TRUE, 2 * entries));
             // the end of the row
-            o.w.push(0);
+            o.buf.push(0);
+            o.flush_buf().unwrap();
             o.w
         };
         assert_eq!(decode(JenaFormat::Thrift, &map(3, 3)).unwrap(), "");
@@ -3405,8 +3569,9 @@ mod tests {
     fn thrift_field_ids_out_of_range_are_errors() {
         let long = |id: i64| {
             let mut o = TOut::new(Vec::new());
-            o.w.push(ttype::TRUE);
-            o.zigzag(id).unwrap();
+            o.buf.push(ttype::TRUE);
+            o.zigzag(id);
+            o.flush_buf().unwrap();
             o.w
         };
         let mut past = long(i16::MAX.into());

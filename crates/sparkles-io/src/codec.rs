@@ -367,8 +367,8 @@ impl Codec {
         })
     }
 
-    /// A compressing writer at `level` (the codec's default if `None`); zstd uses
-    /// `threads` workers when more than one.
+    /// A compressing writer at `level` (the codec's default if `None`); zstd and gzip
+    /// use `threads` workers when more than one.
     pub fn writer<'a>(
         self,
         w: impl Write + 'a,
@@ -380,10 +380,14 @@ impl Codec {
             Codec::None => Box::new(Plain(w)),
             Codec::Gzip => {
                 let l = level.map_or(6, |l| l.0.clamp(0, 9)) as u32;
-                Box::new(flate2::write::GzEncoder::new(
-                    w,
-                    flate2::Compression::new(l),
-                ))
+                if threads > 1 {
+                    Box::new(ParGzEncoder::new(w, l, threads))
+                } else {
+                    Box::new(flate2::write::GzEncoder::new(
+                        w,
+                        flate2::Compression::new(l),
+                    ))
+                }
             }
             Codec::Lz4 => Box::new(lz4_flex::frame::FrameEncoder::new(w)),
             Codec::Xz => Box::new(liblzma::write::XzEncoder::new(
@@ -401,7 +405,9 @@ impl Codec {
                 if threads > 1 {
                     e.multithread(threads as u32)?;
                 }
-                Box::new(e)
+                // Buffer writes ahead of libzstd so small serializer writes do not
+                // incur per-token C stream transitions.
+                Box::new(BufferedZstd(io::BufWriter::with_capacity(256 << 10, e)))
             }
             #[cfg(feature = "brotli")]
             Codec::Brotli => {
@@ -450,6 +456,122 @@ impl<W: Write> FinishWrite for flate2::write::GzEncoder<W> {
     }
 }
 
+/// Chunk size compressed per independent RFC 1952 gzip member by [`ParGzEncoder`].
+const GZIP_CHUNK_BYTES: usize = 256 << 10;
+
+/// Deterministic parallel multi-member gzip writer (RFC 1952 concatenated members).
+///
+/// Buffers input into fixed-size chunks, compresses full batches in parallel with Rayon,
+/// and writes the resulting members in exact input order. Small inputs (at most one
+/// chunk) emit a single standard gzip member on the calling thread.
+struct ParGzEncoder<W: Write> {
+    inner: W,
+    level: u32,
+    max_batch: usize,
+    pending: Vec<Vec<u8>>,
+    cur: Vec<u8>,
+    wrote_any: bool,
+}
+
+impl<W: Write> ParGzEncoder<W> {
+    fn new(inner: W, level: u32, threads: usize) -> Self {
+        let max_batch = threads.clamp(2, 16);
+        Self {
+            inner,
+            level,
+            max_batch,
+            pending: Vec::with_capacity(max_batch),
+            cur: Vec::new(),
+            wrote_any: false,
+        }
+    }
+
+    fn compress_one(chunk: &[u8], level: u32) -> io::Result<Vec<u8>> {
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(chunk.len() / 3 + 64),
+            flate2::Compression::new(level),
+        );
+        enc.write_all(chunk)?;
+        enc.finish()
+    }
+
+    fn drain_batch(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let level = self.level;
+        if self.pending.len() == 1 {
+            let chunk = self.pending.pop().unwrap();
+            let compressed = Self::compress_one(&chunk, level)?;
+            self.inner.write_all(&compressed)?;
+            self.wrote_any = true;
+            return Ok(());
+        }
+        use rayon::prelude::*;
+        let batch = std::mem::take(&mut self.pending);
+        let compressed: io::Result<Vec<Vec<u8>>> = batch
+            .into_par_iter()
+            .map(|chunk| Self::compress_one(&chunk, level))
+            .collect();
+        for member in compressed? {
+            self.inner.write_all(&member)?;
+        }
+        self.wrote_any = true;
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for ParGzEncoder<W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let total = buf.len();
+        while !buf.is_empty() {
+            if self.cur.is_empty() && buf.len() >= GZIP_CHUNK_BYTES {
+                self.pending.push(buf[..GZIP_CHUNK_BYTES].to_vec());
+                buf = &buf[GZIP_CHUNK_BYTES..];
+                if self.pending.len() >= self.max_batch {
+                    self.drain_batch()?;
+                }
+                continue;
+            }
+            if self.cur.capacity() < GZIP_CHUNK_BYTES {
+                self.cur
+                    .reserve(GZIP_CHUNK_BYTES.saturating_sub(self.cur.len()));
+            }
+            let take = (GZIP_CHUNK_BYTES - self.cur.len()).min(buf.len());
+            self.cur.extend_from_slice(&buf[..take]);
+            buf = &buf[take..];
+            if self.cur.len() == GZIP_CHUNK_BYTES {
+                let full = std::mem::take(&mut self.cur);
+                self.pending.push(full);
+                if self.pending.len() >= self.max_batch {
+                    self.drain_batch()?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> FinishWrite for ParGzEncoder<W> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        if !self.cur.is_empty() {
+            let tail = std::mem::take(&mut self.cur);
+            self.pending.push(tail);
+        }
+        self.drain_batch()?;
+        if !self.wrote_any {
+            // An empty gzip stream must still emit one valid empty member.
+            let empty = Self::compress_one(&[], self.level)?;
+            self.inner.write_all(&empty)?;
+        }
+        self.inner.flush()
+    }
+}
+
 impl<W: Write> FinishWrite for lz4_flex::frame::FrameEncoder<W> {
     fn finish(self: Box<Self>) -> io::Result<()> {
         (*self).finish().map_err(io::Error::other)?.flush()
@@ -474,6 +596,30 @@ fn xz_reader<R: Read>(r: R) -> io::Result<liblzma::read::XzDecoder<R>> {
         liblzma::stream::CONCATENATED,
     )?;
     Ok(liblzma::read::XzDecoder::new_stream(r, stream))
+}
+
+#[cfg(feature = "zstd")]
+struct BufferedZstd<'a, W: Write>(io::BufWriter<zstd::stream::write::Encoder<'a, W>>);
+
+#[cfg(feature = "zstd")]
+impl<W: Write> Write for BufferedZstd<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0.write_all(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(feature = "zstd")]
+impl<W: Write> FinishWrite for BufferedZstd<'_, W> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        let encoder = self.0.into_inner().map_err(|e| e.into_error())?;
+        encoder.finish()?.flush()
+    }
 }
 
 #[cfg(feature = "zstd")]
@@ -886,5 +1032,50 @@ mod tests {
             .read_to_end(&mut Vec::new())
             .unwrap_err();
         assert!(error.to_string().contains("memory"), "{error}");
+    }
+
+    #[test]
+    fn par_gzip_roundtrip_and_determinism() {
+        // Test empty, small (< 1 chunk), exact chunk boundary, and multi-chunk inputs
+        // with various write slice sizes.
+        let mut big = Vec::with_capacity(GZIP_CHUNK_BYTES * 3 + 12345);
+        for i in 0..80_000u32 {
+            big.extend_from_slice(
+                format!("<http://e/s{i}> <http://e/p> \"value {i}\" .\n").as_bytes(),
+            );
+        }
+        assert!(big.len() > GZIP_CHUNK_BYTES * 3);
+
+        for data in [
+            &[][..],
+            b"hello world"[..].as_ref(),
+            &big[..GZIP_CHUNK_BYTES],
+            &big[..],
+        ] {
+            let mut out1 = Vec::new();
+            let mut w1 = Codec::Gzip.writer(&mut out1, None, 4).unwrap();
+            for chunk in data.chunks(13_337) {
+                w1.write_all(chunk).unwrap();
+            }
+            w1.finish().unwrap();
+
+            let mut out2 = Vec::new();
+            let mut w2 = Codec::Gzip.writer(&mut out2, None, 4).unwrap();
+            w2.write_all(data).unwrap();
+            w2.finish().unwrap();
+
+            assert_eq!(
+                out1, out2,
+                "parallel gzip must be byte-for-byte deterministic"
+            );
+            assert_eq!(Codec::sniff(&out1), Some(Codec::Gzip));
+            let mut decoded = Vec::new();
+            Codec::Gzip
+                .reader(&out1[..], None)
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, data);
+        }
     }
 }

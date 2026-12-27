@@ -785,14 +785,14 @@ impl TrixSerializer {
 
 /// A TriX writer that owns its output.
 pub struct TrixWriter<W: Write> {
-    w: W,
+    w: io::BufWriter<W>,
     ser: TrixSerializer,
 }
 
 impl<W: Write> TrixWriter<W> {
     pub fn new(w: W) -> Self {
         TrixWriter {
-            w,
+            w: io::BufWriter::with_capacity(64 << 10, w),
             ser: TrixSerializer::new(),
         }
     }
@@ -809,7 +809,7 @@ impl<W: Write> TrixWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         self.ser.finish(&mut self.w)?;
         self.w.flush()?;
-        Ok(self.w)
+        self.w.into_inner().map_err(|e| e.into_error())
     }
 }
 
@@ -905,11 +905,6 @@ fn is_xml_content(s: &str) -> bool {
     }
 }
 
-/// A character XML 1.0 cannot hold, even as a character reference.
-fn xml_forbidden(c: char) -> bool {
-    matches!(c, '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
-}
-
 fn forbidden_error(c: char) -> io::Error {
     crate::Unrepresentable::error(
         io::ErrorKind::InvalidData,
@@ -921,43 +916,104 @@ fn forbidden_error(c: char) -> io::Error {
 }
 
 fn escape_text(w: &mut impl Write, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    // Fast path: scan bytes directly; only special ASCII or 0xEF (lead of U+FFFE/U+FFFF)
+    // can need escaping or rejection.
+    let mut i = 0;
     let mut last = 0;
-    for (i, c) in s.char_indices() {
-        let rep: &[u8] = match c {
-            '&' => b"&amp;",
-            '<' => b"&lt;",
-            '>' => b"&gt;",
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'&' && b != b'<' && b != b'>' && b != 0xEF {
+            i += 1;
+            continue;
+        }
+        if b == 0xEF {
+            // Check only for U+FFFE (EF BF BE) and U+FFFF (EF BF BF).
+            if i + 2 < bytes.len()
+                && bytes[i + 1] == 0xBF
+                && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+            {
+                let c = if bytes[i + 2] == 0xBE {
+                    '\u{FFFE}'
+                } else {
+                    '\u{FFFF}'
+                };
+                return Err(forbidden_error(c));
+            }
+            i += 1;
+            continue;
+        }
+        let rep: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
             // a literal carriage return would read back as a line feed
-            '\r' => b"&#13;",
-            c if xml_forbidden(c) => return Err(forbidden_error(c)),
-            _ => continue,
+            b'\r' => b"&#13;",
+            b'\t' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            _ => return Err(forbidden_error(b as char)),
         };
-        w.write_all(&s.as_bytes()[last..i])?;
+        if last < i {
+            w.write_all(&bytes[last..i])?;
+        }
         w.write_all(rep)?;
-        last = i + c.len_utf8();
+        i += 1;
+        last = i;
     }
-    w.write_all(&s.as_bytes()[last..])
+    if last < bytes.len() {
+        w.write_all(&bytes[last..])?;
+    }
+    Ok(())
 }
 
 fn escape_attribute(w: &mut impl Write, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
     let mut last = 0;
-    for (i, c) in s.char_indices() {
-        let rep: &[u8] = match c {
-            '&' => b"&amp;",
-            '<' => b"&lt;",
-            '>' => b"&gt;",
-            '"' => b"&quot;",
-            '\r' => b"&#13;",
-            '\n' => b"&#10;",
-            '\t' => b"&#9;",
-            c if xml_forbidden(c) => return Err(forbidden_error(c)),
-            _ => continue,
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'&' && b != b'<' && b != b'>' && b != b'"' && b != 0xEF {
+            i += 1;
+            continue;
+        }
+        if b == 0xEF {
+            if i + 2 < bytes.len()
+                && bytes[i + 1] == 0xBF
+                && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+            {
+                let c = if bytes[i + 2] == 0xBE {
+                    '\u{FFFE}'
+                } else {
+                    '\u{FFFF}'
+                };
+                return Err(forbidden_error(c));
+            }
+            i += 1;
+            continue;
+        }
+        let rep: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\r' => b"&#13;",
+            b'\n' => b"&#10;",
+            b'\t' => b"&#9;",
+            _ => return Err(forbidden_error(b as char)),
         };
-        w.write_all(&s.as_bytes()[last..i])?;
+        if last < i {
+            w.write_all(&bytes[last..i])?;
+        }
         w.write_all(rep)?;
-        last = i + c.len_utf8();
+        i += 1;
+        last = i;
     }
-    w.write_all(&s.as_bytes()[last..])
+    if last < bytes.len() {
+        w.write_all(&bytes[last..])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
