@@ -689,7 +689,7 @@ class SparklesStore(Store):
             # UnsupportedError is a NotImplementedError
             translated, added = self._translate(query, initNs, base)
             self._refuse_external_access(getattr(translated, "algebra", None), queryGraph)
-            if added and (graph := _calling_graph(self)) is not None:
+            if added and (graph := _calling_graph(self, queryGraph)) is not None:
                 return Graph.query(graph, translated, initBindings=initBindings, use_store_provided=False, **kwargs)
             raise NotImplementedError(str(e)) from e
 
@@ -757,7 +757,15 @@ class SparklesStore(Store):
         from rdflib.plugins.sparql.algebra import translateQuery, translateUpdate, traverse
         from rdflib.plugins.sparql.parser import parseQuery, parseUpdate
 
-        tree = parseUpdate(request) if update else parseQuery(request)
+        try:
+            tree = parseUpdate(request) if update else parseQuery(request)
+        except ParseException:
+            raise
+        except Exception as e:
+            # such as the ValueError of an escape that is no code point
+            if update:
+                raise ParseException(request, msg=str(e)) from e
+            raise
         known = {str(prefix) for prefix in init_ns or {}}
         known.update(part.prefix or "" for part in _parts(tree) if part.name == "PrefixDecl")
         bound = {prefix: ns for prefix, ns in self._prefixes(None).items() if prefix not in known}
@@ -881,7 +889,7 @@ class SparklesStore(Store):
         translated, added = self._translate(update, initNs, base, update=True)
         # an empty request translates to a list and no Update
         self._refuse_external_access(getattr(translated, "algebra", None), queryGraph)
-        if added and (graph := _calling_graph(self)) is not None:
+        if added and (graph := _calling_graph(self, queryGraph)) is not None:
             Graph.update(graph, translated, initBindings=initBindings, use_store_provided=False, **kwargs)
             return
         raise NotImplementedError(reason)
@@ -960,12 +968,25 @@ def _extends_rdflib(parse: Callable[[], str]) -> bool:
     return bool(custom) and not custom.isdisjoint(_STRING_OR_CALL.findall(parse()))
 
 
-def _calling_graph(store: SparklesStore) -> Graph | None:
-    """The graph whose `query` or `update` called the store's. rdflib passes only an
-    identifier, which does not tell the default graph of a ConjunctiveGraph, where an
-    update writes, from that of a Dataset."""
-    caller = sys._getframe(2).f_locals.get("self")
-    return caller if isinstance(caller, Graph) and caller.store is store else None
+def _calling_graph(store: SparklesStore, query_graph: Any) -> Graph | None:
+    """The graph whose `Graph.query` or `Graph.update` called the store's, or None for any
+    other caller. rdflib passes only an identifier, which does not tell the default graph
+    of a ConjunctiveGraph, where an update writes, from that of a Dataset."""
+    frame = sys._getframe(2)
+    # another caller's `self` may be a graph that the request is not for
+    if frame.f_code not in (Graph.query.__code__, Graph.update.__code__):
+        return None
+    graph = frame.f_locals.get("self")
+    if not isinstance(graph, Graph) or graph.store is not store:
+        return None
+    # what rdflib passes for this graph
+    if graph.default_union:
+        requested: Any = "__UNION__"
+    elif isinstance(graph, ConjunctiveGraph):
+        requested = graph.default_context.identifier
+    else:
+        requested = graph.identifier
+    return graph if requested == query_graph else None
 
 
 def _parts(algebra: Any) -> Iterator[Any]:

@@ -604,6 +604,56 @@ def test_an_undeclared_prefix_in_an_update_is_a_parse_error(store: SparklesStore
     assert set(ds.quads()) == before
 
 
+@pytest.mark.parametrize("escape", ["\\UFFFFFFFF", "\\U00110000"])
+def test_an_escape_that_is_no_code_point_is_a_parse_error(store: SparklesStore, escape: str) -> None:
+    ds = rdflib.Dataset(store)
+    ds.add((BOB, LIKES, PIZZA))
+    before = set(ds.quads())
+    text = f'INSERT DATA {{ <urn:s> <urn:p> 1 }} ; INSERT DATA {{ <urn:s> <urn:p> "{escape}" }}'
+    for g in (ds, ds.graph(C1)):
+        for options in ({}, {"initNs": {"my": "urn:my:"}}, {"initBindings": {"x": BOB}}):
+            with pytest.raises(ParseException):
+                g.update(text, **options)
+    assert set(ds.quads()) == before
+
+
+def test_a_request_runs_on_its_own_graph(store: SparklesStore) -> None:
+    """A graph whose method queries or updates another graph of the store, through that
+    graph or through the store, is not the one that the request reads or writes."""
+    my = {"my": "urn:my:"}
+    update = "INSERT { ?s my:copy ?o } WHERE { ?s ex:likes ?o }"
+    query = "SELECT ?o { ?s ex:likes ?o }"
+    unstorable = {"unused": URIRef("relative")}
+
+    class Forwarding(Graph):
+        def update_other(self, other: Graph) -> None:
+            other.update(update, initNs=my)
+
+        def query_other(self, other: Graph) -> list[Any]:
+            return list(other.query(query, initNs=my, initBindings=unstorable))
+
+        def update_store(self, other: Graph) -> None:
+            store.update(update, my, {}, other.identifier)
+
+        def query_store(self, other: Graph) -> Any:
+            return store.query(query, my, unstorable, other.identifier)
+
+    a, b = Forwarding(store, identifier=C1), Graph(store, identifier=C2)
+    a.bind("ex", EX)
+    a.add((BOB, LIKES, PIZZA))
+    b.add((BOB, LIKES, CHEESE))
+    assert a.query_other(b) == [(CHEESE,)]
+    # rdflib's graph runs a request that the store leaves to its caller
+    with pytest.raises(NotImplementedError):
+        a.query_store(b)
+    with pytest.raises(NotImplementedError):
+        a.update_store(b)
+    assert (len(a), len(b)) == (1, 1)
+    a.update_other(b)
+    assert set(a) == {(BOB, LIKES, PIZZA)}
+    assert set(b) == {(BOB, LIKES, CHEESE), (BOB, URIRef("urn:my:copy"), CHEESE)}
+
+
 def test_requests_in_rdflib_know_the_bound_prefixes(store: SparklesStore) -> None:
     """`initNs` adds to the bound prefixes and overrides them, also in rdflib's evaluator."""
 
