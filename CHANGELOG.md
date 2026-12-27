@@ -8404,6 +8404,16 @@ in place of the UNION.
 which binds `?x` (roadmap item 434). The same holds for the `*`, `?`, sequence and
 alternative paths and for `VALUES` tables that mix `UNDEF` and bound rows.
 
+A transitive path whose object is bound by the patterns before it, and whose subject an
+`OPTIONAL` or an `UNDEF` leaves unbound in some solution, returns the paths of that
+solution. `{ {} OPTIONAL { ?a :none ?x } } { ?b :r ?y . ?x (^:q)+ ?y }` returned no row,
+because the walk started from the values of `?x` and passed over the unbound one. It now
+starts at the end that every solution binds.
+
+A zero-length path joins a term to itself in the empty default graph of a query that has
+only `FROM NAMED` clauses, so `SELECT * FROM NAMED :g { :a :q* ?x }` returns `:a`. It
+returned no row before.
+
 A dataset can set how long its scratch branches may sit idle before they expire, with
 `memory.scratchBranches.ttl`. The value is a duration from `1m` to `3650d`, such as
 `24h`, or `off`. It overrides `--mcp-scratch-branch-ttl` for that dataset, so the flag

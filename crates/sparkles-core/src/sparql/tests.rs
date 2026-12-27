@@ -2800,6 +2800,74 @@ mod generator_divergences {
         check(&s, &cases);
     }
 
+    // `:b :r :g` binds ?y=g in every row, and `:g :q :n` gives the one path {x=n, y=g}.
+    // The other side leaves ?x unbound in a row, which joins that path. A row with ?x=n
+    // joins it too, and a row with ?x=zz does not. The walk has to start at ?y, since
+    // starts taken from the ?x column miss the paths of the unbound rows.
+    #[test]
+    fn a_path_from_a_partly_unbound_subject_starts_at_the_bound_object() {
+        let s = store_with(":b :r :g . :g :q :n .");
+        let once = vec!["n g"];
+        let twice = vec!["n g", "n g"];
+        let mut cases: Vec<(String, Vec<&str>)> = Vec::new();
+        for path in ["(^:q)+", "(:nope|^:q)+", "(^:q/:nope?)+", "(^:q)*"] {
+            for (other, want) in [
+                ("{ {} OPTIONAL { ?a :nope ?x } }", &once),
+                ("{ VALUES ?x { UNDEF } }", &once),
+                ("{ VALUES ?x { UNDEF :n :zz } }", &twice),
+                ("{ VALUES ?x { :n UNDEF } }", &twice),
+            ] {
+                // a `*` path also matches :g to itself
+                let filter = if path.ends_with('*') {
+                    "FILTER(?x != ?y)"
+                } else {
+                    ""
+                };
+                cases.push((
+                    format!(
+                        "SELECT ?x ?y WHERE {{ {other} {{ ?b :r ?y . ?x {path} ?y }} {filter} }}"
+                    ),
+                    want.clone(),
+                ));
+            }
+        }
+        check(&s, &cases);
+    }
+
+    // A dataset of FROM NAMED clauses has an empty default graph, where a zero-length path
+    // still joins a term to itself, whether or not the store has it. The graph has no
+    // nodes, so a path between two variables has no solution, and neither has a graph
+    // that the dataset does not have.
+    #[test]
+    fn a_zero_length_path_matches_a_term_in_an_empty_default_graph() {
+        let s = store_with(":a :q :b .");
+        crate::sparql::update::update(
+            &s,
+            "PREFIX : <http://ex/> INSERT DATA { GRAPH :g { :a :q :c } }",
+            &Default::default(),
+        )
+        .unwrap();
+        let cases: Vec<(String, Vec<&str>)> = [
+            (":a :q* ?x", vec!["a"]),
+            (":a :q? ?x", vec!["a"]),
+            (":a :none* ?x", vec!["a"]),
+            (":a (:q/:q)* ?x", vec!["a"]),
+            (":a (:q|:none)* ?x", vec!["a"]),
+            ("?x :q* :new", vec!["new"]),
+            (":a :q* :a VALUES ?x { :v }", vec!["v"]),
+            (":a :q* :b VALUES ?x { :v }", vec![]),
+            (":a :q+ ?x", vec![]),
+            ("?x :q* ?y", vec![]),
+            ("VALUES ?x { :a } ?x :q* ?y", vec![]),
+            ("GRAPH :none { :a :q* ?x }", vec![]),
+            ("GRAPH :g { :a :q* ?x }", vec!["a", "c"]),
+        ]
+        .into_iter()
+        .map(|(body, want)| (format!("SELECT ?x FROM NAMED :g WHERE {{ {body} }}"), want))
+        .collect();
+        check(&s, &cases);
+    }
+
     // A FILTER on an object that a VALUES table leaves UNDEF in one row. Subject i has
     // the object i mod 7. The row 2 joins the subjects whose object is 2, the UNDEF row
     // joins every subject with its own object, and the row 1 joins those whose object is

@@ -15655,7 +15655,12 @@ fn path_graph(
                     ctx.check_output_rows(out.len())
                 });
             };
+            // The plan binds a path from the left when one of its ends is certain there.
+            // The other end can still be a column that an OPTIONAL or UNDEF leaves unbound
+            // in some rows, and those rows join paths from every start node, so the walk
+            // starts at the end that every row binds.
             let (col, forward) = match (l.col_of(*a), l.col_of(*b)) {
+                (Some(c), Some(d)) if has_undef(l, c) => (d, false),
                 (Some(c), _) => (c, true),
                 (None, Some(c)) => (c, false),
                 _ => return Err(Error::invalid("path bound variable missing")),
