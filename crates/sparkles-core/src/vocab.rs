@@ -2125,6 +2125,25 @@ impl Vocab {
         self.get_sorted_with_ahead(ids, f, true);
     }
 
+    /// [`Vocab::get_sorted`] reusing the caller's scratch buffer across calls.
+    pub(crate) fn get_sorted_in(
+        &self,
+        ids: &[u64],
+        key: &mut Vec<u8>,
+        mut f: impl FnMut(u64, &[u8]),
+    ) {
+        let _ = self.get_sorted_with(
+            ids,
+            key,
+            &mut Unlimited,
+            |id, k| {
+                f(id, k);
+                Ok::<(), std::convert::Infallible>(())
+            },
+            true,
+        );
+    }
+
     /// Fallible cursor decoding: reserve reconstruction storage before growing it,
     /// including intermediate keys needed to reach a selected front-coded key.
     pub(crate) fn get_sorted_checked<E>(

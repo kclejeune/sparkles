@@ -13193,7 +13193,10 @@ impl Store {
     /// Compressed N-Quads backup into `dir` (Fuseki `/$/backup`), with
     /// [`Codec::dump_default`] (zstd, or gzip in builds without zstd). Returns the file path.
     pub fn backup(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        self.backup_with(dir, name, Codec::dump_default(), None, 1)
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        self.backup_with(dir, name, Codec::dump_default(), None, threads)
     }
 
     /// N-Quads backup into `dir` as `{name}_{timestamp}.nq{codec extension}`, written to a
@@ -13227,7 +13230,11 @@ impl Store {
         let tmp = tempfile::Builder::new()
             .prefix(".backup-")
             .tempfile_in(dir)?;
-        let mut w = codec.writer(BufWriter::new(tmp.as_file()), level, threads)?;
+        let mut w = codec.writer(
+            BufWriter::with_capacity(1 << 20, tmp.as_file()),
+            level,
+            threads,
+        )?;
         dump_snapshot_with(&self.snapshot().without_cache_fill(), &mut w, ctl)?;
         w.finish()?;
         ctl.check()?;
@@ -16644,9 +16651,6 @@ pub fn dump_snapshot(snap: &Snapshot, w: impl Write) -> Result<u64> {
     dump_snapshot_with(snap, w, &crate::task::Control::none())
 }
 
-/// Quads between two reports of a dump and two checks of its control.
-const DUMP_REPORT_QUADS: u64 = 65_536;
-
 /// [`dump_snapshot`], reporting the quads written to `ctl`, which can also stop it.
 #[doc(hidden)]
 pub fn dump_snapshot_with(
@@ -16654,33 +16658,12 @@ pub fn dump_snapshot_with(
     w: impl Write,
     ctl: &crate::task::Control,
 ) -> Result<u64> {
-    let total = snap.len();
-    let report = |seen: u64| {
-        if ctl.progress.is_some() {
-            ctl.progress.report(
-                seen as f32 / total.max(1) as f32,
-                &crate::task::counted("writing quads", seen, total, "quads"),
-            );
-        }
-    };
-    ctl.check()?;
-    report(0);
-    let mut ser = oxttl::NQuadsSerializer::new().for_writer(w);
-    let (mut n, mut seen) = (0, 0u64);
-    snap.for_each_quad(|q| {
-        seen += 1;
-        if seen.is_multiple_of(DUMP_REPORT_QUADS) {
-            ctl.check()?;
-            report(seen);
-        }
-        if let Some(quad) = snap.quad_to_terms(q) {
-            ser.serialize_quad(&quad)?;
-            n += 1;
-        }
-        Ok(())
-    })?;
-    ser.finish().flush()?;
-    Ok(n)
+    crate::dump::dump_snapshot_format(
+        snap,
+        w,
+        crate::dump::DumpOptions::new(crate::dump::DumpFormat::NQuads),
+        ctl,
+    )
 }
 
 /// Estimated memory of one quad of a delta (seven ordered sets of 32-byte keys).
