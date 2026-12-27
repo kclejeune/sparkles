@@ -190,9 +190,14 @@ remain open. The measurements below refer to the earlier estimators.
   The node pass normally counts up to 2^20 distinct signatures exactly. When the
   subject pass exhausts its byte allowance, the node pass
   limits candidates to 32,768 because they also include incoming predicates.
-  Above its candidate limit, the node pass uses a count-min sketch from the first
-  pass to choose the most frequent signatures, with ties broken by a stable hash.
-  A second pass counts the chosen signatures and the remainder exactly.
+  The first node pass charges each distinct signature once against a fixed share
+  of the node pool. After reserving the sketch and link sample, half the remaining
+  pool allows for twelve copies of the signatures. If either limit is exceeded,
+  workers finish the sketch and link sample without collecting more sets.
+  A second pass uses the sketch to select up to 32,768 signatures within the
+  requested count limit, with ties broken by a stable hash. It counts these
+  signatures and the remainder exactly. If worker copies exhaust the pool,
+  the pass retries with fewer workers and the same selection rules.
 * **Several keys.** A join on several keys divides by the key tuples of the larger side,
   from its distinct counts with exponents 1, 1/2, 1/4 and 1/8, at most its rows when each
   side has one input binding every key.

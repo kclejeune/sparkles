@@ -108,9 +108,10 @@ pub struct BuildOptions {
     /// Distinct node signatures the node-set pass counts exactly at most
     /// ([`correlations::MAX_NODE_SETS_SEEN`] by default). If the subject
     /// candidates exhaust their byte allowance, the node pass caps candidates at
-    /// [`correlations::MAX_NODE_SETS`]. Beyond its cap it keeps
-    /// the ones with the most nodes by a sketch, so the statistics stay the same at every
-    /// thread count.
+    /// [`correlations::MAX_NODE_SETS`]. When either the count or the byte
+    /// allowance for distinct signatures runs out, a sketch selects up to
+    /// [`correlations::MAX_NODE_SETS`] candidates within this count limit.
+    /// The byte allowance is independent of the thread count.
     pub node_sets_seen: usize,
 }
 

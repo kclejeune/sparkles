@@ -16,8 +16,9 @@
 //! written, in one pass over SPO and OPS together, both sorted on the node. The same cap
 //! and remainder apply to them. Past the candidate limit, a second pass counts the
 //! signatures with the most nodes by a sketch (see [`node_sets_with_links`]). The limit
-//! falls from [`MAX_NODE_SETS_SEEN`] to [`MAX_NODE_SETS`] when the subject pass
-//! exhausts its byte allowance. It does not depend on the thread count.
+//! is on both count and bytes of distinct signatures, independent of thread count.
+//! When the subject pass exhausts its byte allowance the count limit also falls
+//! from [`MAX_NODE_SETS_SEEN`] to [`MAX_NODE_SETS`].
 //!
 //! The member `correlations` of `stats.json` holds both, with a version of its own that
 //! is read before anything else of it. A version this build does not read is refused:
@@ -47,9 +48,9 @@ pub(crate) mod links;
 pub const MAX_NODE_SETS: usize = MAX_CHARSETS;
 
 /// Distinct node sets counted while the pass runs, at most, over all its threads (the
-/// default of [`super::BuildOptions::node_sets_seen`]). Past it the pass keeps the
-/// best-ranked signatures (see [`Admitted`]), and the nodes of the others go to the
-/// remainder with their items.
+/// default of [`super::BuildOptions::node_sets_seen`]). Past the count or byte
+/// limit the pass keeps up to [`MAX_NODE_SETS`] best-ranked signatures (see
+/// [`Admitted`]). The nodes of the others go to the remainder with their items.
 pub const MAX_NODE_SETS_SEEN: usize = 1 << 20;
 
 /// The tag of an in-item: no term has it, and it sorts after every predicate and before
@@ -444,6 +445,7 @@ struct Piece {
     set_bytes: usize,
     tally_width: usize,
     credit: sparkles_budget::MemoryLease,
+    refused: bool,
 }
 
 impl Piece {
@@ -454,6 +456,7 @@ impl Piece {
             set_bytes: 0,
             tally_width: 0,
             credit: pool.reserve(0).map_err(memory::refused)?,
+            refused: false,
         })
     }
 
@@ -475,7 +478,10 @@ impl Piece {
         if need as u64 > self.credit.bytes() {
             self.credit
                 .try_grow(need as u64 - self.credit.bytes())
-                .map_err(memory::refused)?;
+                .map_err(|e| {
+                    self.refused = matches!(e, sparkles_budget::ParentRefused::Limit { .. });
+                    memory::refused(e)
+                })?;
         }
         Ok(())
     }
@@ -506,10 +512,10 @@ pub(crate) fn node_sets_seen(
 /// `threads` threads, with at most `seen` distinct sets counted while a pass runs.
 ///
 /// The result does not depend on `threads` or on the order the threads meet the nodes.
-/// When the data has at most `seen` distinct signatures, one pass counts them all
-/// exactly. Otherwise the first pass also fills a count-min sketch of the nodes per
-/// signature, and a second pass counts exactly the `seen` signatures with the most nodes
-/// by the sketch, ties broken by a stable hash of the signature. Either way every kept
+/// When the distinct signatures fit both `seen` and the byte allowance, one pass
+/// counts them all exactly. Otherwise the first pass fills a count-min sketch and
+/// a second pass counts up to `min(seen, MAX_NODE_SETS)` signatures with the most
+/// nodes by the sketch, ties broken by a stable hash. Either way every kept
 /// signature holds all its nodes and the remainder all the others.
 ///
 /// The links between the kept sets are sampled for `predicates`.
@@ -603,7 +609,10 @@ pub(super) fn node_sets_budgeted(
     }
     let ops = Columns::open(dir, Perm::Ops, bytes / 10, full)?;
     let pool = memory::pool(bytes / 2);
-    let threads = threads.min((bytes / (128 * MIB)).max(1));
+    // Size the exact pass for the builder's maximum parallelism, even
+    // when running with fewer threads. Each worker can see every signature.
+    const WORKERS: usize = 12;
+    let threads = threads.min(WORKERS).min((bytes / (128 * MIB)).max(1));
     // pieces of the node ids, split at block boundaries of both permutations
     let mut cuts: Vec<u64> = spo
         .blocks
@@ -632,14 +641,18 @@ pub(super) fn node_sets_budgeted(
         .try_fold(0u64, |n, m| n.checked_add(m.rows as u64))
         .ok_or_else(|| Error::invalid("node set row count overflow"))?;
     let width = (rows / 4).clamp(1 << 10, 1 << 20).next_power_of_two() as usize;
-    let _sketch_credit = pool
+    let sketch_credit = pool
         .reserve(Sketch::bytes(width, rows))
         .map_err(memory::refused)?;
     let sketch = Sketch::new(width, rows);
-    let _link_credit = pool
+    let link_credit = pool
         .reserve(links::scratch(rows / 2, predicates.len()))
         .map_err(memory::refused)?;
     let sample = links::Sample::new(&spo, rows / 2, predicates, sample, interrupted)?;
+    // Leave half the variable pool for scratch and wide individual nodes.
+    // The sum over distinct signatures is monotone and order-independent.
+    // A worker's live balance or the sum of worker copies would be neither.
+    let variable = bytes / 2 - (sketch_credit.bytes() + link_credit.bytes()) as usize;
     let first = count_pass(
         Some(&sample),
         &spo,
@@ -648,14 +661,17 @@ pub(super) fn node_sets_budgeted(
         threads,
         rdf_type,
         seen,
-        Rank::Hash,
-        Some(&sketch),
+        Rank::Exact {
+            bytes: variable / (2 * WORKERS),
+            fill: &sketch,
+        },
         &pool,
         interrupted,
     )?;
     let (sets, rest) = match first {
         Ok(done) => done,
-        // more signatures than `seen`: count again, the best-ranked by the sketch
+        // Rank only as many as the output holds. In this pass each worker
+        // may hold twice that many signatures between prunes.
         Err(()) => match count_pass(
             None,
             &spo,
@@ -663,9 +679,8 @@ pub(super) fn node_sets_budgeted(
             &ranges,
             threads,
             rdf_type,
-            seen,
+            seen.min(MAX_NODE_SETS),
             Rank::Sketch(&sketch),
-            None,
             &pool,
             interrupted,
         )? {
@@ -681,10 +696,9 @@ pub(super) fn node_sets_budgeted(
 }
 
 /// One pass of the node count over `ranges` on `threads` threads, admitting signatures by
-/// `rank` and adding every node's signature to `fill`. `Err(())` when the data had more
-/// than `seen` distinct signatures and `fill` was given, so that a second pass ranks them
-/// by the filled sketch; the result of the pass otherwise, which is exact for the
-/// signatures it admits whatever the order of the nodes.
+/// `rank`. The exact pass fills the sketch and returns `Err(())` if it
+/// exceeds its byte or count limit. A second pass then ranks signatures
+/// by the filled sketch. The counts of admitted signatures are exact.
 #[allow(clippy::too_many_arguments)]
 fn count_pass(
     sample: Option<&links::Sample>,
@@ -695,7 +709,6 @@ fn count_pass(
     rdf_type: Option<u64>,
     seen: usize,
     rank: Rank<'_>,
-    fill: Option<&Sketch>,
     pool: &sparkles_budget::ParentHandle,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<std::result::Result<(SetMap, RestTally), ()>> {
@@ -706,8 +719,10 @@ fn count_pass(
         overflowed: std::sync::atomic::AtomicBool::new(false),
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = threads.max(1).min(ranges.len().max(1));
+    let refusal = Mutex::new(None);
     let results: Vec<Result<Piece>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads.max(1).min(ranges.len().max(1)))
+        let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| -> Result<Piece> {
                     let mut acc = Piece::new(pool)?;
@@ -718,19 +733,27 @@ fn count_pass(
                             return Ok(acc);
                         };
                         interrupted()?;
-                        count_piece(
+                        if let Err(e) = count_piece(
                             spo,
                             ops,
                             lo,
                             hi,
                             rdf_type,
                             &admitted,
-                            fill,
                             &mut worst,
                             &mut acc,
                             sample,
                             interrupted,
-                        )?;
+                        ) {
+                            // Only a refusal from this worker's own lease is
+                            // retryable. Never mask I/O or caller errors.
+                            if !acc.refused {
+                                return Err(e);
+                            }
+                            next.store(ranges.len(), Ordering::Relaxed);
+                            *refusal.lock() = Some(e);
+                            return Ok(acc);
+                        }
                     }
                 })
             })
@@ -746,14 +769,48 @@ fn count_pass(
             })
             .collect()
     });
+    if let Some(error) = refusal.into_inner() {
+        for result in results {
+            result?;
+        }
+        drop(admitted);
+        if threads == 1 {
+            tracing::warn!(target: "sparkles::builder", "node sets exceed the build memory allowance even with one worker");
+            return Err(error);
+        }
+        tracing::info!(target: "sparkles::builder", workers = threads / 2,
+            "retrying node set pass with fewer workers to fit the build memory allowance");
+        // Duplicate signatures and remainder items can exhaust the pool
+        // even after pruning. Retry this pass alone with fewer copies.
+        // Sampling writes the same endpoints and takes maxima, but the
+        // additive sketch must start empty when repeating the first pass.
+        interrupted()?;
+        if let Rank::Exact { fill, .. } = rank {
+            fill.clear();
+        }
+        return count_pass(
+            sample,
+            spo,
+            ops,
+            ranges,
+            threads / 2,
+            rdf_type,
+            seen,
+            rank,
+            pool,
+            interrupted,
+        );
+    }
     let overflowed = admitted
         .overflowed
         .load(std::sync::atomic::Ordering::Relaxed);
-    if overflowed && fill.is_some() {
+    if overflowed && let Rank::Exact { bytes, .. } = rank {
         // the results are dropped; a pass ranked by the sketch follows
         for r in results {
             r?;
         }
+        tracing::debug!(target: "sparkles::builder", seen, bytes, kept = seen.min(MAX_NODE_SETS),
+            "node signature limit reached, counting by sketch");
         return Ok(Err(()));
     }
     // the signatures admitted at the end are the `seen` best-ranked of the data, each
@@ -960,7 +1017,6 @@ fn count_piece(
     hi: Option<u64>,
     rdf_type: Option<u64>,
     admitted: &Admitted,
-    fill: Option<&Sketch>,
     worst: &mut Option<Ranked>,
     acc: &mut Piece,
     sample: Option<&links::Sample>,
@@ -1014,8 +1070,13 @@ fn count_piece(
         if items.is_empty() {
             continue;
         }
-        if let Some(f) = fill {
-            f.add(sig_hash(&items));
+        if let Rank::Exact { fill, .. } = admitted.rank {
+            fill.add(sig_hash(&items));
+            // The second pass will recompute all counts. Continue sampling
+            // and filling the sketch without touching the shared set table.
+            if admitted.overflowed.load(Ordering::Relaxed) {
+                continue;
+            }
         }
         tally_node(admitted, worst, acc, &items, &counts)?;
     }
@@ -1080,6 +1141,13 @@ impl Sketch {
             + ((h as u32 as u64).wrapping_add(row as u64 * step) as usize & (self.width - 1))
     }
 
+    fn clear(&self) {
+        match &self.counts {
+            Counters::Narrow(c) => c.iter().for_each(|n| n.store(0, Ordering::Relaxed)),
+            Counters::Wide(c) => c.iter().for_each(|n| n.store(0, Ordering::Relaxed)),
+        }
+    }
+
     fn add(&self, h: u64) {
         for row in 0..Self::ROWS {
             let i = self.slot(h, row);
@@ -1105,12 +1173,11 @@ impl Sketch {
     }
 }
 
-/// How a pass ranks the signatures it meets once more than its cap of them are counted:
-/// by their hash alone, or by their nodes in a filled sketch, most first, ties broken by
-/// the hash.
+/// The first pass needs all signatures or none. The second ranks them
+/// by their nodes in a filled sketch, most first, ties broken by hash.
 #[derive(Clone, Copy)]
 enum Rank<'a> {
-    Hash,
+    Exact { bytes: usize, fill: &'a Sketch },
     Sketch(&'a Sketch),
 }
 
@@ -1123,18 +1190,8 @@ struct Ranked {
     sig: Box<[u64]>,
 }
 
-impl Rank<'_> {
-    fn of(&self, items: &[u64]) -> (u64, u64) {
-        let hash = sig_hash(items);
-        let fewer = match self {
-            Rank::Hash => 0,
-            Rank::Sketch(s) => u64::MAX - s.estimate(hash),
-        };
-        (fewer, hash)
-    }
-}
-
-/// The signatures the node pass counts as sets, shared by its threads: the `cap`
+/// The exact pass stores distinct signatures until either limit is reached.
+/// The ranked pass shares among its threads the `cap`
 /// best-ranked of those met so far. A signature met while fewer than `cap` are admitted
 /// is admitted, and once `cap` are, it is admitted only by pushing out the worst-ranked.
 /// The worst admitted rank only improves, so a signature turned away or pushed out never
@@ -1146,13 +1203,14 @@ struct Admitted<'a> {
     state: Mutex<AdmitState>,
     cap: usize,
     rank: Rank<'a>,
-    /// whether a signature was turned away or pushed out
+    /// Whether a signature was turned away or pushed out.
     overflowed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
 struct AdmitState {
     sigs: FxHashSet<Box<[u64]>>,
+    distinct_bytes: usize,
     /// the admitted signatures by rank, the worst on top
     ranked: std::collections::BinaryHeap<Ranked>,
 }
@@ -1162,11 +1220,31 @@ impl Admitted<'_> {
     /// last saw once `cap` are admitted: a signature ranked below it is turned away
     /// without the lock, since that rank only improves.
     fn admit(&self, items: &[u64], worst: &mut Option<Ranked>) -> bool {
-        let (fewer, hash) = self.rank.of(items);
+        let sketch = match self.rank {
+            Rank::Sketch(sketch) => sketch,
+            Rank::Exact { bytes, .. } => {
+                let mut st = self.state.lock();
+                if st.sigs.contains(items) {
+                    return true;
+                }
+                let size = set_bytes(items);
+                if st.sigs.len() == self.cap || size > bytes - st.distinct_bytes {
+                    self.overflowed.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                st.distinct_bytes += size;
+                st.sigs.insert(items.into());
+                return true;
+            }
+        };
+        let hash = sig_hash(items);
+        let fewer = u64::MAX - sketch.estimate(hash);
         let below = |w: &Ranked| (fewer, hash, items) > (w.fewer, w.hash, &w.sig[..]);
         if worst.as_ref().is_some_and(below) {
-            self.overflowed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // Once overflow is known, keep rejections read-only across workers.
+            if !self.overflowed.load(Ordering::Relaxed) {
+                self.overflowed.store(true, Ordering::Relaxed);
+            }
             return false;
         }
         let mut st = self.state.lock();
@@ -1242,6 +1320,9 @@ fn tally_node(
     let size = set_bytes(items);
     acc.charge(size)?;
     if !admitted.admit(items, worst) {
+        if matches!(admitted.rank, Rank::Exact { .. }) {
+            return Ok(());
+        }
         acc.rest.add(1, items, counts, 1);
         return acc.charge(0);
     }
@@ -1315,11 +1396,11 @@ pub fn check(s: &super::Stats, c: &Correlations) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn admitted(cap: usize) -> Admitted<'static> {
+    fn admitted(cap: usize, sketch: &Sketch) -> Admitted<'_> {
         Admitted {
             state: Mutex::new(AdmitState::default()),
             cap,
-            rank: Rank::Hash,
+            rank: Rank::Sketch(sketch),
             overflowed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1337,7 +1418,8 @@ mod tests {
         // the better-ranked one first: the other is turned away by the thread's cached
         // worst rank, without the lock, and the pass must still see an overflow
         for order in [[0, 1], [1, 0]] {
-            let a = admitted(1);
+            let sketch = Sketch::new(1, 0);
+            let a = admitted(1, &sketch);
             let (mut worst, mut acc) = (None, Piece::new(&memory::pool(32 * MIB)).unwrap());
             for &i in &order {
                 tally_node(&a, &mut worst, &mut acc, &sigs[i], &[1]).unwrap();
@@ -1356,7 +1438,8 @@ mod tests {
     fn pushed_out_signatures_leave_the_thread_sets() {
         // every signature ranks better than those before it, so each pushes one out
         let sigs = by_rank(10_000);
-        let a = admitted(4);
+        let sketch = Sketch::new(1, 0);
+        let a = admitted(4, &sketch);
         let (mut worst, mut acc) = (None, Piece::new(&memory::pool(32 * MIB)).unwrap());
         for s in sigs.iter().rev() {
             tally_node(&a, &mut worst, &mut acc, s, &[2]).unwrap();
@@ -1493,10 +1576,138 @@ mod tests {
     }
 
     #[test]
+    fn wide_repeated_sets_and_remainders_fit_a_shared_pool() {
+        use crate::index::PermWriter;
+        use std::sync::{Barrier, atomic::AtomicUsize};
+
+        // Each block repeats all 2,048 signatures. Self loops give each node
+        // 16 outgoing and 16 incoming items, with one distinct predicate per
+        // signature. Four copies of even the winning 1,024 sets need 5.5 MiB.
+        let dir = tempfile::tempdir().unwrap();
+        let id = |i| Id::new(Tag::Vocab, i).0;
+        for perm in [Perm::Spo, Perm::Ops] {
+            let mut writer = PermWriter::create(dir.path(), perm).unwrap();
+            for i in 0..8192 {
+                let node = id(10000 + i);
+                for p in (0..15).chain([15 + i % 2048]) {
+                    writer.push([node, id(p), node, 0]).unwrap();
+                }
+            }
+            writer.finish(dir.path(), perm).unwrap();
+        }
+        let spo = Columns::open(dir.path(), Perm::Spo, 0, None).unwrap();
+        let ops = Columns::open(dir.path(), Perm::Ops, 0, None).unwrap();
+        let ranges: Vec<_> = (0..4)
+            .map(|i| {
+                let lo = id(10000 + i * 2048);
+                (lo, Some(lo + 2048))
+            })
+            .collect();
+        // An empty sketch makes all signatures tie, so hash determines
+        // which half survives, regardless of which worker meets them first.
+        let sketch = Sketch::new(1, 0);
+        let run = |threads, seen, rank| {
+            // Start one range on each worker, even on a busy test host.
+            let start = Barrier::new(threads);
+            let calls = AtomicUsize::new(0);
+            let (sets, mut rest) = count_pass(
+                None,
+                &spo,
+                &ops,
+                &ranges,
+                threads,
+                None,
+                seen,
+                rank,
+                &memory::pool(4 * MIB),
+                &|| {
+                    if calls.fetch_add(1, Ordering::Relaxed) < threads {
+                        start.wait();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            (keep_top(sets, MAX_NODE_SETS, &mut rest), rest.finish())
+        };
+        let one = run(1, 1024, Rank::Sketch(&sketch));
+        assert_eq!(one.0.len(), 1024);
+        assert!(
+            one.0
+                .iter()
+                .all(|s| s.subjects == 4 && s.triples == [4; 32])
+        );
+        assert_eq!(one.1.n, 4096);
+        assert_eq!(one.1.items.len(), 2 * (15 + 1024));
+        assert!(run(4, 1024, Rank::Sketch(&sketch)) == one);
+
+        // Retrying the exact pass must discard every partial sketch count.
+        let fill = Sketch::new(1, 0);
+        let exact = run(
+            4,
+            2048,
+            Rank::Exact {
+                bytes: 3 * MIB,
+                fill: &fill,
+            },
+        );
+        assert_eq!(exact.0.len(), 2048);
+        assert_eq!(exact.1.n, 0);
+        assert_eq!(fill.estimate(0), 8192);
+
+        // The first pass must finish the sketch after its distinct-byte
+        // allowance runs out, even when the count limit is never reached.
+        for threads in [1, 4] {
+            let fill = Sketch::new(1, 0);
+            assert!(
+                count_pass(
+                    None,
+                    &spo,
+                    &ops,
+                    &ranges,
+                    threads,
+                    None,
+                    MAX_NODE_SETS_SEEN,
+                    Rank::Exact {
+                        bytes: MIB,
+                        fill: &fill
+                    },
+                    &memory::pool(4 * MIB),
+                    &|| Ok(()),
+                )
+                .unwrap()
+                .is_err()
+            );
+            assert_eq!(fill.estimate(0), 8192);
+        }
+
+        let count = |threads| {
+            node_sets_budgeted(
+                dir.path(),
+                None,
+                threads,
+                1024,
+                512 * MIB,
+                &[],
+                None,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap()
+        };
+        let full = count(1);
+        assert_eq!(full.0.len(), 1024);
+        assert_eq!(full.1.n, 4096);
+        assert!(count(4) == full);
+    }
+
+    #[test]
     fn signature_limit_refuses_wide_sets_instead_of_changing_ranking() {
         let mut piece = Piece::new(&memory::pool(1024)).unwrap();
         let mut worst = None;
-        let a = admitted(256);
+        let sketch = Sketch::new(1, 0);
+        let a = admitted(256, &sketch);
         let error = tally_node(&a, &mut worst, &mut piece, &[1; 128], &[1; 128]).unwrap_err();
         assert!(matches!(error, Error::BudgetExceeded(_)));
         assert!(piece.sets.is_empty());
