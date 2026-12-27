@@ -59,6 +59,11 @@ public class DatasetGraphSparkles internal constructor(
     /** the options this dataset was opened with */
     public val options: SparklesOptions,
     private val pinned: FfiReadTxn? = null,
+    /**
+     * The counts of the job records that [cloneToMemory] or [SparklesCatalog.cloneDataset]
+     * copied into this dataset with `jobs`, or null for any other dataset
+     */
+    public val clonedJobs: ClonedJobs? = null,
 ) : DatasetGraphFindCompatibility(), AutoCloseable {
     @Volatile
     private var closed = false
@@ -766,15 +771,31 @@ public class DatasetGraphSparkles internal constructor(
         return read.use { document(ffi { it.explainWith(query, includeInferred, inference?.bytes(), operation.native) }).asObject }
     }
     public fun cloneToMemory(): DatasetGraphSparkles = SparklesOperation().use { cloneToMemory(it) }
-    public fun cloneToMemory(operation: SparklesOperation): DatasetGraphSparkles {
+    public fun cloneToMemory(operation: SparklesOperation): DatasetGraphSparkles = cloneToMemory(false, operation)
+    /**
+     * Clone into memory. With [jobs] the clone also receives the job records under new ids,
+     * with their unfinished work paused, and its [clonedJobs] counts them. A branch other
+     * than main has no job records to copy and is refused.
+     */
+    public fun cloneToMemory(jobs: Boolean): DatasetGraphSparkles = SparklesOperation().use { cloneToMemory(jobs, it) }
+    public fun cloneToMemory(jobs: Boolean, operation: SparklesOperation): DatasetGraphSparkles {
         checkCapture("cloneToMemory")
-        return DatasetGraphSparkles(Registry.fromNative(ffi { handle.ffi.cloneToMemory(operation.native) }, options), options)
+        val clone = ffi { handle.ffi.cloneToMemory(jobs, operation.native) }
+        val copied = clone.clonedJobs()?.toPublic()
+        return DatasetGraphSparkles(Registry.fromNative(clone, options), options, clonedJobs = copied)
     }
 
     public fun cloneTo(path: Path): Unit = SparklesOperation().use { cloneTo(path, it) }
-    public fun cloneTo(path: Path, operation: SparklesOperation) {
+    public fun cloneTo(path: Path, operation: SparklesOperation) { cloneTo(path, false, operation) }
+    /**
+     * Clone into a new database directory. With [jobs] the clone also receives the job
+     * records under new ids, with their unfinished work paused, and the call returns their
+     * counts. Without it the clone starts with no job records and the call returns null.
+     */
+    public fun cloneTo(path: Path, jobs: Boolean): ClonedJobs? = SparklesOperation().use { cloneTo(path, jobs, it) }
+    public fun cloneTo(path: Path, jobs: Boolean, operation: SparklesOperation): ClonedJobs? {
         checkCapture("cloneTo")
-        ffi { handle.ffi.cloneTo(path.toAbsolutePath().toString(), operation.native) }
+        return ffi { handle.ffi.cloneTo(path.toAbsolutePath().toString(), jobs, operation.native) }?.toPublic()
     }
     public fun backup(path: Path): Path {
         checkCapture("backup")

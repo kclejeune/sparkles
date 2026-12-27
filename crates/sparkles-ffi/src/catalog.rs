@@ -80,6 +80,7 @@ impl FfiCatalog {
         source: String,
         target: String,
         memory: Option<bool>,
+        jobs: bool,
         operation: Arc<crate::FfiOperation>,
     ) -> FfiResult<Arc<FfiDataset>> {
         self.writable()?;
@@ -92,12 +93,12 @@ impl FfiCatalog {
                     sparkles::catalog::DatasetKind::Persistent
                 }
             }),
-            ..Default::default()
+            spec: crate::admin::clone_spec(jobs),
         };
-        Ok(self.wrap(
+        let (ds, report) =
             self.inner
-                .clone_dataset(&source, &target, &request, &operation.control)?,
-        ))
+                .clone_dataset_reported(&source, &target, &request, &operation.control)?;
+        Ok(FfiDataset::cloned(ds, self.options.clone(), report.jobs))
     }
     pub fn restore(
         &self,

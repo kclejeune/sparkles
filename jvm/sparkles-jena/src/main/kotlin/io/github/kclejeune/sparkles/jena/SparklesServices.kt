@@ -30,6 +30,22 @@ private fun args(vararg fields: Pair<String, Any?>): JsonObject = JsonObject().a
 
 private fun strings(values: List<String>): JsonArray = JsonArray().also { a -> values.forEach { a.add(it) } }
 
+/** What a clone made with `jobs` took of its source's job records. */
+public data class ClonedJobs(
+    /** The runs copied, ended ones included. */
+    public val runs: Long,
+    /** The copied runs that had not ended, which wait paused in the clone. */
+    public val paused: Long,
+    /** The outbox deliveries copied. */
+    public val deliveries: Long,
+    /** The recurring jobs copied, all paused. */
+    public val schedules: Long,
+    /** The runs of maintained analyses, which are not copied. */
+    public val skipped: Long,
+)
+internal fun io.github.kclejeune.sparkles.jena.internal.ffi.ClonedJobs.toPublic(): ClonedJobs =
+    ClonedJobs(runs.toLong(), paused.toLong(), deliveries.toLong(), schedules.toLong(), skipped.toLong())
+
 public class SparklesJobs internal constructor(private val owner: DatasetGraphSparkles) {
     public fun settings(): JsonObject = owner.operation("jobs.settings", false, args()).asObject
     public fun configure(settings: JsonObject): JsonObject =

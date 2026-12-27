@@ -238,10 +238,21 @@ impl Inner {
 #[derive(uniffi::Object)]
 pub struct FfiDataset {
     inner: Arc<Inner>,
+    /// what a clone that asked for the job records took of them
+    cloned_jobs: Option<admin::ClonedJobs>,
 }
 
 impl FfiDataset {
     fn new(ds: Dataset, opts: DatasetOptions) -> Arc<FfiDataset> {
+        Self::cloned(ds, opts, None)
+    }
+
+    /// The handle of a new clone, with the counts of the job records it took.
+    fn cloned(
+        ds: Dataset,
+        opts: DatasetOptions,
+        jobs: Option<sparkles::store::ClonedJobs>,
+    ) -> Arc<FfiDataset> {
         let labels = (opts.blank_node_labels == BlankNodeMode::Dataset)
             .then(|| Arc::new(RwLock::new(LabelTable::default())));
         Arc::new(FfiDataset {
@@ -252,6 +263,7 @@ impl FfiDataset {
                 term_budget: encode::TermBudget::new(opts.term_cache_size as usize),
                 opts,
             }),
+            cloned_jobs: jobs.map(Into::into),
         })
     }
 

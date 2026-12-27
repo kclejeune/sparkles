@@ -35,7 +35,8 @@ public class SparklesCatalog private constructor(private val native: FfiCatalog,
         }
     }
     internal fun checkOpen() { if (closed) throw SparklesInvalidException("Closed", "the catalog is closed") }
-    @Synchronized private fun wrap(ds: FfiDataset): DatasetGraphSparkles = DatasetGraphSparkles(Registry.fromNative(ds, options), options).also { datasets.add(it) }
+    @Synchronized private fun wrap(ds: FfiDataset, copied: ClonedJobs? = null): DatasetGraphSparkles =
+        DatasetGraphSparkles(Registry.fromNative(ds, options), options, clonedJobs = copied).also { datasets.add(it) }
     public fun list(): List<DatasetInfo> { checkOpen(); return ffi { native.list() }.map { it.toInfo() } }
     public fun info(name: String): DatasetInfo? { checkOpen(); return ffi { native.info(name) }?.toInfo() }
     public fun get(name: String): DatasetGraphSparkles? { checkOpen(); return ffi { native.get(name) }?.let(::wrap) }
@@ -49,7 +50,18 @@ public class SparklesCatalog private constructor(private val native: FfiCatalog,
     public fun reserve(name: String, kind: ReservationKind, holder: String): CatalogReservation { checkOpen(); return CatalogReservation(ffi { native.reserve(name, kind.name.lowercase(), holder) }) }
     private fun checkCapture(name: String) { checkOpen(); info(name)?.let { Registry.checkNoTransactionsForDataset(it.id) } }
     @JvmOverloads public fun cloneDataset(source: String, target: String, inMemory: Boolean? = null): DatasetGraphSparkles = SparklesOperation().use { cloneDataset(source, target, inMemory, it) }
-    public fun cloneDataset(source: String, target: String, inMemory: Boolean?, operation: SparklesOperation): DatasetGraphSparkles { checkCapture(source); return wrap(ffi { native.cloneDataset(source, target, inMemory, operation.native) }) }
+    public fun cloneDataset(source: String, target: String, inMemory: Boolean?, operation: SparklesOperation): DatasetGraphSparkles = cloneDataset(source, target, inMemory, false, operation)
+    /**
+     * Clone a dataset. With [jobs] the clone also receives the job records of the source under
+     * new ids, with their unfinished work paused, and [DatasetGraphSparkles.clonedJobs] of the
+     * result counts them.
+     */
+    public fun cloneDataset(source: String, target: String, inMemory: Boolean?, jobs: Boolean): DatasetGraphSparkles = SparklesOperation().use { cloneDataset(source, target, inMemory, jobs, it) }
+    public fun cloneDataset(source: String, target: String, inMemory: Boolean?, jobs: Boolean, operation: SparklesOperation): DatasetGraphSparkles {
+        checkCapture(source)
+        val clone = ffi { native.cloneDataset(source, target, inMemory, jobs, operation.native) }
+        return wrap(clone, clone.clonedJobs()?.toPublic())
+    }
     /** Restore creates a persistent dataset and requires a catalog directory. */
     public fun restore(repository: SparklesBackupRepository, backup: String, target: String): DatasetGraphSparkles = SparklesOperation().use { restore(repository, backup, target, it) }
     public fun restore(repository: SparklesBackupRepository, backup: String, target: String, operation: SparklesOperation): DatasetGraphSparkles { checkOpen(); return wrap(ffi { native.restore(repository.native, backup, target, operation.native) }) }

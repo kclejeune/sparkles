@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -88,6 +89,10 @@ class SparklesApiTest {
         try (DatasetGraphSparkles source = SparklesDatasets.memory();
                 DatasetGraphSparkles clone = source.cloneToMemory()) {
             assertFalse(source.datasetId().equals(clone.datasetId()));
+            assertNull(clone.getClonedJobs());
+            try (DatasetGraphSparkles withJobs = source.cloneToMemory(true)) {
+                assertEquals(0L, withJobs.getClonedJobs().getRuns());
+            }
             assertNotNull(source.explain("ASK {}").get("plan"));
             assertNotNull(source.branches().commitGraph().get("branches"));
         }

@@ -13,6 +13,41 @@ pub struct OperationProgress {
     pub message: String,
 }
 
+/// What a clone took of its source's job records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ClonedJobs {
+    pub runs: u64,
+    pub paused: u64,
+    pub deliveries: u64,
+    pub schedules: u64,
+    pub skipped: u64,
+}
+
+impl From<sparkles::store::ClonedJobs> for ClonedJobs {
+    fn from(jobs: sparkles::store::ClonedJobs) -> Self {
+        Self {
+            runs: jobs.runs,
+            paused: jobs.paused,
+            deliveries: jobs.deliveries,
+            schedules: jobs.schedules,
+            skipped: jobs.skipped,
+        }
+    }
+}
+
+/// A clone of everything, with the job records when `jobs` is set.
+pub(crate) fn clone_spec(jobs: bool) -> sparkles::cloning::Spec {
+    use sparkles::cloning::JobRecords;
+    sparkles::cloning::Spec {
+        jobs: if jobs {
+            JobRecords::Copy
+        } else {
+            JobRecords::Drop
+        },
+        ..Default::default()
+    }
+}
+
 /// Callback invoked when a long-running operation reports progress.
 #[uniffi::export(callback_interface)]
 pub trait FfiProgressListener: Send + Sync {
@@ -420,12 +455,23 @@ impl FfiDataset {
             .compact_with(&Default::default(), &operation.control)?;
         Ok(())
     }
-    pub fn clone_to(&self, path: String, operation: Arc<FfiOperation>) -> FfiResult<()> {
+    /// Clone into a new directory and return the counts of the job records copied with `jobs`.
+    pub fn clone_to(
+        &self,
+        path: String,
+        jobs: bool,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Option<ClonedJobs>> {
         operation.control.check()?;
-        self.inner
+        let report = self
+            .inner
             .ds
-            .clone_to_with(path, &Default::default(), &operation.control)?;
-        Ok(())
+            .clone_to_with(path, &clone_spec(jobs), &operation.control)?;
+        Ok(report.jobs.map(Into::into))
+    }
+    /// The counts of the job records copied into this clone, for the handle its call returned.
+    pub fn cloned_jobs(&self) -> Option<ClonedJobs> {
+        self.cloned_jobs
     }
     pub fn backup(&self, path: String) -> FfiResult<String> {
         Ok(self.inner.ds.backup(path)?.display().to_string())

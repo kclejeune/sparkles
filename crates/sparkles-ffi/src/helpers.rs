@@ -275,11 +275,16 @@ impl FfiDataset {
     pub fn clear_cache(&self) {
         self.inner.ds.clear_cache();
     }
-    pub fn clone_to_memory(&self, operation: Arc<FfiOperation>) -> FfiResult<Arc<FfiDataset>> {
-        let c =
-            self.inner
-                .ds
-                .clone_to_memory_with("jvm", &Default::default(), &operation.control)?;
+    pub fn clone_to_memory(
+        &self,
+        jobs: bool,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Arc<FfiDataset>> {
+        let c = self.inner.ds.clone_to_memory_with(
+            "jvm",
+            &crate::admin::clone_spec(jobs),
+            &operation.control,
+        )?;
         let ds = sparkles::Dataset::from_store_with(
             c.store,
             sparkles::DatasetOptions {
@@ -288,7 +293,11 @@ impl FfiDataset {
             },
         );
         ds.state().set_reasoning(c.reasoning)?;
-        Ok(FfiDataset::new(ds, self.inner.opts.clone()))
+        Ok(FfiDataset::cloned(
+            ds,
+            self.inner.opts.clone(),
+            c.report.jobs,
+        ))
     }
     pub fn explain(&self, query: String, operation: Arc<FfiOperation>) -> FfiResult<Vec<u8>> {
         self.begin_read().explain_with(query, None, None, operation)
@@ -647,7 +656,7 @@ mod tests {
         let op = FfiOperation::new(None);
         op.cancel();
         assert_eq!(
-            ds.clone_to_memory(op.clone()).err().unwrap().kind(),
+            ds.clone_to_memory(false, op.clone()).err().unwrap().kind(),
             ErrorKind::Cancelled
         );
         assert_eq!(
