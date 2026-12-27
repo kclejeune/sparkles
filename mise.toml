@@ -168,6 +168,10 @@ ffi = [
   "crates/sparkles-ffi/src/**",
   "crates/sparkles-ffi/examples/**",
   "crates/sparkles-ffi/include/**",
+  "crates/sparkles-ffi/tests/**",
+  "crates/sparkles-ffi/fuzz/**",
+  # tests/decoder_corpus.rs includes the shared replay of seeds
+  "crates/sparkles-io/tests/support/**",
 ]
 node-addon = [
   "crates/sparkles-node/*.toml",
@@ -517,6 +521,15 @@ flag "--time <seconds>" help="seconds per target" default="1800"
 flag "--jobs <n>" help="fuzzing processes per target" default="2"
 '''
 run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-backup/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
+
+[tasks."ffi:fuzz"]
+description = "Fuzz the term batch reader of the bindings with cargo-fuzz (needs a nightly toolchain and cargo-fuzz; see crates/sparkles-ffi/fuzz/README.md); not part of ci"
+usage = '''
+arg "[target]..." help="ffi_reader (default: the only one)" var=#true
+flag "--time <seconds>" help="seconds per target" default="1800"
+flag "--jobs <n>" help="fuzzing processes per target" default="2"
+'''
+run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-ffi/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
 
 [tasks."fmt:wasm"]
 sources = ["@group:rust"]

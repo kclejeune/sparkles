@@ -65,6 +65,7 @@ SCANNED = [*CARGO, *VENDORED, *NPM, IMAGE]
 UNSHIPPED = {
     "crates/sparkles-backup/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-core/fuzz/Cargo.lock": "fuzz targets",
+    "crates/sparkles-ffi/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-io/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-bolt/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-office/fuzz/Cargo.lock": "fuzz targets",
