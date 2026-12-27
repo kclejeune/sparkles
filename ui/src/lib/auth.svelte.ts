@@ -66,6 +66,14 @@ class AuthStore {
     return !!this.who && this.error === null && this.hasServer('server-admin');
   }
 
+  /**
+   * Whether the server confirmed that the caller has `need` on `ds`. Like `serverAdmin`, it is
+   * false while the caller is unknown, where `can` says yes.
+   */
+  confirmed(ds: string, need: Level) {
+    return !!this.who && this.error === null && this.can(ds, need);
+  }
+
   #first: Promise<void> | null = null;
 
   /** The first load (started now if needed); later calls reuse it. */

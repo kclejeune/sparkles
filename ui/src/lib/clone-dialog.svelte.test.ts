@@ -16,7 +16,10 @@ const caller = (level: 'read' | 'write' | 'admin'): Whoami => ({
 });
 const dialog = (branch: string | null = null) =>
   render(CloneDialog, { props: { open: true, source: 'wiki', branch, hasInferences: true } }).body;
-afterEach(() => (auth.who = null));
+afterEach(() => {
+  auth.who = null;
+  auth.error = null;
+});
 
 it('offers them to an administrator of the source, with what becomes of the work', () => {
   auth.who = caller('admin');
@@ -37,4 +40,16 @@ it('hides them from everyone else', () => {
     expect(html).toContain('Include inferences');
     expect(html).not.toContain('job records');
   }
+});
+
+it('hides them until the server confirms the caller', () => {
+  expect(dialog()).not.toContain('job records');
+  auth.who = caller('admin');
+  auth.error = 'the last check failed';
+  expect(dialog()).not.toContain('job records');
+  auth.error = null;
+  expect(dialog()).toContain('Copy job records');
+  // a server without sign-in names a local caller
+  auth.who = { ...caller('read'), authEnabled: false, principal: { kind: 'local' } };
+  expect(dialog()).toContain('Copy job records');
 });

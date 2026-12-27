@@ -91,6 +91,26 @@ export function copiesEverything(
   return !f.partial && (!f.hasInferences || f.inferences);
 }
 
+/**
+ * What a choice to copy the job records stands for: this caller and source, on main and with
+ * everything copied. It is null when the choice cannot be made.
+ */
+export function jobsScope(o: {
+  caller: string | null;
+  offered: boolean;
+  everything: boolean;
+  source: string;
+}): string | null {
+  return o.caller !== null && o.offered && o.everything
+    ? JSON.stringify([o.caller, o.source])
+    : null;
+}
+
+/** The choice that is left once the scope is `scope`: a choice for another one is dropped. */
+export function keptConsent(consent: string | null, scope: string | null): string | null {
+  return consent === scope ? consent : null;
+}
+
 /** The options that the dialog's choices ask for. */
 export function formOptions(f: CloneForm): CloneOptions {
   return {

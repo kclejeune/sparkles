@@ -88,13 +88,15 @@ test('a clone copies the job records on request and counts them', async ({ page 
   await expect(jobs).not.toBeChecked();
   await expect(dialog).toContainText('Unfinished work waits paused in the clone');
   await jobs.check();
-  // the records match only a whole copy, and the choice comes back with it
+  // the records match only a whole copy, and the choice does not come back with it
   await dialog.getByText('Graphs and index files').click();
   await dialog.getByLabel('Only some').check();
   await expect(jobs).toBeDisabled();
   await expect(jobs).not.toBeChecked();
   await dialog.getByLabel('All graphs').check();
-  await expect(jobs).toBeChecked();
+  await expect(jobs).toBeEnabled();
+  await expect(jobs).not.toBeChecked();
+  await jobs.check();
 
   const request = page.waitForRequest((r) => r.url().endsWith('/$/datasets/foaf/clone'));
   await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
@@ -107,4 +109,69 @@ test('a clone copies the job records on request and counts them', async ({ page 
     'copied 3 job runs (2 paused), 1 delivery and 1 recurring job',
     { timeout: 15_000 },
   );
+});
+
+test('the job records choice ends with the inferences, the grant and the caller', async ({
+  page,
+}) => {
+  const caller = (name: string, level: string) => ({
+    authEnabled: true,
+    principal: { kind: 'user', name },
+    method: 'basic',
+    server: [],
+    datasets: { foaf: level },
+    canMintTokens: false,
+    logout: false,
+  });
+  let who: ReturnType<typeof caller> | null = caller('alice', 'admin');
+  await page.route('**/$/whoami', (route) =>
+    who ? route.fulfill({ json: who }) : route.fulfill({ status: 500, body: 'no answer' }),
+  );
+  // no dataset of the mock has a reasoning run, so give the source one
+  await page.route('**/$/datasets', async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const reasoning = { profile: 'rdfs', inferred: 1, at: '2026-01-01T00:00:00Z', stale: false };
+    body.datasets.find((d: { name: string }) => d.name === 'foaf').reasoning = reasoning;
+    await route.fulfill({ response, json: body });
+  });
+  // every submission is refused, which asks who the caller is again
+  const bodies: Record<string, unknown>[] = [];
+  await page.route('**/$/datasets/foaf/clone', (route) => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({ status: 401, json: { error: 'sign in' } });
+  });
+  const dialog = await openClone(page, 'foaf');
+  const jobs = dialog.getByLabel('Copy job records');
+  const submit = async () => {
+    const checked = page.waitForResponse('**/$/whoami');
+    await dialog.getByRole('button', { name: 'Clone', exact: true }).click();
+    await checked;
+  };
+
+  await jobs.check();
+  await dialog.getByLabel('Include inferences').uncheck();
+  await expect(jobs).toBeDisabled();
+  await dialog.getByLabel('Include inferences').check();
+  await expect(jobs).toBeEnabled();
+  await expect(jobs).not.toBeChecked();
+
+  for (const lost of [caller('alice', 'write'), null]) {
+    await jobs.check();
+    who = lost;
+    await submit();
+    expect(bodies.at(-1)).toHaveProperty('jobs', 'copy');
+    await expect(jobs).toBeHidden();
+    who = caller('alice', 'admin');
+    await submit();
+    expect(bodies.at(-1)).not.toHaveProperty('jobs');
+    await expect(jobs).toBeVisible();
+    await expect(jobs).not.toBeChecked();
+  }
+
+  // another administrator makes the choice again
+  await jobs.check();
+  who = caller('bob', 'admin');
+  await submit();
+  await expect(jobs).not.toBeChecked();
 });

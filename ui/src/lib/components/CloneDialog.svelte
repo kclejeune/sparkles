@@ -2,11 +2,14 @@
   import * as api from '$lib/api';
   import { onBranch } from '$lib/branches';
   import { app, toasts } from '$lib/app.svelte';
+  import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import {
     INFERRED_GRAPH,
     copiesEverything,
     formOptions,
+    jobsScope,
+    keptConsent,
     offersJobs,
     type CloneMode,
     type CloneType,
@@ -42,7 +45,8 @@
   let advanced = $state(false);
   let chosen = $state<string[]>([]);
   let typed = $state('');
-  let jobs = $state(false);
+  /** The scope that copying the job records was chosen for. */
+  let consent = $state<string | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -56,7 +60,7 @@
       advanced = false;
       chosen = [];
       typed = '';
-      jobs = false;
+      consent = null;
       error = null;
     }
   });
@@ -70,8 +74,16 @@
       .map((g) => ({ name: g.name ?? 'default', quads: g.quads }))
       .filter((g) => g.name !== INFERRED_GRAPH),
   );
-  const jobsOffered = $derived(offersJobs(auth.can(source, 'admin'), branch));
+  const jobsOffered = $derived(offersJobs(auth.confirmed(source, 'admin'), branch));
   const everything = $derived(copiesEverything({ hasInferences, inferences, partial }));
+  const scope = $derived(
+    jobsScope({ caller: principalKey(auth.who), offered: jobsOffered, everything, source }),
+  );
+  const jobs = $derived(keptConsent(consent, scope) !== null);
+  // Drop the choice for good, so that it does not come back with the scope.
+  $effect(() => {
+    consent = keptConsent(consent, scope);
+  });
   const options = $derived(
     formOptions({
       type,
@@ -152,7 +164,7 @@
         <label class="check">
           <input
             type="checkbox"
-            bind:checked={() => jobs && everything, (on) => (jobs = on)}
+            bind:checked={() => jobs, (on) => (consent = on ? scope : null)}
             disabled={!everything}
             aria-describedby="{uid}-jobs"
           /> Copy job records

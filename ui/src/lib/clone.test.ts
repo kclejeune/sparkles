@@ -8,6 +8,8 @@ import {
   cloneResultText,
   clonedJobsText,
   formOptions,
+  jobsScope,
+  keptConsent,
   offersJobs,
   originSummary,
   parseGraphs,
@@ -82,6 +84,23 @@ describe('job records', () => {
     expect(offersJobs(true, 'main')).toBe(true);
     expect(offersJobs(true, 'topic')).toBe(false);
     expect(offersJobs(false)).toBe(false);
+  });
+
+  it('drop the choice when its scope ends, and do not bring it back', () => {
+    const chosen = { caller: 'alice', offered: true, everything: true, source: 'wiki' };
+    const scope = jobsScope(chosen);
+    expect(keptConsent(scope, scope)).toBe(scope);
+    for (const change of [
+      { caller: 'bob' },
+      { caller: null },
+      { offered: false },
+      { everything: false },
+      { source: 'other' },
+    ]) {
+      const dropped = keptConsent(scope, jobsScope({ ...chosen, ...change }));
+      expect(dropped).toBeNull();
+      expect(keptConsent(dropped, scope)).toBeNull();
+    }
   });
 
   it('are asked for only when chosen, offered and matched by every graph', async () => {
