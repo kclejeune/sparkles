@@ -4,16 +4,16 @@ description: Solution mappings explain duplicate rows, optional matches, express
 
 # SPARQL algebra and evaluation
 
-Checkout has two labels and two direct dependencies. A query for its labels and
-dependencies returns four rows. Projecting away the label still leaves four rows, even
-though the [RDF graph](../rdf-graphs.md#named-graphs-and-the-operations-dataset) contains
-each edge once.
+Checkout carries two labels and two direct dependencies, so querying for both returns
+four rows. Projecting away the label still leaves four rows, even though the
+[RDF graph](../rdf-graphs.md#named-graphs-and-the-operations-dataset) stores each
+dependency edge once.
 
 ## Basic graph patterns and joins
 
-A solution mapping is a partial function from variables to RDF terms. An unbound variable
-lies outside its domain. Two mappings are compatible when they agree on every variable
-they both bind. A join emits the union of each compatible pair.
+A solution mapping is a partial function from variables to RDF terms, with unbound
+variables lying outside its domain. Two mappings are compatible when they agree on every
+variable they both bind, and a join emits the union of each compatible pair.
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -25,23 +25,24 @@ SELECT ?label ?dep WHERE {
 ORDER BY ?dep ?label
 ```
 
-The two triple patterns form a basic graph pattern, or BGP. Each label binding is
-compatible with each dependency binding because their variable domains are disjoint.
+The two triple patterns form a basic graph pattern, or BGP. Because their variable
+domains are disjoint, every label binding is compatible with every dependency binding.
 
 | Label language | Billing rows | Cache rows |
 |---|---|---|
 | English | 1 | 1 |
 | French | 1 | 1 |
 
-SPARQL keeps a multiset of solutions. Within a join, multiplicities multiply for each
-pair and add when several pairs produce the same mapping. Projection onto the dependency
-variable adds the two language contributions. Selecting distinct dependencies reduces
-each multiplicity to one. Adding a shared variable instead constrains which pairs join.
+SPARQL operates on multisets of solutions. Inside a join, multiplicities multiply for
+each compatible pair and add when distinct pairs yield the same mapping. Projecting onto
+the dependency variable sums the two language contributions, whereas `SELECT DISTINCT`
+reduces every multiplicity to one and introducing a shared variable constrains which pairs
+join.
 
 ## Optional bindings
 
-An optional pattern acts as a left outer join. For each service, a matching runbook
-extends the mapping. A service without a match survives with the original bindings.
+An optional pattern acts as a left outer join: each matching runbook extends the service's
+mapping, while a service with no match survives with its original bindings.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -55,20 +56,19 @@ SELECT ?service ?book WHERE {
 ORDER BY ?service
 ```
 
-All four services survive. Only billing binds the second column. Moving the filter after
-the optional group tests every resulting row. Checkout and the status page fail the
-string test. The refund worker has no book, so evaluating the expression raises an error.
-The outer filter retains only billing.
+All four services survive, and only billing binds the second column. Moving the filter
+outside the optional group tests every resulting row instead: checkout and the status
+page fail the string test, and the refund worker has no bound book, which raises an
+expression error and drops the row. An outer filter therefore retains only billing.
 
 ## Effective boolean value
 
-A filter accepts a mapping when its expression has effective boolean value true.
-False, numeric zero, numeric NaN and an empty string evaluate to false. An unbound
-variable used as a value raises an expression error. Applying the boolean test directly
-to an IRI also raises an error.
+A filter keeps a mapping only when its expression has an effective boolean value of true.
+False, numeric zero, numeric NaN and an empty string evaluate to false, whereas reading an
+unbound variable or testing an IRI directly as a boolean raises an expression error.
 
-Logical operators have three possible outcomes. A decisive operand can determine the
-answer even if the other operand raises an error.
+Because logical operators are three-valued, a decisive operand can still determine the
+outcome when the other operand raises an error.
 
 | Left operand | Conjunction with an error | Disjunction with an error |
 |---|---|---|
@@ -76,9 +76,9 @@ answer even if the other operand raises an error.
 | False | False | Error |
 | Error | Error | Error |
 
-For example, the expression `!BOUND(?book) || isIRI(?book)` accepts a missing book or
-an IRI. A later join may still bind a missing variable because the earlier mapping
-places no restriction on it.
+For example, `!BOUND(?book) || isIRI(?book)` accepts either a missing book or an IRI.
+Because an unbound variable lies outside a mapping's domain, a later join remains
+compatible with any binding for that variable.
 
 ## Two forms of negation
 
@@ -93,12 +93,12 @@ SELECT ?service WHERE {
 ```
 
 Only the refund worker remains. Replacing the filter with
-`MINUS { ?service ops:runbook ?book }` gives the same result here. The right side
-produces mappings independently and removes compatible left rows that share at least
-one bound variable.
+`MINUS { ?service ops:runbook ?book }` yields the same row here, because the right side
+evaluates independently and subtracts compatible left rows that share at least one bound
+variable.
 
-Renaming the inner service variable to a fresh name separates the two cases. The
-absence test now asks whether any runbook exists in the graph. It removes all four
-rows. The subtraction has disjoint variable domains and removes none. The
-[SPARQL algebra](https://www.w3.org/TR/sparql11-query/#negation) makes this distinction
+Renaming the inner service variable to a fresh name exposes the difference. The correlated
+absence test then asks whether any runbook exists anywhere in the graph and eliminates all
+four rows, whereas `MINUS` shares no bound variables with the left side and removes none.
+The [SPARQL algebra](https://www.w3.org/TR/sparql11-query/#negation) makes this contrast
 observable even with a single triple on each side.

@@ -12,10 +12,11 @@ survive a join. [Paths and aggregates](sparql/property-paths-and-aggregates.md)
 give a dependency count across several hops. A [federated query](sparql/updates-federation-and-time.md)
 can also depend on inputs outside the local snapshot.
 
-The examples use the [operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset).
-Upload `ops-memory.trig` to a fresh dataset and run the queries in the Query page.
-The [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) has its own
-starter queries and different results.
+The examples below run against the
+[operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset): upload
+`ops-memory.trig` to a fresh dataset and execute each query on the Query page. The
+built-in [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) includes
+its own starter queries and produces different results.
 
 ## Graph patterns
 
@@ -191,9 +192,11 @@ FROM ops:telemetry-feed
 WHERE { ops:refund-worker (ops:dependsOn|owl:sameAs|^owl:sameAs)+/a ops:PiiStore }
 ```
 
-An unsuccessful match establishes absence only in the selected data. The following
-query uses the same annotation syntax as the original Turtle to retrieve the evidence
-for a dependency.
+That contrast illustrates a core SPARQL boundary: an unsuccessful match establishes
+absence only within the selected graphs.
+
+SPARQL 1.2 also reuses Turtle's annotation syntax to retrieve the provenance attached to
+a dependency edge.
 
 ```sparql
 PREFIX ops: <https://ops.example/>

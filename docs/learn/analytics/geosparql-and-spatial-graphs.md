@@ -4,15 +4,17 @@ description: Geometry literals, coordinate systems and topological predicates de
 
 # GeoSPARQL and spatial graphs
 
-A network operator receives an outage polygon and a list of service sites. A site on
-the boundary touches the affected area. A policy limited to the interior excludes it.
-GeoSPARQL makes that choice explicit in the query.
+A network operator receives an outage polygon and a list of service sites. A site resting
+on the polygon boundary touches the affected area, whereas a policy limited to strict
+interior containment excludes it, and GeoSPARQL makes that distinction explicit in the
+query.
 
 ## Features and geometry literals
 
-A feature identifies the site across surveys. A geometry describes its position or
-extent. This standalone example gives a site a point geometry and represents an outage
-by a rectangle. Well-known text (WKT) lists coordinates in a typed literal.
+In GeoSPARQL, a feature identifies the physical site across surveys while a geometry
+describes its spatial position or extent. The standalone example below assigns a point
+geometry to a site and models the outage as a rectangle using Well-Known Text (WKT)
+literals.
 
 ```turtle
 PREFIX ops: <https://ops.example/>
@@ -27,20 +29,20 @@ ops:outage geo:hasGeometry [
 ] .
 ```
 
-The final coordinate closes the polygon ring. With no coordinate reference system
-specified, GeoSPARQL WKT uses CRS84, with longitude first and latitude second.
-The GeoJSON geometry below encodes the same point. Sparkles accepts its JSON text
-as a literal with datatype `geo:geoJSONLiteral`.
+Repeating the first vertex closes the polygon ring. When no coordinate reference system
+appears in the literal, GeoSPARQL WKT defaults to CRS84, ordering longitude first and
+latitude second. The GeoJSON geometry below encodes the same point, which Sparkles accepts
+as a `geo:geoJSONLiteral`.
 
 ```json
 {"type":"Point","coordinates":[2,2]}
 ```
 
-An explicit EPSG:4326 WKT reference uses latitude first. A test point with equal
-coordinates conceals an axis swap. In CRS84, the point (2, 4) lies inside the outage
-rectangle. Swapping the coordinates puts (4, 2) east of the rectangle. Distances in
-degrees also differ from distances in metres. [GeoSPARQL functions](../../API.md#geosparql)
-specify metric operations.
+An explicit EPSG:4326 WKT reference reverses the order to latitude first. A symmetric test
+point with equal coordinates conceals an axis swap, whereas in CRS84 the asymmetric point
+(2, 4) lies inside the outage rectangle while swapping its coordinates moves (4, 2) east
+of the rectangle. Distances in degrees also differ from distances in metres, so
+[GeoSPARQL functions](../../API.md#geosparql) define metric operations explicitly.
 
 ## A spatial join
 
@@ -58,8 +60,8 @@ SELECT ?service WHERE {
 }
 ```
 
-Billing matches. Moving the point to the eastern edge changes the answer. The table
-compares three predicates for this polygon.
+Billing matches, whereas moving its site onto the eastern edge changes the predicate
+outcome as shown below.
 
 | Point | Within | Touches | Intersects |
 |---|---|---|---|
@@ -69,23 +71,25 @@ compares three predicates for this polygon.
 
 ## Interior, boundary and exterior
 
-The dimensionally extended nine-intersection model (DE-9IM) partitions each geometry
-into interior, boundary and exterior. The nine pairs form a matrix. Each entry records
-an empty intersection or its dimension, from zero for a point through two for an area.
+The dimensionally extended nine-intersection model (DE-9IM) partitions each geometry into
+its interior, boundary and exterior. Its nine pairwise intersections form a matrix whose
+entries record either an empty intersection or a dimension from 0 for a point through 2
+for an area.
 
-A point has an empty boundary. At (3, 2) its interior meets the polygon boundary in a
-zero-dimensional intersection and misses the polygon interior. Touching allows that
-case. Within requires an interior intersection and excludes points in the exterior.
-An intersection test includes either contact.
+Because a point has an empty boundary, the point at (3, 2) meets the polygon boundary in a
+zero-dimensional intersection while missing the polygon interior. `sfTouches` accepts that
+boundary contact, `sfWithin` demands an interior intersection with no exterior contact,
+and `sfIntersects` accepts either case.
 
 ## Spatial index candidates
 
-An R-tree groups geometries under nested bounding rectangles. A search can discard
-a subtree whose rectangle misses the query region. A point inside a polygon's hole
-still lies inside its bounding rectangle, so a surviving candidate needs a geometry
-test. Sparkles uses a [Hilbert R-tree](../../search/README.md#geosparql) to group
-nearby entries in storage.
+An R-tree groups geometries inside nested bounding rectangles so a query can prune any
+subtree whose rectangle misses the search region. Because a point inside a polygon's hole
+still falls inside its bounding rectangle, each surviving candidate undergoes an exact
+geometry check. Sparkles organizes storage entries with a
+[Hilbert R-tree](../../search/README.md#geosparql) to cluster nearby geometries.
 
-A computed relation also differs from a stored edge. With query rewriting disabled,
-a triple pattern for the within predicate matches assertions. The filter above
-computes the relation from the coordinates even when no such triple was loaded.
+A computed topological predicate also differs from an asserted edge. With query rewriting
+disabled, a triple pattern for `geo:sfWithin` matches only asserted triples, whereas the
+`FILTER` query above computes containment from coordinates even when no topological triple
+was loaded.

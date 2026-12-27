@@ -48,8 +48,8 @@ base IRI so `ops:checkout` expands to `<https://ops.example/checkout>`. Older fi
 `@prefix ops: <https://ops.example/> .` with the same meaning.
 
 The keyword `a` abbreviates `rdf:type`. A semicolon introduces another predicate for
-the subject and a comma introduces another object for the predicate. A period ends
-the block.
+the same subject, a comma introduces another object for the same predicate, and a period
+ends the block.
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -65,7 +65,8 @@ ops:billing-api a ops:Service ;
 ops:ledger-db a ops:PiiStore .
 ```
 
-Repeating `ops:billing-api` and `ops:ledger-db` links those blocks into one graph. The diagram omits labels.
+Repeating `ops:billing-api` and `ops:ledger-db` across blocks merges them into one
+connected graph; the diagram below omits language labels.
 
 ```mermaid
 flowchart TD
@@ -85,7 +86,8 @@ four disjoint term kinds.
   datasets.
 - **Literals:** scalar values paired with a datatype IRI, such as `"Checkout API"@en`
   for language-tagged text, `"2026-09-15"^^xsd:date` for dates, or bare numbers and
-  booleans. Numeric equality compares values.
+  booleans. Numeric equality compares mathematical values, while term identity preserves
+  the original lexical spelling.
 - **Blank nodes:** unnamed local entities written inline with `[ ... ]` or `_:name`, for
   small composite values that external datasets never reference by name. Labels like
   `_:b0` are scoped to one file, though one dataset can share a blank node across named
@@ -251,10 +253,11 @@ processes such as deployments (*occurrents*).
 
 ### Comparison with tables and property graphs
 
-A relational catalog can enforce a foreign key from each service to its owning team.
-A property graph can store a review date directly on the dependency edge. In RDF, a
-shared IRI connects the records across feeds and a reifier identifies each review.
-The cost of that choice is an extra join from a review to its triple term.
+A relational catalog enforces a foreign key from each service to its owning team, while a
+property graph stores a review date directly on a dependency edge. RDF instead uses shared
+IRIs to merge records across independent feeds and reifiers to identify each review as its
+own node. The tradeoff is an extra join from a review record to its triple term whenever a
+query inspects statement metadata.
 
 ## Further reading
 

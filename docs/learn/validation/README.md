@@ -4,20 +4,20 @@ description: Structural validation checks a graph against a contract, from one m
 
 # Structural validation with SHACL and ShEx
 
-The refund worker has an owner and a dependency. The service catalog still lacks the
-runbook an operator needs during an incident. Structural validation checks a particular
-graph against a contract and identifies the records that fail.
+The refund worker has an owner and a dependency, yet the service catalog still lacks the
+runbook an operator needs during an incident. Structural validation checks a specific
+graph against a contract and pinpoints every record that fails.
 
 ## Two contracts
 
 The [operations graph](../rdf-graphs.md#named-graphs-and-the-operations-dataset)
 contains four services. A contract requiring one runbook IRI per service rejects the
-refund worker. Including only subjects that already have a runbook in the check would
-miss the failure.
+refund worker, whereas a check targeting only subjects that already carry a runbook would
+miss the omission.
 
 The [biomedical preset](http://localhost:3030/ui/datasets?demo=bio-demo) has a different
-unit of review. Each named OWL class needs a string label. The ontology can place
-myocarditis under cardiac disorder while two class names still lack labels.
+unit of review: each named OWL class needs a string label, so the ontology can infer that
+myocarditis belongs under cardiac disorder even while two class names remain unlabeled.
 
 ## Chapter sections
 

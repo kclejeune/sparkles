@@ -10,9 +10,9 @@ Validation asks whether the available triples can fill the roles in that grammar
 
 ## A schema and a shape map
 
-The following compact ShEx schema accepts IRI values for all three fields. The
-predicate and value constraint form a triple constraint. An unmarked constraint
-requires one occurrence. The star permits zero or more.
+The compact ShEx schema below accepts IRI values for all three fields. Each predicate and
+value constraint forms a triple constraint, where an unmarked constraint requires exactly
+one match and a star permits zero or more.
 
 ```shex
 PREFIX ops: <https://ops.example/>
@@ -32,20 +32,21 @@ prefix declared by the schema to check the explicitly typed services in the
 {FOCUS a ops:Service}@ops:ServiceRecord
 ```
 
-Checkout supplies one owner edge, one runbook edge and two dependencies. Billing and
-the status page also match. The refund worker lacks the required runbook. An open
-shape permits the unrelated label and type predicates. Adding a second owner fails
-because the shape constrains that predicate to one occurrence.
+Checkout supplies one owner, one runbook and two dependencies, so it conforms along with
+billing and the status page, while the refund worker fails for lack of a runbook. Because
+the shape is open, unrelated label and type predicates are ignored, whereas adding a
+second owner fails the single-occurrence constraint on `ops:owner`.
 
 ## Composition and ambiguity
 
-The semicolon forms an EachOf expression. The matching triples must partition into
-disjoint sets, one for each constituent expression. A OneOf expression uses a vertical
-bar to select an alternative. The [ShEx semantics](https://shex.io/shex-semantics/)
-defines this partition over sets, so file order has no effect.
+A semicolon joins constraints into an `EachOf` expression, requiring the matching triples
+to partition into disjoint sets with one subset per constituent constraint, while a
+vertical bar forms a `OneOf` alternative. Because the
+[ShEx semantics](https://shex.io/shex-semantics/) defines that partition over sets,
+statement order in a file has no effect.
 
-Suppose a service needs two different contacts. One must be the payments team and
-the other can be any IRI.
+Suppose an escalation record requires two distinct contacts: one must be the payments team
+and the other can be any IRI.
 
 ```shex
 PREFIX ops: <https://ops.example/>
@@ -56,32 +57,31 @@ ops:Escalation {
 }
 ```
 
-A single payments contact satisfies either constraint in isolation. It cannot occupy
-both parts of a partition. With payments and commerce contacts, assigning payments to
-the first constraint leaves no match for the second. A validator must find the other
-assignment before reporting failure.
+A single payments contact satisfies either constraint alone, yet it cannot occupy both
+parts of a disjoint partition. When both payments and commerce contacts are present,
+greedily assigning payments to the broad `IRI` slot leaves no match for the second slot,
+so the validator must backtrack to the valid assignment before reporting failure.
 
-At the shape level, conjunction checks two shapes against the same node. A shape
-reference can require an owner to satisfy a team shape in turn. Recursion arises
-when the team points back to managed services. Sparkles uses a fixed-point computation
-for recursive typing and restricts cycles through negation.
+At the shape level, conjunction requires one node to satisfy two shapes together, and a
+shape reference can require an owner to satisfy a team shape in turn. When that team shape
+points back to managed services, validation becomes recursive; Sparkles evaluates
+recursive typing with a fixed-point computation and restricts cycles through negation.
 
 ## Streaming limits
 
-For the first shape, a reader receiving all outgoing triples of each subject together
-can count occurrences and inspect node kinds as the triples arrive. A second owner
-proves failure immediately. Absence of a runbook becomes certain only at the end of
-the subject's group.
+For the service record shape, a stream that groups all outgoing triples by subject can
+count occurrences and test node kinds in one pass. A second owner proves failure
+immediately, while a missing runbook becomes certain at the end of the subject's group.
 
-An unsorted feed may revisit the subject later. Inverse constraints require incoming
-edges, and a reference may depend on another subject whose group has already passed.
-Such checks require retained state, an index or another pass. Streaming the input
-alone gives no bound on the state needed for arbitrary ShEx schemas.
+Once input arrives unsorted, or a schema adds inverse constraints or references to another
+subject whose group has already passed, validation requires retained state, an index or
+another pass. Streaming alone therefore places no fixed memory bound on arbitrary ShEx
+schemas.
 
 ## Contract choice
 
-SHACL property shapes inspect the value set for a path independently. Two such checks
-can succeed using the same value. The contact example makes the partition requirement
-in ShEx useful. SHACL targets and constraint components suit a report organized by
-field. ShEx shape maps let the caller vary the population while keeping the grammar
-fixed. Sparkles supports [both as write guards](../../reasoning/validation.md#write-time-validation).
+SHACL property shapes evaluate each path's value set independently, allowing two checks to
+pass on the same value, whereas ShEx's partition rule enforces distinct triples for cases
+like the escalation contacts. SHACL targets and constraint components fit field-level
+validation reports, while ShEx shape maps let callers vary the target population against a
+fixed grammar. Sparkles supports [both as write guards](../../reasoning/validation.md#write-time-validation).

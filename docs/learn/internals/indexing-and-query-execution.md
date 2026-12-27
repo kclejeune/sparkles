@@ -4,21 +4,21 @@ description: Dictionary encoding and sorted permutations turn a basic graph patt
 
 # Indexes and query execution
 
-A query for callers of billing fixes the predicate and object while leaving the
-subject open. In an index ordered by predicate and object, every candidate occupies
-one contiguous range. An index led by subject scatters those candidates across the
+A query for callers of billing fixes the predicate and object while leaving the subject
+open. In an index ordered by predicate and object, every matching caller sits in one
+contiguous range, whereas an index led by subject scatters those candidates across the
 catalog.
 
 ## Terms and dictionary IDs
 
-Sparkles represents an RDF term with a tagged 64-bit identifier. A vocabulary maps
-strings such as service IRIs to identifiers. Repeated occurrences of a long namespace
-then require an identifier in each index row. Front coding compresses the vocabulary
-itself by recording common prefixes of adjacent strings.
+Sparkles encodes each RDF term as a tagged 64-bit integer identifier and stores string
+values such as service IRIs in a vocabulary, so repeated namespaces occupy one integer per
+index row. Front coding compresses the sorted vocabulary further by storing shared
+prefixes across adjacent strings.
 
-Some canonical numeric literals fit inside the identifier. The spelling of a
-noncanonical literal still matters for term identity. This query separates term
-comparison from arithmetic equality.
+Canonical numeric literals can be inlined directly inside the 64-bit identifier, yet the
+spelling of a noncanonical literal still matters for term identity. The query below
+separates arithmetic equality from RDF term identity.
 
 ```sparql
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -27,15 +27,16 @@ SELECT (?a = ?b AS ?equal) (sameTerm(?a, ?b) AS ?same) WHERE {
 }
 ```
 
-The values compare equal and the terms differ. Encoding both as the same machine
-integer would lose information needed for graph matching and export. Sparkles retains
-the noncanonical spelling in the [vocabulary](../../CONCEPTS.md#terms-and-indexes).
+The two literals compare equal numerically while remaining distinct RDF terms. Collapsing
+both into the same machine integer would lose lexical information required for graph
+matching and round-trip export, so Sparkles preserves noncanonical spellings in its
+[vocabulary](../../CONCEPTS.md#terms-and-indexes).
 
 ## Six triple orders and a graph order
 
-Each of the three positions can lead a sort, and either remaining position can come
-second. The resulting six permutations support different prefix scans. The letters
-S, P and O stand for subject, predicate and object.
+Any of the three triple positions (S for subject, P for predicate, O for object) can lead
+a sort, and either remaining position can come second. The resulting six permutations turn
+every bound subset of positions into a prefix range scan.
 
 | Bound prefix | Order | Remaining values in the range |
 |---|---|---|
@@ -46,15 +47,15 @@ S, P and O stand for subject, predicate and object.
 | Ledger and service | OSP | Relationships between them |
 | Ledger and dependency predicate | OPS | Direct callers of the ledger |
 
-A B-tree can implement each order by descending to the first matching leaf and
-scanning onward. Sparkles uses the QLever approach of immutable sorted column blocks.
-Each triple order carries a graph column. A seventh logical order, GSPO, leads with
-the graph. A partitioned base containing only the default graph can serve that order
-from SPO.
+While a B-tree serves each order by descending to the first matching leaf and scanning
+forward, Sparkles follows QLever's layout of immutable sorted column blocks. Every triple
+order carries a graph column, and a seventh logical order, GSPO, leads with the graph
+(a partitioned base holding only the default graph can serve GSPO directly from SPO).
 
 [Block metadata](../../storage/README.md#indexes-and-vocabulary) lets a scan skip
-ranges and decode selected columns in compressed frames. More orders require extra
-storage and build work. They also give the planner a choice of output order for a join.
+irrelevant ranges and decode only the requested columns from compressed frames. Extra
+orders add storage footprint and build cost, while giving the planner pre-sorted inputs
+that can eliminate sorts before a join.
 
 ## Join order and intermediate rows
 
@@ -69,24 +70,24 @@ SELECT ?service ?team WHERE {
 }
 ```
 
-Starting with ownership gives four candidate services. Starting with the ledger
-range gives billing alone. Probing the owner range for that subject yields the
-payments team. The two plans agree on the answer and differ in intermediate size.
-A dependency shared by every service would change the selectivity estimate.
+Starting from `ops:owner` produces four candidate services, whereas starting from the
+ledger dependency range isolates billing immediately and probes its owner range for the
+payments team. Both plans produce the same answer while differing in intermediate row
+count; a dependency shared by every service would flip that selectivity tradeoff.
 
-A hash join stores one input keyed by the shared variable. A merge join advances two
-inputs in key order and combines matching runs. A run of m rows on one side and n
-on the other yields m times n pairs. The planner estimates these sizes from statistics
-and probes. Correlated predicates can defeat an estimate based on independent counts.
+A hash join indexes one input in memory by the shared join key. A merge join walks two
+pre-sorted inputs in lockstep, emitting `m × n` pairs for each matching run of lengths m
+and n. The planner estimates those sizes from statistics and probes, though correlated
+predicates can still defeat estimates that treat pattern selectivities as independent.
 
 ## Streaming and materialization
 
-A pull cursor requests batches from its inputs. An unordered limit can stop a scan
-early. A global sort on a key absent from the input order needs to inspect all rows
-before returning the smallest one. Even a streaming plan can therefore retain state
-or spill sorted runs to disk.
+A pull cursor requests row batches from its child operators, letting an unordered `LIMIT`
+halt a scan early. A global `ORDER BY` on a key that does not match the input order must
+still consume every row before emitting the smallest one, so even a streaming plan can
+buffer state or spill sorted runs to disk.
 
-Sparkles [execution modes](../../querying/README.md#planning-and-execution) share
-operators between streamed and collected results. Eligible reads can return batches.
-Write transactions collect results eagerly. A query explanation distinguishes the
-chosen index and join order from the order of patterns in the source.
+Sparkles [execution modes](../../querying/README.md#planning-and-execution) share the
+same operators across streamed and materialized plans. Eligible read queries return
+batches incrementally, write transactions materialize eagerly, and `EXPLAIN` output
+reveals the chosen index and join order independently of pattern order in the query text.

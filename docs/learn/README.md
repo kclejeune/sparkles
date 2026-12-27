@@ -16,8 +16,9 @@ service in separate graphs and join their records through its identifier.
 
 ## The Semantic Web stack
 
-RDF stores facts as triples. SPARQL matches patterns across them. Rules can supply
-additional facts, so the choice of inputs changes what a query or a shape check sees.
+RDF encodes facts as triples, SPARQL matches patterns across them, and an ontology's
+rules can supply additional facts before a query or shape check runs. Because inference
+expands the graph, the choice of inputs changes what both tools see.
 
 ```mermaid
 flowchart TD
@@ -36,11 +37,12 @@ reasoner classified from its dependencies.
 
 ## Try the lessons live
 
-The [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) has starter
-queries. For the exact lesson results, load the separate
-[39-quad catalog](rdf-graphs.md#named-graphs-and-the-operations-dataset).
-The [biomedical preset](http://localhost:3030/ui/datasets?demo=bio-demo) supplies
-the class hierarchy and label checks. Both presets run in the [local web UI](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui).
+The [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) ships with
+starter queries, while reproducing the exact lesson results requires loading the separate
+[39-quad catalog](rdf-graphs.md#named-graphs-and-the-operations-dataset). The
+[biomedical preset](http://localhost:3030/ui/datasets?demo=bio-demo) provides the class
+hierarchy and label checks, and both presets run in the
+[local web UI](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui).
 
 ## Chapter map
 

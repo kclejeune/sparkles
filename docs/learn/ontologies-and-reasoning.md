@@ -130,9 +130,9 @@ derivation 1 of 1 (depth 4, from commit 2):
         ops:billing-api ops:dependsOn ops:ledger-db    asserted in graph default
 ```
 
-The equality rule uses the telemetry alias. Transitivity then extends the dependency
-to the ledger. Removing telemetry would break this proof even if the catalog stayed
-unchanged.
+The equality rule substitutes the telemetry alias, and transitivity then extends the
+dependency to the ledger. Removing the telemetry graph breaks this proof even when the
+catalog itself stays unchanged.
 
 ### Contradiction checks
 
@@ -160,8 +160,8 @@ reports the coverage of the result.
 
 ## Open-world reasoning and closed-world validation
 
-A missing runbook causes no OWL contradiction. An operator still needs a way to
-flag the incomplete record before deployment.
+A missing runbook causes no OWL contradiction, yet an operator still needs a way to flag
+incomplete records before deployment.
 
 ```mermaid
 flowchart TD

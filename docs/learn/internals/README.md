@@ -10,10 +10,10 @@ that reflects both the change and the reader's access.
 
 ## A query across a commit
 
-The [migration](../sparql.md#updates-and-historical-snapshots) changes two triples.
-One reader can finish on the old dependency while another starts on the new one.
-A dashboard maintained from the same graph may publish on a separate schedule.
-Explaining a discrepancy requires the revision and the evidence behind each result.
+The [migration](../sparql.md#updates-and-historical-snapshots) updates two triples in one
+commit, so an in-flight report can finish on the old dependency while a new query opens on
+the replacement. A dashboard maintained from the same graph may also refresh on its own
+schedule, making commit revisions and provenance necessary to explain any discrepancy.
 
 ## Chapter sections
 

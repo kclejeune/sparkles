@@ -11,13 +11,13 @@ change. A stable IRI keeps both incidents and current ownership attached to one 
 ## Names across datasets
 
 The [operations catalog](../rdf-graphs.md#named-graphs-and-the-operations-dataset)
-uses a URI namespace under a domain the publisher controls. Its policy reserves the
-checkout name across renames and retires it when the service closes. A replacement
-service receives a fresh name. An HTTP redirect between pages leaves the two RDF terms
-distinct.
+uses a URI namespace under a domain the publisher controls, reserving the checkout IRI
+across renames and retiring it when the service closes so a replacement receives a fresh
+name. Because RDF compares IRIs syntactically without dereferencing HTTP, a web redirect
+between two pages still leaves their RDF terms distinct.
 
-The deployment, service and documentation page have different lifetimes. A release
-record can name all three without copying their attributes.
+A service, its release deployment and its documentation page have independent lifetimes,
+so a release record can link all three without conflating them or copying their attributes.
 
 ```turtle
 PREFIX ops:    <https://ops.example/>
@@ -31,9 +31,9 @@ ops:release-17 a prov:Activity ;
     schema:about ops:checkout .
 ```
 
-Declaring the page identical to the service under OWL would let an inference about
-the page apply to the service. The Schema.org relation records the subject of the
-page without that consequence.
+Equating the runbook page with the service under `owl:sameAs` would transfer properties
+and types of the web page onto the service. The Schema.org `schema:about` relation links
+the page to its subject without merging their identities.
 
 ## Local structure and skolemization
 
@@ -47,20 +47,22 @@ ops:checkout ops:maintenanceWindow
     [ ops:weekday "Friday" ; ops:durationMinutes 10 ] .
 ```
 
-A join through the window gives two pairs. Flattening both weekdays and both durations
-onto the service gives four. A later feed that edits the Sunday window cannot rely on
-the blank node label from an export. The label has document scope.
+Joining through each window blank node preserves the two exact pairs, whereas flattening
+both weekdays and both durations directly onto the service mixes them into four pairs.
+Because blank node labels have document scope, a later feed that updates the Sunday
+window cannot address it through an exported label.
 
-Skolemization replaces each blank node consistently with a fresh, globally unique IRI.
-A publisher can reserve a namespace under `/.well-known/genid/` for these names. Keeping
-the mapping lets subsequent exports preserve references. Minting new names on each run
-prevents those joins. A window with its own scheduling and cancellation records merits a
-persistent application identifier.
+Skolemization replaces each blank node deterministically with a globally unique IRI, often
+under a reserved `/.well-known/genid/` namespace. Persisting that mapping lets later
+exports preserve cross-references, while minting fresh identifiers on every run breaks
+those joins. Once a maintenance window needs its own scheduling or cancellation records,
+it warrants a persistent application IRI.
 
 ## Classes and editorial categories
 
-RDFS expresses a logical inclusion between classes. SKOS describes concepts arranged for
-navigation. Both hierarchies can mention billing without giving them the same semantics.
+RDFS expresses logical set inclusion between classes, whereas SKOS arranges concepts into
+a taxonomy for navigation and search. Both hierarchies can mention billing without
+assigning it the same logical semantics.
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -76,17 +78,19 @@ ops:invoicing a skos:Concept ;
     skos:broader ops:payments .
 ```
 
-RDFS infers that billing is a service. The broader topic supports a search facet.
-Assigning the narrower topic does not make the API an instance of payments. A query
-that expands the facet follows the broader links explicitly.
+Under RDFS, every `ops:BillingService` is automatically inferred to be an `ops:Service`.
+In SKOS, linking invoicing to payments through `skos:broader` organizes a search facet
+without making the billing API an instance of payments, so a query expanding the facet
+must traverse those broader links explicitly.
 
 ## Dataset descriptions
 
-[DCAT](https://www.w3.org/TR/vocab-dcat-3/) distinguishes a dataset from its distributions.
-A catalog published as TriG and N-Quads has one dataset description and two distributions.
-Download URLs belong to the distributions. A [PROV-O](https://www.w3.org/TR/prov-o/)
-generation activity can identify the export run responsible for each file.
+[DCAT](https://www.w3.org/TR/vocab-dcat-3/) separates a logical dataset from its
+serialized distributions. A catalog published in both TriG and N-Quads has one dataset
+description and two distributions, with download URLs attached to each distribution and
+a [PROV-O](https://www.w3.org/TR/prov-o/) generation activity identifying the export run
+that produced each file.
 
-This distinction also determines the scope of a correction. A broken download link
-changes one distribution. A disputed dependency needs a
+That separation also scopes corrections cleanly: a broken download link updates one
+distribution, whereas a disputed dependency requires a
 [statement record](rdf-12-and-provenance.md) tied to the source that reported it.

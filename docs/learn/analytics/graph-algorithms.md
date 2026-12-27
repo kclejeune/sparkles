@@ -21,40 +21,42 @@ gives this adjacency list. The projection includes the endpoints of the five edg
 | Refund worker | Payments gateway | 1 |
 | Status page | Session cache | 1 |
 
-The ledger, session cache and gateway have no outgoing edges. A compressed sparse
-row representation stores the targets in one array with an offset for each source.
-Consecutive offsets delimit a neighborhood. Reversing the edges supports an impact
-query starting at a failed dependency.
+The ledger, session cache and payments gateway have no outgoing edges. A compressed sparse
+row (CSR) layout packs all target lists into one contiguous array indexed by per-source
+offsets, so consecutive offsets delimit each node's neighborhood. Reversing edge direction
+turns forward dependency tracing into a backward failure-impact scan starting at a faulted
+store.
 
 ## Components and routes
 
-A weakly connected component ignores direction. The seven nodes form two such
-components, one containing the refund worker and gateway and one containing the other
-five nodes. A strongly connected component requires directed paths in both directions.
-The graph has no directed cycles, so each node forms its own strong component.
+Weakly connected components ignore edge direction, partitioning these seven nodes into two
+components: the refund worker with its gateway, and the remaining five nodes. Strongly
+connected components require directed paths in both directions; because this catalog is
+acyclic, every node forms its own singleton strong component.
 
-Adding a cache dependency on checkout puts checkout and the cache in one strong
-component. The status page can reach that component but has no return path. A
-component analysis therefore distinguishes participants in a cycle from callers
-exposed to it.
+Adding an edge from the cache back to checkout merges checkout and the cache into one
+two-node strong component. The status page can still reach that cycle without returning to
+itself, so strong component analysis separates nodes participating in a cycle from
+upstream callers merely exposed to it.
 
-Breadth-first search visits nodes in layers of hop count. Starting at checkout,
-billing and the cache are at depth one and the ledger at depth two. For nonnegative
-edge costs, Dijkstra's algorithm expands the smallest tentative total cost first.
-A direct edge of cost nine loses to two edges of cost three each. Sparkles
-[path search](../../search/README.md#path-search) can read costs from reifiers and
-return the edges of the chosen route.
+Breadth-first search explores nodes in layers of hop count, placing billing and the cache
+at depth one from checkout and the ledger at depth two. With nonnegative edge weights,
+Dijkstra's algorithm expands the lowest tentative total cost first, so a direct edge of
+cost nine loses to two edges of cost three each. Sparkles
+[path search](../../search/README.md#path-search) can read edge weights from RDF 1.2
+reifiers and return the exact edges along the chosen route.
 
 ## Centrality and flow
 
-PageRank distributes a node's score over its outgoing links. With damping factor d,
-a random walker follows a link with probability d and otherwise restarts. In the
-uniform model a node without outgoing links redistributes its mass uniformly.
+PageRank distributes each node's score across its outgoing edges. With damping factor d, a
+random walker follows an outgoing link with probability d and restarts uniformly
+otherwise, while nodes with no outgoing links redistribute their mass uniformly across the
+graph.
 
-Starting with equal scores of one seventh on the original graph, the cache receives
-half of checkout's contribution and all of the status page's contribution. Billing
-gets the other half from checkout. The common restart and dangling-node contributions
-leave the cache ahead after one iteration for positive damping.
+Starting from equal scores of one seventh on the original catalog, the session cache
+receives half of checkout's mass plus all of the status page's mass, whereas billing
+receives only checkout's other half. Because restart and dangling-node mass apply equally
+to every node, the cache leads after the first iteration for any positive damping factor.
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -70,18 +72,21 @@ SELECT ?node ?rank WHERE {
 ORDER BY DESC(?rank)
 ```
 
-This Sparkles service runs locally. The scores describe the chosen direction.
-Betweenness centrality instead sums the fraction of shortest paths through a node
-over endpoint pairs. Billing lies on the only checkout-to-ledger route. The cache
-receives traffic from two callers but lies on no route between two other nodes.
+This Sparkles service executes locally and reflects the chosen edge direction. Betweenness
+centrality measures a different structural role by summing the fraction of shortest paths
+passing through each node across endpoint pairs. Billing sits on the sole
+checkout-to-ledger route, whereas the cache draws traffic from two callers without lying
+on any path between two other nodes.
 
 ## Communities
 
-Community detection looks for groups with dense internal connections. Modularity
-compares observed internal edge weight with an expectation based on degrees.
-Methods such as Louvain move nodes between groups and aggregate groups for further
-optimization. A community boundary can cut a connected component.
+Community detection partitions a graph into groups with dense internal edges. Modularity
+compares observed internal edge weight against a degree-based null expectation, and
+algorithms such as Louvain iteratively move nodes between groups and aggregate those
+groups into coarser networks, even when a community boundary cuts across a connected
+component.
 
-Changing the projection, resolution or random seed can change assignments. A
-reproducible [analysis](../../guides/analyze.md) records those choices with the
-input commit. Assigning a team to a service still requires an ownership assertion.
+Because changing the projection, resolution parameter or random seed can shift group
+assignments, a reproducible [analysis](../../guides/analyze.md) records those parameters
+alongside the input commit. Operational team ownership still comes from explicit catalog
+assertions, since structural communities reflect call topology.

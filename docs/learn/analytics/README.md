@@ -11,9 +11,9 @@ identify upstream services. Each answer has a different unit of evidence.
 ## From a report to a service
 
 In the [operations dataset](../rdf-graphs.md#named-graphs-and-the-operations-dataset),
-the word “ledger” occurs in both a database label and an incident label. The incident
-affects billing. Its text alone leaves the affected service ambiguous. A join through
-the affected service IRI resolves that ambiguity.
+the word "ledger" appears in both a database label and an incident label, so text alone
+leaves the affected service ambiguous until a graph join follows the incident's
+`ops:affects` edge to billing.
 
 ## Chapter sections
 

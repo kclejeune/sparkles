@@ -33,8 +33,9 @@ SELECT DISTINCT ?team WHERE {
 }
 ```
 
-The join produces two solutions. Both project to the payments team. A distinct
-operator emits the team once and tracks the multiplicity of its input.
+The join produces two solutions that both project onto the payments team, so the
+`DISTINCT` operator emits the team once while tracking the multiplicity of its supporting
+inputs.
 
 | Source change | Input multiplicity | Change to the distinct answer |
 |---|---|---|
@@ -43,56 +44,58 @@ operator emits the team once and tracks the multiplicity of its input.
 | Design withdraws it. | 1 | No change. |
 | Traces withdraw it. | 0 | Remove the team. |
 
-A graph union taken before the query would collapse the duplicate edge and erase
-the source binding. Separate graphs preserve the evidence needed to audit each step.
+Taking a graph union before running the query would collapse the duplicate dependency edge
+and erase the source graph binding, whereas separate source graphs retain the provenance
+needed to audit each step.
 
 ## Signed changes through a join
 
-Incremental view maintenance represents a relation as rows with integer weights.
-An insertion adds one and a deletion subtracts one. For old relations L and R and
-changes ΔL and ΔR, distributivity gives the change to their join.
+Incremental view maintenance models each relation as rows paired with signed integer
+weights, adding `+1` for an insertion and `-1` for a deletion. For prior relations L and R
+and commit deltas ΔL and ΔR, distributivity gives the exact join delta.
 
 ```text
 Δ(L ⋈ R) = (ΔL ⋈ R) + (L ⋈ ΔR) + (ΔL ⋈ ΔR)
 ```
 
-The final term matters when a single commit introduces a service owner and its first
-dependency. Neither old relation contains a matching row, so the first two terms are
-empty. Joining the two additions produces the new answer. Maintaining counts costs
-memory even when the visible result stays small.
+The final term (`ΔL ⋈ ΔR`) captures facts introduced together in one commit, such as a
+service owner and its first dependency. Because neither prior relation contains a matching
+row, the first two terms are empty and only joining the two deltas produces the new row.
+Retaining those multiplicities trades extra memory for incremental updates even when the
+visible output remains small.
 
-Sparkles [table views](../../querying/incremental-views.md#maintenance-at-commit)
-can update asynchronously or, for eligible plans, inside a commit. Synchronous work
-adds to write latency. An asynchronous consumer needs the view revision to tell
-whether a missing row reflects a deletion or a pending refresh.
+Sparkles [table views](../../querying/incremental-views.md#maintenance-at-commit) refresh
+either asynchronously or, for eligible plans, synchronously inside the commit. Synchronous
+maintenance adds write latency, while an asynchronous reader relies on the view's revision
+to tell whether a missing row reflects a deletion or a pending refresh.
 
 ## Visibility of a result
 
-A graph-level access control list (ACL) can give an operator the catalog and the
-design graph while withholding traces. That reader starts with one supporting row.
-When design withdraws its report, the query under those grants loses the team.
-A reader with both source graphs still sees it.
+A graph-level access control list (ACL) can grant an operator access to the catalog and
+the design graph while withholding traces. That reader starts with a multiplicity of one,
+so withdrawing the design report removes the team for that caller while a reader holding
+grants to both source graphs still sees it.
 
 Sparkles combines [user and role grants](../../deploy/access-control.md#grant-evaluation)
-by union. A named graph grant requires an explicit addition for the default graph.
-Without catalog access the owner join fails even if both dependency edges are visible.
+by union, and a named graph grant still requires explicit permission on the default graph;
+without catalog access, the owner join fails even when both dependency edges are visible.
 Current grants also govern historical reads.
 
-A stored view computed with wider access could disclose the hidden report. Sparkles
+Because a stored view computed with wider grants could leak a hidden report, Sparkles
 [checks view access](../../querying/incremental-views.md#access-control-budgets-and-mode-changes)
-against the view principal's grants or an explicit authorization for the result.
-Permission to read a published answer alone does not grant access to its underlying
-evidence.
+against the view principal's grants or an explicit result authorization. Permission to
+read a published answer alone never grants permission to inspect its underlying evidence.
 
 ## Withdrawal and explanation
 
-A count answers how many solutions support the row. Lineage identifies contributing
-quads. A witness identifies a sufficient set of facts, here one source edge paired
-with the owner assertion. Sparkles [provenance annotations](../../querying/incremental-views.md#internal-circuits-and-provenance)
-can flag truncated evidence. A single retained witness cannot establish that a source
-is indispensable.
+Different audit questions call for different provenance levels. A multiplicity count shows
+how many solutions support a row, lineage identifies contributing quads, and a witness
+gives one sufficient subset of facts, here one source edge paired with the owner
+assertion. Sparkles [provenance annotations](../../querying/incremental-views.md#internal-circuits-and-provenance)
+flag truncated evidence, and a single retained witness cannot establish that a source is
+indispensable.
 
-Withdrawal removes current support. A historical snapshot can still contain the
-source, and a separate [review record](../rdf/rdf-12-and-provenance.md) can describe
-the retired claim. A retention policy and a rule for current answers govern different
-parts of that lifecycle.
+Withdrawing a claim removes its current support without erasing history: a pinned snapshot
+can still read the earlier graph, and a separate
+[review record](../rdf/rdf-12-and-provenance.md) can document the retired claim. Data
+retention policies and current-answer rules govern distinct stages of that lifecycle.
