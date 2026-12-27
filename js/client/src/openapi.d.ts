@@ -3618,6 +3618,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/versions/{version}/mirror": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Promote a version to a mirror
+         * @description Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the version that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.
+         */
+        post: operations["mirrorResourceVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/versions/{version}/recipe": {
         parameters: EmptyParameters;
         /**
@@ -3627,6 +3642,21 @@ export interface paths {
         get: operations["getCatalogRecipe"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/versions/{version}/retire": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Retire a version
+         * @description Keeps the version with its provenance and refuses new loads, fetches and mirrors of it (`409 version-retired`). A load that used it can be repeated from its manifest. The source store keeps its files while a graph, a mirror or a schedule depends on them. Retiring it again changes nothing. Needs a read-write catalog grant for the resource.
+         */
+        post: operations["retireResourceVersion"];
         delete?: never;
         options?: never;
         head?: never;
@@ -14920,7 +14950,7 @@ export interface components {
             /** @description What the caller may do with the resource. */
             access: {
                 /** @description The actions the caller may take now. A read-only server and unaccepted terms remove actions. */
-                actions: ("edit" | "delete" | "add-version" | "remove-version" | "accept-terms" | "withdraw-terms" | "load" | "check" | "fetch" | "schedule")[];
+                actions: ("edit" | "delete" | "add-version" | "remove-version" | "accept-terms" | "withdraw-terms" | "load" | "check" | "fetch" | "schedule" | "mirror" | "retire")[];
                 /** @enum {string} */
                 tier: "read-only" | "read-write";
             };
@@ -15073,6 +15103,8 @@ export interface components {
                 dataset: string;
                 graph: string;
                 logicalBytes: number | null;
+                /** @description Whether only a promotion writes the graph. */
+                mirror: boolean;
                 sha256: string;
                 version: string;
             }[];
@@ -15133,6 +15165,12 @@ export interface components {
             licenseClass?: "open" | "attribution" | "share-alike" | "restricted";
             licenseUrl?: string;
             notes?: string;
+            /** @description Since when new loads cannot use the version. */
+            retired?: {
+                /** @description An RFC 3339 time. */
+                at: string;
+                by: string;
+            };
             /** @description Optional point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`) pinning reads of this version. */
             snapshot?: string;
             /** @description 1 to 64 letters, digits, `.`, `_`, `+` and `-`. */
@@ -16025,6 +16063,23 @@ export interface components {
             manifest: components["schemas"]["SourceLoadManifest"];
             receipt: components["schemas"]["Receipt"];
         };
+        /** @description A mirror after a promotion. */
+        SourceMirror: {
+            /** @description Whether this request wrote it. */
+            changed: boolean;
+            /** @description The commit that holds the version. */
+            commit: number;
+            dataset: string;
+            graph: string;
+            resource: string;
+            version: string;
+        };
+        /** @description Where a mirror goes. */
+        SourceMirrorInput: {
+            dataset: string;
+            /** @description The absolute IRI of the graph. */
+            graph: string;
+        };
         /** @description A version that upstream serves and the catalog does not have. */
         SourceProposal: {
             /** @description An RFC 3339 time. */
@@ -16215,7 +16270,7 @@ export interface components {
             finishedAt?: string;
             id: string;
             /** @enum {string} */
-            kind: "source-load" | "source-check" | "source-fetch";
+            kind: "source-load" | "source-check" | "source-fetch" | "source-mirror";
             message?: string;
             /**
              * @description What a running task does now.
@@ -31475,6 +31530,56 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    mirrorResourceVersion: {
+        parameters: {
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceMirrorInput"];
+            };
+        };
+        responses: {
+            /** @description The mirror. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceMirror"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     getCatalogRecipe: {
         parameters: {
             query?: never;
@@ -31503,6 +31608,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    retireResourceVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resource. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };

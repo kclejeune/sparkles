@@ -56,6 +56,11 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(super::monitor::fetch),
         )
         .route(
+            "/$/resources/{id}/versions/{version}/mirror",
+            post(super::mirror::mirror),
+        )
+        .route("/$/resources/{id}/versions/{version}/retire", post(retire))
+        .route(
             "/$/resources/{id}/recipes",
             get(crate::linked_data::http::recipes),
         )
@@ -429,6 +434,24 @@ async fn add_version(
         let r = store(&st).acting(view.clone()).add_version(&id, v, &by)?;
         audit("resource_version_add", &id, &by);
         Ok(answer(&st, &view, &r, StatusCode::CREATED))
+    })
+    .await
+}
+
+/// `POST /$/resources/{id}/versions/{version}/retire`
+async fn retire(
+    State(st): St,
+    Path((id, version)): Path<(String, String)>,
+    p: Extension<Principal>,
+) -> ApiResult {
+    let view = view(&st, &p);
+    view.changes(&id)?;
+    writable(&st)?;
+    let by = p.id();
+    blocking(move || {
+        let r = store(&st).acting(view.clone()).retire(&id, &version, &by)?;
+        audit("resource_version_retire", &id, &by);
+        Ok(answer(&st, &view, &r, StatusCode::OK))
     })
     .await
 }

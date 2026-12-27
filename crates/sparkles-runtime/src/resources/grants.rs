@@ -520,10 +520,13 @@ impl View {
                 "accept-terms"
             });
         }
-        if !r.restricted() || r.accepted() {
-            out.push("fetch");
-            if r.input.kind != super::Kind::Dataset {
-                out.push("load");
+        if r.versions.iter().any(|v| v.retired.is_none()) {
+            out.push("retire");
+            if !r.restricted() || r.accepted() {
+                out.push("fetch");
+                if r.input.kind != super::Kind::Dataset {
+                    out.extend(["load", "mirror"]);
+                }
             }
         }
         out

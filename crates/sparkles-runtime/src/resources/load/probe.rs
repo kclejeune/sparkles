@@ -285,11 +285,12 @@ pub(in crate::resources) fn fetch_new(
     };
     context.check_size(now.byte_size.unwrap_or(0))?;
     let cache = cache::Cache::open(data, dir.path())?;
+    let config = pinned_config(st, &opts)?;
     let transfers = &st.resources.transfers;
     let install = |raw: &Path, context: &mut Context<'_>| -> ApiResult<String> {
         let digest = recipe::hex(&context.digest.clone().finalize());
         progress.phase(Phase::Installing);
-        cache.install(transfers, &digest, raw, &grant, &st.source_store, context)?;
+        cache.install(transfers, &digest, raw, &grant, &config, context)?;
         Ok(digest)
     };
     let guard = |e: ApiError| {
@@ -436,6 +437,7 @@ pub(in crate::resources) fn fetchable(
         prefixes: BTreeMap::new(),
         recommended_indexes: BTreeMap::new(),
     };
+    not_retired(&catalog, &plan)?;
     let restricted = check_terms(view, &catalog, &plan, opts)?;
     Ok((plan, restricted))
 }

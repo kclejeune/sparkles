@@ -248,6 +248,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/resources/{id}/check", &["POST"]),
     ("/$/resources/{id}/schedule", &["GET", "PUT"]),
     ("/$/resources/{id}/versions/{version}/fetch", &["POST"]),
+    ("/$/resources/{id}/versions/{version}/mirror", &["POST"]),
+    ("/$/resources/{id}/versions/{version}/retire", &["POST"]),
     ("/$/sources", &["GET"]),
     ("/$/sources/storage", &["GET"]),
     ("/$/sources/plan", &["POST"]),
@@ -686,6 +688,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/resources/{id}/check"
         | "/$/resources/{id}/schedule"
         | "/$/resources/{id}/versions/{version}/fetch"
+        | "/$/resources/{id}/versions/{version}/mirror"
+        | "/$/resources/{id}/versions/{version}/retire"
         | "/$/resources/{id}/recipes"
         | "/$/resources/{id}/versions/{version}/recipe"
         | "/$/resources/{id}/versions/{version}/lock"

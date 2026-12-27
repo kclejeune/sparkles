@@ -24,6 +24,8 @@ const ACTIONS: &[&str] = &[
     "check",
     "fetch",
     "schedule",
+    "mirror",
+    "retire",
 ];
 
 fn stamp() -> J {
@@ -91,6 +93,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         req: ["version"],
         ..version_members(),
         *"added": stamp(),
+        "retired": stamp() => "Since when new loads cannot use the version.",
     }};
     put_closed! { put, "ResourceUpdate", "The descriptive members of a resource.", "resource-catalog" => {
         req: ["kind", "title"],
@@ -249,6 +252,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             *"version": string(),
             *"sha256": digest(),
             *"logicalBytes": or_null(int()),
+            *"mirror": boolean() => "Whether only a promotion writes the graph.",
         }) => "The files that each readable graph was last loaded from.",
         *"logicalBytes": int() => "The raw bytes of every binding whose size is known.",
         *"storedBytes": int() => "The stored bytes of each distinct file of the versions.",
@@ -277,7 +281,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
     }};
     put_obj! { put, "SourceTask", "A source operation that runs as a task.", "source-tasks" => {
         *"id": string(),
-        *"kind": string_enum(&["source-load", "source-check", "source-fetch"]),
+        *"kind": string_enum(&["source-load", "source-check", "source-fetch", "source-mirror"]),
         *"dataset": string() => "Empty for an operation without a target dataset.",
         *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
         *"startedAt": date_time(),
@@ -365,6 +369,18 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             *"sha256": digest(),
             *"byteSize": int(),
         }),
+    }};
+    put_closed! { put, "SourceMirrorInput", "Where a mirror goes.", "source-mirrors" => {
+        *"dataset": string(),
+        *"graph": string() => "The absolute IRI of the graph.",
+    }};
+    put_closed! { put, "SourceMirror", "A mirror after a promotion.", "source-mirrors" => {
+        *"resource": string(),
+        *"version": string(),
+        *"dataset": string(),
+        *"graph": string(),
+        *"commit": int() => "The commit that holds the version.",
+        *"changed": boolean() => "Whether this request wrote it.",
     }};
     put_closed! { put, "SourceLoadPlan" => {
         *"kind": const_val("load-plan"),

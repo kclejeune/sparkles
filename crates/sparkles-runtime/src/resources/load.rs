@@ -623,13 +623,25 @@ pub(super) use probe::{
     Failed, Found, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
 };
 
-/// The digests that the store never evicts.
-pub(super) fn pins(st: &AppState) -> BTreeSet<String> {
-    st.source_store
-        .source_pin
-        .iter()
-        .map(|d| d.to_ascii_lowercase())
-        .collect()
+/// The digests that the store never evicts: those of the operator, and those that mirrors
+/// and retired versions still need.
+pub(super) fn pins(st: &AppState, opts: &WriteOptions) -> ApiResult<BTreeSet<String>> {
+    let mut pins = super::usage::retained(st, opts)?;
+    pins.extend(
+        st.source_store
+            .source_pin
+            .iter()
+            .map(|d| d.to_ascii_lowercase()),
+    );
+    Ok(pins)
+}
+
+/// The configuration of the store with every pinned digest.
+fn pinned_config(st: &AppState, opts: &WriteOptions) -> ApiResult<SourceConfig> {
+    Ok(SourceConfig {
+        source_pin: pins(st, opts)?.into_iter().collect(),
+        ..st.source_store.clone()
+    })
 }
 
 /// The sizes of stored objects, each asked for by the SHA-256 digests of some URLs. An
@@ -652,7 +664,7 @@ pub(super) fn totals(st: &AppState, opts: &WriteOptions) -> ApiResult<(Totals, H
         return Ok(Default::default());
     }
     let totals = match cache::Cache::existing(&st.data_dir)? {
-        Some(c) => c.totals(&pins(st), st.admission.decoded_meter(), opts)?,
+        Some(c) => c.totals(&pins(st, opts)?, st.admission.decoded_meter(), opts)?,
         None => Totals::default(),
     };
     Ok((totals, st.resources.transfers.held(&st.data_dir, opts)?))
@@ -759,6 +771,7 @@ struct Spool<'a> {
     data: &'a Path,
     dir: &'a Path,
     policy: &'a OutboundPolicy,
+    config: SourceConfig,
     deadline: Instant,
 }
 
@@ -795,7 +808,7 @@ impl Spool<'_> {
             return Ok(public);
         }
         let resources = &self.st.resources;
-        let config = &self.st.source_store;
+        let config = &self.config;
         let install = |raw: &Path, context: &mut Context<'_>| {
             context.progress.phase(Phase::Installing);
             cache.install(
@@ -975,6 +988,7 @@ fn spool(
         data,
         dir,
         policy: &policy,
+        config: pinned_config(st, opts)?,
         deadline,
     };
     let mut disk = BodyBudget::new(&st.limits);
@@ -1087,8 +1101,26 @@ fn admitted(
             "the catalog no longer resolves to the same pinned files",
         ));
     }
+    if previous.is_none() {
+        not_retired(&catalog, &plan)?;
+    }
     let restricted = check_terms(&view, &catalog, &plan, opts)?;
     Ok((plan, restricted))
+}
+
+/// A retired version serves the repetition of an earlier load and no new one.
+pub(super) fn not_retired(catalog: &CatalogFile, plan: &Plan) -> ApiResult<()> {
+    let pins: BTreeSet<&Pin> = plan.files.iter().map(|f| &f.source).collect();
+    for pin in pins {
+        if recipe::resolve(catalog, pin)?.1.retired.is_some() {
+            return Err(err_code(
+                StatusCode::CONFLICT,
+                "version-retired",
+                format!("{} {} is retired", pin.resource, pin.version),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a load that `p` may not start, before a task is listed. Returns the resources
@@ -1113,10 +1145,16 @@ pub fn execute(
     previous: Option<(u64, Plan)>,
     opts: WriteOptions,
 ) -> ApiResult<Loaded> {
-    execute_with(st, ds, p, recipe, previous, opts, &Progress::default())
+    let progress = Progress::default();
+    execute_with(st, ds, p, recipe, previous, opts, &progress, None)
 }
 
-/// [`execute`] with its progress and cancellation in a task.
+/// Whether the durable run that a load belongs to may still publish.
+pub(super) type Lease = Arc<dyn Fn() -> sparkles::Result<()> + Send + Sync>;
+
+/// [`execute`] with its progress and cancellation in a task. With a lease the load is the
+/// promotion of a mirror, whose graph only it may write.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_with(
     st: &Arc<AppState>,
     ds: &Dataset,
@@ -1125,6 +1163,7 @@ pub(super) fn execute_with(
     previous: Option<(u64, Plan)>,
     mut opts: WriteOptions,
     progress: &Progress,
+    lease: Option<Lease>,
 ) -> ApiResult<Loaded> {
     let stop = sparkles::task::Cancellation::from_flags([st.resources.stop.clone()]);
     opts.cancellation = Some(
@@ -1217,7 +1256,11 @@ pub(super) fn execute_with(
         .iter()
         .map(|f| f.source.resource.clone())
         .collect();
+    let held = lease.clone();
     opts.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+        if let Some(held) = &held {
+            held()?;
+        }
         let view = authority.resources.grants.view(&principal);
         if authority.access_current(&principal) && pins.iter().all(|id| view.writes(id)) {
             publication.begin_publication()
@@ -1240,6 +1283,9 @@ pub(super) fn execute_with(
             "source-plan-changed",
             "the catalog changed during the load",
         ));
+    }
+    if manifest.reloaded_from.is_none() {
+        not_retired(&current, &manifest.plan)?;
     }
     if check_terms(&view, &current, &manifest.plan, &opts)? != restricted {
         return Err(err_code(
@@ -1294,15 +1340,24 @@ pub(super) fn execute_with(
         }
     }
     progress.phase(Phase::Publishing);
+    let capability = match &lease {
+        Some(held) => {
+            held()?;
+            let owner = sparkles::managed::OwnerKind::Mirror;
+            Some(ds.store.managed_writer(owner, manifest.id)?)
+        }
+        None => None,
+    };
     let receipt = ds
         .store
-        .replace_with_intent(
+        .replace_managed(
             ReplaceTarget::Graphs(graphs.into_iter().collect()),
             &sources,
             CommitKind::Load,
             &opts,
             &intent,
             install,
+            capability,
         )?
         .1;
     Ok(Loaded { receipt, manifest })

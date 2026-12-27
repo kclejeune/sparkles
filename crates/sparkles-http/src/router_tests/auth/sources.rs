@@ -65,6 +65,12 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("POST", format!("{r}/check"), None),
         ("POST", format!("{r}/check?async=true"), None),
         ("POST", format!("{v}/fetch"), None),
+        (
+            "POST",
+            format!("{v}/mirror"),
+            Some(json!({"dataset": "wiki", "graph": "urn:m"})),
+        ),
+        ("POST", format!("{v}/retire"), None),
         ("GET", format!("{r}/recipes"), None),
         ("GET", format!("{v}/recipe"), None),
         ("GET", format!("{v}/lock"), None),

@@ -175,7 +175,7 @@ pub fn resolve<'a>(catalog: &'a CatalogFile, pin: &Pin) -> Result<(&'a Resource,
     Ok((resource, version))
 }
 
-/// The digest identifies the immutable version record. It excludes the local stamp.
+/// The digest identifies the immutable version record. It excludes the local stamps.
 fn locked(catalog: &CatalogFile, pin: &Pin) -> Result<LockedPin> {
     let (_, version) = resolve(catalog, pin)?;
     let bytes = canonical_version(version)?;
@@ -476,6 +476,7 @@ mod tests {
                 at: "ignored".into(),
                 by: "ignored".into(),
             },
+            retired: None,
         };
         assert_eq!(
             hash(&canonical_version(&version).unwrap()),
@@ -483,6 +484,8 @@ mod tests {
         );
         version.input.version_iri = Some("urn:example:release:1".into());
         version.input.snapshot = Some("commit:7".into());
+        // a lock stays valid when its version is retired
+        version.retired = Some(version.added.clone());
         assert_eq!(
             hash(&canonical_version(&version).unwrap()),
             "4fa82f8577b063bb60e3e952b78aaf87a21fe48eff30219db7cffe3b4ab676eb"

@@ -1,6 +1,9 @@
 //! Checks of upstream, their schedules and fetches that only fill the store.
 
 use super::*;
+
+mod mirrors;
+
 use sparkles_runtime::resources::monitor;
 use std::collections::BTreeMap;
 

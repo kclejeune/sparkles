@@ -111,7 +111,10 @@ pub fn source_list(st: &AppState, view: &View) -> ApiResult<serde_json::Value> {
 /// The plan of a recipe among the resources that the caller sees.
 pub fn load_plan(st: &AppState, view: &View, recipe: &recipe::Recipe) -> ApiResult<recipe::Plan> {
     view.entered()?;
-    Ok(recipe::plan(&view.catalog(st.resources.read()?), recipe)?)
+    let catalog = view.catalog(st.resources.read()?);
+    let plan = recipe::plan(&catalog, recipe)?;
+    load::not_retired(&catalog, &plan)?;
+    Ok(plan)
 }
 
 /// Metadata previews prepare registrations, so they need a grant that can register.
@@ -335,7 +338,7 @@ async fn load_into(
         let (state, name, principal) = (st.clone(), ds.name.clone(), p.clone());
         let task = task::start(&st, &principal, task::LOAD, &name, ids, move |progress| {
             let opts = progress.options(deadline);
-            load::execute_with(&state, &ds, &p, recipe, previous, opts, progress)
+            load::execute_with(&state, &ds, &p, recipe, previous, opts, progress, None)
         })?;
         Ok((StatusCode::ACCEPTED, Json(task)).into_response())
     })

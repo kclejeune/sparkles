@@ -101,8 +101,13 @@ Windows are item [1813](../ROADMAP-DETAILS.md#tier-3-big-bets).
 Graph provenance survives commit pruning. Restricted sources require acceptance.
 Restricted HTTP downloads also require an operator bearer token. Review branches
 record proposed vocabulary locks with diffs and licence verdicts, and catalog search and
-OLS4 apply redistribution policy to authorized results only. Automatic remote mirroring is
-deferred.
+OLS4 apply redistribution policy to authorized results only.
+
+[Checks](../API.md#source-checks) ask an origin for new versions on request or on a schedule
+and propose what they find. A [mirror](../API.md#source-mirrors) is a graph that only
+promotions of a catalog version write, each in one commit that survives a restart. A mirror
+does not follow a schedule by itself, and a promotion larger than the memory of a
+transaction is item [1816](../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 ### Linked-data publishing
 

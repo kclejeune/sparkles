@@ -1,0 +1,315 @@
+//! Mirrors, their promotions, and retired versions.
+
+use super::*;
+use sparkles_runtime::resources::mirror;
+use std::sync::atomic::Ordering;
+
+const GRAPH: &str = "urn:mirror";
+
+/// `open` with the versions 1 and 2, which `carol` may change. She administers `wiki-db`.
+async fn versions(origin: &Origin, first: &str, second: &str) -> AuthServer {
+    let s = build_with_dataset(
+        "",
+        "wiki-db",
+        DbType::Persistent,
+        TRIPLE,
+        oxrdfio::RdfFormat::NTriples,
+    );
+    origin.serve("/1.nt", file("\"one\"", first));
+    origin.serve("/2.nt", file("\"two\"", second));
+    add(&s, source_of("open", &origin.at("/1.nt"), first)).await;
+    let next = json!({"version": "2", "distributions": [
+        {"url": origin.at("/2.nt"), "sha256": sha256(second)}]});
+    let uri = "/$/resources/open/versions";
+    let r = send(&s, "alice", "POST", uri, Some(&next)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    grant(
+        &s,
+        &[
+            ("user:carol", "open", "read-write"),
+            ("user:bob", "open", "read-write"),
+        ],
+    )
+    .await;
+    s
+}
+
+fn target(dataset: &str, graph: &str) -> J {
+    json!({"dataset": dataset, "graph": graph})
+}
+
+async fn mirrored(s: &AuthServer, user: &str, version: &str, to: &J) -> R {
+    let uri = format!("/$/resources/open/versions/{version}/mirror");
+    send(s, user, "POST", &uri, Some(to)).await
+}
+
+/// The bindings of `open`, as the graph, the version and whether it is a mirror.
+async fn bindings(s: &AuthServer) -> Vec<(String, String, bool)> {
+    let r = send(s, "carol", "GET", "/$/resources/open/usage", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let text = |j: &J| j.as_str().unwrap().to_owned();
+    r.json()["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (text(&b["graph"]), text(&b["version"]), b["mirror"] == true))
+        .collect()
+}
+
+fn holds(version: &str) -> Vec<(String, String, bool)> {
+    vec![(GRAPH.into(), version.into(), true)]
+}
+
+async fn update(s: &AuthServer, query: &str) -> R {
+    let carol = b("carol");
+    let headers = [
+        ("authorization", carol.as_str()),
+        ("content-type", "application/sparql-update"),
+    ];
+    call(&s.app, "POST", "/wiki-db/update", &headers, query).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_promotion_changes_a_mirror_and_repeating_it_commits_nothing() {
+    let origin = Origin::new().await;
+    let s = versions(&origin, TRIPLE, &triples(0..3)).await;
+    let to = target("wiki-db", GRAPH);
+    let first = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["changed"], true);
+    assert_eq!(bindings(&s).await, holds("1"));
+
+    let before = head(&s.state, "wiki-db");
+    let again = mirrored(&s, "carol", "1", &to).await;
+    assert_eq!(again.json()["changed"], false, "{}", again.text());
+    assert_eq!(again.json()["commit"], first.json()["commit"]);
+    assert_eq!(head(&s.state, "wiki-db"), before);
+
+    let write = format!("INSERT DATA {{ GRAPH <{GRAPH}> {{ <urn:x> <urn:p> 1 }} }}");
+    let refused = update(&s, &write).await;
+    assert_eq!(
+        refused.json()["code"],
+        "profile-managed-graph",
+        "{}",
+        refused.text()
+    );
+    let load = json!({"format": 1, "kind": "recipe", "inputs": [
+        {"source": {"resource": "open", "version": "2"}, "graph": GRAPH}]});
+    let uri = "/$/sources/wiki-db/load";
+    let refused = send(&s, "carol", "POST", uri, Some(&load)).await;
+    assert_eq!(
+        refused.json()["code"],
+        "profile-managed-graph",
+        "{}",
+        refused.text()
+    );
+    assert_eq!(head(&s.state, "wiki-db"), before);
+    let other = "INSERT DATA { GRAPH <urn:own> { <urn:x> <urn:p> 1 } }";
+    let r = update(&s, other).await;
+    assert!(r.status.is_success(), "{}", r.text());
+
+    let second = mirrored(&s, "carol", "2", &to).await;
+    assert_eq!(second.json()["changed"], true, "{}", second.text());
+    assert_eq!(bindings(&s).await, holds("2"));
+    let s = s.restart();
+    assert_eq!(bindings(&s).await, holds("2"));
+    let refused = update(&s, &write).await;
+    assert_eq!(refused.json()["code"], "profile-managed-graph");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mirror_needs_an_empty_graph_and_an_administrator_of_its_dataset() {
+    let origin = Origin::new().await;
+    let s = versions(&origin, TRIPLE, &triples(0..3)).await;
+    let r = update(&s, "INSERT DATA { GRAPH <urn:own> { <urn:x> <urn:p> 1 } }").await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let taken = mirrored(&s, "carol", "1", &target("wiki-db", "urn:own")).await;
+    assert_eq!(
+        taken.json()["code"],
+        "mirror-graph-in-use",
+        "{}",
+        taken.text()
+    );
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let moved = mirrored(&s, "carol", "1", &target("wiki-db", "urn:other")).await;
+    assert_eq!(moved.json()["code"], "mirror-exists", "{}", moved.text());
+
+    // bob writes `wiki` without administering it, and `secret` is not granted to him
+    let a = mirrored(&s, "bob", "1", &target("wiki", GRAPH)).await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text());
+    let b = mirrored(&s, "bob", "1", &target("secret", GRAPH)).await;
+    let c = mirrored(&s, "bob", "1", &target("nowhere", GRAPH)).await;
+    assert_eq!(masked(&b, "secret"), masked(&c, "nowhere"));
+}
+
+/// Start a promotion of version 2 whose origin stops after the first block.
+async fn stalled(s: &AuthServer, origin: &Origin, body: &str) -> J {
+    let stalled = Served {
+        stall: true,
+        ..file("\"two\"", body)
+    };
+    origin.serve("/2.nt", stalled);
+    let uri = "/$/resources/open/versions/2/mirror?async=true";
+    let r = send(s, "carol", "POST", uri, Some(&target("wiki-db", GRAPH))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    assert_eq!(task["kind"], "source-mirror");
+    assert_eq!(task["dataset"], "wiki-db");
+    until(s, "carol", &task, |t| {
+        t["detail"]["progress"]["receivedBytes"].as_u64() >= Some(BLOCK as u64)
+    })
+    .await;
+    task
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_a_promotion_keeps_the_old_snapshot_until_the_new_one() {
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let s = versions(&origin, TRIPLE, &body).await;
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let task = stalled(&s, &origin, &body).await;
+    s.state.resources.stop.store(true, Ordering::Relaxed);
+    let stopped = until(&s, "carol", &task, ended).await;
+    assert_ne!(stopped["state"], "done", "{stopped}");
+    // the task's thread lets go of the dataset
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let s = s.restart();
+    assert_eq!(bindings(&s).await, holds("1"));
+    origin.requests();
+    mirror::tick(&s.state, &tokio::runtime::Handle::current());
+    let mut now = Vec::new();
+    for _ in 0..2_000 {
+        now = bindings(&s).await;
+        if now == holds("2") {
+            break;
+        }
+        assert_eq!(now, holds("1"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(now, holds("2"));
+    let requests = origin.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.starts_with(&format!("/2.nt bytes={BLOCK}-"))),
+        "{requests:?}"
+    );
+    // running it again finds the commit
+    let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.json()["changed"], false, "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_promotion_ends_its_run_and_keeps_the_mirror() {
+    let origin = Origin::new().await;
+    let body = triples(0..5_000);
+    let s = versions(&origin, TRIPLE, &body).await;
+    let r = mirrored(&s, "carol", "1", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let task = stalled(&s, &origin, &body).await;
+    let uri = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    send(&s, "carol", "DELETE", &uri, None).await;
+    let cancelled = until(&s, "carol", &task, ended).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert_eq!(bindings(&s).await, holds("1"));
+
+    // no run is left for the background worker
+    origin.requests();
+    mirror::tick(&s.state, &tokio::runtime::Handle::current());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(origin.requests().is_empty());
+    let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.json()["changed"], true, "{}", r.text());
+}
+
+async fn pinned(s: &AuthServer) -> J {
+    let r = send(s, "alice", "GET", "/$/sources/storage", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()["store"]["pinnedObjects"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_version_keeps_its_provenance_and_is_pinned_until_nothing_uses_it() {
+    let origin = Origin::new().await;
+    let s = versions(&origin, TRIPLE, &triples(0..3)).await;
+    let load = |version: &str| {
+        json!({"format": 1, "kind": "recipe", "inputs": [
+            {"source": {"resource": "open", "version": version}, "graph": "urn:g"}]})
+    };
+    let route = "/$/sources/wiki-db/load";
+    let r = send(&s, "carol", "POST", route, Some(&load("1"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let commit = r.json()["receipt"]["commit"]["seq"].clone();
+    assert_eq!(pinned(&s).await, 0);
+
+    let retire = "/$/resources/open/versions/1/retire";
+    let r = send(&s, "carol", "POST", retire, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["versions"][0]["retired"]["by"], "user:carol");
+    let again = send(&s, "carol", "POST", retire, None).await;
+    assert_eq!(again.json(), r.json());
+    let catalog = std::fs::read_to_string(s.dir.path().join("resources.json")).unwrap();
+    assert_eq!(serde_json::from_str::<J>(&catalog).unwrap()["format"], 4);
+    // the graph still depends on the retained file
+    assert_eq!(pinned(&s).await, 1);
+
+    for (uri, body) in [
+        (route, load("1")),
+        ("/$/sources/plan", load("1")),
+        ("/$/resources/open/versions/1/fetch", J::Null),
+        (
+            "/$/resources/open/versions/1/mirror",
+            target("wiki-db", GRAPH),
+        ),
+    ] {
+        let r = send(&s, "carol", "POST", uri, Some(&body)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{uri}: {}", r.text());
+        assert_eq!(r.json()["code"], "version-retired", "{uri}");
+    }
+    // its provenance stays, and an earlier load can be repeated
+    let manifest = format!("/$/sources/wiki-db/manifests/{commit}");
+    let r = send(&s, "carol", "GET", &manifest, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = send(&s, "carol", "POST", &format!("{manifest}/reload"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let s = s.restart();
+    assert_eq!(pinned(&s).await, 1);
+    // the last graph moves on
+    let r = send(&s, "carol", "POST", route, Some(&load("2"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(pinned(&s).await, 0);
+
+    // a mirror pins the version that it holds
+    let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(pinned(&s).await, 1);
+}
+
+#[tokio::test]
+async fn a_catalog_with_a_retired_version_needs_format_4() {
+    let s = auth_server();
+    add(&s, source("open", "https://origin.example/a.nt")).await;
+    let r = send(
+        &s,
+        "alice",
+        "POST",
+        "/$/resources/open/versions/1/retire",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let path = s.dir.path().join("resources.json");
+    let mut catalog: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    catalog["format"] = json!(3);
+    let older = catalog.to_string();
+    std::fs::write(&path, &older).unwrap();
+    let s = s.restart();
+    let r = send(&s, "alice", "GET", "/$/resources/open", None).await;
+    assert_eq!(r.json()["code"], "catalog-unreadable", "{}", r.text());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), older);
+}

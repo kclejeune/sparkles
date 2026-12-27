@@ -8970,6 +8970,8 @@ read-only server.
 | `DELETE /$/resources/{id}` | Removes a resource that nothing references and honours `If-Match`. |
 | `POST /$/resources/{id}/versions` | Adds a version. |
 | `DELETE /$/resources/{id}/versions/{version}` | Removes a version that nothing references. |
+| `POST /$/resources/{id}/versions/{version}/retire` | [Retires a version](#source-mirrors), which keeps its record and refuses new loads. |
+| `POST /$/resources/{id}/versions/{version}/mirror` | Promotes a version to a [mirror](#source-mirrors) in a dataset. |
 | `POST /$/resources/{id}/acceptance` | Records the caller's acceptance of restricted terms. |
 | `DELETE /$/resources/{id}/acceptance` | Withdraws the acceptance. |
 | `GET /$/resources/{id}/license` | Reports a version's licence obligations and the gate's verdict. |
@@ -9010,9 +9012,9 @@ carry `versionIri`, `snapshot`, `issued`, `notes`, a `license` that overrides th
 resource's, `distributions` and `imports`. `versionIri` is an absolute IRI unique across
 the catalog that is emitted as `owl:versionIRI` in DCAT output, and `snapshot` is a
 point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`)
-that pins linked-data reads of that version. Catalogs with an `iriPolicy` use format 3
-of `resources.json`. Catalogs with `versionIri` or `snapshot` use format 2 when there is
-no IRI policy. Other catalogs use format 1. A version of
+that pins linked-data reads of that version. Catalogs with a retired version use
+format 4 of `resources.json`. Without one, catalogs with an `iriPolicy` use format 3, and
+those with `versionIri` or `snapshot` but no IRI policy use format 2. Other catalogs use format 1. A version of
 a dataset resource lists its `graphs`, each with the `sources` it
 was built from. An import or a source is a pin, `{"resource": …, "version": …}`, of a
 version that exists. A version never changes once it is added, so a correction is a new
@@ -9262,7 +9264,7 @@ describes the format and recovery rules.
 
 #### Source tasks
 
-With `async=true`, a load, reload, bundle, check or fetch answers `202` with a task and runs in
+With `async=true`, a load, reload, bundle, check, fetch or mirror answers `202` with a task and runs in
 the background. The request first checks the grants, the plan and the terms, so a refusal is
 answered at once. The task's `phase` is `connecting`, `transferring`, `verifying`,
 `installing` or `publishing`. `detail.progress` names the `resource` and `version`, its
@@ -9273,7 +9275,7 @@ or `detail.error` the error with its `status`.
 
 `DELETE /$/tasks/{id}` cancels the task until it publishes. A cancelled load leaves no commit
 and keeps the received prefix, so a retry resumes. A server that stops ends its source tasks,
-and the next server does not start them again. The task is visible to the caller that
+and the next server continues only [promotions](#source-mirrors). The task is visible to the caller that
 started it, as long as its grants show every resource of the task, and to server
 administrators. A caller without a name of its own cannot start one.
 
@@ -9337,6 +9339,48 @@ anew.
 `POST /$/resources/{id}/versions/{version}/fetch` reads and verifies every file of a pinned
 version without a load, so that a later load needs no request to the origin. Checks and
 fetches need a read-write grant and accepted terms.
+
+#### Source mirrors
+
+A mirror is one graph of a dataset that holds one version of a resource and that only a
+promotion writes. `POST /$/resources/{id}/versions/{version}/mirror` promotes a version.
+
+```json
+{"dataset": "obo", "graph": "http://purl.obolibrary.org/obo/go.owl"}
+```
+
+The first promotion turns an empty graph into the mirror. Every other write to the graph is
+then refused with `409 profile-managed-graph`, while the other graphs of the dataset stay
+writable. A dataset mirrors one resource in one graph, and neither changes while the graph
+holds data (`409 mirror-exists`). A graph with other data is refused with
+`409 mirror-graph-in-use`. A graph stays a mirror until its dataset is deleted.
+
+A promotion verifies the files like a load and replaces the graph in one commit with a
+source manifest, so readers see the old or the new version and never a mixture. The answer
+names the `commit`, and `changed` is false when the mirror already held the version, which
+commits nothing. The `mirror` member of a binding in the [usage](#storage-accounting) marks
+the graph. A promotion parses the version in memory, so the version has to fit the memory
+budget of a transaction. Item [1816](ROADMAP-DETAILS.md#tier-3-big-bets) covers larger ones.
+
+A promotion is a durable job of the dataset, so it enables the dataset's
+[jobs](#durable-jobs) and adds the definition `source-mirror`, which only the server submits
+and runs. A server that stops during a promotion keeps the old version, and the next server
+continues the job. The newest request decides which version a mirror gets, and an unfinished
+promotion of another version ends with `409 mirror-superseded`. Cancelling the task or the
+request cancels the job.
+
+The request needs a read-write grant for the resource, accepted terms and `admin` on every
+branch and graph of the dataset. These are checked again before the commit. Because a
+promotion can outlive its request, the caller has to be a configured user or token, an owner
+of a token among them. Single sign-on and proxy identities are refused with `403`.
+
+`POST /$/resources/{id}/versions/{version}/retire` retires a version. Its record, digests and
+provenance stay, and a load that used it can be repeated from its manifest. Plans, new loads,
+fetches and promotions of the version answer `409 version-retired`. The current version is
+then the newest one that is not retired. The source store keeps the files of a retired
+version while a graph was last loaded from them, a mirror holds them or a schedule checks
+them, and it keeps the files of the version that each mirror holds. Retiring cannot be
+undone, and removing the version still removes its record.
 
 #### Storage accounting
 

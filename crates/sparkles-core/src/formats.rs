@@ -1191,7 +1191,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("policy-state.json", 1),
     server("runs.json", 1),
     // the resource catalog (spec C30, format 2 adds versionIri and snapshot pins for C32)
-    server("resources.json", 3),
+    server("resources.json", 4),
     // who sees and changes the catalog (spec C30, phase 3B)
     server("source-grants.json", 1),
     // what upstream served last, and the check schedules (spec C30, phase 3B)

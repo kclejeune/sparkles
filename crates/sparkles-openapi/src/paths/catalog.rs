@@ -238,6 +238,20 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 409, 502, 503])
             .pipe(background);
 
+        POST "/$/resources/{id}/versions/{version}/mirror" => "mirrorResourceVersion", "Promote a version to a mirror"
+            .doc("Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the version that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.")
+            .see("source-mirrors")
+            .json_req("SourceMirrorInput")
+            .ok("The mirror.", "SourceMirror")
+            .errors(&[400, 403, 404, 408, 409, 502, 503])
+            .pipe(background);
+
+        POST "/$/resources/{id}/versions/{version}/retire" => "retireResourceVersion", "Retire a version"
+            .doc("Keeps the version with its provenance and refuses new loads, fetches and mirrors of it (`409 version-retired`). A load that used it can be repeated from its manifest. The source store keeps its files while a graph, a mirror or a schedule depends on them. Retiring it again changes nothing. Needs a read-write catalog grant for the resource.")
+            .see("source-mirrors")
+            .ok("The resource.", "Resource")
+            .errors(&[403, 404, 503]);
+
         GET "/$/resources/{id}/recipes" => "getVocabularyRecipes", "Export PURL or w3id redirection recipes"
             .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs a catalog grant for the resource.")
             .see("linked-data-publishing")

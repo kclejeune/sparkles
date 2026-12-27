@@ -6,7 +6,7 @@
 
 use super::export::{self, Graphs};
 use super::grants::View;
-use super::{Resource, find, load, recipe};
+use super::{Pin, Resource, find, load, mirror, recipe};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiResult, blocking};
 use crate::state::{AppState, Dataset};
@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::Serialize;
 use serde_json::json;
+use sparkles::access::GraphAccess;
 use sparkles::guard::WriteOptions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -54,6 +55,8 @@ struct Binding {
     version: String,
     sha256: String,
     logical_bytes: Option<u64>,
+    /// Whether only a promotion writes the graph.
+    mirror: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,18 +73,18 @@ pub struct Usage {
     complete: bool,
 }
 
-/// The current bindings of `id` in one dataset, for a caller that reads whole graphs.
+/// The current bindings of the `wanted` pins in one dataset, for a caller that reads whole
+/// graphs. The server reads them without a view.
 /// Returns whether the provenance is complete.
 fn bindings(
     st: &AppState,
-    p: &Principal,
+    access: Option<Arc<GraphAccess>>,
     name: &str,
     ds: &Dataset,
-    id: &str,
+    wanted: &dyn Fn(&Pin) -> bool,
     opts: &WriteOptions,
     out: &mut Vec<Binding>,
 ) -> ApiResult<bool> {
-    let access = p.view(name, Endpoint::Query);
     if access.as_ref().is_some_and(|v| v.hides_triples()) {
         return Ok(true);
     }
@@ -91,6 +94,7 @@ fn bindings(
         Ok(false) => return Ok(true),
         Err(_) => return Ok(false),
     }
+    let mirrored = mirror::settings(store).ok().flatten().map(|m| m.graph);
     let snapshot = store.snapshot();
     let mut through = store.head_commit().seq;
     let mut complete = !store.source_provenance_unknown_at(through)
@@ -112,7 +116,7 @@ fn bindings(
             };
             let mut matched = BTreeSet::new();
             for (graph, pins) in &manifest.graphs {
-                if !resolved.insert(graph.clone()) || !pins.iter().any(|pin| pin.resource == id) {
+                if !resolved.insert(graph.clone()) || !pins.iter().any(wanted) {
                     continue;
                 }
                 if current(Graphs::Named(graph))? {
@@ -127,7 +131,7 @@ fn bindings(
                 continue;
             };
             for f in &full.plan.files {
-                if f.source.resource == id && matched.contains(f.graph.as_str()) {
+                if wanted(&f.source) && matched.contains(f.graph.as_str()) {
                     out.push(Binding {
                         dataset: name.to_owned(),
                         graph: f.graph.clone(),
@@ -135,6 +139,7 @@ fn bindings(
                         version: f.source.version.clone(),
                         sha256: f.sha256.to_ascii_lowercase(),
                         logical_bytes: f.byte_size,
+                        mirror: mirrored.as_ref() == Some(&f.graph),
                     });
                 }
             }
@@ -147,6 +152,70 @@ fn bindings(
         };
         through = next;
     }
+}
+
+/// The digests that the store keeps for the server itself: those of the version that each
+/// mirror holds, and those of a retired version while a graph or a schedule depends on it.
+/// When the provenance of a dataset is not known, every retired version keeps its files.
+pub(super) fn retained(st: &AppState, opts: &WriteOptions) -> ApiResult<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let datasets = st.datasets();
+    for ds in datasets.values() {
+        opts.check()?;
+        let Ok(Some(mirrored)) = mirror::settings(&ds.store) else {
+            continue;
+        };
+        match mirror::current(st, &ds.store, &mirrored.graph, opts) {
+            Ok(Some((_, plan))) => {
+                out.extend(plan.files.iter().map(|f| f.sha256.to_ascii_lowercase()));
+            }
+            Ok(None) => {}
+            // the manifest is unreadable, unless the request ended
+            Err(_) => opts.check()?,
+        }
+    }
+
+    // without a readable catalog nothing is fetched, so nothing is evicted
+    let Ok(catalog) = st.resources.read_for_export() else {
+        return Ok(out);
+    };
+    let mut retired: BTreeMap<Pin, Vec<String>> = BTreeMap::new();
+    for r in &catalog.resources {
+        for v in r.versions.iter().filter(|v| v.retired.is_some()) {
+            let digests = v.input.distributions.iter();
+            let digests: Vec<_> = digests
+                .filter_map(|d| Some(d.sha256.as_ref()?.to_ascii_lowercase()))
+                .collect();
+            let checked = r
+                .current()
+                .is_some_and(|c| c.input.version == v.input.version)
+                && st.resources.monitor.scheduled(r);
+            if checked {
+                out.extend(digests);
+                continue;
+            }
+            let pin = Pin {
+                resource: r.id.clone(),
+                version: v.input.version.clone(),
+            };
+            retired.insert(pin, digests);
+        }
+    }
+    if retired.is_empty() {
+        return Ok(out);
+    }
+    let mut found = Vec::new();
+    let mut complete = st.unavailable_datasets().is_empty();
+    let wanted = |pin: &Pin| retired.contains_key(pin);
+    for (name, ds) in &datasets {
+        complete &= bindings(st, None, name, ds, &wanted, opts, &mut found)?;
+    }
+    if complete {
+        out.extend(found.into_iter().map(|b| b.sha256));
+    } else {
+        out.extend(retired.into_values().flatten());
+    }
+    Ok(out)
 }
 
 /// The usage of a resource that the caller sees, over the datasets that it may read.
@@ -168,7 +237,11 @@ pub fn usage(
             continue;
         }
         complete &= match st.get(&info.name) {
-            Some(ds) => bindings(st, p, &info.name, &ds, id, opts, &mut found)?,
+            Some(ds) => {
+                let access = p.view(&info.name, Endpoint::Query);
+                let wanted = |pin: &Pin| pin.resource == id;
+                bindings(st, access, &info.name, &ds, &wanted, opts, &mut found)?
+            }
             None => false,
         };
     }
@@ -191,7 +264,7 @@ pub fn usage(
         }
     }
     let sizes = load::measure(st, &wanted, opts)?;
-    let pins = load::pins(st);
+    let pins = load::pins(st, opts)?;
     let logical = |digest: &str| sizes.get(digest).map(|s| s.logical);
     let versions = resource
         .versions

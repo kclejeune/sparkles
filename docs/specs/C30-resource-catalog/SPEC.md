@@ -728,10 +728,30 @@ the proposal and never a pointer. A restart during promotion leaves either the o
 new snapshot, and running the job again is idempotent. A failed check or promotion leaves
 the previous snapshot available.
 
+* `mirror.json` format 1 names the resource and the graph, and the managed registry holds
+  its digest. A dataset mirrors one resource in one graph, which has to be empty before the
+  first promotion. The current version is the one of the newest source manifest that names
+  the graph, because the ledger commits after it.
+* The job kind `source-mirror` is reserved for the route and its worker. The commit of the
+  graph and the end of the run are two commits. The first is fenced by the run's lease, which
+  a promotion renews during a long transfer and checks before it publishes. A run that is
+  claimed again finds its own commit and ends without another one.
+* The newest request decides, so it cancels the unfinished runs of other versions. A run
+  stores its requester, whose grants on the source and the dataset count when it executes
+  and when it publishes. Only identities that the server can resolve without a credential
+  can request one.
+* A promotion is transactional and holds the parsed version in memory, because a bulk
+  rebuild carries no managed-write capability.
+
 Retiring a version hides it from new loads and keeps its record and provenance. The
 retained digest stays pinned until no mirror, binding or schedule depends on it. The API
 and the UI call this action retiring a version, because withdrawing a source already means
 removing its data from a dataset.
+
+A catalog with a retired version has format 4. A reload repeats an earlier load and stays
+allowed. The digests that mirrors and retired versions pin are computed from the bindings
+whenever the store is opened for a transfer, and nothing is stored. When the provenance of a
+dataset is not known, every retired version keeps its files.
 
 ### Accounting
 
@@ -872,7 +892,7 @@ and checks the separate review and merge receipt for the case definition.
 
 [Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
 and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
-are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps mirrors, monitoring, permissions and the management UI open. The [X18 compose path](../X18-fragment-composition/README.md)
+are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the management UI open. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
 Phase 2 verifies and resumes pinned HTTP and HTTPS distributions, including
 operator-authenticated ingestion. Graph provenance survives pruning, backup,
@@ -893,13 +913,11 @@ gives each partial file one owner, since a data directory belongs to one process
 Phase 2 manifest and catalog formats are unchanged. Chunks of 64 KiB on average share
 29% to 77% of the bytes of the [measured releases](#chunk-sharing-between-releases). The
 parallel ranges are not timed against one stream.
-Automated updates, immutable mirrors and fragment composition follow items 339,
-81 and 455. Storage accounting, cross-dataset
-term usage and the full deprecation lifecycle remain under item 458 and its dependencies.
+Fragment composition follows item 455. Cross-dataset term usage and the full deprecation lifecycle remain under item 458 and its dependencies.
 
 The server keeps the catalog in `resources.json`, which `sparkles::formats`
 registers as a server settings file. Basic records use format 1, version IRI or
-snapshot fields use format 2, and IRI policies use format 3. The code is `crates/sparkles-runtime/src/resources`.
+snapshot fields use format 2, IRI policies use format 3, and retired versions use format 4. The code is `crates/sparkles-runtime/src/resources`.
 The model, the licences, the propagation of obligations, the NOTICE, the DCAT
 description, the vocabulary header read and the prefix install follow the plan above.
 The header read runs through `CallerContext::read_options`, so it meets the server's
@@ -925,6 +943,13 @@ clients as the capability probe.
 `GET /$/resources/{id}/usage` and `GET /$/sources/storage` report the
 [accounting](#accounting). The first walks the source manifests of the datasets that the
 caller may read, and the second reads every object manifest under the store's shared lock.
+
+`resources::monitor` holds the [checks](#checks-and-fetches) and their schedules, and
+`resources::mirror` the [promotions](#mirrors-and-retirement). A one-second tick starts due
+checks and continues promotions that an earlier server left. Loads, checks, fetches and
+promotions share one task type, whose progress and cancellation Phase 3C displays. Item
+[1816](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers promotions beyond the memory of a
+transaction and the release of a mirror graph.
 
 The catalog is per server, as the non-goals require. A vocabulary resource names the
 dataset graphs that hold the vocabulary, and each dataset keeps its own term dictionary.

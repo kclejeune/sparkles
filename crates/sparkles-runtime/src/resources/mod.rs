@@ -21,6 +21,7 @@ pub mod license;
 pub mod load;
 pub mod manager;
 pub mod mint;
+pub mod mirror;
 pub mod monitor;
 pub mod rdf;
 pub mod recipe;
@@ -186,6 +187,9 @@ pub struct Version {
     #[serde(flatten)]
     pub input: VersionInput,
     pub added: Stamp,
+    /// Since when new loads cannot use the version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<Stamp>,
 }
 
 /// The descriptive members of a resource that its writer gives.
@@ -242,9 +246,14 @@ impl Resource {
         self.versions.iter().find(|x| x.input.version == v)
     }
 
-    /// The version added last.
+    /// The version added last among those that are not retired, or the last one when all
+    /// are.
     pub fn current(&self) -> Option<&Version> {
-        self.versions.last()
+        self.versions
+            .iter()
+            .rev()
+            .find(|v| v.retired.is_none())
+            .or(self.versions.last())
     }
 
     /// The licence of a version: its own, else the resource's.
@@ -798,6 +807,17 @@ fn raw_has_format_2_members(v: &serde_json::Value) -> bool {
         })
 }
 
+/// Whether a raw catalog holds a retired version, which format 4 introduced.
+fn raw_has_retired(v: &serde_json::Value) -> bool {
+    v["resources"].as_array().is_some_and(|resources| {
+        resources.iter().any(|r| {
+            r["versions"]
+                .as_array()
+                .is_some_and(|versions| versions.iter().any(|v| v.get("retired").is_some()))
+        })
+    })
+}
+
 /// Whether any record in `c` uses fields introduced in `resources.json` format 2
 /// (`versionIri` or `snapshot` on a version).
 fn uses_format_2(c: &CatalogFile) -> bool {
@@ -841,6 +861,7 @@ pub struct Resources {
     export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
     pub grants: grants::Store,
     pub monitor: monitor::Store,
+    pub mirrors: mirror::Running,
 }
 
 impl Resources {
@@ -866,6 +887,7 @@ impl Resources {
             export_cache: Mutex::new(None),
             grants: grants::Store::open(dir),
             monitor: monitor::Store::open(dir),
+            mirrors: Default::default(),
         }
     }
 
@@ -902,6 +924,12 @@ impl Resources {
             .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
         let found = sparkles::formats::check_settings(FILE, &raw)
             .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
+        if found < 4 && raw_has_retired(&raw) {
+            return Err(Error::Unreadable(format!(
+                "{}: a retired version requires format 4",
+                path.display()
+            )));
+        }
         if found < 3
             && raw["resources"].as_array().is_some_and(|resources| {
                 resources
@@ -978,7 +1006,10 @@ impl Resources {
         let out = f(&mut c)?;
         c.resources.sort_by(|a, b| a.id.cmp(&b.id));
         check(&c)?;
-        let format = if c.resources.iter().any(|r| r.input.iri_policy.is_some()) {
+        let retired = |r: &Resource| r.versions.iter().any(|v| v.retired.is_some());
+        let format = if c.resources.iter().any(retired) {
+            4
+        } else if c.resources.iter().any(|r| r.input.iri_policy.is_some()) {
             3
         } else if uses_format_2(&c) {
             2
@@ -1157,6 +1188,26 @@ impl Acting<'_> {
         })
     }
 
+    /// Keep a version and its provenance, and refuse new loads of it. Retiring it again
+    /// changes nothing.
+    pub fn retire(&self, id: &str, version: &str, by: &str) -> Result<Resource> {
+        self.view.changes(id)?;
+        self.update(|c| {
+            let r = find_mut(c, id)?;
+            let v = r
+                .versions
+                .iter_mut()
+                .find(|v| v.input.version == version)
+                .ok_or_else(|| no_such_version(id, version))?;
+            if v.retired.is_none() {
+                let now = Stamp::now(by);
+                v.retired = Some(now.clone());
+                r.modified = now;
+            }
+            Ok(r.clone())
+        })
+    }
+
     /// Remove a version that nothing references.
     pub fn delete_version(&self, id: &str, version: &str, by: &str) -> Result<()> {
         self.view.changes(id)?;
@@ -1273,6 +1324,7 @@ fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, by: &str) -> 
     r.versions.push(Version {
         input: v,
         added: Stamp::now(by),
+        retired: None,
     });
     r.modified = Stamp::now(by);
     Ok(())

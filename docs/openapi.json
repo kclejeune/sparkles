@@ -31988,7 +31988,9 @@
                     "load",
                     "check",
                     "fetch",
-                    "schedule"
+                    "schedule",
+                    "mirror",
+                    "retire"
                   ],
                   "type": "string"
                 },
@@ -32468,6 +32470,10 @@
                     }
                   ]
                 },
+                "mirror": {
+                  "description": "Whether only a promotion writes the graph.",
+                  "type": "boolean"
+                },
                 "sha256": {
                   "pattern": "^[0-9a-f]{64}$",
                   "type": "string"
@@ -32482,7 +32488,8 @@
                 "commit",
                 "version",
                 "sha256",
-                "logicalBytes"
+                "logicalBytes",
+                "mirror"
               ],
               "type": "object"
             },
@@ -32704,6 +32711,24 @@
           },
           "notes": {
             "type": "string"
+          },
+          "retired": {
+            "additionalProperties": false,
+            "description": "Since when new loads cannot use the version.",
+            "properties": {
+              "at": {
+                "description": "An RFC 3339 time.",
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "at"
+            ],
+            "type": "object"
           },
           "snapshot": {
             "description": "Optional point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`) pinning reads of this version.",
@@ -35832,6 +35857,65 @@
         ],
         "type": "object"
       },
+      "SourceMirror": {
+        "additionalProperties": false,
+        "description": "A mirror after a promotion.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-mirrors"
+        },
+        "properties": {
+          "changed": {
+            "description": "Whether this request wrote it.",
+            "type": "boolean"
+          },
+          "commit": {
+            "description": "The commit that holds the version.",
+            "type": "integer"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "graph": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "version",
+          "dataset",
+          "graph",
+          "commit",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "SourceMirrorInput": {
+        "additionalProperties": false,
+        "description": "Where a mirror goes.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-mirrors"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "graph": {
+            "description": "The absolute IRI of the graph.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "graph"
+        ],
+        "type": "object"
+      },
       "SourceProposal": {
         "additionalProperties": false,
         "description": "A version that upstream serves and the catalog does not have.",
@@ -36518,7 +36602,8 @@
             "enum": [
               "source-load",
               "source-check",
-              "source-fetch"
+              "source-fetch",
+              "source-mirror"
             ],
             "type": "string"
           },
@@ -73564,6 +73649,115 @@
         "x-sparkles-permission": "write"
       }
     },
+    "/$/resources/{id}/versions/{version}/mirror": {
+      "post": {
+        "description": "Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the version that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-mirrors"
+        },
+        "operationId": "mirrorResourceVersion",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/version"
+          },
+          {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceMirrorInput"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceMirror"
+                }
+              }
+            },
+            "description": "The mirror."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/$/tasks/{id}`."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Promote a version to a mirror",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/$/resources/{id}/versions/{version}/recipe": {
       "get": {
         "description": "Builds a recipe from the version's graph sources. Needs a catalog grant for the resource and its sources (`409 hidden-dependency` otherwise).",
@@ -73631,6 +73825,74 @@
           }
         ],
         "summary": "Get a dataset version's recipe",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
+    "/$/resources/{id}/versions/{version}/retire": {
+      "post": {
+        "description": "Keeps the version with its provenance and refuses new loads, fetches and mirrors of it (`409 version-retired`). A load that used it can be repeated from its manifest. The source store keeps its files while a graph, a mirror or a schedule depends on them. Retiring it again changes nothing. Needs a read-write catalog grant for the resource.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-mirrors"
+        },
+        "operationId": "retireResourceVersion",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/version"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            },
+            "description": "The resource."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Retire a version",
         "tags": [
           "Catalog"
         ],

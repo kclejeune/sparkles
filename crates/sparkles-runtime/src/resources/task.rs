@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 pub const LOAD: &str = "source-load";
 pub const CHECK: &str = "source-check";
 pub const FETCH: &str = "source-fetch";
-const KINDS: [&str; 3] = [LOAD, CHECK, FETCH];
+pub const MIRROR: &str = "source-mirror";
+const KINDS: [&str; 4] = [LOAD, CHECK, FETCH, MIRROR];
 /// The shortest time between two reports of received bytes.
 const EVERY: Duration = Duration::from_millis(200);
 
@@ -265,13 +266,14 @@ pub fn start<T: Serialize>(
 }
 
 /// Answer an operation on the resource `id`: its result, or the task that runs it with
-/// `async=true`. `admit` refuses what `p` may not start, before any request upstream.
+/// `async=true`. The dataset is empty for an operation without a target. `admit` refuses
+/// what `p` may not start, before any request upstream.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn respond<T: Serialize + Send + 'static>(
     st: Arc<AppState>,
     p: Principal,
     kind: &'static str,
-    id: String,
+    (id, dataset): (String, String),
     uri: &Uri,
     headers: &HeaderMap,
     admit: impl FnOnce(&Arc<AppState>, &Principal) -> ApiResult<()> + Send + 'static,
@@ -296,7 +298,7 @@ pub(super) async fn respond<T: Serialize + Send + 'static>(
     blocking(move || {
         admit(&st, &p)?;
         let (state, principal) = (st.clone(), p.clone());
-        let task = start(&st, &p, kind, "", [id], move |progress| {
+        let task = start(&st, &p, kind, &dataset, [id], move |progress| {
             work(&state, &principal, &progress.options(deadline), progress)
         })?;
         Ok((StatusCode::ACCEPTED, Json(task)).into_response())

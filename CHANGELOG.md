@@ -24,6 +24,11 @@
   `/$/resources/{id}/schedule` repeats checks under the grants of the schedule's creator and
   can add what they find. `POST /$/resources/{id}/versions/{version}/fetch` fills the source
   store without a load. `serve --source-check-bytes` limits the daily transfers of a source.
+- `POST /$/resources/{id}/versions/{version}/mirror` promotes a version to a mirror graph,
+  which only promotions write. A promotion is a durable job of the dataset with one commit,
+  and the next server continues it after a stop. `POST .../retire` keeps a version's
+  provenance, refuses new loads of it and pins its files while a graph, a mirror or a
+  schedule depends on them.
 - A harvest preview of a DCAT document reports `dcat:version`.
 - `storage` is a reserved name for new datasets.
 - **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the
@@ -32,7 +37,13 @@
 - **Format.** `source-state.json` has format 1 and holds check schedules and upstream state.
   A server that cannot read the file runs no checks and leaves it unchanged. An earlier
   release ignores it.
-- **Rust API.** `sparkles::catalog::RESERVED_NAMES` and `check_new_name` are new.
+- **Format.** `mirror.json` has format 1 and is a managed settings file of a dataset. A
+  release that does not know it refuses writes to a dataset with a mirror.
+- **Format.** `resources.json` has format 4 once a version is retired. An earlier release
+  answers `503 catalog-unreadable` for it. Other catalogs keep their formats.
+- **Rust API.** `sparkles::catalog::RESERVED_NAMES` and `check_new_name`,
+  `sparkles::managed::OwnerKind::Mirror`, `sparkles::mirror` and
+  `sparkles::jobs::KIND_SOURCE_MIRROR` are new.
 
 ### Shared source store
 

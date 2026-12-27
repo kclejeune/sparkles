@@ -188,6 +188,7 @@ impl Managed {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 supervise(st, "source-checks", move |st| {
                     crate::resources::monitor::tick(st, &runtime);
+                    crate::resources::mirror::tick(st, &runtime);
                 })?;
             }
         }

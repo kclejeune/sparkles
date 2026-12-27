@@ -1469,6 +1469,8 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getResourceSchedule", Process),
         server_only!("replaceResourceSchedule", Process),
         server_only!("fetchResourceVersion", Process),
+        server_only!("mirrorResourceVersion", Process),
+        server_only!("retireResourceVersion", Process),
         server_only!("getSourceStorage", Process),
         server_only!("replaceSourceGrants", Process),
         // C32: linked-data publishing serves HTTP content negotiation, 303 redirects,

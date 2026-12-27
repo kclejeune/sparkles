@@ -358,6 +358,12 @@ impl Store {
         }
     }
 
+    /// Whether scheduled checks read the current version of `r`. An unreadable state may
+    /// hold a schedule.
+    pub(super) fn scheduled(&self, r: &Resource) -> bool {
+        self.read(r).map_or(true, |s| s.interval().is_some())
+    }
+
     fn read(&self, r: &Resource) -> Result<Source> {
         match &*self.state.lock() {
             Ok(file) => Ok(file
@@ -693,7 +699,7 @@ pub(super) async fn check_now(
         st,
         p,
         task::CHECK,
-        id.clone(),
+        (id.clone(), String::new()),
         &uri,
         &headers,
         move |st, p| {
@@ -722,7 +728,7 @@ pub(super) async fn fetch(
         st,
         p,
         task::FETCH,
-        pin.resource.clone(),
+        (pin.resource.clone(), String::new()),
         &uri,
         &headers,
         move |st, p| {
