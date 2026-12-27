@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 const MAGIC: &[u8; 8] = b"SPKSETS\0";
 /// Older readers can silently omit the sidecar when copying a generation.
@@ -18,8 +19,10 @@ pub(crate) const READER: u32 = 17;
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const BUFFER: usize = 64 << 10;
 const HEADER: usize = 40;
-/// Bytes hashed between two looks at whether to stop.
+/// Bytes hashed, or bytes of records scanned, between two looks at whether to stop.
 const CHECK_CHUNK: usize = 256 << 10;
+/// How long a check waits for one that runs already between two looks at whether to stop.
+const CHECK_WAIT: Duration = Duration::from_millis(10);
 
 fn bad() -> Error {
     Error::Corrupt("stats.bin: invalid characteristic sets or checksum".into())
@@ -53,12 +56,20 @@ impl Mapping {
     }
 
     /// Whether the file is valid, which the first call finds out. `None` when `stop` ended
-    /// that call early, which leaves the check to the next one.
+    /// that call early, which leaves the check to the next one. A call that waits for the
+    /// check of another one stops too.
     fn check(&self, stop: &dyn Fn() -> bool) -> Option<bool> {
         if let Some(&valid) = self.valid.get() {
             return Some(valid);
         }
-        let _checking = self.checking.lock();
+        let _checking = loop {
+            if let Some(checking) = self.checking.try_lock_for(CHECK_WAIT) {
+                break checking;
+            }
+            if stop() {
+                return None;
+            }
+        };
         if let Some(&valid) = self.valid.get() {
             return Some(valid);
         }
@@ -80,32 +91,47 @@ impl Mapping {
         if stop() {
             return None;
         }
-        Some(crate::format6::key_hex(&sha.finalize()) == self.digest && self.well_formed())
+        if crate::format6::key_hex(&sha.finalize()) != self.digest {
+            return Some(false);
+        }
+        self.well_formed(stop)
     }
 
-    fn well_formed(&self) -> bool {
+    fn well_formed(&self, stop: &dyn Fn() -> bool) -> Option<bool> {
+        // a record's head and each of its pairs take 16 bytes
+        let mut units = 0usize;
+        let mut stopped = || {
+            units += 1;
+            units.is_multiple_of(CHECK_CHUNK / 16) && stop()
+        };
         for family in 0..2 {
             let mut bytes = self.bytes(family);
             for _ in 0..self.counts[family] {
                 let Some(row) = take(&mut bytes) else {
-                    return false;
+                    return Some(false);
                 };
+                if stopped() {
+                    return None;
+                }
+                if row.subjects == 0 {
+                    return Some(false);
+                }
                 let mut prev = None;
-                if row.subjects == 0
-                    || row.pairs().any(|(p, t)| {
-                        let invalid = prev.is_some_and(|v| v >= p) || t < row.subjects;
-                        prev = Some(p);
-                        invalid
-                    })
-                {
-                    return false;
+                for (p, t) in row.pairs() {
+                    if stopped() {
+                        return None;
+                    }
+                    if prev.is_some_and(|v| v >= p) || t < row.subjects {
+                        return Some(false);
+                    }
+                    prev = Some(p);
                 }
             }
             if !bytes.is_empty() {
-                return false;
+                return Some(false);
             }
         }
-        true
+        Some(true)
     }
 }
 
@@ -722,6 +748,51 @@ mod tests {
         assert_eq!(stats.sets_check().unwrap()(&|| false), Some(false));
         assert_eq!(stats.charsets.rows().count(), 0);
         assert!(stats.verify_sets().is_err());
+    }
+
+    #[test]
+    fn a_check_stops_while_it_scans_the_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        fixture(MAX_CHARSETS).write_files(tmp.path()).unwrap();
+        let stats = read(tmp.path()).unwrap();
+        let file = &stats.charsets.mapped.as_ref().unwrap().file;
+        let hashing = file.map.len().div_ceil(CHECK_CHUNK) + 1;
+        let scanning = (file.map.len() - HEADER) / CHECK_CHUNK;
+        assert!(scanning > 2);
+        let looks = std::cell::Cell::new(0);
+        for last in [hashing + 1, hashing + scanning] {
+            looks.set(0);
+            let stop = || {
+                looks.set(looks.get() + 1);
+                looks.get() == last
+            };
+            assert_eq!(stats.sets_check().unwrap()(&stop), None);
+            assert_eq!(looks.get(), last);
+            assert!(file.valid.get().is_none());
+        }
+        looks.set(0);
+        let count = || {
+            looks.set(looks.get() + 1);
+            false
+        };
+        assert_eq!(stats.sets_check().unwrap()(&count), Some(true));
+        assert_eq!(looks.get(), hashing + scanning);
+    }
+
+    #[test]
+    fn a_check_stops_while_it_waits_for_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        fixture(3).write_files(tmp.path()).unwrap();
+        let stats = read(tmp.path()).unwrap();
+        let file = &stats.charsets.mapped.as_ref().unwrap().file;
+        let check = stats.sets_check().unwrap();
+        let running = file.checking.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(check(&|| true)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(None));
+        drop(running);
+        assert!(file.valid.get().is_none());
+        assert!(stats.verify_sets().is_ok());
     }
 
     #[test]
