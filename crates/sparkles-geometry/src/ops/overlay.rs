@@ -1377,10 +1377,16 @@ impl Parts {
         out
     }
 
+    fn has_computed_areas(&self) -> bool {
+        self.areas_computed && !self.areas.0.is_empty()
+    }
+
     fn union(mut self, o: Parts) -> Parts {
+        // a side whose areas came out empty computed none of the ones that are left
+        let sides = self.has_computed_areas() || o.has_computed_areas();
         let (areas, computed) = union_all(self.areas.0.into_iter().chain(o.areas.0).collect());
         self.areas = areas;
-        self.areas_computed |= o.areas_computed | computed;
+        self.areas_computed = sides || computed;
         // shared stretches once
         let more = subtract_lines(&o.lines, &self.lines);
         self.lines.extend(more);
@@ -1910,9 +1916,11 @@ mod tests {
     }
 
     fn oracle_parts_union(mut a: Parts, b: Parts) -> Parts {
+        let sides = (!a.areas.0.is_empty() && a.areas_computed)
+            || (!b.areas.0.is_empty() && b.areas_computed);
         let (areas, computed) = union_all(a.areas.0.into_iter().chain(b.areas.0).collect());
         a.areas = areas;
-        a.areas_computed |= b.areas_computed | computed;
+        a.areas_computed = sides || computed;
         let more = subtract_lines_brute(&b.lines, &a.lines);
         a.lines.extend(more);
         a.points.extend(b.points);
@@ -2917,6 +2925,30 @@ mod tests {
             let got = union_many(&[a, b]).unwrap().unwrap();
             assert_geom_bits_eq(&got.g, &want, "union_many with a point");
         }
+    }
+
+    /// Two squares too small for the grid of their union leave no area, so the other side
+    /// is still untouched.
+    #[test]
+    fn a_union_that_leaves_no_area_does_not_count_as_computed() {
+        let area = geom_from(Geometry::Polygon(rect_poly(1e200, 0.0, 2e200, 1.0)));
+        let square = |x: f64| rect_poly(x, 0.0, x + 1e-12, 1e-12);
+        let tiny = geom_from(Geometry::MultiPolygon(MultiPolygon(vec![
+            square(-1.0),
+            square(1.0),
+        ])));
+        let parts = Parts::of(&tiny.g);
+        assert!(parts.areas_computed && parts.areas.0.is_empty());
+        for (a, b) in [(&area, &tiny), (&tiny, &area)] {
+            assert_overlay_parity(a, b, "collapsed side");
+            for op in [Union, SymDifference] {
+                let got = overlay(a, b, op).unwrap();
+                assert_geom_bits_eq(&got.g, &area.g, op.name());
+            }
+        }
+        let got = overlay(&area, &tiny, Difference).unwrap();
+        assert_geom_bits_eq(&got.g, &area.g, "difference");
+        assert!(overlay(&tiny, &area, Difference).unwrap().empty);
     }
 
     #[test]
