@@ -3077,6 +3077,36 @@ async fn existing_server_and_adapter_reflect_late_assist_hooks() {
 }
 
 #[tokio::test]
+async fn protocol_limits_stdio_request_errors_preserve_ids_and_recover() {
+    let mut c = Client::start(fixture_server());
+    c.send(json!({"jsonrpc":"2.0", "id":"bad", "method":42}))
+        .await;
+    let invalid = c.recv().await;
+    assert_eq!(invalid["id"], "bad");
+    assert_eq!(invalid["error"]["code"], -32600, "{invalid}");
+
+    let unknown = c.request(1, "example/unknown", json!({"_meta":m()})).await;
+    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+    let params = c
+        .request(
+            2,
+            "tools/call",
+            json!({
+                "_meta":m(), "name":"list_datasets", "arguments":[]
+            }),
+        )
+        .await;
+    assert_eq!(params["error"]["code"], -32602, "{params}");
+    for reply in [invalid, unknown, params] {
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert!(reply["error"]["message"].is_string());
+        assert!(reply.get("result").is_none());
+    }
+    let reply = c.request(3, "server/discover", json!({"_meta":m()})).await;
+    assert!(reply["result"]["supportedVersions"].is_array(), "{reply}");
+}
+
+#[tokio::test]
 async fn stdio_rejects_oversize_input_before_a_newline() {
     let (mut client, input) = tokio::io::duplex(8192);
     let server = tokio::spawn(adapter::serve(

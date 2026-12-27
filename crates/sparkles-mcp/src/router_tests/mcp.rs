@@ -316,6 +316,47 @@ async fn a22_modern_call_returns_json() {
     assert!(r.header("mcp-session-id").is_empty());
 }
 
+#[tokio::test]
+async fn protocol_limits_http_json_depth_and_size() {
+    let s = open(&[], true);
+    let headers = [
+        ACCEPT,
+        JSON_CT,
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "server/discover"),
+    ];
+    let mut request = json!({
+        "jsonrpc":"2.0", "id":7, "method":"server/discover", "params":{"_meta":m()}
+    });
+    // The HTTP ceiling includes the envelope but excludes transport headers.
+    request["params"]["_meta"]["example.org/padding"] = json!("");
+    let room = (4 << 20) - request.to_string().len();
+    request["params"]["_meta"]["example.org/padding"] = J::String("x".repeat(room));
+    let mut body = request.to_string();
+    let reply = http(&s.app, "POST", &headers, &body).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rpc = reply.rpc();
+    assert_eq!(rpc["id"], 7);
+    assert!(rpc["result"]["supportedVersions"].is_array(), "{rpc}");
+    body.push(' ');
+    let reply = http(&s.app, "POST", &headers, &body).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // serde_json stops at its recursion limit before the handler can use the id.
+    request["params"]["_meta"]["example.org/padding"] =
+        (0..128).fold(J::Null, |value, _| J::Array(vec![value]));
+    let nested = request.to_string();
+    for invalid in ["{", &nested] {
+        let reply = http(&s.app, "POST", &headers, invalid).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        let rpc = reply.rpc();
+        assert_eq!(rpc["jsonrpc"], "2.0");
+        assert_eq!(rpc.get("id"), Some(&J::Null));
+        assert_eq!(rpc["error"]["code"], -32700);
+        assert!(rpc.get("result").is_none());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a23_transport_validation() {
     let s = open(&[], false);
