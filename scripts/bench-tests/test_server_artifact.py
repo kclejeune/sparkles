@@ -739,6 +739,19 @@ class ReleasePreflight(unittest.TestCase):
                          "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
             self.assertIn(required, release)
 
+    def test_images_are_uploaded_and_checked_on_every_supported_base(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        docker, nix = workflow.split("\n  images:\n", 1)[1].split("\n  nix-image:\n", 1)
+        # .artifacts is a hidden directory, and the publisher needs these archives
+        self.assertRegex(docker, r"path: \.artifacts/image-\*\.tar\n(?: +#.*\n)* +include-hidden-files: true\n")
+        self.assertIn("ARG DEBIAN_RELEASE=trixie\n", (ROOT / "Dockerfile").read_text())
+        self.assertIn("--build-arg DEBIAN_RELEASE=bookworm", docker)
+        # the publisher downloads `server-images-*`, which never holds a Nix image
+        self.assertIn("name: nix-images-", nix)
+        self.assertNotIn("name: server-", nix)
+        for package in ("sparkles", "sparkles-cli", "image", "image-ocr"):
+            self.assertRegex(nix, rf"for package in [\w -]*\b{package}\b")
+
     def test_cargo_target_caches_are_kept_apart_by_debian_release(self):
         stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text())
         caching = [stage for stage in stages if "id=sparkles-target-" in stage]
@@ -1086,7 +1099,7 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "180", "10", "330", "20", "30", "150"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "180", "10", "330", "20", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
