@@ -2,8 +2,10 @@
 //! Dropping it cancels a stalled send or body read without a detached HTTP worker.
 use super::{Failure, OutboundPolicy, RequestBudget, request_failure, timed_out, too_large};
 use crate::{Error, Result};
+use reqwest::{StatusCode, Url};
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(crate) struct Response {
@@ -47,7 +49,7 @@ impl Transfer {
             .ok_or_else(|| Error::Service(timed_out(self.allowance)))
     }
 
-    fn wait<T>(&self, future: impl Future<Output = reqwest::Result<T>>, url: &str) -> Result<T> {
+    fn wait<T>(&self, future: impl Future<Output = reqwest::Result<T>>, url: &Url) -> Result<T> {
         self.runtime
             .as_ref()
             .expect("active transfer")
@@ -64,7 +66,7 @@ impl Transfer {
                             Error::Service(if e.is_timeout() {
                                 timed_out(self.allowance)
                             } else {
-                                request_failure(url, &e)
+                                request_failure(&super::place(url), &e.without_url())
                             })
                         });
                     }
@@ -104,7 +106,7 @@ impl Read for Body {
             let url = self.response.url().clone();
             let Some(chunk) = self
                 .transfer
-                .wait(self.response.chunk(), url.as_str())
+                .wait(self.response.chunk(), &url)
                 .map_err(io::Error::other)?
             else {
                 return Ok(0);
@@ -122,6 +124,49 @@ impl Read for Body {
             self.offset = 0;
         }
     }
+}
+
+// RFC 9110 recommends support for URIs of at least 8000 octets. For a
+// longer 301/302 keep the original POST. A 303 requires retrieval by GET.
+const MAX_GET_URL: usize = 8000;
+
+fn redirect_request(
+    client: &reqwest::Client,
+    mut next: Url,
+    status: StatusCode,
+    was_get: bool,
+    query: &str,
+) -> Result<(reqwest::RequestBuilder, bool)> {
+    // A Location may carry endpoint parameters, or echo the previous GET.
+    // Send exactly one query, always the one supplied by the caller.
+    next.set_fragment(None);
+    if next.query_pairs().any(|(k, _)| k == "query") {
+        let params: Vec<_> = next
+            .query_pairs()
+            .filter(|(k, _)| k != "query")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        next.set_query(None);
+        if !params.is_empty() {
+            next.query_pairs_mut().extend_pairs(params);
+        }
+    }
+    let require_get = was_get || status == StatusCode::SEE_OTHER;
+    if require_get || matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND) {
+        if query.len() <= MAX_GET_URL {
+            let mut get = next.clone();
+            get.query_pairs_mut().append_pair("query", query);
+            if get.as_str().len() <= MAX_GET_URL {
+                return Ok((client.get(get), true));
+            }
+        }
+        if require_get {
+            return Err(Error::Service(
+                "redirected SERVICE query exceeds the GET URL limit".into(),
+            ));
+        }
+    }
+    Ok((client.post(next).form(&[("query", query)]), false))
 }
 
 pub(crate) fn open(
@@ -173,36 +218,78 @@ pub(crate) fn open(
             .build()?,
     );
     let failed = Arc::default();
+    // Automatic redirects turn a form POST into a GET without its query.
+    // Keep one pinned client, deadline and budget across the entire chain.
+    let redirected = Arc::default();
     let client = policy
-        .async_client(false, url, start + allowance, &failed, &Default::default())
+        .async_client_with_redirects(
+            url,
+            start + allowance,
+            &failed,
+            Arc::clone(&redirected),
+            reqwest::redirect::Policy::none(),
+        )
         .map_err(|e| Error::Service(e.to_string()))?;
     let host = target.host_str().unwrap_or_default().to_owned();
-    let mut request = client
-        .post(target)
-        .header(
-            "Accept",
-            "application/sparql-results+json, application/sparql-results+xml;q=0.8",
-        )
-        .form(&[("query", query)]);
+    let mut request = client.post(target.clone()).form(&[("query", query)]);
+    let mut headers = Vec::new();
     if let Some(hook) = super::HOOK.get() {
-        let mut headers = Vec::new();
         hook(&mut |k, v| headers.push((k.to_string(), v.to_string())));
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
     }
     #[cfg(any(test, feature = "failpoints"))]
     super::probe::pause_before_send(url);
-    let request = request.timeout(transfer.check()?);
     transfer.observation = Some((cache.clone(), host));
-    let response = transfer
-        .wait(async move { request.send().await }, url)
-        .map_err(|e| match e {
-            Error::Service(message) => {
-                failure(failed.lock().take().unwrap_or(Failure::Failed(message)))
-            }
-            local => local,
-        })?;
+    let mut hops = 0;
+    let mut get = false;
+    let response = loop {
+        request = request.header(
+            "Accept",
+            "application/sparql-results+json, application/sparql-results+xml;q=0.8",
+        );
+        for (key, value) in &headers {
+            request = request.header(key, value);
+        }
+        request = request.timeout(transfer.check()?);
+        let response = transfer
+            .wait(async move { request.send().await }, &target)
+            .map_err(|e| match e {
+                Error::Service(message) => {
+                    failure(failed.lock().take().unwrap_or(Failure::Failed(message)))
+                }
+                local => local,
+            })?;
+        let status = response.status();
+        if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+            break response;
+        };
+        if hops >= policy.max_redirects {
+            return Err(failure(Failure::Failed(format!(
+                "more than {hops} redirects"
+            ))));
+        }
+        let next = location
+            .to_str()
+            .ok()
+            .and_then(|s| response.url().join(s).ok())
+            .ok_or_else(|| Error::Service("invalid SERVICE redirect URL".into()))?;
+        policy.check_redirect(&target, &next).map_err(failure)?;
+        // Do not propagate hook credentials to a different origin or accept
+        // new HTTP credentials from Location.
+        if !next.username().is_empty() || next.password().is_some() {
+            return Err(failure(Failure::Refused(
+                "credentials in SERVICE redirect".into(),
+            )));
+        }
+        if target.origin() != next.origin() {
+            headers.clear();
+        }
+        redirected.store(true, Ordering::SeqCst);
+        hops += 1;
+        (request, get) = redirect_request(&client, next, status, get, query)?;
+    };
     let limit = policy.max_response_bytes;
     if let Some(n) = response.content_length() {
         if n > limit {
@@ -234,3 +321,6 @@ pub(crate) fn open(
         },
     })
 }
+
+#[cfg(test)]
+mod tests;

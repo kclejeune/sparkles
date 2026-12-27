@@ -1394,6 +1394,23 @@ impl OutboundPolicy {
         }
         b.build().map_err(io::Error::other)
     }
+
+    // Both automatic redirects and SERVICE's explicit requests must validate
+    // the destination before connecting. Pinned checks the DNS answers.
+    fn check_redirect(&self, first: &Url, next: &Url) -> Result<(), Failure> {
+        if self.tls.is_custom() && first.origin() != next.origin() {
+            return Err(Failure::Refused(format!(
+                "redirect to {}: another server, while the TLS options are set for {}",
+                place(next),
+                first.origin().ascii_serialization()
+            )));
+        }
+        self.check_parsed(next).map_err(|f| match f {
+            Failure::Refused(m) => Failure::Refused(format!("redirect to {}: {m}", place(next))),
+            other => other,
+        })
+    }
+
     fn redirect_policy(
         &self,
         failed: &Arc<Mutex<Option<Failure>>>,
@@ -1403,7 +1420,6 @@ impl OutboundPolicy {
     ) -> reqwest::redirect::Policy {
         let hops = hops.clone();
         let (p, slot, max) = (self.clone(), failed.clone(), self.max_redirects);
-        let custom = self.tls.is_custom();
         reqwest::redirect::Policy::custom(move |a| {
             // Receiving any redirect proves an earlier hop already reached a server,
             // so later DNS/connect aborts must never be classified as before-send.
@@ -1418,32 +1434,14 @@ impl OutboundPolicy {
             if authenticated {
                 return a.error("credentialed downloads do not follow redirects");
             }
-            // the TLS options were given for the first server only
-            if custom
-                && a.previous()
-                    .first()
-                    .is_some_and(|first| first.origin() != a.url().origin())
-            {
-                let m = format!(
-                    "redirect to {}: another server, while the TLS options are set for {}",
-                    a.url(),
-                    a.previous()[0].origin().ascii_serialization()
-                );
-                *slot.lock() = Some(Failure::Refused(m.clone()));
-                return a.error(m);
-            }
-            match p.check_parsed(a.url()) {
+            match p.check_redirect(&a.previous()[0], a.url()) {
                 Ok(()) => {
                     hops.lock().push(place(a.url()));
                     a.follow()
                 }
                 Err(f) => {
-                    let m = format!("redirect to {}: {f}", a.url());
-                    let failure = match f {
-                        Failure::Refused(_) => Failure::Refused(m.clone()),
-                        other => other,
-                    };
-                    *slot.lock() = Some(failure);
+                    let m = f.to_string();
+                    *slot.lock() = Some(f);
                     a.error(m)
                 }
             }
@@ -1459,9 +1457,21 @@ impl OutboundPolicy {
         hops: &Hops,
     ) -> crate::Result<reqwest::Client> {
         let redirected = Arc::new(AtomicBool::new(false));
+        let redirect = self.redirect_policy(failed, redirected.clone(), authenticated, hops);
+        self.async_client_with_redirects(url, deadline, failed, redirected, redirect)
+    }
+
+    fn async_client_with_redirects(
+        &self,
+        url: &str,
+        deadline: Instant,
+        failed: &Arc<Mutex<Option<Failure>>>,
+        redirected: Arc<AtomicBool>,
+        redirect: reqwest::redirect::Policy,
+    ) -> crate::Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
-            .redirect(self.redirect_policy(failed, redirected.clone(), authenticated, hops))
+            .redirect(redirect)
             .no_proxy()
             .no_gzip()
             .no_brotli()

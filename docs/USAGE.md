@@ -3957,6 +3957,12 @@ default, described below. The policy works as follows:
   then fails like a timeout.
 * A `LOAD` is parsed as its response streams in. It is not buffered first.
 
+`SERVICE` sends the SPARQL query as a form field in a POST. After a 301, 302 or 303
+redirect, it sends the same query in the GET URL, which can appear in the endpoint's
+access logs. If the encoded URL exceeds 8,000 bytes, a 301 or 302 can retain the
+original POST. A redirect that requires an oversized GET fails. A 307 or 308 keeps
+the current method and query.
+
 A refused destination fails with `403` before any connection is made. `SILENT` hides
 neither that refusal nor a spent budget. It hides failures of the remote side, such as
 timeouts. Proxy environment variables (`HTTP_PROXY`, …) are ignored for these requests.
