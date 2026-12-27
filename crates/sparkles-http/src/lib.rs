@@ -700,6 +700,10 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
             state.clone(),
             global_restoring_guard,
         )))
+        // Keep the normal request ID and error accounting around a handler panic.
+        .layer(over(tower_http::catch_panic::CatchPanicLayer::custom(
+            |_| ApiError::internal("HTTP handler panicked").into_response(),
+        )))
         .layer(over(axum::middleware::from_fn(error_request_id)))
         // for extractors without a ceiling of their own (see `limited_body!`)
         .layer(over(DefaultBodyLimit::max(

@@ -78,6 +78,29 @@ struct Server {
 }
 
 #[tokio::test]
+async fn handler_panic_returns_an_internal_error_and_counts_once() {
+    async fn fail() {
+        panic!("private panic detail");
+    }
+
+    let s = server();
+    let extra = Router::new().route("/{ds}/panic", axum::routing::get(fail));
+    let app = super::router_with_extra(s.state.clone(), super::ExtraRoutes::new(extra));
+    let (response, headers) = send_h(&app, empty_req("GET", "/ds/panic")).await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.json()["code"], "internal");
+    assert_eq!(
+        response.json()["requestId"],
+        headers["x-request-id"].to_str().unwrap()
+    );
+    assert!(!response.text().contains("private panic detail"));
+
+    let metrics = send(&app, empty_req("GET", "/$/metrics")).await;
+    assert!(metrics.text().lines().any(|line| line
+        == r#"sparkles_requests_total{dataset="ds",operation="other",outcome="error"} 1"#));
+}
+
+#[tokio::test]
 async fn service_cache_setting_can_be_replaced_and_reset() {
     let s = server_with_type(DbType::Persistent);
     let uri = "/$/service-cache/ds";
