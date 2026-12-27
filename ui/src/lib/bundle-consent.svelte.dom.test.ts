@@ -1,0 +1,540 @@
+// Random sequences of what a person, the server and the network can do while the bundle dialog
+// is open over the source catalog. Callers change, grants come and go, and answers arrive late
+// and out of order. After every step:
+//
+// 1. An install goes on only for the caller who chose it, and not after a loss of access, even
+//    when the access is back by the time the dialog has read the imports.
+// 2. No bundle is installed unless the newest answer of the server confirmed the caller's write
+//    access to the dataset since then.
+// 3. A late answer of `whoami`, of the catalog or of a usage read changes nothing.
+//
+// The clone dialog and the withdrawal explorer have their own model in
+// `auth-consent.svelte.dom.test.ts`. The expected state comes from a model of the server and
+// its answers in this file, which shares no code with the dialog. The sequences come from fixed
+// seeds. A failure names the seed and the steps that led to it.
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ping } from './api';
+import { app } from './app.svelte';
+import { callerSessionKey, type Level, type Whoami } from './auth';
+import { auth } from './auth.svelte';
+import BundleDialog from './components/sources/BundleDialog.svelte';
+import { sourceCatalog } from './source-catalog.svelte';
+import { forgetSourceTasks } from './source-tasks.svelte';
+import { list, readOnly, resource, sourceTask, usage } from './sources-fixture';
+
+vi.mock('$app/state', () => ({ page: { url: new URL('http://test/ui/datasets/one') } }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}) }));
+
+// Svelte reads the choice of a menu as its `:checked` option, a selector that happy-dom knows
+// only for inputs.
+const find = HTMLSelectElement.prototype.querySelector;
+HTMLSelectElement.prototype.querySelector = function (this: HTMLSelectElement, query: string) {
+  return query === ':checked'
+    ? ([...this.options].find((o) => o.selected) ?? null)
+    : find.call(this, query);
+} as typeof find;
+
+const SEQUENCES = 100;
+const STEPS = 30;
+
+type User = 'ana' | 'ben';
+const DATASETS = ['one', 'two'] as const;
+const LEVELS: (Level | null)[] = [null, 'read', 'write', 'admin', 'admin', 'admin'];
+/** mulberry32: a small generator with a seed. */
+function random(seed: number) {
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+  return {
+    chance: (p: number) => next() < p,
+    pick: <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!,
+  };
+}
+type Random = ReturnType<typeof random>;
+
+/** A request that waits for the test to answer it. */
+type Waiting = { name: string; answer: (how: 'ok' | 'refused' | 'failed') => void };
+
+const has = (who: Whoami | null, ds: string, need: Level) => {
+  const order: (Level | undefined)[] = ['read', 'write', 'admin'];
+  return !!who && order.indexOf(who.datasets[ds]) >= order.indexOf(need);
+};
+
+/** The server, and what the browser may believe of it. */
+class World {
+  // --- the server ---
+  caller: User | null = 'ana';
+  grants: Record<User, Record<string, Level | null>> = {
+    ana: { one: 'admin', two: 'admin' },
+    ben: { one: 'admin', two: 'write' },
+  };
+  sources: Record<User, boolean> = { ana: true, ben: true };
+  waiting: Waiting[] = [];
+  /** Answer aborted reads too, as when the answer was there before the abort. */
+  deaf = false;
+  /** Counts the answers, so that each one can be told from the others. */
+  stamp = 0;
+
+  // --- what the newest answers say ---
+  who: Whoami | null = null;
+  failed = false;
+  checking = false;
+  /** The `whoami` reads on the way. An outdated one may change nothing. */
+  reads: { outdated: boolean }[] = [];
+  /** The stamp that the first answer for the catalog's caller can have. */
+  since = 0;
+  /** The stamp of the newest read of the catalog and of each usage, and of its answer. */
+  newest = new Map<string, { asked: number; answered: number }>();
+
+  /** The dataset of an install that was chosen and may still be sent. */
+  installing: string | null = null;
+  /** What was sent, to see that the sequences reach the request at all. */
+  bundles = 0;
+  problems: string[] = [];
+
+  identity(): Whoami {
+    const user = this.caller;
+    const grants = user ? this.grants[user] : {};
+    return {
+      authEnabled: true,
+      principal: user ? { kind: 'user', name: user } : { kind: 'anonymous' },
+      method: user ? 'session' : 'none',
+      ...(user ? { csrfToken: `csrf-${user}` } : {}),
+      server: [],
+      datasets: Object.fromEntries(
+        Object.entries(grants).filter((e): e is [string, Level] => e[1] !== null),
+      ),
+      canMintTokens: false,
+      logout: true,
+      // a stamp that no code reads, which tells this answer from the others
+      expires: `stamp-${++this.stamp}`,
+    };
+  }
+
+  /** A read that a later one of the same `key` replaces. */
+  #replaceable(
+    key: string,
+    body: unknown,
+    status: number,
+    stamp: number,
+    signal?: AbortSignal | null,
+  ) {
+    const answered = this.newest.get(key)?.answered ?? 0;
+    this.newest.set(key, { asked: stamp, answered });
+    const ok = () => {
+      const now = this.newest.get(key)!;
+      if (now.asked === stamp && status === 200) now.answered = stamp;
+      return Response.json(body, { status });
+    };
+    return this.#wait(key, ok, signal);
+  }
+
+  /** Whether the newest answer of the server confirms `need` on `ds`. */
+  confirms(ds: string, need: Level) {
+    return !this.checking && !this.failed && has(this.who, ds, need);
+  }
+
+  /** The caller is read again, by a read that starts now. */
+  startRead() {
+    for (const r of this.reads) r.outdated = true;
+    this.checking = true;
+  }
+
+  refuse() {
+    if (this.who?.authEnabled) this.startRead();
+  }
+
+  expectThat(ok: boolean, problem: string) {
+    if (!ok) this.problems.push(problem);
+  }
+
+  #wait(
+    name: string,
+    ok: () => Response,
+    signal?: AbortSignal | null,
+    after?: (how: 'ok' | 'refused' | 'failed') => void,
+  ): Promise<Response> {
+    const { promise, resolve, reject } = Promise.withResolvers<Response>();
+    const entry: Waiting = {
+      name,
+      answer: (how) => {
+        this.waiting = this.waiting.filter((w) => w !== entry);
+        const response =
+          how === 'ok'
+            ? ok()
+            : Response.json(
+                { error: how === 'refused' ? 'sign in' : 'broken' },
+                { status: how === 'refused' ? 401 : 500 },
+              );
+        if (after) after(how);
+        else if (how === 'refused') this.refuse();
+        resolve(response);
+      },
+    };
+    this.waiting.push(entry);
+    signal?.addEventListener('abort', () => {
+      if (this.deaf) return;
+      this.waiting = this.waiting.filter((w) => w !== entry);
+      reject(new DOMException('aborted', 'AbortError'));
+    });
+    return promise;
+  }
+
+  fetch = (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(String(input), 'http://test');
+    const path = url.pathname;
+    const method = init.method ?? 'GET';
+    const signal = init.signal;
+    const now = (body: unknown) => Promise.resolve(Response.json(body));
+
+    if (path === '/$/auth/config') return now({ enabled: true, methods: ['password'] });
+    if (path === '/$/whoami') {
+      const read = { outdated: false };
+      this.reads.push(read);
+      const who = this.identity();
+      return this.#wait(
+        'whoami',
+        () => Response.json(who),
+        signal,
+        (how) => {
+          this.reads = this.reads.filter((r) => r !== read);
+          if (read.outdated) return;
+          this.checking = false;
+          this.failed = how !== 'ok';
+          if (how === 'ok') this.who = who;
+        },
+      );
+    }
+    if (path === '/$/auth/logout') {
+      this.caller = null;
+      return now({ redirect: null });
+    }
+    if (path === '/$/ping') return this.#wait('ping', () => new Response('ok'), signal);
+    if (path === '/$/tasks') return now([]);
+    if (path === '/$/resources') {
+      const stamp = ++this.stamp;
+      const mine = ['v1', 'v2'].map((id) => ({
+        ...(this.caller && this.sources[this.caller] ? resource(id) : readOnly(resource(id))),
+        title: `stamp-${stamp}`,
+      }));
+      // a caller without a grant does not learn that there is a catalog
+      return this.caller
+        ? this.#replaceable('resources', list(mine, []), 200, stamp, signal)
+        : this.#replaceable('resources', { error: 'none' }, 404, stamp, signal);
+    }
+    const used = /^\/\$\/resources\/([^/]+)\/usage$/.exec(path);
+    if (used) {
+      const stamp = ++this.stamp;
+      const answer = { ...usage(resource(used[1]!)), logicalBytes: stamp };
+      return this.#replaceable(`usage of ${used[1]}`, answer, 200, stamp, signal);
+    }
+    if (path.endsWith('/lock')) {
+      const pin = { pin: { resource: 'v1' } };
+      return this.#wait('lock', () => Response.json({ root: pin, imports: [] }), signal);
+    }
+    const bundle = /^\/\$\/resources\/v1\/versions\/1\/bundle\/(\w+)$/.exec(path);
+    if (bundle && method === 'POST') {
+      const ds = bundle[1]!;
+      this.bundles++;
+      this.expectThat(this.installing === ds, `bundle installed in ${ds} without consent`);
+      this.expectThat(this.confirms(ds, 'write'), `bundle installed in ${ds} unconfirmed`);
+      this.installing = null;
+      return this.#wait('bundle', () => Response.json(sourceTask({ id: '8' })), signal);
+    }
+    this.problems.push(`unexpected request: ${method} ${path}${url.search}`);
+    return now(null);
+  };
+}
+
+/** Let the promises of a step, and the effects that they cause, run to the end. */
+async function settle() {
+  for (let i = 0; i < 3; i++) {
+    await new Promise((done) => setImmediate(done));
+    flushSync();
+  }
+}
+
+/** Give the page a list of datasets. */
+function listed(names: readonly string[]) {
+  app.datasets = names.map((name) => ({ name }) as (typeof app.datasets)[number]);
+}
+
+function start(world: World) {
+  const bundle = { id: 'v1', version: '1', resources: ['v1'], onclose: () => {} };
+
+  const root = document.body.appendChild(document.createElement('div'));
+  const mounted = mount(BundleDialog, { target: root, props: bundle });
+  // as the layout does it
+  const stopLayout = $effect.root(() => {
+    const session = $derived(auth.loaded ? callerSessionKey(auth.who) : null);
+    $effect(() => {
+      if (!auth.loaded) return;
+      if (sourceCatalog.use(session)) {
+        forgetSourceTasks();
+        world.since = world.stamp + 1;
+      }
+      void sourceCatalog.refresh();
+    });
+    $effect(() => sourceCatalog.readUsage(sourceCatalog.resources.map((r) => r.id)));
+  });
+
+  const install = () =>
+    [...root.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Install')!;
+  const menu = () => root.querySelector('select')!;
+  const submit = () =>
+    root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+
+  function check() {
+    const problems = world.problems;
+    const expectThat = (ok: boolean, problem: string) => ok || problems.push(problem);
+    if (world.installing && !world.confirms(world.installing, 'write')) world.installing = null;
+    const chosen = menu().value;
+    expectThat(
+      install().disabled || world.confirms(chosen, 'write'),
+      `the bundle can be installed in ${JSON.stringify(chosen)}`,
+    );
+
+    expectThat(auth.rechecking === world.checking, `rechecking is ${auth.rechecking}`);
+    expectThat(
+      auth.who?.expires === world.who?.expires,
+      `the caller is ${auth.who?.expires} and not ${world.who?.expires}`,
+    );
+    expectThat((auth.error !== null) === world.failed, `the caller's error is ${auth.error}`);
+    const current = (key: string, stamp: number) => {
+      expectThat(stamp >= world.since, `the ${key} are those of an earlier caller`);
+      const newest = world.newest.get(key)?.answered ?? 0;
+      expectThat(stamp >= newest, `the ${key} are of ${stamp}, older than ${newest}`);
+    };
+    for (const r of sourceCatalog.resources) {
+      current('resources', Number(r.title.replace('stamp-', '')));
+      const read = sourceCatalog.usage(r.id).data?.logicalBytes;
+      if (read !== undefined) current(`usage of ${r.id}`, read);
+    }
+  }
+
+  /** The steps, more often those that lead to a request. */
+  const steps: [weight: number, name: string, run: (r: Random) => string | void | Promise<void>][] =
+    [
+      // --- the network ---
+      [
+        12,
+        'answer',
+        (r) => {
+          if (!world.waiting.length) return 'nothing';
+          const w = r.pick(world.waiting);
+          const how = r.chance(0.85) ? 'ok' : r.pick(['refused', 'failed'] as const);
+          w.answer(how);
+          return `${w.name} ${how}`;
+        },
+      ],
+      [
+        18,
+        'answer everything',
+        (r) => {
+          const names: string[] = [];
+          while (world.waiting.length) {
+            const w = r.pick(world.waiting);
+            names.push(w.name);
+            w.answer('ok');
+          }
+          return names.join(', ');
+        },
+      ],
+      [
+        8,
+        'answer the caller',
+        (r) => {
+          const reads = world.waiting.filter((w) => w.name === 'whoami');
+          if (!reads.length) return 'nothing';
+          r.pick(reads).answer(r.chance(0.93) ? 'ok' : 'failed');
+        },
+      ],
+      // --- the caller ---
+      [
+        2,
+        'recheck',
+        () => {
+          if (!world.checking && !world.failed) world.startRead();
+          void auth.recheck();
+        },
+      ],
+      [
+        5,
+        'recheck, answered at once',
+        async () => {
+          if (world.checking || world.failed) return;
+          world.startRead();
+          void auth.recheck();
+          await settle();
+          check();
+          world.waiting.find((w) => w.name === 'whoami')?.answer('ok');
+        },
+      ],
+      [2, 'request', () => void ping().catch(() => {})],
+      [
+        3,
+        'load',
+        () => {
+          world.startRead();
+          void auth.load();
+        },
+      ],
+      [
+        2,
+        'sign in as another',
+        (r) => {
+          world.caller = r.pick(['ana', 'ben'] as const);
+          world.startRead();
+          void auth.load();
+          return world.caller;
+        },
+      ],
+      [
+        0.5,
+        'sign out',
+        () => {
+          if (world.checking || !world.who) return 'not now';
+          world.startRead();
+          world.who = null;
+          world.failed = false;
+          void auth.logout();
+        },
+      ],
+      [
+        3,
+        'change a grant',
+        (r) => {
+          const user = r.pick(['ana', 'ben'] as const);
+          const name = r.pick(DATASETS);
+          world.grants[user][name] = r.pick(LEVELS);
+          world.sources[user] = r.chance(0.8);
+          return `${user} ${name} ${world.grants[user][name]}`;
+        },
+      ],
+      [
+        1.5,
+        'read the list of datasets',
+        (r) => {
+          const names = r.pick([DATASETS, DATASETS, ['one'], ['two']]);
+          listed(names);
+          return names.join(', ');
+        },
+      ],
+      // --- the bundle dialog ---
+      [
+        3,
+        'choose a dataset',
+        (r) => {
+          const name = r.pick(DATASETS);
+          menu().value = name;
+          menu().dispatchEvent(new Event('change', { bubbles: true }));
+          return name;
+        },
+      ],
+      [
+        6,
+        'install',
+        () => {
+          if (install().disabled) {
+            // a form can be sent without its button, which gives no consent
+            submit();
+            return 'not offered';
+          }
+          world.installing = menu().value;
+          submit();
+          return world.installing;
+        },
+      ],
+      // --- the catalog ---
+      [4, 'read the catalog', () => void sourceCatalog.refresh()],
+      [4, 'read the usage', () => sourceCatalog.readUsage(['v1', 'v2'], true)],
+    ];
+
+  return {
+    steps,
+    check,
+    stop: async () => {
+      stopLayout();
+      await unmount(mounted);
+      document.body.replaceChildren();
+    },
+  };
+}
+
+function choice(steps: ReturnType<typeof start>['steps'], r: Random) {
+  let at = 0;
+  const table = steps.flatMap((s) =>
+    Array.from({ length: Math.ceil(s[0] * 2) }, () => (at++ && s) || s),
+  );
+  return r.pick(table);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+it('installs a bundle only for the confirmed caller who chose it', async () => {
+  let bundles = 0;
+  // the first load, which a request without a CSRF token waits for, as the layout starts it
+  const first = new World();
+  vi.stubGlobal('fetch', first.fetch);
+  const loaded = auth.ensure();
+  await settle();
+  first.waiting[0]!.answer('ok');
+  await loaded;
+  for (let seed = 1; seed <= SEQUENCES; seed++) {
+    const world = new World();
+    const r = random(seed);
+    world.deaf = r.chance(0.5);
+    vi.stubGlobal('fetch', world.fetch);
+    listed(DATASETS);
+    sourceCatalog.use(null);
+    sourceCatalog.reset();
+    auth.who = null;
+    auth.error = null;
+    auth.loaded = false;
+    world.startRead();
+    void auth.load();
+    const session = start(world);
+    const trace: string[] = [];
+    const verify = (when: string) => {
+      session.check();
+      if (world.problems.length)
+        expect.fail(
+          `seed ${seed}, ${when} step ${trace.length}:\n  ${world.problems.join('\n  ')}\n` +
+            `after:\n  ${trace.join('\n  ')}`,
+        );
+    };
+    // most sequences begin with everything read
+    for (let reads = r.chance(0.8) ? 3 : 1; reads > 0; reads--) {
+      await settle();
+      for (const w of world.waiting) w.answer('ok');
+    }
+    await settle();
+    verify('before');
+    for (let i = 0; i < STEPS; i++) {
+      const [, name, run] = choice(session.steps, r);
+      trace.push(name);
+      const what = await run(r);
+      if (what) trace[trace.length - 1] += `: ${what}`;
+      await settle();
+      verify('in');
+    }
+    // let the reads that are left end, so that none of them reaches the next sequence
+    for (let i = 0; world.waiting.length && i < 100; i++) {
+      world.waiting[0]!.answer('ok');
+      await settle();
+    }
+    verify('after');
+    await session.stop();
+    bundles += world.bundles;
+  }
+  // the sequences are worth nothing if they reach no request
+  expect(bundles).toBeGreaterThan(SEQUENCES / 4);
+}, 60_000);

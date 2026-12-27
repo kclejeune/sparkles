@@ -208,6 +208,10 @@ PBT_SEED=1 PBT_MAX_RUNS=1000 pnpm vitest run --project dom          # a longer s
 The suite draws the same sequences in every run, because the test fixes the seed.
 `PBT_SEED` draws others, and `PBT_REPLAY` replays a single one.
 
+`src/lib/bundle-consent.svelte.dom.test.ts` does the same for the bundle dialog and the source
+catalog behind it. Its sequences come from its own numbered seeds, and a failure names the
+seed and the steps that led to it.
+
 Rules that hold for one input without any history belong in an ordinary unit test, and
 layout, focus and browser behaviour belong in the Playwright tests.
 
