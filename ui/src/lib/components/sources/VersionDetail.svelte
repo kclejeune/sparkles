@@ -12,18 +12,21 @@
     addressable,
     allows,
     allowsVersion,
-    bundleResources,
     currentVersion,
+    lockResources,
+    mirrorable,
     pinnedBy,
     sourceError,
   } from '$lib/sources';
   import {
     fetchVersion,
+    importLock,
     licenseReport,
     noticePath,
     type LicenseReport,
     type Resource,
     type ResourceVersion,
+    type SourceImportLock,
   } from '$lib/sources-api';
   import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
@@ -64,15 +67,31 @@
   type Dialog = { is: 'load' | 'mirror' | 'bundle' } | { is: 'remove'; removal: Removal };
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
-  /** An install loads the pinned imports beside the version, so it needs the grant on each. */
-  const mayInstall = $derived(
-    resource.kind === 'vocabulary' &&
-      addressable(v) &&
-      allowsVersion(resource, version, 'load') &&
-      sourceCatalog.permits(bundleResources(sourceCatalog.resources, id, v), 'load'),
+  // An install loads the pinned imports beside the version, so it needs the grant on each. The
+  // record leaves out hidden imports, so only the import lock tells what an install loads.
+  const lock = new DatasetRead<SourceImportLock>(
+    (key, signal) => importLock(id, key, { signal }),
+    Number.POSITIVE_INFINITY,
   );
+  const locks = $derived(
+    resource.kind === 'vocabulary' && addressable(v) && allowsVersion(resource, version, 'load'),
+  );
+  $effect(() => {
+    // a change of the grants can hide an import, and an edit can replace the version
+    void [sourceCatalog.grants, resource.modified.at, id];
+    const key = locks ? v : null;
+    untrack(() => {
+      lock.clear();
+      if (key !== null) void lock.load(key);
+    });
+    return () => lock.stop();
+  });
+  const bundled = $derived(lock.data && lockResources(lock.data));
+  const mayInstall = $derived(locks && !!bundled && sourceCatalog.permits(bundled, 'load'));
   function offers(d: Dialog): boolean {
-    if (d.is === 'bundle') return mayInstall;
+    // while the lock is read again the dialog stays open and cannot be submitted
+    if (d.is === 'bundle') return mayInstall || (locks && lock.loading);
+    if (d.is === 'mirror') return mirrorable(resource);
     return allows(resource, d.is === 'remove' ? d.removal.action : d.is);
   }
   /** The open dialog while the caller still has its action. A lost action closes it for good. */
@@ -156,6 +175,14 @@
   </header>
 
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
+  {#if locks && lock.error !== null}
+    <p class="muted">
+      The bundle of this version cannot be installed. {sourceError(lock.error)}
+      <button class="btn sm" disabled={lock.loading} onclick={() => void lock.load(v)}
+        >Check again</button
+      >
+    </p>
+  {/if}
   {#if version.notes}<p>{version.notes}</p>{/if}
 
   <SourceTaskPanel quiet filter={(t) => taskConcerns(t, id)} />
@@ -308,7 +335,7 @@
 {:else if shown?.is === 'mirror'}
   <MirrorDialog {resource} version={v} onclose={close} />
 {:else if shown?.is === 'bundle'}
-  <BundleDialog {id} version={v} onclose={close} />
+  <BundleDialog {id} version={v} resources={bundled} onclose={close} />
 {:else if shown?.is === 'remove'}
   <RemoveDialog
     {resource}

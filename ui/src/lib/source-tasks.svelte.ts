@@ -54,16 +54,20 @@ export const taskConcerns = (t: SourceTask, id: string): boolean =>
 
 /**
  * Whether the caller may stop `t`, which takes the task's action on every resource that it is
- * known to work on. Administrators also stop a task whose resource is unknown or gone.
+ * known to work on. A load names only the resource that it transfers now, so one that this tab
+ * did not start may have others, and only administrators stop it. They also stop a task whose
+ * resource is unknown or gone.
  */
 export function mayCancelSource(t: SourceTask): boolean {
   const action = ACTIONS[t.kind];
   if (!action || !t.cancellable || !taskActive(t)) return false;
   const named = t.detail?.progress?.resource;
-  const ids = new Set(started.get(keyOf(t))?.resources);
+  const mine = started.get(keyOf(t));
+  const ids = new Set(mine?.resources);
   if (named) ids.add(named);
   if (sourceCatalog.admin)
     return [...ids].every((id) => !sourceCatalog.find(id) || sourceCatalog.permits([id], action));
+  if (action === 'load' && !mine) return false;
   return sourceCatalog.permits([...ids], action);
 }
 

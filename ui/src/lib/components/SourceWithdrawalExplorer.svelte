@@ -118,9 +118,13 @@
   /** Without this the dialog only previews, and offers neither a draft branch nor a write. */
   const may = (t: WithdrawalTarget) => (typeof canWrite === 'function' ? canWrite(t) : canWrite);
   const writable = $derived(may({ kind, iri: iri.trim() }));
+  /** Counts the losses of access, so that an action started before one does not resume after it. */
+  let losses = 0;
   // consent given before a loss of access does not return with a later grant
   $effect(() => {
-    if (!writable) consent = false;
+    if (writable) return;
+    losses++;
+    consent = false;
   });
   const canConfirm = $derived(
     writable && !!preview?.canApply && !preview.blocked && !failure && !busy && applied === null,
@@ -169,6 +173,7 @@
   async function answers() {
     if (!writable || !preview || busy || failure) return;
     const from = preview;
+    const before = losses;
     const owns = runs.claim('work');
     busy = 'answers';
     answersError = '';
@@ -178,7 +183,7 @@
         ds,
         from,
         runs.signal('work')!,
-        () => may(from.target),
+        () => losses === before && may(from.target),
         (name) => {
           if (owns()) draft = name;
         },
@@ -214,8 +219,12 @@
     const owns = runs.claim('work');
     busy = 'confirm';
     try {
-      const result = await confirmWithdrawal(ds, from, runs.signal('work')!, () =>
-        may(from.target),
+      const result = await confirmWithdrawal(
+        ds,
+        from,
+        runs.signal('work')!,
+        // the consent can end during the read of the head, though the access is back by now
+        () => consent && may(from.target),
       );
       if (!owns()) return;
       busy = '';

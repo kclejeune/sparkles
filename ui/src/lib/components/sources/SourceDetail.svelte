@@ -6,7 +6,14 @@
   import { routes } from '$lib/routes';
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { startSourceTask, taskConcerns } from '$lib/source-tasks.svelte';
-  import { allows, allowsVersion, currentVersion, sourceError, storageFigures } from '$lib/sources';
+  import {
+    allows,
+    allowsVersion,
+    currentVersion,
+    mirrorable,
+    sourceError,
+    storageFigures,
+  } from '$lib/sources';
   import { acceptTerms, fetchVersion, withdrawTerms, type Resource } from '$lib/sources-api';
   import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
@@ -52,7 +59,7 @@
   let dialog = $state.raw<Dialog | null>(null);
   const close = () => (dialog = null);
   /** Whether any version can be promoted. */
-  const mayMirror = $derived(resource.versions.some((v) => allowsVersion(resource, v, 'mirror')));
+  const mayMirror = $derived(mirrorable(resource));
   const NEEDS = { edit: 'edit', version: 'add-version', load: 'load', mirror: 'mirror' } as const;
   /** The open dialog while the caller still has its action. A lost action closes it for good. */
   const shown = $derived(

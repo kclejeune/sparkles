@@ -170,16 +170,3 @@ it('offers a mirror only for the versions that a path can name', async () => {
   expect(options).not.toContain('.');
   expect(options).not.toContain('..');
 });
-
-it('offers a bundle only with a grant on every import', async () => {
-  const skos = resource('skos', { kind: 'vocabulary' });
-  const root = resource('vocab', { kind: 'vocabulary' });
-  root.versions[0].imports = [{ resource: 'skos', version: '1' }];
-  const shown = () =>
-    buttons(render(VersionDetail, { props: { resource: root, version: root.versions[0] } }).body);
-  await see(200, list([root, skos]));
-  expect(shown()).toContain('Install bundle…');
-  await see(200, list([root, readOnly(skos)]));
-  expect(shown()).not.toContain('Install bundle…');
-  expect(shown()).toContain('Load…');
-});

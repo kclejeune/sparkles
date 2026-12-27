@@ -3,13 +3,23 @@
   // namespaces as prefixes of the dataset.
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
-  import { bundleResources, sourceError } from '$lib/sources';
+  import { sourceError } from '$lib/sources';
   import { installBundle } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
-  let { id, version, onclose }: { id: string; version: string; onclose: () => void } = $props();
+  let {
+    id,
+    version,
+    resources,
+    onclose,
+  }: {
+    id: string;
+    version: string;
+    /** Every resource that the bundle loads, or null while that is read again. */
+    resources: string[] | null;
+    onclose: () => void;
+  } = $props();
   let dataset = $state('');
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -17,12 +27,12 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (!resources) return;
     busy = true;
     error = null;
     try {
       const [r, v, ds] = [id, version, dataset];
       // the server loads every pinned import too, so each of them needs the grant
-      const resources = bundleResources(sourceCatalog.resources, r, v);
       await startSourceTask(resources, 'load', () => installBundle(r, v, ds));
       onclose();
     } catch (e) {
@@ -50,7 +60,9 @@
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#snippet actions()}
     <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
-    <button class="btn primary" form="install-bundle" disabled={busy || !dataset}>Install</button>
+    <button class="btn primary" form="install-bundle" disabled={busy || !dataset || !resources}
+      >Install</button
+    >
   {/snippet}
 </Modal>
 

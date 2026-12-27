@@ -22,6 +22,7 @@ export type SourceScheduleInput = Schemas['SourceScheduleInput'];
 export type SourceProposal = Schemas['SourceProposal'];
 export type SourceRecipe = Schemas['SourceRecipe'];
 export type SourceLoadPlan = Schemas['SourceLoadPlan'];
+export type SourceImportLock = Schemas['SourceImportLock'];
 export type SourceProvenance = Schemas['SourceProvenance'];
 export type SourceStorage = Schemas['SourceStorage'];
 export type HarvestKind = Schemas['SourceHarvestRequest']['kind'];
@@ -103,6 +104,12 @@ export const promoteVersion = (
   version: string,
   target: { dataset: string; graph: string },
 ) => json<SourceTask>(`${versionOf(id, version)}/mirror?async=true`, send('POST', target));
+/**
+ * A version with every import that it pins, directly or not. A record leaves out the imports
+ * that are hidden from the caller, while this read is refused when there are any.
+ */
+export const importLock = (id: string, version: string, init?: ReadOptions) =>
+  json<SourceImportLock>(`${versionOf(id, version)}/lock`, init);
 export const installBundle = (id: string, version: string, ds: string) =>
   json<SourceTask>(`${versionOf(id, version)}/bundle/${enc(ds)}?async=true`, send('POST'));
 

@@ -3,12 +3,12 @@ import { ApiError } from './api';
 import {
   allows,
   allowsVersion,
-  bundleResources,
   currentVersion,
   emptyVersion,
   graphProblem,
   graphsOf,
   loadRecipeOf,
+  lockResources,
   mayCreate,
   pinnedBy,
   resourceCreate,
@@ -208,16 +208,19 @@ describe('storage', () => {
   });
 });
 
-it('collects the resources of a bundle through every import', () => {
-  const vocab = (id: string, ...imports: string[]) => {
-    const r = resource(id, { kind: 'vocabulary' });
-    r.versions[0].imports = imports.map((x) => ({ resource: x, version: '1' }));
-    return r;
-  };
-  // the imports of `b` and `c` meet again, and `c` returns to the root
-  const all = [vocab('a', 'b', 'c'), vocab('b', 'd'), vocab('c', 'd', 'a'), vocab('d', 'gone')];
-  expect(bundleResources(all, 'a', '1').sort()).toEqual(['a', 'b', 'c', 'd', 'gone']);
-  expect(bundleResources(all, 'a', '2')).toEqual(['a']);
+it('collects each resource of an import lock once', () => {
+  const pin = (id: string, version: string) => ({
+    pin: { resource: id, version },
+    sha256: digest('1'),
+  });
+  expect(
+    lockResources({
+      format: 1,
+      kind: 'import-lock',
+      root: pin('a', '1'),
+      imports: [pin('b', '1'), pin('c', '1'), pin('b', '1')],
+    }),
+  ).toEqual(['a', 'b', 'c']);
 });
 
 describe('tasks', () => {

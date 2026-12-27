@@ -13,6 +13,7 @@ import type {
   ResourceVersionInput,
   SourceAction,
   SourceBinding,
+  SourceImportLock,
   SourceRecipe,
   SourceSchedule,
   SourceScheduleInput,
@@ -41,6 +42,10 @@ export const allowsVersion = (
   allows(r, action) &&
   (action === 'load' || addressable(v.version)) &&
   (action === 'remove-version' || !v.retired);
+
+/** Whether any version of `r` can be promoted to a mirror. */
+export const mirrorable = (r: Resource): boolean =>
+  r.versions.some((v) => allowsVersion(r, v, 'mirror'));
 
 /** The current version: the one added last that is not retired. */
 export const currentVersion = (r: Resource): ResourceVersion | undefined =>
@@ -309,28 +314,10 @@ export function pinnedBy(
   );
 }
 
-/**
- * The resources that installing `version` of `id` loads: its own and those of every import,
- * each once. The server leaves hidden imports out of a record and refuses such an install.
- */
-export function bundleResources(
-  resources: readonly Resource[],
-  id: string,
-  version: string,
-): string[] {
-  const seen = new Set<string>();
-  const ids = new Set<string>();
-  const pending = [{ resource: id, version }];
-  for (let pin = pending.pop(); pin; pin = pending.pop()) {
-    const key = `${pin.resource} ${pin.version}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    ids.add(pin.resource);
-    const r = resources.find((x) => x.id === pin.resource);
-    pending.push(...((r && findVersion(r, pin.version)?.imports) ?? []));
-  }
-  return [...ids];
-}
+/** The resources that installing a bundle loads: its own and those of every pinned import. */
+export const lockResources = (lock: SourceImportLock): string[] => [
+  ...new Set([lock.root, ...lock.imports].map((l) => l.pin.resource)),
+];
 
 // --- loads -----------------------------------------------------------------------------
 

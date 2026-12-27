@@ -39,6 +39,10 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
     bindings: { 'obo-go': [{ dataset: 'org', graph: GRAPH }] } as Record<string, Binding[]>,
     /** Sources that a writer of the others may only read. */
     readers: [] as string[],
+    /** Sources that the caller does not see, which the records of others then leave out. */
+    hidden: [] as string[],
+    /** Holds the answer to an import lock until it resolves. */
+    lock: Promise.resolve() as Promise<unknown>,
     tasks: [] as SourceTask[],
     admin: false,
     /** Holds the answer to a load plan until it resolves. */
@@ -52,7 +56,20 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
     bodies: [] as { path: string; body: unknown; ifMatch?: string }[],
   };
   const seen = () =>
-    s.records.map((r) => (s.tier === 'read-only' || s.readers.includes(r.id) ? readOnly(r) : r));
+    s.records
+      .filter((r) => !s.hidden.includes(r.id))
+      .map((r) => (s.tier === 'read-only' || s.readers.includes(r.id) ? readOnly(r) : r))
+      .map((r) =>
+        s.hidden.length
+          ? {
+              ...r,
+              versions: r.versions.map((v) => ({
+                ...v,
+                imports: v.imports?.filter((p) => !s.hidden.includes(p.resource)),
+              })),
+            }
+          : r,
+      );
   const gone = { status: 404, json: { error: 'no such resource', code: 'no-such-resource' } };
   const start = (over: Parameters<typeof sourceTask>[0]) => {
     const task = sourceTask({
@@ -168,6 +185,25 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
       const record = at && seen().find((r) => r.id === at[1]);
       if (!record) return route.fulfill(gone);
       const [, id, version, action] = at;
+      if (action === 'lock') {
+        await s.lock;
+        const whole = s.records.find((r) => r.id === id)!;
+        const imports = whole.versions.find((v) => v.version === version)!.imports ?? [];
+        if (imports.some((p) => s.hidden.includes(p.resource)))
+          return route.fulfill({
+            status: 409,
+            json: { error: 'depends on a hidden resource', code: 'hidden-dependency' },
+          });
+        const locked = (pin: object) => ({ pin, sha256: digest('1') });
+        return route.fulfill({
+          json: {
+            format: 1,
+            kind: 'import-lock',
+            root: locked({ resource: id, version }),
+            imports: imports.map(locked),
+          },
+        });
+      }
       if (action === 'usage') return route.fulfill({ json: usage(record, s.bindings[id] ?? []) });
       if (action === 'schedule') {
         const proposed = {
@@ -499,6 +535,70 @@ test('a bundle takes the grant on every import, when it starts and when it is re
   expect(s.bodies.filter((b) => b.path.includes('/bundle/'))).toHaveLength(1);
 });
 
+test('a bundle with an import that becomes hidden cannot be installed', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  const [root, imported] = s.records;
+  root.kind = imported.kind = 'vocabulary';
+  root.versions[0].imports = [{ resource: imported.id, version: '1' }];
+  s.records.push(resource('obo-other'));
+  await page.goto('/ui/sources/obo-go/versions/1');
+  const install = page
+    .getByRole('button', { name: 'Install bundle…' })
+    .or(page.getByRole('menuitem', { name: 'Install bundle…' }));
+  const more = page.getByRole('button', { name: 'More actions', exact: true });
+  await expect.poll(() => s.asked).toContain('GET /$/resources/obo-go/versions/1/lock');
+  await install.or(more).first().waitFor();
+  if (!(await install.isVisible())) await more.click();
+  await install.click();
+  const dialog = page.getByRole('dialog', { name: 'Install obo-go 1' });
+  await dialog.getByRole('combobox').selectOption('org');
+  const submit = dialog.getByRole('button', { name: 'Install' });
+  await expect(submit).toBeEnabled();
+
+  // another grant changes, and nothing is installed before the imports are known again
+  let answer = () => {};
+  s.lock = new Promise<void>((resolve) => (answer = resolve));
+  s.readers = ['obo-other'];
+  await page.clock.runFor(61_000);
+  await expect(submit).toBeDisabled();
+  answer();
+  await expect(submit).toBeEnabled();
+
+  s.hidden = [imported.id];
+  await page.clock.runFor(61_000);
+  await expect(dialog).toHaveCount(0);
+  // the record names no import now, and a fresh page finds no install either
+  await page.reload();
+  await expect(page.locator('main')).toContainText(
+    'The bundle of this version cannot be installed',
+  );
+  await expect(page.locator('main')).not.toContainText(imported.id);
+  if (await more.isVisible()) await more.click();
+  await expect(install).toHaveCount(0);
+  expect(s.bodies).toEqual([]);
+});
+
+test('an open mirror dialog closes when no version can be promoted any more', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  await page.clock.install();
+  const [go] = s.records;
+  go.versions[1].version = '..';
+  await page.goto('/ui/sources/obo-go/versions/1');
+  const mirror = page
+    .getByRole('button', { name: 'Mirror…' })
+    .or(page.getByRole('menuitem', { name: 'Mirror…' }));
+  const more = page.getByRole('button', { name: 'More actions', exact: true });
+  await mirror.or(more).first().waitFor();
+  if (!(await mirror.isVisible())) await more.click();
+  await mirror.click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  go.versions[0].retired = go.created;
+  await page.clock.runFor(61_000);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('retired');
+});
+
 test('a downgrade to read-only closes every open dialog', async ({ page }) => {
   test.setTimeout(150_000);
   const s = await serve(page, 'read-write');
@@ -545,8 +645,15 @@ test('with mixed grants each task follows its own source', async ({ page }) => {
   s.readers = ['obo-chebi'];
   const at = new Date().toISOString();
   s.tasks = [
-    sourceTask({ id: '1', startedAt: at, progress: { resource: 'obo-go' } }),
-    sourceTask({ id: '2', startedAt: at, progress: { resource: 'obo-chebi' } }),
+    ...(['obo-go', 'obo-chebi'] as const).map((id, i) =>
+      sourceTask({
+        id: String(i + 1),
+        startedAt: at,
+        kind: 'source-fetch',
+        progress: { resource: id },
+      }),
+    ),
+    sourceTask({ id: '5', startedAt: at, progress: { resource: 'obo-go' } }),
     sourceTask({
       id: '3',
       startedAt: at,
@@ -565,6 +672,9 @@ test('with mixed grants each task follows its own source', async ({ page }) => {
   await page.goto('/ui/sources?view=tasks');
   const task = (id: string) => page.getByRole('article', { name: new RegExp(`task ${id}$`) });
   await expect(task('1').getByRole('button')).toHaveText(['Cancel']);
+  // a load can have more sources than the one it names
+  await expect(task('5')).toBeVisible();
+  await expect(task('5').getByRole('button')).toHaveCount(0);
   await expect(task('3').getByRole('button')).toHaveText(['Retry']);
   await expect(task('2')).toBeVisible();
   await expect(task('2').getByRole('button')).toHaveCount(0);
@@ -572,7 +682,7 @@ test('with mixed grants each task follows its own source', async ({ page }) => {
 
   await page.goto('/ui/admin/server');
   await expect(page.getByRole('button', { name: /^Cancel task 1 / })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^Cancel task 2 / })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Cancel task [25] / })).toHaveCount(0);
 });
 
 test('a manifest is read again when one of its sources is revoked', async ({ page }) => {

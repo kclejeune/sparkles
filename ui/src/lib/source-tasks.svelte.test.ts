@@ -90,3 +90,21 @@ it('lets only an administrator cancel a task whose source is unknown', async () 
   expect(mayCancelSource(task)).toBe(true);
   expect(mayCancelSource({ ...task, cancellable: false })).toBe(false);
 });
+
+it('lets only an administrator cancel a load that this tab does not know in full', async () => {
+  records = [resource('obo-go'), readOnly(resource('obo-chebi'))];
+  await sourceCatalog.refresh();
+  // the load may also have obo-chebi, though it transfers obo-go now
+  const load = sourceTask({ id: '9' });
+  expect(mayCancelSource(load)).toBe(false);
+  // the other kinds work on the one resource that they name
+  expect(mayCancelSource(sourceTask({ id: '9', kind: 'source-fetch' }))).toBe(true);
+  const known = await startSourceTask(['obo-go'], 'load', async () => load);
+  expect(mayCancelSource(known)).toBe(true);
+  forgetSourceTasks();
+  expect(mayCancelSource(known)).toBe(false);
+  records = [resource('obo-go'), resource('obo-chebi')];
+  create = ['*'];
+  await sourceCatalog.refresh();
+  expect(mayCancelSource(load)).toBe(true);
+});

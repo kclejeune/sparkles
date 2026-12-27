@@ -564,7 +564,9 @@ test('a withdrawal waits for the complete provenance of the graph', async ({ pag
   await none();
 });
 
-test('a grant lost during the last read of the head stops the withdrawal', async ({ page }) => {
+test('a grant lost during the last read of the head stops the withdrawal, also when it returns', async ({
+  page,
+}) => {
   const { applied } = await serve(page);
   await page.clock.install();
   const c = await catalog(page);
@@ -603,6 +605,10 @@ test('a grant lost during the last read of the head stops the withdrawal', async
   c.readers = ['obo-chebi'];
   await page.clock.runFor(61_000);
   await expect(withdraw).toHaveCount(0);
+  // the access is back before the head is known, and the consent is not
+  c.readers = [];
+  await page.clock.runFor(61_000);
+  await expect(withdraw).toBeDisabled();
   answer();
   await settled(page, 'unauthorized');
   await expect(page.getByRole('alert')).toContainText('the withdrawal was not written');

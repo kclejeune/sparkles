@@ -49,7 +49,8 @@ proposed version.
 A load reviews its files and asks for a confirmation before it replaces a graph that holds
 data. Its task shows the received and total bytes and can be cancelled. A retry resumes the
 transfer and shows the offset it started from. Cancelling and retrying a task take the same
-grant on each of its sources as starting it.
+grant on each of its sources as starting it. The task list names only the source that a load
+transfers now, so a load can be cancelled from the tab that started it or by an administrator.
 
 The **Sources** tab of a dataset links each graph to its source version, and reads and
 reloads the manifest of a load. It previews a withdrawal for callers with write access to
