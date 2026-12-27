@@ -137,7 +137,7 @@ fn claim(
         if settings
             .definitions
             .get(name)
-            .is_some_and(|d| matches!(d.kind.as_str(), jobs::KIND_GIT_IMPORT | jobs::KIND_ANALYSIS))
+            .is_some_and(|d| jobs::reserved_kind(&d.kind) || d.kind == jobs::KIND_ANALYSIS)
         {
             return Err(Error::NotPermitted(format!(
                 "definition {name:?} is reserved for a dedicated worker"

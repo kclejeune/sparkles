@@ -118,7 +118,7 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 35] = [
+pub const ROOT_FILES: [&str; 36] = [
     sparkles_core::store::source_manifests::CURRENT,
     "CURRENT",
     "dataset.json",
@@ -153,6 +153,7 @@ pub const ROOT_FILES: [&str; 35] = [
     "evidence.json",
     "jobs.json",
     sparkles_core::view_contract::graphs::FILE,
+    sparkles_core::mirror::FILE,
     "control.bin",
 ];
 
@@ -284,6 +285,7 @@ fn imported_source_member_path(path: &str) -> bool {
             | "evidence.json"
             | "jobs.json"
             | "view-graphs.json"
+            | "mirror.json"
     ) || primary_meta(path)
 }
 

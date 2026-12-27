@@ -11391,7 +11391,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
     ) -> Result<(u64, Receipt)> {
-        self.replace_with_metadata(target, sources, kind, o, None, BTreeMap::new())
+        self.replace_with_metadata(target, sources, kind, o, None, BTreeMap::new(), None)
     }
 
     /// Replace graphs and persist related metadata before the same commit is published.
@@ -11407,9 +11407,36 @@ impl Store {
         intent: crate::guard::CommitHook<'_>,
         declared_prefixes: BTreeMap<String, String>,
     ) -> Result<(u64, Receipt)> {
-        self.replace_with_metadata(target, sources, kind, o, Some(intent), declared_prefixes)
+        self.replace_managed(target, sources, kind, o, intent, declared_prefixes, None)
     }
 
+    /// [`replace_with_intent`](Self::replace_with_intent) that may change the graphs of
+    /// the capability's owner. With a capability the replacement always goes through a
+    /// transaction, which holds the parsed sources in memory.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_managed(
+        &self,
+        target: ReplaceTarget,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        intent: crate::guard::CommitHook<'_>,
+        declared_prefixes: BTreeMap<String, String>,
+        capability: Option<crate::managed::ManagedWrite>,
+    ) -> Result<(u64, Receipt)> {
+        self.replace_with_metadata(
+            target,
+            sources,
+            kind,
+            o,
+            Some(intent),
+            declared_prefixes,
+            capability,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn replace_with_metadata(
         &self,
         target: ReplaceTarget,
@@ -11418,6 +11445,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
         declared_prefixes: BTreeMap<String, String>,
+        capability: Option<crate::managed::ManagedWrite>,
     ) -> Result<(u64, Receipt)> {
         self.check_writable_role()?;
         if let Some(a) = &o.graphs {
@@ -11455,10 +11483,21 @@ impl Store {
         }
         o.track_load(
             || crate::task::LoadInput::of(sources),
-            |o| self.replace_tracked(target, sources, kind, o, hook, declared_prefixes),
+            |o| {
+                self.replace_tracked(
+                    target,
+                    sources,
+                    kind,
+                    o,
+                    hook,
+                    declared_prefixes,
+                    capability,
+                )
+            },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace_tracked(
         &self,
         target: ReplaceTarget,
@@ -11467,9 +11506,12 @@ impl Store {
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
         declared_prefixes: BTreeMap<String, String>,
+        capability: Option<crate::managed::ManagedWrite>,
     ) -> Result<(u64, Receipt)> {
         let tracker = o.load_tracker().map(|t| &**t);
-        if self.source_plan(load_plan::Entry::Replace, sources, o, false)? == LoadPlan::Bulk {
+        let plan = self.source_plan(load_plan::Entry::Replace, sources, o, false)?;
+        // a rebuild carries no capability
+        if plan == LoadPlan::Bulk && capability.is_none() {
             return crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
                 self.replace_bulk(target, sources, kind, o, hook, declared_prefixes)
             });
@@ -11523,6 +11565,9 @@ impl Store {
             &mut early,
         )?;
         let mut txn = self.try_write_with(kind, o.clone())?;
+        if let Some(capability) = capability {
+            txn.set_managed(capability)?;
+        }
         txn.force = hook.is_some();
         let view = txn.view();
         let graphs: Vec<Id> = match &target {

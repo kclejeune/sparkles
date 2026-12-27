@@ -153,6 +153,7 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     // later marks do not reach a replica, so a primary refuses to replicate a dataset that
     // has a marked graph
     (Dataset(crate::view_contract::graphs::FILE), Inherited),
+    (Dataset(crate::mirror::FILE), Inherited),
     (Dataset(crate::store::INDEX_SETTINGS_FILE), Inherited),
     (Dataset("origin.json"), Inherited),
     // ---- the dataset's other settings

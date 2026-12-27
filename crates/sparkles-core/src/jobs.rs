@@ -169,12 +169,28 @@ pub const GIT_IMPORT_SUBMITTER: &str = "urn:x-sparkles:jobs:submitter:git-sync";
 /// The lease of a `git-import` run, longer than one Git subprocess may take.
 pub const GIT_IMPORT_LEASE_MS: u64 = 10 * 60 * 1000;
 
+/// The registered kind that promotes a version of a catalog source to a mirror (spec
+/// C30). The promotion is a commit of its own with a source manifest, and the run's
+/// checkpoint names its version.
+pub const KIND_SOURCE_MIRROR: &str = "source-mirror";
+/// The worker principal that claims `source-mirror` runs.
+pub const SOURCE_MIRROR_WORKER: &str = "urn:x-sparkles:jobs:worker:source-mirror";
+/// The submitter principal of `source-mirror` runs.
+pub const SOURCE_MIRROR_SUBMITTER: &str = "urn:x-sparkles:jobs:submitter:source-mirror";
+
+/// Whether only one of the server's own routes submits runs of `kind`, and only its
+/// worker claims them.
+pub fn reserved_kind(kind: &str) -> bool {
+    matches!(kind, KIND_GIT_IMPORT | KIND_SOURCE_MIRROR)
+}
+
 /// The kinds this build registers, with the versions it accepts.
 pub const KINDS: &[(&str, &[u32])] = &[
     (KIND_QUADS, &[1]),
     (KIND_ANALYSIS, &[1]),
     (KIND_CLASSIFY, &[1]),
     (KIND_GIT_IMPORT, &[1]),
+    (KIND_SOURCE_MIRROR, &[1]),
 ];
 
 /// Whether `kind` is a built-in kind, which only the server's own worker claims, so no
@@ -397,6 +413,17 @@ impl Definition {
             max_input_bytes: default_max_input_bytes(),
             max_output_quads: default_max_output_quads(),
             concurrency: 1,
+        }
+    }
+
+    /// A definition of the `source-mirror` kind, whose runs only the mirror route submits
+    /// and only the server claims.
+    pub fn source_mirror() -> Definition {
+        Definition {
+            kind: KIND_SOURCE_MIRROR.into(),
+            workers: vec![SOURCE_MIRROR_WORKER.into()],
+            submitters: vec![SOURCE_MIRROR_SUBMITTER.into()],
+            ..Definition::git_import()
         }
     }
 

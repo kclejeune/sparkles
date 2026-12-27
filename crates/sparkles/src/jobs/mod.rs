@@ -59,8 +59,9 @@ pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
     BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, GIT_IMPORT_LEASE_MS,
     GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_ANALYSIS, KIND_CLASSIFY, KIND_GIT_IMPORT,
-    KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind,
-    canonical_json, digest_hex, operation_id, valid_name,
+    KIND_QUADS, KIND_SOURCE_MIRROR, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER,
+    SOURCE_MIRROR_SUBMITTER, SOURCE_MIRROR_WORKER, Settings, builtin_kind, canonical_json,
+    digest_hex, operation_id, reserved_kind, valid_name,
 };
 pub use sparkles_core::store::ClonedJobs;
 

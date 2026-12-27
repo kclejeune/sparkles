@@ -32,6 +32,7 @@ pub mod jena_formats;
 pub mod jobs;
 pub mod managed;
 pub mod migrate;
+pub mod mirror;
 pub mod nesting;
 pub mod outbound;
 pub mod patch;

@@ -226,7 +226,7 @@ impl Tools<'_> {
                 .settings
                 .definitions
                 .get(def)
-                .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+                .is_some_and(|d| sparkles::jobs::reserved_kind(&d.kind))
             {
                 return Err(forbidden());
             }

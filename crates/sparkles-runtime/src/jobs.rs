@@ -100,8 +100,9 @@ pub fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     }
 }
 
-/// Git sync runs (kind `git-import`) are submitted and claimed only by the Git sync
-/// routes and their worker (F25 Phase 3), never through the generic routes.
+/// Runs of a reserved kind, those of Git sync (F25 Phase 3) and of source mirrors (C30),
+/// are submitted and claimed only by their own routes and workers, never through the
+/// generic routes.
 fn reserved_kind() -> crate::http::ApiError {
     err_code(
         StatusCode::FORBIDDEN,
@@ -115,7 +116,7 @@ fn refuse_reserved_definition(ds: &sparkles::Dataset, definition: &str) -> ApiRe
     if settings
         .definitions
         .get(definition)
-        .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+        .is_some_and(|d| sparkles::jobs::reserved_kind(&d.kind))
     {
         return Err(reserved_kind());
     }
@@ -131,10 +132,7 @@ fn generic_claim_definitions(
     let settings = jobs.settings()?.settings;
     let reserved = |name: &String| {
         settings.definitions.get(name).is_some_and(|d| {
-            matches!(
-                d.kind.as_str(),
-                sparkles::jobs::KIND_GIT_IMPORT | sparkles::jobs::KIND_ANALYSIS
-            )
+            sparkles::jobs::reserved_kind(&d.kind) || d.kind == sparkles::jobs::KIND_ANALYSIS
         })
     };
     if asked.iter().any(reserved) {
@@ -757,7 +755,7 @@ async fn retry(
         // the run's own kind, and the kind its definition has now, which its
         // successor would take
         if let Some(view) = jobs.get(id, &c)? {
-            if view.kind == sparkles::jobs::KIND_GIT_IMPORT {
+            if sparkles::jobs::reserved_kind(&view.kind) {
                 return Err(reserved_kind());
             }
             refuse_reserved_definition(&ds.dataset, &view.definition)?;

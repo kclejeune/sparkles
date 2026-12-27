@@ -37,7 +37,8 @@
 //!
 //! The output graphs of `graph` views have the owner `views`, whose settings are
 //! `view-graphs.json` (see [`crate::view_contract::graphs`]). A refused write to one of
-//! them has the code `view-graph`.
+//! them has the code `view-graph`. The graph of a mirrored catalog source has the owner
+//! `mirror`, whose settings are `mirror.json` (see [`crate::mirror`]).
 //!
 //! The registry is shared by the dataset's main store and all its branches, including
 //! branches created before the registry was enabled. Branch directories do not copy
@@ -112,6 +113,8 @@ pub enum OwnerKind {
     Jobs,
     /// The `graph` views (spec F13 §2.3), whose settings are `view-graphs.json`.
     Views,
+    /// The mirror of a catalog source (spec C30), whose settings are `mirror.json`.
+    Mirror,
     /// A further owner for the engine's own tests.
     #[cfg(test)]
     Test,
@@ -120,12 +123,18 @@ pub enum OwnerKind {
 impl OwnerKind {
     /// Every owner this build knows.
     #[cfg(not(test))]
-    pub const ALL: [OwnerKind; 3] = [OwnerKind::Evidence, OwnerKind::Jobs, OwnerKind::Views];
-    #[cfg(test)]
     pub const ALL: [OwnerKind; 4] = [
         OwnerKind::Evidence,
         OwnerKind::Jobs,
         OwnerKind::Views,
+        OwnerKind::Mirror,
+    ];
+    #[cfg(test)]
+    pub const ALL: [OwnerKind; 5] = [
+        OwnerKind::Evidence,
+        OwnerKind::Jobs,
+        OwnerKind::Views,
+        OwnerKind::Mirror,
         OwnerKind::Test,
     ];
 
@@ -135,6 +144,7 @@ impl OwnerKind {
             OwnerKind::Evidence => "evidence",
             OwnerKind::Jobs => "jobs",
             OwnerKind::Views => "views",
+            OwnerKind::Mirror => "mirror",
             #[cfg(test)]
             OwnerKind::Test => "test",
         }
@@ -151,6 +161,7 @@ impl OwnerKind {
             OwnerKind::Evidence => "evidence.json",
             OwnerKind::Jobs => crate::jobs::FILE,
             OwnerKind::Views => crate::view_contract::graphs::FILE,
+            OwnerKind::Mirror => crate::mirror::FILE,
             #[cfg(test)]
             OwnerKind::Test => "managed-test.json",
         }
@@ -182,6 +193,7 @@ impl OwnerKind {
             }
             OwnerKind::Jobs => crate::jobs::check_settings(bytes, profile),
             OwnerKind::Views => crate::view_contract::graphs::check_settings(bytes, profile),
+            OwnerKind::Mirror => crate::mirror::check_settings(bytes, profile),
             #[cfg(test)]
             OwnerKind::Test => None,
         }
@@ -193,6 +205,7 @@ impl OwnerKind {
             OwnerKind::Evidence => profile == 1,
             OwnerKind::Jobs => crate::jobs::supports_profile(profile),
             OwnerKind::Views => profile == crate::view_contract::graphs::PROFILE,
+            OwnerKind::Mirror => profile == crate::mirror::PROFILE,
             #[cfg(test)]
             OwnerKind::Test => profile == 1,
         }
@@ -652,6 +665,14 @@ pub(crate) fn protected_by(owner: OwnerKind, iri: &str) -> Error {
             ManagedErrorKind::ViewGraph,
             format!(
                 "graph <{iri}> is the output of a view, and only the view writes it; delete the view first"
+            ),
+        );
+    }
+    if owner == OwnerKind::Mirror {
+        return ManagedError::error(
+            ManagedErrorKind::Protected,
+            format!(
+                "graph <{iri}> is a mirror of a catalog source, and only a promotion writes it"
             ),
         );
     }

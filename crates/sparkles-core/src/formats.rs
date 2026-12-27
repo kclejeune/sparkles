@@ -1150,6 +1150,8 @@ pub const SETTINGS: &[SettingsFile] = &[
         crate::view_contract::graphs::FILE,
         crate::view_contract::graphs::FORMAT,
     ),
+    // the mirrored catalog source (spec C30, phase 3B)
+    ds(crate::mirror::FILE, crate::mirror::FORMAT),
     // durable source holds (see `crate::holds`): format 2 adds cross-dataset `forDatasetId`
     ds(crate::holds::FILE, crate::holds::FORMAT),
     // replication role, followers, holds and crash-safe promotion marker (spec F10):
@@ -1215,6 +1217,7 @@ pub const WRITE_FENCED_SETTINGS: &[&str] = &[
     "evidence.json",
     "jobs.json",
     crate::view_contract::graphs::FILE,
+    crate::mirror::FILE,
 ];
 
 /// Dataset settings files that refuse the open only when they are of a newer version.
