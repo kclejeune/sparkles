@@ -63,7 +63,8 @@ class AuthStore {
    * `whoami` leaves `who` undefined, which confirms nothing.
    */
   get serverAdmin() {
-    return !!this.who && this.error === null && this.hasServer('server-admin');
+    // A recheck retains the previous caller until the new answer arrives.
+    return !!this.who && !this.rechecking && this.error === null && this.hasServer('server-admin');
   }
 
   /**

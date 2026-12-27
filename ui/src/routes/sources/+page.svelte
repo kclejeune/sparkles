@@ -2,6 +2,7 @@
   // The resource catalog: its records, the datasets that use them and the running operations.
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtCount, fmtInt } from '$lib/format';
   import { useCommands } from '$lib/launcher.svelte';
   import { routes } from '$lib/routes';
@@ -125,7 +126,7 @@
       <button class="btn" onclick={refresh} disabled={refreshing}>
         <Icon name="refresh" size={14} /> Refresh
       </button>
-      {#if sourceCatalog.admin}
+      {#if auth.serverAdmin && sourceCatalog.admin}
         <a class="btn" href="{routes.base}/admin/storage#source-store">Store totals</a>
       {/if}
       {#if canLoad}

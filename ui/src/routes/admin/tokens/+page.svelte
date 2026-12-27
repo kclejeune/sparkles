@@ -25,7 +25,7 @@
   let created = $state<(authApi.TokenInfo & { token: string }) | null>(null);
   let copied = $state(false);
 
-  const admin = $derived(auth.hasServer('server-admin'));
+  const admin = $derived(auth.serverAdmin);
 
   async function refresh() {
     loading = true;

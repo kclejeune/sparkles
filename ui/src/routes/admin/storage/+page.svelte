@@ -531,7 +531,7 @@
       {/if}
     </section>
   {/if}
-  {#if sourceCatalog.visible && sourceCatalog.admin}<SourceStorePanel />{/if}
+  {#if auth.serverAdmin && sourceCatalog.visible && sourceCatalog.admin}<SourceStorePanel />{/if}
 </div>
 
 <ConfirmDangerModal

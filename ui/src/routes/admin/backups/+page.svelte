@@ -24,7 +24,7 @@
   /** Bumped when a backup task finishes or data changes: tabs reload. */
   let kick = $state(0);
 
-  const admin = $derived(auth.hasServer('server-admin'));
+  const admin = $derived(auth.serverAdmin);
   const urlTab = $derived((page.url.searchParams.get('tab') ?? 'backups') as Tab);
   const tabs = $derived<{ id: Tab; label: string; icon: string }[]>([
     { id: 'backups', label: 'Snapshots', icon: 'archive' },
