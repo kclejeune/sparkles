@@ -813,6 +813,30 @@ export interface QueryDescribeOptions extends DescribeOptions {
   handler?: DescribeCallback;
 }
 
+/**
+ * A plain copy of a caller's options, which reads each one once. A spread leaves out the ones
+ * that an object inherits or hides, so `keys` names the ones that the operation takes.
+ *
+ * @internal
+ */
+export function ownOptions<T extends object>(options: T, keys: readonly string[]): T {
+  if (Object.prototype.toString.call(options) !== '[object Object]') return options;
+  const own = { ...options } as T & Record<string, unknown>;
+  const prototype = Object.getPrototypeOf(options);
+  // most calls pass an object literal, which has nothing more to give
+  if (
+    (prototype === Object.prototype || prototype === null) &&
+    Object.getOwnPropertyNames(options).length === Object.keys(own).length
+  )
+    return own;
+  for (const key of keys) {
+    if (Object.hasOwn(own, key)) continue;
+    const value = (options as Record<string, unknown>)[key];
+    if (value !== undefined) (own as Record<string, unknown>)[key] = value;
+  }
+  return own;
+}
+
 /** Reject unsupported controls before calling a transport or opening a cursor. */
 export function supportedOptions(operation: string, options: object, keys: readonly string[]) {
   if (!options || Object.prototype.toString.call(options) !== '[object Object]')
@@ -855,11 +879,9 @@ export function describeOptions(value: DescribeMode | DescribeOptions): Describe
 export type QueryDefaults = Omit<QueryOptions, 'signal' | 'onProgress' | 'bindings'>;
 
 export function snapshotDefaults(defaults: QueryDefaults = {}): QueryDefaults {
-  supportedOptions(
-    'Query defaults',
-    defaults,
-    queryKeys.filter((k) => k !== 'signal' && k !== 'bindings'),
-  );
+  const keys = queryKeys.filter((k) => k !== 'signal' && k !== 'bindings');
+  defaults = ownOptions(defaults, keys);
+  supportedOptions('Query defaults', defaults, keys);
   // A function cannot be cloned, and the resolved DESCRIBE options are flat.
   const { factory, describe, ...data } = resolveQueryOptions({}, defaults);
   return {
@@ -896,7 +918,8 @@ export function queryDescribeOptions(
   return { ...describeOptions(rest), handler };
 }
 
-const queryKeys = [
+/** @internal */
+export const queryKeys: readonly string[] = [
   'signal',
   'timeout',
   'baseIri',
@@ -927,7 +950,9 @@ export function resolveQueryOptions<T extends QueryOptions>(
   options: T,
   extra: readonly string[] = [],
 ): QueryOptions & T {
-  supportedOptions('Query', options, [...queryKeys, ...extra]);
+  const keys = extra.length ? [...queryKeys, ...extra] : queryKeys;
+  options = ownOptions(options, keys);
+  supportedOptions('Query', options, keys);
   const q = { ...defaults, ...options };
   // Null historically means inherit for these two read controls.
   if (q.at === null) delete q.at;

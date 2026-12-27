@@ -4,7 +4,9 @@ import {
   QueryTimeoutError,
   UnsupportedError,
   snapshotDefaults,
+  ownOptions,
   supportedOptions,
+  updateKeys,
   type OperationOptions,
   type UpdateOptions,
   type QueryDefaults,
@@ -376,6 +378,7 @@ export class Catalog {
     target: string,
     options: UpdateOptions,
   ) {
+    options = ownOptions(options, [...updateKeys, 'onProgress']);
     if (options.dryRun || options.ifHead !== undefined)
       throw new UnsupportedError('Restore does not support dryRun or ifHead');
     this.check();

@@ -3,6 +3,8 @@ import {
   Bindings,
   factory,
   decodeTerm,
+  ownOptions,
+  queryKeys,
   resolveQueryOptions,
   supportedOptions,
   nativeError,
@@ -67,7 +69,7 @@ export class PreparedQuery {
     options: PreparedQueryOptions = {},
   ): QueryOptions {
     if (this.closed) throw new InvalidInputError('PreparedQuery is closed');
-    return bindings !== undefined ? { ...options, bindings } : options;
+    return bindings !== undefined ? { ...ownOptions(options, queryKeys), bindings } : options;
   }
   async query(
     bindings?: Record<string, RDF.Term> | Bindings,
@@ -120,7 +122,10 @@ export class PreparedQuery {
   ): Promise<BindingsResult | QuadsResult> {
     if (options.execution !== undefined && options.execution !== 'streaming')
       throw new UnsupportedError('A prepared cursor requires streaming execution');
-    const r = await this.query(bindings, { ...options, execution: 'streaming' });
+    const r = await this.query(bindings, {
+      ...ownOptions(options, queryKeys),
+      execution: 'streaming',
+    });
     if (r.type === 'boolean')
       throw new InvalidInputError('ASK queries cannot be opened as a streaming cursor');
     return r;

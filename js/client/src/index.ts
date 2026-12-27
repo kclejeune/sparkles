@@ -414,17 +414,29 @@ function writeHeaders(options: UpdateOptions, sparkles: boolean): Headers {
 
 // `fetch` reads these by name, so an object may also inherit them.
 const INIT_KEYS = [
-  ...['method', 'body', 'signal', 'redirect', 'credentials', 'cache', 'mode', 'referrer'],
+  ...[
+    'method',
+    'headers',
+    'body',
+    'signal',
+    'redirect',
+    'credentials',
+    'cache',
+    'mode',
+    'referrer',
+  ],
   ...['referrerPolicy', 'integrity', 'keepalive', 'duplex', 'priority', 'window', 'dispatcher'],
 ];
 /** A copy of what `fetch` reads of `init`, whose body can be sent again when `replay` is set. */
 function snapshotInit(init: RequestInit, replay: boolean): RequestInit {
-  const copy: Record<string, unknown> = { ...init, headers: new Headers(init.headers) };
+  // each field is read once, since a getter may give another value the next time
+  const copy: Record<string, unknown> = {};
   for (const key of INIT_KEYS) {
     const value = (init as Record<string, unknown>)[key];
     if (value !== undefined) copy[key] = value;
   }
-  const { body } = init;
+  copy.headers = new Headers(copy.headers as HeadersInit | undefined);
+  const { body } = copy;
   // the first request copies the body at once, so only a retry reads it again
   if (!replay) return copy;
   if (body instanceof ArrayBuffer) copy.body = body.slice(0);

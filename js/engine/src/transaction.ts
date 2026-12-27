@@ -1,5 +1,6 @@
 import type * as RDF from '@rdfjs/types';
 import {
+  ownOptions,
   resolveQueryOptions,
   supportedOptions,
   nativeError,
@@ -256,7 +257,7 @@ export class Transaction extends Queryable {
     );
   }
   async update(text: string, options: UpdateOptions = {}) {
-    supportedOptions('Transaction update', options, [
+    const keys = [
       'signal',
       'timeout',
       'baseIri',
@@ -264,7 +265,9 @@ export class Transaction extends Queryable {
       'aggregateErrors',
       'dryRun',
       'ifHead',
-    ]);
+    ];
+    options = ownOptions(options, keys);
+    supportedOptions('Transaction update', options, keys);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use dataset update dryRun');
     if (options.ifHead !== undefined)
@@ -287,13 +290,9 @@ export class Transaction extends Queryable {
       'signal' | 'timeout' | 'includeInferred' | 'inference' | 'maxMemoryBytes'
     > = {},
   ): Promise<Configuration> {
-    supportedOptions('Transaction algorithmStats', options, [
-      'signal',
-      'timeout',
-      'includeInferred',
-      'inference',
-      'maxMemoryBytes',
-    ]);
+    const keys = ['signal', 'timeout', 'includeInferred', 'inference', 'maxMemoryBytes'];
+    options = ownOptions(options, keys);
+    supportedOptions('Transaction algorithmStats', options, keys);
     const wanted = JSON.stringify(request);
     const text = await this.call(
       options,

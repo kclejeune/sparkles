@@ -171,3 +171,50 @@ test('a request keeps the fields that its init inherits or hides', async () => {
   const client = new SparklesClient('http://example.test', { fetch });
   await assert.rejects(client.request('/$/ping', init), CancelledError);
 });
+
+test('a request reads each field of its init once', async () => {
+  const fields = {
+    method: ['POST', 'PUT'],
+    headers: [{ 'x-test': 'a' }, { 'x-test': 'b' }],
+    body: [Buffer.from('a'), Buffer.from('b')],
+    signal: [new AbortController().signal, AbortSignal.abort()],
+  };
+  for (const enumerable of [true, false]) {
+    const reads = {};
+    const init = {};
+    for (const [key, values] of Object.entries(fields))
+      Object.defineProperty(init, key, {
+        enumerable,
+        get() {
+          reads[key] = (reads[key] ?? 0) + 1;
+          return values[Math.min(reads[key], 2) - 1];
+        },
+      });
+    const sent = [];
+    const fetch = async (request) => {
+      sent.push([request.method, request.headers.get('x-test'), await request.text()]);
+      return new Response('', {
+        status: sent.length === 1 ? 503 : 200,
+        headers: { 'retry-after': '0' },
+      });
+    };
+    await new SparklesClient('http://example.test', { fetch }).request('/$/ping', init, true);
+    assert.deepEqual(reads, { method: 1, headers: 1, body: 1, signal: 1 });
+    assert.deepEqual(sent, [
+      ['POST', 'a', 'a'],
+      ['POST', 'a', 'a'],
+    ]);
+  }
+});
+
+test('a query stops at a signal that its options inherit or hide', async () => {
+  const fetch = async () => assert.fail('an aborted request was sent');
+  const ds = new SparklesClient('http://example.test', { fetch }).dataset('wiki');
+  const signal = AbortSignal.abort();
+  for (const options of [
+    Object.create({ signal }),
+    Object.defineProperty({}, 'signal', { value: signal }),
+  ])
+    for (const method of ['query', 'ask', 'explain'])
+      await assert.rejects(ds[method]('ASK {}', options), CancelledError);
+});

@@ -32,6 +32,7 @@ import {
   Repository,
   factory,
   BudgetExceededError,
+  BusyError,
   ConflictError,
   InvalidInputError,
   NotFoundError,
@@ -340,6 +341,32 @@ test('a transaction checks an ifHead that its options inherit', async (t) => {
   ])
     await assert.rejects(ds.transaction(write, options), ConflictError);
   assert.equal(await ds.count(), 1n);
+});
+test('an update keeps the dryRun and noWait that its options inherit or hide', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  const UPDATE = 'INSERT DATA { <urn:s> <urn:p> 1 }';
+  const shapes = [
+    (options) => Object.create(options),
+    (options) =>
+      Object.defineProperties(
+        {},
+        Object.fromEntries(Object.entries(options).map(([key, value]) => [key, { value }])),
+      ),
+  ];
+  for (const shaped of shapes) {
+    await ds.update(UPDATE, shaped({ dryRun: true }));
+    assert.equal(await ds.count(), 0n);
+    const tx = await ds.beginTransaction();
+    for (const write of [
+      () => ds.update(UPDATE, shaped({ noWait: true, timeout: 5000 })),
+      () => ds.load('<urn:s> <urn:p> 1 .', shaped({ format: 'ttl', noWait: true, timeout: 5000 })),
+    ])
+      await assert.rejects(write, BusyError);
+    await tx.rollback();
+  }
+  const options = Object.create({ signal: AbortSignal.abort(new Error('stopped')) });
+  for (const read of ['ask', 'explain', 'query'])
+    await assert.rejects(ds[read]('ASK {}', options), { message: 'stopped' });
 });
 test('a change feed starts after the given commit', { timeout: 30000 }, async (t) => {
   const ds = t.resource(Dataset.memory());

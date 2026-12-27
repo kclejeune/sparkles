@@ -14,6 +14,7 @@ const { control } = createRequire(import.meta.url)(addon);
 const { Catalog, Dataset, Repository, factory, parse, serialize } =
   await import('../dist/index.js');
 
+const SELECT = 'SELECT * { ?s ?p ?o }';
 const UPDATE = 'INSERT DATA { <urn:s> <urn:p> 1 }';
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -84,11 +85,29 @@ for (const [shape, shaped] of Object.entries(SHAPES)) {
     control.wait = turn;
     const catalog = Catalog.memory();
     const ds = await catalog.create('d');
+    const prepared = await ds.prepare(SELECT);
     const stalled = async function* () {
       yield '';
       await new Promise(() => {});
     };
     const calls = {
+      query: (o) => ds.query(SELECT, o),
+      select: (o) => ds.select(SELECT, o),
+      ask: (o) => ds.ask('ASK {}', o),
+      explain: (o) => ds.explain(SELECT, o),
+      queryToStream: (o) => ds.queryToStream(SELECT, o),
+      'a stored query': (o) => ds.queries.run('q', {}, o),
+      'a prepared query': (o) => prepared.select({}, o),
+      'a prepared query without bindings': (o) => prepared.select(undefined, o),
+      'a prepared cursor': (o) => prepared.cursor({}, o),
+      'a transaction query': async (o) => {
+        const tx = await ds.beginTransaction();
+        try {
+          return await tx.ask('ASK {}', o);
+        } finally {
+          await tx.rollback();
+        }
+      },
       update: (o) => ds.update(UPDATE, o),
       addAll: (o) => ds.addAll([quad], o),
       transaction: (o) => ds.transaction((tx) => tx.add(quad), o),
@@ -107,7 +126,17 @@ for (const [shape, shaped] of Object.entries(SHAPES)) {
       await assert.rejects(async () => call(shaped({ signal })), { message: 'stopped' }, name);
     }
     control.wait = () => new Promise((resolve) => setTimeout(resolve, 50));
-    for (const name of ['update', 'addAll', 'load', 'a streaming load', 'prepare', 'parse'])
+    for (const name of [
+      'query',
+      'ask',
+      'explain',
+      'update',
+      'addAll',
+      'load',
+      'a streaming load',
+      'prepare',
+      'parse',
+    ])
       await assert.rejects(
         calls[name](shaped({ timeout: 5 })),
         { name: 'QueryTimeoutError' },
@@ -127,6 +156,50 @@ for (const [shape, shaped] of Object.entries(SHAPES)) {
     await ds.close();
   });
 }
+
+for (const [shape, shaped] of Object.entries(SHAPES))
+  test(`${shape} write controls reach the addon`, async () => {
+    control.reset();
+    control.wait = turn;
+    const catalog = Catalog.memory();
+    const ds = await catalog.create('d');
+    const repository = await Repository.open({ name: 'r', type: 'fs', path: 'unused' });
+    const sent = async (method, call, at = 2) => {
+      control.log = [];
+      await call();
+      return JSON.parse(control.log.find(([name]) => name === method)[at]);
+    };
+    const message = { noWait: true, message: 'm' };
+    assert.deepEqual(
+      await sent('NativeDataset.update', () =>
+        ds.update(UPDATE, shaped({ ...message, dryRun: true, ifHead: 0n })),
+      ),
+      { ...message, dryRun: true, ifHead: '0' },
+    );
+    const load = { ...message, format: 'nt', baseIri: 'urn:base', lenient: true };
+    for (const [method, call, at] of [
+      ['NativeDataset.loadBuffer', () => ds.load('', shaped(load)), 2],
+      ['NativeDataset.loadPaths', () => ds.loadFiles(['a'], shaped(load)), 1],
+    ])
+      assert.deepEqual(await sent(method, call, at), load);
+    assert.deepEqual(
+      await sent('NativeDataset.admin', () => ds.compact(shaped({ noWait: true })), 3),
+      { noWait: true },
+    );
+    const gc = await sent('NativeRepository.admin', () => repository.gc(shaped({ dryRun: true })));
+    assert.equal(gc.dryRun, true);
+    // calls without a dry run refuse one instead of writing
+    for (const call of [
+      () => ds.load('', shaped({ dryRun: true })),
+      () => ds.addAll([quad], shaped({ dryRun: true })),
+      () => ds.compact(shaped({ dryRun: true })),
+      () => ds.backups(repository).create('b', shaped({ dryRun: true })),
+      () => catalog.restore(repository, 'b', 'made', shaped({ dryRun: true })),
+    ])
+      await assert.rejects(call, { name: 'UnsupportedError' });
+    await catalog.close();
+    await repository.close();
+  });
 
 test('records without a prototype are copied', async () => {
   control.reset();

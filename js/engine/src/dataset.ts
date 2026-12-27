@@ -9,6 +9,8 @@ import {
   encodeTerm,
   decodeTerm,
   addWireTerms,
+  ownOptions,
+  queryKeys,
   resolveQueryOptions,
   snapshotDefaults,
   supportedOptions,
@@ -157,7 +159,8 @@ export class Dataset extends Queryable implements QueryAdministration {
     this.administration = new Administration(
       this.admin.bind(this),
       (name) => this.branch(name),
-      async (name, params, { version, ...request }) => {
+      async (name, params, given) => {
+        const { version, ...request } = ownOptions(given, [...queryKeys, 'version']);
         const options = this.queryOptions(request);
         return this.result(
           await this.run<NativeResult>(options, (cancel) =>
@@ -300,7 +303,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     return {
       ...admin,
       run: async (request: Configuration, options: QueryOptions = {}) => {
-        const read = capture(options);
+        const read = capture(options, queryKeys);
         return this.query(await admin.queryText(request, false), read);
       },
     };
@@ -344,8 +347,12 @@ export class Dataset extends Queryable implements QueryAdministration {
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
+    const control = (keys: readonly string[]) => {
+      options = ownOptions(options, keys);
+      supportedOptions(op, options, keys);
+    };
     if (op === 'algo.stats') {
-      supportedOptions(op, options, [
+      control([
         'timeout',
         'signal',
         'onProgress',
@@ -362,7 +369,7 @@ export class Dataset extends Queryable implements QueryAdministration {
       )
         throw new InvalidInputError('at must be a commit, date or snapshot reference');
     } else if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
-      supportedOptions(op, options, [
+      control([
         'timeout',
         'signal',
         'onProgress',
@@ -382,7 +389,7 @@ export class Dataset extends Queryable implements QueryAdministration {
         'namedGraphs',
       ]);
     } else {
-      supportedOptions(op, options, adminOptions(op, lock));
+      control(adminOptions(op, lock));
     }
     // Only these operations can return a valid answer after a stop request.
     const answersWhenStopped =
@@ -446,7 +453,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     return this.admin<Configuration>('stats', { at: options.at }, options, false);
   }
   async explain(query: string, options: QueryOptions = {}) {
-    const { onProgress, ...read } = options;
+    const { onProgress, ...read } = ownOptions(options, [...queryKeys, 'onProgress']);
     options = { ...resolveQueryOptions({}, read), onProgress };
     const result = await this.admin<{ text: string; plan: Configuration }>(
       'explain',
@@ -520,7 +527,9 @@ export class Dataset extends Queryable implements QueryAdministration {
     name = 'clone',
     options: QueryOptions & { graphs?: string[]; jobs?: boolean } = {},
   ) {
-    supportedOptions('Clone', options, ['signal', 'timeout', 'onProgress', 'graphs', 'at', 'jobs']);
+    const keys = ['signal', 'timeout', 'onProgress', 'graphs', 'at', 'jobs'];
+    options = ownOptions(options, keys);
+    supportedOptions('Clone', options, keys);
     cloneJobs('Clone', options);
     const progress = makeProgress(options.onProgress);
     try {
@@ -570,8 +579,9 @@ export class Dataset extends Queryable implements QueryAdministration {
     const call = async <T>(
       op: string,
       args: Configuration = {},
-      o: UpdateOptions = {},
+      options: UpdateOptions = {},
     ): Promise<T> => {
+      const o = ownOptions(options, [...updateKeys, 'onProgress']);
       if (o.dryRun || o.ifHead !== undefined)
         throw new UnsupportedError('Backup operations do not support dryRun or ifHead');
       const progress = makeProgress(o.onProgress);
@@ -683,7 +693,14 @@ export class Dataset extends Queryable implements QueryAdministration {
   ) {
     const ds = this;
     ds.check();
-    const { after: start = 0, ...page } = capture(options);
+    const { after: start = 0, ...page } = capture(options, [
+      'signal',
+      'timeout',
+      'onProgress',
+      'after',
+      'maxCommits',
+      'maxQuads',
+    ]);
     const controller = new AbortController();
     let closed = false;
     let ending: Promise<void> | undefined;
@@ -848,11 +865,13 @@ export class Dataset extends Queryable implements QueryAdministration {
    * with the `baseIri` and `prefixes` fixed here.
    */
   async prepare(text: string, options: PrepareOptions = {}): Promise<PreparedQuery> {
-    supportedOptions('Prepare', options, ['signal', 'timeout', 'baseIri', 'prefixes']);
+    const keys = ['signal', 'timeout', 'baseIri', 'prefixes'];
+    options = capture(options, keys);
+    supportedOptions('Prepare', options, keys);
     options = {
       baseIri: this.queryDefaults.baseIri,
       prefixes: this.queryDefaults.prefixes,
-      ...capture(options),
+      ...options,
     };
     const handle = await this.run<NativePreparedQuery>(options, () =>
       this.handle.prepare(
@@ -884,7 +903,11 @@ export class Dataset extends Queryable implements QueryAdministration {
   }
   /** @internal */
   async executePrepared(handle: NativePreparedQuery, options: QueryOptions): Promise<QueryResult> {
-    options = this.queryOptions({ baseIri: undefined, prefixes: undefined, ...options });
+    options = this.queryOptions({
+      baseIri: undefined,
+      prefixes: undefined,
+      ...ownOptions(options, queryKeys),
+    });
     return this.run(options, (cancel) =>
       handle.execute(queryWireOptions(options, cancel), cancel),
     ).then((res) => this.result(res, options));
@@ -908,6 +931,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     return r as unknown as BindingsResult | QuadsResult;
   }
   async update(text: string, options: UpdateOptions = {}) {
+    options = ownOptions(options, updateKeys);
     supportedOptions('Update', options, updateKeys);
     return updateResult(
       await this.run<string>(
@@ -1103,17 +1127,11 @@ export class Dataset extends Queryable implements QueryAdministration {
     return names.map(storedGraphName);
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
-    supportedOptions('Transaction', options, [
-      'signal',
-      'timeout',
-      'noWait',
-      'message',
-      'ifHead',
-      'dryRun',
-    ]);
+    const keys = ['signal', 'timeout', 'noWait', 'message', 'ifHead', 'dryRun'];
+    options = capture(options, keys);
+    supportedOptions('Transaction', options, keys);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use update dryRun');
-    options = capture(options);
     const started = performance.now();
     const handle = await this.run<NativeTransaction>(
       options,
@@ -1166,7 +1184,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     input: RdfInput,
     options: LoadOptions = {},
   ): Promise<{ inserted: bigint; receipt: CommitReceipt }> {
-    checkLoadOptions(options);
+    options = checkLoadOptions(options);
     if (options.transfer && !(input instanceof Uint8Array))
       throw new UnsupportedError('transfer requires a whole Uint8Array input');
     if (input && typeof input === 'object' && 'path' in input)
@@ -1330,7 +1348,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     paths: string[],
     options: LoadOptions = {},
   ): Promise<{ inserted: bigint; receipt: CommitReceipt }> {
-    checkLoadOptions(options);
+    options = checkLoadOptions(options);
     if (options.transfer) throw new UnsupportedError('File loads cannot transfer a buffer');
     const json = JSON.stringify({
       ...JSON.parse(wireOptions(options)),

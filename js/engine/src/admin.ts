@@ -1,4 +1,5 @@
 import type { Dataset } from './index.js';
+import { adminOptions } from './admin-options.js';
 import { capture } from './options.js';
 import type {
   RDF,
@@ -383,7 +384,11 @@ export class Administration {
       axioms: (
         o: OntologyAxiomQuery & OperationOptions & { batch?: number } = {},
       ): AsyncIterable<OntologyAxiom> => {
-        const { batch = 1000, timeout, ...rest } = capture(o);
+        const {
+          batch = 1000,
+          timeout,
+          ...rest
+        } = capture(o, [...adminOptions('ontology.axioms', false), 'batch']);
         return {
           [Symbol.asyncIterator]: async function* () {
             let offset = 0;

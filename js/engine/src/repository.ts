@@ -2,6 +2,7 @@ import {
   nativeError,
   InvalidInputError,
   QueryTimeoutError,
+  ownOptions,
   type OperationOptions,
 } from '@sparkles-rdf/common';
 import { native, type NativeRepository } from './native.js';
@@ -78,7 +79,11 @@ export class Repository {
     }
   }
   list(options: OperationOptions & { dataset?: string; before?: string; limit?: number } = {}) {
-    return this.call<Configuration[]>('list', { ...options }, options);
+    return this.call<Configuration[]>(
+      'list',
+      ownOptions(options, ['dataset', 'before', 'limit']) as Configuration,
+      options,
+    );
   }
   stats(o?: OperationOptions) {
     return this.call<Configuration>('stats', {}, o);
@@ -90,7 +95,11 @@ export class Repository {
     return this.call<Configuration>('verify', { names }, o);
   }
   gc(options: OperationOptions & { dryRun?: boolean } = {}) {
-    return this.call<Configuration>('gc', { ...options }, options);
+    return this.call<Configuration>(
+      'gc',
+      ownOptions(options, ['dryRun']) as Configuration,
+      options,
+    );
   }
   locks(o?: OperationOptions) {
     return this.call<Configuration[]>('locks', {}, o);

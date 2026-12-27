@@ -32,6 +32,7 @@ export type ParseOptions = SerializeOptions & {
   factory?: RDF.DataFactory;
 };
 
+const streamKeys = ['signal', 'timeout', 'format', 'compression', 'baseIri', 'lenient', 'factory'];
 const encoder = new TextEncoder();
 const CHUNK = 64 << 10;
 type Stopped = { stopped: true };
@@ -181,7 +182,7 @@ export function parse(
   options: ParseOptions = {},
 ): AsyncIterableIterator<RDF.Quad> {
   // The input is read from the first `next()`, when the caller may have changed its object.
-  options = capture(options);
+  options = capture(options, streamKeys);
   let life: Lifetime | undefined;
   let handle: NativeRdfParser | undefined;
   let ended = false;
@@ -287,7 +288,7 @@ export function serialize(
   quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>,
   options: SerializeOptions = {},
 ): ReadableStream<Uint8Array> {
-  options = capture(options);
+  options = capture(options, streamKeys);
   const life = new Lifetime(options);
   let handle: NativeRdfSerializer | undefined;
   try {

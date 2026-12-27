@@ -5,6 +5,7 @@ import {
   factory,
   encodeTerm,
   decodeTerm,
+  ownOptions,
   resolveQueryOptions,
   supportedOptions,
   updateKeys,
@@ -122,22 +123,25 @@ export interface LoadOptions extends UpdateOptions {
   compression?: string;
   lenient?: boolean;
 }
-export function checkLoadOptions(options: LoadOptions) {
-  supportedOptions('Load', options, [
-    'signal',
-    'timeout',
-    'onProgress',
-    'baseIri',
-    'format',
-    'lenient',
-    'compression',
-    'toGraph',
-    'transfer',
-    'noWait',
-    'message',
-    'ifHead',
-    'dryRun',
-  ]);
+const loadKeys = [
+  'signal',
+  'timeout',
+  'onProgress',
+  'baseIri',
+  'format',
+  'lenient',
+  'compression',
+  'toGraph',
+  'transfer',
+  'noWait',
+  'message',
+  'ifHead',
+  'dryRun',
+];
+/** A load's own copy of its options, once they are checked. */
+export function checkLoadOptions(options: LoadOptions): LoadOptions {
+  options = ownOptions(options, loadKeys);
+  supportedOptions('Load', options, loadKeys);
   if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
   if (options.transfer !== undefined && typeof options.transfer !== 'boolean')
     throw new InvalidInputError('transfer must be boolean');
@@ -149,6 +153,7 @@ export function checkLoadOptions(options: LoadOptions) {
   if (options.timeout === 0) throw new QueryTimeoutError();
   if (options.timeout !== undefined && options.timeout > 0x7fff_ffff)
     throw new InvalidInputError('timeout must be a nonnegative 32-bit integer');
+  return options;
 }
 /** Controls of a result that is read as a byte stream. */
 export interface ByteStreamOptions {
@@ -326,17 +331,14 @@ export function wireObject(options: QueryOptions | UpdateOptions, cancel?: Nativ
     throw new InvalidInputError('timeout must be a nonnegative integer');
   return object;
 }
-/** Options that calls read by name, so an object may also inherit them or hide them from a copy. */
-const NAMED = [
-  ...['signal', 'timeout', 'onProgress', 'noWait', 'ifHead', 'at', 'dryRun', 'message'],
-  ...['after', 'batch', 'factory'],
-];
 /**
  * A copy of the options that a call reads again after it has returned, since the caller may
  * change its object meanwhile. The arrays, records and dates that options hold are copied too.
+ * `keys` names the options that the object may also inherit or hide.
  */
-export function capture<T extends object>(options: T): T {
-  if (Object.prototype.toString.call(options) !== '[object Object]') return options;
+export function capture<T extends object>(options: T, keys: readonly string[]): T {
+  const captured = ownOptions(options, keys);
+  if (captured === options) return options;
   const copy = (key: string, value: unknown) => {
     // a data factory is an object to call, whatever its prototype
     if (key === 'factory') return value;
@@ -346,13 +348,7 @@ export function capture<T extends object>(options: T): T {
     const prototype = Object.getPrototypeOf(value);
     return prototype === Object.prototype || prototype === null ? { ...value } : value;
   };
-  const captured = Object.fromEntries(Object.entries(options).map(([k, v]) => [k, copy(k, v)]));
-  for (const key of NAMED) {
-    if (key in captured) continue;
-    const value = (options as Record<string, unknown>)[key];
-    if (value !== undefined) captured[key] = copy(key, value);
-  }
-  return captured as T;
+  return Object.fromEntries(Object.entries(captured).map(([k, v]) => [k, copy(k, v)])) as T;
 }
 export function updateResult(text: string): UpdateResult {
   const v = JSON.parse(text);
