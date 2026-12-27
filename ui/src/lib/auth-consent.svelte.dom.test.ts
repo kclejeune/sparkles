@@ -738,6 +738,10 @@ test('a withdrawal is never sent for a caller who did not consent to it', async 
   expect(server.writes).toEqual([true]);
 });
 
+/** The draft branch that the dialog links to. */
+const namedDraft = () =>
+  document.querySelector('a[href*="branch=withdrawal-"]')?.textContent?.trim();
+
 /** What takes the comparison or the write away from Alice. */
 const ENDINGS = {
   'another caller': async () => {
@@ -770,6 +774,45 @@ test('a comparison withdraws on its draft and publishes what it finds', async ()
   });
 });
 
+test('a published comparison names its draft only to the caller who ran it', async () => {
+  await withDialog(explorer, async () => {
+    button(COMPARE)?.click();
+    await settle();
+    expect(namedDraft()).toBe(server.draft);
+    for (const [name, shown] of [
+      ['bob', undefined],
+      ['alice', server.draft],
+    ] as const) {
+      server.caller = { name, grant: 'admin' };
+      void auth.recheck();
+      await settle();
+      expect(namedDraft()).toBeUndefined();
+      server.take(0)?.answer(true);
+      await settle();
+      expect(namedDraft()).toBe(shown);
+    }
+  });
+});
+
+test('a new preview does not name the draft of the one before it', async () => {
+  await withDialog(explorer, async () => {
+    server.hold.add('branch');
+    button(COMPARE)?.click();
+    await settle();
+    page.allows = false;
+    await settle();
+    const again = button('Preview again') ?? button('Preview withdrawal');
+    expect(again).toBeDefined();
+    again?.click();
+    await settle();
+    server.release();
+    await settle();
+    expect(phase()).toBe('incomplete');
+    expect(server.draft).not.toBe('');
+    expect(namedDraft()).toBeUndefined();
+  });
+});
+
 for (const [name, end] of Object.entries(ENDINGS)) {
   test.each(STAGES)(`${name} ends a comparison that waits for its %s`, async (stage) => {
     await withDialog(explorer, async (close) => {
@@ -787,10 +830,23 @@ for (const [name, end] of Object.entries(ENDINGS)) {
       if (name === 'the page closing') return;
       expect(phase()).toBe('incomplete');
       expect(document.body.textContent).toContain('so the comparison ended');
-      const known = document.body.textContent?.includes(`Draft branch ${server.draft} stays`);
-      expect(known, 'the draft is named once it is known').toBe(
-        !['head', 'branch'].includes(stage),
-      );
+      // the branch is named as soon as it exists, but only to the caller who created it
+      expect(server.draft !== '').toBe(stage !== 'head');
+      if (name === 'another caller') {
+        expect(auth.who?.principal.name).toBe('bob');
+        expect(namedDraft()).toBeUndefined();
+        server.caller = { name: 'alice', grant: 'admin' };
+        void auth.recheck();
+        await settle();
+      }
+      if (name !== 'a lost grant on a source') {
+        expect(auth.rechecking).toBe(true);
+        expect(namedDraft()).toBeUndefined();
+        server.take(0)?.answer(true);
+        await settle();
+      }
+      expect(auth.who?.principal.name).toBe('alice');
+      expect(namedDraft()).toBe(server.draft || undefined);
     });
   });
 
@@ -876,6 +932,8 @@ async function race(name: Racer, stage: Stage, last: 'ready' | 'stale', early: b
       expect(phase(), `a stale result, after ${ticks} ticks`).toBe('incomplete');
       expect(text).not.toContain('Loses 1 of 2 rows.');
       expect(text, `after ${ticks} ticks`).toContain('so the comparison ended');
+      const own = name === 'a lost grant on a source' && server.draft;
+      expect(namedDraft(), `the draft, after ${ticks} ticks`).toBe(own || undefined);
     });
   }
   expect(ended).toBeGreaterThan(0);

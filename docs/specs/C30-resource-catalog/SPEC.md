@@ -993,8 +993,9 @@ visible source has been read in full. Each write of a withdrawal checks the acce
 after the read of the head, and the confirmed one also checks the consent. The consent
 belongs to the confirmed caller who gave it. A loss of access, a new read of the caller or a
 change of caller takes it back, and a later grant does not restore it. A comparison on a
-draft branch stops in the same cases. The task feed of the shell polls source tasks, and a retry starts the same operation
-again, which resumes from the partial file.
+draft branch stops in the same cases. Its draft branch remains, and the dialog names it
+only to the caller who ran the comparison, also after that caller lost the access. The task feed
+of the shell polls source tasks, and a retry starts the same operation again, which resumes from the partial file.
 
 A load reviews the plan of the server first and names the graphs that hold data. A load that
 replaces one asks for a confirmation and sends `If-Match` with the reviewed head, so its task

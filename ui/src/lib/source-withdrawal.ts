@@ -1119,8 +1119,8 @@ async function compareAnswer(
  * Run the registered queries on a draft branch that has the withdrawal, and judge each one.
  * Every read names the commit it is of, and the draft and the queries are identified again
  * after the last one. The draft is a real branch, reported through `ondraft` as soon as it
- * exists, and stays after the comparison because a branch cannot be deleted conditionally
- * on its identity. `may` is asked again as each request is sent, since the caller's access
+ * exists, even after `signal` aborts, and stays after the comparison because a branch cannot
+ * be deleted conditionally on its identity. `may` is asked again as each request is sent, since the caller's access
  * can end before that, and the caller of this function asks once more before it shows the
  * result. Aborting `signal` stops every later request too, and a write that was already sent
  * then has no answer here.
@@ -1147,9 +1147,9 @@ export async function compareAnswers(
     },
     check,
   );
-  signal.throwIfAborted();
-  // a lost grant does not hide the branch that now exists
+  // the branch exists now, even when the comparison ended while it was created
   ondraft(branch.name);
+  signal.throwIfAborted();
   if (
     !isRequestedDraft(branch, requested, source, p.revision.commit) ||
     branch.head !== p.revision.commit

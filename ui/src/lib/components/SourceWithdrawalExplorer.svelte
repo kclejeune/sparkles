@@ -86,7 +86,10 @@
   let busy = $state<'' | 'preview' | 'answers' | 'confirm'>('');
   let problem = $state('');
   let answersError = $state('');
-  let draft = $state('');
+  /** The branch of the last comparison, and the caller it was created for. */
+  let draft = $state.raw<{ name: string; by: string } | null>(null);
+  /** The last comparison of this preview. It still names its branch after it has ended. */
+  let latest: object | null = null;
   /** The caller who consented to the withdrawal. */
   let consent = $state<string | null>(null);
   let uncertain = $state(false);
@@ -122,10 +125,12 @@
   /** Without this the dialog only previews, and offers neither a draft branch nor a write. */
   const may = (t: WithdrawalTarget) => (typeof canWrite === 'function' ? canWrite(t) : canWrite);
   const writable = $derived(may({ kind, iri: iri.trim() }));
-  /** The confirmed caller who may write. While the caller is read again, nobody is confirmed. */
-  const writer = $derived(
-    writable && !auth.rechecking && auth.error === null ? principalKey(auth.who) : null,
-  );
+  /** The confirmed caller. While the caller is read again, nobody is confirmed. */
+  const caller = $derived(!auth.rechecking && auth.error === null ? principalKey(auth.who) : null);
+  /** The confirmed caller who may write. */
+  const writer = $derived(writable ? caller : null);
+  // a branch outlives the grant that created it, but is named to no other caller
+  const ownDraft = $derived(draft?.by === caller ? draft?.name : undefined);
   const agreed = $derived(consent !== null && consent === writer);
   // Consent does not pass to another caller, or return with a later grant, and a comparison
   // does not go on.
@@ -156,7 +161,8 @@
     failure = null;
     problem = '';
     answersError = '';
-    draft = '';
+    draft = null;
+    latest = null;
     consent = null;
     uncertain = false;
     expanded = {};
@@ -192,6 +198,7 @@
     if (writer === null || !preview || busy || failure) return;
     const from = preview;
     const by = writer;
+    const run = (latest = {});
     const owns = runs.claim('work');
     // `tenure` ends at once with the caller, and the run with the target or the page
     const signal = AbortSignal.any([auth.tenure, runs.signal('work')!]);
@@ -202,7 +209,7 @@
     consent = null;
     try {
       const result = await compareAnswers(ds, from, signal, stands, (name) => {
-        if (owns()) draft = name;
+        if (latest === run) draft = { name, by };
       });
       if (!owns()) return;
       if (stands()) preview = result;
@@ -520,10 +527,10 @@
       </div>
     {/if}
 
-    {#if draft}<p class="faint small">
+    {#if ownDraft}<p class="faint small">
         Draft branch <a
-          href={`${resolve('/datasets/[name]', { name: branch.name })}?branch=${encodeURIComponent(draft)}`}
-          >{draft}</a
+          href={`${resolve('/datasets/[name]', { name: branch.name })}?branch=${encodeURIComponent(ownDraft)}`}
+          >{ownDraft}</a
         > stays available after this dialog closes.
       </p>{/if}
   </div>
