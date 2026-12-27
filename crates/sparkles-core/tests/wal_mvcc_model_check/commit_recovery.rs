@@ -84,11 +84,11 @@ fn live_commit_recovery() {
     let log = events.lock().unwrap();
     // Check the exact action names, order and projections even without everystate.
     assert_eq!(log.len(), 10);
-    for (i, steps) in log.chunks_exact(5).enumerate() {
+    for (i, steps) in log.as_chunks::<5>().0.iter().enumerate() {
         let n = i as u64 + 1;
         assert_eq!(
             steps,
-            [
+            &[
                 json!({"action": "Write", "state": {"seals": prefix(n)}}),
                 json!({"action": "Sync", "state": {"fenced": n}}),
                 json!({"action": "Record", "state": {"catalog": prefix(n)}}),
