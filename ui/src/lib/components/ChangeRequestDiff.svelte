@@ -5,6 +5,7 @@
   import { untrack } from 'svelte';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
+  import { auth } from '$lib/auth.svelte';
   import type { ChangeRequest, Vocabulary } from '$lib/change-requests';
   import {
     CHANGE_REQUEST_DIFF_LIMIT,
@@ -83,7 +84,8 @@
     loading = false;
     query = '';
     graphFilter = 'all';
-    if (!currentDs || !currentSpec) return;
+    // each confirmed caller reads the diff, and what one read is not the next one's
+    if (!currentDs || !currentSpec || auth.caller === null) return;
     const ctl = new AbortController();
     loading = true;
     untrack(() => {

@@ -87,8 +87,11 @@ export type ChangeRequestList = {
 export type StateFilter = RequestState | 'open';
 
 const enc = encodeURIComponent;
-const post = (body: unknown, method = 'POST'): RequestInit => ({
+/** Runs right before a write goes out, and stops it by throwing. */
+type Guard = () => void;
+const post = (body: unknown, beforeSend?: Guard, method = 'POST') => ({
   method,
+  beforeSend,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 });
@@ -114,26 +117,30 @@ export const getRequest = (ds: string, id: string, signal?: AbortSignal) =>
 export const createRequest = (
   ds: string,
   r: { vocabulary: string; source: string; title: string; description?: string; review?: boolean },
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}`, post(r));
+  beforeSend?: Guard,
+) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}`, post(r, beforeSend));
 
 export const updateRequest = (
   ds: string,
   id: string,
   p: { title?: string; description?: string; status?: RequestStatus },
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}`, post(p, 'PATCH'));
+  beforeSend?: Guard,
+) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}`, post(p, beforeSend, 'PATCH'));
 
 /** A review; an approval names the source head the reviewer read. */
 export const reviewRequest = (
   ds: string,
   id: string,
   r: { verdict: Verdict; body?: string; head?: number },
-) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}/reviews`, post(r));
+  beforeSend?: Guard,
+) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}/reviews`, post(r, beforeSend));
 
 export const mergeRequest = (
   ds: string,
   id: string,
   m: { message?: string; expect: { target: number } },
-) => json<unknown>(`/$/change-requests/${enc(ds)}/${enc(id)}/merge`, post(m));
+  beforeSend?: Guard,
+) => json<unknown>(`/$/change-requests/${enc(ds)}/${enc(id)}/merge`, post(m, beforeSend));
 
 /** How a state reads. */
 export function stateLabel(s: RequestState): string {

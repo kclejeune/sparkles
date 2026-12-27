@@ -4,6 +4,7 @@
 // dataset navigation and newer selections) can be tested directly.
 import { ApiError, errorMessage } from './api';
 import { toasts } from './app.svelte';
+import type { Lease } from './auth.svelte';
 import {
   createRequest,
   getRequest,
@@ -46,6 +47,8 @@ export type ChangeRequestsDeps = {
   mergeRequest: typeof mergeRequest;
   toastSuccess: (message: string) => void;
   toastError: (title: string, err: unknown) => void;
+  /** The access an action on `ds` runs under while `goesOn`, or null when there is none. */
+  lease: (ds: string, goesOn: () => boolean) => Lease | null;
 };
 
 const defaultDeps: ChangeRequestsDeps = {
@@ -58,6 +61,13 @@ const defaultDeps: ChangeRequestsDeps = {
   mergeRequest,
   toastSuccess: (message) => toasts.push('success', message),
   toastError: (title, err) => toasts.error(title, err),
+  lease: (_, goesOn) => ({
+    stands: goesOn,
+    mine: () => true,
+    beforeSend: () => {
+      if (!goesOn()) throw new Error('The page changed, so nothing was sent.');
+    },
+  }),
 };
 
 export class ChangeRequestsPageState {
@@ -83,7 +93,10 @@ export class ChangeRequestsPageState {
   #viewGen = 0;
   #createGen = 0;
   #busyGen = 0;
-  #prevDs: string | null = null;
+  /** Whose requests of which dataset the page holds. */
+  #owner: string | null = null;
+  /** No caller is confirmed, so the page reads and sends nothing. */
+  #suspended = false;
 
   constructor(deps: Partial<ChangeRequestsDeps> = {}) {
     this.#deps = { ...defaultDeps, ...deps };
@@ -93,14 +106,35 @@ export class ChangeRequestsPageState {
     return this.vocabularies.filter((v) => v.yourRoles.includes('editor'));
   }
 
-  /** Apply a dataset or filter change, invalidating every in-flight view request. */
-  setContext(currentDs: string | null, currentFilter: StateFilter): Promise<void> {
+  /**
+   * Apply a change of the dataset, the filter or the caller, which retires every request in
+   * flight. `caller` is null while nobody is confirmed: the page then keeps what it shows and
+   * reads nothing until a caller is. The same caller goes on with the open request, and
+   * another one starts over.
+   */
+  async setContext(
+    currentDs: string | null,
+    currentFilter: StateFilter,
+    caller: string | null = 'local',
+  ): Promise<void> {
+    const sameView = this.ds === currentDs && this.filter === currentFilter;
+    const owner = JSON.stringify([currentDs, caller]);
+    const resumes = this.#suspended && sameView && owner === this.#owner;
+    this.#suspended = caller === null;
     this.ds = currentDs;
     this.filter = currentFilter;
     this.#viewGen++;
     this.#listGen++;
     this.#detailGen++;
     this.#busyGen++;
+    this.refreshing = false;
+    this.loadingMore = false;
+    this.busy = false;
+    if (caller === null && sameView) return;
+    if (resumes) {
+      await Promise.all([this.refresh(false), this.open && this.#reload(this.open.id)]);
+      return;
+    }
     this.open = null;
     this.reviewBody = '';
     this.requests = [];
@@ -108,24 +142,39 @@ export class ChangeRequestsPageState {
     this.partial = false;
     this.loadError = null;
     this.vocabularyError = null;
-    this.refreshing = false;
-    this.loadingMore = false;
-    this.busy = false;
-    if (currentDs !== this.#prevDs) {
+    if (caller === null) this.vocabularies = [];
+    else if (owner !== this.#owner) {
       this.vocabularies = [];
       this.draft = emptyDraft();
       this.#createGen++;
       this.creating = false;
-      this.#prevDs = currentDs;
+      this.#owner = owner;
     }
-    if (currentDs) {
-      return this.refresh(false);
+    await this.refresh(false);
+  }
+
+  /** The page closed: no answer changes it and nothing follows. */
+  close(): void {
+    void this.setContext(null, this.filter, null);
+  }
+
+  /** Read request `id` again, unless another one was chosen by the time it arrives. */
+  async #reload(id: string): Promise<void> {
+    if (!this.ds || this.#suspended) return;
+    const gen = this.#detailGen;
+    try {
+      const loaded = await this.#deps.getRequest(this.ds, id);
+      if (gen === this.#detailGen && this.open?.id === id) this.open = loaded;
+    } catch (e) {
+      if (gen !== this.#detailGen || this.open?.id !== id) return;
+      // the caller may no longer read it, or it is gone
+      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) this.open = null;
+      this.#deps.toastError('Could not read the change request again', e);
     }
-    return Promise.resolve();
   }
 
   async refresh(more = false): Promise<void> {
-    if (!this.ds) return;
+    if (!this.ds || this.#suspended) return;
     if (more) {
       if (this.refreshing || this.loadingMore || !hasMore(this.next)) return;
       this.loadingMore = true;
@@ -177,7 +226,7 @@ export class ChangeRequestsPageState {
   }
 
   async show(r: ChangeRequest): Promise<void> {
-    if (!this.ds) return;
+    if (!this.ds || this.#suspended) return;
     const currentDs = this.ds;
     const gen = ++this.#detailGen;
     try {
@@ -193,34 +242,37 @@ export class ChangeRequestsPageState {
 
   /** Run `f` on the open request, then show it and the list as they are now. */
   async act(
-    f: (ds: string, r: ChangeRequest) => Promise<unknown>,
+    f: (ds: string, r: ChangeRequest, beforeSend: () => void) => Promise<unknown>,
     done: string,
     onMoved?: () => void,
   ): Promise<void> {
-    if (!this.ds || !this.open) return;
+    if (!this.ds || !this.open || this.busy) return;
     const currentDs = this.ds;
     const target = this.open;
+    const { reviewBody } = this;
     const viewAtStart = this.#viewGen;
+    const lease = this.#deps.lease(currentDs, () => this.#viewGen === viewAtStart);
+    if (!lease) return;
     const gen = ++this.#detailGen;
     const busyGen = ++this.#busyGen;
     this.busy = true;
     try {
-      await f(currentDs, target);
-      this.#deps.toastSuccess(done);
-      const reloaded = await this.#deps.getRequest(currentDs, target.id);
-      if (gen !== this.#detailGen || this.#viewGen !== viewAtStart || this.ds !== currentDs) return;
-      this.open = reloaded;
-      this.reviewBody = '';
-      await this.refresh(false);
+      await f(currentDs, target, lease.beforeSend);
+      if (lease.mine()) this.#deps.toastSuccess(done);
+      // the sent review is done with, and one typed since then is not
+      if (this.open?.id === target.id && this.reviewBody === reviewBody) this.reviewBody = '';
+      if (!lease.stands()) return;
+      if (this.open?.id === target.id) await this.#reload(target.id);
+      if (lease.stands()) await this.refresh(false);
     } catch (e) {
       if (onMoved && e instanceof ApiError && e.code === 'head-moved') {
-        if (gen === this.#detailGen && this.#viewGen === viewAtStart && this.open === target) {
+        if (gen === this.#detailGen && lease.stands() && this.open === target) {
           onMoved();
           await this.show(target);
         }
         return;
       }
-      this.#deps.toastError('The server refused', e);
+      if (lease.mine()) this.#deps.toastError('The server refused', e);
     } finally {
       if (busyGen === this.#busyGen) {
         this.busy = false;
@@ -230,46 +282,63 @@ export class ChangeRequestsPageState {
 
   review(verdict: Verdict): Promise<void> {
     return this.act(
-      (d, r) =>
-        this.#deps.reviewRequest(d, r.id, {
-          verdict,
-          body: this.reviewBody.trim() || undefined,
-          head: verdict === 'approve' ? (r.sourceHead ?? undefined) : undefined,
-        }),
+      (d, r, beforeSend) =>
+        this.#deps.reviewRequest(
+          d,
+          r.id,
+          {
+            verdict,
+            body: this.reviewBody.trim() || undefined,
+            head: verdict === 'approve' ? (r.sourceHead ?? undefined) : undefined,
+          },
+          beforeSend,
+        ),
       verdict === 'approve' ? 'Approved' : verdict === 'changes' ? 'Changes asked' : 'Commented',
     );
   }
 
   move(status: RequestStatus, done: string): Promise<void> {
-    return this.act((d, r) => this.#deps.updateRequest(d, r.id, { status }), done);
+    return this.act(
+      (d, r, beforeSend) => this.#deps.updateRequest(d, r.id, { status }, beforeSend),
+      done,
+    );
   }
 
   merge(target: number, onMoved: () => void): Promise<void> {
     return this.act(
-      (d, r) => this.#deps.mergeRequest(d, r.id, { expect: { target } }),
+      (d, r, beforeSend) => this.#deps.mergeRequest(d, r.id, { expect: { target } }, beforeSend),
       'Merged',
       onMoved,
     );
   }
 
   async submit(): Promise<void> {
-    if (!this.ds) return;
+    if (!this.ds || this.creating) return;
     const currentDs = this.ds;
+    const sent = this.draft;
     const submitViewGen = this.#viewGen;
     const submitDetailGen = this.#detailGen;
+    const owner = this.#owner;
+    const lease = this.#deps.lease(currentDs, () => this.#owner === owner && this.ds === currentDs);
+    if (!lease) return;
     const submitCreateGen = ++this.#createGen;
     this.creating = true;
     try {
-      const r = await this.#deps.createRequest(currentDs, {
-        vocabulary: this.draft.vocabulary || this.editable[0]?.id || '',
-        source: this.draft.source.trim(),
-        title: this.draft.title.trim(),
-        description: this.draft.description,
-        review: this.draft.review,
-      });
-      if (this.#viewGen !== submitViewGen || this.ds !== currentDs) return;
-      this.#deps.toastSuccess('Change request opened');
-      this.draft = emptyDraft();
+      const r = await this.#deps.createRequest(
+        currentDs,
+        {
+          vocabulary: this.draft.vocabulary || this.editable[0]?.id || '',
+          source: this.draft.source.trim(),
+          title: this.draft.title.trim(),
+          description: this.draft.description,
+          review: this.draft.review,
+        },
+        lease.beforeSend,
+      );
+      if (lease.mine()) this.#deps.toastSuccess('Change request opened');
+      // an opened request leaves no draft that would open it again
+      if (this.draft === sent) this.draft = emptyDraft();
+      if (this.#viewGen !== submitViewGen || !lease.stands()) return;
       await this.refresh(false);
       if (
         this.#viewGen !== submitViewGen ||
@@ -280,7 +349,7 @@ export class ChangeRequestsPageState {
       }
       await this.show(r);
     } catch (err) {
-      this.#deps.toastError('Could not open the change request', err);
+      if (lease.mine()) this.#deps.toastError('Could not open the change request', err);
     } finally {
       if (submitCreateGen === this.#createGen) {
         this.creating = false;

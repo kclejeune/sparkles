@@ -3,6 +3,7 @@
   // the dataset's governed vocabularies with the caller's roles, its change requests by
   // state, and for the open one its history, approvals and the actions the caller's roles
   // allow. The server decides every action; a refusal shows as a toast.
+  import { onDestroy, untrack } from 'svelte';
   import { page } from '$app/state';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -28,16 +29,20 @@
   import { sameReview } from '$lib/change-requests-diff';
   let reviewed = $state.raw<api.Diff | null>(null);
   let verifying = $state(false);
-  let warning = $state('');
+  /** Why the last decision on a request was not sent. */
+  let warning = $state<{ id: string; text: string } | null>(null);
   async function decide(action: 'approve' | 'merge') {
     const r = ctrl.open;
     const pinned = reviewed;
-    if (!ds || !r?.target || !pinned || verifying) return;
+    if (!ds || !r?.target || !pinned || verifying || ctrl.busy) return;
+    const lease = auth.lease(ds, 'read', () => ctrl.open === r);
+    if (!lease) return;
     verifying = true;
-    warning = '';
+    warning = null;
+    const { id } = r;
     function invalidateReview() {
       reviewed = null;
-      warning = 'A branch moved. Review the new revisions before deciding.';
+      warning = { id, text: 'A branch moved. Review the new revisions before deciding.' };
     }
     try {
       const live = await api.diff(ds, {
@@ -46,7 +51,7 @@
         from: 'head',
         to: 'head',
       });
-      if (ctrl.open !== r || reviewed !== pinned) return;
+      if (!lease.stands() || reviewed !== pinned) return;
       if (!sameReview(pinned, live) || live.to.commit.seq !== r.sourceHead) {
         invalidateReview();
         await ctrl.show(r);
@@ -56,15 +61,20 @@
         ? ctrl.review('approve')
         : ctrl.merge(pinned.from.commit.seq, invalidateReview));
     } catch (e) {
-      if (ctrl.open === r) {
+      if (lease.stands()) {
         reviewed = null;
-        warning = 'Could not verify both revisions. Refresh the diff. ' + api.errorMessage(e);
+        const why = api.errorMessage(e);
+        warning = { id, text: `Could not verify both revisions. Refresh the diff. ${why}` };
       }
     } finally {
       verifying = false;
     }
   }
-  const ctrl = new ChangeRequestsPageState();
+  const ctrl = new ChangeRequestsPageState({
+    // the caller's roles decide on an action, and every role needs to read the dataset
+    lease: (d, goesOn) => auth.lease(d, 'read', goesOn),
+  });
+  onDestroy(() => ctrl.close());
   let filter = $state<StateFilter>('open');
 
   const can = $derived(ctrl.open ? actions(ctrl.open, me) : null);
@@ -74,9 +84,15 @@
   );
 
   $effect(() => {
-    void ctrl.setContext(ds, filter);
-    if (ds) void app.loadPrefixes(ds);
+    // without read access the caller keeps nothing, and the server says what is refused
+    const reader = auth.caller !== null && ds && !auth.can(ds, 'read') ? '' : auth.caller;
+    const context = [ds, filter, reader] as const;
+    untrack(() => void ctrl.setContext(...context));
   });
+  $effect(() => {
+    if (ds && auth.caller !== null) void app.loadPrefixes(ds);
+  });
+  const idle = $derived(!ctrl.busy && !verifying && auth.caller !== null);
 
   // the badge tone of a request's state: merged and approved read as done, rejected as
   // closed, and the open states stay neutral
@@ -164,8 +180,10 @@
             <button
               class="btn primary"
               type="submit"
-              disabled={ctrl.creating || !ctrl.draft.source.trim() || !ctrl.draft.title.trim()}
-              >Open request</button
+              disabled={ctrl.creating ||
+                auth.caller === null ||
+                !ctrl.draft.source.trim() ||
+                !ctrl.draft.title.trim()}>Open request</button
             >
           </div>
         </form>
@@ -248,7 +266,7 @@
             </div>{/if}
           {#if ctrl.open.merging}<p class="muted">A merge of this request is running.</p>{/if}
           {#if ctrl.open.description}<p class="description">{ctrl.open.description}</p>{/if}
-          {#if warning}<p role="alert">{warning}</p>{/if}
+          {#if warning?.id === ctrl.open.id}<p role="alert">{warning.text}</p>{/if}
           <ChangeRequestDiff
             onready={(d) => (reviewed = d)}
             {ds}
@@ -278,47 +296,45 @@
             {#if can.comment}
               <button
                 class="btn"
-                disabled={ctrl.busy || !ctrl.reviewBody.trim()}
+                disabled={!idle || !ctrl.reviewBody.trim()}
                 onclick={() => ctrl.review('comment')}>Comment</button
               >
             {/if}
             {#if can.approve}
-              <button
-                class="btn"
-                disabled={ctrl.busy || verifying || !reviewed}
-                onclick={() => decide('approve')}>Approve</button
+              <button class="btn" disabled={!idle || !reviewed} onclick={() => decide('approve')}
+                >Approve</button
               >
             {/if}
             {#if can.review}
-              <button class="btn" disabled={ctrl.busy} onclick={() => ctrl.review('changes')}
+              <button class="btn" disabled={!idle} onclick={() => ctrl.review('changes')}
                 >Ask for changes</button
               >
             {/if}
             {#if can.merge}
               <button
                 class="btn primary"
-                disabled={ctrl.busy || verifying || !reviewed}
+                disabled={!idle || !reviewed}
                 onclick={() => decide('merge')}>Merge</button
               >
             {/if}
             {#if can.author && ctrl.open.status === 'draft'}
               <button
                 class="btn"
-                disabled={ctrl.busy}
+                disabled={!idle}
                 onclick={() => ctrl.move('review', 'Opened for review')}>Open for review</button
               >
             {/if}
             {#if can.author && ctrl.open.status === 'review'}
               <button
                 class="btn"
-                disabled={ctrl.busy}
+                disabled={!idle}
                 onclick={() => ctrl.move('draft', 'Moved to draft')}>Back to draft</button
               >
             {/if}
             {#if can.author || can.reject}
               <button
                 class="btn danger"
-                disabled={ctrl.busy}
+                disabled={!idle}
                 onclick={() => ctrl.move('rejected', 'Closed')}
                 >{can.author ? 'Withdraw' : 'Reject'}</button
               >

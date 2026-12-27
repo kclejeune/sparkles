@@ -1,0 +1,480 @@
+// Randomized action sequences over the Change requests page, while the dataset, the filter and
+// the caller change, a branch moves and the server answers late (`auth-sim.ts`).
+//
+// Every title, cursor and typed text names its dataset and caller, so nothing of one view can
+// be shown in another or be sent from it unnoticed.
+
+import { gen, property } from '@anomaly/tear/pbt';
+import { propTest } from '@anomaly/tear/pbt/vitest';
+import { mount, unmount } from 'svelte';
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import { setAuthHooks } from './api';
+import { toasts } from './app.svelte';
+import { auth } from './auth.svelte';
+import {
+  buttons,
+  choose,
+  may,
+  reply,
+  settle,
+  signIn,
+  simActions,
+  simOptions,
+  SimServer,
+  simulate,
+  type,
+  type Grant,
+  type Request,
+  type SimAction,
+} from './auth-sim';
+import type { ChangeRequest, Vocabulary, VocabularyRole } from './change-requests';
+import Page from '../routes/workbench/change-requests/+page.svelte';
+
+const DATASETS = ['wiki', 'notes'];
+const AT = '2026-01-01T00:00:00Z';
+const at = (ds: string) =>
+  new URL(`http://localhost/ui/workbench/change-requests${ds && `?ds=${ds}`}`);
+const location = $state({ url: at('wiki') });
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('$app/state', () => ({
+  page: {
+    params: {},
+    get url() {
+      return location.url;
+    },
+  },
+}));
+const shownDs = () => location.url.searchParams.get('ds') ?? '';
+const shownFilter = () =>
+  [...document.querySelectorAll('select')].find((s) => s.options[0]?.value === 'open')?.value ??
+  'open';
+
+const stamp = { by: 'user:x', at: AT };
+
+class RequestServer extends SimServer {
+  writes: string[] = [];
+  log: string[] = [];
+  /** The source commit of every request, which a push moves. */
+  head = 4;
+  /** The dataset, the caller and the request under the last press. */
+  consent: string | null = null;
+  /** The view of a write that has not been answered: a second one there is a repeat. */
+  pending = new Map<Request, string>();
+  /** Counts what retires a request in flight: a new dataset, filter or caller. */
+  view = 0;
+
+  constructor() {
+    super(DATASETS);
+  }
+
+  #request(id: string, ds: string, by: string, events = false): ChangeRequest {
+    const approved = id.startsWith('b');
+    const yourRoles: VocabularyRole[] =
+      by === 'alice' ? ['editor', 'reviewer', 'approver'] : ['reviewer'];
+    return {
+      id,
+      vocabulary: 'onto',
+      dataset: ds,
+      source: 'dev',
+      sourceId: 's',
+      sourceHead: this.head,
+      sourceGone: false,
+      target: 'main',
+      targetId: 't',
+      title: `Request ${id} by-${by}`,
+      description: '',
+      author: 'user:ed',
+      created: AT,
+      updated: AT,
+      status: 'review',
+      state: approved ? 'approved' : 'review',
+      approvals: { approvedBy: [], changesBy: [], required: 1, approved },
+      merging: false,
+      yourRoles,
+      eventCount: 0,
+      ...(events ? { events: [] } : {}),
+    };
+  }
+
+  protected answer(r: Request): Response {
+    const { method, path, url } = r;
+    const { confirmed } = this;
+    const by = confirmed?.name ?? 'nobody';
+    const line = `${method} ${path}`;
+    this.log.push(line);
+    if (path.endsWith('/diff')) {
+      const ds = path.split('/')[1];
+      if (!confirmed) this.faults.push(`${line} for ${by}`);
+      if (!may(confirmed, 'read')) return reply({ error: 'refused' }, 403);
+      const to = Number(url.searchParams.get('to')?.match(/\d+/)?.[0] ?? this.head);
+      const quad = { op: '+', subject: `<urn:by-${by}>`, predicate: '<urn:p>', object: '<urn:o>' };
+      return reply({
+        dataset: ds,
+        datasetId: ds,
+        from: { selector: 'head', commit: { seq: 2 } },
+        to: { selector: 'head', commit: { seq: to } },
+        added: 1,
+        removed: 0,
+        method: 'log',
+        quads: [{ ...quad, graph: null }],
+      });
+    }
+    const [, , kind, ds, id, verb] = path.split('/');
+    if (kind === 'prefixes') return reply({ prefixes: {} });
+    if (!confirmed) this.faults.push(`${line} for ${by}`);
+    // the page asks, and the server decides
+    if (!may(confirmed, 'read')) {
+      if (method !== 'GET') this.faults.push(`${line} without access`);
+      return reply({ error: 'refused' }, 403);
+    }
+    if (ds !== shownDs()) this.faults.push(`${line} from the page of ${shownDs()}`);
+    if (id && !id.endsWith(`-${ds}`)) this.faults.push(`${line} of another dataset`);
+    if (kind === 'vocabularies') {
+      const vocabulary: Vocabulary = {
+        id: 'onto',
+        title: `Onto by-${by}`,
+        dataset: ds,
+        branch: 'main',
+        branchId: 'm',
+        graphs: [],
+        editors: [],
+        reviewers: [],
+        approvers: [],
+        requiredApprovals: 1,
+        revision: 1,
+        created: stamp,
+        modified: stamp,
+        yourRoles: ['editor'],
+      };
+      return reply({ vocabularies: [vocabulary] });
+    }
+    if (method === 'GET') {
+      if (id) return reply(this.#request(id, ds, by, true));
+      const cursor = [ds, by, url.searchParams.get('state')].join(' ');
+      const after = url.searchParams.get('after');
+      if (after && after !== cursor) this.faults.push(`${line} after ${after}, not ${cursor}`);
+      return reply({
+        changeRequests: (after ? ['c', 'd'] : ['a', 'b']).map((n) =>
+          this.#request(`${n}-${ds}`, ds, by),
+        ),
+        next: after ? null : cursor,
+      });
+    }
+
+    this.writes.push(line);
+    const view = `${this.view} ${id ? 'act' : 'create'}`;
+    for (const w of this.pending.keys())
+      if (!this.waiting.some((x) => x.path === w.path && x.method === w.method))
+        this.pending.delete(w);
+    if ([...this.pending.values()].includes(view)) this.faults.push(`${line} sent twice`);
+    if (this.holding) this.pending.set(r, view);
+    const pressed = [by, ds, ...(id ? [id] : [])].join(' ');
+    if (this.consent !== pressed) this.faults.push(`${line} for ${pressed}, not ${this.consent}`);
+    const text = r.body as { body?: string; title?: string; verdict?: string; head?: number };
+    const typed = text.body ?? text.title;
+    if (typed && typed !== `text of ${pressed}`) this.faults.push(`${line} with the ${typed}`);
+    if (text.verdict === 'approve' || verb === 'merge') {
+      const seen = document
+        .querySelector('.diff-summary')
+        ?.textContent?.match(/dev \(commit\s+(\d+)/);
+      if (text.verdict === 'approve' && Number(seen?.[1]) !== text.head)
+        this.faults.push(`${line} at ${text.head}, with ${seen?.[1]} shown`);
+    }
+    return id ? reply({}) : reply(this.#request(`new-${ds}`, ds, by));
+  }
+}
+
+let server = new RequestServer();
+
+beforeAll(async () => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    now: Date.parse(AT),
+  });
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  const first = auth.ensure();
+  await settle(server);
+  server.answerRead();
+  await first;
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+beforeEach(() => document.body.replaceChildren());
+
+async function open() {
+  server = new RequestServer();
+  toasts.items = [];
+  location.url = at('wiki');
+  await signIn(server);
+  const timers = vi.getTimerCount();
+  const component = mount(Page, { target: document.body });
+  await settle(server);
+  let mounted = true;
+  const close = async () => {
+    if (mounted) await unmount(component);
+    mounted = false;
+  };
+  return {
+    close,
+    async end() {
+      await close();
+      const { requests } = server;
+      server.releaseAll();
+      await settle(server);
+      vi.advanceTimersByTime(60_000);
+      await settle(server);
+      document.body.replaceChildren();
+      return { requests: server.requests - requests, timers: vi.getTimerCount() - timers };
+    },
+  };
+}
+
+const detail = () => document.querySelector('section[aria-label^="Change request"]');
+const openId = () => detail()?.querySelector('h2')?.textContent?.split(' ')[1];
+
+function press(text: string) {
+  const button = buttons(text)[0];
+  if (!button || button.disabled) return;
+  const id = button.closest('section') === detail() ? openId() : undefined;
+  server.consent = [server.confirmed?.name, shownDs(), ...(id ? [id] : [])].join(' ');
+  button.click();
+}
+const pick = (nth: number) =>
+  document.querySelectorAll<HTMLButtonElement>('tbody button')[nth]?.click();
+const field = (label: string) =>
+  [...document.querySelectorAll('label')]
+    .find((l) => l.textContent?.trim().startsWith(label))
+    ?.querySelector<HTMLInputElement>('input, textarea');
+/** Type what names the caller, the dataset and the open request. */
+function write(what: 'review' | 'draft') {
+  const by = server.confirmed?.name;
+  if (!by) return;
+  if (what === 'review') return type(field('Review'), `text of ${by} ${shownDs()} ${openId()}`);
+  type(field('Source branch'), 'dev');
+  type(field('Title'), `text of ${by} ${shownDs()}`);
+}
+const ACTS = ['Comment', 'Approve', 'Ask for changes', 'Merge', 'Reject'] as const;
+
+type Action =
+  | SimAction
+  | { do: 'pick' | 'filter'; nth: number }
+  | { do: 'press'; text: string }
+  | { do: 'write'; what: 'review' | 'draft' }
+  | { do: 'dataset' | 'move' };
+
+const actions = gen.array(
+  gen.frequency([
+    ...simActions(['server-admin', 'admin', 'write', 'read', 'none']),
+    [2, gen.constant({ do: 'dataset' })],
+    [1, gen.constant({ do: 'move' })],
+    [8, gen.record({ do: gen.constant('pick'), nth: gen.int(0, 3) })],
+    [1, gen.record({ do: gen.constant('filter'), nth: gen.int(0, 2) })],
+    [4, gen.record({ do: gen.constant('write'), what: gen.constantFrom('review', 'draft') })],
+    [
+      10,
+      gen.record({
+        do: gen.constant('press'),
+        text: gen.constantFrom(...ACTS, 'More', 'Open request', 'Refresh diff'),
+      }),
+    ],
+  ] as [number, ReturnType<typeof gen.constant<Action>>][]),
+  { minLength: 1, maxLength: 40 },
+);
+
+async function step(action: Action) {
+  const reads = server.reads.length;
+  switch (action.do) {
+    case 'dataset':
+      location.url = at(shownDs() === 'wiki' ? 'notes' : 'wiki');
+      server.view++;
+      break;
+    case 'move':
+      server.head++;
+      break;
+    case 'pick':
+      pick(action.nth);
+      break;
+    case 'filter':
+      choose(
+        [...document.querySelectorAll('select')].find((s) => s.options[0]?.value === 'open'),
+        action.nth,
+      );
+      server.view++;
+      break;
+    case 'press':
+      press(action.text);
+      break;
+    case 'write':
+      write(action.what);
+      break;
+    default:
+      await simulate(server, action);
+  }
+  if (server.reads.length !== reads) server.view++;
+  await settle(server);
+}
+
+function check() {
+  expect(server.faults).toEqual([]);
+  const now = server.confirmed;
+  const text = document.body.textContent ?? '';
+  const other = shownDs() === 'wiki' ? 'notes' : 'wiki';
+  expect(text, `what ${shownDs()} shows`).not.toMatch(new RegExp(`-${other}\\b`));
+  if (!now) return;
+  for (const name of ['alice', 'bob', 'nobody'])
+    if (name !== now.name || !may(now, 'read'))
+      expect(text, `what ${now.name} is shown`).not.toContain(`by-${name}`);
+  const typed = [...document.querySelectorAll<HTMLInputElement>('input, textarea')]
+    .map((i) => i.value)
+    .filter((v) => v.startsWith('text of'));
+  for (const t of typed) expect(t).toContain(`text of ${now.name} ${shownDs()}`);
+  const rows = [...document.querySelectorAll('tbody button')].map((b) => b.textContent);
+  expect(new Set(rows).size, 'rows shown twice').toBe(rows.length);
+}
+
+propTest(
+  'the change requests page reads and decides only what the present caller sees',
+  { ...simOptions, maxRuns: 40 },
+  property(actions, gen.bool(0.7), async (sequence, honorsAbort, cx) => {
+    const page = await open();
+    server.honorsAbort = honorsAbort;
+    try {
+      for (const action of sequence) {
+        const { length } = server.writes;
+        await step(action);
+        if (server.writes.length > length) cx.collect('written');
+        check();
+      }
+      const left = await page.end();
+      expect(left.requests, 'requests after the page closed').toBe(0);
+      expect(left.timers, 'timers after the page closed').toBeLessThanOrEqual(0);
+    } finally {
+      await page.end();
+    }
+  }).cover('written', 1),
+);
+
+const takeOver = async (grant: Grant, name: 'alice' | 'bob') => {
+  server.caller = { name, grant };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+};
+const ENDINGS: [string, (close: () => Promise<void>) => Promise<void>][] = [
+  ['another caller', () => takeOver('server-admin', 'bob')],
+  ['a new read of the caller', async () => void auth.recheck()],
+  ['a lost grant', () => takeOver('none', 'alice')],
+  ['another dataset', async () => void (location.url = at('notes'))],
+  ['the page closing', (close) => close()],
+];
+/** Open request `a`, or `b`, which is approved, with every field filled in. */
+async function review(nth = 0) {
+  const page = await open();
+  pick(nth);
+  await settle(server);
+  write('review');
+  write('draft');
+  await settle(server);
+  return page;
+}
+const SENT = [...ACTS, 'Open request'] as const;
+
+for (const [ending, end] of ENDINGS)
+  test.each(SENT)(`${ending} stops “%s” before it is sent`, async (text) => {
+    const page = await review(1);
+    const token = Promise.withResolvers<void>();
+    setAuthHooks({ csrf: () => undefined, ready: () => token.promise });
+    try {
+      press(text);
+      await settle(server);
+      expect(server.writes).toEqual([]);
+      await end(page.close);
+      await settle(server);
+      token.resolve();
+      await settle(server);
+      expect(server.writes).toEqual([]);
+      expect(server.faults).toEqual([]);
+    } finally {
+      setAuthHooks({ csrf: () => auth.who?.csrfToken, ready: () => auth.ensure() });
+      await page.end();
+    }
+  });
+
+test('no other decision is sent while an approval checks its revisions', async () => {
+  const page = await review();
+  server.holding = true;
+  press('Approve');
+  await settle(server);
+  expect(server.waiting.map((w) => w.path)).toEqual(['/wiki/diff']);
+  for (const text of ['Ask for changes', 'Comment', 'Reject', 'Approve']) press(text);
+  await settle(server);
+  expect(server.writes).toEqual([]);
+  server.releaseAll();
+  await settle(server);
+  expect(server.writes).toEqual(['POST /$/change-requests/wiki/a-wiki/reviews']);
+  await page.end();
+});
+
+test('an opened request leaves no draft behind, whatever the page shows by then', async () => {
+  const page = await review();
+  server.holding = true;
+  press('Open request');
+  await settle(server);
+  choose(document.querySelectorAll('select')[0], 2);
+  await settle(server);
+  server.releaseAll();
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  expect(field('Title')?.value).toBe('');
+  expect(toasts.items.map((t) => t.text)).toEqual(['Change request opened']);
+  await page.end();
+});
+
+test('an action is read back in the list and in its request, not in the one opened since', async () => {
+  const lists = () => server.log.filter((l) => l === 'GET /$/change-requests/wiki').length;
+  const page = await review();
+  server.holding = true;
+  press('Comment');
+  await settle(server);
+  server.holding = false;
+  pick(1);
+  await settle(server);
+  expect(openId()).toBe('b-wiki');
+  write('review');
+  const before = lists();
+  server.releaseAll();
+  await settle(server);
+  expect(lists()).toBe(before + 1);
+  expect(openId()).toBe('b-wiki');
+  expect(field('Review')?.value).toBe('text of alice wiki b-wiki');
+  await page.end();
+});
+
+test('a new read of the same caller keeps the request and the review that is being typed', async () => {
+  const page = await review();
+  await takeOver('admin', 'alice');
+  await settle(server);
+  expect(openId()).toBe('a-wiki');
+  expect(field('Review')?.value).toBe('text of alice wiki a-wiki');
+  expect(field('Title')?.value).toBe('text of alice wiki');
+  press('Comment');
+  await settle(server);
+  expect(server.writes).toHaveLength(1);
+  expect(server.faults).toEqual([]);
+  await page.end();
+});
+
+test('a warning about one request is not shown on another', async () => {
+  const page = await review();
+  server.head++;
+  press('Approve');
+  await settle(server);
+  const warning = 'A branch moved.';
+  expect(detail()?.textContent).toContain(warning);
+  pick(1);
+  await settle(server);
+  expect(detail()?.textContent).not.toContain(warning);
+  await page.end();
+});

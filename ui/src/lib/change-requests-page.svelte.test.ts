@@ -70,7 +70,12 @@ describe('ChangeRequestsPageState', () => {
     await ctrl.setContext('ds', 'open');
     await ctrl.show(req('first'));
     const merging = ctrl.merge(0, invalidate);
-    expect(mergeRequest).toHaveBeenCalledWith('ds', 'first', { expect: { target: 0 } });
+    expect(mergeRequest).toHaveBeenCalledWith(
+      'ds',
+      'first',
+      { expect: { target: 0 } },
+      expect.any(Function),
+    );
     await ctrl.show(req('second'));
     pending.reject(new ApiError(409, 'Moved', { code: 'head-moved' }));
     await merging;
