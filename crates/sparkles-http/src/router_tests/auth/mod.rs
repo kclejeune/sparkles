@@ -16,6 +16,8 @@ use base64::Engine;
 use sparkles_runtime::auth::{Auth, Peer, hash_password_with, token_hash};
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "auth")]
+mod acl_canary;
 mod algo_view;
 mod audit;
 mod branches;

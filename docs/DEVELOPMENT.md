@@ -598,6 +598,22 @@ Arguments after `--` are nextest filters for both the listing and the shares, an
 `--reuse DIR` sends an earlier run's archive again without a build. Doctests do not
 archive, so `mise run test` still runs them.
 
+### Access-control matrix
+
+`crates/sparkles-http/src/router_tests/auth/acl_canary.rs` checks what callers without
+access learn from every route. Each route of `auth::ROUTES` has a row in
+`acl_canary/matrix.rs` that states who may call each method and gives requests that would
+show hidden data, and a route without a row fails `every_route_is_classified`. The requests
+run without credentials and as a reader of another dataset, a reader and a writer of one
+graph, and a reader under triple protections. They run against servers that differ only in
+data that the caller may not see. An answer fails the test when its body or headers contain
+a token of the hidden data, or when the servers answer differently, which finds counts and
+estimates that depend on hidden data. The administrator sends the same reads and has to
+receive the tokens, so a request that reads nothing fails too. A row names the figures that
+a specification makes visible to every reader, such as the bytes that a branch uses on
+disk. Routes that other crates mount are listed as such and are checked to be absent from
+the router of `sparkles-http`.
+
 ### Conformance suites
 
 `crates/sparkles-core/tests/w3c.rs` runs the W3C SPARQL suites vendored in an Apache
