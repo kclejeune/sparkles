@@ -4,20 +4,22 @@ description: Query and update RDF graphs from scratch with SPARQL patterns, filt
 
 # SPARQL
 
-**SPARQL** is the W3C query and update language for RDF graphs. A query describes a graph
-pattern containing placeholder **variables** (`?service`, `?dep`), and evaluation returns
-every binding of stored terms that matches the pattern, combined with filtering, optional
-joins, unions, and aggregation.
+A service dependency query matches edges against a pattern. SPARQL, the W3C query
+and update language for RDF, binds variables in that pattern to terms in the graph.
 
-To run queries interactively in the browser, start `sparkles serve`, then open
-[http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
-for built-in starter queries, or upload `ops-memory.trig` from
-[Named graphs and the operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset)
-and run the blocks below on `/ui/query`. Portable query files declare every prefix
-(`ops:`, `rdfs:`, `owl:`, and related namespaces) explicitly; the examples below omit
-repeated headers for brevity.
+[Query algebra](sparql/algebra-and-evaluation.md) explains which bindings survive a join.
+[Paths and aggregates](sparql/property-paths-and-aggregates.md) counts dependencies
+across several hops. [Updates and federation](sparql/updates-federation-and-time.md)
+examines which inputs a historical query can reproduce.
 
-## Basic triple patterns and implicit joins
+The examples use the [operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset).
+Upload `ops-memory.trig` to a fresh dataset and run the queries in the Query page.
+The [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) has its own
+starter queries and different results.
+
+## Graph patterns
+
+### Basic triple patterns and implicit joins
 
 A basic triple pattern replaces one or more terms with variables and matches against
 stored edges:
@@ -42,6 +44,7 @@ flowchart TD
 ```
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 SELECT ?dep WHERE { ops:checkout ops:dependsOn ?dep } ORDER BY ?dep
 ```
 
@@ -49,17 +52,16 @@ The `WHERE` clause holds the graph pattern, `SELECT` chooses output columns, and
 `ORDER BY` sorts rows deterministically. Whenever two patterns share a variable name,
 SPARQL joins them automatically with no `JOIN` keyword or foreign-key column.
 
-## Filters, optional edges, and alternatives
+### Filters, optional edges, and alternatives
 
-Real operations graphs mix languages, omit fields on incomplete records, and classify
-resources across sibling classes.
-
-### `FILTER` and `OPTIONAL`
+#### `FILTER` and `OPTIONAL`
 
 An inner join drops any service missing a runbook. Combining `FILTER` with `OPTIONAL`
 keeps English labels while preserving `ops:refund-worker` with an empty `?runbook`:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 SELECT ?name ?runbook WHERE {
   ?service a ops:Service ;
            rdfs:label ?name .
@@ -76,11 +78,12 @@ ORDER BY ?name
 | `"Refund worker"@en` | |
 | `"Status page"@en` | `<https://runbooks.example/status>` |
 
-### `UNION` and `BIND`
+#### `UNION` and `BIND`
 
 Alternative branches merge with `UNION`, and `BIND` computes a derived column value:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 SELECT ?store ?kind WHERE {
   { ?store a ops:PiiStore . BIND("pii" AS ?kind) }
   UNION
@@ -91,13 +94,14 @@ ORDER BY ?kind
 
 The result tags `ops:session-cache` as `"cache"` and `ops:ledger-db` as `"pii"`.
 
-## Property paths
+### Property paths
 
 Fixed two-hop patterns break as soon as another service appears between `ops:checkout` and
 `ops:ledger-db`. A **property path** turns a predicate into a regular expression over edge
 labels, matching chains of any length:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 SELECT ?service ?store WHERE {
   ?service a ops:Service ;
            ops:dependsOn+ ?store .
@@ -117,16 +121,16 @@ Both `ops:billing-api` and `ops:checkout` reach `ops:ledger-db` regardless of ch
 | `^p` | A `p` edge traversed backwards, object to subject. |
 | `p\|q` | Either a `p` edge or a `q` edge. |
 
-## Query result forms
+## Results and graph selection
 
-One pattern-matching engine produces four shapes depending on what a caller needs:
+### Query result forms
 
-- **`SELECT`:** tabular variable bindings for reports, APIs, and applications.
-- **`ASK`:** a boolean (`yes` or `no`) for preflight checks and gates.
-- **`CONSTRUCT`:** a new RDF graph built from a template for views and exports.
-- **`DESCRIBE`:** a graph summarizing one or more resources in one round trip.
+A `SELECT` query returns rows of bindings. An `ASK` query tests for at least one
+solution. Both `CONSTRUCT` and `DESCRIBE` return graphs. A construction template
+chooses the triples to emit for each solution.
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 CONSTRUCT { ?service ops:touchesStoreKind ?kind }
 WHERE {
   ?service a ops:Service ;
@@ -139,6 +143,7 @@ WHERE {
 That `CONSTRUCT` collapses multi-hop dependencies into direct summary triples:
 
 ```turtle
+PREFIX ops: <https://ops.example/>
 ops:billing-api ops:touchesStoreKind ops:PiiStore .
 ops:checkout ops:touchesStoreKind ops:PiiStore , ops:CacheStore .
 ops:status-page ops:touchesStoreKind ops:CacheStore .
@@ -149,16 +154,18 @@ concise bounded description (CBD), including inline blank nodes and RDF 1.2 reif
 ([DESCRIBE modes](../USAGE.md#describe-modes)):
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 DESCRIBE ops:checkout ops:billing-api
 ```
 
-## Named graphs and annotations
+### Named graphs and annotations
 
 A plain `WHERE` block reads only the default graph, which hides facts isolated inside
 external feeds. Checking `ops:refund-worker` against the default graph returns `no`
 because `ops:payments-gateway` has no outgoing catalog edges:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 ASK { ops:refund-worker ops:dependsOn+/a ops:PiiStore }
 ```
 
@@ -176,6 +183,8 @@ Combining graphs with `FROM` (using `<urn:x-arq:DefaultGraph>` for the default g
 allowing `owl:sameAs` in either direction flips the answer to `yes`:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
 ASK
 FROM <urn:x-arq:DefaultGraph>
 FROM ops:telemetry-feed
@@ -187,6 +196,8 @@ the queried graphs, never that the fact is globally false. To read RDF 1.2 state
 provenance, match the same `{| ... |}` annotation syntax used when writing triples:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
 SELECT ?dep ?doc ?verified WHERE {
   ops:billing-api ops:dependsOn ?dep
     {| prov:wasDerivedFrom ?doc ; ops:verifiedOn ?verified |} .
@@ -195,12 +206,13 @@ SELECT ?dep ?doc ?verified WHERE {
 
 That query returns `ops:ledger-db`, `ops:arch-doc-42`, and `"2026-09-15"^^xsd:date`.
 
-## Aggregates
+### Aggregates
 
 `GROUP BY` collects matching rows, aggregate functions (`COUNT`, `SUM`, averages, extrema,
 and concatenation) summarize each group, and `HAVING` filters groups:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 SELECT ?service (COUNT(DISTINCT ?dep) AS ?deps) WHERE {
   ?service a ops:Service ;
            ops:dependsOn+ ?dep .
@@ -214,21 +226,20 @@ Only `ops:checkout` qualifies, with `3` distinct transitive dependencies.
 
 ## Updates and historical snapshots
 
-Separating a deletion and an insertion leaves a window where services see inconsistent
-state. **SPARQL Update** commits both together in one atomic transaction. Here
-`ops:billing-api` moves from `ops:ledger-db` to a tokenized proxy `ops:token-vault`:
+Sparkles commits both templates in one transaction. Before running the update,
+create a snapshot named `before-migration` in the dataset page's Snapshots panel.
+The update moves billing from the ledger to a token vault.
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 DELETE { ops:billing-api ops:dependsOn ops:ledger-db }
 INSERT { ops:billing-api ops:dependsOn ops:token-vault }
 WHERE  { ops:billing-api ops:dependsOn ops:ledger-db }
 ```
 
-The RDF 1.2 reifier attached to the retired edge stays in history without re-asserting
-the deleted triple. Because Sparkles versions every commit, create a named snapshot
-(`before-migration`) in the dataset page's **Snapshots** panel (**New snapshot**) before
-running the update. Audits replay the pre-migration answer with the Query page time slider
-or by entering `snapshot:before-migration` in the **At** field under **Options**:
+The old reifier stays in the live graph as evidence of the retired dependency.
+The Query page's At field accepts `snapshot:before-migration` to replay the earlier
+answer.
 
 ```mermaid
 flowchart TD
@@ -249,9 +260,10 @@ commit numbers, named snapshots, timestamps, and dry-run update previews.
 Sparkles exposes full-text search, vector similarity, spatial predicates, graph
 algorithms, and commit history directly as SPARQL patterns so scores join with triples.
 Enable indexing first through **Enable…** in the dataset page's **Full-text search**
-panel; `text:query` then ranks matching `rdfs:label` values by BM25:
+panel. The text query ranks matching labels by BM25.
 
 ```sparql
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX text: <http://jena.apache.org/text#>
 SELECT ?item ?label ?score WHERE {
   (?item ?score ?label) text:query (rdfs:label "ledger" 5) .
@@ -274,9 +286,6 @@ ORDER BY DESC(?score)
 - **[Visual query builder](../visualization/explore-and-query.md#query-page):** edits
   patterns, filters, and optional groups in the browser **Pattern** pane.
 
-Keep engine-specific extensions separate from portable SPARQL queries when sharing files
-across stores.
-
 ## Further reading
 
 - [Querying](../querying/README.md) covers SPARQL 1.2 conformance, federation, Jena ARQ
@@ -289,5 +298,4 @@ across stores.
   queries to applications and agents.
 - [Editor integration](../editors.md) configures the Sparkles formatter, linter, and
   language server.
-
-Next, [encode domain rules with ontologies and reasoning](ontologies-and-reasoning.md).
+- [Ontologies and reasoning](ontologies-and-reasoning.md) derives deployment policy from dependencies.
