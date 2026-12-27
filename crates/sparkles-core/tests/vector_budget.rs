@@ -115,8 +115,8 @@ fn indexed_store(vs: &[Vec<f32>]) -> (Store, u64) {
     s.compact().unwrap();
     s.create_vector_index("emb", config()).unwrap();
     s.wait_vector_index("emb").unwrap();
-    let st = s.vector_index("emb").unwrap();
-    let used = st.memory.segment_bytes + st.memory.hnsw_bytes;
+    // Admission also charges graph metadata that the two status counters omit.
+    let used = s.snapshot().generation.vectors.used_bytes();
     (s, used)
 }
 
@@ -130,8 +130,14 @@ fn the_live_layer_stops_at_the_memory_budget() {
     let all = clustered(2_500, 41);
     let (base, extra) = all.split_at(2_000);
     let (s, used) = indexed_store(base);
-    // room for a few dozen inserted rows, less than one batch of the 500
-    vector::set_budget(used + 50 * 256);
+    // A status scan can pin the empty graph during publication. Hold that pin
+    // through catch-up so the test exercises the same case on every run.
+    let built = s.snapshot().generation.vectors.built("emb").unwrap();
+    let pin = built.live.read().clone();
+    // Allow the pinned graph and a prefix with its reverse links to coexist.
+    // The 500 vector payloads alone need 64,000 bytes.
+    let budget = used + 16 * 1024;
+    vector::set_budget(budget);
     update(
         &s,
         &format!("INSERT DATA {{ {} }}", rows(extra, 10_000)),
@@ -149,6 +155,12 @@ fn the_live_layer_stops_at_the_memory_budget() {
     );
     assert!(st.overlay.over_budget, "{:?}", st.overlay);
     assert_eq!(st.overlay.indexed + st.overlay.pending, 500);
+    let charged = s.snapshot().generation.vectors.used_bytes();
+    assert!(
+        charged <= budget,
+        "{charged} bytes charged against a budget of {budget}"
+    );
+    drop(pin);
     for q in [&extra[3], &extra[250], &base[17]] {
         let (exact, _) = top10(
             &s,
