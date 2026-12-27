@@ -15,7 +15,7 @@ use crate::terms::{
 };
 use crate::txn::{PyTransaction, WriterSlot};
 use crate::{admin, interrupt};
-use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, TermRef};
+use oxrdf::{GraphName, NamedNodeRef, NamedOrBlankNode, Quad, Term, TermRef};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
@@ -101,6 +101,20 @@ impl<'a> NativePattern<'a> {
                 Some(ob) => Some(Some(node(ob)?)),
                 None => None,
             },
+        })
+    }
+
+    /// The IRIs of the pattern, in the order subject, predicate, object and graph.
+    fn iris(&self) -> [Option<NamedNodeRef<'a>>; 4] {
+        [
+            self.subject,
+            self.predicate,
+            self.object,
+            self.graph.flatten(),
+        ]
+        .map(|t| match t {
+            Some(TermRef::NamedNode(n)) => Some(n),
+            _ => None,
         })
     }
 
@@ -1450,7 +1464,7 @@ impl PyDataset {
             let snap = ds.store().snapshot();
             let ids = pattern.ids(&snap);
             return Ok(PyQuadIterator::from_memory_scan(
-                sparkles::embed::quads_by_ids(snap, ids.as_ref()),
+                sparkles::embed::quads_by_known_ids(snap, ids.as_ref(), pattern.iris()),
             ));
         }
         let s: Option<NamedOrBlankNode> = opt(subject, subject_from_py)?;

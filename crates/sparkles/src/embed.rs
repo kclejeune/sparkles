@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{G, O, P, S};
 use crate::store::Snapshot;
-use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term};
+use oxrdf::{BlankNode, NamedNode, NamedNodeRef, NamedOrBlankNode, Term};
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError, channel};
@@ -136,6 +136,18 @@ impl IdPattern {
 pub fn quads_by_ids(snap: Arc<Snapshot>, pattern: Option<&IdPattern>) -> QuadIter {
     let plan = pattern.map(|p| p.plan(&snap));
     QuadIter::new(snap, plan)
+}
+
+/// [`quads_by_ids`] for a caller that still has the terms of its pattern. `iris` holds the
+/// IRIs among them in the order subject, predicate, object and graph, each the term from
+/// which the pattern's id at that position was looked up. The quads get copies of them,
+/// which takes less time than reading the same terms from the vocabulary for every quad.
+pub fn quads_by_known_ids(
+    snap: Arc<Snapshot>,
+    pattern: Option<&IdPattern>,
+    iris: [Option<NamedNodeRef<'_>>; 4],
+) -> QuadIter {
+    quads_by_ids(snap, pattern).with_known(iris)
 }
 
 /// [`contains_in`] for a pattern of ids.
@@ -1022,6 +1034,13 @@ mod tests {
                         .collect::<Result<_>>()
                         .unwrap();
                     assert_eq!(got, want, "{terms:?}");
+                    // the caller's own IRIs, also at the positions the pattern leaves open
+                    let (s, p, g) = (n("b"), n("p"), n("g2"));
+                    let iris = [Some(s.as_ref()), Some(p.as_ref()), None, Some(g.as_ref())];
+                    let got: Vec<Quad> = quads_by_known_ids(snap.clone(), Some(&ids), iris)
+                        .collect::<Result<_>>()
+                        .unwrap();
+                    assert_eq!(got, want, "{terms:?}, with the caller's IRIs");
                     assert_eq!(
                         contains_by_ids(&snap, &ids).unwrap(),
                         contains_in(&snap, &terms).unwrap(),
@@ -1030,6 +1049,12 @@ mod tests {
                 }
             }
             assert!(quads_by_ids(snap.clone(), None).next().is_none());
+            let open = [None, None, None, None];
+            assert!(
+                quads_by_known_ids(snap.clone(), None, open)
+                    .next()
+                    .is_none()
+            );
         }
     }
 

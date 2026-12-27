@@ -45,8 +45,8 @@ use crate::sparql::{QueryKind, QueryOptions, QueryResult};
 use crate::store::{Snapshot, Store, StoreOptions, WriteTxn};
 use crate::write_guard::WriteGuard;
 use oxrdf::{
-    GraphName, GraphNameRef, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, QuadRef, Term,
-    Triple, TripleRef,
+    GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad,
+    QuadRef, Term, Triple, TripleRef,
 };
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashSet;
@@ -3313,6 +3313,9 @@ pub struct QuadIter {
     /// triples already returned (union graph only)
     pub(crate) seen: UnionSeen,
     pub(crate) exclude_default: bool,
+    /// The IRIs at the pattern's bound positions that the caller gave. Every quad has
+    /// them, so they are copied instead of read from the vocabulary again.
+    known: [Option<NamedNode>; 4],
 }
 
 impl QuadIter {
@@ -3333,7 +3336,59 @@ impl QuadIter {
             exclude_default: false,
             plan,
             batch: ScanKeys::new().into_iter(),
+            known: [None, None, None, None],
         }
+    }
+
+    /// Give the IRIs from which the pattern's ids were looked up, in the order subject,
+    /// predicate, object and graph. One at a position that the pattern leaves open is
+    /// ignored.
+    pub(crate) fn with_known(mut self, iris: [Option<NamedNodeRef<'_>>; 4]) -> Self {
+        if let Some(plan) = &self.plan {
+            for ((known, iri), bound) in self.known.iter_mut().zip(iris).zip(&plan.bound) {
+                *known = iri
+                    .filter(|_| bound.is_some())
+                    .map(NamedNodeRef::into_owned);
+            }
+        }
+        self
+    }
+
+    /// The terms of a quad of the scan.
+    fn decode(&mut self, q: &[Id; 4]) -> Option<Quad> {
+        if self.known.iter().all(Option::is_none) {
+            return self.snap.quad_to_terms(q);
+        }
+        // The last quad takes the IRIs, which spares a lookup of one quad a second copy.
+        let last = self.next.is_none() && self.batch.len() == 0;
+        let mut known = |i: usize| {
+            if last {
+                self.known[i].take()
+            } else {
+                self.known[i].clone()
+            }
+        };
+        let (s, p, o, g) = (known(S), known(P), known(O), known(G));
+        let term = |known: Option<NamedNode>, i: usize| match known {
+            Some(iri) => Some(Term::NamedNode(iri)),
+            None => self.snap.term(q[i]),
+        };
+        let Term::NamedNode(p) = term(p, P)? else {
+            return None;
+        };
+        let node = |t: Term| match t {
+            Term::NamedNode(n) => Some(NamedOrBlankNode::NamedNode(n)),
+            Term::BlankNode(b) => Some(NamedOrBlankNode::BlankNode(b)),
+            _ => None,
+        };
+        let s = node(term(s, S)?)?;
+        let o = term(o, O)?;
+        let g = if q[G] == Id::DEFAULT_GRAPH {
+            GraphName::DefaultGraph
+        } else {
+            node(term(g, G)?)?.into()
+        };
+        Some(Quad::new(s, p, o, g))
     }
 
     /// Skip the stored default graph without deduplicating named occurrences.
@@ -3434,7 +3489,7 @@ impl Iterator for QuadIter {
             if plan.named_only && !self.seen.insert([q[0], q[1], q[2]]) {
                 continue;
             }
-            if let Some(quad) = self.snap.quad_to_terms(&q) {
+            if let Some(quad) = self.decode(&q) {
                 return Some(Ok(quad));
             }
         }
