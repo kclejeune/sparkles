@@ -19,6 +19,7 @@ import { app } from './app.svelte';
 import { callerSessionKey, type Level, type Whoami } from './auth';
 import { auth } from './auth.svelte';
 import BundleDialog from './components/sources/BundleDialog.svelte';
+import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import { forgetSourceTasks, retryOf, taskConcerns } from './source-tasks.svelte';
 import { list, readOnly, resource, sourceTask, usage } from './sources-fixture';
@@ -719,6 +720,89 @@ for (const held of ['lock', 'token'] as const) {
     }
   });
 }
+
+it('sends no install when the dataset is replaced before an effect can run', async () => {
+  let created = 0;
+  const replacements: (() => void)[] = [
+    // the dataset leaves the list and returns at once
+    () => {
+      listed(['two']);
+      listed(DATASETS);
+    },
+    // one list replaces the other, with another dataset of the same name
+    () => {
+      app.datasets = app.datasets.map((d) => ({ ...d, id: `${++created}` }));
+    },
+  ];
+  for (const replace of replacements) {
+    const dialog = await dialogFor('ana');
+    await dialog.install();
+    await dialog.until('token');
+    replace();
+    expect(await dialog.finish()).toBe(0);
+    expect(dialog.error()).toContain('Your access to the dataset changed');
+    // and the same for a retry
+    await dialog.install();
+    expect(await dialog.finish()).toBe(1);
+    await dialog.close();
+    const refused = expect(retryOf(dialog.failed())!()).rejects.toThrow('Your access');
+    await settle();
+    await dialog.until('token');
+    replace();
+    expect(await dialog.finish()).toBe(1);
+    await refused;
+  }
+});
+
+it('keeps an install when a new list has the same dataset', async () => {
+  const dialog = await dialogFor('ana');
+  await dialog.install();
+  await dialog.until('token');
+  app.datasets = app.datasets.map((d) => ({ ...d, quads: 5 }));
+  expect(await dialog.finish()).toBe(1);
+  await dialog.close();
+});
+
+it('offers no retry while the caller is read again', async () => {
+  const dialog = await dialogFor('ana');
+  await dialog.install();
+  expect(await dialog.finish()).toBe(1);
+  await dialog.close();
+  const retry = vi.fn(retryOf(dialog.failed())!);
+  const target = document.body.appendChild(document.createElement('div'));
+  const card = mount(SourceTaskCard, { target, props: { task: dialog.failed(), retry } });
+  flushSync();
+  const button = [...target.querySelectorAll('button')].find((b) => b.textContent === 'Retry')!;
+  expect(button.disabled).toBe(false);
+  const reading = auth.recheck();
+  // a click before the button changes, and one after
+  button.click();
+  await settle();
+  expect(retry).toHaveBeenCalledOnce();
+  await reading;
+  await settle();
+  expect(target.textContent).toContain('Your access is being checked');
+  expect(await dialog.finish()).toBe(1);
+
+  const read = Promise.withResolvers<void>();
+  const fetched = globalThis.fetch;
+  vi.stubGlobal('fetch', async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]).includes('whoami')) await read.promise;
+    return fetched(...args);
+  });
+  void auth.recheck();
+  flushSync();
+  expect(button.disabled).toBe(true);
+  const refused = expect(retry()).rejects.toThrow('Your access is being checked');
+  // the next caller has the same access, and did not choose the retry
+  dialog.become('ben');
+  read.resolve();
+  await settle();
+  await refused;
+  expect(button.disabled).toBe(false);
+  expect(await dialog.finish()).toBe(1);
+  await unmount(card);
+});
 
 it('gives a late answer of an install to nobody but its caller', async () => {
   const dialog = await dialogFor('ana');

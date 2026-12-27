@@ -164,13 +164,9 @@ it('keeps no task for the caller after the one who started it', async () => {
 
 it('checks the caller, the grants and the watch of an attempt right before it is sent', async () => {
   let lost = false;
-  const end = vi.fn();
-  const watch = vi.fn(() => ({
-    check: () => {
-      if (lost) throw new Error('lost');
-    },
-    end,
-  }));
+  const watch = vi.fn(() => () => {
+    if (lost) throw new Error('lost');
+  });
   /** An attempt whose request leaves after `change`. */
   const attempt = (change: () => unknown) =>
     startSourceTask(
@@ -188,11 +184,25 @@ it('checks the caller, the grants and the watch of an attempt right before it is
   lost = false;
   const readAgain = attempt(() => auth.recheck());
   await expect(readAgain).rejects.toThrow('Your access changed');
+  const signedIn = attempt(() => (auth.who = caller('ben')));
+  await expect(signedIn).rejects.toThrow('Your access changed');
+  auth.who = caller('ana');
   const revoked = attempt(() => {
     records = [readOnly(records[0])];
     return sourceCatalog.refresh();
   });
   await expect(revoked).rejects.toThrow('Your access to the source');
-  expect(watch).toHaveBeenCalledTimes(4);
-  expect(end).toHaveBeenCalledTimes(4);
+  expect(watch).toHaveBeenCalledTimes(5);
+});
+
+it('begins no attempt while the caller is read again', async () => {
+  const start = vi.fn(async () => sourceTask());
+  const task = await startSourceTask(['obo-go'], 'load', start);
+  const retry = retryOf({ ...task, state: 'failed' })!;
+  const reading = auth.recheck();
+  await expect(retry()).rejects.toThrow('Your access is being checked');
+  await reading;
+  expect(start).toHaveBeenCalledTimes(1);
+  await retry();
+  expect(start).toHaveBeenCalledTimes(2);
 });

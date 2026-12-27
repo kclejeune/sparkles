@@ -18,10 +18,10 @@ import { followTasks, taskActive, taskFeed } from './tasks.svelte';
 type Start = (beforeSend: () => void) => Promise<SourceTask>;
 /**
  * What an operation relies on besides the caller and the grants on its resources. It is
- * called once at the start of each attempt, before any wait. `check` throws when the attempt
- * must not go on, and `end` runs when the attempt is over.
+ * called once at the start of each attempt, before any wait. What it returns throws when the
+ * attempt must not go on.
  */
-type Watch = () => { check: () => void; end: () => void };
+type Watch = () => () => void;
 /**
  * The resources that an operation works on, or a read of them for one whose resources can
  * change between two starts. The read runs before every start, so a retry never relies on an
@@ -54,6 +54,7 @@ const ACTIONS: Record<string, SourceAction> = {
  * Start an operation that needs `action` on each of `wanted`, and follow its task. A
  * refusal rejects, and so does a grant that no longer covers the operation. An attempt
  * belongs to the caller who began it, and goes no further once that caller is read again.
+ * None begins during such a read, since the next caller may be another.
  */
 export async function startSourceTask(
   wanted: Resources,
@@ -63,13 +64,17 @@ export async function startSourceTask(
 ): Promise<SourceTask> {
   const tenure = auth.tenure;
   const caller = callerSessionKey(auth.who);
+  const unconfirmed = auth.rechecking;
   const watched = watch?.();
   try {
+    if (unconfirmed)
+      throw new Error('Your access is being checked, so nothing was sent. Try again.');
     const resources = typeof wanted === 'function' ? await wanted() : [...wanted];
     const check = () => {
-      if (tenure.aborted) throw new Error('Your access changed, so nothing was sent.');
+      if (tenure.aborted || callerSessionKey(auth.who) !== caller)
+        throw new Error('Your access changed, so nothing was sent.');
       sourceCatalog.demand(resources, action);
-      watched?.check();
+      watched?.();
     };
     check();
     const task = await start(check);
@@ -83,8 +88,6 @@ export async function startSourceTask(
   } catch (e) {
     sourceCatalog.noteFailure(e);
     throw e;
-  } finally {
-    watched?.end();
   }
 }
 

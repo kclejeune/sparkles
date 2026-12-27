@@ -2,6 +2,7 @@
   // One source task: its step, the bytes that arrived, the offset a transfer resumed from and
   // its outcome. The announcement for a screen reader changes with the step and not with
   // every byte count.
+  import { auth } from '$lib/auth.svelte';
   import { fmtRelative } from '$lib/format';
   import { routes } from '$lib/routes';
   import {
@@ -80,7 +81,9 @@
         >Cancel</button
       >
     {:else if retry && !active}
-      <button class="btn sm" disabled={busy} onclick={() => act(retry)}>Retry</button>
+      <button class="btn sm" disabled={busy || auth.rechecking} onclick={() => act(retry)}
+        >Retry</button
+      >
     {/if}
   </div>
   {#if active}

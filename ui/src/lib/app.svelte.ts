@@ -14,7 +14,34 @@ function savedTheme(): Theme {
 }
 
 class AppState {
-  datasets = $state<api.DatasetInfo[]>([]);
+  #datasets = $state<api.DatasetInfo[]>([]);
+  /** The dataset behind each listed name, with a number that no later one gets. */
+  #stays = new Map<string, { id?: string; stay: number }>();
+  #lastStay = 0;
+
+  get datasets(): api.DatasetInfo[] {
+    return this.#datasets;
+  }
+
+  set datasets(list: api.DatasetInfo[]) {
+    // here and not in an effect, which would miss a list that the next one replaces at once
+    this.#stays = new Map(
+      list.map(({ name, id }) => {
+        const known = this.#stays.get(name);
+        return [name, known && known.id === id ? known : { id, stay: ++this.#lastStay }];
+      }),
+    );
+    this.#datasets = list;
+  }
+
+  /**
+   * The stay of `name` in the list, or null when the list does not have it. It changes when
+   * the dataset leaves the list, even if it returns, and when another one takes its name.
+   */
+  datasetStay(name: string): number | null {
+    return this.#stays.get(name)?.stay ?? null;
+  }
+
   datasetsError = $state<string | null>(null);
   libraryVersion = $state(0);
   datasetsLoaded = $state(false);

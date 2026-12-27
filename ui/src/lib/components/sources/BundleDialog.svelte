@@ -37,22 +37,6 @@
   let open = true;
   onDestroy(() => (open = false));
 
-  /** Refuses to install in `ds` once the dataset is gone, even if another takes its name. */
-  function watchDataset(ds: string, wanted: () => boolean) {
-    const listed = () => app.datasets.some((d) => d.name === ds);
-    let gone = false;
-    const end = $effect.root(() => {
-      $effect(() => {
-        if (!listed()) gone = true;
-      });
-    });
-    const check = () => {
-      if (gone || !listed() || !may(ds) || !wanted())
-        throw new Error('Your access to the dataset changed, so nothing was sent.');
-    };
-    return { check, end };
-  }
-
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     if (busy || !resources || !writable) return;
@@ -66,7 +50,11 @@
     const watch = () => {
       const initial = first;
       first = false;
-      return watchDataset(ds, () => !initial || open);
+      const stay = app.datasetStay(ds);
+      return () => {
+        if (stay === null || app.datasetStay(ds) !== stay || !may(ds) || (initial && !open))
+          throw new Error('Your access to the dataset changed, so nothing was sent.');
+      };
     };
     try {
       // The server loads every pinned import too, so each of them needs the grant. A version
