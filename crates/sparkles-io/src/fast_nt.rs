@@ -519,6 +519,68 @@ fn emit_owned_as_borrowed<E: FromIoError>(
     })
 }
 
+/// Zero-allocation `std::io::Read` adapter that prepends `line_no - 1` newline bytes before
+/// a fallback slice so `oxttl` reports exact document-relative line numbers in both its
+/// error message and `TextPosition`.
+struct LeadingNewlines<'a> {
+    newlines: usize,
+    line: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> LeadingNewlines<'a> {
+    #[cold]
+    fn new(line_no: u64, line: &'a [u8]) -> Self {
+        Self {
+            newlines: usize::try_from(line_no.saturating_sub(1)).unwrap_or(usize::MAX),
+            line,
+            offset: 0,
+        }
+    }
+}
+
+impl std::io::Read for LeadingNewlines<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.newlines > 0 {
+            let n = self.newlines.min(buf.len());
+            buf[..n].fill(b'\n');
+            self.newlines -= n;
+            return Ok(n);
+        }
+        let rem = &self.line[self.offset..];
+        if rem.is_empty() {
+            return Ok(0);
+        }
+        let n = rem.len().min(buf.len());
+        buf[..n].copy_from_slice(&rem[..n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
+/// Re-run a failing fallback slice with `line_no - 1` leading newlines so `oxttl` produces
+/// exact document-relative line numbers in its diagnostic message and location.
+#[cold]
+fn parse_error_with_line(
+    parser: &RdfParser,
+    slice: &[u8],
+    line_no: u64,
+    fallback_err: oxrdfio::RdfSyntaxError,
+) -> oxrdfio::RdfParseError {
+    if line_no <= 1 {
+        return oxrdfio::RdfParseError::Syntax(fallback_err);
+    }
+    for res in parser
+        .clone()
+        .for_reader(LeadingNewlines::new(line_no, slice))
+    {
+        if let Err(e) = res {
+            return e;
+        }
+    }
+    oxrdfio::RdfParseError::Syntax(fallback_err)
+}
+
 /// Zero-allocation borrowed N-Triples / N-Quads parser over an in-memory slice.
 ///
 /// Calls `sink` with each [`BorrowedQuad`] whose slices point directly into `bytes`
@@ -551,6 +613,7 @@ pub fn parse_lines_borrowed<E: FromIoError>(
     let mut scratch = LineScratch::default();
     let mut cached = LastValidated::default();
     let mut start = 0usize;
+    let mut line_no = 1u64;
 
     for end in memchr::memchr2_iter(b'\n', b'\r', bytes).chain([bytes.len()]) {
         if start < end {
@@ -560,9 +623,12 @@ pub fn parse_lines_borrowed<E: FromIoError>(
                     Ok(s) => s,
                     Err(_) => {
                         let parser = make_parser();
-                        for q in parser.for_slice(&bytes[start..]) {
-                            let q =
-                                q.map_err(|e| E::from(Error::RdfParse(format!("{name}: {e}"))))?;
+                        for q in parser.clone().for_slice(&bytes[start..]) {
+                            let q = q.map_err(|e| {
+                                let err =
+                                    parse_error_with_line(&parser, &bytes[start..], line_no, e);
+                                E::from(Error::RdfParse(format!("{name}: {err}")))
+                            })?;
                             emit_owned_as_borrowed(q, name, &mut sink)?;
                         }
                         return Ok(());
@@ -586,21 +652,36 @@ pub fn parse_lines_borrowed<E: FromIoError>(
                     scratch.release_oversized();
                     if lenient {
                         let parser = make_parser();
-                        for q in parser.for_slice(&bytes[start..]) {
-                            let q =
-                                q.map_err(|e| E::from(Error::RdfParse(format!("{name}: {e}"))))?;
+                        for q in parser.clone().for_slice(&bytes[start..]) {
+                            let q = q.map_err(|e| {
+                                let err =
+                                    parse_error_with_line(&parser, &bytes[start..], line_no, e);
+                                E::from(Error::RdfParse(format!("{name}: {err}")))
+                            })?;
                             emit_owned_as_borrowed(q, name, &mut sink)?;
                         }
                         return Ok(());
                     }
                     // Strict mode: parse just this single line via oxttl, then resume fast path!
                     let parser = make_parser();
-                    for q in parser.for_slice(&bytes[start..end]) {
-                        let q = q.map_err(|e| E::from(Error::RdfParse(format!("{name}: {e}"))))?;
+                    let line_slice = &bytes[start..end];
+                    let parse_slice = if start > 0 && line_slice.starts_with(b"\xEF\xBB\xBF") {
+                        &bytes[start - 1..end]
+                    } else {
+                        line_slice
+                    };
+                    for q in parser.clone().for_slice(parse_slice) {
+                        let q = q.map_err(|e| {
+                            let err = parse_error_with_line(&parser, line_slice, line_no, e);
+                            E::from(Error::RdfParse(format!("{name}: {err}")))
+                        })?;
                         emit_owned_as_borrowed(q, name, &mut sink)?;
                     }
                 }
             }
+        }
+        if end < bytes.len() && (bytes[end] == b'\n' || bytes.get(end + 1) != Some(&b'\n')) {
+            line_no += 1;
         }
         start = end + 1;
     }
@@ -672,6 +753,7 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
     let mut scratch = LineScratch::default();
     let mut cached = LastValidated::default();
     let mut start = 0usize;
+    let mut line_no = 1u64;
 
     for (line_idx, end) in memchr::memchr2_iter(b'\n', b'\r', body)
         .chain([body.len()])
@@ -696,7 +778,10 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
                             {
                                 return Ok(());
                             }
-                            sink(q.map_err(|e| on_err(&e))?)?;
+                            sink(q.map_err(|e| {
+                                let err = parse_error_with_line(parser, &body[start..], line_no, e);
+                                on_err(&err)
+                            })?)?;
                         }
                         return Ok(());
                     }
@@ -726,24 +811,33 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
                             {
                                 return Ok(());
                             }
-                            sink(q.map_err(|e| on_err(&e))?)?;
+                            sink(q.map_err(|e| {
+                                let err = parse_error_with_line(parser, &body[start..], line_no, e);
+                                on_err(&err)
+                            })?)?;
                         }
                         return Ok(());
                     }
                     // Strict mode: parse just this single line via oxttl, then resume fast path!
                     // Note: avoid stripping a BOM that occurs mid-document by passing a leading
                     // space if start > 0 and this line begins with UTF-8 BOM.
-                    if start > 0 && body[start..end].starts_with(b"\xEF\xBB\xBF") {
-                        for q in parser.clone().for_slice(&body[start - 1..end]) {
-                            sink(q.map_err(|e| on_err(&e))?)?;
-                        }
+                    let line_slice = &body[start..end];
+                    let parse_slice = if start > 0 && line_slice.starts_with(b"\xEF\xBB\xBF") {
+                        &body[start - 1..end]
                     } else {
-                        for q in parser.clone().for_slice(&body[start..end]) {
-                            sink(q.map_err(|e| on_err(&e))?)?;
-                        }
+                        line_slice
+                    };
+                    for q in parser.clone().for_slice(parse_slice) {
+                        sink(q.map_err(|e| {
+                            let err = parse_error_with_line(parser, line_slice, line_no, e);
+                            on_err(&err)
+                        })?)?;
                     }
                 }
             }
+        }
+        if end < body.len() && (body[end] == b'\n' || body.get(end + 1) != Some(&b'\n')) {
+            line_no += 1;
         }
         start = end + 1;
     }
@@ -771,16 +865,23 @@ pub(crate) fn check_lines_fast(format: RdfFormat, text: &str) -> Option<crate::i
                 LineOutcome::Fallback => {
                     scratch.release_oversized();
                     let parser = RdfParser::from_format(format);
-                    let slice = if start > 0 && bytes[start..end].starts_with(b"\xEF\xBB\xBF") {
+                    let line_slice = &bytes[start..end];
+                    let parse_slice = if start > 0 && line_slice.starts_with(b"\xEF\xBB\xBF") {
                         &bytes[start - 1..end]
                     } else {
-                        &bytes[start..end]
+                        line_slice
                     };
-                    for q in parser.for_slice(slice) {
+                    for q in parser.clone().for_slice(parse_slice) {
                         if let Err(e) = q {
-                            let col = e.location().map(|l| l.start.column + 1);
+                            let err = parse_error_with_line(&parser, line_slice, line_no, e);
+                            let col = match &err {
+                                oxrdfio::RdfParseError::Syntax(s) => {
+                                    s.location().map(|l| l.start.column + 1)
+                                }
+                                oxrdfio::RdfParseError::Io(_) => None,
+                            };
                             return Some(crate::io::DataIssue {
-                                message: e.to_string(),
+                                message: err.to_string(),
                                 line: Some(line_no),
                                 column: col,
                             });

@@ -395,16 +395,34 @@ pub(crate) fn valid_iri(iri: &str, lenient: bool) -> bool {
 /// pure-ASCII `PN_CHARS` local name (without `:`, `%`, `\`) without re-running `oxiri::Iri::parse`.
 ///
 /// Specifically: if the namespace is a valid strict `http://`, `https://`, or `urn:` IRI
-/// ending in `/` or `#` (or for `urn:`, ending in `:`), then appending any ASCII `PN_CHARS`
-/// sequence (`[A-Za-z0-9_.-]`) stays within RFC 3986 path/fragment `pchar` and cannot
-/// introduce a second `#`, invalid host, or bad percent escape.
+/// ending in `/` or `#` — or ending in `:` ONLY when the colon is provably outside the
+/// authority (`urn:` or after a `/` that already terminated the `http(s)://` authority) —
+/// then appending any ASCII `PN_CHARS` sequence (`[A-Za-z0-9_.-]`) stays within RFC 3986
+/// path/query/fragment `pchar` and cannot introduce an invalid port, second `#`, invalid
+/// host, or bad percent escape.
 #[inline]
 pub(crate) fn is_safe_prefix_namespace(ns: &str) -> bool {
     if !fast_valid_strict_iri(ns) {
         return false;
     }
     let bytes = ns.as_bytes();
-    matches!(bytes.last(), Some(b'/' | b'#' | b':'))
+    match bytes.last() {
+        Some(b'/' | b'#') => true,
+        Some(b':') => {
+            if ns.starts_with("urn:") {
+                true
+            } else if let Some(after_scheme) = ns
+                .strip_prefix("http://")
+                .or_else(|| ns.strip_prefix("https://"))
+            {
+                // Trailing ':' is only safe outside the authority (after the first '/').
+                after_scheme.as_bytes().contains(&b'/')
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Sound fast-path BCP 47 language tag validator for common lowercase ASCII tags:

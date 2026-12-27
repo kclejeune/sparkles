@@ -26,14 +26,130 @@ use std::collections::BTreeMap;
 /// Maximum nesting depth for blank node property lists `[ ... ]` and collections `( ... )`.
 const MAX_NESTING_DEPTH: usize = 256;
 
-/// Returns `true` if `slice` may contain RDF 1.2 triple terms, reified triples, or
-/// annotation syntax (`<<`, `{|`, or `~`) that should be delegated to `oxttl`.
+/// Returns `true` if `slice` contains RDF 1.2 triple terms, reified triples, or annotation
+/// syntax (`<<`, `{|`, or `~`) outside IRIs, string literals, comments, and `PN_LOCAL_ESC`
+/// escapes (or begins with a UTF-8 BOM that `oxttl` handles).
 #[inline]
 pub(crate) fn needs_oxttl_rdf12(slice: &[u8]) -> bool {
-    slice.starts_with(b"\xEF\xBB\xBF")
-        || memchr::memmem::find(slice, b"<<").is_some()
-        || memchr::memmem::find(slice, b"{|").is_some()
-        || memchr::memchr(b'~', slice).is_some()
+    if slice.starts_with(b"\xEF\xBB\xBF") {
+        return true;
+    }
+    if memchr::memmem::find(slice, b"<<").is_none()
+        && memchr::memmem::find(slice, b"{|").is_none()
+        && memchr::memchr(b'~', slice).is_none()
+    {
+        return false;
+    }
+    has_rdf12_outside_literals(slice)
+}
+
+/// Lexically scan `slice` skipping IRIs, string literals, comments, and backslash escapes
+/// to determine whether `<<`, `{|`, or `~` actually appears in RDF 1.2 token position.
+fn has_rdf12_outside_literals(bytes: &[u8]) -> bool {
+    const SCAN: [bool; 256] = {
+        let mut t = [false; 256];
+        t[b'"' as usize] = true;
+        t[b'\'' as usize] = true;
+        t[b'<' as usize] = true;
+        t[b'#' as usize] = true;
+        t[b'\\' as usize] = true;
+        t[b'{' as usize] = true;
+        t[b'~' as usize] = true;
+        t
+    };
+    let len = bytes.len();
+    let mut p = 0usize;
+    while p < len {
+        while p < len && !SCAN[bytes[p] as usize] {
+            p += 1;
+        }
+        if p >= len {
+            return false;
+        }
+        match bytes[p] {
+            b'~' => return true,
+            b'{' => {
+                if bytes.get(p + 1) == Some(&b'|') {
+                    return true;
+                }
+                p += 1;
+            }
+            b'<' => {
+                if bytes.get(p + 1) == Some(&b'<') {
+                    return true;
+                }
+                p += 1;
+                loop {
+                    let Some(off) = memchr::memchr2(b'>', b'\\', &bytes[p..]) else {
+                        return false;
+                    };
+                    p += off;
+                    if bytes[p] == b'>' {
+                        p += 1;
+                        break;
+                    }
+                    p += 2;
+                    if p >= len {
+                        return false;
+                    }
+                }
+            }
+            b'#' => {
+                p += 1;
+                if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[p..]) {
+                    p += off + 1;
+                } else {
+                    return false;
+                }
+            }
+            b'"' | b'\'' => {
+                let q = bytes[p];
+                let is_long = bytes.get(p + 1) == Some(&q) && bytes.get(p + 2) == Some(&q);
+                if is_long {
+                    p += 3;
+                    loop {
+                        let Some(off) = memchr::memchr2(q, b'\\', &bytes[p..]) else {
+                            return false;
+                        };
+                        p += off;
+                        if bytes[p] == q {
+                            if bytes.get(p + 1) == Some(&q) && bytes.get(p + 2) == Some(&q) {
+                                p += 3;
+                                break;
+                            }
+                            p += 1;
+                        } else {
+                            p += 2;
+                            if p >= len {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    p += 1;
+                    loop {
+                        let Some(off) = memchr::memchr2(q, b'\\', &bytes[p..]) else {
+                            return false;
+                        };
+                        p += off;
+                        if bytes[p] == q {
+                            p += 1;
+                            break;
+                        }
+                        p += 2;
+                        if p >= len {
+                            return false;
+                        }
+                    }
+                }
+            }
+            b'\\' => {
+                p += 2;
+            }
+            _ => p += 1,
+        }
+    }
+    false
 }
 
 /// Fast prefix table: linear scan for small prefix sets (<= 16 entries, the 99% case)
@@ -414,8 +530,11 @@ impl<'a> ParserState<'a> {
                 }
                 Err(e) => Err(self.err(format!("invalid IRI '{raw}': {e}"))),
             }
+        } else if self.lenient {
+            out.push_str(raw);
+            Ok(())
         } else {
-            if !valid_iri(raw, self.lenient) {
+            if !valid_iri(raw, false) {
                 return Err(self.err(format!("invalid IRI '{raw}'")));
             }
             out.push_str(raw);
@@ -432,16 +551,13 @@ impl<'a> ParserState<'a> {
         }
         let start = self.pos + 1;
         let rest = &self.bytes[start..];
-        let Some(first) = memchr::memchr3(b'>', b'\\', b'<', rest) else {
+        let Some(first) = memchr::memchr2(b'>', b'\\', rest) else {
             return Err(self.err("unterminated IRI"));
         };
         if rest[first] == b'>' {
             let raw = &self.src[start..start + first];
             self.pos = start + first + 1;
             return self.resolve_iri(raw, out);
-        }
-        if rest[first] == b'<' {
-            return Err(self.err("unexpected '<' inside IRI"));
         }
         let mut raw_buf = String::with_capacity(first + 32);
         let mut scan_pos = 0usize;
@@ -455,7 +571,6 @@ impl<'a> ParserState<'a> {
                     self.pos = start + scan + 1;
                     break;
                 }
-                b'<' => return Err(self.err("unexpected '<' inside IRI")),
                 b'\\' => {
                     let Some((len, ch)) = unescape_iri_uchar(rest, scan, self.lenient) else {
                         return Err(self.err("invalid escape in IRI"));
@@ -465,7 +580,7 @@ impl<'a> ParserState<'a> {
                 }
                 _ => unreachable!(),
             }
-            let Some(next) = memchr::memchr3(b'>', b'\\', b'<', &rest[scan_pos..]) else {
+            let Some(next) = memchr::memchr2(b'>', b'\\', &rest[scan_pos..]) else {
                 return Err(self.err("unterminated IRI"));
             };
             scan = scan_pos + next;
@@ -484,7 +599,7 @@ impl<'a> ParserState<'a> {
         }
         let start = self.pos + 1;
         let rest = &self.bytes[start..];
-        let Some(first) = memchr::memchr3(b'>', b'\\', b'<', rest) else {
+        let Some(first) = memchr::memchr2(b'>', b'\\', rest) else {
             return Err(self.err("unterminated IRI"));
         };
         if rest[first] == b'>' {
@@ -492,7 +607,7 @@ impl<'a> ParserState<'a> {
             self.pos = start + first + 1;
             // Fast zero-copy path when no base resolution is needed.
             if self.base.is_none() {
-                if !valid_iri(raw, self.lenient) {
+                if !self.lenient && !valid_iri(raw, false) {
                     return Err(self.err(format!("invalid IRI '{raw}'")));
                 }
                 return Ok(raw);
@@ -502,9 +617,6 @@ impl<'a> ParserState<'a> {
             }
             self.resolve_iri(raw, out)?;
             return Ok(out.as_str());
-        }
-        if rest[first] == b'<' {
-            return Err(self.err("unexpected '<' inside IRI"));
         }
         // Slow path: IRI with \u / \U escapes.
         let mut raw_buf = String::with_capacity(first + 32);
@@ -519,7 +631,6 @@ impl<'a> ParserState<'a> {
                     self.pos = start + scan + 1;
                     break;
                 }
-                b'<' => return Err(self.err("unexpected '<' inside IRI")),
                 b'\\' => {
                     let Some((len, ch)) = unescape_iri_uchar(rest, scan, self.lenient) else {
                         return Err(self.err("invalid escape in IRI"));
@@ -529,7 +640,7 @@ impl<'a> ParserState<'a> {
                 }
                 _ => unreachable!(),
             }
-            let Some(next) = memchr::memchr3(b'>', b'\\', b'<', &rest[scan_pos..]) else {
+            let Some(next) = memchr::memchr2(b'>', b'\\', &rest[scan_pos..]) else {
                 return Err(self.err("unterminated IRI"));
             };
             scan = scan_pos + next;
@@ -687,7 +798,7 @@ impl<'a> ParserState<'a> {
         }
         self.pos = effective_end;
 
-        if needs_validate && !valid_iri(out.as_str(), self.lenient) {
+        if !self.lenient && needs_validate && !valid_iri(out.as_str(), false) {
             return Err(self.err(format!("invalid IRI from prefixed name '{}'", out)));
         }
         Ok(out.as_str())
@@ -905,6 +1016,7 @@ impl<'a> ParserState<'a> {
         'a: 'b,
     {
         let value = self.parse_string_body(val_buf)?;
+        self.skip_ws();
         match self.peek() {
             Some(b'@') => {
                 self.pos += 1;
@@ -980,6 +1092,7 @@ impl<'a> ParserState<'a> {
             }
             Some(b'^') if self.bytes.get(self.pos + 1) == Some(&b'^') => {
                 self.pos += 2;
+                self.skip_ws();
                 let dt = if self.peek() == Some(b'<') {
                     self.parse_iri_into(dt_buf)?
                 } else {
@@ -1267,6 +1380,12 @@ impl<'a> ParserState<'a> {
                     self.pos += 1;
                 }
                 b'<' => {
+                    if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                        return Err(E::from(Error::Unsupported(format!(
+                            "{}: borrowed Turtle/TriG sink cannot represent RDF 1.2 triple terms or reified triples",
+                            self.name
+                        ))));
+                    }
                     let mut buf = std::mem::take(&mut self.subj_buf);
                     if let Err(e) = self.parse_iri_into_buf(&mut buf) {
                         self.subj_buf = buf;
@@ -1436,6 +1555,13 @@ impl<'a> ParserState<'a> {
                     buf.clear();
                     let subj = match self.peek() {
                         Some(b'<') => {
+                            if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                                self.temp_buf = buf;
+                                return Err(E::from(Error::Unsupported(format!(
+                                    "{}: borrowed Turtle/TriG sink cannot represent RDF 1.2 triple terms or reified triples",
+                                    self.name
+                                ))));
+                            }
                             if let Err(e) = self.parse_iri_into_buf(&mut buf) {
                                 self.temp_buf = buf;
                                 return Err(e);
@@ -1548,6 +1674,14 @@ impl<'a> ParserState<'a> {
             self.skip_ws();
             self.parse_and_emit_object(subject, predicate, emit)?;
             self.skip_ws();
+            if self.peek() == Some(b'~')
+                || (self.peek() == Some(b'{') && self.bytes.get(self.pos + 1) == Some(&b'|'))
+            {
+                return Err(E::from(Error::Unsupported(format!(
+                    "{}: borrowed Turtle/TriG sink cannot represent RDF 1.2 reifiers or annotations",
+                    self.name
+                ))));
+            }
             if self.peek() == Some(b',') {
                 self.pos += 1;
                 continue;
@@ -1567,6 +1701,12 @@ impl<'a> ParserState<'a> {
         };
         match b {
             b'<' => {
+                if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                    return Err(E::from(Error::Unsupported(format!(
+                        "{}: borrowed Turtle/TriG sink cannot represent RDF 1.2 triple terms or reified triples",
+                        self.name
+                    ))));
+                }
                 let mut obj_buf = std::mem::take(&mut self.obj_buf);
                 obj_buf.clear();
                 let res = self.parse_iri_into(&mut obj_buf).and_then(|iri| {
@@ -1849,12 +1989,10 @@ pub(crate) fn split_ttl_trig<'a>(
     initial_base: Option<&str>,
     n: usize,
 ) -> Option<TtlSplit<'a>> {
-    if n <= 1 || lenient || needs_oxttl_rdf12(slice) {
+    if n <= 1 || lenient || slice.starts_with(b"\xEF\xBB\xBF") {
         return None;
     }
-    let body_bytes = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
-    let bom_len = slice.len() - body_bytes.len();
-    let text = std::str::from_utf8(body_bytes).ok()?;
+    let text = std::str::from_utf8(slice).ok()?;
     let base = match initial_base {
         Some(b) => Some(Iri::parse(b.to_owned()).ok()?),
         None => None,
@@ -1887,7 +2025,14 @@ pub(crate) fn split_ttl_trig<'a>(
         t[b'.' as usize] = true;
         t[b'@' as usize] = true;
         t[b'\\' as usize] = true;
+        t[b'~' as usize] = true;
         t
+    };
+
+    let is_directive_delim = |c: Option<&u8>| {
+        c.is_none_or(|&b| {
+            b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.')
+        })
     };
 
     let mut chunks: Vec<&'a str> = Vec::with_capacity(n);
@@ -1900,11 +2045,23 @@ pub(crate) fn split_ttl_trig<'a>(
     let mut p = 0usize;
 
     while p < len {
-        // Check for mid-document SPARQL-style PREFIX / BASE directive at statement start.
+        // Check for mid-document @prefix / @base / @version / PREFIX / BASE / VERSION directive
+        // at statement start (skipping both whitespace and '#' comments).
         if at_stmt_start && brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
-            // Skip leading whitespace.
-            while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-                p += 1;
+            loop {
+                while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
+                    p += 1;
+                }
+                if p < len && bytes[p] == b'#' {
+                    p += 1;
+                    if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[p..]) {
+                        p += off + 1;
+                    } else {
+                        p = len;
+                    }
+                    continue;
+                }
+                break;
             }
             if p >= len {
                 break;
@@ -1914,23 +2071,20 @@ pub(crate) fn split_ttl_trig<'a>(
                 // Mid-document @prefix/@base/@version -> decline splitting.
                 return None;
             }
-            if matches!(b, b'p' | b'P' | b'b' | b'B')
+            if matches!(b, b'p' | b'P' | b'b' | b'B' | b'v' | b'V')
                 && ((p + 6 <= len
                     && bytes[p..p + 6].eq_ignore_ascii_case(b"prefix")
-                    && bytes
-                        .get(p + 6)
-                        .is_none_or(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')))
+                    && is_directive_delim(bytes.get(p + 6)))
                     || (p + 4 <= len
                         && bytes[p..p + 4].eq_ignore_ascii_case(b"base")
-                        && bytes
-                            .get(p + 4)
-                            .is_none_or(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'<'))))
+                        && is_directive_delim(bytes.get(p + 4)))
+                    || (p + 7 <= len
+                        && bytes[p..p + 7].eq_ignore_ascii_case(b"version")
+                        && is_directive_delim(bytes.get(p + 7))))
             {
                 return None;
             }
-            if b != b'#' {
-                at_stmt_start = false;
-            }
+            at_stmt_start = false;
         }
 
         while p < len && !STRUCT[bytes[p] as usize] {
@@ -1940,6 +2094,10 @@ pub(crate) fn split_ttl_trig<'a>(
             break;
         }
         match bytes[p] {
+            b'~' => {
+                // RDF 1.2 reifier outside strings/IRIs/comments -> decline splitting.
+                return None;
+            }
             b'#' => {
                 p += 1;
                 if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[p..]) {
@@ -1949,6 +2107,10 @@ pub(crate) fn split_ttl_trig<'a>(
                 }
             }
             b'<' => {
+                if bytes.get(p + 1) == Some(&b'<') {
+                    // RDF 1.2 triple term or reified triple -> decline splitting.
+                    return None;
+                }
                 p += 1;
                 loop {
                     let off = memchr::memchr2(b'>', b'\\', &bytes[p..])?;
@@ -2005,10 +2167,30 @@ pub(crate) fn split_ttl_trig<'a>(
                 p += 2;
             }
             b'@' => {
-                // Language tag (not at statement start) — skip past tag.
+                // Conservatively decline splitting if @prefix/@base/@version appears anywhere
+                // outside strings/IRIs/comments at depth 0.
+                if brace_depth == 0
+                    && bracket_depth == 0
+                    && paren_depth == 0
+                    && ((p + 7 <= len
+                        && bytes[p + 1..p + 7].eq_ignore_ascii_case(b"prefix")
+                        && is_directive_delim(bytes.get(p + 7)))
+                        || (p + 5 <= len
+                            && bytes[p + 1..p + 5].eq_ignore_ascii_case(b"base")
+                            && is_directive_delim(bytes.get(p + 5)))
+                        || (p + 8 <= len
+                            && bytes[p + 1..p + 8].eq_ignore_ascii_case(b"version")
+                            && is_directive_delim(bytes.get(p + 8))))
+                {
+                    return None;
+                }
                 p += 1;
             }
             b'{' => {
+                if bytes.get(p + 1) == Some(&b'|') {
+                    // RDF 1.2 annotation block -> decline splitting.
+                    return None;
+                }
                 brace_depth += 1;
                 p += 1;
             }
@@ -2050,19 +2232,45 @@ pub(crate) fn split_ttl_trig<'a>(
                 p += 1;
             }
             b'.' => {
+                let dot_pos = p;
                 p += 1;
-                if brace_depth == 0
-                    && bracket_depth == 0
-                    && paren_depth == 0
-                    && bytes
-                        .get(p)
-                        .is_none_or(|&next| matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'#'))
-                {
-                    at_stmt_start = true;
-                    if p >= next_target && chunks.len() + 1 < n {
-                        chunks.push(&rest[chunk_start..p]);
-                        chunk_start = p;
-                        next_target = p + target_step;
+                if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                    let next = bytes.get(p).copied();
+                    let prev = dot_pos.checked_sub(1).map(|i| bytes[i]);
+                    let next_is_sep = next.is_none_or(|c| {
+                        matches!(
+                            c,
+                            b' ' | b'\t'
+                                | b'\n'
+                                | b'\r'
+                                | b'#'
+                                | b'@'
+                                | b'<'
+                                | b'['
+                                | b'('
+                                | b'{'
+                                | b'}'
+                        )
+                    });
+                    let prev_ended_token = prev.is_some_and(|c| {
+                        matches!(
+                            c,
+                            b'>' | b'"' | b'\'' | b']' | b')' | b'}' | b' ' | b'\t' | b'\n' | b'\r'
+                        )
+                    });
+                    let prev_digit_not_num = prev.is_some_and(|c| c.is_ascii_digit())
+                        && next.is_some_and(|c| !c.is_ascii_digit() && c != b'e' && c != b'E');
+                    if next_is_sep || prev_ended_token || prev_digit_not_num {
+                        at_stmt_start = true;
+                        if p >= next_target
+                            && chunks.len() + 1 < n
+                            && (next_is_sep
+                                || (prev_ended_token && next.is_some_and(|c| !c.is_ascii_digit())))
+                        {
+                            chunks.push(&rest[chunk_start..p]);
+                            chunk_start = p;
+                            next_target = p + target_step;
+                        }
                     }
                 }
             }
@@ -2082,7 +2290,7 @@ pub(crate) fn split_ttl_trig<'a>(
         return None;
     }
     Some(TtlSplit {
-        preamble_len: bom_len + preamble_end,
+        preamble_len: preamble_end,
         prefixes,
         base,
         chunks,
@@ -2180,11 +2388,6 @@ pub fn parse_ttl_borrowed<E: FromIoError>(
     name: &str,
     mut sink: impl FnMut(BorrowedQuad<'_>) -> Result<(), E>,
 ) -> Result<BTreeMap<String, String>, E> {
-    if needs_oxttl_rdf12(slice) {
-        return Err(E::from(Error::Unsupported(format!(
-            "{name}: borrowed Turtle/TriG sink cannot represent RDF 1.2 triple terms or annotations"
-        ))));
-    }
     let body = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
     let text = std::str::from_utf8(body)
         .map_err(|e| E::from(Error::RdfParse(format!("{name}: invalid UTF-8: {e}"))))?;

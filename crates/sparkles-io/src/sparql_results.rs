@@ -99,6 +99,44 @@ fn parse_direction<E: FromIoError>(d: &str, context: &str) -> Result<BaseDirecti
 }
 
 #[inline]
+fn fast_valid_bnode_label(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first >= 0x80 || !(BNODE_FIRST_ASCII[first as usize] || first == b':') {
+        return false;
+    }
+    if *bytes.last().unwrap() == b'.' {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b < 0x80 && (BNODE_CONT_ASCII[b as usize] || b == b'.' || b == b':'))
+}
+
+#[inline]
+fn validate_lang_datatype<E: FromIoError>(
+    has_dir: bool,
+    datatype: Option<&str>,
+    context: &str,
+) -> Result<(), E> {
+    if let Some(dt) = datatype {
+        let expected = if has_dir {
+            rdf::DIR_LANG_STRING.as_str()
+        } else {
+            rdf::LANG_STRING.as_str()
+        };
+        if dt != expected {
+            return Err(E::from(Error::RdfParse(format!(
+                "{context}: contradictory datatype <{dt}> on language-tagged literal (expected <{expected}>)"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 fn owned_term_from_parts<E: FromIoError>(
     kind: &str,
     value: &str,
@@ -113,12 +151,15 @@ fn owned_term_from_parts<E: FromIoError>(
             Ok(Term::NamedNode(NamedNode::new_unchecked(value)))
         }
         "bnode" => {
-            let label = value.strip_prefix("_:").unwrap_or(value);
-            let b = BlankNode::new(label).map_err(|e| {
-                E::from(Error::RdfParse(format!(
-                    "{context}: invalid bnode '{label}': {e}"
-                )))
-            })?;
+            let b = if fast_valid_bnode_label(value) {
+                BlankNode::new_unchecked(value)
+            } else {
+                BlankNode::new(value).map_err(|e| {
+                    E::from(Error::RdfParse(format!(
+                        "{context}: invalid bnode '{value}': {e}"
+                    )))
+                })?
+            };
             Ok(Term::BlankNode(b))
         }
         "literal" | "typed-literal" => {
@@ -127,6 +168,7 @@ fn owned_term_from_parts<E: FromIoError>(
                     Some(ds) => Some(parse_direction::<E>(ds, context)?),
                     None => None,
                 };
+                validate_lang_datatype::<E>(d.is_some(), datatype, context)?;
                 if fast_valid_lang_tag(l) {
                     return Ok(Term::Literal(match d {
                         Some(dir) => Literal::new_directional_language_tagged_literal_unchecked(
@@ -145,6 +187,10 @@ fn owned_term_from_parts<E: FromIoError>(
                     )))
                 })?;
                 Ok(Term::Literal(lit))
+            } else if dir.is_some() {
+                Err(E::from(Error::RdfParse(format!(
+                    "{context}: 'its:dir' without 'xml:lang'"
+                ))))
             } else if let Some(dt) = datatype {
                 validate_iri_err::<E>(dt, context)?;
                 if dt == rdf::LANG_STRING.as_str() || dt == rdf::DIR_LANG_STRING.as_str() {
@@ -600,20 +646,18 @@ impl<'a> JsonScanner<'a> {
                 Ok(JsonTermSlot::Uri(val))
             }
             2 => {
-                let label = val_str.strip_prefix("_:").unwrap_or(val_str);
-                if label.is_empty()
-                    || (!label
-                        .as_bytes()
-                        .iter()
-                        .all(|&b| BNODE_CONT_ASCII[b as usize] || b == b'.')
-                        && BlankNode::new(label).is_err())
-                {
-                    return Err(self.err(format!("invalid blank node '{label}'")));
+                if !fast_valid_bnode_label(val_str) && BlankNode::new(val_str).is_err() {
+                    return Err(self.err(format!("invalid blank node '{val_str}'")));
                 }
                 Ok(JsonTermSlot::BNode(val))
             }
             3 => {
                 if let Some(l_slot) = lang {
+                    let dt_opt = dt.map(|dt_slot| match dt_slot {
+                        JsonStr::Slice(s) => s,
+                        JsonStr::Buf => dt_buf.as_str(),
+                    });
+                    validate_lang_datatype::<E>(dir.is_some(), dt_opt, "SPARQL JSON results")?;
                     let l_raw = match l_slot {
                         JsonStr::Slice(s) => s,
                         JsonStr::Buf => lang_buf.as_str(),
@@ -852,10 +896,7 @@ impl<'a> JsonTermSlot<'a> {
         };
         match self {
             JsonTermSlot::Uri(v) => BorrowedTerm::NamedNode(resolve(v, val_buf)),
-            JsonTermSlot::BNode(v) => {
-                let s = resolve(v, val_buf);
-                BorrowedTerm::BlankNode(s.strip_prefix("_:").unwrap_or(s))
-            }
+            JsonTermSlot::BNode(v) => BorrowedTerm::BlankNode(resolve(v, val_buf)),
             JsonTermSlot::LitSimple(v) => {
                 BorrowedTerm::Literal(BorrowedLiteral::Simple(resolve(v, val_buf)))
             }
@@ -1710,22 +1751,25 @@ pub fn parse_sparql_tsv_borrowed<E: FromIoError>(
         .map(|i| body_start + i)
         .chain([tb.len()])
     {
+        if start == tb.len() {
+            break;
+        }
         let mut line_end = end;
         if line_end > start && tb[line_end - 1] == b'\r' {
             line_end -= 1;
         }
-        if start == line_end {
-            if end == tb.len() {
-                break;
-            }
-            // Empty line with 0 columns is a valid empty solution; otherwise skip EOF blank line.
-            if ncols == 0 {
+        let line = &text[start..line_end];
+        if ncols == 0 {
+            if line.trim().is_empty() {
                 on_row(&[])?;
+            } else {
+                return Err(E::from(Error::RdfParse(
+                    "SPARQL TSV results: row has more columns than header".into(),
+                )));
             }
             start = end + 1;
             continue;
         }
-        let line = &text[start..line_end];
         let lb = line.as_bytes();
         let mut col = 0usize;
         let mut cstart = 0usize;
@@ -1836,21 +1880,25 @@ pub fn parse_sparql_tsv_owned<E: FromIoError>(
         .map(|i| body_start + i)
         .chain([tb.len()])
     {
+        if start == tb.len() {
+            break;
+        }
         let mut line_end = end;
         if line_end > start && tb[line_end - 1] == b'\r' {
             line_end -= 1;
         }
-        if start == line_end {
-            if end == tb.len() {
-                break;
-            }
-            if ncols == 0 {
+        let line = &text[start..line_end];
+        if ncols == 0 {
+            if line.trim().is_empty() {
                 on_row(Vec::new())?;
+            } else {
+                return Err(E::from(Error::RdfParse(
+                    "SPARQL TSV results: column count mismatch".into(),
+                )));
             }
             start = end + 1;
             continue;
         }
-        let line = &text[start..line_end];
         let mut row = Vec::with_capacity(ncols);
         for cell in line.split('\t') {
             let cell = cell.trim();
@@ -2067,6 +2115,61 @@ fn find_xml_attr<'a, E: FromIoError>(
     Ok(None)
 }
 
+fn expect_closing_sparql<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<(), E> {
+    let Some(("sparql", _, true, false)) = sc.next_tag()? else {
+        return Err(sc.err("expected </sparql> closing root element"));
+    };
+    if sc.next_tag()?.is_some() {
+        return Err(sc.err("unexpected trailing XML after </sparql>"));
+    }
+    Ok(())
+}
+
+/// Parse `<head>...</head>` (or `<head/>`), validating closing tags.
+fn parse_xml_head<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<Vec<String>, E> {
+    let mut vars = Vec::new();
+    let mut tmp = String::new();
+    let Some(("head", _, false, head_empty)) = sc.next_tag()? else {
+        return Err(sc.err("expected <head> element"));
+    };
+    if !head_empty {
+        let mut closed_head = false;
+        while let Some((tag, attrs, is_end, is_empty)) = sc.next_tag()? {
+            if is_end && tag == "head" {
+                closed_head = true;
+                break;
+            }
+            if is_end {
+                return Err(sc.err(format!("unexpected closing tag </{tag}> inside <head>")));
+            }
+            if tag == "variable" {
+                let Some(name_slot) = find_xml_attr(attrs, "name", &mut tmp)? else {
+                    return Err(sc.err("<variable> missing 'name' attribute"));
+                };
+                let name = match name_slot {
+                    JsonStr::Slice(s) => s,
+                    JsonStr::Buf => tmp.as_str(),
+                };
+                if !valid_var_name(name) {
+                    return Err(sc.err(format!("invalid variable name '{name}'")));
+                }
+                vars.push(name.to_owned());
+                if !is_empty {
+                    let _ = sc.read_text_until_end("variable", &mut tmp)?;
+                }
+            } else if !is_empty && tag == "link" {
+                let _ = sc.read_text_until_end("link", &mut tmp)?;
+            } else if tag != "link" {
+                return Err(sc.err(format!("unexpected element <{tag}> inside <head>")));
+            }
+        }
+        if !closed_head {
+            return Err(sc.err("unterminated <head> element"));
+        }
+    }
+    Ok(vars)
+}
+
 /// Zero-allocation borrowed SPARQL Results XML parser over an in-memory UTF-8 slice.
 pub fn parse_sparql_xml_borrowed<E: FromIoError>(
     bytes: &[u8],
@@ -2084,59 +2187,36 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
         return Err(sc.err("expected <sparql> root element"));
     };
 
-    let mut vars = Vec::new();
+    let vars = parse_xml_head(&mut sc)?;
     let mut tmp = String::new();
-    // Parse <head>
-    let Some(("head", _, false, head_empty)) = sc.next_tag()? else {
-        return Err(sc.err("expected <head> element"));
-    };
-    if !head_empty {
-        while let Some((tag, attrs, is_end, is_empty)) = sc.next_tag()? {
-            if is_end && tag == "head" {
-                break;
-            }
-            if !is_end && tag == "variable" {
-                let Some(name_slot) = find_xml_attr(attrs, "name", &mut tmp)? else {
-                    return Err(sc.err("<variable> missing 'name' attribute"));
-                };
-                let name = match name_slot {
-                    JsonStr::Slice(s) => s,
-                    JsonStr::Buf => tmp.as_str(),
-                };
-                if !valid_var_name(name) {
-                    return Err(sc.err(format!("invalid variable name '{name}'")));
-                }
-                vars.push(name.to_owned());
-                if !is_empty {
-                    let _ = sc.read_text_until_end("variable", &mut tmp)?;
-                }
-            } else if !is_end && !is_empty && tag == "link" {
-                let _ = sc.read_text_until_end("link", &mut tmp)?;
-            }
-        }
-    }
 
     // Next element: <boolean> or <results>
     let Some((next_tag, _, false, results_empty)) = sc.next_tag()? else {
         return Err(sc.err("expected <results> or <boolean>"));
     };
     if next_tag == "boolean" {
+        if results_empty {
+            return Err(sc.err("empty <boolean/> element"));
+        }
         let slot = sc.read_text_until_end("boolean", &mut tmp)?;
         let val = match slot {
             JsonStr::Slice(s) => s,
             JsonStr::Buf => tmp.as_str(),
         }
         .trim();
-        return match val {
-            "true" => Ok(ResultsHeader::Boolean(true)),
-            "false" => Ok(ResultsHeader::Boolean(false)),
-            _ => Err(sc.err(format!("invalid boolean '{val}'"))),
+        let b = match val {
+            "true" => true,
+            "false" => false,
+            _ => return Err(sc.err(format!("invalid boolean '{val}'"))),
         };
+        expect_closing_sparql(&mut sc)?;
+        return Ok(ResultsHeader::Boolean(b));
     }
     if next_tag != "results" {
         return Err(sc.err(format!("expected <results>, found <{next_tag}>")));
     }
     if results_empty {
+        expect_closing_sparql(&mut sc)?;
         return Ok(ResultsHeader::Solutions(vars));
     }
 
@@ -2148,9 +2228,11 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
     let mut slots: Vec<Option<JsonTermSlot<'_>>> = (0..ncols).map(|_| None).collect();
     let mut name_buf = String::new();
     let mut dir_buf = String::new();
+    let mut closed_results = false;
 
     while let Some((tag, _, is_end, res_empty)) = sc.next_tag()? {
         if is_end && tag == "results" {
+            closed_results = true;
             break;
         }
         if is_end || tag != "result" {
@@ -2160,8 +2242,10 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
             *s = None;
         }
         if !res_empty {
+            let mut closed_result = false;
             while let Some((btag, battrs, bend, bempty)) = sc.next_tag()? {
                 if bend && btag == "result" {
+                    closed_result = true;
                     break;
                 }
                 if bend || btag != "binding" {
@@ -2178,7 +2262,7 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                     return Err(sc.err(format!("undeclared variable '{vname}'")));
                 };
                 if bempty {
-                    continue;
+                    return Err(sc.err("empty <binding/> element"));
                 }
                 let Some((ttag, tattrs, false, tempty)) = sc.next_tag()? else {
                     return Err(sc.err("expected term element inside <binding>"));
@@ -2207,8 +2291,8 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                             JsonStr::Slice(x) => x,
                             JsonStr::Buf => val_bufs[col].as_str(),
                         };
-                        if label.is_empty() {
-                            return Err(sc.err("empty blank node label"));
+                        if !fast_valid_bnode_label(label) && BlankNode::new(label).is_err() {
+                            return Err(sc.err(format!("invalid blank node label '{label}'")));
                         }
                         JsonTermSlot::BNode(s)
                     }
@@ -2231,6 +2315,15 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                             }
                         };
                         if let Some(l_slot) = lang {
+                            let dt_opt = dt.map(|dt_slot| match dt_slot {
+                                JsonStr::Slice(x) => x,
+                                JsonStr::Buf => dt_bufs[col].as_str(),
+                            });
+                            validate_lang_datatype::<E>(
+                                dir.is_some(),
+                                dt_opt,
+                                "SPARQL XML results",
+                            )?;
                             let l_raw = match l_slot {
                                 JsonStr::Slice(x) => x,
                                 JsonStr::Buf => lang_bufs[col].as_str(),
@@ -2283,6 +2376,9 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                     return Err(sc.err("expected </binding>"));
                 };
             }
+            if !closed_result {
+                return Err(sc.err("unterminated <result> element"));
+            }
         }
         emit_borrowed_row(
             ncols,
@@ -2299,21 +2395,261 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
         )?;
     }
 
+    if !closed_results {
+        return Err(sc.err("unterminated <results> element"));
+    }
+    expect_closing_sparql(&mut sc)?;
     Ok(ResultsHeader::Solutions(vars))
 }
 
-/// Owned SPARQL Results XML parser over an in-memory UTF-8 slice.
+fn parse_xml_owned_term<E: FromIoError>(
+    sc: &mut XmlResultsScanner<'_>,
+    depth: usize,
+) -> Result<Term, E> {
+    if depth > crate::nesting::MAX_TRIPLE_TERMS {
+        return Err(sc.err("triple term nested too deeply"));
+    }
+    let Some((ttag, tattrs, false, tempty)) = sc.next_tag()? else {
+        return Err(sc.err("expected term element"));
+    };
+    let mut val_buf = String::new();
+    match ttag {
+        "uri" => {
+            let s = if tempty {
+                JsonStr::Slice("")
+            } else {
+                sc.read_text_until_end("uri", &mut val_buf)?
+            };
+            let iri = match s {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => val_buf.as_str(),
+            };
+            owned_term_from_parts("uri", iri, None, None, None, "SPARQL XML results")
+        }
+        "bnode" => {
+            let s = if tempty {
+                JsonStr::Slice("")
+            } else {
+                sc.read_text_until_end("bnode", &mut val_buf)?
+            };
+            let label = match s {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => val_buf.as_str(),
+            };
+            owned_term_from_parts("bnode", label, None, None, None, "SPARQL XML results")
+        }
+        "literal" => {
+            let mut lang_buf = String::new();
+            let mut dir_buf = String::new();
+            let mut dt_buf = String::new();
+            let lang = find_xml_attr(tattrs, "xml:lang", &mut lang_buf)?;
+            let dir = find_xml_attr(tattrs, "its:dir", &mut dir_buf)?;
+            let dt = find_xml_attr(tattrs, "datatype", &mut dt_buf)?;
+            let val = if tempty {
+                JsonStr::Slice("")
+            } else {
+                sc.read_text_until_end("literal", &mut val_buf)?
+            };
+            let val_s = match val {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => val_buf.as_str(),
+            };
+            let lang_s = lang.map(|slot| match slot {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => lang_buf.as_str(),
+            });
+            let dir_s = dir.map(|slot| match slot {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => dir_buf.as_str(),
+            });
+            let dt_s = dt.map(|slot| match slot {
+                JsonStr::Slice(x) => x,
+                JsonStr::Buf => dt_buf.as_str(),
+            });
+            owned_term_from_parts("literal", val_s, lang_s, dir_s, dt_s, "SPARQL XML results")
+        }
+        "triple" => {
+            if tempty {
+                return Err(sc.err("empty <triple/> element"));
+            }
+            let (mut subj, mut pred, mut obj) = (None, None, None);
+            let mut closed_triple = false;
+            while let Some((subtag, _, is_end, sub_empty)) = sc.next_tag()? {
+                if is_end && subtag == "triple" {
+                    closed_triple = true;
+                    break;
+                }
+                if is_end || sub_empty {
+                    return Err(sc.err(format!("unexpected tag <{subtag}> inside <triple>")));
+                }
+                match subtag {
+                    "subject" => {
+                        if subj.is_some() {
+                            return Err(sc.err("duplicate <subject> in <triple>"));
+                        }
+                        let t = parse_xml_owned_term(sc, depth + 1)?;
+                        let Some(("subject", _, true, false)) = sc.next_tag()? else {
+                            return Err(sc.err("expected </subject>"));
+                        };
+                        subj = Some(match t {
+                            Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+                            Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+                            _ => {
+                                return Err(sc.err("<subject> in <triple> must be a URI or bnode"));
+                            }
+                        });
+                    }
+                    "predicate" => {
+                        if pred.is_some() {
+                            return Err(sc.err("duplicate <predicate> in <triple>"));
+                        }
+                        let t = parse_xml_owned_term(sc, depth + 1)?;
+                        let Some(("predicate", _, true, false)) = sc.next_tag()? else {
+                            return Err(sc.err("expected </predicate>"));
+                        };
+                        pred = Some(match t {
+                            Term::NamedNode(n) => n,
+                            _ => return Err(sc.err("<predicate> in <triple> must be a URI")),
+                        });
+                    }
+                    "object" => {
+                        if obj.is_some() {
+                            return Err(sc.err("duplicate <object> in <triple>"));
+                        }
+                        let t = parse_xml_owned_term(sc, depth + 1)?;
+                        let Some(("object", _, true, false)) = sc.next_tag()? else {
+                            return Err(sc.err("expected </object>"));
+                        };
+                        obj = Some(t);
+                    }
+                    other => {
+                        return Err(sc.err(format!("unexpected element <{other}> in <triple>")));
+                    }
+                }
+            }
+            if !closed_triple {
+                return Err(sc.err("unterminated <triple> element"));
+            }
+            let (Some(s), Some(p), Some(o)) = (subj, pred, obj) else {
+                return Err(sc.err("<triple> requires <subject>, <predicate>, and <object>"));
+            };
+            Ok(Term::Triple(Box::new(Triple::new(s, p, o))))
+        }
+        other => Err(sc.err(format!("unexpected element <{other}>"))),
+    }
+}
+
+/// Owned SPARQL Results XML parser over an in-memory UTF-8 slice (supports recursive RDF
+/// 1.2 `<triple>` terms with nesting-depth bounds).
 pub fn parse_sparql_xml_owned<E: FromIoError>(
     bytes: &[u8],
     mut on_row: impl FnMut(Vec<Option<Term>>) -> Result<(), E>,
 ) -> Result<ResultsHeader, E> {
-    parse_sparql_xml_borrowed(bytes, |row| {
-        let owned: Vec<Option<Term>> = row
-            .iter()
-            .map(|c| c.map(BorrowedTerm::into_owned))
-            .collect();
-        on_row(owned)
-    })
+    if memchr::memmem::find(bytes, b"triple").is_none() {
+        return parse_sparql_xml_borrowed(bytes, |row| {
+            let owned: Vec<Option<Term>> = row
+                .iter()
+                .map(|c| c.map(BorrowedTerm::into_owned))
+                .collect();
+            on_row(owned)
+        });
+    }
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = std::str::from_utf8(body).map_err(|e| {
+        E::from(Error::RdfParse(format!(
+            "SPARQL XML results: invalid UTF-8: {e}"
+        )))
+    })?;
+    let mut sc = XmlResultsScanner::new(text);
+
+    let Some(("sparql", _, false, false)) = sc.next_tag()? else {
+        return Err(sc.err("expected <sparql> root element"));
+    };
+    let vars = parse_xml_head(&mut sc)?;
+    let mut tmp = String::new();
+
+    let Some((next_tag, _, false, results_empty)) = sc.next_tag()? else {
+        return Err(sc.err("expected <results> or <boolean>"));
+    };
+    if next_tag == "boolean" {
+        if results_empty {
+            return Err(sc.err("empty <boolean/> element"));
+        }
+        let slot = sc.read_text_until_end("boolean", &mut tmp)?;
+        let val = match slot {
+            JsonStr::Slice(s) => s,
+            JsonStr::Buf => tmp.as_str(),
+        }
+        .trim();
+        let b = match val {
+            "true" => true,
+            "false" => false,
+            _ => return Err(sc.err(format!("invalid boolean '{val}'"))),
+        };
+        expect_closing_sparql(&mut sc)?;
+        return Ok(ResultsHeader::Boolean(b));
+    }
+    if next_tag != "results" {
+        return Err(sc.err(format!("expected <results>, found <{next_tag}>")));
+    }
+    if results_empty {
+        expect_closing_sparql(&mut sc)?;
+        return Ok(ResultsHeader::Solutions(vars));
+    }
+
+    let var_map = VarMap::new(vars.clone());
+    let ncols = var_map.len();
+    let mut name_buf = String::new();
+    let mut closed_results = false;
+
+    while let Some((tag, _, is_end, res_empty)) = sc.next_tag()? {
+        if is_end && tag == "results" {
+            closed_results = true;
+            break;
+        }
+        if is_end || tag != "result" {
+            return Err(sc.err(format!("expected <result>, found <{tag}>")));
+        }
+        let mut row = vec![None; ncols];
+        if !res_empty {
+            let mut closed_result = false;
+            while let Some((btag, battrs, bend, bempty)) = sc.next_tag()? {
+                if bend && btag == "result" {
+                    closed_result = true;
+                    break;
+                }
+                if bend || btag != "binding" {
+                    return Err(sc.err(format!("expected <binding>, found <{btag}>")));
+                }
+                let Some(n_slot) = find_xml_attr(battrs, "name", &mut name_buf)? else {
+                    return Err(sc.err("<binding> missing 'name' attribute"));
+                };
+                let vname = match n_slot {
+                    JsonStr::Slice(s) => s,
+                    JsonStr::Buf => name_buf.as_str(),
+                };
+                let Some(col) = var_map.get(vname) else {
+                    return Err(sc.err(format!("undeclared variable '{vname}'")));
+                };
+                if bempty {
+                    return Err(sc.err("empty <binding/> element"));
+                }
+                row[col] = Some(parse_xml_owned_term(&mut sc, 0)?);
+                let Some(("binding", _, true, false)) = sc.next_tag()? else {
+                    return Err(sc.err("expected </binding>"));
+                };
+            }
+            if !closed_result {
+                return Err(sc.err("unterminated <result> element"));
+            }
+        }
+        on_row(row)?;
+    }
+    if !closed_results {
+        return Err(sc.err("unterminated <results> element"));
+    }
+    expect_closing_sparql(&mut sc)?;
+    Ok(ResultsHeader::Solutions(vars))
 }
 
 // ============================================================================
@@ -2394,18 +2730,61 @@ pub fn parse_sparql_thrift_borrowed<E: FromIoError>(
     Ok(vars)
 }
 
-/// Owned SPARQL Results Thrift decoder over an in-memory slice.
+/// Owned SPARQL Results Thrift decoder over an in-memory slice (supports recursive RDF 1.2
+/// `RDF_Triple` terms emitted by [`crate::jena_formats::ThriftResults::row`]).
 pub fn parse_sparql_thrift_owned<E: FromIoError>(
     bytes: &[u8],
     mut on_row: impl FnMut(Vec<Option<Term>>) -> Result<(), E>,
 ) -> Result<Vec<String>, E> {
-    parse_sparql_thrift_borrowed(bytes, |row| {
-        let owned: Vec<Option<Term>> = row
-            .iter()
-            .map(|c| c.map(BorrowedTerm::into_owned))
-            .collect();
-        on_row(owned)
-    })
+    let mut r = ThriftResultsSlice { b: bytes, pos: 0 };
+    let mut vars = Vec::new();
+    let mut last = 0i16;
+    while let Some((id, ty)) = r.field(&mut last)? {
+        if id == 1 && ty == 9 {
+            let (n, _et) = r.list_header()?;
+            vars.reserve((n as usize).min(1024));
+            for _ in 0..n {
+                let mut vname = "";
+                let mut vl = 0i16;
+                while let Some((vid, vty)) = r.field(&mut vl)? {
+                    if vid == 1 && vty == 8 {
+                        vname = r.str_slice()?;
+                    } else {
+                        r.skip(vty, 0)?;
+                    }
+                }
+                vars.push(vname.to_owned());
+            }
+        } else {
+            r.skip(ty, 0)?;
+        }
+    }
+
+    let ncols = vars.len();
+    while r.pos < r.b.len() {
+        let mut rlast = 0i16;
+        let mut got_row = false;
+        let mut row = Vec::with_capacity(ncols);
+        while let Some((id, ty)) = r.field(&mut rlast)? {
+            if id == 1 && ty == 9 {
+                got_row = true;
+                let (n, _et) = r.list_header()?;
+                if n as usize != ncols {
+                    return Err(r.err("SPARQL Thrift row width does not match variable header"));
+                }
+                row.clear();
+                for _ in 0..ncols {
+                    row.push(r.read_owned_cell(0)?);
+                }
+            } else {
+                r.skip(ty, 0)?;
+            }
+        }
+        if got_row {
+            on_row(row)?;
+        }
+    }
+    Ok(vars)
 }
 
 enum ThriftCellSlot<'a> {
@@ -2571,6 +2950,9 @@ impl<'a> ThriftResultsSlice<'a> {
                 }
                 (2, 12) => {
                     let label = self.read_single_str()?;
+                    if !fast_valid_bnode_label(label) && BlankNode::new(label).is_err() {
+                        return Err(self.err("invalid blank node label"));
+                    }
                     Some(ThriftCellSlot::BNode(label))
                 }
                 (3, 12) => {
@@ -2585,11 +2967,15 @@ impl<'a> ThriftResultsSlice<'a> {
                             _ => self.skip(lty, 1)?,
                         }
                     }
-                    if let Some(l) = lang.filter(|x| !x.is_empty()) {
-                        let d = match dir.filter(|x| !x.is_empty()) {
+                    let lang = lang.filter(|x| !x.is_empty());
+                    let dir = dir.filter(|x| !x.is_empty());
+                    let dt = dt.filter(|x| !x.is_empty());
+                    if let Some(l) = lang {
+                        let d = match dir {
                             None => None,
                             Some(ds) => Some(parse_direction(ds, "SPARQL Thrift results")?),
                         };
+                        validate_lang_datatype::<E>(d.is_some(), dt, "SPARQL Thrift results")?;
                         if fast_valid_lang_tag(l) {
                             Some(ThriftCellSlot::LitLangSlice(lex, l, d))
                         } else {
@@ -2599,8 +2985,15 @@ impl<'a> ThriftResultsSlice<'a> {
                             lang_buf.push_str(checked.language().unwrap_or(l));
                             Some(ThriftCellSlot::LitLangBuf(lex, d))
                         }
-                    } else if let Some(d) = dt.filter(|x| !x.is_empty()) {
+                    } else if dir.is_some() {
+                        return Err(self.err("base direction without language tag"));
+                    } else if let Some(d) = dt {
                         validate_iri_err::<E>(d, "SPARQL Thrift results")?;
+                        if d == rdf::LANG_STRING.as_str() || d == rdf::DIR_LANG_STRING.as_str() {
+                            return Err(self.err(
+                                "literal without language/direction cannot have rdf:langString / rdf:dirLangString",
+                            ));
+                        }
                         if d == xsd::STRING.as_str() {
                             Some(ThriftCellSlot::LitSimple(lex))
                         } else {
@@ -2613,6 +3006,11 @@ impl<'a> ThriftResultsSlice<'a> {
                 (7, 12) => {
                     self.skip(ty, 0)?;
                     None // RDF_UNDEF (unbound cell)
+                }
+                (9, 12) => {
+                    return Err(E::from(Error::Unsupported(
+                        "SPARQL Thrift borrowed parser does not support triple terms".into(),
+                    )));
                 }
                 (10, 6) => {
                     use std::fmt::Write as _;
@@ -2632,6 +3030,126 @@ impl<'a> ThriftResultsSlice<'a> {
                     val_buf.clear();
                     val_buf.push_str(&format!("{d:E}"));
                     Some(ThriftCellSlot::LitValBuf(xsd::DOUBLE.as_str()))
+                }
+                _ => {
+                    self.skip(ty, 0)?;
+                    continue;
+                }
+            };
+            out = Some(cell);
+        }
+        out.ok_or_else(|| self.err("empty RDF_Term in SPARQL Thrift row"))
+    }
+
+    fn read_owned_cell<E: FromIoError>(&mut self, depth: usize) -> Result<Option<Term>, E> {
+        if depth > crate::nesting::MAX_TRIPLE_TERMS {
+            return Err(self.err("triple term nested too deeply"));
+        }
+        let mut last = 0i16;
+        let mut out: Option<Option<Term>> = None;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            let cell = match (id, ty) {
+                (1, 12) => {
+                    let iri = self.read_single_str()?;
+                    validate_iri_err::<E>(iri, "SPARQL Thrift results")?;
+                    Some(Term::NamedNode(NamedNode::new_unchecked(iri)))
+                }
+                (2, 12) => {
+                    let label = self.read_single_str()?;
+                    let b = if fast_valid_bnode_label(label) {
+                        BlankNode::new_unchecked(label)
+                    } else {
+                        BlankNode::new(label).map_err(|_| self.err("invalid blank node label"))?
+                    };
+                    Some(Term::BlankNode(b))
+                }
+                (3, 12) => {
+                    let (mut lex, mut lang, mut dir, mut dt) = ("", None, None, None);
+                    let mut ll = 0i16;
+                    while let Some((lid, lty)) = self.field(&mut ll)? {
+                        match (lid, lty) {
+                            (1, 8) => lex = self.str_slice()?,
+                            (2, 8) => lang = Some(self.str_slice()?),
+                            (3, 8) => dt = Some(self.str_slice()?),
+                            (5, 8) => dir = Some(self.str_slice()?),
+                            _ => self.skip(lty, 1)?,
+                        }
+                    }
+                    let lang = lang.filter(|x| !x.is_empty());
+                    let dir = dir.filter(|x| !x.is_empty());
+                    let dt = dt.filter(|x| !x.is_empty());
+                    let term = owned_term_from_parts(
+                        "literal",
+                        lex,
+                        lang,
+                        dir,
+                        dt,
+                        "SPARQL Thrift results",
+                    )?;
+                    Some(term)
+                }
+                (7, 12) => {
+                    self.skip(ty, 0)?;
+                    None
+                }
+                (9, 12) => {
+                    let (mut s, mut p, mut o) = (None, None, None);
+                    let mut tl = 0i16;
+                    while let Some((tid, tty)) = self.field(&mut tl)? {
+                        match (tid, tty) {
+                            (1, 12) => s = self.read_owned_cell(depth + 1)?,
+                            (2, 12) => p = self.read_owned_cell(depth + 1)?,
+                            (3, 12) => o = self.read_owned_cell(depth + 1)?,
+                            _ => self.skip(tty, depth + 1)?,
+                        }
+                    }
+                    let subj = match s.ok_or_else(|| self.err("triple term missing subject"))? {
+                        Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+                        Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+                        _ => return Err(self.err("triple term subject must be IRI or bnode")),
+                    };
+                    let pred = match p.ok_or_else(|| self.err("triple term missing predicate"))? {
+                        Term::NamedNode(n) => n,
+                        _ => return Err(self.err("triple term predicate must be IRI")),
+                    };
+                    let obj = o.ok_or_else(|| self.err("triple term missing object"))?;
+                    Some(Term::Triple(Box::new(Triple::new(subj, pred, obj))))
+                }
+                (10, 6) => {
+                    let i = self.zigzag()?;
+                    Some(Term::Literal(Literal::new_typed_literal(
+                        i.to_string(),
+                        xsd::INTEGER,
+                    )))
+                }
+                (11, 7) => {
+                    let end = self
+                        .pos
+                        .checked_add(8)
+                        .filter(|&e| e <= self.b.len())
+                        .ok_or_else(|| self.err("truncated double"))?;
+                    let d = f64::from_le_bytes(self.b[self.pos..end].try_into().unwrap());
+                    self.pos = end;
+                    Some(Term::Literal(Literal::new_typed_literal(
+                        format!("{d:E}"),
+                        xsd::DOUBLE,
+                    )))
+                }
+                (12, 12) => {
+                    let (mut value, mut scale) = (0i64, 0i32);
+                    let mut dl = 0i16;
+                    while let Some((did, dty)) = self.field(&mut dl)? {
+                        match (did, dty) {
+                            (1, 6) => value = self.zigzag()?,
+                            (2, 5) => scale = self.zigzag()? as i32,
+                            _ => self.skip(dty, 1)?,
+                        }
+                    }
+                    let lexical = format_thrift_decimal::<E>(value, scale)?;
+                    Some(Term::Literal(Literal::new_typed_literal(
+                        lexical,
+                        xsd::DECIMAL,
+                    )))
                 }
                 _ => {
                     self.skip(ty, 0)?;
@@ -2708,4 +3226,33 @@ impl<'a> ThriftResultsSlice<'a> {
         }
         Ok(())
     }
+}
+
+/// Format an `RDF_Decimal` (`value × 10^-scale`) with the same ±1000 scale bound as
+/// `jena_formats.rs`.
+fn format_thrift_decimal<E: FromIoError>(value: i64, scale: i32) -> Result<String, E> {
+    const MAX_DECIMAL_SCALE: u32 = 1000;
+    if scale.unsigned_abs() > MAX_DECIMAL_SCALE {
+        return Err(E::from(Error::RdfParse(format!(
+            "SPARQL Thrift results: decimal scale {scale} outside ±{MAX_DECIMAL_SCALE}"
+        ))));
+    }
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut s = if scale <= 0 {
+        format!("{digits}{}", "0".repeat(scale.unsigned_abs() as usize))
+    } else {
+        let scale = scale as usize;
+        let padded = if digits.len() <= scale {
+            format!("{}{digits}", "0".repeat(scale + 1 - digits.len()))
+        } else {
+            digits
+        };
+        let (int, frac) = padded.split_at(padded.len() - scale);
+        format!("{int}.{frac}")
+    };
+    if neg {
+        s.insert(0, '-');
+    }
+    Ok(s)
 }
