@@ -984,7 +984,8 @@ as it is sent. A change of the grants also discards the manifest on screen and r
 again, since the server leaves hidden sources out of it. Installing a bundle and retrying it
 take the load grant on every pinned import, as the server's expansion of the bundle does. The
 version page reads the import lock for this, since a record leaves out hidden imports and the
-lock is refused when there are any. A change of the grants reads the lock again. A load task
+lock is refused when there are any. A change of the grants reads the lock again, and so does
+each start and retry of an install, since a version can be added again with other imports. A load task
 names only the source that it transfers now, so a tab that did not start a load offers its
 cancellation to administrators only.
 The dataset tab offers a withdrawal and its draft branch only after the usage of every

@@ -108,3 +108,27 @@ it('lets only an administrator cancel a load that this tab does not know in full
   await sourceCatalog.refresh();
   expect(mayCancelSource(load)).toBe(true);
 });
+
+it('reads the resources of a bundle again before each start', async () => {
+  records = [resource('obo-go'), resource('obo-chebi'), readOnly(resource('obo-pato'))];
+  await sourceCatalog.refresh();
+  let closure = ['obo-go', 'obo-chebi'];
+  const wanted = vi.fn(async () => closure);
+  const start = vi.fn(async () => sourceTask());
+  const task = await startSourceTask(wanted, 'load', start);
+  expect(taskConcerns(task, 'obo-chebi')).toBe(true);
+  const retry = retryOf({ ...task, state: 'failed' })!;
+  // the version was added again with an import that the caller may only read, or not see
+  for (const id of ['obo-pato', 'hidden']) {
+    closure = ['obo-go', id];
+    await expect(retry()).rejects.toThrow('Your access');
+  }
+  wanted.mockRejectedValueOnce(new ApiError(409, 'hidden-dependency'));
+  await expect(retry()).rejects.toThrow('hidden-dependency');
+  expect(start).toHaveBeenCalledTimes(1);
+  closure = ['obo-go'];
+  await retry();
+  expect(start).toHaveBeenCalledTimes(2);
+  // the task that the retry started has the new resources
+  expect(taskConcerns(task, 'obo-chebi')).toBe(false);
+});

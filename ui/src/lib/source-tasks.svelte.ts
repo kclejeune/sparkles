@@ -10,7 +10,13 @@ import { isSourceTask, sourceTaskLabel, taskOf, taskOutcome } from './sources';
 import { followTasks, taskActive, taskFeed } from './tasks.svelte';
 
 type Start = () => Promise<SourceTask>;
-type Started = { resources: string[]; action: SourceAction; start: Start };
+/**
+ * The resources that an operation works on, or a read of them for one whose resources can
+ * change between two starts. The read runs before every start, so a retry never relies on an
+ * earlier answer.
+ */
+type Resources = readonly string[] | (() => Promise<string[]>);
+type Started = { resources: string[]; wanted: Resources; action: SourceAction; start: Start };
 
 /** A restarted server gives out the same ids again. */
 const keyOf = (t: SourceTask) => `${t.id} ${t.startedAt}`;
@@ -27,18 +33,19 @@ const ACTIONS: Record<string, SourceAction> = {
 };
 
 /**
- * Start an operation that needs `action` on each of `resources`, and follow its task. A
+ * Start an operation that needs `action` on each of `wanted`, and follow its task. A
  * refusal rejects, and so does a grant that no longer covers the operation.
  */
 export async function startSourceTask(
-  resources: readonly string[],
+  wanted: Resources,
   action: SourceAction,
   start: Start,
 ): Promise<SourceTask> {
   try {
+    const resources = typeof wanted === 'function' ? await wanted() : [...wanted];
     sourceCatalog.demand(resources, action);
     const task = await start();
-    started.set(keyOf(task), { resources: [...resources], action, start });
+    started.set(keyOf(task), { resources, wanted, action, start });
     if (started.size > MAX_STARTED) started.delete(started.keys().next().value!);
     void taskFeed.refresh();
     return task;
@@ -81,7 +88,7 @@ export function retryOf(t: SourceTask): (() => Promise<SourceTask>) | null {
   const mine = started.get(keyOf(t));
   if (mine)
     return sourceCatalog.permits(mine.resources, mine.action)
-      ? () => startSourceTask(mine.resources, mine.action, mine.start)
+      ? () => startSourceTask(mine.wanted, mine.action, mine.start)
       : null;
   const p = t.detail?.progress;
   const action = ACTIONS[t.kind];

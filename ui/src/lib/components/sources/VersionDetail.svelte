@@ -76,13 +76,17 @@
   const locks = $derived(
     resource.kind === 'vocabulary' && addressable(v) && allowsVersion(resource, version, 'load'),
   );
+  async function readLock(key: string) {
+    await lock.load(key);
+    if (lock.error) sourceCatalog.noteFailure(lock.error);
+  }
   $effect(() => {
     // a change of the grants can hide an import, and an edit can replace the version
     void [sourceCatalog.grants, resource.modified.at, id];
     const key = locks ? v : null;
     untrack(() => {
       lock.clear();
-      if (key !== null) void lock.load(key);
+      if (key !== null) void readLock(key);
     });
     return () => lock.stop();
   });
@@ -178,7 +182,7 @@
   {#if locks && lock.error !== null}
     <p class="muted">
       The bundle of this version cannot be installed. {sourceError(lock.error)}
-      <button class="btn sm" disabled={lock.loading} onclick={() => void lock.load(v)}
+      <button class="btn sm" disabled={lock.loading} onclick={() => void readLock(v)}
         >Check again</button
       >
     </p>

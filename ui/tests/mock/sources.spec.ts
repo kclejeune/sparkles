@@ -43,6 +43,7 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
     hidden: [] as string[],
     /** Holds the answer to an import lock until it resolves. */
     lock: Promise.resolve() as Promise<unknown>,
+    lockFails: false,
     tasks: [] as SourceTask[],
     admin: false,
     /** Holds the answer to a load plan until it resolves. */
@@ -187,6 +188,9 @@ async function serve(page: Page, tier: 'hidden' | 'read-only' | 'read-write') {
       const [, id, version, action] = at;
       if (action === 'lock') {
         await s.lock;
+        if (s.lockFails) return route.fulfill({ status: 500, json: { error: 'broken' } });
+        if (s.tier === 'read-only')
+          return route.fulfill({ status: 403, json: { error: 'forbidden', code: 'forbidden' } });
         const whole = s.records.find((r) => r.id === id)!;
         const imports = whole.versions.find((v) => v.version === version)!.imports ?? [];
         if (imports.some((p) => s.hidden.includes(p.resource)))
@@ -577,6 +581,65 @@ test('a bundle with an import that becomes hidden cannot be installed', async ({
   if (await more.isVisible()) await more.click();
   await expect(install).toHaveCount(0);
   expect(s.bodies).toEqual([]);
+});
+
+test('a retried bundle checks the imports that its version has now', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  s.records.push(resource('obo-other'));
+  for (const r of s.records) r.kind = 'vocabulary';
+  s.records[0].versions[0].imports = [{ resource: 'obo-chebi', version: '1' }];
+  s.readers = ['obo-other'];
+  await page.goto('/ui/sources/obo-go/versions/1');
+  const install = page
+    .getByRole('button', { name: 'Install bundle…' })
+    .or(page.getByRole('menuitem', { name: 'Install bundle…' }));
+  const more = page.getByRole('button', { name: 'More actions', exact: true });
+  await expect.poll(() => s.asked).toContain('GET /$/resources/obo-go/versions/1/lock');
+  await install.or(more).first().waitFor();
+  if (!(await install.isVisible())) await more.click();
+  await install.click();
+  const dialog = page.getByRole('dialog', { name: 'Install obo-go 1' });
+  await dialog.getByRole('combobox').selectOption('org');
+  await dialog.getByRole('button', { name: 'Install' }).click();
+  const task = page.getByRole('article', { name: /^Load, task/ });
+  await task.getByRole('button', { name: 'Cancel' }).click();
+  const retry = task.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeVisible();
+
+  // the version was removed and added again with another import
+  s.records[0].versions[0].imports = [{ resource: 'obo-other', version: '1' }];
+  await retry.click();
+  await expect(page.locator('main')).toContainText('Your access to the source changed');
+  expect(s.bodies.filter((b) => b.path.includes('/bundle/'))).toHaveLength(1);
+});
+
+test('a refused import lock checks the grants at once', async ({ page }) => {
+  const s = await serve(page, 'read-write');
+  s.records[0].kind = 'vocabulary';
+  const link = '/ui/sources/obo-go/versions/1';
+  const load = page.getByRole('button', { name: 'Load…' });
+  let answer = () => {};
+  const hold = () => (s.lock = new Promise<void>((resolve) => (answer = resolve)));
+
+  // the first read of the page is refused
+  hold();
+  await page.goto(link);
+  await expect(load).toBeVisible();
+  s.tier = 'read-only';
+  answer();
+  await expect(load).toHaveCount(0);
+
+  // a repeated read finds the source gone
+  s.tier = 'read-write';
+  s.lockFails = true;
+  await page.goto(link);
+  const again = page.getByRole('button', { name: 'Check again' });
+  await expect(again).toBeVisible();
+  await expect(load).toBeVisible();
+  s.lockFails = false;
+  s.tier = 'hidden';
+  await again.click();
+  await expect(notFound(page)).toBeVisible();
 });
 
 test('an open mirror dialog closes when no version can be promoted any more', async ({ page }) => {

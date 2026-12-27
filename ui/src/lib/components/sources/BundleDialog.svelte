@@ -4,8 +4,8 @@
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
-  import { sourceError } from '$lib/sources';
-  import { installBundle } from '$lib/sources-api';
+  import { lockResources, sourceError } from '$lib/sources';
+  import { importLock, installBundle } from '$lib/sources-api';
   import Modal from '$components/Modal.svelte';
 
   let {
@@ -32,8 +32,10 @@
     error = null;
     try {
       const [r, v, ds] = [id, version, dataset];
-      // the server loads every pinned import too, so each of them needs the grant
-      await startSourceTask(resources, 'load', () => installBundle(r, v, ds));
+      // The server loads every pinned import too, so each of them needs the grant. A version
+      // can be removed and added again with other imports, so each start reads them anew.
+      const wanted = async () => lockResources(await importLock(r, v));
+      await startSourceTask(wanted, 'load', () => installBundle(r, v, ds));
       onclose();
     } catch (e) {
       error = sourceError(e);
