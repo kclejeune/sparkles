@@ -98,10 +98,12 @@ pub(crate) fn supervise(
 }
 
 /// Check the planner statistics of the served persistent datasets on a background thread
-/// once the server is ready, so that the first query that plans a join does not wait while
-/// `stats.bin` is read and hashed (spec X07, "Partitioned stores and the statistics
-/// check"). It reads no quads and no terms. A drain ends the check that runs, and
-/// [`Managed::shutdown`] waits for the thread. Call after [`Managed::start`].
+/// once [`server_status`](crate::obs::server_status) reports ready, so that the first query
+/// that plans a join does not wait while `stats.bin` is read and hashed (spec X07,
+/// "Partitioned stores and the statistics check"). A server that a failed dataset keeps from
+/// being ready checks nothing until it is. It reads no quads and no terms. A drain ends the
+/// wait and the check that runs, and [`Managed::shutdown`] waits for the thread. Call after
+/// [`Managed::start`].
 pub fn check_statistics(st: &Arc<AppState>) -> std::io::Result<()> {
     let Some(permit) = st.workers.enter() else {
         return Ok(());
@@ -113,19 +115,23 @@ pub fn check_statistics(st: &Arc<AppState>) -> std::io::Result<()> {
             let workers = permit.0.clone();
             let stopped = || workers.counts.lock().closed;
             let checks = loop {
+                // read without the workers' lock, since the status takes the catalog's
+                let Some(st) = weak.upgrade() else { return };
+                let pause = match st.phase() {
+                    Phase::Draining => return,
+                    Phase::Starting => Duration::from_millis(5),
+                    Phase::Ready if crate::obs::server_status(&st).1 => {
+                        break statistics_checks(&st);
+                    }
+                    // a dataset failed to open, which only an operator changes
+                    Phase::Ready => Duration::from_secs(1),
+                };
+                drop(st);
                 let mut counts = workers.counts.lock();
                 if counts.closed {
                     return;
                 }
-                let Some(st) = weak.upgrade() else { return };
-                if st.phase() != Phase::Starting {
-                    drop(counts);
-                    break statistics_checks(&st);
-                }
-                drop(st);
-                workers
-                    .changed
-                    .wait_for(&mut counts, Duration::from_millis(5));
+                workers.changed.wait_for(&mut counts, pause);
             };
             for (name, check) in checks {
                 let t = Instant::now();
@@ -445,15 +451,21 @@ mod tests {
         managed.shutdown(Instant::now() + wait).unwrap();
     }
 
-    /// A data directory with one persistent dataset whose statistics are not checked yet.
+    /// A starting server with one persistent dataset whose statistics are not checked yet.
     fn unchecked(dir: &std::path::Path) -> Arc<AppState> {
+        unchecked_beside(dir, false, false)
+    }
+
+    /// [`unchecked`] with a second dataset that fails to open when `bad` is set.
+    fn unchecked_beside(dir: &std::path::Path, bad: bool, ignore_failed: bool) -> Arc<AppState> {
         let nt: String = (0..200)
             .map(|i| format!("<urn:s{i}> <urn:p{}> <urn:o{}> .\n", i % 7, i % 13))
             .collect();
         let data = dir.join("in.nt");
         std::fs::write(&data, nt).unwrap();
         let open = || {
-            let st = AppState::new(dir, Default::default(), Duration::from_secs(30)).unwrap();
+            let mut st = AppState::new(dir, Default::default(), Duration::from_secs(30)).unwrap();
+            st.ready_ignore_failed = ignore_failed;
             st.attach("ds", crate::state::DbType::Persistent, None)
                 .unwrap();
             Arc::new(st)
@@ -462,8 +474,16 @@ mod tests {
         let ds = st.get("ds").unwrap();
         ds.dataset.load_file(&data).unwrap();
         ds.store.compact().unwrap();
+        if bad {
+            st.create("bad", crate::state::DbType::Persistent).unwrap();
+        }
         drop((ds, st));
+        if bad {
+            // a registered dataset without its directory is refused alone
+            std::fs::remove_dir_all(dir.join("databases/bad")).unwrap();
+        }
         let st = open();
+        assert_eq!(st.catalog.refusals().len(), usize::from(bad));
         st.set_phase(Phase::Starting);
         st
     }
@@ -498,5 +518,69 @@ mod tests {
         // no worker starts once the server drains
         check_statistics(&st).unwrap();
         st.workers.join(Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn a_draining_server_does_not_check_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = unchecked(dir.path());
+        // the phase changes just before the workers close
+        st.set_phase(Phase::Draining);
+        check_statistics(&st).unwrap();
+        st.workers
+            .join(Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        let store = &st.get("ds").unwrap().store;
+        assert!(store.statistics_check().is_some(), "read while draining");
+    }
+
+    #[test]
+    fn a_failed_dataset_holds_the_statistics_check_back_with_readiness() {
+        for ignore_failed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let st = unchecked_beside(dir.path(), true, ignore_failed);
+            let store = &st.get("ds").unwrap().store;
+            assert!(st.mark_ready());
+            assert_eq!(crate::obs::server_status(&st), ("degraded", ignore_failed));
+            check_statistics(&st).unwrap();
+            if !ignore_failed {
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(st.workers.join(Instant::now()).is_err(), "it waits");
+                st.stop_tasks();
+            }
+            st.workers
+                .join(Instant::now() + Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(store.statistics_check().is_none(), ignore_failed);
+        }
+    }
+
+    #[test]
+    fn a_drain_ends_the_wait_for_a_check_that_a_query_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = unchecked(dir.path());
+        let store = &st.get("ds").unwrap().store;
+        let query = store.statistics_check().unwrap();
+        let (running, started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let query = std::thread::spawn(move || {
+            query(&|| {
+                running.send(()).unwrap();
+                let _ = released.recv();
+                true
+            })
+        });
+        started.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(st.mark_ready());
+        check_statistics(&st).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(st.workers.join(Instant::now()).is_err(), "it waits");
+        st.stop_tasks();
+        st.workers
+            .join(Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(query.join().unwrap(), None);
+        assert!(store.statistics_check().is_some());
     }
 }
