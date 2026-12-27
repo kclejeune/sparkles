@@ -12,7 +12,7 @@ GeoSPARQL makes that choice explicit in the query.
 
 A feature identifies the site across surveys. A geometry describes its position or
 extent. This standalone example gives a site a point geometry and represents an outage
-by a square. Well-known text (WKT) lists coordinates in a typed literal.
+by a rectangle. Well-known text (WKT) lists coordinates in a typed literal.
 
 ```turtle
 PREFIX ops: <https://ops.example/>
@@ -23,7 +23,7 @@ ops:east geo:hasGeometry [
     geo:asWKT "POINT (2 2)"^^geo:wktLiteral
 ] .
 ops:outage geo:hasGeometry [
-    geo:asWKT "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))"^^geo:wktLiteral
+    geo:asWKT "POLYGON ((1 1, 3 1, 3 5, 1 5, 1 1))"^^geo:wktLiteral
 ] .
 ```
 
@@ -37,9 +37,10 @@ as a literal with datatype `geo:geoJSONLiteral`.
 ```
 
 An explicit EPSG:4326 WKT reference uses latitude first. A test point with equal
-coordinates conceals an axis swap. A second test using longitude 2 and latitude 4
-distinguishes the two readings. Distances in degrees also differ from distances
-in metres. [GeoSPARQL functions](../../API.md#geosparql) specify metric operations.
+coordinates conceals an axis swap. In CRS84, the point (2, 4) lies inside the outage
+rectangle. Swapping the coordinates puts (4, 2) east of the rectangle. Distances in
+degrees also differ from distances in metres. [GeoSPARQL functions](../../API.md#geosparql)
+specify metric operations.
 
 ## A spatial join
 

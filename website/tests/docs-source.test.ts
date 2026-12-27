@@ -90,7 +90,7 @@ describe("publication boundary", () => {
           ".md",
           {
             getEntryInfo: ({ contents, fileUrl }: { contents: string; fileUrl: URL }) => {
-              read.push(fileUrl.pathname);
+              read.push(fileURLToPath(fileUrl));
               assert.ok(!contents.includes(CANARY), `${fileUrl.pathname} carried private text`);
               return { body: contents.replace(/^---[\s\S]*?---\n/, ""), data: {} };
             },

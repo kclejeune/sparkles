@@ -16,9 +16,10 @@ posting list of the documents containing it. A posting can also record frequency
 and positions. Searching for two required tokens intersects their lists.
 
 BM25 scores a match using term rarity, frequency within the document and document
-length. With document frequency fixed, a term appearing twice contributes more than a
-single occurrence, with diminishing gains. Length normalization accounts for the
-extra opportunities for a match in a long field.
+length. For documents of equal length and fixed corpus statistics, two occurrences
+of a term contribute more than one. Each additional occurrence adds less to the
+score. Length normalization accounts for the extra opportunities for a match in a
+long field.
 
 In the [lesson dataset](../rdf-graphs.md#named-graphs-and-the-operations-dataset)
 a label search confined to the default graph misses the incident in telemetry.
