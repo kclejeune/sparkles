@@ -2138,8 +2138,12 @@ impl Builder {
         if chunk.first().is_some_and(|b| b.pos == 0) {
             self.report(&format!("sorting with {}-byte keys", size_of::<R>()));
         }
-        buf.clear();
-        buf.resize(n, R::default());
+        // Every row is overwritten below. Fill in parallel only what no earlier chunk did.
+        if buf.is_empty() {
+            rayon::iter::repeat_n(R::default(), n).collect_into_vec(buf);
+        } else {
+            buf.resize(n, R::default());
+        }
         let mut parts = Vec::with_capacity(chunk.len());
         let mut rest = buf.as_mut_slice();
         for b in chunk {
