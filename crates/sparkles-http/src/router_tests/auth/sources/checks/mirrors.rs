@@ -207,9 +207,13 @@ async fn a_restart_during_a_promotion_keeps_the_old_snapshot_until_the_new_one()
             .any(|r| r.starts_with(&format!("/2.nt bytes={BLOCK}-"))),
         "{requests:?}"
     );
-    // running it again finds the commit
+    // Running it again finds the commit, also while the resumed run has not recorded its
+    // end. The loop above stops at the commit, so the request often joins that run.
     let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], false, "{}", r.text());
+    let usage = send(&s, "carol", "GET", "/$/resources/open/usage", None).await;
+    assert_eq!(r.json()["commit"], usage.json()["bindings"][0]["commit"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

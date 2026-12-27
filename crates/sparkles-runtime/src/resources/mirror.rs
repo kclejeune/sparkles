@@ -135,7 +135,7 @@ struct Mirrored {
     graph: String,
     /// The commit that holds the version.
     commit: u64,
-    /// Whether this request wrote it.
+    /// Whether the mirror got it after the request, and did not hold it already.
     changed: bool,
 }
 
@@ -500,6 +500,9 @@ fn promote(
     // With the turn first, the background worker leaves the run to this request.
     let mut turn = st.resources.mirrors.turn(&ds);
     enable(st, &ds, wanted, opts)?;
+    // A run commits the version before it ends, so the mirror can already hold the version
+    // while this request joins the run that wrote it.
+    let before = ds.store.head_commit().seq;
     let run = match submit(st, &ds, wanted, opts, turn.is_some())? {
         Submitted::Held(commit) => return Ok(answer(commit, false)),
         Submitted::Run(run) => run,
@@ -525,7 +528,7 @@ fn promote(
         match view.state {
             RunState::Succeeded => {
                 let commit = held(st, &ds, wanted, opts)?.ok_or_else(ended)?;
-                return Ok(answer(commit, true));
+                return Ok(answer(commit, commit > before));
             }
             RunState::Failed => {
                 let reason = view.reason.unwrap_or_else(|| "the promotion failed".into());
