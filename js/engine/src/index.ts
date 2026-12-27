@@ -24,6 +24,7 @@ import {
   factory,
   encodeTerm,
   decodeTerm,
+  addWireTerms,
   wireCells,
   resolveQueryOptions,
   snapshotDefaults,
@@ -407,7 +408,9 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     return this.info.plan;
   }
   private batch: T[] = [];
-  private dictionary: (() => RDF.Term)[] = [];
+  /** the terms of the live dictionary by number, or their makers with a caller's factory */
+  private dictionary: RDF.Term[] = [];
+  private makers: (() => RDF.Term)[] = [];
   private dictionaryUnits = 0;
   /** the index in `batch` of the next item */
   private position = 0;
@@ -500,33 +503,50 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     const base = data[3] >>> 1;
     if (!base) {
       this.dictionary = [];
+      this.makers = [];
       this.dictionaryUnits = 0;
     }
     // Delta frames can be tiny while their references still name megabytes
     // of earlier lexical forms. Bound a shared slab by the whole live dictionary.
     this.dictionaryUnits += text.length;
-    const slabRows = this.options.factory || this.dictionaryUnits > 65536 ? 1 : 32;
+    if (this.options.factory) return this.decodeWith(this.options.factory, { text, data });
+    const slabRows = this.dictionaryUnits > 65536 ? 1 : 32;
     const dictionary = this.dictionary;
-    const getter = detachedCells(text, data, this.options.factory, dictionary);
+    addWireTerms(detachedText(text), data, dictionary);
     const out: T[] = new Array(rows);
     let cell = 4 + 4 * entries;
-    // Only detached getters escape. Small slabs bound unrelated retention
+    // Only detached terms escape. Small slabs bound unrelated retention
     // when a consumer keeps a single binding past close or dictionary reset.
     for (let r = 0; r < rows;) {
       const count = Math.min(rows - r, slabRows);
-      const cells = new Array<(() => RDF.Term) | undefined>(width * count);
+      const cells = new Array<RDF.Term | undefined>(width * count);
       for (let i = 0; i < count; i++, r++) {
         for (let col = 0; col < width; col++) {
           const id = data[cell++];
-          if (id) cells[i * width + col] = dictionary[id] ?? getter(id);
+          if (id) cells[i * width + col] = dictionary[id] ?? unknownTerm();
         }
-        out[r] = new LazyBindings(this.names, cells, readCell, i * width, this.index) as T;
+        out[r] = new LazyBindings(this.names, cells, ownCell, i * width, this.index) as T;
       }
     }
-    // Resolve any dependencies now. No old wire frame is needed on a hit.
-    if (!this.exhausted && !this.options.factory)
-      for (let i = 1; i < entries; i++) getter(base + i);
     if (this.exhausted) this.dictionary = [];
+    return out;
+  }
+  /** `decode` for bindings whose terms the caller's factory makes when they are read. */
+  private decodeWith(make: RDF.DataFactory, { text, data }: NativeBatch): T[] {
+    const rows = data[1];
+    const width = data[2];
+    const makers = this.makers;
+    const getter = detachedCells(text, data, make, makers);
+    const out: T[] = new Array(rows);
+    for (let r = 0, cell = 4 + 4 * data[0]; r < rows; r++) {
+      const cells = new Array<(() => RDF.Term) | undefined>(width);
+      for (let col = 0; col < width; col++) {
+        const id = data[cell++];
+        if (id) cells[col] = makers[id] ?? getter(id);
+      }
+      out[r] = new LazyBindings(this.names, cells, readCell, 0, this.index) as T;
+    }
+    if (this.exhausted) this.makers = [];
     return out;
   }
   /** The next decoded item, asking for the following batch once half of this one is used. */
@@ -614,6 +634,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     if (this.closed) return;
     this.closed = true;
     this.dictionary = [];
+    this.makers = [];
     this.batch = [];
     this.position = 0;
     this.prefetched = undefined;
@@ -2266,14 +2287,52 @@ function detachedCells(
   return wireCells((a, b) => bytes.toString('utf16le', 2 * a, 2 * b), data, f, cache);
 }
 const readCell = (get: () => RDF.Term) => get();
+const ownCell = (term: RDF.Term) => term;
+function unknownTerm(): never {
+  throw new InvalidInputError('Unknown continued term');
+}
+
+/**
+ * Cuts ranges out of a batch's text for terms that outlive it. A call into the runtime
+ * per term would cost more than the term, so a range is a slice of a copied piece of at
+ * most `PINNED_UNITS`, which is all the text that a kept term keeps alive besides its
+ * own. A longer range is copied alone.
+ */
+function detachedText(text: string): (a: number, b: number) => string {
+  if (text.length <= PINNED_UNITS) return (a, b) => text.slice(a, b);
+  const ascii = Buffer.byteLength(text) === text.length;
+  const bytes = Buffer.from(text, ascii ? 'latin1' : 'utf16le');
+  const copy = ascii
+    ? (a: number, b: number) => bytes.toString('latin1', a, b)
+    : (a: number, b: number) => bytes.toString('utf16le', 2 * a, 2 * b);
+  let piece = '';
+  let start = 0;
+  let end = 0;
+  return (a, b) => {
+    if (b - a > PINNED_UNITS) return copy(a, b);
+    if (a < start || b > end) {
+      start = a;
+      end = Math.min(a + PINNED_UNITS, text.length);
+      piece = copy(start, end);
+    }
+    return piece.slice(a - start, b - start);
+  };
+}
 
 function decodeQuads({ text, data }: NativeBatch, f?: RDF.DataFactory): RDF.Quad[] {
   const entries = data[0];
   const rows = data[1];
-  const cellAt = detachedCells(text, data, f);
-  const decode = (id: number) => cellAt(id)();
   const make = f ?? factory;
   const out: RDF.Quad[] = new Array(rows);
+  let decode: (id: number) => RDF.Term;
+  if (f) {
+    const cellAt = detachedCells(text, data, f);
+    decode = (id) => cellAt(id)();
+  } else {
+    const terms: RDF.Term[] = new Array(entries);
+    addWireTerms(detachedText(text), data, terms);
+    decode = (id) => terms[id] ?? unknownTerm();
+  }
   for (let r = 0, cell = 4 + 4 * entries; r < rows; r++, cell += 4)
     out[r] = make.quad(
       decode(data[cell]) as RDF.Quad_Subject,

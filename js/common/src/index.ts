@@ -693,6 +693,74 @@ export function wireCells(
   return cell;
 }
 
+/**
+ * Adds the terms of a result batch to `terms`, by their number in the result, as this
+ * package's classes. Such a term is smaller than a function that would make it on first
+ * use, so it is made at once. A caller's factory goes through `wireCells`, which calls it
+ * only for the terms that are read. The entries' texts follow one another, so `copy` is
+ * asked for them in order. It must return a string that cannot pin the batch text.
+ * @internal
+ */
+export function addWireTerms(
+  copy: (a: number, b: number) => string,
+  data: Uint32Array,
+  terms: RDF.Term[],
+) {
+  const entries = data[0];
+  const base = data[3] >>> 1;
+  // an entry refers to earlier ones only, of this batch or of one it continues
+  const known = (i: number) => {
+    const term = terms[i];
+    if (!term) throw new InvalidInputError('Unknown continued term');
+    return term;
+  };
+  let datatypeId = 0;
+  let datatype = xsdString;
+  for (let i = 1, m = 8; i < entries; i++, m += 4) {
+    const kind = data[m];
+    const a = data[m + 1];
+    const b = data[m + 2];
+    const c = data[m + 3];
+    let term: RDF.Term;
+    switch (kind) {
+      case 1:
+        term = trustedNamedNode(copy(a, b));
+        break;
+      case 2:
+        term = new BlankNode(copy(a, b));
+        break;
+      case 3:
+        if (c !== datatypeId) {
+          const own = known(c) as NamedNode;
+          datatype = commonDatatypes.get(own.value) ?? own;
+          datatypeId = c;
+        }
+        term = new Literal(copy(a, b), '', datatype);
+        break;
+      case 4:
+        term = new Literal(copy(a, b), copy(b, c), rdfLangString);
+        break;
+      case 5:
+      case 6:
+        term = new Literal(copy(a, b), copy(b, c), rdfDirLangString, kind === 5 ? 'ltr' : 'rtl');
+        break;
+      case 7:
+        term = defaultGraph;
+        break;
+      case 8:
+        term = new Quad(
+          known(a) as RDF.Quad_Subject,
+          known(b) as RDF.Quad_Predicate,
+          known(c) as RDF.Quad_Object,
+        );
+        break;
+      default:
+        throw new InvalidInputError(`Unknown term kind ${kind} in a result batch`);
+    }
+    terms[base + i] = term;
+  }
+}
+
 export interface ProgressEvent {
   /** Monotonic completion fraction in `[0, 1]`. */
   fraction: number;
