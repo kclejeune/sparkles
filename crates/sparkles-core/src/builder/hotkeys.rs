@@ -29,7 +29,6 @@ use crate::error::{Error, Result};
 use crate::index::read_varint_checked;
 use crate::vocab::write_varint;
 use parking_lot::Mutex;
-use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -170,7 +169,8 @@ impl HotKeys {
             shards[s as usize].keys.key(i)
         };
         let mut order: Vec<u32> = (0..n as u32).collect();
-        order.par_sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+        // The sort's 16 bytes per key fit in what the parsers held until now.
+        super::keysort::sort(key, &mut order);
         let out = write(&mut order.iter().map(|&id| key(id)))?;
         Ok((out, order))
     }

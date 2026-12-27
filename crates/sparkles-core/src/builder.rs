@@ -28,6 +28,7 @@ mod codec;
 pub mod correlations;
 mod hotkeys;
 mod iostat;
+mod keysort;
 mod labels;
 mod lines;
 pub(crate) mod memory;
@@ -1541,7 +1542,8 @@ impl Builder {
         } else {
             order.extend(0..key_count);
         }
-        order.par_sort_unstable_by(|&a, &b| keys.key(a).cmp(keys.key(b)));
+        // Its 16 bytes per key are free again before `used` takes 8 per hot key.
+        keysort::sort(|id| keys.key(id), order);
         let own = order.len() as u32;
         // Numbered this way, the batch's values stay below its number of keys, as they
         // were without hot keys, and the columns of its quads compress as well.

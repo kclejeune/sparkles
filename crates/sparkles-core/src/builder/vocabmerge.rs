@@ -19,6 +19,7 @@ mod multipass;
 
 use super::codec;
 use super::iostat::{Tmp, TmpBytes};
+use super::keysort::common_prefix;
 use super::memory::{self, BuildPlan, MIB};
 use super::positional::Positioned;
 use crate::builder::VocabCodec;
@@ -162,7 +163,7 @@ pub(super) fn write_partial<'a>(
         let shared = if in_block == 0 {
             0
         } else {
-            prev.iter().zip(k).take_while(|(a, b)| a == b).count()
+            common_prefix(prev, k)
         };
         write_varint(&mut raw, shared as u64);
         write_varint(&mut raw, (k.len() - shared) as u64);
@@ -1178,11 +1179,7 @@ fn tournament(
 
 /// `key` front-coded after `prev` into `buf`.
 fn front_code(prev: &[u8], key: &[u8], first: bool, buf: &mut Vec<u8>) {
-    let shared = if first {
-        0
-    } else {
-        prev.iter().zip(key).take_while(|(a, b)| a == b).count()
-    };
+    let shared = if first { 0 } else { common_prefix(prev, key) };
     buf.clear();
     write_varint(buf, shared as u64);
     write_varint(buf, (key.len() - shared) as u64);
