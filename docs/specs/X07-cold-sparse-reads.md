@@ -1308,14 +1308,15 @@ queries have the shape of `outlink-classes-2`, with 60, 150, 300 and 600 outlink
 
 The read hints did nothing on a partitioned store. Every hint looked for the one data file
 of a `flat` permutation or vocabulary, which a partitioned one does not have, so each cold
-probe and term waited for its own page fault. The hints now resolve the range or
-vocabulary partition that holds the block. The read-ahead of a pass counts offsets over
-the files laid end to end, so its window and its bridged gaps of at most 64 KiB keep their
-bounds, and no request crosses a file. A hint takes a mapping that a reader holds or maps
-the generation's own file, under the lock that a transfer to the cold tier takes to remove
-that file. It never waits, downloads a range or verifies a copied file, which are left to the
-reader. Scattered hints of a sorted pass over a vocabulary list their blocks on the stack in
-batches of 512, since the key buffer of the pass can use up the caller's memory charge.
+probe and term waited for its own page fault. The hints now resolve the range or vocabulary
+partition that holds the block. The read-ahead of a pass counts offsets over the files laid
+end to end, so its window and its bridged gaps of at most 64 KiB keep their bounds, and no
+request crosses a file. A hint takes a mapping that a reader holds or maps the generation's
+own file, under the lock that a transfer to the cold tier takes to remove that file. It
+never waits for a lock, downloads a range or verifies a copied file. When a transfer or
+another mapping holds a lock, the hint is skipped and the reader maps the file. Scattered
+hints of a sorted pass over a vocabulary list their blocks on the stack in batches of 512,
+since the key buffer of the pass can use up the caller's memory charge.
 
 When a generation holds one graph, the block cache fills the graph column instead of reading
 it, so a probe reads one frame less. The quads per graph of the statistics must name one graph
@@ -1323,20 +1324,24 @@ with every quad, and the first and last keys of `gspo` must agree with it, since
 `flat` store does not verify its fences. A damaged graph frame in such a store fails `sparkles
 check` and no longer fails a query.
 
-The first query that planned a join also read and hashed the whole of `stats.bin`, 13 MB
-in this store, since Reader 17 moved the characteristic sets out of `stats.json`. That
-took about 16 of the 20 ms of planning, of which the hash alone is 7 ms. `serve` now runs
-this check on a background thread once it is ready, and a compaction checks the file it
-publishes before the switch. Nothing is read before readiness. A query that arrives during
-the check waits for it, as it did before, so a join sent right at readiness still pays for
-most of it. A drain ends the check within 256 KiB of hashing, and the shutdown waits for the
-thread. The cost is the file's pages in the resident set, which the kernel can reclaim, and
-each family keeps at most 32,768 sets. The embedded library still checks on first use.
+The first query that planned a join also read and hashed the whole of `stats.bin`, 13 MB in
+this store, since Reader 17 moved the characteristic sets out of `stats.json`. That took
+about 16 of the 20 ms of planning, of which the hash alone is 7 ms. `serve` now runs this
+check on a background thread once it is ready, and a compaction checks the file it
+publishes before the switch. Nothing is read before readiness, so a server that a failed
+dataset keeps from being ready leaves the check to the first query that needs it. A query
+that arrives during the check waits for it, as it did before, so a join sent right at
+readiness still pays for most of it. A drain ends the check within 256 KiB of hashing or of
+scanned records, or within about 10 ms while a query runs the check, and the shutdown waits
+for the thread. The cost is the file's pages in the resident set, which the kernel can
+reclaim, and each family keeps at most 32,768 sets. The embedded library still checks on
+first use.
 
 The base is `e50990dc8`. The new build started the check before readiness, so its rows at
-readiness are not measurements of the current code, which starts it after. Both slim release builds ran in interleaved rounds of fresh
-servers on evicted files, with equal answers. Other builds ran on the host, with a load
-average of 4.5 to 6, so the ranges are wide.
+readiness are not measurements of the current code, which starts it after. Both slim
+release builds ran in interleaved rounds of fresh servers on evicted files, with equal
+answers. Other builds ran on the host, with a load average of 4.5 to 6, so the ranges are
+wide.
 
 | Cold, atlas, median ms (min to max) | Base | New |
 |---|---:|---:|

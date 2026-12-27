@@ -587,10 +587,13 @@
 - In a store whose quads all lie in one graph, the block cache fills the graph column
   instead of reading it.
 - `sparkles serve` checks the planner statistics on a background thread once it is ready, and
-  a compaction checks the ones it writes, so the first join query no longer waits while
-  `stats.bin` is read and hashed.
-- On atlas, cold outlink queries over 41.5M triples took 31% to 56% less time after these
-  three changes when they arrived a second after the server was ready. The effect on resident memory and on Intel hosts is not measured yet.
+  a compaction checks the ones it writes. A first join query that arrives after the check no
+  longer waits while `stats.bin` is read and hashed. One that arrives right at readiness can
+  still wait for most of the check.
+- On atlas, cold outlink queries over 41.5M triples that arrived a second after readiness
+  took 31% to 56% less time with an earlier build of these three changes. That build started
+  the check before readiness, and the current order has not been timed. The effect on
+  resident memory and on Intel hosts is not measured yet.
 
 ### Query extensions
 
