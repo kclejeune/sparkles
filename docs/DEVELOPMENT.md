@@ -186,6 +186,10 @@ mise run client:types:check # verify Rust client OpenAPI models are current (cli
 mise run fmt:wasm       # clippy and node runtime tests for the formatter's wasm32 build (in ci)
 mise run fmt:fuzz       # fuzz the formatter with cargo-fuzz (needs nightly; not in ci)
 mise run office:fuzz    # fuzz the Office ingestion converter (needs nightly; not in ci)
+mise run io:fuzz        # fuzz the RDF and SPARQL results decoders (needs nightly; not in ci)
+mise run core:fuzz      # fuzz the index, vocabulary and log decoders (needs nightly; not in ci)
+mise run backup:fuzz    # fuzz the backup repository readers (needs nightly; not in ci)
+mise run ffi:fuzz       # fuzz the term batch reader of the bindings (needs nightly; not in ci)
 mise run test           # all Rust tests with cargo-nextest, then doctests (test:cargo runs plain mbx test)
 mise run test:bench-scripts # Python CI/gate/benchmark script tests and crash-harness tests (in ci)
 mise run test:timing-cohort # wall-clock-sensitive host-timing tests on a dedicated idle worker
@@ -515,6 +519,23 @@ provides an approximate quick screen on an admitted Boat worker, as
 [BENCHMARKING.md](BENCHMARKING.md) describes. The
 retired `bench:nsc` tasks are unsupported. Changing placement preserves tests, benchmark
 comparability and acceptance criteria.
+
+### Fuzzing decoders
+
+The decoders that read bytes from outside the process have cargo-fuzz targets in the `fuzz`
+directory of their crate: `sparkles-io` for the RDF and SPARQL results formats,
+`sparkles-core` for the index, vocabulary, write-ahead log and record files,
+`sparkles-backup` for the files of a backup repository, and `sparkles-ffi` for the term
+batches of the bindings. Fuzzing is opt-in, since it needs a nightly toolchain and
+cargo-fuzz. `mise run io:fuzz`, `core:fuzz`, `backup:fuzz` and `ffi:fuzz` run the targets.
+
+The tracked seeds in `fuzz/seeds/<target>/` also run in the ordinary test suite. The
+`decoder_corpus` test of each crate passes every seed, and truncated and changed copies of
+it, through the checks of its fuzz target. It runs on a 2 MiB stack and, except in
+`sparkles-ffi`, whose library sets an allocator of its own, limits the size of a single
+allocation. The same tests assert that each versioned file is refused when it names a
+version that this build does not read. A fixed finding is added as a `crash-*` seed. The
+README.md of each `fuzz` directory lists the targets and what they check.
 
 ### Known flaky tests
 
