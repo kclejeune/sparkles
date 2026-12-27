@@ -836,11 +836,17 @@ for (const [name, end] of Object.entries(ENDINGS)) {
 }
 
 // Either can happen between any two steps of a request, before the page has reacted to it.
-// Each round starts it one microtask later than the last, until the comparison is done.
-const RACES = (['a new read of the caller', 'a lost grant on a source'] as const).flatMap((name) =>
+// Each round starts it one microtask later than the last, until the comparison is done, and
+// both before and after what else runs in that microtask.
+const RACERS = {
+  'a new read of the caller': () => void auth.recheck(),
+  'a lost grant on a source': () => void (page.allows = false),
+};
+type Racer = keyof typeof RACERS;
+const RACES = (Object.keys(RACERS) as Racer[]).flatMap((name) =>
   STAGES.map((stage) => [name, stage] as const),
 );
-async function race(name: (typeof RACES)[number][0], stage: Stage, last: 'ready' | 'stale') {
+async function race(name: Racer, stage: Stage, last: 'ready' | 'stale', early: boolean) {
   let ended = 0;
   let done = false;
   for (let ticks = 0; !done; ticks++) {
@@ -850,13 +856,18 @@ async function race(name: (typeof RACES)[number][0], stage: Stage, last: 'ready'
       server.hold.add(stage);
       button(COMPARE)?.click();
       await settle();
+      let sent: string[] = [];
+      const strike = async () => {
+        for (let i = 0; i < ticks; i++) await Promise.resolve();
+        // show what is published by now, so that only a later publication counts as stale
+        flushSync();
+        done = phase() === last;
+        sent = [...server.log];
+        RACERS[name]();
+      };
+      if (early) void strike();
       server.release();
-      for (let i = 0; i < ticks; i++) await Promise.resolve();
-      // show what is published by now, so that only a later publication counts as stale
-      flushSync();
-      done = phase() === last;
-      const sent = [...server.log];
-      void ENDINGS[name](async () => {});
+      if (!early) void strike();
       await settle();
       expect(server.log, `a later request, after ${ticks} ticks`).toEqual(sent);
       if (done) return;
@@ -869,10 +880,12 @@ async function race(name: (typeof RACES)[number][0], stage: Stage, last: 'ready'
   }
   expect(ended).toBeGreaterThan(0);
 }
-test.each(RACES)('nothing follows %s at any moment after the %s', (name, stage) =>
-  race(name, stage, 'ready'),
-);
-test.each(['a new read of the caller', 'a lost grant on a source'] as const)(
+test.each(RACES)('nothing follows %s at any moment after the %s', async (name, stage) => {
+  for (const early of [true, false]) await race(name, stage, 'ready', early);
+});
+test.each(Object.keys(RACERS) as Racer[])(
   'a comparison that fails after %s does not report its failure',
-  (name) => race(name, 'head', 'stale'),
+  async (name) => {
+    for (const early of [true, false]) await race(name, 'head', 'stale', early);
+  },
 );
