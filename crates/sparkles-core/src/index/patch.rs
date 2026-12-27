@@ -23,10 +23,10 @@ impl PermIndex {
 
 impl PermWriter {
     fn patch_row(&mut self, key: Key, rows: usize) -> Result<()> {
-        if self.block.cols[0].len() >= rows || self.last.is_some_and(|last| key <= last) {
+        if self.buf[0].len() >= rows || self.last.is_some_and(|last| key <= last) {
             return Err(Error::Corrupt("out-of-order or excess patch key".into()));
         }
-        for (col, v) in self.block.cols.iter_mut().zip(key) {
+        for (col, v) in self.buf.iter_mut().zip(key) {
             col.push(v);
         }
         self.last = Some(key);
@@ -44,7 +44,7 @@ impl PermWriter {
         remove: &mut Peekable<impl Iterator<Item = &'a Key>>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Key, Key)> {
-        debug_assert!(self.block.cols[0].is_empty() && src.patchable(b, self.shift));
+        debug_assert!(self.buf[0].is_empty() && src.patchable(b, self.shift));
         debug_assert!((1..=BLOCK_ROWS).contains(&rows));
         let m = &src.blocks[b];
         let mut reuse = Reuse {
@@ -75,7 +75,7 @@ impl PermWriter {
                 None => b + 1 == src.blocks.len() || **k <= m.last,
             };
             let (from, to) = src.segment_rows(b, s);
-            if self.block.cols[0].len() == from
+            if self.buf[0].len() == from
                 && (to < rows || (last && to == rows))
                 && !add.peek().is_some_and(belongs)
                 && !remove.peek().is_some_and(belongs)
@@ -87,19 +87,19 @@ impl PermWriter {
                 // Decode into the writer's existing buffers before copying any
                 // compressed frame. A fresh range digest must never bless a
                 // damaged group or a key outside its original fences.
-                for (c, col) in self.block.cols.iter_mut().enumerate() {
+                for (c, col) in self.buf.iter_mut().enumerate() {
                     let frame = src.bounded_frame(&reuse.data, b, c, s, check)?;
                     col.resize(to, 0);
                     let out = &mut col[from..to];
                     if src.segs.packed(b) {
                         bp128::decode(frame, out)?;
                     } else {
-                        decode_frame_with_scratch(frame, out, &mut self.block.scratch)?;
+                        decode_frame_with_scratch(frame, out, &mut self.scratch)?;
                     }
                     ranges::restore(out, self.shift);
                 }
                 for row in from..to {
-                    let key = std::array::from_fn(|c| self.block.cols[c][row]);
+                    let key = std::array::from_fn(|c| self.buf[c][row]);
                     if (row == from && key != first)
                         || self.last.is_some_and(|last| last >= key)
                         || next.is_some_and(|fence| key >= fence)
@@ -141,10 +141,10 @@ impl PermWriter {
                 self.patch_row(*k, rows)?;
             }
         }
-        if self.block.cols[0].len() != rows {
+        if self.buf[0].len() != rows {
             return Err(Error::Corrupt("patch row count".into()));
         }
-        let first = std::array::from_fn(|c| self.block.cols[c][0]);
+        let first = std::array::from_fn(|c| self.buf[c][0]);
         let last = self.last.unwrap();
         self.flush_reusing(Some(reuse))?;
         Ok((first, last))
