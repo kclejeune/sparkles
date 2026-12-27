@@ -1590,7 +1590,9 @@ and on changes to the files it reads. The [Dependency advisories](#dependency-ad
 
 `nix.yml` builds the flake's `cacheable` output with nix-fast-build on x86_64 Linux,
 arm64 Linux and arm64 macOS only when started manually through `workflow_dispatch`.
-Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describes its build set.
+Pushes and pull requests do not start `nix.yml`. On packaging changes, `server-artifacts.yml`
+evaluates the Nix packages and images for both Linux architectures, and its daily schedule
+and manual dispatch build and test them. The [Nix](#nix) section describes the build set.
 
 ### Dependency advisories
 

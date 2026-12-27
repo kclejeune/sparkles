@@ -184,9 +184,10 @@ offline. A database outside the window gets the same refusal with `sparkles dump
 | `x86_64-pc-windows-msvc` | `windows-2025` | Phase 2 |
 
 The glibc builds use the manylinux 2.28 image that the Python wheels already use, so the
-binary runs on the same distributions as the wheels. The Debian bookworm image the
-`Dockerfile` builds in links against glibc 2.36, which is too new for older
-distributions. The musl builds use the server's default `mimalloc` allocator, so musl's
+binary runs on the same distributions as the wheels. The Debian 13 (`trixie`) image that
+the `Dockerfile` builds by default links against glibc 2.41, and Debian 12 (`bookworm`),
+retained through `DEBIAN_RELEASE=bookworm`, links against glibc 2.36. Both are too new for
+older distributions. The musl builds use the server's default `mimalloc` allocator, so musl's
 allocator does not slow them down.
 
 Standard source builds and packages use the defaults of `sparkles-server`, including
@@ -196,8 +197,9 @@ Runtime alongside that standard capability profile. C19 sealed runtime secrets u
 the default `backup` feature in published builds. macOS encrypted CLI operations
 prepare protected key memory by disabling process core dumps before resolving keys.
 
-The release profile keeps line tables (`debug = 1`), which the `Dockerfile` notes make
-up most of a 450 MB binary. Release binaries are stripped with `objcopy --strip-debug`
+The release profile keeps line tables (`debug = 1`), which make the binary larger than
+the stripped 341 MB binary inside the roughly 430 MB default container image. The OCR
+image is about 37 MB larger. Release binaries are stripped with `objcopy --strip-debug`
 as the image is, and the debug information goes to a separate `sparkles-X.Y.Z-<target>.debug.tar.gz`
 asset.
 
