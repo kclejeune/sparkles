@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use rayon::prelude::*;
 use sparkles_fmt::options::{self, OptionError, Value};
-use sparkles_fmt::{Detection, FormatError, Language, LinesConfig, Options, Warning};
+use sparkles_fmt::{Detection, FormatError, Language, LinesConfig, Options, OutputStyle, Warning};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,9 +122,16 @@ pub struct FmtArgs {
     /// the largest statement) (bytes, or with a KiB, MiB, GiB or TiB suffix)
     #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = parse_size)]
     pub max_bytes: u64,
+    /// Output density: pretty (default) | minified
+    #[arg(long, value_name = "STYLE", value_parser = parse_style)]
+    pub style: Option<OutputStyle>,
     /// Files formatted in parallel (default: available cores)
     #[arg(long, value_name = "N")]
     pub threads: Option<usize>,
+}
+
+pub(crate) fn parse_style(s: &str) -> Result<OutputStyle, String> {
+    OutputStyle::from_name(s).ok_or_else(|| "expected pretty or minified".to_string())
 }
 
 pub(crate) fn parse_language(s: &str) -> Result<Language, String> {
@@ -219,6 +226,9 @@ impl FmtArgs {
             options::set(&mut o, k, v)?;
         }
         o.canonicalize = self.canonicalize;
+        if let Some(style) = self.style {
+            o.style = style;
+        }
         Ok(o)
     }
 
@@ -358,11 +368,24 @@ fn run_inner(args: &FmtArgs) -> Result<i32> {
     let mut errors = 0;
     let mut jobs = Vec::new();
     if args.paths.is_empty() {
-        // N-Triples and N-Quads named by --language or --stdin-filepath stream; anything
-        // else is read whole, up to --max-bytes (then Turtle and TriG stream)
-        let (text, head) = match line_format(args.language, args.stdin_filepath.as_deref(), mode) {
-            Some(_) => (None, None),
-            None => {
+        let stdin = batch.stdin_target(args.stdin_filepath.as_deref());
+        let options = batch.options_in(&stdin.dir, |c| &c.options, |b| args.options_over(b).ok());
+        // N-Triples, N-Quads, and named Turtle/TriG (when not sorted or diffing) stream
+        // directly from stdin in bounded memory; anything else is read up to --max-bytes
+        // (then sniffed Turtle and TriG stream from the buffered head + remaining stdin)
+        let named_stream = line_format(args.language, args.stdin_filepath.as_deref(), mode)
+            .is_some()
+            || (!matches!(mode, Mode::Check { diff: true })
+                && options
+                    .as_deref()
+                    .is_some_and(sparkles_fmt::turtle::stream::can_stream)
+                && matches!(
+                    language_by_name(args.language, args.stdin_filepath.as_deref()),
+                    Ok(Some(l @ (Language::Turtle | Language::TriG))) if l.is_implemented()
+                ));
+        let (text, head) = match named_stream {
+            true => (None, None),
+            false => {
                 let mut bytes = Vec::new();
                 std::io::stdin()
                     .take(args.max_bytes.saturating_add(1))
@@ -377,8 +400,6 @@ fn run_inner(args: &FmtArgs) -> Result<i32> {
                 }
             }
         };
-        let stdin = batch.stdin_target(args.stdin_filepath.as_deref());
-        let options = batch.options_in(&stdin.dir, |c| &c.options, |b| args.options_over(b).ok());
         jobs.push(Job {
             name: stdin.name,
             file: None,
@@ -618,25 +639,31 @@ fn streamed(job: &Job, args: &FmtArgs, mode: Mode) -> Option<Language> {
     }
 }
 
-/// Turtle or TriG over `--max-bytes` (a file, or stdin read that far), not sorted, outside
-/// `--diff`: formatted as a stream, statement by statement.
+/// File size threshold above which Turtle and TriG files stream directly from disk in
+/// bounded memory instead of reading the whole file into a `String`.
+const TURTLE_STREAM_FILE_BYTES: u64 = 256 << 10;
+
+/// Turtle or TriG over the streaming threshold (or stdin named or sniffed past
+/// `--max-bytes`), not sorted, outside `--diff`: formatted as a stream, statement by
+/// statement, in parallel across cores.
 fn turtle_streamed(job: &Job, args: &FmtArgs, mode: Mode, opts: &Options) -> Option<Language> {
     use sparkles_fmt::turtle::stream::can_stream;
     if matches!(mode, Mode::Check { diff: true }) || !can_stream(opts) {
         return None;
     }
     let by_name = language_by_name(args.language, job.lang_path.as_deref()).ok()?;
+    let threshold = args.max_bytes.min(TURTLE_STREAM_FILE_BYTES);
     let (lang, over) = match (&job.file, &job.head) {
         (Some(path), _) => (
             by_name?,
-            std::fs::metadata(path).is_ok_and(|m| m.len() > args.max_bytes),
+            std::fs::metadata(path).is_ok_and(|m| m.len() > threshold),
         ),
         (None, Some(head)) => {
             let valid = std::str::from_utf8(head).map_or_else(|e| e.valid_up_to(), str::len);
             let sniff = || sniffed(std::str::from_utf8(&head[..valid]).unwrap_or("")).ok();
             (by_name.or_else(sniff)?, true)
         }
-        (None, None) => return None,
+        (None, None) => (by_name?, true),
     };
     (over && matches!(lang, Language::Turtle | Language::TriG) && lang.is_implemented())
         .then_some(lang)
@@ -814,6 +841,7 @@ fn turtle_stream<'a>(
     use sparkles_fmt::turtle::stream::{StreamConfig, format_stream, reads_twice};
     let cfg = StreamConfig {
         max_statement_bytes: args.max_bytes,
+        threads: args.threads.unwrap_or(0),
         ..StreamConfig::default()
     };
     let spooled = match (&job.file, reads_twice(opts)) {
@@ -990,6 +1018,8 @@ mod tests {
             "conventional",
             "--align-values",
             "--canonicalize",
+            "--style",
+            "minified",
         ])
         .unwrap();
         let o = a.options_over(Options::default()).unwrap();
@@ -1017,6 +1047,7 @@ mod tests {
             options::set(&mut expected, k, v).unwrap();
         }
         expected.canonicalize = true;
+        expected.style = OutputStyle::Minified;
         assert_eq!(o, expected);
         // flags override a config file's options, and only the ones given
         let base = Options {
