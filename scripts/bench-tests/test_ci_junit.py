@@ -31,6 +31,9 @@ class CiJunitIntegration(unittest.TestCase):
             shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
         config = (ROOT / "mise.toml").read_text()
         test_task = config.split("\n[tasks.test]\n", 1)[1].split("\n[tasks.", 1)[0]
+        # Only this sealed fixture opts into replay to exercise the origin protocol.
+        if real_mise:
+            test_task = test_task.replace("enabled = false", "enabled = true")
         (root / "mise.toml").write_text(
             '[settings]\nexperimental = true\n'
             '[task_config]\nglobal_env = ["SPARKLES_CHANGED_PACKAGES"]\n'

@@ -282,13 +282,11 @@ features. The binary of `test` has the formatter's fault injection, which its
 refused-output tests need, and a concurrent `node:test` would replace it with a build
 without it.
 
-The checks declare their input files in `mise.toml`, and mise's task cache records each
-pass under a key made from the contents of those files, the task's definition, the tool
-versions and `rustc -V`. A check whose inputs have not changed since it passed is skipped
-and its log replayed. That also holds in another checkout or worktree with the same
-files. Failures are never cached. `mise run ci --force`, `mise run --force <task>` or
-`MISE_TASK_CACHE=off` runs the checks regardless, and
-`mise run --dry-run --task-cache-explain <task>` lists the inputs of a key.
+The checks run on every invocation. Boxington, Gradle and pnpm still reuse their own
+cached work. The input lists in `mise.toml` include build profiles and test settings,
+but installed modules, Git history and external suites can also affect the verdict.
+Sparkles therefore disables mise pass replay and avoids timestamp markers for partial
+builds and installs.
 
 On macOS, `mise run test` and `mise run test:cargo` run the native key-policy test
 before preparing their test shells with zero soft and hard core-dump limits. This
@@ -379,8 +377,7 @@ that does not parse or names a package it does not list, keeps the whole workspa
 Clippy runs with `-p` for each chosen package. nextest still builds the whole workspace,
 so its test binaries are the ones a full run builds and the shared cache already holds,
 and a `package()` filter runs only the chosen packages' tests. The doctests run for the
-chosen packages that have a library. The chosen packages are part of the task cache key,
-so a narrowed pass never stands in for a full one. The batch gate uses the same
+chosen packages that have a library. The batch gate uses the same
 selection for the packages of a batch, as [Batch gate](#batch-gate) describes.
 
 Run these checks on available local implementation and build hosts first. Use
@@ -1169,7 +1166,7 @@ Not-selected tasks, tasks that never started and selections with no Rust package
 recorded separately. No replacement XML is generated for a missing report. Compiler
 cache directories are not a store for validation evidence.
 
-When mise reuses a passing Rust test task, its replayed log names the gate run that
+For older revisions that reuse a passing Rust test task, its replayed log names the gate run that
 produced the report and gives the hash of that run's JUnit manifest. The current
 manifest records the same reference. The `ci-receipts` step verifies the source
 manifest, its passing test result and the hashes of its retained files on the CI host.
@@ -1318,8 +1315,7 @@ any change to the code. They form the `host-timing` test group of `.config/nexte
 where one override names each test exactly. The batch gate sets
 `SPARKLES_TEST_EXCLUDE_GROUP=host-timing` for its ci step, and `scripts/changed-crates.py`
 then adds `!group(host-timing)` to the one filter that the `test` task passes to nextest,
-so the group leaves the gate's pass/fail run, the nightly gate's included. The variable is
-part of the task cache key, so a pass without the group never stands in for a full run.
+so the group leaves the gate's pass/fail run, the nightly gate's included.
 Lane CI, GitHub's CI and every other run of `mise run test` still run these tests.
 
 The group runs after the gate with `mise run test:timing-cohort`, alone and one test at a
@@ -1373,10 +1369,7 @@ and the commit to the checks it calls for, and writes the choice and its reasons
 | A file that no rule covers, or no changed file | Everything. |
 
 The run then calls `scripts/ci.sh` without `--force`, with the chosen tasks and with
-`--changed` when the packages are not the whole workspace, so mise's task cache on that
-host skips a chosen check whose inputs already passed there. The gate's `test` task
-reuses only earlier gate passes on that host. Changes to the JUnit retention script
-invalidate those passes because it writes the cached origin line. The conformance steps
+`--changed` when the packages are not the whole workspace. The conformance steps
 that the selection leaves out appear in `steps.txt` as skipped. A commit without
 `select-checks.py`, or a run without a base, runs every check without `--force`. The Rust
 tests of the ci half also run the W3C, SHACL and ShEx suites whenever their packages are
