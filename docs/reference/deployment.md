@@ -84,7 +84,7 @@ Flags for `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`, `--otel`,
 
 ## Docker and Compose
 
-The root `Dockerfile` ships Debian bookworm-slim with `sparkles`, embedded UI and system
+The root `Dockerfile` ships Debian 13 (`trixie-slim`) with `sparkles`, embedded UI and system
 CAs running as unprivileged uid/gid `10001` (`sparkles`).
 
 ### Image targets and build arguments
@@ -93,10 +93,14 @@ CAs running as unprivileged uid/gid `10001` (`sparkles`).
 |---|---|---|
 | Default Docker image | `docker build -t sparkles .` | Release `sparkles-server` (~185 MB); keeps backtrace symbols. |
 | OCR Docker image | `docker build --target ocr -t sparkles:ocr .` | Adds `pdf-ocr` plus SHA-256-verified PDFium and ONNX Runtime (`PDFIUM_LIB_PATH`, `ORT_DYLIB_PATH`). |
-| Nix OCI images | `nix build .#image` / `nix build .#image-ocr` | Streamable OCI archives; health checks call `sparkles ping`. |
+| Debian 12 image | `docker build --build-arg DEBIAN_RELEASE=bookworm -t sparkles:bookworm .` | Builds either target on Debian 12 in place of Debian 13. |
+| Nix OCI images | `nix build .#image` / `nix build .#image-ocr` | `./result` streams the image to `docker load` or `skopeo`; health checks call `sparkles ping`. |
+| Nix binaries | `nix build .#sparkles` / `nix build .#sparkles-cli` | `result/bin/sparkles` with and without the UI. |
 
-Build arguments are `FEATURES`, `NO_DEFAULT_FEATURES=1`, `KEEP_DEBUGINFO=1` and
-`BUILD_JOBS`.
+Build arguments are `FEATURES`, `NO_DEFAULT_FEATURES=1`, `KEEP_DEBUGINFO=1`, `BUILD_JOBS`
+and `DEBIAN_RELEASE`, which is `trixie` or `bookworm`. See
+[Images and variants](../USAGE.md#images-and-variants) and
+[Nix images and binaries](../USAGE.md#nix-images-and-binaries).
 
 ### Compose services and profiles
 

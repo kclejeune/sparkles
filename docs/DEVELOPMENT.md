@@ -1619,6 +1619,12 @@ The list also contains Vite and Rolldown, which add small helpers to the bundle.
 for the development server of Vite therefore fails the scan until Vite is updated or an
 exception accepts it.
 
+The images use Debian 13, which has regular security support, and the scan covers that
+default only. An image built with `DEBIAN_RELEASE=bookworm` needs a scan of its own.
+Neither OCR library limits the choice, since PDFium and ONNX Runtime need glibc 2.28 at
+most. [X12](specs/X12-release-engineering.md#debian-release-of-the-images) records the
+comparison of the two releases.
+
 The image scan needs Docker or Podman. It builds the `base` stage without the layer cache,
 so it sees the packages that a release would install at that moment. Every image starts from
 that stage and adds no Debian packages, which a test checks. Debian can publish a fixed
@@ -1920,6 +1926,13 @@ wrong executable architectures, mismatched commits or lockfiles and invalid chec
 Each installed server answers SELECT and ASK queries and reopens a persistent dataset.
 The Docker jobs exercise health checks and queries in both variants on both Linux
 architectures. The OCR image also ingests a one-page PDF without model inference.
+They repeat these checks on a Debian 12 base and upload only the Debian 13 images.
+
+The `nix-image` job evaluates `sparkles`, `sparkles-cli`, `image` and `image-ocr` for both
+Linux systems on every run. Daily and manual runs also build them, check the version of the
+two binaries and apply `scripts/server_image.py` to both images. They keep the images as the
+`nix-images-amd64` and `nix-images-arm64` artifacts for seven days. The job is not part of
+publication, which uses the audited GNU binary in the Debian images.
 
 The candidate build runs Boxington in local mode and saves no store. A saved store took
 about 3.4 GB of the 10 GB repository cache and pushed the CI test build's caches out. It
@@ -2075,6 +2088,8 @@ The flake is built on flake-parts, rust-overlay and crane, with the toolchain fr
     embedded, the third-party licenses and notices and the OpenAPI description in
     `share/doc/sparkles/`, shell completions for bash, zsh and fish, and man pages.
   * `sparkles-cli`: the same binary without the UI, so the build needs no Node.js.
+  * `image` and `image-ocr` on Linux: scripts that stream the server's container images
+    ([Nix images and binaries](USAGE.md#nix-images-and-binaries)).
   * `sparkles-ui`: the static UI build.
   * `sparkles-fmt-wasm`: the formatter's WebAssembly module, which `sparkles-ui` builds in.
   * `sparkles-py`: the Python package for nixpkgs' `python3`, built into an abi3 wheel by
@@ -2116,7 +2131,10 @@ The flake is built on flake-parts, rust-overlay and crane, with the toolchain fr
 
 ```sh
 nix run github:kclejeune/sparkles -- serve --data ./data
-nix build .#sparkles-cli
+nix build .#sparkles         # the release binary, in result/bin/sparkles
+nix build .#sparkles-cli     # the same binary without the UI
+nix build .#image && ./result | docker load       # sparkles:<version>
+nix build .#image-ocr && ./result | docker load   # sparkles:<version>-ocr
 nix flake check          # packages + NixOS VM test (Linux, needs KVM) + UI end-to-end tests
 nix build .#checks.x86_64-linux.ui-e2e -L   # only the UI end-to-end tests
 ```

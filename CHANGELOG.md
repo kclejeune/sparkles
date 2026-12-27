@@ -517,6 +517,18 @@
   `store::CloneReport::jobs` and `cloning::Spec::jobs` are new public fields, so struct
   literals need them or `..Default::default()`.
 
+### Container images on Debian 13
+
+- The `Dockerfile` builds on Debian 13 (trixie) by default. `--build-arg
+  DEBIAN_RELEASE=bookworm`, or `DEBIAN_RELEASE=bookworm` with Compose, selects Debian 12 for
+  both the standard and the OCR image.
+- The cargo target caches of the image build are separate for each Debian release, so the
+  first build after this change compiles everything again.
+- The Nix OCR image holds the same server binary as the standard one, and both Nix images
+  probe their health every two seconds during startup, as the `Dockerfile`'s do.
+- The Nix packages and images no longer pull in the Rust toolchain through the formatter's
+  WebAssembly module. The standard Nix image is 390 MB instead of 2.6 GB.
+
 ### Dependency advisories
 
 - Server releases now wait for a scan of the shipped Cargo and pnpm lockfiles for known

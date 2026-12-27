@@ -10022,7 +10022,7 @@ runtime. Without the default `blocking` feature, the crate has only the async AP
 
 ## Docker
 
-[Images](#images-and-variants) · [Compose](#compose-profiles) · [Exposure](#network-exposure-in-a-container) · [Authentication](#authentication-in-a-container) · [Configuration](#configuring-the-container) · [Upgrades](#upgrading-the-container) · [Backups](#backing-up-the-containers-data)
+[Images](#images-and-variants) · [Nix](#nix-images-and-binaries) · [Compose](#compose-profiles) · [Exposure](#network-exposure-in-a-container) · [Authentication](#authentication-in-a-container) · [Configuration](#configuring-the-container) · [Upgrades](#upgrading-the-container) · [Backups](#backing-up-the-containers-data)
 
 The repository's `Dockerfile` builds an image with the server and its web UI, and
 `compose.yaml` runs it with the data in a named volume:
@@ -10038,7 +10038,7 @@ wasm-bindgen CLI of the version that `Cargo.lock` pins, and then the UI with tha
 as `mise run ui:wasm` and `mise run ui:build` do. Then
 `cargo build --release --locked -p sparkles-server` embeds the UI into the binary with the
 default features. Node, pnpm, Rust and wasm-bindgen match the repository pins.
-The runtime image uses Debian bookworm slim with CA certificates for outbound
+The runtime image uses Debian 13 (trixie) slim with CA certificates for outbound
 HTTPS to SERVICE endpoints, OIDC providers, S3 and embedding providers. The server runs
 in it as the unprivileged user `sparkles` (uid and gid 10001). The image is about 185 MB,
 or 64 MB compressed, of which the binary takes 89 MB. The workspace's release profile
@@ -10091,6 +10091,22 @@ never downloads. Mount their directory and pass `--pdf-ocr-models DIR`, as descr
 [Ingesting documents in the server](#ingesting-documents-in-the-server). The OCR image is
 about 55 MB larger than the default one.
 
+Both targets build on Debian 13 (trixie) by default. `DEBIAN_RELEASE=bookworm` selects
+Debian 12 for the builders and the runtime image together, so the binary always runs on the
+glibc it was linked against. Any combination of release and target works:
+
+| Image | Debian 13 (default) | Debian 12 |
+|---|---|---|
+| Standard | `docker build -t sparkles .` | `docker build --build-arg DEBIAN_RELEASE=bookworm -t sparkles:bookworm .` |
+| OCR | `docker build --target ocr -t sparkles:ocr .` | `docker build --build-arg DEBIAN_RELEASE=bookworm --target ocr -t sparkles:ocr-bookworm .` |
+
+Compose reads the same name from the environment or `.env`, as in
+`DEBIAN_RELEASE=bookworm docker compose build`. Each release keeps its own cargo target
+cache, so the first build after a switch compiles everything. Debian 12 receives only
+long-term support updates until June 2028, while Debian 13 has regular security support
+until August 2028. Released images use Debian 13. An image on Debian 12 suits a site that
+standardizes on that release.
+
 `--build-arg FEATURES="..."` sets the cargo features of `sparkles-server` that both builds
 add to the standard defaults, and defaults to empty. Local embeddings, encrypted
 repositories and OCR code are already in the standard binary. OCR libraries and
@@ -10101,20 +10117,39 @@ the standard capabilities. The two server builds keep separate cargo
 target directories in the build cache, so building both does not recompile either one
 from scratch.
 
-The Nix flake builds the same images without Docker on Linux. `nix build .#image` and
-`nix build .#image-ocr` write a script that streams the image, which `docker load` reads
-or `skopeo` pushes:
+### Nix images and binaries
+
+The Nix flake builds the same images without Docker on x86_64 and arm64 Linux.
+`nix build .#image` and `nix build .#image-ocr` write a script to `./result` that streams
+the image as a Docker archive. `docker load` reads the stream, and `skopeo` copies it to a
+registry or converts it to an OCI archive:
 
 ```sh
+nix build .#image
+./result | docker load                                    # sparkles:0.1.0
 nix build .#image-ocr
 ./result | docker load                                    # sparkles:0.1.0-ocr
 ./result | skopeo copy docker-archive:/dev/stdin docker://registry.example.org/sparkles:0.1.0-ocr
+./result | skopeo copy docker-archive:/dev/stdin oci-archive:sparkles-ocr.tar
 ```
 
+`nix build .#sparkles` builds the release binary of these images with the UI, on macOS too,
+and `nix build .#sparkles-cli` builds it without the UI. Both put it at
+`result/bin/sparkles`. The binary depends on libraries in the Nix store, so
+`nix copy --to ssh://HOST .#sparkles` moves it to another machine. Hosts without Nix use
+the [release archives](DEVELOPMENT.md#server-artifact-candidates).
+
+`skopeo` needs a containers `policy.json`, which most distributions install and some hosts
+that take it from nixpkgs lack.
+
+The two Nix images hold the same server binary, since OCR support is a default feature.
+
 The Nix OCR image takes PDFium and ONNX Runtime from nixpkgs (`pdfium` and
-`onnxruntime`). It is about 1 GB, against about 375 MB for the Nix default image, because
-nixpkgs builds ONNX Runtime with OpenVINO and its other dependencies. The Nix images have no shell, so they have no `sparkles-healthcheck`
-script. Their health check runs `sparkles ping` directly.
+`onnxruntime`). It is about 700 MB, against about 390 MB for the Nix default image, because
+nixpkgs builds ONNX Runtime with OpenVINO and its other dependencies. The Nix images hold no
+Debian packages and no shell, so they have no `sparkles-healthcheck` script. Their health
+check runs `sparkles ping` on port 3030 directly, and `SPARKLES_HEALTHCHECK_PORT` and
+`SPARKLES_HEALTHCHECK_URL` have no effect on it.
 
 ### Compose profiles
 
@@ -10304,7 +10339,7 @@ consistent backup only while the server is stopped:
 
 ```sh
 docker compose stop
-docker run --rm -v sparkles_sparkles-data:/data:ro -v "$PWD":/out debian:bookworm-slim \
+docker run --rm -v sparkles_sparkles-data:/data:ro -v "$PWD":/out debian:trixie-slim \
   tar -C /data -czf /out/sparkles-data.tar.gz .
 docker compose start
 ```

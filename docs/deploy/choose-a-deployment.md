@@ -42,7 +42,15 @@ docker build -t sparkles .
 docker build --target ocr -t sparkles:ocr .
 ```
 
-Nix builds equivalent OCI archives without Docker via `.#image` and `.#image-ocr`. See
+Images build on Debian 13 by default, and `--build-arg DEBIAN_RELEASE=bookworm` selects
+Debian 12. Nix builds equivalent images without Docker:
+
+```sh
+nix build .#image        # or .#image-ocr
+./result | docker load
+```
+
+See [Nix images and binaries](../USAGE.md#nix-images-and-binaries) and the
 [Docker and Compose reference](../reference/deployment.md#docker-and-compose).
 
 ### Docker Compose

@@ -698,6 +698,45 @@ under item 59. Binding publication remains under item 58. The workflows do not a
 crates.io publication, platform signing certificates, verbose build reporting or a
 new database format. Phase 4a supplies HTTP and standard CLI development guards.
 
+### Debian release of the images
+
+The images use Debian 13 (`trixie`), and `DEBIAN_RELEASE=bookworm` keeps the `Dockerfile`
+usable on Debian 12. The comparison scanned the `base` stage on each release for amd64 with
+grype 0.122.1 and its database of 2026-12-27.
+
+| | Debian 12.15 | Debian 13.8 |
+|---|---|---|
+| glibc | 2.36 | 2.41 |
+| OpenSSL | 3.0.22 | 3.5.10 |
+| Installed packages | 91 | 80 |
+| Image size | 127.9 MB | 125.1 MB |
+| CVEs that Debian has fixed in a newer package | 0 | 0 |
+| Distinct CVEs reported without a fix | 115 | 118 |
+| Findings per package rated critical | 4 | 2 |
+| Findings per package rated high | 36 | 64 |
+| Regular security support ends | 12 July 2026 | 9 August 2028 |
+| Long-term support ends | 30 June 2028 | 30 June 2030 |
+
+The advisory counts do not favour either release, and both pass the scan. Support decides
+the default. The [LTS team](https://www.debian.org/News/2026/20260712) now maintains
+Debian 12, and the
+[release table](https://www.debian.org/releases/) gives the dates above.
+
+PDFium release 7988 needs glibc 2.16 and ONNX Runtime 1.30.0 needs glibc 2.28 and
+GLIBCXX 3.4.22, so both releases satisfy the pinned libraries, and both libraries load with
+all symbols bound on each. The released server binary keeps its own glibc 2.28 floor, which
+the images do not affect. A binary that the `Dockerfile` compiles on Debian 13 needs at most
+that release's glibc, so the builder and runtime stages share one release argument, and
+cargo's target caches are separate for each release.
+
+The Nix images contain no Debian packages. Both hold the binary of `.#sparkles`, because
+OCR is a default feature, so building the OCR image compiles no Rust code of its own.
+The formatter's WebAssembly module named the Rust toolchain's store path in its panic
+messages, which put the compiler and its documentation into both images and made the
+standard one 2.6 GB. The build now removes that reference and fails if it returns. On
+x86_64 the standard image is 390 MB, or 145 MB compressed, and the OCR image is 698 MB, or
+256 MB compressed.
+
 ### Phase 1 candidate packaging
 
 `scripts/server-artifact.py` assembles the default-feature server with a required
