@@ -331,7 +331,7 @@ pub(in crate::resources) fn fetch_new(
             let remote = transfer::Remote::new(remote, &policy, url, token.as_deref(), deadline)?;
             let result = runtime()?
                 .block_on(until_cancelled(
-                    remote.download(&mut partial, &mut context, &key),
+                    progress.follow(remote.download(&mut partial, &mut context, &key)),
                     &opts,
                 ))
                 .map_err(Failed::from)

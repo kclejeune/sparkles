@@ -82,21 +82,15 @@ pub(super) fn requested(
 pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     let monitor = &st.resources.monitor;
     let Ok(r) = resource(st, id) else {
-        // an unreadable catalog keeps the state
-        if st.resources.read().is_ok() {
-            monitor.forget(id);
-        }
+        monitor.forget(&st.resources, id);
         return;
     };
     let Ok(before) = monitor.read(&r) else {
         return;
     };
     if before.schedule.is_none() {
-        // what is due belongs to a removed resource with this id
-        let stale = monitor.change(id, |old| old.filter(|s| s.since == r.created.at));
-        if let Err(e) = stale {
-            tracing::warn!(target: "sparkles::resources", error = %message(&e), "cannot drop the upstream state of a removed resource");
-        }
+        // what is due belonged to a removed resource with this id
+        monitor.forget(&st.resources, id);
         return;
     }
     let creator = before.schedule.as_ref().and_then(|s| s.creator.as_ref());

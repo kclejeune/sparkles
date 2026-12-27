@@ -68,7 +68,15 @@ struct Position {
 
 struct Inner {
     task: TaskHandle,
-    at: Mutex<(Position, Instant)>,
+    at: Mutex<Reported>,
+}
+
+struct Reported {
+    at: Position,
+    /// When the task last got a position.
+    when: Instant,
+    /// Whether `at` is newer than what the task got.
+    pending: bool,
 }
 
 /// Where a source operation reports to. The default reports nowhere, which is what a
@@ -91,19 +99,25 @@ impl Progress {
         };
         Progress(Some(Arc::new(Inner {
             task,
-            at: Mutex::new((at, Instant::now())),
+            at: Mutex::new(Reported {
+                at,
+                when: Instant::now(),
+                pending: false,
+            }),
         })))
     }
 
     fn change(&self, now: bool, f: impl FnOnce(&mut Position)) {
         let Some(inner) = &self.0 else { return };
         let mut state = inner.at.lock();
-        let (at, reported) = &mut *state;
-        f(at);
-        if !now && reported.elapsed() < EVERY {
+        f(&mut state.at);
+        if !now && state.when.elapsed() < EVERY {
+            state.pending = true;
             return;
         }
-        *reported = Instant::now();
+        state.when = Instant::now();
+        state.pending = false;
+        let at = &state.at;
         let part = match (at.phase, at.total_bytes) {
             (Phase::Verifying | Phase::Installing, _) => 1.0,
             (_, Some(total)) if total > 0 => at.received_bytes as f32 / total as f32,
@@ -116,7 +130,27 @@ impl Progress {
         };
         inner
             .task
-            .report(fraction, at.phase.as_str(), json!({ "progress": &*at }));
+            .report(fraction, at.phase.as_str(), json!({ "progress": at }));
+    }
+
+    /// Run a transfer and report the bytes that came too soon after the last report, since
+    /// no other bytes may follow them for a long time.
+    pub(super) async fn follow<T>(&self, transfer: impl Future<Output = T>) -> T {
+        let Some(inner) = &self.0 else {
+            return transfer.await;
+        };
+        tokio::pin!(transfer);
+        loop {
+            tokio::select! {
+                result = &mut transfer => return result,
+                () = tokio::time::sleep(EVERY) => {
+                    let pending = inner.at.lock().pending;
+                    if pending {
+                        self.change(true, |_| {});
+                    }
+                }
+            }
+        }
     }
 
     /// Begin the source at `position` (from 1) of `sources`.
@@ -184,10 +218,10 @@ impl Progress {
 
     fn end(&self, name: &str, value: Value) {
         if let Some(inner) = &self.0 {
-            let at = inner.at.lock();
+            let state = inner.at.lock();
             inner
                 .task
-                .set_detail(json!({ "progress": at.0, name: value }));
+                .set_detail(json!({ "progress": state.at, name: value }));
         }
     }
 }

@@ -89,9 +89,13 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn now(by: &str) -> Stamp {
+        Stamp::at(by, chrono::Utc::now())
+    }
+
+    fn at(by: &str, time: chrono::DateTime<chrono::Utc>) -> Stamp {
         Stamp {
             by: by.to_string(),
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            at: time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         }
     }
 }
@@ -859,6 +863,8 @@ pub struct Resources {
     /// the catalog in memory without a file; with one, the lock of read-modify-write
     mem: Mutex<CatalogFile>,
     export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
+    /// The last creation time that this process gave to a resource, in milliseconds.
+    last_created: Mutex<i64>,
     pub grants: grants::Store,
     pub monitor: monitor::Store,
     pub mirrors: mirror::Running,
@@ -885,10 +891,24 @@ impl Resources {
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),
             export_cache: Mutex::new(None),
+            last_created: Mutex::default(),
             grants: grants::Store::open(dir),
             monitor: monitor::Store::open(dir),
             mirrors: Default::default(),
         }
+    }
+
+    /// The stamp of a new resource. Its time tells the resource from an earlier one with its
+    /// id, so it is later than every one given before, also within one millisecond and
+    /// after the clock was set back.
+    fn creation(&self, by: &str) -> Stamp {
+        let mut last = self.last_created.lock();
+        let now = chrono::Utc::now();
+        *last = now.timestamp_millis().max(*last + 1);
+        Stamp::at(
+            by,
+            chrono::DateTime::from_timestamp_millis(*last).unwrap_or(now),
+        )
     }
 
     fn load(&self, mem: &CatalogFile) -> Result<CatalogFile> {
@@ -1110,7 +1130,7 @@ impl Acting<'_> {
                     format!("the resource {id} exists"),
                 ));
             }
-            let stamp = Stamp::now(by);
+            let stamp = self.store.creation(by);
             c.resources.push(Resource {
                 id: id.to_string(),
                 input,
@@ -1174,7 +1194,7 @@ impl Acting<'_> {
             c.resources.retain(|r| r.id != id);
             Ok(())
         })?;
-        self.store.monitor.forget(id);
+        self.store.monitor.forget(self.store, id);
         Ok(())
     }
 

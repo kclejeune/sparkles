@@ -476,11 +476,19 @@ impl Store {
         self.update(st, r, |s| s.spent = spent.clone()).map(|_| ())
     }
 
-    /// Drop the state of a removed resource. An entry that stays is ignored, since a new
-    /// resource with the id has another creation time.
-    pub(super) fn forget(&self, id: &str) {
+    /// Drop the state under `id` unless it belongs to the resource that `catalog` has now.
+    /// The catalog is read under the lock of the state, so the state of a resource that was
+    /// created again meanwhile stays. An unreadable catalog keeps every state. An entry
+    /// that stays by mistake is ignored, since a new resource has another creation time.
+    pub(super) fn forget(&self, catalog: &super::Resources, id: &str) {
         let known = matches!(&*self.state.lock(), Ok(f) if f.sources.contains_key(id));
-        if known && let Err(e) = self.change(id, |_| None) {
+        let dropped = |old: Option<Source>| {
+            let Ok(now) = catalog.read() else {
+                return old;
+            };
+            old.filter(|s| super::find(&now, id).is_some_and(|r| r.created.at == s.since))
+        };
+        if known && let Err(e) = self.change(id, dropped) {
             tracing::warn!(target: "sparkles::resources", error = %super::message(&e), "cannot drop the upstream state of a removed resource");
         }
     }
@@ -804,4 +812,69 @@ pub(super) async fn fetch(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::Resources;
+
+    fn create(catalog: &Resources) -> Resource {
+        let input = serde_json::from_value(json!({"kind": "source", "title": "t"})).unwrap();
+        catalog
+            .admin()
+            .create("open", input, Vec::new(), "user:alice")
+            .unwrap()
+    }
+
+    #[test]
+    fn a_late_cleanup_keeps_the_state_of_a_resource_that_was_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Resources::at_dir(dir.path());
+        let failing = |r: &Resource| Source {
+            failures: 3,
+            ..Source::new(r)
+        };
+        let first = create(&catalog);
+        let old = failing(&first);
+        catalog.monitor.change("open", |_| Some(old)).unwrap();
+        catalog.admin().delete("open", None).unwrap();
+        let second = create(&catalog);
+        let new = failing(&second);
+        catalog
+            .monitor
+            .change("open", |old| {
+                assert_eq!(old, None);
+                Some(new)
+            })
+            .unwrap();
+        // a check that read the first resource cleans up only now
+        catalog.monitor.forget(&catalog, "open");
+        assert_eq!(catalog.monitor.read(&second).unwrap().failures, 3);
+        assert_eq!(catalog.monitor.read(&first).unwrap().failures, 0);
+
+        // what a removed resource left behind goes
+        let stale = failing(&first);
+        catalog.monitor.change("open", |_| Some(stale)).unwrap();
+        catalog.monitor.forget(&catalog, "open");
+        catalog
+            .monitor
+            .change("open", |old| {
+                assert_eq!(old, None);
+                None
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_resource_that_is_created_again_at_once_has_another_creation_time() {
+        let catalog = Resources::at_dir(std::path::Path::new(""));
+        let mut last = String::new();
+        for _ in 0..200 {
+            let r = create(&catalog);
+            assert!(r.created.at > last, "{} after {last}", r.created.at);
+            last = r.created.at;
+            catalog.admin().delete("open", None).unwrap();
+        }
+    }
 }

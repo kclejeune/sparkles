@@ -13,13 +13,7 @@ async fn versions(origin: &Origin, first: &str, second: &str) -> AuthServer {
 
 /// [`versions`] with more access policy.
 async fn versions_with(extra: &str, origin: &Origin, first: &str, second: &str) -> AuthServer {
-    let s = build_with_dataset(
-        extra,
-        "wiki-db",
-        DbType::Persistent,
-        TRIPLE,
-        oxrdfio::RdfFormat::NTriples,
-    );
+    let s = persistent(extra);
     origin.serve("/1.nt", file("\"one\"", first));
     origin.serve("/2.nt", file("\"two\"", second));
     add(&s, source_of("open", &origin.at("/1.nt"), first)).await;
@@ -148,6 +142,15 @@ async fn a_mirror_needs_an_empty_graph_and_an_administrator_of_its_dataset() {
     assert_eq!(masked(&b, "secret"), masked(&c, "nowhere"));
 }
 
+/// Let the background worker look for runs until one that a restart interrupted is due,
+/// which is about a second after the first look.
+async fn background(s: &AuthServer) {
+    for _ in 0..40 {
+        mirror::tick(&s.state, &tokio::runtime::Handle::current());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Start a promotion of version 2 whose origin stops after the first block.
 async fn stalled(s: &AuthServer, origin: &Origin, body: &str) -> J {
     let stalled = Served {
@@ -185,9 +188,10 @@ async fn a_restart_during_a_promotion_keeps_the_old_snapshot_until_the_new_one()
     let s = s.restart();
     assert_eq!(bindings(&s).await, holds("1"));
     origin.requests();
-    mirror::tick(&s.state, &tokio::runtime::Handle::current());
     let mut now = Vec::new();
     for _ in 0..2_000 {
+        // the interrupted run waits before its next attempt
+        mirror::tick(&s.state, &tokio::runtime::Handle::current());
         now = bindings(&s).await;
         if now == holds("2") {
             break;
@@ -224,8 +228,7 @@ async fn a_cancelled_promotion_ends_its_run_and_keeps_the_mirror() {
 
     // no run is left for the background worker
     origin.requests();
-    mirror::tick(&s.state, &tokio::runtime::Handle::current());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    background(&s).await;
     assert!(origin.requests().is_empty());
     let r = mirrored(&s, "carol", "2", &target("wiki-db", GRAPH)).await;
     assert_eq!(r.json()["changed"], true, "{}", r.text());
@@ -344,8 +347,7 @@ async fn a_request_for_the_held_version_ends_an_older_promotion() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["changed"], false);
     // the promotion that the earlier process left does not come back
-    mirror::tick(&s.state, &tokio::runtime::Handle::current());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    background(&s).await;
     assert!(origin.requests().is_empty());
     assert_eq!(bindings(&s).await, holds("1"));
 }
@@ -382,8 +384,7 @@ async fn a_version_that_names_other_files_is_another_promotion() {
     // a promotion that continues after a restart takes only the files it was asked for
     let s = interrupted(s, &origin, &body).await;
     replaced(&s, &origin, "2", "/4.nt", &triples(0..4)).await;
-    mirror::tick(&s.state, &tokio::runtime::Handle::current());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    background(&s).await;
     assert!(origin.requests().is_empty());
     assert_eq!(bindings(&s).await, holds("1"));
     let r = mirrored(&s, "carol", "2", &to).await;
@@ -515,6 +516,11 @@ async fn a_mirror_of_an_empty_version_is_held_and_pinned() {
     assert_eq!(again.json()["changed"], false, "{}", again.text());
     assert_eq!(again.json()["commit"], first.json()["commit"]);
     assert_eq!(head(&s.state, "wiki-db"), before);
+    assert_eq!(pinned(&s).await, 1);
+    assert_eq!(bindings(&s).await, holds("1"));
+    // no request moves it to another graph, although its graph has no triples
+    let moved = mirrored(&s, "carol", "2", &target("wiki-db", "urn:other")).await;
+    assert_eq!(moved.json()["code"], "mirror-exists", "{}", moved.text());
     assert_eq!(pinned(&s).await, 1);
     assert_eq!(bindings(&s).await, holds("1"));
     // it moves on like any other

@@ -173,7 +173,17 @@ pub(super) fn current(
     mirrored: &Settings,
     opts: &WriteOptions,
 ) -> ApiResult<Option<(u64, Plan)>> {
-    let mut through = store.head_commit().seq;
+    promoted(st, store, mirrored, store.head_commit().seq, opts)
+}
+
+/// The last promotion up to the commit `through`. It takes no writer lock.
+fn promoted(
+    st: &AppState,
+    store: &Store,
+    mirrored: &Settings,
+    mut through: u64,
+    opts: &WriteOptions,
+) -> ApiResult<Option<(u64, Plan)>> {
     loop {
         let commits = store.source_manifest_commits(through, 128);
         let Some(oldest) = commits.last().copied() else {
@@ -238,7 +248,7 @@ fn admit(
     }
     let opts = WriteOptions::default();
     let (plan, _) = load::admitted(st, &ds, p, &wanted.recipe(), None, &opts)?;
-    vacant(&ds.store, wanted)?;
+    vacant(st, &ds.store, wanted, &opts)?;
     Ok((ds, recipe::identity(&plan.files)))
 }
 
@@ -247,15 +257,27 @@ fn requester(st: &AppState, name: &str, id: &str) -> Option<Principal> {
     durable_principal(st, id).filter(|p| p.admin_everywhere(name))
 }
 
-/// A dataset mirrors one resource in one graph. Neither changes while the graph holds
-/// data, and a graph with other data never becomes a mirror.
-fn vacant(store: &Store, wanted: &Payload) -> ApiResult<()> {
+/// Whether the mirror `old` got a version up to the commit `through`, which can be an empty
+/// one, or holds other data.
+fn occupied(
+    st: &AppState,
+    store: &Store,
+    old: &Settings,
+    through: u64,
+    opts: &WriteOptions,
+) -> ApiResult<bool> {
+    Ok(holds(store, &old.graph)? || promoted(st, store, old, through, opts)?.is_some())
+}
+
+/// A dataset mirrors one resource in one graph. Neither changes once a version was
+/// promoted, and a graph with other data never becomes a mirror.
+fn vacant(st: &AppState, store: &Store, wanted: &Payload, opts: &WriteOptions) -> ApiResult<()> {
     let old = settings(store)?;
     if wanted.writes(old.as_ref()) {
         return Ok(());
     }
     if let Some(old) = old
-        && holds(store, &old.graph)?
+        && occupied(st, store, &old, store.head_commit().seq, opts)?
     {
         return Err(conflict(
             "mirror-exists",
@@ -275,7 +297,7 @@ fn vacant(store: &Store, wanted: &Payload) -> ApiResult<()> {
 }
 
 /// Give the graph to the mirror owner and define its job.
-fn enable(ds: &Dataset, wanted: &Payload) -> ApiResult<()> {
+fn enable(st: &AppState, ds: &Dataset, wanted: &Payload, opts: &WriteOptions) -> ApiResult<()> {
     let jobs = ds.dataset.jobs();
     let mut defined = jobs.settings()?.settings;
     let definition = Definition::source_mirror();
@@ -311,13 +333,28 @@ fn enable(ds: &Dataset, wanted: &Payload) -> ApiResult<()> {
         revision,
         Default::default(),
         || {
-            // a write since `vacant` can have filled one of them
-            for graph in old.iter().map(|o| &o.graph).chain([&new.graph]) {
-                if holds(store, graph)? {
+            // a promotion or a write since `vacant` can have filled one of them
+            if let Some(old) = &old {
+                // The writer lock is held, so no commit is pending. Asking for the head
+                // would take that lock again.
+                let taken = occupied(st, store, old, u64::MAX, opts).map_err(|e| {
+                    let reason = e.1["error"].as_str();
+                    sparkles::Error::Conflict(
+                        reason.unwrap_or("the mirror cannot be read").to_owned(),
+                    )
+                })?;
+                if taken {
                     return Err(sparkles::Error::Conflict(format!(
-                        "the graph <{graph}> holds data"
+                        "the dataset mirrors {} in the graph <{}>",
+                        old.resource, old.graph
                     )));
                 }
+            }
+            if holds(store, &new.graph)? {
+                return Err(sparkles::Error::Conflict(format!(
+                    "the graph <{}> holds data",
+                    new.graph
+                )));
             }
             // an ordinary load meanwhile would pass for a promotion
             let newest = store.source_manifest_commits(u64::MAX, 1);
@@ -462,7 +499,7 @@ fn promote(
     };
     // With the turn first, the background worker leaves the run to this request.
     let mut turn = st.resources.mirrors.turn(&ds);
-    enable(&ds, wanted)?;
+    enable(st, &ds, wanted, opts)?;
     let run = match submit(st, &ds, wanted, opts, turn.is_some())? {
         Submitted::Held(commit) => return Ok(answer(commit, false)),
         Submitted::Run(run) => run,
@@ -755,7 +792,7 @@ mod tests {
         };
         let (older, newer) = (queue("older"), queue("newer"));
         let mut seen = Vec::new();
-        unfinished(&jobs, 1, |run| {
+        let scanned = unfinished(&jobs, 1, |run| {
             if seen.is_empty() {
                 // the background worker takes the older run between two pages
                 let claimed = jobs
@@ -771,8 +808,8 @@ mod tests {
             }
             seen.push((run.id, run.state));
             Ok(())
-        })
-        .unwrap();
+        });
+        assert!(scanned.is_ok());
         assert_eq!(seen, [(newer, RunState::Queued), (older, RunState::Leased)]);
     }
 }

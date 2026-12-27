@@ -920,9 +920,10 @@ impl Spool<'_> {
             self.deadline,
         )
         .map_err(|e| (e, false))?;
+        let progress = context.progress.clone();
         runtime
             .block_on(until_cancelled(
-                remote.download(partial, context, wanted.digest),
+                progress.follow(remote.download(partial, context, wanted.digest)),
                 opts,
             ))
             .map_err(|e| (crate::http::ApiError::from(e), false))?

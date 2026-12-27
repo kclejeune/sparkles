@@ -517,6 +517,14 @@ async fn origin(files: Vec<(&'static str, String)>) -> String {
     url
 }
 
+/// A server with the dataset `wiki-db`, which is registered, so a restart opens it again.
+fn persistent(extra: &str) -> AuthServer {
+    let s = build_extra(extra);
+    let ds = s.state.create("wiki-db", DbType::Persistent).unwrap();
+    auth_test_support::load_rdf(&ds.store, TRIPLE, oxrdfio::RdfFormat::NTriples);
+    s
+}
+
 fn disk_usage(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
         .unwrap()
@@ -539,13 +547,7 @@ fn disk_usage(dir: &std::path::Path) -> u64 {
 /// `carol` administers `wiki-db` and sees `open`. The hidden source shares its chunks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_counts_each_binding_and_no_figure_shows_a_hidden_source() {
-    let s = build_with_dataset(
-        "",
-        "wiki-db",
-        DbType::Persistent,
-        TRIPLE,
-        oxrdfio::RdfFormat::NTriples,
-    );
+    let s = persistent("");
     let open = triples(0..8_000);
     let hidden = triples(0..10_000);
     let url = origin(vec![("/a.nt", open.clone()), ("/b.nt", hidden.clone())]).await;
