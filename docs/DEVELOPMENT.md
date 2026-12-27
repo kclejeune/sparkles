@@ -638,6 +638,14 @@ queries report every disagreement before they fail, and `SPARKLES_REFERENCE_SKIP
 the seeded queries count their partial, unordered and skipped answers by reason and the
 other tests print each query they do not compare with the evaluator.
 
+`crates/sparkles-core/tests/sparql_diff_proptest.rs` draws random datasets and SELECT
+queries and compares the eager executor, the streaming cursor at three batch sizes and the
+cursor under a small memory budget with spill enabled against the same evaluator. A run
+draws the same 1,000 cases each time. `PROPTEST_CASES=2000` draws that many new cases, which
+suits a longer unattended run. A failing case is shrunk, and the failure prints its dataset
+and query. The store keeps no empty graph, so a `FROM NAMED` clause of a graph without
+quads names no graph for the engine, and the test gives the evaluator that reading.
+
 `mise run test:jsonld` fetches the W3C `json-ld-api` and `json-ld-framing` suites and runs
 their expansion, compaction, flattening, RDF conversion and framing manifests, with positive
 and negative tests, against `sparkles_io::jsonld`. Remote contexts are answered from the

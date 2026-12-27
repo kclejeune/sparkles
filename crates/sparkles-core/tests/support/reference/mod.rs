@@ -387,7 +387,8 @@ impl Reference {
     /// negated property set gives a pair once for each triple that joins it, and REGEX
     /// leaves `\b` and `\B` unsupported, since Java reads them as word boundaries. ORDER BY
     /// orders two different terms with equal values, such as `1` and `1.0`, by the terms
-    /// themselves, an order the evaluator leaves open. Under the
+    /// themselves, an order the evaluator leaves open. `<` orders two strings with the
+    /// same language tag, for which the operator mapping has no entry. Under the
     /// text the default graph is the RDF merge of section 13.2, which keeps the blank nodes
     /// of each graph apart from the others and from the named graphs, a negated property
     /// set gives each pair once, `\b` is an error, as XPath has no such escape, and two
@@ -1133,11 +1134,15 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|n| GraphName::NamedNode(n.clone()))
                     .collect();
+                // a graph that two clauses name is one graph of the dataset
+                let mut seen = HashSet::new();
                 let named = ds
                     .named
-                    .as_ref()
-                    .map(|n| n.iter().map(|n| GraphName::NamedNode(n.clone())).collect())
-                    .unwrap_or_default();
+                    .iter()
+                    .flatten()
+                    .filter(|n| seen.insert(*n))
+                    .map(|n| GraphName::NamedNode(n.clone()))
+                    .collect();
                 (default, named)
             }
         };

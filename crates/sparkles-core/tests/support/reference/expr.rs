@@ -391,6 +391,11 @@ impl Evaluator<'_> {
         test: fn(Ordering) -> bool,
     ) -> R<Term> {
         let (a, b) = (self.expr(a, cx, s)?, self.expr(b, cx, s)?);
+        if !self.data.spec_readings.get()
+            && let Some(o) = language_order(&a, &b)
+        {
+            return Ok(bool_term(test(o)));
+        }
         Ok(bool_term(order_compare(&a, &b)?.is_some_and(test)))
     }
 
@@ -1459,6 +1464,16 @@ fn ill_typed(l: &Literal) -> bool {
         || (dt == xsd::BOOLEAN && boolean(l).is_none())
         || (dt == xsd::DATE_TIME && date_time(l).is_none())
         || (dt == xsd::DATE && date(l).is_none())
+}
+
+/// Jena's order of two strings with the same language tag and direction for `<`, `>`, `<=`
+/// and `>=`, an extension that section 17.3.1 allows where the operator mapping has none.
+fn language_order(a: &Term, b: &Term) -> Option<Ordering> {
+    let (Term::Literal(x), Term::Literal(y)) = (a, b) else {
+        return None;
+    };
+    let same = x.language()?.eq_ignore_ascii_case(y.language()?) && x.direction() == y.direction();
+    same.then(|| x.value().cmp(y.value()))
 }
 
 /// The order of the operator mapping for `<`, `>`, `<=` and `>=`. `Ok(None)` is an
