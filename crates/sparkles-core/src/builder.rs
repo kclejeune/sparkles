@@ -1288,7 +1288,7 @@ impl Builder {
             .as_ref()
             .filter(|_| document.as_ref().is_some_and(|d| d.counts()))
             .map(|f| f as &(dyn Fn(u64) + Sync));
-        let start = Instant::now();
+        let start = debug_start();
         let parsed = lines::parse(src, self.memory, documents, on_read, || TrackedSink {
             src,
             preview_rows: self.preview_rows.as_ref(),
@@ -1302,8 +1302,10 @@ impl Builder {
             },
             sink_err: Arc::clone(&sink_err),
         });
-        tracing::debug!(target: "sparkles::builder", source = %src.name, documents,
-            elapsed_us = start.elapsed().as_micros(), "bulk document");
+        if let Some(start) = start {
+            tracing::debug!(target: "sparkles::builder", source = %src.name, documents,
+                elapsed_us = start.elapsed().as_micros(), "bulk document");
+        }
         match parsed {
             Ok(prefixes) => {
                 if let Some(document) = document {
@@ -1422,7 +1424,7 @@ impl Builder {
         if quads.is_empty() {
             return Ok(());
         }
-        let start = Instant::now();
+        let start = debug_start();
         let id = self
             .next_batch
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -1506,9 +1508,11 @@ impl Builder {
             has_vocab_id |= Id(id).tag() == Tag::Vocab;
             sort::fits(id)
         });
-        tracing::debug!(target: "sparkles::builder", id, ?file, trigger, rows = quads.len(),
-            keys = key_count, key_bytes = keys.bytes(), wide = quads.wide.len(),
-            hot = used.len(), voc_bytes, elapsed_us = start.elapsed().as_micros(), "bulk flush");
+        if let Some(start) = start {
+            tracing::debug!(target: "sparkles::builder", id, ?file, trigger, rows = quads.len(),
+                keys = key_count, key_bytes = keys.bytes(), wide = quads.wide.len(),
+                hot = used.len(), voc_bytes, elapsed_us = start.elapsed().as_micros(), "bulk flush");
+        }
         self.batches.lock().push(BatchInfo {
             narrow,
             has_vocab_id,
@@ -1912,7 +1916,7 @@ impl Builder {
         buf: &mut Vec<R>,
         loaded: &AtomicU64,
     ) -> Result<()> {
-        let start = Instant::now();
+        let start = debug_start();
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
         if n > self.memory.sort_mem_quads {
             return Err(memory::exceeded(
@@ -2001,8 +2005,10 @@ impl Builder {
                 }
                 Ok(())
             })?;
-        tracing::debug!(target: "sparkles::builder", rows = n, batches = chunk.len(),
-            elapsed_us = start.elapsed().as_micros(), "bulk remap");
+        if let Some(start) = start {
+            tracing::debug!(target: "sparkles::builder", rows = n, batches = chunk.len(),
+                elapsed_us = start.elapsed().as_micros(), "bulk remap");
+        }
         Ok(())
     }
 
@@ -2051,13 +2057,13 @@ impl Builder {
             self.load_chunk(chunk, &maps, hot, &mut buf, &loaded)?;
             let mut cur = Perm::Spo;
             for (o, (first, _)) in plan.orders.iter().enumerate() {
-                let start = Instant::now();
+                let start = debug_start();
                 R::sort_as(&mut buf, cur, *first);
                 cur = *first;
                 if o == 0 {
                     buf.dedup();
                 }
-                let sorted = Instant::now();
+                let timing = start.map(|start| (start, Instant::now()));
                 let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
                 let p = tempfile::TempPath::try_from_path(p)?;
                 let n = R::write(
@@ -2066,9 +2072,11 @@ impl Builder {
                     self.memory.remappers * 2,
                     self.full.as_ref().map(|f| f.shift),
                 )?;
-                tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
-                    sort_dedup_us = sorted.duration_since(start).as_micros(),
-                    write_us = sorted.elapsed().as_micros(), "bulk sorted run");
+                if let Some((start, sorted)) = timing {
+                    tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
+                        sort_dedup_us = sorted.duration_since(start).as_micros(),
+                        write_us = sorted.elapsed().as_micros(), "bulk sorted run");
+                }
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
             }
@@ -2116,9 +2124,17 @@ impl Builder {
                                         }
                                     })
                                     .collect::<Result<Vec<_>>>()?;
-                                self.build_perms(*first, derived, rdf_type, |emit| {
+                                // Each order merges its runs while feeding its writers.
+                                // The resulting wall times can overlap across orders.
+                                let start = debug_start();
+                                let built = self.build_perms(*first, derived, rdf_type, |emit| {
                                     runs::merge(&mut cursors, emit)
-                                })
+                                })?;
+                                if let Some(start) = start {
+                                    tracing::debug!(target: "sparkles::builder", order = first.name(),
+                                        write_us = start.elapsed().as_micros(), "bulk merged permutations");
+                                }
+                                Ok(built)
                             });
                             files.clear();
                             built
@@ -2167,20 +2183,22 @@ impl Builder {
                 .map(|p| p.name())
                 .collect();
             self.report(&format!("building permutations {}", names.join(", ")));
-            let start = Instant::now();
+            let start = debug_start();
             pool.install(|| R::sort_as(&mut buf, cur, *first));
             cur = *first;
             if i == 0 {
                 buf.dedup();
             }
-            let sorted = Instant::now();
+            let timing = start.map(|start| (start, Instant::now()));
             out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
                 let shift = self.full.as_ref().map(|f| f.shift);
                 buf.iter().try_for_each(|&k| emit(k.expand(shift)))
             })?);
-            tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
-                sort_dedup_us = sorted.duration_since(start).as_micros(),
-                write_us = sorted.elapsed().as_micros(), "bulk permutations");
+            if let Some((start, sorted)) = timing {
+                tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
+                    sort_dedup_us = sorted.duration_since(start).as_micros(),
+                    write_us = sorted.elapsed().as_micros(), "bulk permutations");
+            }
         }
         debug_assert_eq!(cur, Perm::Spo);
         *resident = R::retained_spo(buf);
@@ -2240,6 +2258,7 @@ impl Builder {
                 senders.push(tx);
                 let regroup = perm != first && perm.order()[0] == first.order()[0];
                 handles.push(s.spawn(move || -> Result<Built> {
+                    let start = debug_start();
                     let interrupt = || self.interrupted();
                     let mut w = match &self.full {
                         Some(full) => EitherWriter::Ranges(Output::new(full, perm, &interrupt)),
@@ -2296,6 +2315,11 @@ impl Builder {
                             (ranges.iter().map(|r| r.rows).sum(), ranges)
                         }
                     };
+                    if let Some(start) = start {
+                        tracing::debug!(target: "sparkles::builder", order = first.name(),
+                            permutation = perm.name(), rows, elapsed_us = start.elapsed().as_micros(),
+                            "bulk permutation writer");
+                    }
                     Ok((perm, col, rows, ranges))
                 }));
             }
@@ -2375,6 +2399,10 @@ type Built = (
     u64,
     Vec<crate::format6::Range>,
 );
+
+fn debug_start() -> Option<Instant> {
+    tracing::enabled!(target: "sparkles::builder", tracing::Level::DEBUG).then(Instant::now)
+}
 
 fn panicked() -> Error {
     Error::Corrupt("a thread of the index build panicked".into())

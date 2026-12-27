@@ -432,11 +432,15 @@ pub(super) fn merge(
         interrupted,
         crate::format6::writer::targets(upper, 0).0,
     );
-    let sampled = parts
-        .iter()
-        .all(|p| p.keys.div_ceil(SAMPLE_EVERY) == p.samples.len() as u64);
-    if parts.len() > MAX_INPUTS || cursor_bytes > cursor_pool || max_ranges == 0 || !sampled {
-        tracing::debug!(target: "sparkles::builder", inputs = parts.len(), sampled,
+    // If the resource limits already require multiple passes, only the
+    // diagnostic event needs to know whether restart samples are complete.
+    let sampled = std::cell::LazyCell::new(|| {
+        parts
+            .iter()
+            .all(|p| p.keys.div_ceil(SAMPLE_EVERY) == p.samples.len() as u64)
+    });
+    if parts.len() > MAX_INPUTS || cursor_bytes > cursor_pool || max_ranges == 0 || !*sampled {
+        tracing::debug!(target: "sparkles::builder", inputs = parts.len(), sampled = *sampled,
             cursor_bytes, cursor_pool, max_ranges, "bulk multipass merge");
         return multipass::merge(tmp, parts, plan, w, tmp_bytes, disk, interrupted);
     }
