@@ -7518,8 +7518,15 @@ history still reaches back through the deleted branch's commits, which commit li
 show with `branch: null`, so the deleted branch's storage stays on disk, retired, and
 keeps holding what its link reads. It goes once no branch starts from it or reads its
 files. `unmerged` then counts only the commits that neither the upstream descends from
-nor a re-parented branch keeps in its history. A table that lists retired branches has
-format 2, which older versions refuse to open rather than remove the retired storage. A dataset has at most `--max-branches`
+nor a re-parented branch keeps in its history. Retired branches require at least
+format 2 of `branches.json`.
+
+When Sparkles removes a branch directory, it keeps the branch's merge records in
+`branches.json` so other branches retain their merge ancestry. These records require
+format 9, which older releases refuse to open. The table grows with the number of
+merges on deleted branches.
+
+A dataset has at most `--max-branches`
 branches including `main`, 64 by default, and creating another answers
 `409 branch-limit`.
 
@@ -7784,7 +7791,7 @@ pinned `inputs` and the `state` of each on the branch, which is `current`, `chan
 `missing` or `invalid`. A suite is `changed` when its revision or one of its pinned
 shapes graphs differs on the branch now.
 The requirement needs at least format 4 of `branches.json`. The first trusted run
-sets format 8 and records a fresh identifier for the dataset's run history.
+requires at least format 8 and records a fresh identifier for the dataset's run history.
 
 A merge into such a branch builds its candidate, reads each suite and its shapes graphs
 from the state the merge starts from and runs the suite on the candidate under the

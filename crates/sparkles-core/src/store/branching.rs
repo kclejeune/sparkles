@@ -192,6 +192,10 @@ pub(crate) struct Tombstone {
     pub id: uuid::Uuid,
     pub ordinal: u16,
     pub from: FromRef,
+    /// Second parents of the deleted branch, in commit order. A surviving
+    /// branch can have merged any prefix of this history.
+    #[serde(default, skip_serializing_if = "<[MergeRec]>::is_empty")]
+    pub merges: Arc<[MergeRec]>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +221,8 @@ pub(crate) struct TableFile {
     /// tracking branch exists, whose name older builds refuse, 6 while a branch takes
     /// merges only through approved change requests, which an older build would not
     /// enforce either, and 7 while any scratch branch carries a `sharedWith` handoff
-    /// list (C33) (see [`TableFile::stamped_format`])
+    /// list (C33). Format 8 fences managed runs and 9 preserves the merge
+    /// ancestry of deleted branches (see [`TableFile::stamped_format`]).
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -271,7 +276,9 @@ impl TableFile {
                 .as_ref()
                 .is_some_and(branch::Scratch::uses_format_7)
         });
-        if self.runs_namespace.is_some() {
+        if self.deleted.iter().any(|t| !t.merges.is_empty()) {
+            9
+        } else if self.runs_namespace.is_some() {
             8
         } else if has_v7 {
             7
@@ -354,6 +361,7 @@ impl TableFile {
                 id: r.id,
                 ordinal: r.ordinal,
                 from: r.from,
+                merges: Arc::default(),
             });
             gone.push(r.id);
         }
@@ -481,11 +489,25 @@ fn read_table(root: &Path) -> Result<Option<TableFile>> {
     crate::formats::check_settings(BRANCHES_FILE, &v)?;
     let t: TableFile = serde_json::from_value(v)
         .map_err(|e| Error::Corrupt(format!("{}: {e}", path.display())))?;
-    if (t.format == 8) != t.runs_namespace.is_some() {
+    if t.format < 9 && (t.format == 8) != t.runs_namespace.is_some() {
         return Err(Error::Corrupt(format!(
             "{}: invalid runs namespace for format {}",
             path.display(),
             t.format
+        )));
+    }
+    if (t.format == 9) != t.deleted.iter().any(|d| !d.merges.is_empty())
+        || t.deleted.iter().any(|d| {
+            let mut prev = d.from.seq;
+            d.merges.iter().any(|m| {
+                let invalid = m.seq <= prev || m.source.branch_id == d.id;
+                prev = m.seq;
+                invalid
+            })
+        })
+    {
+        return Err(Error::Corrupt(format!(
+            "{BRANCHES_FILE}: invalid deleted merge history"
         )));
     }
     Ok(Some(t))
@@ -549,7 +571,7 @@ pub fn read_branch_table(root: &Path) -> Result<Option<serde_json::Value>> {
 // ---------------------------------------------------------------- merge log ------
 
 /// One merge record: the merge commit on this store and the source commit it merged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MergeRec {
     pub seq: u64,
     pub source: CommitRef,
@@ -615,6 +637,18 @@ impl MergeLog {
                 recs: Vec::new(),
             });
         };
+        let recs = Self::prefix(&buf, head);
+        let good = (recs.len() * MERGE_REC) as u64;
+        if good != buf.len() as u64 {
+            super::open_nofollow_write(&path, MERGES_FILE)?.set_len(good)?;
+        }
+        Ok(MergeLog {
+            path: Some(path),
+            recs,
+        })
+    }
+
+    fn prefix(buf: &[u8], head: u64) -> Vec<MergeRec> {
         let mut recs = Vec::new();
         for r in buf.as_chunks::<MERGE_REC>().0 {
             match MergeRec::decode(r) {
@@ -626,14 +660,22 @@ impl MergeLog {
                 _ => break,
             }
         }
-        let good = (recs.len() * MERGE_REC) as u64;
-        if good != buf.len() as u64 {
-            super::open_nofollow_write(&path, MERGES_FILE)?.set_len(good)?;
+        recs
+    }
+
+    /// A cold branch can be deleted without opening its store. Never repair
+    /// its log here. Only records at or below a surviving merge's source
+    /// commit are traversed, so an uncommitted tail cannot add a parent.
+    fn archived(root: &Path, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
+        let dir = root.join(BRANCHES_DIR);
+        let member = dir.join(id.to_string());
+        for path in [&dir, &member] {
+            if super::reject_symlink_if_exists(path, BRANCHES_DIR)?.is_none() {
+                return Ok(Vec::new());
+            }
         }
-        Ok(MergeLog {
-            path: Some(path),
-            recs,
-        })
+        let bytes = super::read_real_file_opt(&member.join(MERGES_FILE), MERGES_FILE)?;
+        Ok(bytes.map_or_else(Vec::new, |b| Self::prefix(&b, u64::MAX)))
     }
 
     /// Append a record durably (before the merge commit is written).
@@ -1150,7 +1192,11 @@ impl BranchSet {
         let mut table = table;
         // retired branches nothing needs any more (a crash after the deletion that
         // freed them): their directories go below, as unlisted ones
+        let deleted = table.deleted.len();
         if !table.prune_retired().is_empty() {
+            for tombstone in &mut table.deleted[deleted..] {
+                tombstone.merges = MergeLog::archived(root, tombstone.id)?.into();
+            }
             write_table(root, &table)?;
         }
         let mut broken = HashSet::new();
@@ -2050,7 +2096,17 @@ impl BranchSet {
     /// records are known (a record above the head is dropped at open).
     fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
         self.ensure_merges_open(id)?;
-        Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
+        if let Some(records) = self.merges.read().get(&id) {
+            return Ok(records.clone());
+        }
+        Ok(self
+            .table
+            .lock()
+            .deleted
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.merges.to_vec())
+            .unwrap_or_default())
     }
 
     fn merges_of_until(
@@ -2059,10 +2115,17 @@ impl BranchSet {
         o: &crate::guard::WriteOptions,
     ) -> Result<Vec<MergeRec>> {
         self.ensure_merges_open_until(id, o)?;
-        Ok(crate::budgeted::Control::read_lock(o, &self.merges)?
-            .get(&id)
-            .cloned()
-            .unwrap_or_default())
+        if let Some(records) = crate::budgeted::Control::read_lock(o, &self.merges)?.get(&id) {
+            return Ok(records.clone());
+        }
+        let table = crate::budgeted::Control::lock(o, &self.table)?;
+        for tombstone in &table.deleted {
+            o.check()?;
+            if tombstone.id == id {
+                return Ok(tombstone.merges.to_vec());
+            }
+        }
+        Ok(Vec::new())
     }
 
     #[cfg(test)]
@@ -5093,6 +5156,7 @@ impl Store {
                 id: e.id,
                 ordinal: e.ordinal,
                 from: e.from,
+                merges: Arc::default(),
             });
         }
         let pruned = next.prune_retired();
@@ -5156,6 +5220,17 @@ impl Store {
             .iter()
             .map(|s| s.branching.publish_fence.write())
             .collect();
+        // Under the same fences as the deletion, preserve second parents
+        // before releasing any directories. This includes pruned ancestors.
+        for tombstone in &mut next.deleted[t.deleted.len()..] {
+            let cached = set.merges.read().get(&tombstone.id).cloned();
+            tombstone.merges = match cached {
+                Some(recs) => recs,
+                None if set.memory => Vec::new(),
+                None => MergeLog::archived(&root, tombstone.id)?,
+            }
+            .into();
+        }
         set.save(&next)?;
         *t = next;
         {

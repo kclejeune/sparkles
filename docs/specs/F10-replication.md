@@ -3437,7 +3437,7 @@ parent of the first format 2 record. An unverifiable chain is refused.
 
 #### Stable storage identities
 
-`branches.json` format 9 gives main and each live, retired and deleted member a `storageId`
+`branches.json` format 10 gives main and each live, retired and deleted member a `storageId`
 that never changes, the current public `id`, and an ordered `lineage` of former IDs with
 their last sequence and stream position. Storage IDs key directories, physical links, holds,
 merge-log sources and merge frontiers. Public IDs in commit references translate through the

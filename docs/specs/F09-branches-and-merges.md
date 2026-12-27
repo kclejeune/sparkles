@@ -824,6 +824,11 @@ its files. Phase 2 can re-parent the children instead.
 A deleted branch's commits stay in the history of other branches that merged them.
 Their `mergedFrom` keeps the branch id and seq, with `branch: null`. Reading such a
 commit is no longer possible unless another branch's history holds the same state.
+When the directory goes, the deletion record keeps the fork point and the ordered
+merge records. A branch that merged an earlier head follows just the records through
+that head, so later merges on the deleted branch do not change its ancestry.
+A table with these records uses format 9. Older tables remain readable, but the
+reader cannot recover merge records discarded before the upgrade.
 
 Deleting a dataset deletes all of its branches.
 
