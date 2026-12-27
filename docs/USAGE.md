@@ -6685,6 +6685,10 @@ withdrawal writes depends on the target.
 - A claim is only previewed. `POST /{ds}/claims/withdraw` accepts an expected commit but
   not an expected branch identity, so the page cannot tie the write to the preview.
 
+![Dataset Sources tab listing graphs loaded from catalog resources, storage savings, and the commit 7 provenance manifest with reload and withdrawal controls.](images/dataset-sources.png)
+
+![Withdraw a source dialog categorizing dependent facts, inferences, and registered queries into Lost, Survives via other support, and Unknown or capped buckets with draft branch comparison and explicit consent.](images/source-withdrawal.png)
+
 With `conversationFacts: "review"` for an agent in the memory settings, that agent's
 writes to `main` land on its branch `proposals.{agent}.inbox` and wait in the inbox.
 `recall` on a review branch reports the facts only that branch asserts as `proposed`.

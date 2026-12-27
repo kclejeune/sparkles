@@ -252,6 +252,25 @@ or queries move. Separate audiences and merged-candidate evaluation are tracked 
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
+### Sources and provenance
+
+The **Sources** catalog lists registered sources, vocabularies and datasets, tracks fetched
+files, schedules upstream checks, promotes mirrors and inspects version licences and imports.
+Each dataset's **Sources** tab shows loaded graphs, load provenance manifests and withdrawal
+impact previews. See [Sources](README.md#sources) and [resource catalog](../server/README.md#resource-catalog).
+
+![Sources catalog listing versioned vocabularies and datasets, storage savings across shared compressed chunks, and licence acceptance badges.](../images/sources-catalog.png)
+
+![Gene Ontology source detail showing catalog metadata, completed fetch and mirror promotion tasks, and registered versions with pin and retirement badges.](../images/sources-detail.png)
+
+![Gene Ontology source detail scrolled to its upstream check schedule, proposed release version, dataset usage totals, and mirror promotion status.](../images/sources-upstream.png)
+
+![Gene Ontology version 2026-11-15 showing pinned files with SHA-256 digests, licence obligations and NOTICE link, imported vocabularies, and consuming dataset graphs.](../images/sources-version.png)
+
+![Dataset Sources tab listing graphs loaded from catalog resources, storage savings, and the commit 7 provenance manifest with reload and withdrawal controls.](../images/dataset-sources.png)
+
+![Withdraw a source dialog categorizing dependent facts, inferences, and registered queries into Lost, Survives via other support, and Unknown or capped buckets with draft branch comparison and explicit consent.](../images/source-withdrawal.png)
+
 ![Load a demo dataset dialog listing the four demo presets and dataset options.](../images/ui-demo-presets-dialog.png)
 
 ![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo.](../images/ui-demo-presets-loaded.png)

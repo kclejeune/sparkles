@@ -61,6 +61,12 @@ find the savings, pinned and reclaimable bytes of the source store under **Admin
 The dataset tab reads the usage of each visible resource in turn, and a source page shows
 only the last check. Item [1817](../ROADMAP-DETAILS.md#tier-3-big-bets) covers both.
 
+![Sources catalog listing versioned vocabularies and datasets, storage savings across shared compressed chunks, and licence acceptance badges.](../images/sources-catalog.png)
+
+![Gene Ontology source detail showing catalog metadata, completed fetch and mirror promotion tasks, and registered versions with pin and retirement badges.](../images/sources-detail.png)
+
+![Gene Ontology version 2026-11-15 showing pinned files with SHA-256 digests, licence obligations and NOTICE link, imported vocabularies, and consuming dataset graphs.](../images/sources-version.png)
+
 ![Ask query, Ana Lima and Kai Ito at commit 4, and highlighted citation.](../images/ask-answer.png)
 
 ## Web UI

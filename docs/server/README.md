@@ -113,6 +113,10 @@ The [Sources page](../visualization/README.md#sources) of the web UI registers s
 them with visible progress, promotes mirrors and retires versions. It shows each caller only
 the records and controls of that caller's grants.
 
+![Sources catalog listing versioned vocabularies and datasets, storage savings across shared compressed chunks, and licence acceptance badges.](../images/sources-catalog.png)
+
+![Gene Ontology source detail scrolled to its upstream check schedule, proposed release version, dataset usage totals, and mirror promotion status.](../images/sources-upstream.png)
+
 ### Linked-data publishing
 
 [Hosted namespaces](../USAGE.md#publishing-linked-data) serve local catalog resources and
