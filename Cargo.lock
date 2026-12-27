@@ -6424,6 +6424,7 @@ dependencies = [
  "oxsdatatypes",
  "oxttl",
  "parking_lot",
+ "proptest",
  "rayon",
  "regex",
  "rustc-hash 2.1.3",
