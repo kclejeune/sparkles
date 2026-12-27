@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DataFactory as N3 } from 'n3';
 import {
+  addWireTerms,
   factory,
   Bindings,
   decodeTerm,
   encodeTerm,
   InvalidInputError,
   receiptOf,
+  wireTerms,
 } from '../dist/index.js';
 
 test('RDF/JS factories accept foreign terms and preserve directional/triple literals', () => {
@@ -83,4 +85,31 @@ test('literal and IRI validation follows RDF lexical forms', () => {
     factory.literal('0x10', factory.namedNode('http://www.w3.org/2001/XMLSchema#double')).toJs(),
     '0x10',
   );
+});
+
+test('a result batch with a wrong datatype reference is refused', () => {
+  const text = 'urn:dx';
+  // entry 0 is unbound, entry 1 an IRI and entry 2 a blank node
+  const head = (entries) => [entries, 0, 0, 0, 0, 0, 0, 0, 1, 0, 5, 0, 2, 5, 6, 0];
+  const own = (data) => {
+    const terms = [];
+    addWireTerms((a, b) => text.slice(a, b), Uint32Array.from(data), terms);
+    return terms;
+  };
+  const typed = (datatype) => [...head(4), 3, 5, 6, datatype];
+  assert.equal(own(typed(1))[3].datatype.value, 'urn:d');
+  assert.equal(wireTerms(text, Uint32Array.from(typed(1)))(3).datatype.value, 'urn:d');
+  // unbound, a blank node, the literal itself, an entry that does not exist
+  for (const datatype of [0, 2, 3, 9]) {
+    assert.throws(() => own(typed(datatype)), InvalidInputError, `entry ${datatype}`);
+  }
+  for (const f of [undefined, factory])
+    for (const datatype of [0, 2])
+      assert.throws(
+        () => wireTerms(text, Uint32Array.from(typed(datatype)), f)(3),
+        InvalidInputError,
+      );
+  // also after a literal whose datatype was right
+  for (const datatype of [0, 2])
+    assert.throws(() => own([...head(5), 3, 5, 6, 1, 3, 5, 6, datatype]), InvalidInputError);
 });

@@ -612,6 +612,14 @@ export function wireTerms(text: string, data: Uint32Array, f?: RDF.DataFactory) 
 
 /** A cell retains just its own text and dependencies. Keep this function outside
  * the dictionary builder so its closures cannot retain the batch or its cache. */
+/** The datatype that a literal's entry refers to, which must be an IRI. */
+function datatypeOf(term: RDF.Term): NamedNode {
+  if (term.termType !== 'NamedNode')
+    throw new InvalidInputError(
+      `A ${term.termType} as the datatype of a literal in a result batch`,
+    );
+  return term as NamedNode;
+}
 function lazyTerm(
   kind: number,
   value: string,
@@ -632,7 +640,7 @@ function lazyTerm(
         term = f ? f.blankNode(value) : new BlankNode(value);
         break;
       case 3: {
-        const datatype = first!() as NamedNode;
+        const datatype = datatypeOf(first!());
         term = f ? f.literal(value, datatype) : new Literal(value, '', datatype);
         break;
       }
@@ -714,7 +722,8 @@ export function addWireTerms(
     if (!term) throw new InvalidInputError('Unknown continued term');
     return term;
   };
-  let datatypeId = 0;
+  // no entry has this number, so the first literal looks its datatype up
+  let datatypeId = -1;
   let datatype = xsdString;
   for (let i = 1, m = 8; i < entries; i++, m += 4) {
     const kind = data[m];
@@ -731,7 +740,7 @@ export function addWireTerms(
         break;
       case 3:
         if (c !== datatypeId) {
-          const own = known(c) as NamedNode;
+          const own = datatypeOf(known(c));
           datatype = commonDatatypes.get(own.value) ?? own;
           datatypeId = c;
         }
