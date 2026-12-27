@@ -194,11 +194,27 @@ pnpm preview   # serves build/ at http://localhost:4173/ui/ with the same proxy
 
 ### Model tests
 
-`src/lib/auth-consent.svelte.dom.test.ts` runs random sequences of actions against the
-caller state, the clone dialog and the withdrawal explorer. It uses the property tests of
-[`tear`](https://github.com/anomalyco/tear), which draw each sequence, shrink a failing one
-to its shortest form and print a `tpbt2_` token that replays it. The components are mounted
-in happy-dom, and the test answers each request at the `fetch` boundary.
+The model tests run random sequences of actions against real components and stores. They use
+the property tests of [`tear`](https://github.com/anomalyco/tear), which draw each sequence,
+shrink a failing one to its shortest form and print a `tpbt2_` token that replays it. The
+components are mounted in happy-dom, and the test answers each request at the `fetch`
+boundary, late, out of order or with an error.
+
+| Test in `src/lib`                         | What it runs                                                             |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| `auth-consent.svelte.dom.test.ts`         | The caller state, the clone dialog and the withdrawal explorer.          |
+| `backups.svelte.dom.test.ts`              | The Backups page and the Backups panel of a dataset, with their dialogs. |
+| `branches.svelte.dom.test.ts`             | The Branches panel and its merge dialog.                                 |
+| `change-requests-page.svelte.dom.test.ts` | The Change requests page.                                                |
+| `bulk-edit.svelte.dom.test.ts`            | The Bulk edits tab of the ontology editor.                               |
+| `compaction.svelte.dom.test.ts`           | Compacting a dataset from the Storage page.                              |
+| `async-streams.svelte.dom.test.ts`        | The Ask thread, the change feed, a citation chain and a co-editing room. |
+
+`auth-sim.ts` holds what the tests of privileged pages share, which is a server that changes
+its caller and holds its answers, and the actions on both. An action that needs a grant takes
+a lease from `auth.lease()`, and passes its `beforeSend` to the request. The lease ends when
+the caller is read again, loses the grant or leaves the view, so nothing is sent for another
+caller. `endWithCaller()` closes a dialog with the caller who opened it.
 
 ```sh
 PBT_REPLAY=tpbt2_… pnpm vitest run --project dom -t '<test name>'   # replay one failure
