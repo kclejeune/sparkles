@@ -44,6 +44,7 @@ mod cli_git;
 mod cli_graphql;
 #[cfg(feature = "memory")]
 mod cli_graphrag;
+mod cli_hardening;
 mod cli_index_paths;
 #[cfg(feature = "reasoning")]
 mod cli_infer;

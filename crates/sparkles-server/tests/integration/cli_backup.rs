@@ -1558,7 +1558,7 @@ fn verify_exit_codes() {
 }
 
 /// Some file under `dir`, searching every subdirectory (GC can leave empty ones behind).
-fn first_file(dir: &Path) -> PathBuf {
+pub(super) fn first_file(dir: &Path) -> PathBuf {
     fn find(dir: &Path) -> Option<PathBuf> {
         for e in std::fs::read_dir(dir).ok()?.flatten() {
             let p = e.path();
