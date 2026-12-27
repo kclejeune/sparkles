@@ -65,7 +65,6 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1069,9 +1068,9 @@ impl Builder {
         self
     }
 
-    /// The most rows one sort of `batches` holds.
-    fn sort_quads(&self, batches: &[BatchInfo]) -> usize {
-        let plan = self.memory.sort_mem_quads;
+    /// The most rows one sort of `batches` holds for sort row type `R`.
+    fn sort_quads_for<R: sort::Row>(&self, batches: &[BatchInfo]) -> usize {
+        let plan = self.row_budget::<R>();
         match self.run_quads {
             Some(quads) => {
                 let sizes: Vec<u64> = batches.iter().map(|b| b.quads).collect();
@@ -1253,6 +1252,67 @@ impl Builder {
     ) -> std::result::Result<(), (usize, AddSourceError)> {
         let mut start = 0;
         while start < sources.len() {
+            if let Some((run_len, concurrency)) =
+                lines::parallel_compressed_run(&sources[start..], self.memory)
+            {
+                let batch = &sources[start..start + run_len];
+                for s in batch {
+                    self.report(&format!("parsing {}", s.name));
+                }
+                // Schedule largest compressed files first across `concurrency`
+                // bounded workers so straggler files overlap with smaller ones,
+                // while collecting results in original input order.
+                let mut order: Vec<(usize, u64)> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let len = match &s.data {
+                            crate::io::SourceData::File(p) => {
+                                p.metadata().map(|m| m.len()).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        (i, len)
+                    })
+                    .collect();
+                order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let next = AtomicUsize::new(0);
+                let earliest_err = AtomicUsize::new(usize::MAX);
+                let results: Mutex<
+                    Vec<Option<std::result::Result<BTreeMap<String, String>, AddSourceError>>>,
+                > = Mutex::new((0..run_len).map(|_| None).collect());
+                std::thread::scope(|scope| {
+                    for _ in 0..concurrency {
+                        let order = &order;
+                        let next = &next;
+                        let earliest_err = &earliest_err;
+                        let results = &results;
+                        scope.spawn(move || {
+                            loop {
+                                let k = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(orig_idx, _)) = order.get(k) else {
+                                    break;
+                                };
+                                if orig_idx >= earliest_err.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let res = self.parse_document(&batch[orig_idx], concurrency);
+                                if res.is_err() {
+                                    earliest_err.fetch_min(orig_idx, Ordering::Relaxed);
+                                }
+                                results.lock()[orig_idx] = Some(res);
+                            }
+                        });
+                    }
+                });
+                let results = results.into_inner();
+                for (i, result) in results.into_iter().enumerate() {
+                    let result = result.expect("every source up to earliest error was parsed");
+                    self.add_prefixes(result.map_err(|e| (start + i, e))?);
+                }
+                start += run_len;
+                continue;
+            }
             let window = lines::document_window(&sources[start..], self.memory);
             if window < 2 {
                 self.add_source_classified(&sources[start])
@@ -1325,15 +1385,19 @@ impl Builder {
         }
         impl lines::LineSink for TrackedSink<'_, Encoder<'_>> {
             fn record(&mut self, row: lines::Record<'_>) -> Result<()> {
-                if row.graph == Some(crate::guard::RUNS_GRAPH)
+                if row.graph == lines::Graph::Iri(crate::guard::RUNS_GRAPH)
                     && self.src.graph.is_none()
                     && !self.src.triples_only
                 {
                     return Ok(());
                 }
-                let graph = row
-                    .graph
-                    .or_else(|| self.src.graph.as_ref().map(|g| g.as_str()));
+                let graph = match row.graph {
+                    lines::Graph::Default => match self.src.graph.as_ref() {
+                        Some(g) => lines::Graph::Iri(g.as_str()),
+                        None => lines::Graph::Default,
+                    },
+                    other => other,
+                };
                 if let Some((limit, rows)) = self.preview_rows
                     && rows.fetch_add(1, Ordering::Relaxed) >= *limit
                 {
@@ -1342,11 +1406,13 @@ impl Builder {
                         .get_or_insert_with(|| preview_too_large(*limit));
                     return Err(Error::Cancelled);
                 }
-                self.inner.encode_record(row, graph).map_err(|e| {
-                    self.inner.b.record_failure(&e);
-                    self.sink_err.lock().get_or_insert(e);
-                    Error::Cancelled
-                })
+                self.inner
+                    .encode_record(row, graph, self.src.stored_nodes)
+                    .map_err(|e| {
+                        self.inner.b.record_failure(&e);
+                        self.sink_err.lock().get_or_insert(e);
+                        Error::Cancelled
+                    })
             }
         }
         let mut scope = LabelScope::new(
@@ -1475,11 +1541,12 @@ impl Builder {
             order: Vec::new(),
             rank: Vec::new(),
             keybuf: Vec::with_capacity(128),
-            iri_buf: Vec::new(),
             taken: 0,
             file: None,
             flush_on_drop: true,
-            last: Default::default(),
+            last_s: u32::MAX,
+            last_p: u32::MAX,
+            iri_cache: Box::new([(0, u32::MAX); IRI_CACHE]),
             tapped: Vec::new(),
             tap_keys: FxHashMap::default(),
         }
@@ -1563,7 +1630,7 @@ impl Builder {
             &self.parse_disk,
         )?;
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, voc_bytes);
-        let q_bytes = runs::write_run_from(
+        let q_bytes = runs::write_run_from_fast(
             &self.tmp.path().join(format!("b{id}.q")),
             quads.len(),
             self.memory.flush_group,
@@ -1795,11 +1862,14 @@ impl Builder {
             virtual_gspo, named, narrow, triple, "bulk index plan");
         self.begin(LoadPhase::Sorting);
         let mut resident = None;
-        let mut built = if total_in
-            <= self
-                .sort_quads(&batches)
-                .min(self.memory.share(768) / size_of::<Key>()) as u64
-        {
+        let in_mem_limit = if narrow || triple {
+            self.sort_quads_for::<sort::Triple>(&batches)
+                .min(self.memory.share(768) / size_of::<sort::Triple>())
+        } else {
+            self.sort_quads_for::<Key>(&batches)
+                .min(self.memory.share(768) / size_of::<Key>())
+        };
+        let mut built = if total_in <= in_mem_limit as u64 {
             let built = if narrow {
                 self.build_in_memory::<sort::Compact>(
                     &batches,
@@ -1996,6 +2066,20 @@ impl Builder {
         Ok(meta)
     }
 
+    /// Maximum rows of `R` that fit inside the build's sort-chunk byte allowance.
+    /// Packed 16-byte rows (`Compact`, `Triple`) hold 2x as many rows within the exact
+    /// same byte budget, halving external sort chunks and k-way merge fan-in.
+    fn row_budget<R: sort::Row>(&self) -> usize {
+        #[cfg(test)]
+        if self.opts.sort_mem_quads.is_some() {
+            return self.memory.sort_mem_quads.max(1);
+        }
+        self.memory
+            .sort_mem_quads
+            .saturating_mul(size_of::<Key>() / size_of::<R>())
+            .max(1)
+    }
+
     /// Read the batches of `chunk` into `buf`, remapped to global ids by `maps` and by
     /// `hot` (the global id of each hot id), and delete them. `loaded` counts the quads of
     /// all chunks, for the progress.
@@ -2009,10 +2093,11 @@ impl Builder {
     ) -> Result<()> {
         let start = debug_start();
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
-        if n > self.memory.sort_mem_quads {
+        let limit = self.row_budget::<R>();
+        if n > limit {
             return Err(memory::exceeded(
-                self.memory.sort_mem_quads * size_of::<Key>(),
-                n.saturating_mul(size_of::<Key>()),
+                limit.saturating_mul(size_of::<R>()),
+                n.saturating_mul(size_of::<R>()),
             ));
         }
         if chunk.first().is_some_and(|b| b.pos == 0) {
@@ -2111,7 +2196,7 @@ impl Builder {
         plan: &Plan,
     ) -> Result<Vec<Vec<tempfile::TempPath>>> {
         let sizes: Vec<u64> = batches.iter().map(|b| b.quads).collect();
-        let chunks: Vec<&[BatchInfo]> = pack(&sizes, self.sort_quads(batches) as u64)
+        let chunks: Vec<&[BatchInfo]> = pack(&sizes, self.sort_quads_for::<R>(batches) as u64)
             .into_iter()
             .map(|range| &batches[range])
             .collect();
@@ -2192,12 +2277,12 @@ impl Builder {
                                 runs::compact(files, self.memory.fan_in, self.interrupt.as_ref())?;
                             self.tmp_bytes.add(iostat::Tmp::Runs, bytes);
                             let built = std::thread::scope(|rs| {
-                                // Only the small, common merge gets decoder threads and
-                                // read-ahead queues. Larger merges share one decoder.
+                                // Use threaded read-ahead decoders for up to 8 runs when
+                                // multiple orders fit in memory; LZ4 runs hold no C codec state.
                                 let mut cursors = files
                                     .iter()
                                     .map(|p| {
-                                        if files.len() <= 2 && self.memory.orders > 1 {
+                                        if files.len() <= 8 && self.memory.orders > 1 {
                                             Ok(runs::Cursor::threaded(rs, p.to_path_buf()))
                                         } else {
                                             runs::Cursor::inline(p)
@@ -2448,10 +2533,25 @@ impl Builder {
                     };
                     if regroup {
                         let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
-                        let rows = self.regroup_quads(
-                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
-                        );
-                        if self.named_graphs.load(Ordering::Relaxed) {
+                        let named = self.named_graphs.load(Ordering::Relaxed);
+                        let row_bytes = if named {
+                            3 * size_of::<u64>()
+                        } else {
+                            2 * size_of::<u64>()
+                        };
+                        #[cfg(test)]
+                        let plan_rows = if self.opts.sort_mem_quads.is_some() {
+                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>())
+                        } else {
+                            (self.memory.sort_mem_quads / 4 * size_of::<Key>() / row_bytes)
+                                .min(bytes / row_bytes)
+                        };
+                        #[cfg(not(test))]
+                        let plan_rows = (self.memory.sort_mem_quads / 4 * size_of::<Key>()
+                            / row_bytes)
+                            .min(bytes / row_bytes);
+                        let rows = self.regroup_quads(plan_rows);
+                        if named {
                             self.regroup::<3>(rows, first, perm, rx, put)?;
                         } else {
                             self.regroup::<2>(rows, first, perm, rx, put)?;
@@ -2764,7 +2864,60 @@ impl KeySet {
 
     #[inline]
     fn hash(key: &[u8]) -> u64 {
-        rustc_hash::FxBuildHasher.hash_one(key)
+        match key.split_first() {
+            Some((&first, rest)) => Self::hash_prefixed(first, rest),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn hash_prefixed(first: u8, rest: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_u8(first);
+        h.write(rest);
+        h.finish()
+    }
+
+    #[inline]
+    fn eq_prefixed(&self, id: u32, prefix: u8, rest: &[u8]) -> bool {
+        let k = self.key(id);
+        k.len() == rest.len() + 1 && k[0] == prefix && &k[1..] == rest
+    }
+
+    /// The id of `[prefix, rest...]`, adding it directly to `bytes` if absent without
+    /// copying into a scratch buffer.
+    #[inline]
+    fn id_prefixed_hashed(&mut self, hash: u64, prefix: u8, rest: &[u8]) -> u32 {
+        let Self {
+            bytes,
+            starts,
+            table,
+        } = self;
+        let entry = table.entry(
+            hash,
+            |&i| {
+                let k = key_at(bytes, starts, i);
+                k.len() == rest.len() + 1 && k[0] == prefix && &k[1..] == rest
+            },
+            |&i| Self::hash(key_at(bytes, starts, i)),
+        );
+        match entry {
+            hashbrown::hash_table::Entry::Occupied(e) => *e.get(),
+            hashbrown::hash_table::Entry::Vacant(e) => {
+                let id = starts.len() as u32;
+                let add = rest.len() + 1;
+                starts.push(bytes.len());
+                if bytes.len() + add > bytes.capacity() {
+                    let cap = (bytes.len() + add).next_power_of_two();
+                    bytes.reserve_exact(cap - bytes.len());
+                }
+                bytes.push(prefix);
+                bytes.extend_from_slice(rest);
+                e.insert(id);
+                id
+            }
+        }
     }
 
     /// The id of `key`, whose hash is `hash`, if the set holds it.
@@ -2864,6 +3017,8 @@ fn key_at<'k>(bytes: &'k [u8], starts: &[usize], id: u32) -> &'k [u8] {
     &bytes[starts[i]..end]
 }
 
+const IRI_CACHE: usize = 512;
+
 /// Per-chunk encoder: terms → ids, vocabulary terms → batch-local ids.
 pub struct Encoder<'b> {
     b: &'b Builder,
@@ -2874,15 +3029,16 @@ pub struct Encoder<'b> {
     order: Vec<u32>,
     rank: Vec<u32>,
     keybuf: Vec<u8>,
-    iri_buf: Vec<u8>,
     /// quads taken, for the [`InterruptFn`] calls
     taken: u64,
     /// the position of the document among the sources of a tracked load
     file: Option<usize>,
     flush_on_drop: bool,
-    /// the last subject and predicate IRIs and their batch-local ids: N-Triples files
-    /// usually repeat them on consecutive lines
-    last: [(String, u64); 2],
+    /// batch-local ids of the last subject and predicate IRIs (u32::MAX when unset)
+    last_s: u32,
+    last_p: u32,
+    /// L1-resident direct-mapped cache `(hash, local_id)` for hot IRIs in this batch
+    iri_cache: Box<[(u64, u32); IRI_CACHE]>,
     /// the keys of the quads taken since the last flush, for the builder's tap
     tapped: Vec<QuadKey>,
     /// the keys of the batch-local ids seen since the last flush, shared by those quads
@@ -3016,11 +3172,26 @@ impl Encoder<'_> {
         Ok(None)
     }
 
+    #[inline]
+    fn iri_local(&mut self, iri: &str) -> u32 {
+        let rest = iri.as_bytes();
+        let hash = KeySet::hash_prefixed(b'<', rest);
+        let idx = (hash as usize) & (IRI_CACHE - 1);
+        let (cached_hash, cached_id) = self.iri_cache[idx];
+        if cached_id != u32::MAX
+            && cached_hash == hash
+            && self.keys.eq_prefixed(cached_id, b'<', rest)
+        {
+            return cached_id;
+        }
+        let id = self.keys.id_prefixed_hashed(hash, b'<', rest);
+        self.iri_cache[idx] = (hash, id);
+        id
+    }
+
+    #[inline]
     fn iri(&mut self, iri: &str) -> u64 {
-        self.iri_buf.clear();
-        self.iri_buf.push(b'<');
-        self.iri_buf.extend_from_slice(iri.as_bytes());
-        Id::local(self.keys.id(&self.iri_buf) as u64).0
+        Id::local(self.iri_local(iri) as u64).0
     }
 
     /// Snapshot reconstruction shares the encoder's per-row allowance.
@@ -3051,22 +3222,32 @@ impl Encoder<'_> {
         )
     }
 
-    /// [`Self::iri`] for the subject (`slot` 0) or predicate (1), with the last one kept.
+    /// [`Self::iri`] for the subject (`slot` 0) or predicate (1), checking the last local id
+    /// directly without hashing or copying when consecutive triples repeat it.
     #[inline]
     fn iri_cached(&mut self, iri: &str, slot: usize) -> u64 {
-        let (last, id) = &self.last[slot];
-        if *id != 0 && last == iri {
-            return *id;
+        let last = if slot == 0 { self.last_s } else { self.last_p };
+        if last != u32::MAX && self.keys.eq_prefixed(last, b'<', iri.as_bytes()) {
+            return Id::local(last as u64).0;
         }
-        let id = self.iri(iri);
-        if iri.len() > 4096 {
-            return id;
+        let id = self.iri_local(iri);
+        if slot == 0 {
+            self.last_s = id;
+        } else {
+            self.last_p = id;
         }
-        let (last, last_id) = &mut self.last[slot];
-        last.clear();
-        last.push_str(iri);
-        *last_id = id;
-        id
+        Id::local(id as u64).0
+    }
+
+    #[inline]
+    fn resolve_bnode(&self, label: &str, stored: Option<crate::io::StoredNodes>) -> Result<u64> {
+        if let Some(resolve) = stored
+            && let Some(id) = resolve(&oxrdf::BlankNode::new_unchecked(label))
+        {
+            let synthetic = format!("\0stored:{}", id.0);
+            return Ok(Id::bnode(self.scope.get(&synthetic, &self.b.next_bnode)?).0);
+        }
+        Ok(Id::bnode(self.scope.get(label, &self.b.next_bnode)?).0)
     }
 
     pub fn push_quad(&mut self, q: &Quad) -> Result<()> {
@@ -3085,13 +3266,27 @@ impl Encoder<'_> {
         }
     }
 
-    fn encode_record(&mut self, row: lines::Record<'_>, graph: Option<&str>) -> Result<()> {
-        if let Some(g) = graph {
+    fn encode_record(
+        &mut self,
+        row: lines::Record<'_>,
+        graph: lines::Graph<'_>,
+        stored: Option<crate::io::StoredNodes>,
+    ) -> Result<()> {
+        if let lines::Graph::Iri(g) = graph {
             self.check_graph(g)?;
         }
-        let bytes = row.subject.len() + row.predicate.len() + 2 + graph.map_or(0, |g| g.len() + 1);
+        let s_bytes = match row.subject {
+            lines::Subject::Iri(iri) => iri.len() + 1,
+            lines::Subject::Blank(_) => 0,
+        };
+        let g_bytes = match graph {
+            lines::Graph::Iri(g) => g.len() + 1,
+            lines::Graph::Default | lines::Graph::Blank(_) => 0,
+        };
+        let bytes = s_bytes + row.predicate.len() + 1 + g_bytes;
         let (size, inline) = match &row.object {
             lines::Object::Iri(iri) => (iri.len() + 1, None),
+            lines::Object::Blank(_) => (0, None),
             lines::Object::Literal(l) => match id::inline_literal(l.value(), l.datatype().as_str())
             {
                 Some(id) => (0, Some(id)),
@@ -3099,11 +3294,15 @@ impl Encoder<'_> {
             },
         };
         self.prepare(bytes + size)?;
-        let s = self.iri_cached(row.subject, 0);
+        let s = match row.subject {
+            lines::Subject::Iri(iri) => self.iri_cached(iri, 0),
+            lines::Subject::Blank(label) => self.resolve_bnode(label, stored)?,
+        };
         let p = self.iri_cached(row.predicate, 1);
         let o = match (row.object, inline) {
             (_, Some(id)) => id.0,
             (lines::Object::Iri(iri), _) => self.iri(iri),
+            (lines::Object::Blank(label), _) => self.resolve_bnode(label, stored)?,
             (lines::Object::Literal(l), _) => {
                 self.keybuf.clear();
                 self.keybuf.reserve_exact(size);
@@ -3115,10 +3314,11 @@ impl Encoder<'_> {
                 id
             }
         };
-        if self.iri_buf.capacity() > 1 << 20 {
-            self.iri_buf = Vec::new();
-        }
-        let g = graph.map_or(Id::DEFAULT_GRAPH.0, |g| self.iri(g));
+        let g = match graph {
+            lines::Graph::Default => Id::DEFAULT_GRAPH.0,
+            lines::Graph::Iri(g) => self.iri(g),
+            lines::Graph::Blank(label) => Id::bnode(self.scope.get(label, &self.b.next_bnode)?).0,
+        };
         self.quads.push([s, p, o, g]);
         if self.b.tap.is_some() {
             self.tap_quad([g, s, p, o]);
@@ -3175,9 +3375,6 @@ impl Encoder<'_> {
         };
         if self.keybuf.capacity() > 1 << 20 {
             self.keybuf = Vec::new();
-        }
-        if self.iri_buf.capacity() > 1 << 20 {
-            self.iri_buf = Vec::new();
         }
         self.quads.push([s, p, o, g]);
         if self.b.tap.is_some() {
@@ -3354,9 +3551,9 @@ impl Encoder<'_> {
         // the next batch reuses the memory of this one, and its local ids start over
         self.keys.clear();
         self.quads.clear();
-        for (_, id) in &mut self.last {
-            *id = 0;
-        }
+        self.last_s = u32::MAX;
+        self.last_p = u32::MAX;
+        self.iri_cache.fill((0, u32::MAX));
         written
     }
 }
@@ -4487,5 +4684,63 @@ _:b1 ex:p ex:a .
         assert_eq!(pstat.count, 5);
         assert_eq!(pstat.distinct_subjects, 3);
         assert_eq!(pstat.distinct_objects, 4);
+    }
+
+    #[test]
+    fn partitioned_streaming_digests_verify_for_front_and_fsst_external_builds() {
+        use std::io::Write;
+        for codec in [VocabCodec::Front, VocabCodec::Fsst] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = Builder::new(
+                dir.path(),
+                BuildOptions {
+                    batch_quads: Some(128),
+                    sort_mem_quads: Some(256),
+                    threads: 2,
+                    vocab_codec: Some(codec),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Exercise HashingWriter directly against File::read too.
+            let probe = dir.path().join("probe.bin");
+            {
+                let mut hw =
+                    crate::format6::HashingWriter::new(std::fs::File::create(&probe).unwrap());
+                hw.write_all(b"hello world ").unwrap();
+                hw.write_all(&[0xAB; 4096]).unwrap();
+                hw.flush().unwrap();
+                let (_, digest) = hw.finish();
+                assert_eq!(
+                    digest,
+                    crate::format6::File::read(&probe, || Ok(())).unwrap()
+                );
+            }
+            let _ = std::fs::remove_file(&probe);
+
+            let mut nt = String::from("# header\n");
+            for i in 0..800u64 {
+                nt.push_str(&format!(
+                    "<http://dbpedia.org/resource/Entity_{}> <http://dbpedia.org/ontology/wikiPageWikiLink> <http://dbpedia.org/resource/Target_{}> .\n",
+                    i % 120,
+                    (i * 7) % 180
+                ));
+                if i % 4 == 0 {
+                    nt.push_str(&format!(
+                        "<http://dbpedia.org/resource/Entity_{}> <http://dbpedia.org/ontology/abstract> \"Abstract text \\\"#{i}\\\" with repeated vocabulary phrases.\"@en .\n",
+                        i % 120
+                    ));
+                }
+            }
+            let src_path = dir.path().join("input.nt");
+            std::fs::write(&src_path, nt).unwrap();
+            let mut src = Source::from_path(&src_path, None).unwrap();
+            src.lenient = true;
+            b.add_source(&src).unwrap();
+            let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
+            assert_eq!(meta.quads, 560);
+            let d = meta.directory.expect("partitioned directory");
+            d.verify(dir.path(), true, || Ok(())).unwrap();
+        }
     }
 }

@@ -24,6 +24,7 @@ thread_local! {
 #[cfg(feature = "zstd")]
 #[derive(Default)]
 struct CachedCodecs {
+    #[cfg(test)]
     encoder: std::cell::RefCell<Option<BlockCodec>>,
     decoder: std::cell::RefCell<Option<BlockDecoder>>,
 }
@@ -140,6 +141,7 @@ impl Drop for BlockDecoder {
 ///
 /// Bounded spill and compaction paths use scoped [`BlockCodec`] instances directly so C
 /// compression contexts are freed before budget charges are reduced or released.
+#[cfg(test)]
 pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     #[cfg(feature = "zstd")]
     match CACHED_CODECS.try_with(|cache| {
@@ -154,6 +156,35 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     }
     #[cfg(not(feature = "zstd"))]
     BlockCodec::new()?.compress(raw)
+}
+
+/// Fast LZ4 block compression for ephemeral bulk-build scratch files
+/// (`b*.voc`, `b*.q`, `b*.h`, `run-*`, `*-spill-*`), avoiding zstd's 3–5× higher
+/// CPU cost and per-context memory overhead on short-lived temp files.
+pub(super) fn compress_fast(raw: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(raw)
+}
+
+/// Strict upper bound on the byte length produced by [`compress_fast`].
+pub(super) fn max_compressed_size_fast(raw_len: usize) -> usize {
+    lz4_flex::block::get_maximum_output_size(raw_len)
+}
+
+/// Decompress a block compressed with [`compress_fast`] into `out`.
+pub(super) fn decompress_fast(
+    comp: &[u8],
+    len: usize,
+    out: &mut Vec<u8>,
+    what: &str,
+) -> Result<()> {
+    let bad = |e: &dyn std::fmt::Display| Error::Corrupt(format!("{what} block: {e}"));
+    out.clear();
+    out.resize(len, 0);
+    let n = lz4_flex::block::decompress_into(comp, out).map_err(|e| bad(&e))?;
+    if n != len {
+        return Err(bad(&format!("{n} bytes instead of {len}")));
+    }
+    Ok(())
 }
 
 /// Strict upper bound on the byte length produced by [`compress`] for an input of at most

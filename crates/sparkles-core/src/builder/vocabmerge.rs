@@ -17,7 +17,7 @@
 
 mod multipass;
 
-use super::codec::{self, BlockCodec};
+use super::codec;
 use super::iostat::{Tmp, TmpBytes};
 use super::memory::{self, BuildPlan, MIB};
 use super::positional::Positioned;
@@ -124,7 +124,6 @@ pub(super) fn write_partial<'a>(
     }
     let mut max_key = 0;
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    let mut codec = BlockCodec::new()?;
     let mut samples = Vec::new();
     let mut raw = Vec::new();
     let mut prev: &[u8] = &[];
@@ -135,7 +134,7 @@ pub(super) fn write_partial<'a>(
         let rank = rank as u64;
         let sample = rank.is_multiple_of(SAMPLE_EVERY);
         if in_block > 0 && (sample || in_block == BLOCK_KEYS || raw.len() >= BLOCK_BYTES) {
-            offset += write_block(&mut w, &mut codec, &raw, disk)?;
+            offset += write_block(&mut w, &raw, disk)?;
             raw.clear();
             in_block = 0;
         }
@@ -171,19 +170,14 @@ pub(super) fn write_partial<'a>(
         in_block += 1;
     }
     if in_block > 0 {
-        offset += write_block(&mut w, &mut codec, &raw, disk)?;
+        offset += write_block(&mut w, &raw, disk)?;
     }
     w.flush()?;
     Ok((samples, offset, max_key))
 }
 
-fn write_block(
-    w: &mut impl Write,
-    codec: &mut BlockCodec,
-    raw: &[u8],
-    disk: &super::ParseDisk,
-) -> Result<u64> {
-    let c = codec.compress(raw)?;
+fn write_block(w: &mut impl Write, raw: &[u8], disk: &super::ParseDisk) -> Result<u64> {
+    let c = codec::compress_fast(raw);
     disk.admit(8 + c.len() as u64)?;
     let length =
         |n| u32::try_from(n).map_err(|_| Error::invalid("partial vocabulary block too large"));
@@ -616,12 +610,12 @@ pub(super) fn merge(
             key.clear();
             match out.keys {
                 RangeKeys::Memory(bytes, reserved) => {
-                    let mut r = &bytes[..];
+                    let mut pos = 0usize;
                     for i in 0..out.terms {
                         if i.is_multiple_of(BLOCK_KEYS) {
                             interrupted()?;
                         }
-                        read_front_coded(&mut r, &mut key)?;
+                        read_front_coded_slice(&bytes, &mut pos, &mut key)?;
                         w.push(&key)?;
                     }
                     drop(bytes);
@@ -712,7 +706,7 @@ fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<
             check_block_lengths(raw, c, parts[part].max_key)?;
             comp.resize(c, 0);
             f.read_exact_at(&mut comp, offset + 8)?;
-            codec::decompress(&comp, raw, &mut block, "partial vocabulary")?;
+            codec::decompress_fast(&comp, raw, &mut block, "partial vocabulary")?;
             let bad = || Error::Corrupt("partial vocabulary".into());
             let (mut pos, mut key) = (0, Vec::new());
             while pos < block.len() {
@@ -789,7 +783,7 @@ struct Cursor {
 }
 
 fn check_block_lengths(raw: usize, comp: usize, max_key: usize) -> Result<()> {
-    if raw > BLOCK_BYTES + max_key + 20 || comp > codec::max_compressed_size(raw) {
+    if raw > BLOCK_BYTES + max_key + 20 || comp > codec::max_compressed_size_fast(raw) {
         return Err(Error::Corrupt("partial vocabulary block length".into()));
     }
     Ok(())
@@ -810,7 +804,7 @@ impl Cursor {
             check_block_lengths(raw, comp, self.max_key)?;
             self.comp.resize(comp, 0);
             self.r.read_exact(&mut self.comp)?;
-            codec::decompress(&self.comp, raw, &mut self.block, "partial vocabulary")?;
+            codec::decompress_fast(&self.comp, raw, &mut self.block, "partial vocabulary")?;
             self.pos = 0;
             self.key.clear();
         }
@@ -1187,6 +1181,23 @@ fn front_code(prev: &[u8], key: &[u8], first: bool, buf: &mut Vec<u8>) {
     write_varint(buf, shared as u64);
     write_varint(buf, (key.len() - shared) as u64);
     buf.extend_from_slice(&key[shared..]);
+}
+
+/// Read the next front-coded key directly from an in-memory slice without per-byte `Read`.
+#[inline]
+fn read_front_coded_slice(bytes: &[u8], pos: &mut usize, key: &mut Vec<u8>) -> Result<()> {
+    let bad = || Error::Corrupt("vocabulary range".into());
+    let shared = read_varint_checked(bytes, pos).ok_or_else(bad)? as usize;
+    let len = read_varint_checked(bytes, pos).ok_or_else(bad)? as usize;
+    let end = pos.checked_add(len).ok_or_else(bad)?;
+    let rest = bytes.get(*pos..end).ok_or_else(bad)?;
+    if shared > key.len() {
+        return Err(bad());
+    }
+    key.truncate(shared);
+    key.extend_from_slice(rest);
+    *pos = end;
+    Ok(())
 }
 
 /// Read the next front-coded key into `key`, which holds the previous one.

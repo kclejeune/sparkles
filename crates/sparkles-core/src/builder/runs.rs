@@ -13,9 +13,6 @@ use super::codec;
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::index::{Key, decode_varints_strided, encode_deltas};
 use rayon::prelude::*;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::collections::binary_heap::PeekMut;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::Range;
@@ -32,6 +29,7 @@ const READ_AHEAD: usize = 2;
 const HEADER: usize = 20;
 
 const MAGIC: &[u8; 8] = b"SPKRUN\0\x01";
+const MAGIC_LZ4: &[u8; 8] = b"SPKLZ4\0\x01";
 const PREAMBLE: u64 = 16;
 const UNFINISHED: u64 = u64::MAX;
 
@@ -51,8 +49,9 @@ fn charged_size(current: u64, bytes: usize, budget: Option<(u64, u64)>) -> Resul
     Ok(next)
 }
 
-fn start_run(
+fn start_run_magic(
     w: &mut BufWriter<File>,
+    magic: &[u8; 8],
     rows: Option<usize>,
     budget: Option<(u64, u64)>,
 ) -> Result<u64> {
@@ -62,9 +61,17 @@ fn start_run(
         Some(n) => n as u64,
     };
     charged_size(0, PREAMBLE as usize, budget)?;
-    w.write_all(MAGIC)?;
+    w.write_all(magic)?;
     w.write_all(&rows.to_le_bytes())?;
     Ok(PREAMBLE)
+}
+
+fn start_run(
+    w: &mut BufWriter<File>,
+    rows: Option<usize>,
+    budget: Option<(u64, u64)>,
+) -> Result<u64> {
+    start_run_magic(w, MAGIC, rows, budget)
 }
 
 /// Write keys as a sorted run file, enforcing an optional `(already_used, limit)` spill
@@ -107,18 +114,28 @@ pub(super) fn write_run_bounded(
 /// Write keys as a sorted run file. Returns its size.
 ///
 /// Up to `group` blocks are encoded in parallel and held until they are written.
+#[cfg(test)]
 pub(super) fn write_run(path: &Path, keys: &[Key], group: usize) -> Result<u64> {
-    write_blocks(path, keys.len(), group, &Default::default(), |r| {
+    write_blocks(path, MAGIC, keys.len(), group, &Default::default(), |r| {
         encode_block(&keys[r])
     })
 }
 
+/// Write keys as a fast LZ4-compressed ephemeral sorted run file (`SPKLZ4\0\x01`).
+pub(super) fn write_run_fast(path: &Path, keys: &[Key], group: usize) -> Result<u64> {
+    write_blocks(
+        path,
+        MAGIC_LZ4,
+        keys.len(),
+        group,
+        &Default::default(),
+        |r| encode_block_fast(&keys[r]),
+    )
+}
+
 /// Write a run file of `len` keys whose blocks `fill` produces: it puts the keys of a
-/// range of rows into the buffer it is given. A batch's quads are written this way,
-/// remapped block by block from their compact form in memory (see `QuadBuf` in the
-/// builder).
-///
-/// The build plan divides the available scratch across simultaneous flushes.
+/// range of rows into the buffer it is given.
+#[cfg(test)]
 pub(super) fn write_run_from(
     path: &Path,
     len: usize,
@@ -126,7 +143,7 @@ pub(super) fn write_run_from(
     disk: &super::ParseDisk,
     fill: impl Fn(Range<usize>, &mut Vec<Key>) + Sync,
 ) -> Result<u64> {
-    write_blocks(path, len, group, disk, |r| {
+    write_blocks(path, MAGIC, len, group, disk, |r| {
         let expected = r.len();
         let mut keys = Vec::with_capacity(expected);
         fill(r, &mut keys);
@@ -137,9 +154,30 @@ pub(super) fn write_run_from(
     })
 }
 
+/// Write an ephemeral LZ4-compressed run file (`SPKLZ4\0\x01`) of `len` keys produced
+/// block by block by `fill`.
+pub(super) fn write_run_from_fast(
+    path: &Path,
+    len: usize,
+    group: usize,
+    disk: &super::ParseDisk,
+    fill: impl Fn(Range<usize>, &mut Vec<Key>) + Sync,
+) -> Result<u64> {
+    write_blocks(path, MAGIC_LZ4, len, group, disk, |r| {
+        let expected = r.len();
+        let mut keys = Vec::with_capacity(expected);
+        fill(r, &mut keys);
+        if keys.len() != expected {
+            return Err(Error::invalid("wrong number of rows in batch block"));
+        }
+        encode_block_fast(&keys)
+    })
+}
+
 /// Encode the blocks of `len` rows, `group` of them in parallel, and write them in order.
 fn write_blocks(
     path: &Path,
+    magic: &[u8; 8],
     len: usize,
     group: usize,
     disk: &super::ParseDisk,
@@ -147,7 +185,7 @@ fn write_blocks(
 ) -> Result<u64> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
     disk.admit(PREAMBLE)?;
-    let mut n = start_run(&mut w, Some(len), None)?;
+    let mut n = start_run_magic(&mut w, magic, Some(len), None)?;
     let step = RUN_BLOCK.saturating_mul(group.max(1));
     for start in (0..len).step_by(step) {
         let end = start.saturating_add(step).min(len);
@@ -173,7 +211,7 @@ fn write_blocks(
 /// working sets are freed as soon as the writer is finished or dropped.
 pub(super) struct RunWriter {
     w: BufWriter<File>,
-    codec: codec::BlockCodec,
+    codec: Option<codec::BlockCodec>,
     block: Vec<Key>,
     block_rows: usize,
     raw: Vec<u8>,
@@ -205,7 +243,28 @@ impl RunWriter {
         let bytes = start_run(&mut w, None, disk_budget)?;
         Ok(Self {
             w,
-            codec: codec::BlockCodec::new()?,
+            codec: Some(codec::BlockCodec::new()?),
+            block: Vec::new(),
+            block_rows: block_rows.clamp(1, RUN_BLOCK),
+            raw: Vec::new(),
+            cols: Default::default(),
+            bytes,
+            keys: Some(0),
+            disk_budget,
+        })
+    }
+
+    fn from_file_fast(
+        file: File,
+        io_buf_bytes: usize,
+        block_rows: usize,
+        disk_budget: Option<(u64, u64)>,
+    ) -> Result<Self> {
+        let mut w = BufWriter::with_capacity(io_buf_bytes.max(4096), file);
+        let bytes = start_run_magic(&mut w, MAGIC_LZ4, None, disk_budget)?;
+        Ok(Self {
+            w,
+            codec: None,
             block: Vec::new(),
             block_rows: block_rows.clamp(1, RUN_BLOCK),
             raw: Vec::new(),
@@ -246,15 +305,25 @@ impl RunWriter {
         if self.block.is_empty() {
             return Ok(());
         }
-        self.bytes = write_encoded_block(
-            &mut self.w,
-            &self.block,
-            self.bytes,
-            self.disk_budget,
-            &mut self.codec,
-            &mut self.raw,
-            &mut self.cols,
-        )?;
+        self.bytes = match self.codec.as_mut() {
+            Some(codec) => write_encoded_block(
+                &mut self.w,
+                &self.block,
+                self.bytes,
+                self.disk_budget,
+                codec,
+                &mut self.raw,
+                &mut self.cols,
+            )?,
+            None => write_encoded_block_fast(
+                &mut self.w,
+                &self.block,
+                self.bytes,
+                self.disk_budget,
+                &mut self.raw,
+                &mut self.cols,
+            )?,
+        };
         self.block.clear();
         Ok(())
     }
@@ -339,12 +408,43 @@ pub(super) fn run_writer_working_set_bytes(block_rows: usize, io_buf_bytes: usiz
         .saturating_add(encode_block_scratch_bytes(r))
 }
 
+fn write_encoded_block_fast(
+    w: &mut BufWriter<File>,
+    rows: &[Key],
+    already_written: u64,
+    disk_budget: Option<(u64, u64)>,
+    raw: &mut Vec<u8>,
+    cols: &mut [Vec<u8>; 4],
+) -> Result<u64> {
+    let head = encode_columns(rows, raw, cols, |bytes| Ok(codec::compress_fast(bytes)))?;
+    let block_bytes = HEADER + cols.iter().map(Vec::len).sum::<usize>();
+    let next = charged_size(already_written, block_bytes, disk_budget)?;
+    w.write_all(&head)?;
+    for col in cols.iter() {
+        w.write_all(col)?;
+    }
+    Ok(next)
+}
+
 /// One block of a run file. Its buffer is allocated at its final size, because a group of
 /// encoded blocks waits in memory until it is written.
+#[cfg(test)]
 fn encode_block(rows: &[Key]) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut cols: [Vec<u8>; 4] = Default::default();
     let head = encode_columns(rows, &mut raw, &mut cols, codec::compress)?;
+    let mut out = Vec::with_capacity(HEADER + cols.iter().map(Vec::len).sum::<usize>());
+    out.extend_from_slice(&head);
+    for c in &cols {
+        out.extend_from_slice(c);
+    }
+    Ok(out)
+}
+
+fn encode_block_fast(rows: &[Key]) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut cols: [Vec<u8>; 4] = Default::default();
+    let head = encode_columns(rows, &mut raw, &mut cols, |b| Ok(codec::compress_fast(b)))?;
     let mut out = Vec::with_capacity(HEADER + cols.iter().map(Vec::len).sum::<usize>());
     out.extend_from_slice(&head);
     for c in &cols {
@@ -415,6 +515,7 @@ fn decode_column(bytes: &[u8], c: usize, keys: &mut [Key], raw: &mut Vec<u8>) ->
 /// Reads a run file block by block.
 pub(super) struct RunReader {
     r: BufReader<File>,
+    fast_lz4: bool,
     buf: Vec<u8>,
     /// a decompressed column
     raw: Vec<u8>,
@@ -441,9 +542,13 @@ impl RunReader {
         let mut r = BufReader::with_capacity(io_buf_bytes.max(4096), File::open(path)?);
         let mut word = [0; 8];
         r.read_exact(&mut word)?;
-        if &word != MAGIC {
+        let fast_lz4 = if &word == MAGIC {
+            false
+        } else if &word == MAGIC_LZ4 {
+            true
+        } else {
             return Err(Error::Corrupt("unknown run file version".into()));
-        }
+        };
         r.read_exact(&mut word)?;
         let declared = u64::from_le_bytes(word);
         if declared == UNFINISHED {
@@ -451,6 +556,7 @@ impl RunReader {
         }
         Ok(RunReader {
             r,
+            fast_lz4,
             declared,
             buf: Vec::new(),
             raw: Vec::new(),
@@ -507,13 +613,17 @@ impl RunReader {
             )
             .into());
         }
-        let max_col_bytes =
-            4usize.saturating_add(codec::max_compressed_size(rows.saturating_mul(10)));
+        let max_col_bytes = 4usize.saturating_add(if self.fast_lz4 {
+            codec::max_compressed_size_fast(rows.saturating_mul(10))
+        } else {
+            codec::max_compressed_size(rows.saturating_mul(10))
+        });
         keys.clear();
         if keys.capacity() < rows {
             keys.reserve_exact(rows);
         }
         keys.resize(rows, [0u64; 4]);
+        let fast_lz4 = self.fast_lz4;
         for c in 0..4 {
             let col_len = u32_at(4 + 4 * c);
             if col_len < 4 || col_len > max_col_bytes {
@@ -529,7 +639,11 @@ impl RunReader {
             }
             self.buf.resize(col_len, 0);
             self.r.read_exact(&mut self.buf)?;
-            decode_column_with(&self.buf, c, keys, &mut self.raw, &mut decompress)?;
+            if fast_lz4 {
+                decode_column_with(&self.buf, c, keys, &mut self.raw, codec::decompress_fast)?;
+            } else {
+                decode_column_with(&self.buf, c, keys, &mut self.raw, &mut decompress)?;
+            }
         }
         self.decoded = next_decoded;
         Ok(true)
@@ -705,10 +819,12 @@ impl Cursor {
 }
 
 /// Merge sorted runs, calling `out` for every key in order (repeats included).
+/// Uses a fast 2-way merge for 2 runs and a loser tournament tree for >= 3 runs
+/// (one comparison per level instead of two, and no key copies during sift).
 pub(super) fn merge(cursors: &mut [Cursor], mut out: impl FnMut(Key) -> Result<()>) -> Result<()> {
     let mut decoder = cursors
         .iter()
-        .any(|c| matches!(c.src, Source::Inline(_)))
+        .any(|c| matches!(&c.src, Source::Inline(r) if !r.fast_lz4))
         .then(codec::BlockDecoder::new)
         .transpose()?;
     if let [c] = cursors {
@@ -717,21 +833,76 @@ pub(super) fn merge(cursors: &mut [Cursor], mut out: impl FnMut(Key) -> Result<(
         }
         return Ok(());
     }
-    let mut heap = BinaryHeap::with_capacity(cursors.len());
-    for (i, c) in cursors.iter_mut().enumerate() {
-        if let Some(k) = c.next_inner(decoder.as_mut())? {
-            heap.push(Reverse((k, i)));
+    if let [a, b] = cursors {
+        let mut ka = a.next_inner(decoder.as_mut())?;
+        let mut kb = b.next_inner(decoder.as_mut())?;
+        while let (Some(va), Some(vb)) = (ka, kb) {
+            if va <= vb {
+                out(va)?;
+                ka = a.next_inner(decoder.as_mut())?;
+            } else {
+                out(vb)?;
+                kb = b.next_inner(decoder.as_mut())?;
+            }
+        }
+        while let Some(va) = ka {
+            out(va)?;
+            ka = a.next_inner(decoder.as_mut())?;
+        }
+        while let Some(vb) = kb {
+            out(vb)?;
+            kb = b.next_inner(decoder.as_mut())?;
+        }
+        return Ok(());
+    }
+    let k = cursors.len();
+    let leaves = k.next_power_of_two();
+    let empty = k;
+    let mut heads: Vec<Option<Key>> = Vec::with_capacity(k);
+    for c in cursors.iter_mut() {
+        heads.push(c.next_inner(decoder.as_mut())?);
+    }
+    let mut losers = vec![empty; leaves];
+    let play = |a: usize, b: usize, heads: &[Option<Key>]| {
+        if b == empty {
+            (a, b)
+        } else if a == empty {
+            (b, a)
+        } else if (heads[a].unwrap(), a) <= (heads[b].unwrap(), b) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    };
+    let mut winner = empty;
+    for i in 0..leaves {
+        winner = if i < k && heads[i].is_some() {
+            i
+        } else {
+            empty
+        };
+        let mut node = leaves + i;
+        while node > 1 {
+            let parent = node / 2;
+            if node.is_multiple_of(2) {
+                losers[parent] = winner;
+                break;
+            }
+            (winner, losers[parent]) = play(winner, losers[parent], &heads);
+            node = parent;
         }
     }
-    while let Some(mut top) = heap.peek_mut() {
-        let Reverse((k, i)) = *top;
-        out(k)?;
-        match cursors[i].next_inner(decoder.as_mut())? {
-            // replacing the top sifts it down once, where a pop and a push sift twice
-            Some(n) => *top = Reverse((n, i)),
-            None => {
-                PeekMut::pop(top);
-            }
+    while winner != empty {
+        let i = winner;
+        out(heads[i].unwrap())?;
+        heads[i] = cursors[i].next_inner(decoder.as_mut())?;
+        if heads[i].is_none() {
+            winner = empty;
+        }
+        let mut parent = (leaves + i) / 2;
+        while parent != 0 {
+            (winner, losers[parent]) = play(winner, losers[parent], &heads);
+            parent /= 2;
         }
     }
     Ok(())
@@ -762,7 +933,7 @@ pub(super) fn compact(
             }
             let (file, path) =
                 tempfile::NamedTempFile::new_in(group[0].parent().unwrap())?.into_parts();
-            let mut writer = RunWriter::from_file(file, 64 << 10, RUN_BLOCK, None)?;
+            let mut writer = RunWriter::from_file_fast(file, 64 << 10, RUN_BLOCK, None)?;
             let mut cursors = group
                 .iter()
                 .map(|p| Cursor::inline(p))
@@ -873,8 +1044,8 @@ impl<'a, const N: usize> Regroup<'a, N> {
             .ok_or_else(|| Error::invalid("spill count overflow"))?;
         let p = TempPath::try_from_path(p)?;
         let bytes = self.pool.install(|| {
-            self.buf.par_sort_unstable();
-            write_run_from(
+            super::sort::par_radix_sort(&mut self.buf);
+            write_run_from_fast(
                 &p,
                 self.buf.len(),
                 self.fan_in.min(4),
@@ -897,7 +1068,10 @@ impl<'a, const N: usize> Regroup<'a, N> {
     pub(super) fn finish(&mut self, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
         if self.spills.is_empty() {
             if self.buf.len() >= PAR_SORT_MIN {
-                self.pool.install(|| self.buf.par_sort_unstable());
+                self.pool
+                    .install(|| super::sort::par_radix_sort(&mut self.buf));
+            } else if self.buf.len() > 256 {
+                super::sort::par_radix_sort(&mut self.buf);
             } else {
                 self.buf.sort_unstable();
             }
@@ -1591,5 +1765,50 @@ mod tests {
             println!("{case} pass {rep}: {ns:.3} ns/key");
         }
         println!("{case} checksum {sum}");
+    }
+
+    #[test]
+    fn lz4_run_roundtrip_and_loser_tree_merge_k_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        for k in [1usize, 2, 3, 5, 8, 17] {
+            let mut expected = Vec::new();
+            let mut cursors = Vec::new();
+            for r in 0..k {
+                let mut rows: Vec<Key> = if r == k / 2 && k >= 3 {
+                    // Include an empty run to exercise sentinel handling in the tree.
+                    Vec::new()
+                } else {
+                    (0..200u64)
+                        .map(|i| {
+                            let s = (i * (r as u64 + 1)) % 150;
+                            let p = r as u64 % 5;
+                            let o = i + (r as u64 % 3);
+                            [s, p, o, 0]
+                        })
+                        .collect()
+                };
+                rows.sort_unstable();
+                rows.dedup();
+                expected.extend(rows.iter().copied());
+                let path = dir.path().join(format!("lz4-k{k}-r{r}.run"));
+                if r % 2 == 0 {
+                    write_run_fast(&path, &rows, 2).unwrap();
+                } else {
+                    write_run_from_fast(&path, rows.len(), 2, &Default::default(), |range, out| {
+                        out.extend_from_slice(&rows[range]);
+                    })
+                    .unwrap();
+                }
+                cursors.push(Cursor::inline(&path).unwrap());
+            }
+            expected.sort_unstable();
+            let mut got = Vec::new();
+            merge(&mut cursors, |row| {
+                got.push(row);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, expected, "mismatch for k={k}");
+        }
     }
 }

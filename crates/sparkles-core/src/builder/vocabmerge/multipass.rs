@@ -77,7 +77,6 @@ fn compact(
     let mut writer = BufWriter::with_capacity(MIB, file);
     disk.admit(RUN.len() as u64)?;
     writer.write_all(RUN)?;
-    let mut codec = BlockCodec::new()?;
     let mut prev = Vec::new();
     let mut raw = Vec::new();
     let mut keys = 0u64;
@@ -86,7 +85,7 @@ fn compact(
         // Leave room for the additional source varint within the decoder's
         // existing raw block bound, including for a single over-sized key.
         if raw.len() >= BLOCK_BYTES - 10 || (!raw.is_empty() && keys.is_multiple_of(BLOCK_KEYS)) {
-            write_block(&mut writer, &mut codec, &raw, disk)?;
+            write_block(&mut writer, &raw, disk)?;
             raw.clear();
         }
         let shared = if raw.is_empty() {
@@ -106,7 +105,7 @@ fn compact(
         Ok(())
     })?;
     if !raw.is_empty() {
-        write_block(&mut writer, &mut codec, &raw, disk)?;
+        write_block(&mut writer, &raw, disk)?;
     }
     writer.flush()?;
     stats.add(Tmp::VocabRanges, writer.get_ref().metadata()?.len());

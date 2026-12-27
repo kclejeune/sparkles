@@ -2832,6 +2832,24 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
     wrap: impl FnOnce(Box<dyn Read + Send + 'a>) -> Box<dyn Read + Send + 'a>,
     make_sink: F,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
+    parse_line_stream_with_prefix_ref(src, parallelism, wrap, None, make_sink)
+}
+
+/// Like [`parse_line_stream_ref`], allowing the caller to consume a proven prefix of
+/// each decoded chunk directly before handing any remaining suffix to the RDF parser.
+#[doc(hidden)]
+pub fn parse_line_stream_with_prefix_ref<
+    'a,
+    E: FromIoError,
+    S: QuadSink<E>,
+    F: Fn() -> S + Sync,
+>(
+    src: &'a SourceRef<'a>,
+    parallelism: usize,
+    wrap: impl FnOnce(Box<dyn Read + Send + 'a>) -> Box<dyn Read + Send + 'a>,
+    prefix: Option<LinePrefix<S, E>>,
+    make_sink: F,
+) -> std::result::Result<BTreeMap<String, String>, E> {
     let parser = source_parser(src)?;
     let reader = wrap(open_stream_reader::<E>(src, src.codec::<E>()?)?);
     if src.parse_mode == ParseMode::Buffered {
@@ -2858,7 +2876,7 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
         STREAM_CHUNK_BYTES,
         stream_in_flight_limit(parallelism.max(1), STREAM_CHUNK_BYTES),
         None,
-        None,
+        prefix,
         make_sink,
     )?;
     Ok(BTreeMap::new())

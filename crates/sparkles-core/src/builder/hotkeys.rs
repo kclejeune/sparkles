@@ -176,7 +176,7 @@ pub(super) fn write_list(
         write_varint(&mut raw, (id - prev) as u64);
         prev = id;
     }
-    let comp = codec::compress(&raw)?;
+    let comp = codec::compress_fast(&raw);
     disk.admit(4 + comp.len() as u64)?;
     let mut f = BufWriter::new(File::create(path)?);
     f.write_all(&(raw.len() as u32).to_le_bytes())?;
@@ -195,7 +195,7 @@ pub(super) fn read_list(path: &Path, n: u64) -> Result<Vec<u32>> {
         return Err(bad());
     }
     let mut raw = Vec::new();
-    codec::decompress(comp, len, &mut raw, "hot key list")?;
+    codec::decompress_fast(comp, len, &mut raw, "hot key list")?;
     let mut ids = Vec::with_capacity(n as usize);
     let (mut pos, mut id) = (0, 0u64);
     while pos < raw.len() {

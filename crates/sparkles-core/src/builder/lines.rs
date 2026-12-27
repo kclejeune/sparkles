@@ -66,81 +66,550 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
     count.max(1)
 }
 
+/// Detect a contiguous run of at least two compressed regular line-based files
+/// (e.g. multi-file `.nt.zst` / `.nt.gz` loads like 38-file DBpedia).
+///
+/// Each compressed file is decompressed on a single stream reader, so running
+/// multiple files concurrently multiplies decompression throughput without
+/// exceeding the shared `plan.share(128)` decoded-line allowance.
+/// Returns `(run_len, max_concurrent_files)`.
+pub(super) fn parallel_compressed_run(
+    sources: &[Source],
+    plan: BuildPlan,
+) -> Option<(usize, usize)> {
+    let max_slots = plan.workers.min(plan.share(128) / line_slot(plan));
+    if max_slots < 2 || sources.len() < 2 {
+        return None;
+    }
+    let mut count = 0;
+    for src in sources {
+        if src.parse_mode != crate::io::ParseMode::Auto || !line_based(src) {
+            break;
+        }
+        let SourceData::File(path) = &src.data else {
+            break;
+        };
+        let Ok(meta) = path.metadata() else { break };
+        if !meta.is_file() {
+            break;
+        }
+        let Ok(codec) = src.codec() else { break };
+        if codec == Codec::None {
+            break;
+        }
+        count += 1;
+    }
+    if count >= 2 {
+        Some((count, max_slots.min(count)))
+    } else {
+        None
+    }
+}
+
 pub(super) trait LineSink: QuadSink {
     fn record(&mut self, record: Record<'_>) -> Result<()>;
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Record<'a> {
-    pub subject: &'a str,
-    pub predicate: &'a str,
-    pub object: Object<'a>,
-    pub graph: Option<&'a str>,
+pub(super) enum Subject<'a> {
+    Iri(&'a str),
+    Blank(&'a str),
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Object<'a> {
     Iri(&'a str),
+    Blank(&'a str),
     Literal(oxrdf::LiteralRef<'a>),
 }
 
-// Borrow only unescaped records with ordinary spaces. Restrict datatypes
-// to simple XSD values so a CDT or nested term always uses the RDF parser.
-fn record(line: &[u8], nq: bool, lenient: bool) -> Option<Record<'_>> {
-    use oxrdf::{LiteralRef, vocab::xsd};
-    fn take<'a>(rest: &mut &'a str, lenient: bool) -> Option<&'a str> {
-        let text = rest.strip_prefix('<')?;
-        let end = memchr::memchr3(b'>', b'\\', b'<', text.as_bytes())?;
-        let (iri, tail) = text.split_at(end);
-        *rest = tail.strip_prefix("> ")?;
-        if !lenient {
-            oxrdf::NamedNodeRef::new(iri).ok()?;
-        }
-        Some(iri)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Graph<'a> {
+    Default,
+    Iri(&'a str),
+    Blank(&'a str),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Record<'a> {
+    pub subject: Subject<'a>,
+    pub predicate: &'a str,
+    pub object: Object<'a>,
+    pub graph: Graph<'a>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LineResult<'a> {
+    Skip,
+    Record(Record<'a>),
+    Fallback,
+}
+
+#[derive(Default)]
+struct LineScratch {
+    s: String,
+    p: String,
+    o: String,
+    dt: String,
+    lang: String,
+    g: String,
+}
+
+#[inline]
+fn skip_ws(rest: &mut &str) {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
     }
-    let mut rest = std::str::from_utf8(line).ok()?;
-    let subject = take(&mut rest, lenient)?;
-    let predicate = take(&mut rest, lenient)?;
-    let object = if let Some(text) = rest.strip_prefix('"') {
-        let end = memchr::memchr2(b'"', b'\\', text.as_bytes())?;
-        let (value, tail) = text.split_at(end);
-        let tail = tail.strip_prefix('"')?;
-        let literal = if let Some(after) = tail.strip_prefix(' ') {
-            rest = after;
-            LiteralRef::new_simple_literal(value)
-        } else if let Some(tag) = tail.strip_prefix('@') {
-            let (language, after) = tag.split_once(' ')?;
-            if language.len() != 2 || !language.bytes().all(|b| b.is_ascii_lowercase()) {
-                return None;
+    *rest = &rest[i..];
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_hex(bytes: &[u8]) -> Option<char> {
+    let mut code = 0u32;
+    for &b in bytes {
+        code = (code << 4) | hex_val(b)?;
+    }
+    char::from_u32(code)
+}
+
+const LENIENT_IRI_OK: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0x21usize;
+    while i < 256 {
+        t[i] = !matches!(
+            i as u8,
+            b'"' | b'<' | b'>' | b'{' | b'}' | b'|' | b'^' | b'`' | b'\\'
+        );
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn valid_lenient_iri_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| LENIENT_IRI_OK[b as usize])
+}
+
+#[inline]
+fn fast_valid_strict_http_iri(iri: &str) -> bool {
+    let rest = if let Some(r) = iri.strip_prefix("http://") {
+        r
+    } else if let Some(r) = iri.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b'/' {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let mut seen_hash = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            if seen_hash {
+                return false;
             }
-            rest = after;
-            LiteralRef::new_language_tagged_literal_unchecked(value, language)
+            seen_hash = true;
+        } else if !(b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            ))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn valid_iri(iri: &str, lenient: bool) -> bool {
+    if lenient {
+        valid_lenient_iri_bytes(iri.as_bytes())
+    } else {
+        fast_valid_strict_http_iri(iri) || oxrdf::NamedNodeRef::new(iri).is_ok()
+    }
+}
+
+fn take_iri<'a>(rest: &mut &'a str, lenient: bool, scratch: &'a mut String) -> Option<&'a str> {
+    let text = rest.strip_prefix('<')?;
+    let bytes = text.as_bytes();
+    let first = memchr::memchr3(b'>', b'\\', b'<', bytes)?;
+    if bytes[first] == b'>' {
+        let iri = &text[..first];
+        *rest = &text[first + 1..];
+        if !valid_iri(iri, lenient) {
+            return None;
+        }
+        return Some(iri);
+    }
+    if bytes[first] == b'<' {
+        return None;
+    }
+    // Slow path: IRI contains \uXXXX / \UXXXXXXXX escapes; unescape into reusable scratch.
+    scratch.clear();
+    let mut pos = 0;
+    let mut scan = first;
+    loop {
+        if scan > pos {
+            scratch.push_str(&text[pos..scan]);
+        }
+        match bytes[scan] {
+            b'>' => {
+                *rest = &text[scan + 1..];
+                break;
+            }
+            b'<' => return None,
+            b'\\' => {
+                let kind = *bytes.get(scan + 1)?;
+                let (len, ch) = match kind {
+                    b'u' => (6, parse_hex(bytes.get(scan + 2..scan + 6)?)?),
+                    b'U' => (10, parse_hex(bytes.get(scan + 2..scan + 10)?)?),
+                    _ => return None,
+                };
+                if (ch as u32) <= 0x20
+                    || matches!(ch, '"' | '<' | '>' | '{' | '}' | '|' | '^' | '`' | '\\')
+                {
+                    return None;
+                }
+                scratch.push(ch);
+                pos = scan + len;
+            }
+            _ => unreachable!(),
+        }
+        scan = pos + memchr::memchr3(b'>', b'\\', b'<', &bytes[pos..])?;
+    }
+    if !valid_iri(scratch, lenient) {
+        return None;
+    }
+    Some(scratch.as_str())
+}
+
+#[inline]
+fn take_bnode<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let text = rest.strip_prefix("_:")?;
+    let bytes = text.as_bytes();
+    let &first = bytes.first()?;
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            i += 1;
+        } else if matches!(b, b' ' | b'\t' | b'<' | b'"' | b'.' | b'#') {
+            break;
         } else {
-            let kind = tail.strip_prefix("^^<http://www.w3.org/2001/XMLSchema#")?;
-            let (name, after) = kind.split_once("> ")?;
-            let datatype = match name {
-                "integer" => xsd::INTEGER,
-                "decimal" => xsd::DECIMAL,
-                "double" => xsd::DOUBLE,
-                "date" => xsd::DATE,
-                "dateTime" => xsd::DATE_TIME,
-                "boolean" => xsd::BOOLEAN,
-                "string" => xsd::STRING,
+            return None;
+        }
+    }
+    let label = &text[..i];
+    *rest = &text[i..];
+    Some(label)
+}
+
+#[inline]
+fn fast_valid_lang_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(second) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            (second.len() == 2 || second.len() == 4)
+                && second.bytes().all(|b| b.is_ascii_lowercase())
+        }
+    }
+}
+
+fn take_literal<'a>(
+    rest: &mut &'a str,
+    lenient: bool,
+    val_scratch: &'a mut String,
+    dt_scratch: &'a mut String,
+    lang_scratch: &'a mut String,
+) -> Option<oxrdf::LiteralRef<'a>> {
+    use oxrdf::{LiteralRef, vocab::xsd};
+    let text = rest.strip_prefix('"')?;
+    let bytes = text.as_bytes();
+    let first = memchr::memchr2(b'"', b'\\', bytes)?;
+    let value: &'a str = if bytes[first] == b'"' {
+        *rest = &text[first + 1..];
+        &text[..first]
+    } else {
+        val_scratch.clear();
+        let mut pos = 0;
+        let mut scan = first;
+        loop {
+            if scan > pos {
+                val_scratch.push_str(&text[pos..scan]);
+            }
+            if bytes[scan] == b'"' {
+                *rest = &text[scan + 1..];
+                break;
+            }
+            let esc = *bytes.get(scan + 1)?;
+            let len = match esc {
+                b't' => {
+                    val_scratch.push('\t');
+                    2
+                }
+                b'b' => {
+                    val_scratch.push('\x08');
+                    2
+                }
+                b'n' => {
+                    val_scratch.push('\n');
+                    2
+                }
+                b'r' => {
+                    val_scratch.push('\r');
+                    2
+                }
+                b'f' => {
+                    val_scratch.push('\x0C');
+                    2
+                }
+                b'"' => {
+                    val_scratch.push('"');
+                    2
+                }
+                b'\'' => {
+                    val_scratch.push('\'');
+                    2
+                }
+                b'\\' => {
+                    val_scratch.push('\\');
+                    2
+                }
+                b'u' => {
+                    val_scratch.push(parse_hex(bytes.get(scan + 2..scan + 6)?)?);
+                    6
+                }
+                b'U' => {
+                    val_scratch.push(parse_hex(bytes.get(scan + 2..scan + 10)?)?);
+                    10
+                }
                 _ => return None,
             };
-            rest = after;
-            LiteralRef::new_typed_literal(value, datatype)
+            pos = scan + len;
+            scan = pos + memchr::memchr2(b'"', b'\\', &bytes[pos..])?;
+        }
+        val_scratch.as_str()
+    };
+
+    if let Some(tag_rest) = rest.strip_prefix('@') {
+        let tb = tag_rest.as_bytes();
+        let mut end = 0;
+        let mut has_upper = false;
+        let mut prev_dash = false;
+        while end < tb.len() {
+            let b = tb[end];
+            if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                prev_dash = false;
+                end += 1;
+            } else if b.is_ascii_uppercase() {
+                has_upper = true;
+                prev_dash = false;
+                end += 1;
+            } else if b == b'-' {
+                // Reject `--` directional tags so RDF 1.2 direction falls back to oxttl.
+                if prev_dash {
+                    return None;
+                }
+                prev_dash = true;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 || prev_dash {
+            return None;
+        }
+        let raw_tag = &tag_rest[..end];
+        // Ensure a valid token boundary follows the language tag.
+        if let Some(&next) = tb.get(end)
+            && !matches!(next, b' ' | b'\t' | b'.' | b'<' | b'_' | b'#')
+        {
+            return None;
+        }
+        *rest = &tag_rest[end..];
+        let lang: &'a str = if has_upper {
+            lang_scratch.clear();
+            lang_scratch.reserve(raw_tag.len());
+            for b in raw_tag.bytes() {
+                lang_scratch.push(b.to_ascii_lowercase() as char);
+            }
+            lang_scratch.as_str()
+        } else {
+            raw_tag
         };
-        Object::Literal(literal)
+        if lenient {
+            // Lenient N-Triples still requires a leading ASCII letter subtag.
+            if !lang
+                .split('-')
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))
+            {
+                return None;
+            }
+        } else if !fast_valid_lang_tag(lang)
+            && oxrdf::Literal::new_language_tagged_literal("", lang).is_err()
+        {
+            return None;
+        }
+        Some(LiteralRef::new_language_tagged_literal_unchecked(
+            value, lang,
+        ))
+    } else if let Some(after) = rest.strip_prefix("^^") {
+        *rest = after;
+        let dt = take_iri(rest, lenient, dt_scratch)?;
+        if crate::sparql::cdt::is_cdt(dt) {
+            return None;
+        }
+        if dt == xsd::STRING.as_str() {
+            Some(LiteralRef::new_simple_literal(value))
+        } else {
+            Some(LiteralRef::new_typed_literal(
+                value,
+                oxrdf::NamedNodeRef::new_unchecked(dt),
+            ))
+        }
     } else {
-        Object::Iri(take(&mut rest, lenient)?)
+        Some(LiteralRef::new_simple_literal(value))
+    }
+}
+
+/// Complete line-by-line zero-allocation N-Triples / N-Quads parser.
+/// Handles comments, blank lines, blank nodes, arbitrary whitespace, escapes
+/// (`\u`/`\U`/`\"`/`\n`/etc.), arbitrary language tags, and arbitrary non-CDT
+/// datatypes. Falls back only on RDF 1.2 triple terms, directional language tags,
+/// CDT literals, BOMs, multiline lenient records, or syntax errors.
+fn parse_line_into<'a>(
+    mut rest: &'a str,
+    nq: bool,
+    lenient: bool,
+    scratch: &'a mut LineScratch,
+) -> LineResult<'a> {
+    skip_ws(&mut rest);
+    if rest.is_empty() || rest.starts_with('#') {
+        return LineResult::Skip;
+    }
+    let subject = if rest.starts_with('<') {
+        let Some(iri) = take_iri(&mut rest, lenient, &mut scratch.s) else {
+            return LineResult::Fallback;
+        };
+        Subject::Iri(iri)
+    } else if rest.starts_with("_:") {
+        let Some(label) = take_bnode(&mut rest) else {
+            return LineResult::Fallback;
+        };
+        Subject::Blank(label)
+    } else {
+        return LineResult::Fallback;
     };
+    skip_ws(&mut rest);
+    let Some(predicate) = take_iri(&mut rest, lenient, &mut scratch.p) else {
+        return LineResult::Fallback;
+    };
+    skip_ws(&mut rest);
+    let object = if rest.starts_with('"') {
+        let Some(lit) = take_literal(
+            &mut rest,
+            lenient,
+            &mut scratch.o,
+            &mut scratch.dt,
+            &mut scratch.lang,
+        ) else {
+            return LineResult::Fallback;
+        };
+        Object::Literal(lit)
+    } else if rest.starts_with('<') {
+        let Some(iri) = take_iri(&mut rest, lenient, &mut scratch.o) else {
+            return LineResult::Fallback;
+        };
+        Object::Iri(iri)
+    } else if rest.starts_with("_:") {
+        let Some(label) = take_bnode(&mut rest) else {
+            return LineResult::Fallback;
+        };
+        Object::Blank(label)
+    } else {
+        return LineResult::Fallback;
+    };
+    skip_ws(&mut rest);
     let graph = if nq && rest.starts_with('<') {
-        Some(take(&mut rest, lenient)?)
+        let Some(iri) = take_iri(&mut rest, lenient, &mut scratch.g) else {
+            return LineResult::Fallback;
+        };
+        skip_ws(&mut rest);
+        Graph::Iri(iri)
+    } else if nq && rest.starts_with("_:") {
+        let Some(label) = take_bnode(&mut rest) else {
+            return LineResult::Fallback;
+        };
+        skip_ws(&mut rest);
+        Graph::Blank(label)
     } else {
-        None
+        Graph::Default
     };
-    (rest == ".").then_some(Record {
+    let Some(mut tail) = rest.strip_prefix('.') else {
+        return LineResult::Fallback;
+    };
+    skip_ws(&mut tail);
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return LineResult::Fallback;
+    }
+    LineResult::Record(Record {
         subject,
         predicate,
         object,
@@ -148,14 +617,16 @@ fn record(line: &[u8], nq: bool, lenient: bool) -> Option<Record<'_>> {
     })
 }
 
-// The splitter already checked the decoded record budget. Stop on the
-// first unsupported line, including a fragment of a multiline term. The
-// parser then sees the entire remaining suffix, never a continuation.
-fn lenient_prefix<S: LineSink>(
+// Consume complete records at the start of an admitted chunk directly.
+// Stop on the first unsupported line (including a multiline lenient fragment),
+// leaving the remaining suffix untouched for the general RDF parser.
+fn fast_prefix<S: LineSink, const NQ: bool, const LENIENT: bool>(
     sink: &mut SinkAdapter<S>,
     bytes: &[u8],
     cancelled: Option<&AtomicBool>,
 ) -> Result<usize> {
+    let chunk_str = std::str::from_utf8(bytes).ok();
+    let mut scratch = LineScratch::default();
     let mut start = 0;
     for (i, end) in memchr::memchr2_iter(b'\r', b'\n', bytes)
         .chain([bytes.len()])
@@ -164,14 +635,23 @@ fn lenient_prefix<S: LineSink>(
         if i.is_multiple_of(1024) && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(bytes.len());
         }
-        let line = &bytes[start..end];
-        if !line.is_empty() {
-            let Some(row) = record(line, false, true) else {
-                // Keep a preceding separator so a BOM inside a document
-                // cannot become an initial BOM in the suffix parser.
-                return Ok(start.saturating_sub(1));
+        if start < end {
+            let line_str = match chunk_str {
+                Some(s) => &s[start..end],
+                None => match std::str::from_utf8(&bytes[start..end]) {
+                    Ok(s) => s,
+                    Err(_) => return Ok(start.saturating_sub(1)),
+                },
             };
-            sink.0.record(row)?;
+            match parse_line_into(line_str, NQ, LENIENT, &mut scratch) {
+                LineResult::Skip => {}
+                LineResult::Record(row) => sink.0.record(row)?,
+                LineResult::Fallback => {
+                    // Keep a preceding separator so a BOM inside a document
+                    // cannot become an initial BOM in the suffix parser.
+                    return Ok(start.saturating_sub(1));
+                }
+            }
         }
         start = end + 1;
     }
@@ -211,24 +691,24 @@ pub(super) fn parse<S: LineSink>(
     let Some(limit) = stream_limit(src, plan)? else {
         return sparkles_io::io::parse_source_ref(&input, workers, || SinkAdapter(make_sink()));
     };
+    let nq = src.format.rdf() == Some(RdfFormat::NQuads);
     // One-shot readers retain their per-read limit checks. Files and
     // byte slices can check records while splitting each decoded chunk.
     if src.lenient
         && src.parse_mode == crate::io::ParseMode::Auto
         && !matches!(src.data, SourceData::Reader(_))
     {
-        // File sources carry a base URL, which the N-Triples parser ignores.
-        let borrow = src.format.rdf() == Some(RdfFormat::NTriples);
+        let prefix = if nq {
+            fast_prefix::<S, true, true>
+        } else {
+            fast_prefix::<S, false, true>
+        };
         sparkles_io::io::parse_lenient_lines_with_prefix(
             &input,
             workers,
             limit,
             exceeded,
-            if borrow {
-                Some(lenient_prefix::<S>)
-            } else {
-                None
-            },
+            Some(prefix),
             || SinkAdapter(make_sink()),
         )?;
         return Ok(BTreeMap::new());
@@ -239,7 +719,6 @@ pub(super) fn parse<S: LineSink>(
         && matches!(&src.data, SourceData::File(p) if p.is_file())
         && src.codec()? == Codec::None
     {
-        let nq = src.format.rdf() == Some(RdfFormat::NQuads);
         sparkles_io::io::parse_mapped_lines(
             &input,
             workers,
@@ -247,6 +726,8 @@ pub(super) fn parse<S: LineSink>(
             |sink, bytes| {
                 // Validate every record, including the part handled by the general
                 // parser. Never retry a row already handed to the encoder.
+                let chunk_str = std::str::from_utf8(bytes).ok();
+                let mut scratch = LineScratch::default();
                 let mut start = 0;
                 let mut consumed = 0;
                 let mut reported = 0;
@@ -255,12 +736,20 @@ pub(super) fn parse<S: LineSink>(
                         return Err(exceeded(limit, end - start));
                     }
                     if consumed == start {
-                        let line = &bytes[start..end];
-                        if line.is_empty() {
+                        if start == end {
                             consumed = end + 1;
-                        } else if let Some(row) = record(line, nq, false) {
-                            sink.0.record(row)?;
-                            consumed = end + 1;
+                        } else if let Some(line_str) = chunk_str
+                            .map(|s| &s[start..end])
+                            .or_else(|| std::str::from_utf8(&bytes[start..end]).ok())
+                        {
+                            match parse_line_into(line_str, nq, false, &mut scratch) {
+                                LineResult::Skip => consumed = end + 1,
+                                LineResult::Record(row) => {
+                                    sink.0.record(row)?;
+                                    consumed = end + 1;
+                                }
+                                LineResult::Fallback => {}
+                            }
                         }
                         if consumed - reported >= REPORT
                             && let Some(on_read) = on_read
@@ -303,10 +792,21 @@ pub(super) fn parse<S: LineSink>(
         )?;
         return parsed.map(|()| BTreeMap::new());
     }
-    sparkles_io::io::parse_line_stream_ref(
+    let strict_prefix = if !src.lenient && src.parse_mode == crate::io::ParseMode::Auto {
+        Some(if nq {
+            fast_prefix::<S, true, false>
+                as fn(&mut SinkAdapter<S>, &[u8], Option<&AtomicBool>) -> Result<usize>
+        } else {
+            fast_prefix::<S, false, false>
+        })
+    } else {
+        None
+    };
+    sparkles_io::io::parse_line_stream_with_prefix_ref(
         &input,
         workers,
         |inner| Box::new(Lines::new(inner, limit, src.lenient)),
+        strict_prefix,
         || SinkAdapter(make_sink()),
     )
 }
@@ -608,23 +1108,46 @@ mod tests {
 
     #[test]
     fn borrowed_iris_require_strict_unescaped_terms() {
+        let mut scratch = LineScratch::default();
         assert_eq!(
-            record(b"<urn:s> <urn:p> <urn:o> <urn:g> .", true, false),
-            Some(Record {
-                subject: "urn:s",
+            parse_line_into(
+                "<urn:s> <urn:p> <urn:o> <urn:g> .",
+                true,
+                false,
+                &mut scratch
+            ),
+            LineResult::Record(Record {
+                subject: Subject::Iri("urn:s"),
                 predicate: "urn:p",
                 object: Object::Iri("urn:o"),
-                graph: Some("urn:g")
+                graph: Graph::Iri("urn:g"),
+            })
+        );
+        // Escaped IRI unescapes cleanly in the fast path.
+        assert_eq!(
+            parse_line_into(
+                r"<urn:s> <urn:p> <urn:o\u0030> .",
+                false,
+                false,
+                &mut scratch
+            ),
+            LineResult::Record(Record {
+                subject: Subject::Iri("urn:s"),
+                predicate: "urn:p",
+                object: Object::Iri("urn:o0"),
+                graph: Graph::Default,
             })
         );
         for line in [
             "<urn:s> <urn:p> <urn:o> <urn:g> .",
             "<relative> <urn:p> <urn:o> .",
-            r"<urn:s> <urn:p> <urn:o\u0030> .",
             "<urn:s> <urn:p> <urn:o> . trailing",
             "<urn:s> <urn:p> <urn:o>",
         ] {
-            assert!(record(line.as_bytes(), false, false).is_none());
+            assert_eq!(
+                parse_line_into(line, false, false, &mut scratch),
+                LineResult::Fallback
+            );
         }
     }
 
@@ -1036,6 +1559,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mixed.nt.gz");
         let mut data = String::new();
+        let mut scratch = LineScratch::default();
         for object in [
             "<urn:o>",
             r#""雪"@en"#,
@@ -1046,7 +1570,10 @@ mod tests {
             r#""2003-08-22"^^<http://www.w3.org/2001/XMLSchema#date>"#,
         ] {
             let line = format!("<urn:s> <urn:p> {object} .");
-            assert!(record(line.as_bytes(), false, false).is_some());
+            assert!(matches!(
+                parse_line_into(&line, false, false, &mut scratch),
+                LineResult::Record(_)
+            ));
             data.push_str(&line);
             data.push_str("\r\n");
         }
@@ -1056,16 +1583,22 @@ mod tests {
             data.push_str(&prefix);
         }
         let repeats = data.len() / prefix.len();
-        for object in [
-            r#""a\nquote\"""#,
-            "\"first\n<urn:a> <urn:b> <urn:c> .\nlast\"",
-            r#""text"@en-US"#,
-            r#""text"^^<urn:custom>"#,
-            "_:b",
+        for (object, expect_fallback) in [
+            (r#""a\nquote\"""#, false),
+            ("\"first\n<urn:a> <urn:b> <urn:c> .\nlast\"", true),
+            (r#""text"@en-US"#, false),
+            (r#""text"^^<urn:custom>"#, false),
+            ("_:b", false),
         ] {
             let line = format!("<urn:s> <urn:p> {object} .");
             let first_line = line.lines().next().unwrap();
-            assert!(record(first_line.as_bytes(), false, true).is_none());
+            assert_eq!(
+                matches!(
+                    parse_line_into(first_line, false, true, &mut scratch),
+                    LineResult::Fallback
+                ),
+                expect_fallback
+            );
             data.push_str(&line);
             data.push('\n');
         }
@@ -1444,5 +1977,167 @@ mod tests {
             .unwrap();
         let meta = builder.finish().unwrap();
         assert_eq!((meta.quads, meta.next_bnode), (4, 2));
+    }
+
+    #[test]
+    fn zero_alloc_nt_nq_lexer_matches_oxttl_across_escapes_comments_langs_and_datatypes() {
+        let corpus = concat!(
+            "# leading comment\n",
+            "   \t  \r\n",
+            "<http://ex.org/s1> <http://ex.org/p1> \"plain literal\" . # trailing comment\n",
+            "<http://ex.org/s1> <http://ex.org/p2> \"line1\\n\\t\\r\\b\\f\\\"'\\\\end\"@EN-US .\r\n",
+            "<http://ex.org/s1> <http://ex.org/p3> \"unicode \\u00E9 \\U0001F600\"@zh-Hans-CN .\n",
+            "<http://ex.org/s1> <http://ex.org/p4> \"42\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            "<http://ex.org/s1> <http://ex.org/p5> \"-0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            "<http://ex.org/s1> <http://ex.org/p6> \"3.14\"^^<http://www.w3.org/2001/XMLSchema#float> .\n",
+            "<http://ex.org/s1> <http://ex.org/p7> \"2024-06-15\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
+            "<http://ex.org/s1> <http://ex.org/p8> \"12.5\"^^<http://dbpedia.org/datatype/metre> .\n",
+            "<http://ex.org/s1> <http://ex.org/p9> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n",
+            "<http://ex.org/s1> <http://ex.org/p10> \"hash#inside\" <http://ex.org/g1> .\n",
+            "_:b1 <http://ex.org/p11> _:b2 _:g2 .\n",
+            "_:b2 <http://ex.org/p12> <http://ex.org/o#frag> <http://ex.org/g1> .#nospace\n",
+            "<http://ex.org/s2> <http://ex.org/p13> \"with \\u0020 escape\" .\n",
+            "<http://ex.org/s2> <http://ex.org/p14> \"[1, 2]\"^^<http://w3id.org/awslabs/neptune/SPARQL-CDTs/List> .\n",
+        );
+
+        let load_terms = |mode: crate::io::ParseMode, lenient: bool| -> Vec<String> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sample.nq.gz");
+            std::fs::write(&path, gzip(corpus.as_bytes())).unwrap();
+            let mut src = Source::from_path(&path, None).unwrap();
+            src.parse_mode = mode;
+            src.lenient = lenient;
+            let store = crate::store::Store::in_memory(crate::store::StoreOptions {
+                build: BuildOptions {
+                    threads: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            store.load(&[src]).unwrap();
+            let snap = store.snapshot();
+            let mut out = Vec::new();
+            snap.for_each_quad(|q| {
+                let fmt_id = |id: crate::id::Id| {
+                    let t = snap.term(id).unwrap();
+                    match t {
+                        oxrdf::Term::BlankNode(_) => "_:BLANK".to_string(),
+                        other => other.to_string(),
+                    }
+                };
+                out.push(format!(
+                    "{} {} {} {}",
+                    fmt_id(q[0]),
+                    fmt_id(q[1]),
+                    fmt_id(q[2]),
+                    if q[3] == crate::id::Id::DEFAULT_GRAPH {
+                        "DEFAULT".to_string()
+                    } else {
+                        fmt_id(q[3])
+                    }
+                ));
+                Ok(())
+            })
+            .unwrap();
+            out.sort();
+            out
+        };
+
+        let expected = load_terms(crate::io::ParseMode::Buffered, false);
+        assert_eq!(expected.len(), 14);
+        assert_eq!(load_terms(crate::io::ParseMode::Auto, false), expected);
+        assert_eq!(load_terms(crate::io::ParseMode::Auto, true), expected);
+
+        // Strict rejects unescaped spaces inside IRIs; lenient accepts them.
+        let bad_iri = "<http://ex.org/has space> <http://ex.org/p> \"ok\" .\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lenient.nt");
+        std::fs::write(&path, bad_iri).unwrap();
+        let mut strict_src = Source::from_path(&path, None).unwrap();
+        strict_src.lenient = false;
+        let strict_store = crate::store::Store::in_memory(Default::default());
+        assert!(strict_store.load(&[strict_src]).is_err());
+        let mut lenient_src = Source::from_path(&path, None).unwrap();
+        lenient_src.lenient = true;
+        let lenient_store = crate::store::Store::in_memory(Default::default());
+        assert_eq!(lenient_store.load(&[lenient_src]).unwrap(), 1);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn parallel_compressed_run_handles_large_compressed_files_and_matches_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions::default().with_threads(11);
+        let plan = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
+        let large_sources: Vec<_> = (0..4)
+            .map(|i| {
+                let path = dir.path().join(format!("big-{i}.nt.gz"));
+                let mut file = File::create(&path).unwrap();
+                file.write_all(&[0x1f, 0x8b]).unwrap();
+                file.set_len((plan.workers * 2 * MIB) as u64).unwrap();
+                Source::from_path(&path, None).unwrap()
+            })
+            .collect();
+        // `document_window` stops at a >=24 MiB file, whereas `parallel_compressed_run`
+        // detects the contiguous compressed run and schedules all 4 concurrently.
+        assert_eq!(document_window(&large_sources, plan), 1);
+        assert_eq!(parallel_compressed_run(&large_sources, plan), Some((4, 4)));
+
+        // Functional parity: 6 compressed files loaded concurrently vs serially,
+        // with per-file blank node scoping and escaping.
+        let real_sources: Vec<_> = (0..6)
+            .map(|i| {
+                let path = dir.path().join(format!("part-{i}.nt.gz"));
+                let mut doc = format!("# file {i}\n_:local <http://ex.org/self> _:local .\n");
+                for j in 0..200 {
+                    doc.push_str(&format!(
+                        "<http://ex.org/s{i}_{j}> <http://ex.org/p> \"val\\n{j}\"@en .\n"
+                    ));
+                }
+                std::fs::write(&path, gzip(doc.as_bytes())).unwrap();
+                let mut src = Source::from_path(&path, None).unwrap();
+                src.lenient = true;
+                src
+            })
+            .collect();
+
+        let par_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            build: BuildOptions {
+                threads: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(par_store.load(&real_sources).unwrap(), 6 * 201);
+
+        let ser_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            build: BuildOptions {
+                threads: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(ser_store.load(&real_sources).unwrap(), 6 * 201);
+        let collect_terms = |store: &crate::store::Store| -> Vec<String> {
+            let snap = store.snapshot();
+            let mut out = Vec::new();
+            snap.for_each_quad(|q| {
+                let fmt_id = |id: crate::id::Id| match snap.term(id).unwrap() {
+                    oxrdf::Term::BlankNode(_) => "_:B".to_string(),
+                    other => other.to_string(),
+                };
+                out.push(format!(
+                    "{} {} {}",
+                    fmt_id(q[0]),
+                    fmt_id(q[1]),
+                    fmt_id(q[2])
+                ));
+                Ok(())
+            })
+            .unwrap();
+            out.sort();
+            out
+        };
+        assert_eq!(collect_terms(&par_store), collect_terms(&ser_store));
     }
 }
