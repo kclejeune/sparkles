@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ConflictError, Dataset, InvalidInputError, factory as f } from '../dist/index.js';
+import { Catalog, ConflictError, Dataset, InvalidInputError, factory as f } from '../dist/index.js';
 
 test('views preserve counts and closing wakes a pending live read', async () => {
   const ds = Dataset.memory();
@@ -168,5 +168,97 @@ test('closed and aborted live iterators release admission before garbage collect
     assert.equal(retained.length, 1001);
   } finally {
     await ds.close();
+  }
+});
+
+/** A source with a leased run, a queued one and a cancelled one. */
+async function seedJobs(ds) {
+  await ds.jobs.configure({
+    format: 1,
+    profile: 1,
+    enabled: true,
+    definitions: { collect: { kind: 'quads', graphs: ['urn:g'], concurrency: 4 } },
+  });
+  const runs = [];
+  for (const key of ['leased', 'queued', 'cancelled'])
+    runs.push((await ds.jobs.submit('collect', { key }, key)).run);
+  assert.equal((await ds.jobs.claim()).run, runs[0]);
+  await ds.jobs.cancel(runs[2]);
+  return runs;
+}
+const clonedCounts = { runs: 3, paused: 2, deliveries: 0, schedules: 0, skipped: 0 };
+async function assertCopied(ds, runs) {
+  const copied = (await ds.jobs.list()).runs;
+  assert.deepEqual(copied.map((r) => r.state).sort(), ['cancelled', 'paused', 'paused']);
+  assert(copied.every((r) => !runs.includes(r.id)));
+  // Unfinished work waits for an administrator.
+  assert.equal(await ds.jobs.claim(), null);
+  const { run } = await ds.jobs.submit('collect', { key: 'queued' }, 'queued');
+  await ds.jobs.resume([run]);
+  assert.equal((await ds.jobs.claim()).run, run);
+}
+
+test('clones copy the job records only on request', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'sparkles-clone-jobs-'));
+  const open = [];
+  const own = (ds) => (open.push(ds), ds);
+  try {
+    const ds = own(await Dataset.open(join(folder, 'db')));
+    const runs = await seedJobs(ds);
+    assert.equal(ds.clonedJobs, null);
+
+    assert.equal(await ds.cloneTo(join(folder, 'plain')), null);
+    assert.equal(await ds.cloneTo(join(folder, 'explicit'), { jobs: false }), null);
+    for (const name of ['plain', 'explicit'])
+      assert.deepEqual((await own(await Dataset.open(join(folder, name))).jobs.list()).runs, []);
+    for (const options of [undefined, { jobs: false }]) {
+      const plain = own(await ds.cloneToMemory('plain', options));
+      assert.equal(plain.clonedJobs, null);
+      assert.deepEqual((await plain.jobs.list()).runs, []);
+    }
+
+    assert.deepEqual(await ds.cloneTo(join(folder, 'copy'), { jobs: true }), clonedCounts);
+    await assertCopied(own(await Dataset.open(join(folder, 'copy'))), runs);
+    const memory = own(await ds.cloneToMemory('memory', { jobs: true }));
+    assert.deepEqual(memory.clonedJobs, clonedCounts);
+    await assertCopied(memory, runs);
+
+    // The records belong to every graph of the head, and the source keeps its own work.
+    const refused = join(folder, 'refused');
+    await assert.rejects(ds.cloneTo(refused, { jobs: 'copy' }), InvalidInputError);
+    await assert.rejects(ds.cloneToMemory('bad', { jobs: 'copy' }), InvalidInputError);
+    await assert.rejects(
+      ds.cloneToMemory('bad', { jobs: true, graphs: ['default'] }),
+      InvalidInputError,
+    );
+    await ds.branches.create('topic');
+    const topic = own(await ds.branch('topic'));
+    await assert.rejects(topic.cloneTo(refused, { jobs: true }), InvalidInputError);
+    await assert.rejects(access(refused));
+    assert.equal((await ds.jobs.get(runs[0])).state, 'leased');
+    assert.equal((await ds.jobs.get(runs[1])).state, 'queued');
+  } finally {
+    for (const ds of open.reverse()) await ds.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('catalog clones copy the job records only on request', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'sparkles-catalog-jobs-'));
+  const cat = await Catalog.open(folder);
+  try {
+    const runs = await seedJobs(await cat.create('source'));
+    const plain = await cat.clone('source', 'plain');
+    assert.equal(plain.clonedJobs, null);
+    assert.deepEqual((await plain.jobs.list()).runs, []);
+    const copy = await cat.clone('source', 'copy', { jobs: true });
+    assert.deepEqual(copy.clonedJobs, clonedCounts);
+    await assertCopied(copy, runs);
+    assert.equal((await cat.get('copy')).clonedJobs, null);
+    await assert.rejects(cat.clone('source', 'bad', { jobs: 'copy' }), InvalidInputError);
+    assert.equal(await cat.get('bad'), null);
+  } finally {
+    await cat.close();
+    await rm(folder, { recursive: true, force: true });
   }
 });

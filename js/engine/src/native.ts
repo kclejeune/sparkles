@@ -159,6 +159,7 @@ export interface NativeDataset {
     cancel: NativeCancellation,
     onProgress?: NativeProgressCallback,
   ): Promise<NativeDataset>;
+  clonedJobs(): string | null;
   branch(name: string): Promise<NativeDataset>;
   admin(
     op: string,

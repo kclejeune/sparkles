@@ -10574,6 +10574,42 @@ changelog = "unreleased-compatibility"
 disposition = "development"
 
 [[entry]]
+baseline = "bootstrap-513dc1c37706"
+target = "0.1.0"
+surface = "bindings"
+identity = "Catalog.clone"
+pointer = "/node"
+rule = "signature-changed"
+severity = "break"
+reason = "Node Catalog.clone widens its optional options object to accept jobs, which copies the source's job records into the clone and is off by default (item 1798). Existing callers remain source and runtime compatible."
+changelog = "unreleased-compatibility"
+disposition = "development"
+
+[[entry]]
+baseline = "bootstrap-513dc1c37706"
+target = "0.1.0"
+surface = "bindings"
+identity = "Dataset.cloneTo"
+pointer = "/node"
+rule = "signature-changed"
+severity = "break"
+reason = "Node Dataset.cloneTo widens its optional options object to accept jobs. The overload with jobs: true resolves to the counts of the copied job records, and a call without it still resolves to no value (item 1798). Existing callers remain source and runtime compatible."
+changelog = "unreleased-compatibility"
+disposition = "development"
+
+[[entry]]
+baseline = "bootstrap-513dc1c37706"
+target = "0.1.0"
+surface = "bindings"
+identity = "Dataset.cloneToMemory"
+pointer = "/node"
+rule = "signature-changed"
+severity = "break"
+reason = "Node Dataset.cloneToMemory widens its optional options object to accept jobs, which copies the job records into the clone and is off by default (item 1798). Existing callers remain source and runtime compatible."
+changelog = "unreleased-compatibility"
+disposition = "development"
+
+[[entry]]
 baseline = "bootstrap-7c533eaa9042"
 target = "0.1.0"
 surface = "http"

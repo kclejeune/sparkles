@@ -18,6 +18,19 @@ import {
   describeOptions,
 } from '@sparkles-rdf/common';
 export type Configuration = Record<string, unknown>;
+/** What a clone made with `jobs: true` took of its source's job records. */
+export interface ClonedJobs {
+  /** The runs copied, ended ones included. */
+  runs: number;
+  /** The copied runs that had not ended, which wait paused in the clone. */
+  paused: number;
+  /** The outbox deliveries copied. */
+  deliveries: number;
+  /** The recurring jobs copied, all paused. */
+  schedules: number;
+  /** The runs of maintained analyses, which are not copied. */
+  skipped: number;
+}
 /** A claimed job run and its lease. The bearer token is returned only here. */
 export interface JobLease {
   run: string;

@@ -2340,8 +2340,24 @@ impl Catalog {
         req: &CloneRequest,
         ctl: &crate::task::Control,
     ) -> Result<Dataset> {
+        self.clone_dataset_reported(src, dst, req, ctl)
+            .map(|(ds, _)| ds)
+    }
+    /// [`Catalog::clone_dataset`] with the report of what the clone copied, which the
+    /// language bindings return.
+    #[doc(hidden)]
+    pub fn clone_dataset_reported(
+        &self,
+        src: &str,
+        dst: &str,
+        req: &CloneRequest,
+        ctl: &crate::task::Control,
+    ) -> Result<(Dataset, crate::store::CloneReport)> {
         let r = self.reserve(dst, ReservationKind::Clone, "clone")?;
-        self.clone_reserved(src, r, req, ctl)
+        let ds = self
+            .get(src)
+            .ok_or_else(|| Error::NotFound(format!("no dataset /{src}")))?;
+        self.clone_from_reserved(&ds, r, req, ctl)
     }
     /// Execute a clone under a reservation made before queuing a task.
     pub fn clone_reserved(

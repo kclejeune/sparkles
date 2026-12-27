@@ -675,6 +675,8 @@ pub struct NativeDataset {
     read_only: bool,
     /// the terms that this handle's JavaScript side refers to by number (`input.rs`)
     handles: Arc<input::Handles>,
+    /// what a clone that asked for the job records took of them
+    cloned_jobs: Option<sparkles::store::ClonedJobs>,
 }
 impl NativeDataset {
     fn get(&self, write: bool) -> napi::Result<Arc<Shared>> {
@@ -702,6 +704,7 @@ impl NativeDataset {
         Ok(Self {
             read_only: v["readOnly"].as_bool().unwrap_or(false),
             handles: Default::default(),
+            cloned_jobs: None,
             shared: Mutex::new(Some(Arc::new(Shared {
                 ds,
                 writers: Arc::new(Semaphore::new(1)),
@@ -755,7 +758,15 @@ impl NativeDataset {
             shared: Mutex::new(Some(shared)),
             read_only,
             handles: Default::default(),
+            cloned_jobs: None,
         })
+    }
+    /// The counts of the job records copied into this clone as JSON, or null.
+    #[napi]
+    pub fn cloned_jobs(&self) -> napi::Result<Option<String>> {
+        self.cloned_jobs
+            .map(|jobs| serde_json::to_string(&jobs).map_err(|e| invalid(e.to_string())))
+            .transpose()
     }
     #[napi]
     pub fn identity(&self) -> napi::Result<String> {

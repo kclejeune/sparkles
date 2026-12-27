@@ -5,6 +5,7 @@ import {
   adminResult,
   evidenceResult,
   type AdminCall,
+  type ClonedJobs,
   type DatasetInfo,
   type Configuration,
   type CommitChanges,
@@ -313,6 +314,12 @@ const describeCallback = (options: QueryOptions | UpdateOptions) => {
   if (typeof describe === 'function') return describe;
   return typeof describe === 'object' ? describe?.handler : undefined;
 };
+/** The `jobs` option of a clone, which copies the job records only for `true`. */
+function cloneJobs(jobs: unknown): boolean {
+  if (jobs !== undefined && typeof jobs !== 'boolean')
+    throw new InvalidInputError('jobs must be a boolean');
+  return jobs === true;
+}
 /** `cancel` is the token of the query that the options are for, which owns its callback. */
 function wireOptions(options: QueryOptions | UpdateOptions = {}, cancel?: NativeCancellation) {
   return JSON.stringify(wireObject(options, cancel));
@@ -753,6 +760,11 @@ abstract class Queryable implements SparqlDataset {
 
 export class Dataset extends Queryable implements QueryAdministration {
   readonly id: string;
+  /**
+   * The counts of the job records that `cloneToMemory` or a catalog's `clone` copied into
+   * this dataset with `jobs: true`, or null for any other dataset.
+   */
+  readonly clonedJobs: ClonedJobs | null;
   private closing = false;
   private closed = false;
   private closePromise?: Promise<void>;
@@ -777,6 +789,8 @@ export class Dataset extends Queryable implements QueryAdministration {
     this.options = { ...options, queryDefaults: this.queryDefaults };
     this.terms = termsOf(handle);
     this.id = handle.identity();
+    const jobs = handle.clonedJobs();
+    this.clonedJobs = jobs === null ? null : JSON.parse(jobs);
     this.family = family ?? this.id;
     this.administration = new Administration(
       this.admin.bind(this),
@@ -1132,8 +1146,17 @@ export class Dataset extends Queryable implements QueryAdministration {
   compact(options: UpdateOptions & { maxMemoryBytes?: number } = {}) {
     return this.admin<void>('compact', {}, options, true);
   }
-  async cloneToMemory(name = 'clone', options: QueryOptions & { graphs?: string[] } = {}) {
-    supportedOptions('Clone', options, ['signal', 'timeout', 'onProgress', 'graphs', 'at']);
+  /**
+   * Copy one snapshot into a new in-memory dataset. `jobs: true` also copies the job records
+   * under new ids with their unfinished work paused, and `clonedJobs` of the clone counts
+   * them. It needs every graph of the head of the main branch.
+   */
+  async cloneToMemory(
+    name = 'clone',
+    options: QueryOptions & { graphs?: string[]; jobs?: boolean } = {},
+  ) {
+    supportedOptions('Clone', options, ['signal', 'timeout', 'onProgress', 'graphs', 'at', 'jobs']);
+    cloneJobs(options.jobs);
     const progress = makeProgress(options.onProgress);
     try {
       return Dataset.fromNative(
@@ -1150,8 +1173,15 @@ export class Dataset extends Queryable implements QueryAdministration {
       progress.stop();
     }
   }
-  cloneTo(path: string, options: UpdateOptions = {}) {
-    return this.admin<void>('cloneTo', { path }, options, true);
+  /**
+   * Copy one snapshot into a new database directory. `jobs: true` also copies the job
+   * records under new ids with their unfinished work paused, and resolves to their counts.
+   */
+  cloneTo(path: string, options: UpdateOptions & { jobs: true }): Promise<ClonedJobs>;
+  cloneTo(path: string, options?: UpdateOptions & { jobs?: false }): Promise<void>;
+  cloneTo(path: string, options?: UpdateOptions & { jobs?: boolean }): Promise<ClonedJobs | void>;
+  async cloneTo(path: string, { jobs, ...options }: UpdateOptions & { jobs?: boolean } = {}) {
+    return this.admin<ClonedJobs | void>('cloneTo', { path, jobs: cloneJobs(jobs) }, options, true);
   }
   /** Write a compressed N-Quads archive into a directory and return the file path. */
   backup(path: string, options: UpdateOptions = {}) {
@@ -2979,7 +3009,13 @@ export class Catalog {
     await this.checkFamily(name);
     return this.admin<boolean>('delete', { name });
   }
-  async clone(source: string, name: string, options: OperationOptions = {}) {
+  /**
+   * Copy a dataset of the catalog under a new name. `jobs: true` also copies its job records
+   * under new ids with their unfinished work paused, and `clonedJobs` of the clone counts
+   * them.
+   */
+  async clone(source: string, name: string, options: OperationOptions & { jobs?: boolean } = {}) {
+    cloneJobs(options.jobs);
     await this.checkFamily(source);
     this.check();
     options.signal?.throwIfAborted();

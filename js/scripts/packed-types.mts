@@ -3,6 +3,7 @@ import {
   Catalog,
   Repository,
   factory,
+  type ClonedJobs,
   type CommitReceipt,
   type RDF,
   type SparqlDataset,
@@ -96,6 +97,15 @@ const geometry = (
   ])
 )[0];
 const future: string[] = await previewSchedule('every 6h', { count: 1, after: new Date() });
+async function clones(ds: Dataset, cat: Catalog, options: { jobs?: boolean }) {
+  const plain: Promise<void> = ds.cloneTo('plain');
+  const counts: ClonedJobs = await ds.cloneTo('copy', { jobs: true });
+  const either: ClonedJobs | void = await ds.cloneTo('either', options);
+  const memory: ClonedJobs | null = (await ds.cloneToMemory('memory', { jobs: true })).clonedJobs;
+  const paused: number | undefined = (await cat.clone('a', 'b', { jobs: true })).clonedJobs?.paused;
+  void [plain, counts, either, memory, paused];
+}
+void clones;
 async function catalogHelpers(cat: Catalog, policy: BackupPolicy) {
   const run: PolicyRun = await cat.runPolicy(policy, { timeout: 1000 });
   const report: RetentionReport = await cat.applyRetention(policy);

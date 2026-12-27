@@ -41,6 +41,7 @@ pub(crate) fn wrap(ds: Dataset, options: Value, read_only: bool) -> NativeDatase
         shared: Mutex::new(Some(shared)),
         read_only,
         handles: Default::default(),
+        cloned_jobs: None,
     }
 }
 pub(crate) fn shared_for_path(
@@ -227,7 +228,7 @@ impl NativeCatalog {
         let opts = state.options.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
-            let ds = blocking(move || {
+            let (ds, report) = blocking(move || {
                 let ctl = sparkles::task::Control {
                     deadline,
                     progress,
@@ -235,17 +236,22 @@ impl NativeCatalog {
                 };
                 ctl.check()?;
                 ctl.progress.report(0.0, "cloning");
-                let cloned = state.catalog.clone_dataset(
+                let cloned = state.catalog.clone_dataset_reported(
                     &source,
                     &name,
-                    &sparkles::catalog::CloneRequest::default(),
+                    &sparkles::catalog::CloneRequest {
+                        spec: admin::clone_spec(&v),
+                        ..Default::default()
+                    },
                     &ctl,
                 )?;
                 ctl.progress.report(1.0, "cloned");
                 Ok(cloned)
             })
             .await?;
-            Ok(wrap(ds, opts, read_only))
+            let mut clone = wrap(ds, opts, read_only);
+            clone.cloned_jobs = report.jobs;
+            Ok(clone)
         })
     }
     #[napi]

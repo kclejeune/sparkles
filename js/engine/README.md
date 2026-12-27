@@ -292,6 +292,12 @@ defaults to a preview. Pass `dryRun: false` to delete the selected backups. Rete
 waits for completion and has no cancellation control. Policy receipts, backup byte
 counts and durations use `bigint`.
 
+`cloneTo(path, { jobs: true })`, `cloneToMemory(name, { jobs: true })` and
+`catalog.clone(source, name, { jobs: true })` also copy the source's
+[job records](https://github.com/kclejeune/sparkles/blob/main/docs/API.md#job-records-in-a-clone),
+with unfinished work paused in the clone. `cloneTo` resolves to the counts of the copied
+records, and the other two return a dataset with them in `clonedJobs`.
+
 For catalog integrations, `await catalog.reserve(name, 'clone' | 'restore', holder)`
 resolves to a name claim with `close()` and async disposal. Closing its catalog
 releases the claim. `catalog.backupFiles()` lists legacy catalog backup-file paths without

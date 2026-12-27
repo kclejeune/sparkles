@@ -539,7 +539,7 @@ impl NativeDataset {
         let opts = shared.options.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
-            let ds = blocking(move || {
+            let (ds, cloned_jobs) = blocking(move || {
                 let ctl = sparkles::task::Control {
                     deadline,
                     progress,
@@ -555,7 +555,7 @@ impl NativeDataset {
                         } else {
                             Some(decode(&v["graphs"])?)
                         },
-                        ..Default::default()
+                        ..clone_spec(&v)
                     },
                     &ctl,
                 )?;
@@ -569,7 +569,7 @@ impl NativeDataset {
                     },
                 );
                 ds.state().set_reasoning(c.reasoning)?;
-                Ok(ds)
+                Ok((ds, c.report.jobs))
             })
             .await?;
             Ok(NativeDataset {
@@ -580,6 +580,7 @@ impl NativeDataset {
                 }))),
                 read_only: false,
                 handles: Default::default(),
+                cloned_jobs,
             })
         })
     }
@@ -608,6 +609,7 @@ impl NativeDataset {
             shared: Mutex::new(Some(branch)),
             read_only,
             handles: Default::default(),
+            cloned_jobs: None,
         })
     }
     #[napi]
@@ -1742,8 +1744,8 @@ fn run_admin(
             Value::Null
         }
         "cloneTo" => {
-            ds.clone_to_with(text(a, "path")?, &Default::default(), ctl)?;
-            Value::Null
+            let report = ds.clone_to_with(text(a, "path")?, &clone_spec(a), ctl)?;
+            value(report.jobs)?
         }
         "backup" => value(ds.backup(text(a, "path")?)?.display().to_string())?,
         _ => {
@@ -1752,6 +1754,18 @@ fn run_admin(
             )));
         }
     })
+}
+
+/// What a clone copies, from the `jobs` option of its call.
+pub(crate) fn clone_spec(options: &Value) -> sparkles::cloning::Spec {
+    use sparkles::cloning::JobRecords;
+    sparkles::cloning::Spec {
+        jobs: match options["jobs"].as_bool() {
+            Some(true) => JobRecords::Copy,
+            _ => JobRecords::Drop,
+        },
+        ..Default::default()
+    }
 }
 
 fn parse_evidence_json<'a, T: serde::Deserialize<'a>>(args: &'a str) -> sparkles::Result<T> {
