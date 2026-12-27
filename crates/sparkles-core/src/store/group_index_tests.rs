@@ -212,11 +212,9 @@ fn a_search_from_a_speculative_head_waits_for_its_publication() {
     }
 }
 
-/// A commit's staged documents count against the queue's 4 MiB limit with its records
-/// (X09 item 447), at admission as well. A label of 1.5 MiB has a few records but stages a
-/// document that holds the literal in a buffer of 2 MiB. With one such commit queued behind a running fence, a second one does not
-/// fit, so it drains the queue before it joins, and waits for the fence instead of
-/// queueing.
+/// Each staged document holds a literal larger than half the queue limit (X09 item
+/// 447). The records alone would fit together. The first label queues behind the
+/// running fence and the second must drain its predecessors before it can join.
 #[cfg(feature = "text")]
 #[test]
 fn staged_documents_count_against_the_queue_limit() {
@@ -230,29 +228,31 @@ fn staged_documents_count_against_the_queue_limit() {
         thread::spawn(move || label(&s, "b", "bravo"))
     };
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
-    let long = |word: &str| format!("{word} {}", "x".repeat(1536 << 10));
-    let queued_len = || s.group.as_ref().unwrap().queued();
+    let long = |word: &str| format!("{word} {}", "x".repeat(group::MAX_BYTES as usize / 2));
+    let (hit, observed) = mpsc::channel();
+    let points = ["group-staging-text", "group-appended", "group-draining"];
+    for point in points {
+        let hit = hit.clone();
+        s.set_failpoint(point, Some(Arc::new(move |_| hit.send(point).unwrap())));
+    }
+    let admission = || observed.recv_timeout(Duration::from_secs(10)).unwrap();
     let second = {
         let (s, text) = (s.clone(), long("charlie"));
         thread::spawn(move || label(&s, "c", &text))
     };
-    let until = Instant::now() + Duration::from_secs(10);
-    while queued_len() < 1 {
-        assert!(Instant::now() < until, "the first long label did not queue");
-        thread::sleep(Duration::from_millis(1));
-    }
-    let (done, finished) = mpsc::channel();
+    assert_eq!(admission(), "group-staging-text");
+    assert_eq!(admission(), "group-appended");
     let third = {
         let (s, text) = (s.clone(), long("delta"));
-        thread::spawn(move || {
-            let r = label(&s, "d", &text);
-            done.send(()).unwrap();
-            r
-        })
+        thread::spawn(move || label(&s, "d", &text))
     };
-    // the third commit drains instead of joining the queue, and the fence is paused
-    assert!(finished.recv_timeout(Duration::from_millis(300)).is_err());
-    assert_eq!(queued_len(), 1, "a second long label joined a full queue");
+    assert_eq!(admission(), "group-staging-text");
+    assert_eq!(admission(), "group-draining");
+    assert_eq!(s.group.as_ref().unwrap().queued(), 1);
+    assert!(!third.is_finished());
+    for point in points {
+        s.set_failpoint(point, None);
+    }
     resume.send(()).unwrap();
     first.join().unwrap().unwrap();
     second.join().unwrap().unwrap();
