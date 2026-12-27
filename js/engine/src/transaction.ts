@@ -93,7 +93,6 @@ export class Transaction extends Queryable {
     void this.interrupted.catch(() => {});
     this.abortListener = () => this.cancel(options.signal?.reason);
     options.signal?.addEventListener('abort', this.abortListener, { once: true });
-    if (options.signal?.aborted) this.abortListener();
     if (options.timeout !== undefined)
       this.timer = setTimeout(() => this.cancel(new QueryTimeoutError()), options.timeout);
     const warnMs = defaults.longTransactionWarningMs;
@@ -108,6 +107,8 @@ export class Transaction extends Queryable {
       }, warnMs);
       this.longWarningTimer.unref?.();
     }
+    // last, since ending the transaction clears the timers
+    if (options.signal?.aborted) this.abortListener();
   }
   private cancel(reason: unknown) {
     for (const token of this.tokens) token.cancel();
@@ -222,6 +223,11 @@ export class Transaction extends Queryable {
     if (info.type === 'boolean') {
       void handle.close();
       return { type: 'boolean', value: info.value, plan: info.plan, timing: info.timing };
+    }
+    // a transaction that ended since the answer has already closed its results
+    if (this.ended) {
+      void handle.close().catch(() => {});
+      throw new InvalidInputError('Transaction has ended');
     }
     const result: PullResult<unknown> = new PullResult(
       handle,

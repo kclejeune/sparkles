@@ -101,6 +101,15 @@ import { PreparedQuery, type PrepareOptions } from './prepared.js';
 import { Transaction } from './transaction.js';
 import { Repository } from './repository.js';
 
+/**
+ * The options of a write that commits before the addon answers, so an abort, a timeout or a
+ * close that comes with the answer must not report it as failed.
+ */
+const published = (options: OperationOptions): OperationOptions & { publishedWins: true } => ({
+  ...options,
+  publishedWins: true,
+});
+
 export class Dataset extends Queryable implements QueryAdministration {
   readonly id: string;
   /**
@@ -851,6 +860,10 @@ export class Dataset extends Queryable implements QueryAdministration {
     ref = new WeakRef(pq);
     this.preparedQueries.add(ref);
     this.preparedFinalizer.register(pq, ref, ref);
+    if (this.closing) {
+      await pq.close();
+      throw new InvalidInputError('Dataset is closed');
+    }
     return pq;
   }
   protected read(text: string, options: QueryOptions) {
@@ -874,6 +887,11 @@ export class Dataset extends Queryable implements QueryAdministration {
       handle.close();
       return { type: 'boolean', value: info.value, plan: info.plan, timing: info.timing };
     }
+    // a dataset that started to close since the answer has already closed its results
+    if (this.closing) {
+      void handle.close().catch(() => {});
+      throw new InvalidInputError('Dataset is closed');
+    }
     const r = new PullResult<unknown>(handle, options, () => this.results.delete(r), info);
     this.results.add(r);
     return r as unknown as BindingsResult | QuadsResult;
@@ -882,7 +900,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     supportedOptions('Update', options, updateKeys);
     return updateResult(
       await this.run<string>(
-        options,
+        published(options),
         (cancel) => this.handle.update(text, wireOptions(options), cancel),
         true,
       ),
@@ -1029,7 +1047,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     // not turn the result into an error. Closing still cancels a write that waits for
     // the writer or has not published.
     return this.run(
-      { publishedWins: true } as OperationOptions,
+      published({}),
       (cancel) => {
         try {
           const { data } = request;
@@ -1106,6 +1124,11 @@ export class Dataset extends Queryable implements QueryAdministration {
       this.family,
     );
     this.transactions.add(tx);
+    // a dataset that started to close since the answer has already ended its transactions
+    if (this.closing) {
+      await tx.rollback();
+      throw new InvalidInputError('Dataset is closed');
+    }
     return tx;
   }
   async transaction<T>(
@@ -1174,7 +1197,7 @@ export class Dataset extends Queryable implements QueryAdministration {
       try {
         const result = JSON.parse(
           await this.run<string>(
-            options,
+            published(options),
             (cancel) => this.handle.loadBuffer(whole, json, cancel, progress.callback),
             true,
           ),
@@ -1186,7 +1209,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     }
     try {
       return await this.run(
-        options,
+        published(options),
         async (cancel, signal) => {
           const upload = await this.handle.loadStart(json, cancel, progress.callback, held);
           // The worker can stop before the input ends: it fails on a bad prefix, or it
@@ -1304,7 +1327,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     try {
       const result = JSON.parse(
         await this.run<string>(
-          options,
+          published(options),
           (cancel) => this.handle.loadPaths(paths, json, cancel, progress.callback),
           true,
         ),

@@ -312,10 +312,9 @@ export class Catalog {
             token,
             progress.callback,
           );
-          if (this.closed || signal?.aborted || timedOut) {
+          // the catalog holds the clone by now, so a late abort or timeout does not undo it
+          if (this.closed) {
             await handle.close();
-            signal?.throwIfAborted();
-            if (timedOut) throw new QueryTimeoutError();
             throw new InvalidInputError('Catalog is closed');
           }
           const ds = Dataset.fromNative(handle, null, this.options);
@@ -404,10 +403,9 @@ export class Catalog {
         cancel,
         progress.callback,
       );
-      if (this.closed || signal?.aborted || timedOut) {
+      // the catalog holds the dataset by now, so a late abort or timeout does not undo it
+      if (this.closed) {
         await handle.close();
-        signal?.throwIfAborted();
-        if (timedOut) throw new QueryTimeoutError();
         throw new InvalidInputError('Catalog is closed');
       }
       const ds = Dataset.fromNative(handle, null, this.options);

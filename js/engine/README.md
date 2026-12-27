@@ -69,6 +69,10 @@ sets the process limit, which defaults to the number of cores. Queries,
 updates, loads and transactions accept an abort `signal` and a millisecond
 `timeout`.
 
+A call reads its options when it starts, so the caller may reuse or change the object
+afterwards. An update or load that has committed returns its result, even if an abort, a
+timeout or a close races with completion.
+
 ## Query inference
 
 `await ds.reasoning.querySetting()` returns the saved policy or `null`.

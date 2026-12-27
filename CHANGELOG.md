@@ -304,6 +304,22 @@
   hold one.
 - Python pattern lookups on a dataset in memory copy the pattern's IRIs into the quads.
 
+### Cancellation in the Node.js packages
+
+- Requests of `@sparkles-rdf/client` keep their abort signal and timeout after a garbage
+  collection. A stalled answer could wait forever before. A write that is aborted before it
+  is sent no longer reaches the server, and `transferIdleTimeout` also bounds the read of
+  the CSRF token.
+- Calls of `@sparkles-rdf/engine` and `client.request()` read their options once, so a
+  caller may change its options object while a call runs.
+- Updates, loads, clones and restores of the engine report their result once they have
+  committed, even if an abort, a timeout or a close races with the answer.
+- A transaction that begins while its dataset closes no longer keeps the writer, and results
+  that arrive after their transaction or dataset ended are closed. A failed match that
+  nobody reads no longer raises an unhandled rejection.
+- `ds.changes({ after })` starts after the given commit. It threw an `UnsupportedError`
+  before.
+
 ### Small transaction writes in the bindings
 
 - `sparkles::embed::TxnWorker::try_here` runs its closure on the transaction's thread and

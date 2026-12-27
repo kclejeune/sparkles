@@ -90,7 +90,8 @@ export class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       this.batchLength = this.batch.length;
     }
     options.signal?.addEventListener('abort', this.abort, { once: true });
-    if (options.signal?.aborted) this.abort();
+    // once the caller has registered the result, since closing it takes it off again
+    if (options.signal?.aborted) queueMicrotask(this.abort);
   }
   [Symbol.asyncIterator]() {
     return this;
@@ -431,6 +432,8 @@ export function readyQuads(quads: RDF.Quad[], closed: () => boolean) {
  * hands its items out without waiting for a promise first.
  */
 export function deferredQuads(source: QuadsResult | Promise<QuadsResult>) {
+  // a failed match reports to whoever reads it, and one that nobody reads stays quiet
+  if (source instanceof Promise) source.catch(() => {});
   return {
     [Symbol.asyncIterator](): AsyncIterator<RDF.Quad> {
       let it: AsyncIterator<RDF.Quad> | undefined =
