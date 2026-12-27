@@ -22,7 +22,7 @@ FULL_TASKS = {
     "fmt:check", "ui:fmt:check", "node:fmt:check", "lint:shell", "lint:doc-paths",
     "test:bench-scripts", "api:check", "client:types:check", "lint", "ui:check",
     "fmt:wasm", "py:lint", "jvm:lint", "node:lint", "test", "ui:test", "py:test",
-    "jvm:rust-test", "jvm:test", "node:test", "node:client:check", "licenses:check",
+    "jvm:rust-test", "jvm:test", "node:test:common", "node:test:client", "node:test:engine", "node:client:check", "licenses:check",
     "test:quickstart",
 }
 FAST_TASKS = {

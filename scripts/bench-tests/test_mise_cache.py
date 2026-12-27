@@ -58,7 +58,7 @@ class CacheKeys(unittest.TestCase):
     def test_ambient_inputs_invalidate_verdicts(self):
         # usage flags with env defaults alone do not change keys on mise 2026.10.17.
         for task, variable in [
-            ("jvm:test", "JVM_PROFILE"), ("node:test", "NODE_PROFILE"),
+            ("jvm:test", "JVM_PROFILE"), ("node:test:engine", "NODE_PROFILE"),
             ("py:test", "PY_PROFILE"), ("py:test", "SPARKLES_PY_OLDEST"),
             ("py:test", "SPARKLES_TEST_NETWORK"), ("lint", "CARGO_PROFILE_DEV_LTO"),
             ("test", "SPARKLES_TEST_NETWORK"),
@@ -76,7 +76,7 @@ class CacheKeys(unittest.TestCase):
             ("website:check", "website/pnpm-workspace.yaml"),
             ("website:check", "docs/guides/example.md"), ("ui:test", "testsuite/read-receipt/v1.json"),
             ("jvm:test", "scripts/jvm-native.sh"), ("jvm:test", "testsuite/jena-clients/Example.java"),
-            ("node:test", "scripts/node-native.sh"), ("node:test", "docs/openapi.json"),
+            ("node:test:engine", "scripts/node-native.sh"), ("node:test:client", "docs/openapi.json"),
             ("py:test", "testsuite/consolidation/results.json"), ("lint", "clippy.toml"),
         ]:
             with self.subTest(task=task, source=source):

@@ -125,12 +125,12 @@ class Selection(unittest.TestCase):
             for t in gs.GROUPS[group]:
                 self.assertIn(t, ci, f)
         ci = self.ci(["scripts/install-mbx-container.sh"])
-        for t in ["py:test", "node:test"]:
+        for t in ["py:test", "node:test:client", "node:test:engine"]:
             self.assertIn(t, ci)
         self.assertIn("jvm:test", ci)
         # The other workflows and the documentation select no binding.
         for f in [".github/workflows/ci.yml", ".github/workflows/server-artifacts.yml", "docs/FEATURES.md"]:
-            for t in ["py:test", "jvm:test", "node:test"]:
+            for t in ["py:test", "jvm:test", "node:test:client", "node:test:engine"]:
                 self.assertNotIn(t, self.ci([f]), f)
 
     def test_engine_changes_outside_sparql_skip_conformance_and_bindings(self):
@@ -139,7 +139,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(s["spill"], [])
         for t in ["lint", "test", "test:quickstart", "fmt:wasm"]:
             self.assertIn(t, s["ci"])
-        for t in ["py:lint", "py:test", "jvm:test", "node:test", "ui:test"]:
+        for t in ["py:lint", "py:test", "jvm:test", "node:test:client", "node:test:engine", "ui:test"]:
             self.assertNotIn(t, s["ci"])
 
     def test_sparql_code_runs_the_conformance_suites(self):
@@ -171,21 +171,37 @@ class Selection(unittest.TestCase):
             "jvm/sparkles-jena/src/main/kotlin/A.kt": ["jvm:lint", "jvm:rust-test", "jvm:test"],
             "testsuite/jena-clients/JenaClients.java": ["jvm:lint", "jvm:rust-test", "jvm:test"],
             "crates/sparkles-ffi/src/lib.rs": ["jvm:lint", "jvm:rust-test", "jvm:test"],
-            "js/client/src/x.ts": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
-            "crates/sparkles-node/src/lib.rs": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
-            "ui/scripts/seed-design.mjs": gs.GROUPS["node"],
-            "ui/scripts/ask-stub.mjs": gs.GROUPS["node"],
+            "js/client/src/x.ts": gs.GROUPS["node-client"],
+            "js/engine/test/x.mjs": gs.GROUPS["node-engine"],
+            "js/common/src/x.ts": gs.GROUPS["node"],
+            "crates/sparkles-node/src/lib.rs": gs.GROUPS["node-engine"],
+            "ui/scripts/seed-design.mjs": gs.GROUPS["node-client"],
+            "ui/scripts/ask-stub.mjs": gs.GROUPS["node-client"],
         }
         binding = {t for ts in cases.values() for t in ts}
         for f, want in cases.items():
             got = [t for t in self.ci([f]) if t in binding]
             self.assertEqual(got, want, f)
 
+    def test_node_suites_select_only_their_own_builds(self):
+        for path, selected, excluded in [
+            ("js/client/src/index.ts", "client", "engine"),
+            ("js/engine/src/index.ts", "engine", "client"),
+        ]:
+            ci = self.ci([path])
+            self.assertIn("node:test:" + selected, ci)
+            self.assertNotIn("node:test:" + excluded, ci)
+        self.assertNotIn("node:lint", self.ci(["js/client/src/index.ts"]))
+        for path, task in [("testsuite/consolidation/results.json", "node:test:client"),
+                           ("testsuite/memory/demo21-core.json", "node:test:engine")]:
+            self.assertIn(task, self.ci([path]))
+            self.assertIn("py:test", self.ci([path]))
+
     def test_the_public_surface_runs_every_binding(self):
         for f in ["crates/sparkles/src/lib.rs", "crates/sparkles/bindings.toml", "docs/openapi.json",
                   "docs/api-compatibility.toml", "testsuite/api/x.json"]:
             ci = self.ci([f])
-            for t in ["py:test", "jvm:test", "node:test"]:
+            for t in ["py:test", "jvm:test", "node:test:client", "node:test:engine"]:
                 self.assertIn(t, ci, f)
 
     def test_ui_runs_the_ui_checks(self):
@@ -212,7 +228,7 @@ class Selection(unittest.TestCase):
         s = self.sel(["Cargo.lock"], ["sparkles-fmt", "sparkles-server"], {"Cargo.lock": (LOCK, bumped)})
         for t in ["lint", "test", "licenses:check", "test:quickstart"] + BASE:
             self.assertIn(t, s["ci"])
-        for t in ["py:test", "jvm:test", "node:test", "ui:test"]:
+        for t in ["py:test", "jvm:test", "node:test:client", "node:test:engine", "ui:test"]:
             self.assertNotIn(t, s["ci"])
         self.assertEqual(s["conformance"], [])
         self.assertEqual(s["spill"], [])
@@ -267,13 +283,15 @@ class Selection(unittest.TestCase):
         self.assertIn("test:quickstart", ci)
         self.assertIn("ui:test", ci)
 
-    def test_a_broken_jvm_native_task_runs_the_jvm_test(self):
-        # jvm:test does not name jvm:native in mise.toml, but scripts/ci.sh builds it first.
+    def test_jvm_test_owns_native_generation(self):
+        self.assertNotIn("jvm:test", gs.PREP_TASKS)
+        for script in ["scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py"]:
+            self.assertIn("jvm:test", self.ci([script]))
         real = (ROOT / "mise.toml").read_text()
         broken = real.replace('run = "mbx sparkles-task -- scripts/jvm-native.sh"', 'run = "false"', 1)
         self.assertNotEqual(real, broken)
         ci = gs.select(["mise.toml"], "none", lambda p: (real, broken))[0]["ci"]
-        self.assertIn("jvm:test", ci)
+        self.assertNotIn("jvm:test", ci)
 
     def test_manifests_build_scripts_and_nested_test_directories_run_the_screen(self):
         for f in ["crates/sparkles-owl/Cargo.toml", "crates/sparkles-shacl/build.rs",

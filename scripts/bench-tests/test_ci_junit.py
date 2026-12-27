@@ -111,7 +111,7 @@ if task == "test":
         result = subprocess.run(["bash", "-c", script], check=False)
         if result.returncode:
             sys.exit(result.returncode)
-elif task == "node:test":
+elif task == "node:test:client":
     (root / "target/nextest/default/junit.xml").write_text("overwritten by later task")
 """
         for name, script in tools.items():
@@ -159,7 +159,7 @@ elif task == "node:test":
         if replayed_log is not None:
             env["REPLAYED_LOG"] = replayed_log
         env.pop("SPARKLES_CI_LEASED", None)
-        tasks = ["test", "node:test"] if later else ["test"]
+        tasks = ["test", "node:test:client"] if later else ["test"]
         result = subprocess.run(
             ["bash", "scripts/ci.sh", "--jobs", "1", "--changed", "fixture-base", *tasks],
             check=False,

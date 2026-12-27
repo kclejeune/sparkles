@@ -100,7 +100,7 @@ class BoxingtonContracts(unittest.TestCase):
 
     def ci_setup(self, check):
         """Put scripts/ci.sh in the contract workspace with a mise stand-in whose prepare
-        step builds and whose `jvm:test` check runs `check`, and return its environment."""
+        step builds and whose `node:test:common` check runs `check`, and return its environment."""
         (self.workspace / "scripts").mkdir(exist_ok=True)
         for name in ("ci.sh", "cargo-sparkles-task"):
             shutil.copy2(ROOT / "scripts" / name, self.workspace / "scripts" / name)
@@ -111,9 +111,9 @@ class BoxingtonContracts(unittest.TestCase):
             "#!/bin/sh\n"
             "for task; do :; done\n"
             'case "$task" in\n'
-            "  jvm:native) exec mbx build --offline ;;\n"
+            "  node:build:common) exec mbx build --offline ;;\n"
             # The collection that removed a gate's target between two of its tasks, forced.
-            f"  jvm:test) {check} ;;\n"
+            f"  node:test:common) {check} ;;\n"
             "  *) exit 8 ;;\n"
             "esac\n"
         )
@@ -123,7 +123,7 @@ class BoxingtonContracts(unittest.TestCase):
         return env
 
     def ci_run(self, leased):
-        """Run scripts/ci.sh on `jvm:test`, whose check collects the target before it reads
+        """Run scripts/ci.sh on `node:test:common`, whose check collects the target before it reads
         what prepare built."""
         env = self.ci_setup(
             'mbx clean "$PWD" || exit 9; test -e target/debug/libsparkles_mbx_contract.rlib'
@@ -133,7 +133,7 @@ class BoxingtonContracts(unittest.TestCase):
             # ci.sh did before it took one itself.
             env["SPARKLES_CI_LEASED"] = "1"
         result = subprocess.run(
-            ["bash", "scripts/ci.sh", "jvm:test"], cwd=self.workspace, env=env,
+            ["bash", "scripts/ci.sh", "node:test:common"], cwd=self.workspace, env=env,
             capture_output=True, text=True, timeout=120,
         )
         summary = (self.workspace / ".artifacts/ci/summary.txt").read_text()
@@ -143,7 +143,7 @@ class BoxingtonContracts(unittest.TestCase):
         result, summary = self.ci_run(leased=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(summary, r"prepare\s+pass")
-        self.assertRegex(summary, r"jvm:test\s+pass")
+        self.assertRegex(summary, r"node:test:common\s+pass")
         self.assertTrue((self.workspace / "target").exists(), "collector removed a leased target")
         self.mbx("clean", str(self.workspace))
         self.assertFalse((self.workspace / "target").exists(), "ci.sh did not release its lease")
@@ -153,13 +153,13 @@ class BoxingtonContracts(unittest.TestCase):
         result, summary = self.ci_run(leased=False)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertRegex(summary, r"prepare\s+pass")
-        self.assertRegex(summary, r"jvm:test\s+FAIL")
+        self.assertRegex(summary, r"node:test:common\s+FAIL")
 
     def test_terminated_ci_run_stops_its_tasks_and_releases_the_lease(self):
         started = self.root / "check-started"
         env = self.ci_setup(f'touch "{started}"; exec sleep 60')
         run = subprocess.Popen(
-            ["bash", "scripts/ci.sh", "jvm:test"], cwd=self.workspace, env=env,
+            ["bash", "scripts/ci.sh", "node:test:common"], cwd=self.workspace, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         self.addCleanup(lambda: run.poll() is None and run.kill())
@@ -174,7 +174,7 @@ class BoxingtonContracts(unittest.TestCase):
         _, stderr = run.communicate(timeout=30)
         self.assertEqual(run.returncode, 130, stderr)
         summary = (self.workspace / ".artifacts/ci/summary.txt").read_text()
-        self.assertRegex(summary, r"jvm:test\s+stopped")
+        self.assertRegex(summary, r"node:test:common\s+stopped")
         # The holder ends with the script, so the next collection may take the target.
         deadline = time.monotonic() + 15
         while (self.workspace / "target").exists():

@@ -51,7 +51,7 @@ CI_TASKS = [
     "fmt:check", "ui:fmt:check", "node:fmt:check", "lint:shell", "lint:doc-paths", "api:check",
     "test:bench-scripts", "lint", "ui:check", "fmt:wasm", "py:lint", "jvm:lint", "node:lint",
     "test", "test:quickstart", "ui:test", "client:types:check", "py:test", "jvm:rust-test",
-    "jvm:test", "node:test", "node:client:check", "licenses:check",
+    "jvm:test", "node:test:common", "node:test:client", "node:test:engine", "node:client:check", "licenses:check",
 ]
 CONFORMANCE = ["w3c", "shacl", "shex"]
 SPILL = ["plain", "encrypted"]
@@ -59,8 +59,7 @@ SPILL = ["plain", "encrypted"]
 # Groups of checks. `all` is every check above. `rust` is Clippy and the Rust tests, which
 # run for the packages that changed-crates.py chooses rather than through a rule.
 GROUPS = {
-    # Cheap checks that run in every gate. Their task cache skips them when nothing they
-    # read has changed.
+    # Cheap checks that run in every gate.
     "base": ["fmt:check", "lint:shell", "lint:doc-paths", "api:check", "test:bench-scripts", "client:types:check"],
     "rust": ["lint", "test", "licenses:check"],
     "licenses": ["licenses:check"],
@@ -69,7 +68,9 @@ GROUPS = {
     "ui": ["ui:fmt:check", "ui:check", "ui:test", "licenses:check"],
     "py": ["py:lint", "py:test"],
     "jvm": ["jvm:lint", "jvm:rust-test", "jvm:test"],
-    "node": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
+    "node": ["node:fmt:check", "node:lint", "node:test:common", "node:test:client", "node:test:engine", "node:client:check"],
+    "node-client": ["node:fmt:check", "node:test:client", "node:client:check"],
+    "node-engine": ["node:fmt:check", "node:lint", "node:test:engine"],
     "conformance": [],
     "spill": [],
 }
@@ -173,10 +174,14 @@ RULES = [
     # The JVM tests compile and run the Jena client checks.
     (["crates/sparkles-ffi/*", "jvm/*", "testsuite/jena-clients/*", "scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py"],
      ["base", "jvm"]),
-    ([
-        "crates/sparkles-node/*", "js/*", "scripts/node-native.sh",
-        "ui/scripts/ask-stub.mjs", "ui/scripts/seed-design.mjs", "ui/scripts/server-process.mjs",
-    ], ["base", "node"]),
+    (["js/client/*", "ui/scripts/ask-stub.mjs", "ui/scripts/seed-design.mjs", "ui/scripts/server-process.mjs"],
+     ["base", "node-client"]),
+    (["js/engine/*", "crates/sparkles-node/*", "scripts/node-native.sh"], ["base", "node-engine"]),
+    (["testsuite/memory/demo21-core.json"], ["py", "node-engine"]),
+    (["testsuite/consolidation/results.json"], ["py", "node-client"]),
+    (["testsuite/formats/*/fixture.tar.gz"], ["py"]),
+    (["docs/openapi.json", "testsuite/settings/enable-ingest.json", "testsuite/read-receipt/v1.json",
+      "crates/sparkles-core/src/sparql/algosvc.rs"], ["ui"]),
     (BINDING_SURFACE, ["base", "py", "jvm", "node"]),
     (CONFORMANCE_PATHS, ["conformance"]),
     (SPILL_PATHS, ["spill"]),
@@ -290,7 +295,8 @@ PREP_TASKS = {
     "lint": ["ui:build"], "lint:features": ["ui:build"], "test": ["ui:build"], "test:features": ["ui:build"],
     "test:quickstart": ["ui:build"], "ui:check": ["ui:build"], "ui:test": ["ui:build"],
     "licenses:check": ["ui:build"], "ui:fmt:check": ["ui:install"], "node:fmt:check": ["node:install"],
-    "node:client:check": ["node:install"], "node:test": ["node:build"], "jvm:test": ["jvm:native"],
+    "node:client:check": ["node:install"], "node:test:common": ["node:build:common"],
+    "node:test:client": ["node:build:client", "ui:build"], "node:test:engine": ["node:build:engine"],
 }
 # The packages whose code the conformance suites check.
 CONFORMANCE_PACKAGES = {"sparkles-core", "sparkles-geometry", "sparkles-io", "sparkles-shacl", "sparkles-shaclc", "sparkles-shex"}
@@ -402,7 +408,8 @@ def test_only(path):
 
 def groups_of(path):
     """The groups of checks that a change to PATH selects, or None when no rule covers it."""
-    found = None
+    # Shared contracts and unclassified workspace files can affect all three packages.
+    found = {"base", "node"} if path.startswith("js/") and not path.startswith(("js/client/", "js/engine/")) else None
     for patterns, groups in RULES:
         if any(fnmatch.fnmatchcase(path, p) for p in patterns):
             if found is None:

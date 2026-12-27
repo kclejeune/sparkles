@@ -2,8 +2,7 @@
 # Run the CI tasks of mise.toml with one log per task, a line for each task as it
 # finishes, and a summary at the end (`mise run ci`, `mise run ci:fast`).
 #
-# The shared prerequisites (the UI build, the Node addon and the JVM native library) are
-# built first. The checks then run with `mise run --skip-deps`, cheap ones first, so a
+# The UI and TypeScript builds run first. The checks then run with `mise run --skip-deps`, cheap ones first, so a
 # formatting or lint failure shows up within minutes rather than after the test suites.
 # Every task runs to the end unless --fail-fast is given, and the summary lists every
 # failure with the tail of its log.
@@ -11,9 +10,6 @@
 # While it runs, .artifacts/ci/summary.txt holds each task's state and time, so another
 # terminal or an agent can follow it with `cat .artifacts/ci/summary.txt`. Logs are in
 # .artifacts/ci/logs/<task>.log.
-#
-# Checks whose inputs are unchanged since they last passed are skipped through mise's task
-# cache (see the task caching section of mise.toml).
 #
 # Usage: scripts/ci.sh [--fast] [--changed BASE] [--exhaustive-features] [--fail-fast] [--force] [--jobs N] [task...]
 #   --fast       formatting, shell checks, doc paths, workspace Clippy and Rust tests
@@ -29,7 +25,7 @@
 #   --fail-fast  stop the remaining tasks after the first failure
 #   --force      run every check even when the task cache has a pass for it
 #   --jobs N     tasks run at once (default 2). Cargo tasks share one build lock, so more
-#                jobs mostly help the UI, JVM and Node tasks. `test` and `node:test` never
+#                jobs mostly help the UI, JVM and Node tasks. `test` and `node:test:client` never
 #                run at the same time, because each links target/debug/sparkles with other
 #                features (see links_server below). `test:features` takes turns with them
 #                for the same reason.
@@ -55,7 +51,7 @@ main() {
     fmt:check ui:fmt:check node:fmt:check lint:shell lint:doc-paths api:check test:bench-scripts
     lint ui:check fmt:wasm py:lint jvm:lint node:lint
     test test:quickstart ui:test client:types:check
-    py:test jvm:rust-test jvm:test node:test node:client:check licenses:check
+    py:test jvm:rust-test jvm:test node:test:common node:test:client node:test:engine node:client:check licenses:check
   )
   fast=(fmt:check lint:shell lint:doc-paths api:check client:types:check lint test)
 
@@ -83,6 +79,7 @@ main() {
         sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
         exit 0
         ;;
+      node:test) tasks+=(node:test:common node:test:client node:test:engine) ;;
       *) tasks+=("$1") ;;
     esac
     shift
@@ -112,8 +109,7 @@ main() {
   # The run holds one lease on the checkout's managed target from here to its end. Boxington
   # collects a whole target whose lease nobody holds, for its size budget or a short disk,
   # and every task is a separate mbx command. Without this lease, a collection between two
-  # tasks removes what the earlier ones built, such as the JVM library that prepare built
-  # for jvm:test. The holder is `mbx sparkles-task` (scripts/cargo-sparkles-task) around a
+  # tasks removes what the earlier ones built. The holder is `mbx sparkles-task` around a
   # command that reports once mbx holds the lease and then waits for this script to close
   # its input, which happens however the script ends. SPARKLES_CI_LEASED tells a nested
   # run, such as a test of this script, that an outer command holds the lease.
@@ -158,8 +154,9 @@ main() {
       lint | lint:features | test | test:features | test:quickstart | ui:check | ui:test | licenses:check) prep+=(ui:build) ;;
       ui:fmt:check) prep+=(ui:install) ;;
       node:fmt:check | node:client:check) prep+=(node:install) ;;
-      node:test) prep+=(node:build) ;;
-      jvm:test) prep+=(jvm:native) ;;
+      node:test:common) prep+=(node:build:common) ;;
+      node:test:client) prep+=(node:build:client ui:build) ;;
+      node:test:engine) prep+=(node:build:engine) ;;
     esac
   done
   mapfile -t prep < <(printf '%s\n' "${prep[@]}" | sort -u | sed '/^$/d')
@@ -233,7 +230,7 @@ main() {
       [ ${#local_args[@]} -eq 0 ] || local_args+=(:::)
       local_args+=("$t")
     done
-    if mise run --output interleave "${local_args[@]}" > "$out/logs/$key.log" 2>&1; then
+    if mise run --jobs "$jobs" --output interleave "${force[@]}" "${local_args[@]}" > "$out/logs/$key.log" 2>&1; then
       echo "pass $((SECONDS - t0))s" > "$out/state/$key"
       printf 'PASS %-20s %5ds\n' prepare "$((SECONDS - t0))"
     else
@@ -253,14 +250,14 @@ main() {
   # links_server <task>: whether the task links target/debug/sparkles. `test` builds it
   # with the features of the workspace's dev-dependencies (sparkles-fmt's fault-injection
   # among them), which tests such as the formatter's refused-output checks rely on, and
-  # `node:test` builds the server alone without them. Cargo replaces the one file with
+  # `node:test:client` builds the server alone without them. Cargo replaces the one file with
   # whichever link finishes last, so two such tasks at once would run one's tests on the
   # other's binary. Building each into its own target directory would cost a second
   # build of the server, so they take turns instead. `test:features` links it with one
   # optional feature set after another, so it takes turns too.
   links_server() {
     case "$1" in
-      test | test:features | test:quickstart | node:test) return 0 ;;
+      test | test:features | test:quickstart | node:test:client) return 0 ;;
       *) return 1 ;;
     esac
   }

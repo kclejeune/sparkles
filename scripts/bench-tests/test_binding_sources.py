@@ -104,8 +104,8 @@ class BindingSources(unittest.TestCase):
             self.assertIn("@group:binding-deps", sources, task)
             self.assertIn(f"@group:{own}", sources, task)
             self.assertNotIn("@group:rust", sources, task)
-        # node:test starts a debug server, so it keeps every Rust input
-        self.assertIn("@group:rust", tasks["node:test"]["sources"])
+        # node:test:client starts a debug server, so it keeps every Rust input
+        self.assertIn("@group:rust", tasks["node:test:client"]["sources"])
 
 
 if __name__ == "__main__":

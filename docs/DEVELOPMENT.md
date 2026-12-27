@@ -269,17 +269,17 @@ optional-feature lint and stripped-server tests run only when requested with
 `--exhaustive-features` or their task names. This flag also adds those checks to a
 named task selection or the fast gate.
 
-`mise run ci` builds the UI, the Node addon and the JVM native library once, then runs
+`mise run ci` prepares the UI and TypeScript packages, then runs
 the checks with the cheap ones first. It prints a line as each task passes or fails, and
 it writes each task's output to `.artifacts/ci/logs/<task>.log`. While it runs,
 `.artifacts/ci/summary.txt` shows which tasks are waiting, running, passed or failed, with
 their times. Every task runs to the end, and the final summary repeats the last lines of
 each failed task's log. `--fail-fast` stops after the first failure, `--jobs N` runs more
 tasks at once, and naming tasks runs only those, as in `mise run ci lint test`. Only
-one run at a time can use a checkout. `test`, `test:features` and `node:test` take turns
+one run at a time can use a checkout. `test`, `test:features`, `test:quickstart` and `node:test:client` take turns
 whatever the `--jobs` value, because each links `target/debug/sparkles` with other
 features. The binary of `test` has the formatter's fault injection, which its
-refused-output tests need, and a concurrent `node:test` would replace it with a build
+refused-output tests need, and a concurrent `node:test:client` would replace it with a build
 without it.
 
 The checks run on every invocation. Boxington, Gradle and pnpm still reuse their own
@@ -1008,7 +1008,10 @@ describes publication to Maven Central.
 ```sh
 pnpm --dir js install --frozen-lockfile
 mise run node:build         # host addon and TypeScript packages
-mise run node:test          # registered runtime/protocol/lifecycle tests
+mise run node:test          # all three suites
+mise run node:test:common   # shared contracts
+mise run node:test:client   # remote protocol with a debug server
+mise run node:test:engine   # native addon and lifecycle tests
 mise run node:lint          # default-feature and feature-free native checks
 mise run node:client:gen    # regenerate from docs/openapi.json
 mise run node:client:check  # verify generated types are current
