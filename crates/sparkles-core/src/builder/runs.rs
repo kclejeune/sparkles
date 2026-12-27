@@ -12,6 +12,7 @@
 use super::codec;
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::index::{Key, decode_varints_strided, encode_deltas};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -23,6 +24,10 @@ use tempfile::TempPath;
 
 /// Keys per block of a run file.
 pub(super) const RUN_BLOCK: usize = 32 * 1024;
+/// The most runs of a merge that each get a reader thread. A wider merge decodes them in
+/// the merging thread. A reader holds a codec context and up to four decoded blocks of
+/// 1 MiB, so the readers of one merge stay near 32 MiB.
+pub(super) const MAX_READERS: usize = 8;
 /// Decoded blocks a reader thread keeps ahead of the merge.
 const READ_AHEAD: usize = 2;
 /// Bytes of a block header: rows and four column lengths.
@@ -884,14 +889,20 @@ impl<'a, const N: usize> Regroup<'a, N> {
         }
     }
 
+    /// Whether `k` belongs to another group than the last key.
     #[inline]
-    pub(super) fn push(&mut self, k: Key, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
-        if self.cur != Some(k[0]) {
-            self.finish(out)?;
-            self.cur = Some(k[0]);
-        }
+    fn starts_group(&self, k: &Key) -> bool {
+        self.cur != Some(k[0])
+    }
+
+    /// Add a key of the current group. `room` is called with the rows that the buffer is
+    /// about to hold before it grows.
+    #[inline]
+    fn add(&mut self, k: Key, room: &mut impl FnMut(usize) -> Result<()>) -> Result<()> {
+        self.cur = Some(k[0]);
         if self.buf.len() == self.buf.capacity() {
             let cap = self.buf.len().saturating_mul(2).max(4).min(self.budget);
+            room(cap)?;
             self.buf.reserve_exact(cap - self.buf.len());
         }
         debug_assert!(N == 3 || (N == 2 && k[3] == crate::id::Id::DEFAULT_GRAPH.0));
@@ -902,15 +913,12 @@ impl<'a, const N: usize> Regroup<'a, N> {
         Ok(())
     }
 
-    fn key(&self, row: &[u64; N]) -> Key {
-        [
-            self.cur.unwrap(),
-            row[0],
-            row[1],
-            row.get(2)
-                .copied()
-                .unwrap_or(crate::id::Id::DEFAULT_GRAPH.0),
-        ]
+    #[inline]
+    pub(super) fn push(&mut self, k: Key, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
+        if self.starts_group(&k) {
+            self.finish(out)?;
+        }
+        self.add(k, &mut |_| Ok(()))
     }
 
     fn spill(&mut self) -> Result<()> {
@@ -930,7 +938,8 @@ impl<'a, const N: usize> Regroup<'a, N> {
                 self.fan_in.min(4),
                 &Default::default(),
                 |range, block| {
-                    block.extend(self.buf[range].iter().map(|row| self.key(row)));
+                    let leader = self.cur.unwrap();
+                    block.extend(self.buf[range].iter().map(|row| key(leader, row)));
                 },
             )
         })?;
@@ -943,20 +952,22 @@ impl<'a, const N: usize> Regroup<'a, N> {
         Ok(())
     }
 
-    /// Emit the current run of first columns.
-    pub(super) fn finish(&mut self, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
+    /// The current group, sorted. The next key starts another one.
+    fn take(&mut self) -> Result<Option<Group<N>>> {
+        let Some(leader) = self.cur.take() else {
+            return Ok(None);
+        };
         if self.spills.is_empty() {
             if self.buf.len() >= PAR_SORT_MIN {
                 self.pool.install(|| self.buf.par_sort_unstable());
             } else {
                 self.buf.sort_unstable();
             }
-            for row in &self.buf {
-                out(self.key(row))?;
-            }
         } else {
             if !self.buf.is_empty() {
+                self.cur = Some(leader);
                 self.spill()?;
+                self.cur = None;
             }
             self.buf = Vec::new();
             let bytes = compact(&mut self.spills, self.fan_in, self.interrupt.as_ref())?;
@@ -964,23 +975,194 @@ impl<'a, const N: usize> Regroup<'a, N> {
                 .spilled_bytes
                 .checked_add(bytes)
                 .ok_or_else(|| Error::invalid("spill byte count overflow"))?;
-            let mut cursors = self
-                .spills
-                .iter()
-                .map(|p| Cursor::inline(p))
-                .collect::<Result<Vec<_>>>()?;
-            merge(&mut cursors, &mut *out)?;
-            for p in self.spills.drain(..) {
+        }
+        Ok(Some(Group {
+            leader,
+            rows: std::mem::take(&mut self.buf),
+            spills: std::mem::take(&mut self.spills),
+        }))
+    }
+
+    /// Emit the current group.
+    pub(super) fn finish(&mut self, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
+        if let Some(group) = self.take()? {
+            let mut rows = group.emit(false, out)?;
+            // a large group's buffer is not kept for the many small ones after it
+            if rows.capacity() <= PAR_SORT_MIN * 16 {
+                rows.clear();
+                self.buf = rows;
+            }
+        }
+        Ok(())
+    }
+
+    /// Regroup the batches that `feed` passes on while a thread of its own emits the
+    /// groups before the current one to `out`, so that `feed` does not wait for them.
+    /// The groups in memory hold at most the rows of one budget together, and at most
+    /// [`Waiting::SPILLED`] groups before the current one are on disk.
+    pub(super) fn overlapped(
+        &mut self,
+        feed: impl FnOnce(&mut dyn FnMut(Key) -> Result<()>) -> Result<()>,
+        mut out: impl FnMut(Key) -> Result<()> + Send,
+    ) -> Result<()> {
+        let waiting = Waiting::default();
+        let budget = self.budget;
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel::<Group<N>>();
+            let waiting = &waiting;
+            let emitter = s.spawn(move || {
+                // Also wakes the feeding thread when `out` fails or panics.
+                let _closed = CloseOnDrop(waiting);
+                for group in rx {
+                    let (rows, spilled) = group.size();
+                    drop(group.emit(true, &mut out)?);
+                    waiting.remove(rows, spilled);
+                }
+                Ok(())
+            });
+            let send = |group: Option<Group<N>>| {
+                let Some(group) = group else { return Ok(()) };
+                let (rows, spilled) = group.size();
+                waiting.add(rows, spilled)?;
+                tx.send(group).map_err(|_| Error::Cancelled)
+            };
+            let fed = feed(&mut |k| {
+                if self.starts_group(&k) {
+                    send(self.take()?)?;
+                }
+                self.add(k, &mut |rows| waiting.room(budget - rows))
+            })
+            .and_then(|()| send(self.take()?));
+            drop(tx);
+            // The feeding side sees only that the emitter stopped, not why.
+            match emitter.join() {
+                Ok(Err(e)) if matches!(fed, Ok(()) | Err(Error::Cancelled)) => Err(e),
+                Ok(_) => fed,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
+}
+
+/// The keys of one first column, sorted in memory or in spilled runs.
+struct Group<const N: usize> {
+    leader: u64,
+    rows: Vec<[u64; N]>,
+    spills: Vec<TempPath>,
+}
+
+#[inline]
+fn key<const N: usize>(leader: u64, row: &[u64; N]) -> Key {
+    [
+        leader,
+        row[0],
+        row[1],
+        row.get(2)
+            .copied()
+            .unwrap_or(crate::id::Id::DEFAULT_GRAPH.0),
+    ]
+}
+
+impl<const N: usize> Group<N> {
+    /// The rows it holds memory for, and whether it is on disk.
+    fn size(&self) -> (usize, bool) {
+        (self.rows.capacity(), !self.spills.is_empty())
+    }
+
+    /// Pass the keys to `out` in order and return the row buffer. With `threads`, spilled
+    /// runs are decoded ahead by threads of their own.
+    fn emit(self, threads: bool, out: &mut impl FnMut(Key) -> Result<()>) -> Result<Vec<[u64; N]>> {
+        if self.spills.is_empty() {
+            for row in &self.rows {
+                out(key(self.leader, row))?;
+            }
+        } else {
+            std::thread::scope(|s| {
+                let mut cursors = cursors(s, &self.spills, threads)?;
+                merge(&mut cursors, out)
+            })?;
+            for p in self.spills {
                 p.close()?;
             }
         }
-        // a large run's buffer is not kept for the many small ones after it
-        if self.buf.capacity() > PAR_SORT_MIN * 16 {
-            self.buf = Vec::new();
-        } else {
-            self.buf.clear();
+        Ok(self.rows)
+    }
+}
+
+/// Open `files` for a merge, each decoded ahead by a thread of `scope` when `threads` is
+/// set and there are at most [`MAX_READERS`].
+pub(super) fn cursors<'s>(
+    scope: &'s Scope<'s, '_>,
+    files: &[TempPath],
+    threads: bool,
+) -> Result<Vec<Cursor>> {
+    files
+        .iter()
+        .map(|p| {
+            if threads && files.len() <= MAX_READERS {
+                Ok(Cursor::threaded(scope, p.to_path_buf()))
+            } else {
+                Cursor::inline(p)
+            }
+        })
+        .collect()
+}
+
+/// The groups that [`Regroup::overlapped`] has yet to emit.
+#[derive(Default)]
+struct Waiting {
+    state: Mutex<WaitingState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WaitingState {
+    rows: usize,
+    spilled: usize,
+    closed: bool,
+}
+
+impl Waiting {
+    /// Groups on disk that wait to be emitted or are being emitted.
+    const SPILLED: usize = 2;
+
+    fn wait(&self, ready: impl Fn(&WaitingState) -> bool) -> Result<MutexGuard<'_, WaitingState>> {
+        let mut state = self.state.lock();
+        while !state.closed && !ready(&state) {
+            self.changed.wait(&mut state);
         }
+        if state.closed {
+            return Err(Error::Cancelled);
+        }
+        Ok(state)
+    }
+
+    /// Wait until the waiting groups hold at most `rows` rows.
+    fn room(&self, rows: usize) -> Result<()> {
+        self.wait(|s| s.rows <= rows).map(drop)
+    }
+
+    fn add(&self, rows: usize, spilled: bool) -> Result<()> {
+        let mut state = self.wait(|s| !spilled || s.spilled < Self::SPILLED)?;
+        state.rows += rows;
+        state.spilled += usize::from(spilled);
         Ok(())
+    }
+
+    fn remove(&self, rows: usize, spilled: bool) {
+        let mut state = self.state.lock();
+        state.rows -= rows;
+        state.spilled -= usize::from(spilled);
+        self.changed.notify_all();
+    }
+}
+
+struct CloseOnDrop<'a>(&'a Waiting);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().closed = true;
+        self.0.changed.notify_all();
     }
 }
 
@@ -1250,6 +1432,108 @@ mod tests {
             assert_eq!(got, want, "budget {budget}");
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapped_regroup_matches_the_serial_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input: Vec<Key> = keys(50_000, 7);
+        for (i, k) in input.iter_mut().enumerate() {
+            k.swap(1, 2);
+            // many small groups after the large ones
+            if i % 5 == 0 {
+                k[0] = 100 + (i / 15) as u64;
+            }
+        }
+        input.sort_by_key(|k| k[0]);
+        let pool = super::super::BulkWorkers::new(2);
+        for budget in [1, 100, 1000, 4000, usize::MAX] {
+            // Tiny budgets spill every group, so they get less input.
+            let n = if budget == 1 { 300 } else { input.len() };
+            let mut want = input[..n].to_vec();
+            want.sort_unstable();
+            let mut rg = Regroup::<3>::new(pool.get().unwrap(), dir.path(), "t", budget, 3, None);
+            let mut got = Vec::new();
+            rg.overlapped(
+                |add| input[..n].iter().try_for_each(|&k| add(k)),
+                |k| {
+                    got.push(k);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(got == want, "budget {budget}");
+            assert_eq!(rg.spilled_bytes > 0, budget <= 1000);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapped_regroup_stops_on_errors_of_either_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = super::super::BulkWorkers::new(2);
+        let input: Vec<Key> = (0..4000).map(|i| [i / 100, i % 7, i, 1 << 60]).collect();
+        let mut rg = Regroup::<3>::new(pool.get().unwrap(), dir.path(), "t", 50, 3, None);
+        // The error of the emitter replaces the refusal that the feeding side sees.
+        let mut emitted = 0;
+        let err = rg.overlapped(
+            |add| input.iter().try_for_each(|&k| add(k)),
+            |_| {
+                emitted += 1;
+                if emitted == 150 {
+                    return Err(Error::invalid("full disk"));
+                }
+                Ok(())
+            },
+        );
+        assert!(err.unwrap_err().to_string().contains("full disk"));
+        drop(rg);
+        let mut rg = Regroup::<3>::new(pool.get().unwrap(), dir.path(), "u", 50, 3, None);
+        let err = rg.overlapped(
+            |add| {
+                input[..250].iter().try_for_each(|&k| add(k))?;
+                Err(Error::invalid("damaged run"))
+            },
+            |_| Ok(()),
+        );
+        assert!(err.unwrap_err().to_string().contains("damaged run"));
+        drop(rg);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn merges_with_and_without_reader_threads_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1, 2, 3, MAX_READERS, MAX_READERS + 1] {
+            let mut want = Vec::new();
+            let files: Vec<TempPath> = (0..n)
+                .map(|i| {
+                    let rows = keys(RUN_BLOCK as u64 / 2 + 3000 * i as u64, 11 + i as u64);
+                    want.extend_from_slice(&rows);
+                    let path = dir.path().join(format!("run-{i}"));
+                    write_run(&path, &rows, 1).unwrap();
+                    TempPath::try_from_path(path).unwrap()
+                })
+                .collect();
+            want.sort_unstable();
+            for threads in [false, true] {
+                let mut got = Vec::new();
+                std::thread::scope(|s| {
+                    let mut cursors = cursors(s, &files, threads).unwrap();
+                    let ahead = cursors
+                        .iter()
+                        .filter(|c| matches!(c.src, Source::Thread(_)));
+                    let expected = if threads && n <= MAX_READERS { n } else { 0 };
+                    assert_eq!(ahead.count(), expected);
+                    merge(&mut cursors, |k| {
+                        got.push(k);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                assert!(got == want, "{n} runs, threads {threads}");
+            }
+        }
     }
 
     /// A column of the format tests and its zig-zag delta varints, from 0, which the

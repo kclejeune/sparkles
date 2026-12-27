@@ -69,6 +69,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -1230,7 +1231,8 @@ impl Builder {
         src: &Source,
     ) -> std::result::Result<(), AddSourceError> {
         self.report(&format!("parsing {}", src.name));
-        self.parse_document(src, 1, None).map(|p| self.add_prefixes(p))
+        self.parse_document(src, 1, None)
+            .map(|p| self.add_prefixes(p))
     }
 
     /// Let sources name the blank nodes of the dataset this build replaces, whose
@@ -2310,19 +2312,8 @@ impl Builder {
                                 runs::compact(files, self.memory.fan_in, self.interrupt.as_ref())?;
                             self.tmp_bytes.add(iostat::Tmp::Runs, bytes);
                             let built = std::thread::scope(|rs| {
-                                // One order's threaded readers hold active codec contexts
-                                // and read-ahead blocks; keep threaded read-ahead to small
-                                // fan-ins when multiple orders share the memory plan.
-                                let mut cursors = files
-                                    .iter()
-                                    .map(|p| {
-                                        if files.len() <= 2 && self.memory.orders > 1 {
-                                            Ok(runs::Cursor::threaded(rs, p.to_path_buf()))
-                                        } else {
-                                            runs::Cursor::inline(p)
-                                        }
-                                    })
-                                    .collect::<Result<Vec<_>>>()?;
+                                let mut cursors =
+                                    runs::cursors(rs, files, self.memory.orders > 1)?;
                                 // Each order merges its runs while feeding its writers.
                                 // The resulting wall times can overlap across orders.
                                 let start = debug_start();
@@ -2487,13 +2478,48 @@ impl Builder {
         }
     }
 
-    fn regroup<const N: usize>(
+    /// Sort the keys of `rx` within each leading column into permutation `perm`, which
+    /// `put` receives in order, with `overlap` from another thread while more keys arrive.
+    fn regroup(
+        &self,
+        first: Perm,
+        perm: Perm,
+        overlap: bool,
+        rx: Receiver<KeyBatch>,
+        put: impl FnMut(Key) -> Result<()> + Send,
+    ) -> Result<()> {
+        let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
+        let named = self.named_graphs.load(Ordering::Relaxed);
+        let row_bytes = if named {
+            3 * size_of::<u64>()
+        } else {
+            2 * size_of::<u64>()
+        };
+        #[cfg(test)]
+        let plan_rows = if self.opts.sort_mem_quads.is_some() {
+            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>())
+        } else {
+            (self.memory.sort_mem_quads / 4 * size_of::<Key>() / row_bytes).min(bytes / row_bytes)
+        };
+        #[cfg(not(test))]
+        let plan_rows =
+            (self.memory.sort_mem_quads / 4 * size_of::<Key>() / row_bytes).min(bytes / row_bytes);
+        let rows = self.regroup_quads(plan_rows);
+        if named {
+            self.regroup_rows::<3>(rows, first, perm, overlap, rx, put)
+        } else {
+            self.regroup_rows::<2>(rows, first, perm, overlap, rx, put)
+        }
+    }
+
+    fn regroup_rows<const N: usize>(
         &self,
         rows: usize,
         first: Perm,
         perm: Perm,
-        rx: std::sync::mpsc::Receiver<Arc<Vec<Key>>>,
-        mut put: impl FnMut(Key) -> Result<()>,
+        overlap: bool,
+        rx: Receiver<KeyBatch>,
+        mut put: impl FnMut(Key) -> Result<()> + Send,
     ) -> Result<()> {
         let mut rg = runs::Regroup::<N>::new(
             self.workers.get()?,
@@ -2503,19 +2529,96 @@ impl Builder {
             self.memory.fan_in,
             self.interrupt.clone(),
         );
-        for batch in rx {
-            for k in batch.iter() {
-                rg.push(reorder(first, perm, k), &mut put)?;
-            }
+        if overlap {
+            rg.overlapped(|add| drain(first, perm, rx, add), put)?;
+        } else {
+            drain(first, perm, rx, &mut |k| rg.push(k, &mut put))?;
+            rg.finish(&mut put)?;
         }
-        rg.finish(&mut put)?;
         self.tmp_bytes.add(iostat::Tmp::Spills, rg.spilled_bytes);
         Ok(())
     }
 
+    /// The statistics of permutation `perm`, when it has any.
+    fn perm_stats(
+        &self,
+        perm: Perm,
+        rdf_type: Option<u64>,
+    ) -> Option<StatsCollector<sparkles_budget::MemoryLease>> {
+        has_stats(perm).then(|| {
+            let mut c = StatsCollector::new(
+                perm,
+                rdf_type,
+                self.collector_pool
+                    .reserve(0)
+                    .expect("zero-byte reservation"),
+            );
+            c.limit_charsets(self.memory);
+            if perm == Perm::Spo && self.opts.patterns {
+                c.patterns = Some(crate::patterns::PatternCollector::new(
+                    self.tmp.path(),
+                    self.opts.pattern_bytes.min(self.memory.share(1024)),
+                ));
+            }
+            c
+        })
+    }
+
+    /// Run `feed` into the files of `perm`, its statistics, or both.
+    fn consume_perm(
+        &self,
+        perm: Perm,
+        write: bool,
+        mut stats: Option<StatsCollector<sparkles_budget::MemoryLease>>,
+        feed: impl FnOnce(&mut (dyn FnMut(Key) -> Result<()> + Send)) -> Result<()>,
+    ) -> Result<Part> {
+        let start = debug_start();
+        let interrupt = || self.interrupted();
+        let mut writer = match (&self.full, write) {
+            (_, false) => None,
+            (Some(full), true) => Some(EitherWriter::Ranges(Output::new(full, perm, &interrupt))),
+            (None, true) => Some(EitherWriter::Flat(PermWriter::create(&self.dir, perm)?)),
+        };
+        feed(&mut |k| {
+            if let Some(c) = &mut stats {
+                c.push(&k)?;
+            }
+            match &mut writer {
+                Some(EitherWriter::Ranges(w)) => w.push(k),
+                Some(EitherWriter::Flat(w)) => w.push(k),
+                None => Ok(()),
+            }
+        })?;
+        if let Some(c) = &mut stats {
+            c.flush()?;
+        }
+        let written = match writer {
+            Some(EitherWriter::Flat(w)) => Some((w.finish(&self.dir, perm)?, Vec::new())),
+            Some(EitherWriter::Ranges(w)) => {
+                let ranges = w.finish()?;
+                Some((ranges.iter().map(|r| r.rows).sum(), ranges))
+            }
+            None => None,
+        };
+        if let Some(start) = start {
+            tracing::debug!(target: "sparkles::builder", permutation = perm.name(),
+                stats = stats.is_some(), rows = written.as_ref().map(|w| w.0),
+                elapsed_us = start.elapsed().as_micros(), "bulk permutation writer");
+        }
+        Ok(Part {
+            perm,
+            stats,
+            written,
+        })
+    }
+
     /// Stream the sorted keys that `feed` produces in `first` order into the permutation
-    /// `first` and those `derived` from it, each written by a thread of its own. Repeated
-    /// keys are dropped before every consumer, so statistics match the index.
+    /// `first` and those `derived` from it. Repeated keys are dropped before every
+    /// consumer, so statistics match the index.
+    ///
+    /// Each permutation is written by a thread of its own. A plan with memory for several
+    /// orders also collects statistics and regroups in threads of their own, so that the
+    /// slowest of these stages bounds the order and not their sum.
     fn build_perms(
         &self,
         first: Perm,
@@ -2523,113 +2626,69 @@ impl Builder {
         rdf_type: Option<u64>,
         feed: impl FnOnce(&mut dyn FnMut(Key) -> Result<()>) -> Result<()>,
     ) -> Result<Vec<Built>> {
-        const BATCH: usize = 1 << 16;
-        let dir = &self.dir;
+        let split = self.memory.orders > 1;
         std::thread::scope(|s| {
             let mut senders = Vec::new();
             let mut handles = Vec::new();
             for &perm in std::iter::once(&first).chain(derived) {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Vec<Key>>>(2);
-                senders.push(tx);
                 let regroup = perm != first && perm.order()[0] == first.order()[0];
-                handles.push(s.spawn(move || -> Result<Built> {
-                    let start = debug_start();
-                    let interrupt = || self.interrupted();
-                    let mut w = match &self.full {
-                        Some(full) => EitherWriter::Ranges(Output::new(full, perm, &interrupt)),
-                        None => EitherWriter::Flat(PermWriter::create(dir, perm)?),
-                    };
-                    let mut col = has_stats(perm).then(|| {
-                        let mut c = StatsCollector::new(
-                            perm,
-                            rdf_type,
-                            self.collector_pool
-                                .reserve(0)
-                                .expect("zero-byte reservation"),
-                        );
-                        c.limit_charsets(self.memory);
-                        if perm == Perm::Spo && self.opts.patterns {
-                            c.patterns = Some(crate::patterns::PatternCollector::new(
-                                self.tmp.path(),
-                                self.opts.pattern_bytes.min(self.memory.share(1024)),
-                            ));
-                        }
-                        c
-                    });
-                    let mut put = |k: Key| -> Result<()> {
-                        if let Some(c) = &mut col {
-                            c.push(&k)?;
-                        }
-                        match &mut w {
-                            EitherWriter::Ranges(w) => w.push(k),
-                            EitherWriter::Flat(w) => w.push(k),
-                        }
-                    };
-                    if regroup {
-                        let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
-                        let named = self.named_graphs.load(Ordering::Relaxed);
-                        let row_bytes = if named {
-                            3 * size_of::<u64>()
-                        } else {
-                            2 * size_of::<u64>()
-                        };
-                        #[cfg(test)]
-                        let plan_rows = if self.opts.sort_mem_quads.is_some() {
-                            (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>())
-                        } else {
-                            (self.memory.sort_mem_quads / 4 * size_of::<Key>() / row_bytes)
-                                .min(bytes / row_bytes)
-                        };
-                        #[cfg(not(test))]
-                        let plan_rows = (self.memory.sort_mem_quads / 4 * size_of::<Key>()
-                            / row_bytes)
-                            .min(bytes / row_bytes);
-                        let rows = self.regroup_quads(plan_rows);
-                        if named {
-                            self.regroup::<3>(rows, first, perm, rx, put)?;
-                        } else {
-                            self.regroup::<2>(rows, first, perm, rx, put)?;
-                        }
-                    } else {
-                        for batch in rx {
-                            for k in batch.iter() {
-                                put(reorder(first, perm, k))?;
+                let mut stats = self.perm_stats(perm, rdf_type);
+                if !split {
+                    let (tx, rx) = sync_channel::<KeyBatch>(KEY_QUEUE);
+                    senders.push(tx);
+                    handles.push(s.spawn(move || {
+                        self.consume_perm(perm, true, stats, |put| {
+                            if regroup {
+                                self.regroup(first, perm, false, rx, put)
+                            } else {
+                                drain(first, perm, rx, put)
                             }
-                        }
+                        })
+                        .map(Some)
+                    }));
+                    continue;
+                }
+                // The order of the keys that this permutation's consumers receive.
+                let from = if regroup { perm } else { first };
+                let mut sinks = Vec::new();
+                for write in [true, false] {
+                    let stats = if write { None } else { stats.take() };
+                    if !write && stats.is_none() {
+                        continue;
                     }
-                    if let Some(c) = &mut col {
-                        c.flush()?;
-                    }
-                    let (rows, ranges) = match w {
-                        EitherWriter::Flat(w) => (w.finish(dir, perm)?, Vec::new()),
-                        EitherWriter::Ranges(w) => {
-                            let ranges = w.finish()?;
-                            (ranges.iter().map(|r| r.rows).sum(), ranges)
-                        }
-                    };
-                    if let Some(start) = start {
-                        tracing::debug!(target: "sparkles::builder", order = first.name(),
-                            permutation = perm.name(), rows, elapsed_us = start.elapsed().as_micros(),
-                            "bulk permutation writer");
-                    }
-                    Ok((perm, col, rows, ranges))
-                }));
+                    let (tx, rx) = sync_channel::<KeyBatch>(KEY_QUEUE);
+                    sinks.push(tx);
+                    handles.push(s.spawn(move || {
+                        self.consume_perm(perm, write, stats, |put| drain(from, perm, rx, put))
+                            .map(Some)
+                    }));
+                }
+                if regroup {
+                    let (tx, rx) = sync_channel::<KeyBatch>(KEY_QUEUE);
+                    senders.push(tx);
+                    handles.push(s.spawn(move || {
+                        let mut out = Fanout::new(sinks);
+                        // Predicates have groups of many rows, which would hold up the
+                        // merge of the runs while they are written.
+                        let overlap = perm == Perm::Pos;
+                        self.regroup(first, perm, overlap, rx, |k| out.push(k))?;
+                        out.flush()?;
+                        Ok(None)
+                    }));
+                } else {
+                    senders.append(&mut sinks);
+                }
             }
-            let mut batch: Vec<Key> = Vec::with_capacity(BATCH);
+            let mut out = Fanout::new(senders);
             let mut last: Option<Key> = None;
-            let sent = std::cell::Cell::new(0u64);
-            let send = |batch: &mut Vec<Key>| -> Result<()> {
+            let mut sent = 0u64;
+            let mut send = |out: &mut Fanout| -> Result<()> {
                 self.interrupted()?;
                 if let Some(load) = &self.load {
-                    sent.set(sent.get() + batch.len() as u64);
-                    load.indexed(batch.len() as u64);
+                    sent += out.batch.len() as u64;
+                    load.indexed(out.batch.len() as u64);
                 }
-                let b = Arc::new(std::mem::replace(batch, Vec::with_capacity(BATCH)));
-                for tx in &senders {
-                    // a writer stopped: its error is reported below
-                    tx.send(b.clone()).map_err(|_| Error::Cancelled)?;
-                }
-                Ok(())
+                out.flush()
             };
             let mut since_check = 0;
             let fed = feed(&mut |k| {
@@ -2643,39 +2702,132 @@ impl Builder {
                     return Ok(());
                 }
                 last = Some(k);
-                batch.push(k);
-                if batch.len() == BATCH {
-                    send(&mut batch)?;
+                out.batch.push(k);
+                if out.batch.len() == KEY_BATCH {
+                    send(&mut out)?;
                 }
                 Ok(())
             })
             .and_then(|()| {
-                if batch.is_empty() {
+                if out.batch.is_empty() {
                     Ok(())
                 } else {
-                    send(&mut batch)
+                    send(&mut out)
                 }
             });
-            drop(senders);
-            let mut built = Vec::new();
+            drop(out);
+            let mut parts = Vec::new();
             let mut err = None;
             for h in handles {
                 match h.join().unwrap_or_else(|_| Err(panicked())) {
-                    Ok(b) => built.push(b),
-                    Err(e) => {
-                        err.get_or_insert(e);
-                    }
+                    Ok(part) => parts.extend(part),
+                    // A stage whose consumer stopped reports only that it was cut off.
+                    Err(e) if matches!(err, None | Some(Error::Cancelled)) => err = Some(e),
+                    Err(_) => {}
                 }
             }
             if let Some(load) = &self.load {
                 // Duplicates were dropped from the input rows before they were sent.
-                load.indexed(self.input_quads().saturating_sub(sent.get()));
+                load.indexed(self.input_quads().saturating_sub(sent));
             }
             match (err, fed) {
                 (Some(e), _) | (None, Err(e)) => Err(e),
-                (None, Ok(())) => Ok(built),
+                (None, Ok(())) => Ok(Part::join(parts)),
             }
         })
+    }
+}
+
+/// Keys per batch between the threads that build one sort order.
+const KEY_BATCH: usize = 1 << 16;
+/// Batches waiting in front of each of these threads.
+const KEY_QUEUE: usize = 2;
+
+type KeyBatch = Arc<Vec<Key>>;
+
+/// Batches keys and sends every batch to each of several threads.
+struct Fanout {
+    batch: Vec<Key>,
+    senders: Vec<SyncSender<KeyBatch>>,
+}
+
+impl Fanout {
+    fn new(senders: Vec<SyncSender<KeyBatch>>) -> Self {
+        Fanout {
+            batch: Vec::with_capacity(KEY_BATCH),
+            senders,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, k: Key) -> Result<()> {
+        self.batch.push(k);
+        if self.batch.len() == KEY_BATCH {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Send the pending keys. [`Error::Cancelled`] means that a receiver has stopped, and
+    /// the thread that held it returns the reason.
+    fn flush(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let full = std::mem::replace(&mut self.batch, Vec::with_capacity(KEY_BATCH));
+        let full = Arc::new(full);
+        for tx in &self.senders {
+            tx.send(full.clone()).map_err(|_| Error::Cancelled)?;
+        }
+        Ok(())
+    }
+}
+
+/// Pass the keys of `rx`, which are in the order of `from`, to `put` as keys of `perm`.
+fn drain(
+    from: Perm,
+    perm: Perm,
+    rx: Receiver<KeyBatch>,
+    put: &mut dyn FnMut(Key) -> Result<()>,
+) -> Result<()> {
+    for batch in rx {
+        for k in batch.iter() {
+            put(if from == perm {
+                *k
+            } else {
+                reorder(from, perm, k)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// What one thread of [`Builder::build_perms`] produced for a permutation.
+struct Part {
+    perm: Perm,
+    stats: Option<StatsCollector<sparkles_budget::MemoryLease>>,
+    /// The row count and any completed `partitioned` ranges.
+    written: Option<(u64, Vec<crate::format6::Range>)>,
+}
+
+impl Part {
+    /// Put the parts of each permutation together, in the order of the permutations.
+    fn join(parts: Vec<Part>) -> Vec<Built> {
+        let mut built: Vec<Built> = Vec::new();
+        for part in parts {
+            if built.last().is_none_or(|b| b.0 != part.perm) {
+                built.push((part.perm, None, 0, Vec::new()));
+            }
+            let b = built.last_mut().unwrap();
+            if part.stats.is_some() {
+                b.1 = part.stats;
+            }
+            if let Some((rows, ranges)) = part.written {
+                b.2 = rows;
+                b.3 = ranges;
+            }
+        }
+        built
     }
 }
 
