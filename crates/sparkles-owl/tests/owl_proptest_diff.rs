@@ -6,13 +6,12 @@ mod finite_domain;
 
 use finite_domain::*;
 use proptest::prelude::*;
-use sparkles_owl::classify::{Classification, Classifier, Consistency, Error, Limits};
+use sparkles_owl::classify::{Classification, Classifier, Consistency, Error, Gap, Limits};
 use sparkles_owl::model::*;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant};
 
 fn limits() -> Limits {
     Limits {
@@ -129,14 +128,18 @@ struct Counting {
     assertions: Vec<(usize, usize)>,
 }
 
+fn nominal_cover() -> Axiom {
+    Axiom::sub_class_of(
+        Class::thing(),
+        ClassExpression::ObjectOneOf([ind("i"), ind("j")].into_iter().collect()),
+    )
+}
+
 impl Counting {
     fn axioms(&self) -> Vec<Axiom> {
         let r = if self.inverse { inv("r") } else { ope("r") };
         let mut axioms = vec![
-            Axiom::sub_class_of(
-                Class::thing(),
-                ClassExpression::ObjectOneOf([ind("i"), ind("j")].into_iter().collect()),
-            ),
+            nominal_cover(),
             ax(AxiomKind::DifferentIndividuals(Multiset::from(vec![
                 ind("i"),
                 ind("j"),
@@ -239,7 +242,27 @@ impl Counting {
     }
 }
 
+fn counting_limits() -> Limits {
+    Limits {
+        dl_work: Some(1024),
+        dl_attempt_work: Some(1024),
+        ..limits()
+    }
+}
+
 fn check_models(classifier: &Classifier, out: &Classification, models: &[[u8; 5]]) {
+    let excluded = classifier.excluded();
+    assert!(out.complete_for_taken);
+    assert_eq!(out.complete, excluded.is_empty());
+    // Both budgets can exhaust a DL attempt and force a weaker retry. Without
+    // that fallback, only the two-individual nominal cover may be left out.
+    let stats = &out.stats;
+    let exhausted = stats.dl_counting_over || stats.dl_rooted_over || stats.dl_attempt_over;
+    if !out.complete && !exhausted {
+        assert_eq!(excluded.len(), 1, "{excluded:?}");
+        assert_eq!(excluded[0].axiom, nominal_cover().kind);
+        assert!(matches!(excluded[0].gap, Gap::Outside { .. }));
+    }
     if out.complete {
         assert_eq!(
             out.consistency,
@@ -288,6 +311,34 @@ fn check_models(classifier: &Classifier, out: &Classification, models: &[[u8; 5]
     }
 }
 
+#[test]
+fn complete_counting_cases() {
+    // Each clash depends on a different constraint: the qualified maximum,
+    // functionality of r, or the universal on its superproperty t.
+    for (min, max, functional, range, expected) in [
+        (1, 1, true, false, Consistency::Consistent),
+        (2, 1, false, false, Consistency::Inconsistent),
+        (2, 2, true, false, Consistency::Inconsistent),
+        (1, 1, true, true, Consistency::Inconsistent),
+    ] {
+        let case = Counting {
+            min,
+            max,
+            inverse: false,
+            functional,
+            different_value: false,
+            range,
+            assertions: vec![],
+        };
+        let models = case.models();
+        let mut classifier = Classifier::of(&case.axioms());
+        let out = classifier.classify(&counting_limits()).unwrap();
+        assert!(out.complete, "{case:?}: {:?}", classifier.excluded());
+        assert_eq!(out.consistency, expected);
+        check_models(&classifier, &out, &models);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
@@ -306,12 +357,7 @@ proptest! {
         let models = case.models();
         let axioms = case.axioms();
         let mut classifier = Classifier::of(&axioms);
-        // A rooted attempt can explicitly decline the nominal cover. In that
-        // case check all positive claims and forbid a false consistency verdict.
-        let answer = classifier.classify(&Limits {
-            dl_work: Some(1024), dl_attempt_work: Some(1024), ..limits()
-        }).unwrap();
-        prop_assert_eq!(answer.complete, classifier.excluded().is_empty());
+        let answer = classifier.classify(&counting_limits()).unwrap();
         check_models(&classifier, &answer, &models);
         let tight = Limits { dl_work: Some(budget), dl_attempt_work: Some(budget), bounds: false, ..limits() };
         let mut capped = Classifier::of(&axioms);
@@ -357,7 +403,6 @@ proptest! {
                 dl_work: Some(1),
                 dl_attempt_work: Some(1),
                 bounds: true,
-                deadline: Some(Instant::now()+Duration::from_secs(5)),
                 cancelled: Some(Arc::new(move || count.fetch_add(1,Ordering::Relaxed) >= cut)),
                 ..limits()
             })

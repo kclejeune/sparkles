@@ -135,6 +135,39 @@ fn a_functional_inverse_merges_a_successor_into_the_parent() {
 }
 
 #[test]
+fn cancellation_during_cyclic_tableau_expansion() {
+    use std::sync::atomic::AtomicBool;
+
+    let axioms = ontology(
+        "SubClassOf(:P ObjectUnionOf(:Q :R))
+         SubClassOf(:P ObjectSomeValuesFrom(:r :P))",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || flag.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let p = kb.intern(Con::Atom(kb.atom_of[&class("P")]), &s).unwrap();
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    search.start_with(&[p], true, None, false, false).unwrap();
+
+    // The root is on the agenda. Align the next expansion tick with a poll.
+    *search.work = RANGE_POLL_STEP + 1;
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(search.step(), Err(Stop::Fail(Error::Cancelled))));
+}
+
+#[test]
 fn a_cycle_is_blocked() {
     // every `A` has a successor that sends `B` back to it
     let body = "InverseObjectProperties(:r :s)

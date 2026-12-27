@@ -1,7 +1,7 @@
 //! Shrinkable graph edits and query answers. PROPTEST_CASES overrides the PR count.
 
 use oxrdf::{
-    NamedNode, Triple,
+    NamedNode, Term, Triple,
     vocab::{rdf, rdfs},
 };
 use proptest::prelude::*;
@@ -151,19 +151,32 @@ proptest! {
             Triple::new(node(8), rdfs::DOMAIN, node(4)),
             Triple::new(node(4), rdfs::SUB_CLASS_OF, node(5)),
         ];
-        graph.extend(extra);
+        // Keep the seeded domain and superclass types inferred even when extra
+        // contains an explicit assertion for the same individual.
+        let inferred = [4, 5].map(|c| Triple::new(node(0), rdf::TYPE, node(c)));
+        graph.extend(extra.into_iter().filter(|t| !inferred.contains(t)));
         graph.extend((4..8).map(|c| Triple::new(node(c), rdf::TYPE, owl("Class"))));
         graph.extend((8..10).map(|p| Triple::new(node(p), rdf::TYPE, owl("ObjectProperty"))));
         let store = Store::in_memory(Default::default());
         apply(&store, graph.clone(), vec![]);
         let reasoner = QueryReasoner::new(Profile::OwlQl, &Extras::default(), Inputs::default()).unwrap();
         let options = QueryOptions { reasoning: Some(reasoner.provider()), no_cache: true, ..Default::default() };
-        let result = query(store.snapshot(), &format!("SELECT DISTINCT ?x WHERE {{ ?x a {} }}", node(target)), &options).unwrap();
-        let got: HashSet<_> = result.rows().unwrap().iter().map(|r| r.values()[0].clone().unwrap()).collect();
+        let mut answers = vec![];
+        for class in (4..8).filter(|&c| c == 5 || c == target) {
+            let result = query(store.snapshot(), &format!("SELECT DISTINCT ?x WHERE {{ ?x a {} }}", node(class)), &options).unwrap();
+            prop_assert_eq!(result.reasoning().unwrap().report.tables, 0, "derived class {}", class);
+            let got: HashSet<_> = result.rows().unwrap().iter().map(|r| r.values()[0].clone().unwrap()).collect();
+            if class == 5 {
+                prop_assert!(got.contains(&Term::from(node(0))));
+            }
+            answers.push((class, got));
+        }
         sparkles_reasoner::materialize(&store, &Profile::OwlRl, &Default::default()).unwrap();
         graph.extend(read_inferred_triples_typed(&store.snapshot()).unwrap());
-        let expected = (0..4).filter(|&x| graph.contains(&Triple::new(node(x), rdf::TYPE, node(target))))
-            .map(|x| node(x).into()).collect::<HashSet<_>>();
-        prop_assert_eq!(got, expected);
+        for (class, got) in answers {
+            let expected = (0..4).filter(|&x| graph.contains(&Triple::new(node(x), rdf::TYPE, node(class))))
+                .map(|x| node(x).into()).collect::<HashSet<_>>();
+            prop_assert_eq!(got, expected, "class {}", class);
+        }
     }
 }
