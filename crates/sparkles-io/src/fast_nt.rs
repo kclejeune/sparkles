@@ -735,7 +735,7 @@ where
     M: Fn() -> W + Sync,
     F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
 {
-    parse_lines_parallel_borrowed_in_chunks(
+    parse_lines_parallel_borrowed_cut(
         bytes,
         format,
         default_graph,
@@ -747,11 +747,42 @@ where
     )
 }
 
-/// [`parse_lines_parallel_borrowed`] with chunks of at least `min_chunk` bytes. Hidden, for
+/// [`parse_lines_parallel_borrowed`] with chunks of at least `min_chunk` bytes, for
 /// tests that need a small document to be cut.
+#[cfg(feature = "failpoints")]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn parse_lines_parallel_borrowed_in_chunks<E, W, M, F>(
+    bytes: &[u8],
+    format: RdfFormat,
+    default_graph: Option<&NamedNode>,
+    name: &str,
+    parallelism: usize,
+    min_chunk: usize,
+    make_worker: M,
+    on_quad: F,
+) -> Result<Vec<W>, E>
+where
+    E: FromIoError + Send,
+    W: Send,
+    M: Fn() -> W + Sync,
+    F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
+{
+    parse_lines_parallel_borrowed_cut(
+        bytes,
+        format,
+        default_graph,
+        name,
+        parallelism,
+        min_chunk,
+        make_worker,
+        on_quad,
+    )
+}
+
+/// [`parse_lines_parallel_borrowed`] with chunks of at least `min_chunk` bytes.
+#[allow(clippy::too_many_arguments)]
+fn parse_lines_parallel_borrowed_cut<E, W, M, F>(
     bytes: &[u8],
     format: RdfFormat,
     default_graph: Option<&NamedNode>,

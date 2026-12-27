@@ -3604,7 +3604,8 @@ pub fn parse_lines_in_blocks_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
 }
 
 /// Parse `src` from memory as [`parse_source`] does in buffered mode, cutting it into pieces
-/// of at least `min_chunk` bytes. Hidden, for tests that need a small document to be cut.
+/// of at least `min_chunk` bytes. For tests that need a small document to be cut.
+#[cfg(feature = "failpoints")]
 #[doc(hidden)]
 pub fn parse_source_in_chunks<S: QuadSink, F: Fn() -> S + Sync>(
     src: &Source,

@@ -22,6 +22,8 @@ use oxrdf::{
 use oxrdfio::{RdfFormat, RdfParser};
 use proptest::prelude::*;
 use proptest::sample::select;
+use proptest::test_runner::TestRunner;
+use quick_xml::events::Event;
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 use sparkles_io::Error;
 use sparkles_io::fast_nt::{parse_lines_borrowed, parse_lines_parallel_borrowed_in_chunks};
@@ -36,6 +38,7 @@ use sparkles_io::sparql_results::{
     parse_sparql_thrift_borrowed, parse_sparql_thrift_owned, parse_sparql_tsv_borrowed,
     parse_sparql_tsv_owned, parse_sparql_xml_borrowed, parse_sparql_xml_owned,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -43,16 +46,28 @@ use std::sync::Mutex;
 // Configuration and shared strategies
 // ---------------------------------------------------------------------------
 
-/// `base` cases, scaled by `PROPTEST_CASES` over proptest's default of 256.
-fn cases(base: u32) -> ProptestConfig {
+/// Run `check` on values of `strategy`: `base` of them, scaled by `PROPTEST_CASES` over
+/// proptest's default of 256. The answer is their number. The macro of proptest would take
+/// the variable for the number itself.
+fn run<S: Strategy>(
+    base: u32,
+    strategy: S,
+    check: impl Fn(S::Value) -> Result<(), TestCaseError>,
+) -> u32 {
     let scale = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(256);
-    ProptestConfig {
-        cases: u32::try_from((u64::from(base) * scale / 256).max(1)).unwrap_or(u32::MAX),
+    let cases = u32::try_from((u64::from(base) * scale / 256).max(1)).unwrap_or(u32::MAX);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases,
+        failure_persistence: None,
         ..ProptestConfig::default()
+    });
+    if let Err(e) = runner.run(&strategy, check) {
+        panic!("{e}");
     }
+    cases
 }
 
 /// One of `good`, or rarely one of `bad`.
@@ -66,6 +81,20 @@ fn token(good: &'static [&'static str], bad: &'static [&'static str]) -> BoxedSt
         1 => select(bad).prop_map(owned),
     ]
     .boxed()
+}
+
+/// `token` without the bad ones unless the document is to be `spoiled`. A document has dozens
+/// of tokens, so nearly every one with a chance of a bad token in each place has one.
+fn pick(
+    spoiled: bool,
+    good: &'static [&'static str],
+    bad: &'static [&'static str],
+) -> BoxedStrategy<String> {
+    token(good, if spoiled { bad } else { &[] })
+}
+
+fn spoiled() -> impl Strategy<Value = bool> {
+    prop::bool::weighted(0.4)
 }
 
 /// A change of one place in a document.
@@ -388,9 +417,11 @@ fn agree(
             let line = line_of(got);
             prop_assert!(line.is_some(), "{path}: no line number in {got:?}");
             if input.lenient {
-                // `oxttl` does not count the line breaks that a string may hold here
+                // `oxttl` does not count the line breaks that a string may hold here. At the
+                // end of a block, it names the first line of a statement without an end.
+                let unfinished = path == "blocks" && got.contains("Unexpected end of file");
                 prop_assert!(
-                    line >= line_of(first),
+                    line >= line_of(first) || unfinished,
                     "{path}: the error {got:?} is before {first:?}"
                 );
             } else if cut {
@@ -416,8 +447,9 @@ fn agree(
 // N-Triples and N-Quads
 // ---------------------------------------------------------------------------
 
-fn nt_iri() -> BoxedStrategy<String> {
-    token(
+fn nt_iri(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
         &[
             "<http://e/s>",
             "<http://e/p>",
@@ -427,13 +459,13 @@ fn nt_iri() -> BoxedStrategy<String> {
             "<http://e/\\u0061>",
             "<http://e/\\U0001F600>",
             "<http://e/~a'b(c)*!$&%20;=@,>",
-            "<http://e/?q=[1]>",
             "<mailto:a@b>",
             "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
         ],
         &[
             "<>",
             "<a>",
+            "<http://e/?q=[1]>",
             "<http://e/a b>",
             "<http://e/{|a|}>",
             "<http://e/<a>",
@@ -454,8 +486,9 @@ fn nt_iri() -> BoxedStrategy<String> {
     )
 }
 
-fn nt_bnode() -> BoxedStrategy<String> {
-    token(
+fn nt_bnode(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
         &[
             "_:a",
             "_:b",
@@ -472,8 +505,9 @@ fn nt_bnode() -> BoxedStrategy<String> {
     )
 }
 
-fn string_piece() -> BoxedStrategy<String> {
-    token(
+fn string_piece(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
         &[
             "x",
             "hello world",
@@ -498,8 +532,9 @@ fn string_piece() -> BoxedStrategy<String> {
     )
 }
 
-fn lang_suffix() -> BoxedStrategy<String> {
-    token(
+fn lang_suffix(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
         &[
             "@en",
             "@en-US",
@@ -527,66 +562,101 @@ fn lang_suffix() -> BoxedStrategy<String> {
     )
 }
 
-fn nt_literal() -> BoxedStrategy<String> {
+fn nt_literal(spoiled: bool) -> BoxedStrategy<String> {
     let suffix = prop_oneof![
-        4 => Just(String::new()),
-        3 => lang_suffix(),
-        2 => nt_iri().prop_map(|i| format!("^^{i}")),
-        2 => token(
-            &[
-                "^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "^^<http://www.w3.org/2001/XMLSchema#string>",
-                " @en",
-                " ^^ <http://e/dt>",
-                "^^ <http://e/dt>",
-            ],
-            &[
-                "^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>",
-                "^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
-                "^<http://e/dt>",
-                "^^",
-                "^^\"x\"",
-                "@en^^<http://e/dt>",
-            ],
-        ),
-    ];
-    let raw = token(&["", "", "", "'"], &["\n", "\r", "\""]);
-    (prop::collection::vec(string_piece(), 0..4), raw, suffix)
+            4 => Just(String::new()),
+            3 => lang_suffix(spoiled),
+            2 => nt_iri(spoiled).prop_map(|i| format!("^^{i}")),
+            2 => pick(
+    spoiled,
+                &[
+                    "^^<http://www.w3.org/2001/XMLSchema#integer>",
+                    "^^<http://www.w3.org/2001/XMLSchema#string>",
+                    " @en",
+                    " ^^ <http://e/dt>",
+                    "^^ <http://e/dt>",
+                ],
+                &[
+                    "^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>",
+                    "^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
+                    "^<http://e/dt>",
+                    "^^",
+                    "^^\"x\"",
+                    "@en^^<http://e/dt>",
+                ],
+            ),
+        ];
+    let raw = pick(spoiled, &["", "", "", "'"], &["\n", "\r", "\""]);
+    (
+        prop::collection::vec(string_piece(spoiled), 0..4),
+        raw,
+        suffix,
+    )
         .prop_map(|(body, raw, suffix)| format!("\"{}{raw}\"{suffix}", body.concat()))
         .boxed()
 }
 
-fn nt_term() -> BoxedStrategy<String> {
-    prop_oneof![4 => nt_iri(), 2 => nt_bnode(), 5 => nt_literal()].boxed()
+fn nt_term(spoiled: bool) -> BoxedStrategy<String> {
+    prop_oneof![4 => nt_iri(spoiled), 2 => nt_bnode(spoiled), 5 => nt_literal(spoiled)].boxed()
 }
 
-fn gap() -> BoxedStrategy<String> {
-    token(&[" ", " ", " ", "\t", "  \t ", ""], &["\u{a0}", "\u{c}"])
+fn gap(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
+        &[" ", " ", " ", "\t", "  \t ", ""],
+        &["\u{a0}", "\u{c}"],
+    )
 }
 
-fn nt_line() -> BoxedStrategy<String> {
-    let node = || prop_oneof![30 => nt_iri(), 15 => nt_bnode(), 1 => nt_literal()];
-    let predicate = || prop_oneof![40 => nt_iri(), 1 => nt_bnode(), 1 => nt_literal()];
-    let quoted = (node(), predicate(), nt_term(), gap())
+/// A line of N-Quads, or of N-Triples unless `quads`, where only a spoiled one has a graph.
+fn nt_line(spoiled: bool, quads: bool) -> BoxedStrategy<String> {
+    // a term where another kind belongs
+    let misplaced = |right: BoxedStrategy<String>, wrong: BoxedStrategy<String>| {
+        if spoiled {
+            prop_oneof![40 => right, 1 => wrong].boxed()
+        } else {
+            right
+        }
+    };
+    let node = || {
+        let right = prop_oneof![2 => nt_iri(spoiled), 1 => nt_bnode(spoiled)];
+        misplaced(right.boxed(), nt_literal(spoiled))
+    };
+    let predicate = || {
+        let wrong = prop_oneof![nt_bnode(spoiled), nt_literal(spoiled)];
+        misplaced(nt_iri(spoiled), wrong.boxed())
+    };
+    let quoted = (node(), predicate(), nt_term(spoiled), gap(spoiled))
         .prop_map(|(s, p, o, g)| format!("<<({g}{s}{g}{p}{g}{o}{g})>>"));
-    let object = prop_oneof![20 => nt_term(), 1 => quoted];
-    let graph = prop_oneof![
-        5 => Just(String::new()),
-        2 => nt_iri(),
-        1 => nt_bnode(),
-    ];
-    let end = token(
+    let object = prop_oneof![20 => nt_term(spoiled), 1 => quoted];
+    let graph = match (quads, spoiled) {
+        (true, _) => prop_oneof![
+            5 => Just(String::new()),
+            2 => nt_iri(spoiled),
+            1 => nt_bnode(spoiled),
+        ]
+        .boxed(),
+        (false, true) => prop_oneof![40 => Just(String::new()), 1 => nt_iri(spoiled)].boxed(),
+        (false, false) => Just(String::new()).boxed(),
+    };
+    let end = pick(
+        spoiled,
         &[".", ".", ".", " .", ". ", ".\t# comment", ".#~<<{|\""],
         &["", "..", ". .", ";", ". x", "?"],
     );
-    let gaps = (gap(), gap(), gap(), gap());
+    let gaps = (gap(spoiled), gap(spoiled), gap(spoiled), gap(spoiled));
     let statement = (node(), predicate(), object, graph, gaps, end).prop_map(
         |(s, p, o, graph, (a, b, c, d), end)| format!("{a}{s}{b}{p}{c}{o}{d}{graph}{end}"),
     );
     prop_oneof![
         12 => statement,
-        1 => token(&["", " \t", "# a comment", "  #", "#\u{e9} \"<<"], &["x", ".", "\u{feff}"]),
-        1 => token(&["VERSION \"1.2\"", "version '1.2'", "@version \"1.2\" ."], &["VERSION 1.2"]),
+        1 => pick(spoiled, &["", " \t", "# a comment", "  #", "#\u{e9} \"<<"], &["x", ".", "\u{feff}"]),
+        1 => pick(
+            spoiled,
+            &["#"],
+            // `oxttl` has no version in the line formats
+            &["VERSION \"1.2\"", "version '1.2'", "@version \"1.2\" .", "VERSION 1.2"],
+        ),
     ]
     .boxed()
 }
@@ -619,27 +689,32 @@ fn graph_name() -> impl Strategy<Value = Option<NamedNode>> {
 }
 
 fn nt_input() -> impl Strategy<Value = Input> {
-    (
-        joined_lines(nt_line(), 10),
-        edits(),
-        prop_oneof![Just(RdfFormat::NTriples), Just(RdfFormat::NQuads)],
-        prop::bool::weighted(0.3),
-        graph_name(),
-        1usize..120,
-    )
-        .prop_map(|(text, edits, format, lenient, graph, min_chunk)| Input {
-            text: edited(text, &edits),
-            format,
-            lenient,
-            base: None,
-            graph,
-            min_chunk,
-        })
+    (any::<bool>(), spoiled()).prop_flat_map(|(quads, spoiled)| {
+        let format = if quads {
+            RdfFormat::NQuads
+        } else {
+            RdfFormat::NTriples
+        };
+        (
+            joined_lines(nt_line(spoiled, quads), 10),
+            edits(),
+            prop::bool::weighted(0.3),
+            graph_name(),
+            1usize..120,
+        )
+            .prop_map(move |(text, edits, lenient, graph, min_chunk)| Input {
+                text: edited(text, &edits),
+                format,
+                lenient,
+                base: None,
+                graph,
+                min_chunk,
+            })
+    })
 }
 
 /// `message` with the line counted from the start of the document. The block reader names the
 /// offset of a block in the document and counts lines within the block.
-#[cfg(feature = "failpoints")]
 fn from_block(text: &str, message: &str) -> String {
     let Some(offset) = number_after(message, "from offset ") else {
         return message.to_owned();
@@ -658,13 +733,37 @@ fn from_block(text: &str, message: &str) -> String {
     }
 }
 
-/// Whether the borrowed reader may refuse `text` because it holds a triple term.
-fn may_hold_triple_term(text: &str) -> bool {
-    text.contains("<<")
+/// `agree` for a borrowed reader, which has no form for the triple terms of RDF 1.2 and may
+/// refuse a document for one. All the syntax of RDF 1.2 that it refuses gives a triple term,
+/// so a document that `oxttl` reads must have one among its quads.
+fn agree_borrowed(
+    path: &str,
+    input: &Input,
+    got: Result<(Vec<Vec<Quad>>, Prefixes), Error>,
+    want: &Oracle,
+    cut: bool,
+) -> Result<(), TestCaseError> {
+    if let Err(e @ Error::Unsupported(_)) = &got {
+        let holds = match &want.quads {
+            Ok((quads, _)) => quads.iter().any(|q| q.object.is_triple()),
+            Err(_) => ["<<", "{|", "~"].iter().any(|t| input.text.contains(t)),
+        };
+        prop_assert!(holds, "{path}: {e} of a document without a triple term");
+        return Ok(());
+    }
+    agree(path, input, got.map_err(|e| e.to_string()), want, cut)
 }
 
-fn check_lines(input: &Input) -> Result<(), TestCaseError> {
+/// How many of `pieces` hold a quad.
+fn filled(pieces: &[Vec<Quad>]) -> usize {
+    pieces.iter().filter(|p| !p.is_empty()).count()
+}
+
+/// Compare every reader of `input` with `oxttl`. The answer is whether strict mode read the
+/// document in more than one piece.
+fn check_lines(input: &Input) -> Result<bool, TestCaseError> {
     let want = oracle(input);
+    let mut cut = false;
     agree("owned", input, owned(input, 1), &want, false)?;
     agree(
         "owned, 4 threads",
@@ -687,21 +786,10 @@ fn check_lines(input: &Input) -> Result<(), TestCaseError> {
             Ok(())
         },
     );
-    let unsupported =
-        |e: &Error| matches!(e, Error::Unsupported(_)) && may_hold_triple_term(&input.text);
-    match got {
-        Err(e) if unsupported(&e) => {}
-        got => agree(
-            "borrowed",
-            input,
-            got.map(|()| (vec![quads], Prefixes::new()))
-                .map_err(|e| e.to_string()),
-            &want,
-            false,
-        )?,
-    }
+    let got = got.map(|()| (vec![quads], Prefixes::new()));
+    agree_borrowed("borrowed", input, got, &want, false)?;
     if !input.lenient {
-        match parse_lines_parallel_borrowed_in_chunks::<Error, Vec<Quad>, _, _>(
+        let got = parse_lines_parallel_borrowed_in_chunks::<Error, Vec<Quad>, _, _>(
             bytes,
             input.format,
             input.graph.as_ref(),
@@ -713,18 +801,11 @@ fn check_lines(input: &Input) -> Result<(), TestCaseError> {
                 out.push(q.into_owned());
                 Ok(())
             },
-        ) {
-            Err(e) if unsupported(&e) => {}
-            // the pieces come back in the order of the document
-            got => agree(
-                "borrowed, 4 threads",
-                input,
-                got.map(|p| (vec![p.concat()], Prefixes::new()))
-                    .map_err(|e| e.to_string()),
-                &want,
-                true,
-            )?,
-        }
+        );
+        // the pieces come back in the order of the document
+        cut = got.as_ref().is_ok_and(|w| filled(w) > 1);
+        let got = got.map(|w| (vec![w.concat()], Prefixes::new()));
+        agree_borrowed("borrowed, 4 threads", input, got, &want, true)?;
         let issue = check_data(DataSyntax::Rdf(input.format), &input.text, None);
         let agrees = match (&issue, want.errors.first()) {
             (None, None) => true,
@@ -735,7 +816,6 @@ fn check_lines(input: &Input) -> Result<(), TestCaseError> {
         };
         prop_assert!(agrees, "check_data: {issue:?} against {:?}", want.errors);
     }
-    #[cfg(feature = "failpoints")]
     {
         let out = Mutex::new(Vec::new());
         let got =
@@ -755,7 +835,7 @@ fn check_lines(input: &Input) -> Result<(), TestCaseError> {
                     q
                 };
                 prop_assert_eq!(sorted(&pieces[0]), sorted(quads), "blocks");
-                return Ok(());
+                return Ok(cut);
             }
         }
         agree(
@@ -767,82 +847,101 @@ fn check_lines(input: &Input) -> Result<(), TestCaseError> {
             true,
         )?;
     }
-    Ok(())
+    Ok(cut)
 }
 
-proptest! {
-    #![proptest_config(cases(3000))]
+/// Run `check` on inputs, and fail also when fewer than one in `least` of them were read by
+/// strict mode in more than one piece. A document that strict mode refuses, or that is not
+/// cut, says little about the parallel readers.
+fn check_inputs(
+    base: u32,
+    strategy: impl Strategy<Value = Input>,
+    least: u32,
+    check: impl Fn(&Input) -> Result<bool, TestCaseError>,
+) {
+    let cut = Cell::new(0);
+    let cases = run(base, strategy, |input| {
+        cut.set(cut.get() + u32::from(check(&input)?));
+        Ok(())
+    });
+    let cut = cut.get();
+    println!("strict mode read {cut} of {cases} documents in pieces");
+    // a few cases say nothing about the share
+    assert!(cases < 500 || cut >= cases / least, "only {cut} of {cases}");
+}
 
-    #[test]
-    fn line_formats_agree_with_oxttl(input in nt_input()) {
-        check_lines(&input)?;
-    }
+#[test]
+fn line_formats_agree_with_oxttl() {
+    check_inputs(3000, nt_input(), 10, check_lines);
 }
 
 // ---------------------------------------------------------------------------
 // Turtle and TriG
 // ---------------------------------------------------------------------------
 
-fn ttl_iri() -> BoxedStrategy<String> {
+fn ttl_iri(spoiled: bool) -> BoxedStrategy<String> {
     prop_oneof![
-        3 => nt_iri(),
-        1 => token(
-            &["<a>", "<>", "<#f>", "<../b?q>", "<//h/p>", "<a:b>", "<~x>", "<a\\u0062>"],
-            &["<:a>", "<a b>", "<\\u003c>"],
-        ),
-        5 => token(
-            &[
-                "ex:a",
-                "ex:",
-                ":a",
-                ":",
-                "ex:a\\).b",
-                "ex:a\\.",
-                "ex:\\~x",
-                "ex:a\\(b\\)",
-                "ex:a.b",
-                "ex:a%20b",
-                "ex:a:b",
-                "ex:1",
-                "ex:\u{e9}",
-                "ex:a\\#b",
+            3 => nt_iri(spoiled),
+            1 => pick(
+    spoiled,
+                &["<a>", "<>", "<#f>", "<../b?q>", "<//h/p>", "<a:b>", "<~x>", "<a\\u0062>"],
+                &["<:a>", "<a b>", "<\\u003c>"],
+            ),
+            5 => pick(
+    spoiled,
+                &[
+                    "ex:a",
+                    "ex:",
+                    ":a",
+                    ":",
+                    "ex:a\\).b",
+                    "ex:a\\.",
+                    "ex:\\~x",
+                    "ex:a\\(b\\)",
+                    "ex:a.b",
+                    "ex:a%20b",
+                    "ex:a:b",
+                    "ex:1",
+                    "ex:\u{e9}",
+                    "ex:a\\#b",
+                    "ex:\\-\\-",
+                    "e.x:a",
+                    "e-x:a",
+                    "\u{e9}:a",
+                    "prefix:a",
+                    "base:a",
+                    "graph:a",
+                    "a:a",
+                    "true:a",
+                ],
+                &[
+                    "nope:a",
+                    "odd:a",
+                    "ex:a\\b",
+                    "ex:a%2",
+                    "ex:a%zz",
+                    "ex:a\\",
+                    "ex:a\\\u{e9}",
+                    "e.:a",
+                    "ex:a~",
+                    "1x:a",
+                    "-x:a",
+                    "_x:a",
+                    "ex:-a",
                 "ex:-\\-",
-                "e.x:a",
-                "e-x:a",
-                "\u{e9}:a",
-                "prefix:a",
-                "base:a",
-                "graph:a",
-                "a:a",
-                "true:a",
-                "odd:a",
-            ],
-            &[
-                "nope:a",
-                "ex:a\\b",
-                "ex:a%2",
-                "ex:a%zz",
-                "ex:a\\",
-                "ex:a\\\u{e9}",
-                "e.:a",
-                "ex:a~",
-                "1x:a",
-                "-x:a",
-                "_x:a",
-                "ex:-a",
-                "ex:\\.a",
-                "ex",
-            ],
-        ),
-    ]
+                    "ex:\\.a",
+                    "ex",
+                ],
+            ),
+        ]
     .boxed()
 }
 
-fn ttl_literal() -> BoxedStrategy<String> {
+fn ttl_literal(spoiled: bool) -> BoxedStrategy<String> {
     let quote = select(&["\"", "'", "\"\"\"", "'''"][..]);
     let piece = prop_oneof![
-        8 => string_piece(),
-        1 => token(&["'", "\\\"", "\\'"], &["\"", "\n", "\r"]),
+        8 => string_piece(spoiled),
+        1 => pick(spoiled, &["'", "\\\"", "\\'"], &["\"", "\n", "\r"]),
     ];
     let long = select(
         &[
@@ -856,12 +955,20 @@ fn ttl_literal() -> BoxedStrategy<String> {
             "\n@prefix ex: <x> .\n",
         ][..],
     );
-    let space = token(&["", "", "", " ", "\n", "#c\n", " # @en ^^\r"], &["\u{a0}"]);
+    let space = pick(
+        spoiled,
+        &["", "", "", " ", "\n", "#c\n", " # @en ^^\r"],
+        &["\u{a0}"],
+    );
     let suffix = prop_oneof![
         3 => Just(String::new()),
-        3 => (space.clone(), lang_suffix()).prop_map(|(s, l)| format!("{s}{l}")),
-        3 => (space.clone(), space, ttl_iri()).prop_map(|(a, b, i)| format!("{a}^^{b}{i}")),
-        1 => Just("^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>".to_owned()),
+        3 => (space.clone(), lang_suffix(spoiled)).prop_map(|(s, l)| format!("{s}{l}")),
+        3 => (space.clone(), space, ttl_iri(spoiled)).prop_map(|(a, b, i)| format!("{a}^^{b}{i}")),
+        1 => pick(
+            spoiled,
+            &["^^ex:d"],
+            &["^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>"],
+        ),
     ];
     let quoted = (quote, prop::collection::vec(piece, 0..3), long, suffix).prop_map(
         |(q, body, long, suffix)| {
@@ -872,7 +979,8 @@ fn ttl_literal() -> BoxedStrategy<String> {
     );
     prop_oneof![
         4 => quoted,
-        2 => token(
+        2 => pick(
+spoiled,
             &[
                 "1", "-5", "+1.5", ".5", "1e3", "1.E3", "1.0e-7", "-.5E+1", "true", "false", "007",
             ],
@@ -882,8 +990,9 @@ fn ttl_literal() -> BoxedStrategy<String> {
     .boxed()
 }
 
-fn space() -> BoxedStrategy<String> {
-    token(
+fn space(spoiled: bool) -> BoxedStrategy<String> {
+    pick(
+        spoiled,
         &[
             " ",
             " ",
@@ -902,22 +1011,22 @@ fn space() -> BoxedStrategy<String> {
 }
 
 /// Usually nothing, where the grammar needs no space.
-fn maybe_space() -> BoxedStrategy<String> {
-    prop_oneof![2 => Just(String::new()), 3 => space()].boxed()
+fn maybe_space(spoiled: bool) -> BoxedStrategy<String> {
+    prop_oneof![2 => Just(String::new()), 3 => space(spoiled)].boxed()
 }
 
-fn ttl_term() -> BoxedStrategy<String> {
+fn ttl_term(spoiled: bool) -> BoxedStrategy<String> {
     let leaf = prop_oneof![
-        5 => ttl_iri(),
-        2 => nt_bnode(),
-        5 => ttl_literal(),
-        1 => token(&["[]", "()", "[ ]", "[#c\n]", "( \n)"], &["[", "(", "]", ")"]),
+        5 => ttl_iri(spoiled),
+        2 => nt_bnode(spoiled),
+        5 => ttl_literal(spoiled),
+        1 => pick(spoiled, &["[]", "()", "[ ]", "[#c\n]", "( \n)"], &["[", "(", "]", ")"]),
     ];
-    leaf.prop_recursive(3, 12, 3, |inner| {
+    leaf.prop_recursive(3, 12, 3, move |inner| {
         prop_oneof![
             (
-                prop::collection::vec((inner.clone(), maybe_space()), 1..4),
-                maybe_space()
+                prop::collection::vec((inner.clone(), maybe_space(spoiled)), 1..4),
+                maybe_space(spoiled)
             )
                 .prop_map(|(items, lead)| {
                     let mut s = format!("({lead}");
@@ -928,28 +1037,35 @@ fn ttl_term() -> BoxedStrategy<String> {
                     s.push(')');
                     s
                 }),
-            (po_list(inner.clone()), maybe_space(), maybe_space())
+            (
+                po_list(spoiled, inner.clone()),
+                maybe_space(spoiled),
+                maybe_space(spoiled)
+            )
                 .prop_map(|(po, a, b)| format!("[{a}{po}{b}]")),
         ]
     })
     .boxed()
 }
 
-fn verb() -> BoxedStrategy<String> {
+fn verb(spoiled: bool) -> BoxedStrategy<String> {
     prop_oneof![
-        8 => ttl_iri(),
+        8 => ttl_iri(spoiled),
         4 => Just("a".to_owned()),
-        1 => token(&["a"], &["A", "_:b", "\"p\"", "[]", "1", "true"]),
+        1 => pick(spoiled, &["a"], &["A", "_:b", "\"p\"", "[]", "1", "true"]),
     ]
     .boxed()
 }
 
-fn po_list(object: impl Strategy<Value = String> + Clone + 'static) -> BoxedStrategy<String> {
+fn po_list(
+    spoiled: bool,
+    object: impl Strategy<Value = String> + Clone + 'static,
+) -> BoxedStrategy<String> {
     let objects = (
         object.clone(),
-        prop::collection::vec((maybe_space(), object), 0..2),
+        prop::collection::vec((maybe_space(spoiled), object), 0..2),
     );
-    let one = (verb(), maybe_space(), objects).prop_map(|(v, gap, (first, more))| {
+    let one = (verb(spoiled), maybe_space(spoiled), objects).prop_map(|(v, gap, (first, more))| {
         let gap = if gap.is_empty() && !v.ends_with('>') {
             " "
         } else {
@@ -961,7 +1077,11 @@ fn po_list(object: impl Strategy<Value = String> + Clone + 'static) -> BoxedStra
         }
         s
     });
-    let separator = token(&[" ;", ";", ";\n", "; ;", " ; # c\n"], &[",;", "; ,"]);
+    let separator = pick(
+        spoiled,
+        &[" ;", ";", ";\n", "; ;", " ; # c\n"],
+        &[",;", "; ,"],
+    );
     (
         prop::collection::vec((one, separator), 1..3),
         prop::bool::weighted(0.1),
@@ -980,16 +1100,21 @@ fn po_list(object: impl Strategy<Value = String> + Clone + 'static) -> BoxedStra
         .boxed()
 }
 
-fn triples() -> BoxedStrategy<String> {
+fn triples(spoiled: bool) -> BoxedStrategy<String> {
     let subject = prop_oneof![
-        8 => ttl_iri(),
-        2 => nt_bnode(),
-        1 => ttl_term(),
+        8 => ttl_iri(spoiled),
+        2 => nt_bnode(spoiled),
+        1 => if spoiled {
+            ttl_term(spoiled)
+        } else {
+            pick(spoiled, &["[]", "(1 \"b\")", "[ ex:p [] ]", "()"], &[])
+        },
     ];
     prop_oneof![
-        20 => (subject, space(), po_list(ttl_term())).prop_map(|(s, gap, po)| format!("{s}{gap}{po}")),
-        1 => (po_list(ttl_term()), maybe_space()).prop_map(|(po, gap)| format!("[{gap}{po}]")),
-        1 => token(
+        20 => (subject, space(spoiled), po_list(spoiled, ttl_term(spoiled))).prop_map(|(s, gap, po)| format!("{s}{gap}{po}")),
+        1 => (po_list(spoiled, ttl_term(spoiled)), maybe_space(spoiled)).prop_map(|(po, gap)| format!("[{gap}{po}]")),
+        1 => pick(
+spoiled,
             &[
                 "<< ex:s ex:p ex:o >> ex:q 1",
                 "<<ex:s ex:p ex:o~ex:r>> ex:q 1",
@@ -1004,9 +1129,10 @@ fn triples() -> BoxedStrategy<String> {
     .boxed()
 }
 
-fn directive() -> BoxedStrategy<String> {
+fn directive(spoiled: bool) -> BoxedStrategy<String> {
     let label = || {
-        token(
+        pick(
+            spoiled,
             &[
                 "ex:", "ex:", ":", "e.x:", "e-x:", "\u{e9}:", "prefix:", "base:", "graph:", "a:",
                 "true:", "odd:", "new:",
@@ -1015,7 +1141,8 @@ fn directive() -> BoxedStrategy<String> {
         )
     };
     let namespace = || {
-        token(
+        pick(
+            spoiled,
             &[
                 "<http://e/ns#>",
                 "<http://f/>",
@@ -1024,12 +1151,12 @@ fn directive() -> BoxedStrategy<String> {
                 "<#>",
                 "<>",
                 "<http://e/caf\u{e9}/>",
-                "<http://e/~<x/>",
                 "<http://e/ns>",
                 "<x:>",
             ],
             &[
                 "<http://e/a b>",
+                "<http://e/~<x/>",
                 "ex:a",
                 "<http://e",
                 "\"x\"",
@@ -1037,8 +1164,9 @@ fn directive() -> BoxedStrategy<String> {
             ],
         )
     };
-    let gap = || token(&[" ", " ", "\t", "#c\n", " # x\r"], &[""]);
-    let base = token(
+    let gap = || pick(spoiled, &[" ", " ", "\t", "#c\n", " # x\r"], &[""]);
+    let base = pick(
+        spoiled,
         &[
             "<http://base/x/>",
             "<http://b2/>",
@@ -1049,21 +1177,22 @@ fn directive() -> BoxedStrategy<String> {
         &["<http://b/ />", "\"b\""],
     );
     prop_oneof![
-        6 => (label(), namespace(), gap(), maybe_space()).prop_map(|(l, n, g, m)| {
+        6 => (label(), namespace(), gap(), maybe_space(spoiled)).prop_map(|(l, n, g, m)| {
             format!("@prefix{g}{l}{m}{n}{m}.")
         }),
         4 => (
             select(&["PREFIX", "prefix", "Prefix"][..]),
             gap(),
             label(),
-            maybe_space(),
+            maybe_space(spoiled),
             namespace(),
         )
             .prop_map(|(k, g, l, m, n)| format!("{k}{g}{l}{m}{n}")),
-        2 => (gap(), base.clone(), maybe_space()).prop_map(|(g, b, m)| format!("@base{g}{b}{m}.")),
-        2 => (select(&["BASE", "base"][..]), maybe_space(), base)
+        2 => (gap(), base.clone(), maybe_space(spoiled)).prop_map(|(g, b, m)| format!("@base{g}{b}{m}.")),
+        2 => (select(&["BASE", "base"][..]), maybe_space(spoiled), base)
             .prop_map(|(k, g, b)| format!("{k}{g}{b}")),
-        1 => token(
+        1 => pick(
+spoiled,
             &["VERSION \"1.2\"", "@version '1.2' .", "version \"1.2\""],
             &["VERSION 1.2", "@version \"1.2\"", "@PREFIX ex: <x:> .", "@Base <x:> .", "VERSION \"\"\"1.2\"\"\""],
         ),
@@ -1074,13 +1203,17 @@ fn directive() -> BoxedStrategy<String> {
 /// The prefixes that most documents need, so that they are not all refused.
 const PREAMBLE: &str = "@prefix ex: <http://ex/> .\n@prefix : <http://d/#> .\nPREFIX e.x: <http://ex.x/>\n\
     PREFIX e-x: <http://ex-x/>\n@prefix \u{e9}: <http://e9/> . @prefix prefix: <http://prefix/> .\n\
-    prefix base: <http://b/> prefix graph: <http://g/> prefix a: <http://a/> PREFIX true: <http://t/>\n\
-    @prefix odd: <http://odd/b[> .\n";
+    prefix base: <http://b/> prefix graph: <http://g/> prefix a: <http://a/> PREFIX true: <http://t/>\n";
 
-fn ttl_text(trig: bool, max: usize) -> impl Strategy<Value = String> {
+/// A prefix that only lenient mode accepts, with a use of it. Few documents have it, since
+/// strict mode refuses all of one that does.
+const ODD: &str = "@prefix odd: <http://odd/b[> .\nodd:a odd:b odd: .\n";
+
+fn ttl_text(spoiled: bool, trig: bool, max: usize) -> impl Strategy<Value = String> {
     // the space after a full stop, which the grammar does not need
     let after = || {
-        token(
+        pick(
+            spoiled,
             &[
                 "\n",
                 "\n",
@@ -1095,21 +1228,28 @@ fn ttl_text(trig: bool, max: usize) -> impl Strategy<Value = String> {
             &[".", "\u{a0}"],
         )
     };
-    let end = || token(&[".", " .", "\n."], &["", ",", ";."]);
-    let statement = (triples(), end(), after()).prop_map(|(t, e, a)| format!("{t}{e}{a}"));
-    let directive = (directive(), after()).prop_map(|(d, a)| format!("{d}{a}"));
+    let end = || pick(spoiled, &[".", " .", "\n."], &["", ",", ";."]);
+    let statement = (triples(spoiled), end(), after()).prop_map(|(t, e, a)| format!("{t}{e}{a}"));
+    let directive = (directive(spoiled), after()).prop_map(|(d, a)| format!("{d}{a}"));
     let block = (
-        token(
+        pick(
+            spoiled,
             &["", "", "GRAPH", "graph", "Graph"],
             &["GRAPH GRAPH", "GRAPHX"],
         ),
         prop_oneof![
-            5 => ttl_iri(),
-            2 => nt_bnode(),
-            1 => token(&["[]", ""], &["()", "\"g\"", "[ex:p 1]"]),
+            5 => ttl_iri(spoiled),
+            2 => nt_bnode(spoiled),
+            1 => pick(spoiled, &["[]", ""], &["()", "\"g\"", "[ex:p 1]"]),
         ],
-        maybe_space(),
-        prop::collection::vec((triples(), token(&[".", " .\n", ".#c\n"], &[""])), 0..3),
+        maybe_space(spoiled),
+        prop::collection::vec(
+            (
+                triples(spoiled),
+                pick(spoiled, &[".", " .\n", ".#c\n"], &[""]),
+            ),
+            0..3,
+        ),
         any::<bool>(),
         after(),
     )
@@ -1124,44 +1264,52 @@ fn ttl_text(trig: bool, max: usize) -> impl Strategy<Value = String> {
             }
             format!("{s}}}{after}")
         });
-    // a TriG block in Turtle is an error, which few documents should have
-    let block_weight = if trig { 8 } else { 0 };
-    let item = prop_oneof![
-        if trig { 14 } else { 40 } => statement,
-        if trig { 2 } else { 5 } => directive,
-        block_weight.max(1) => block,
-    ];
+    let item = if trig {
+        prop_oneof![14 => statement, 2 => directive, 8 => block].boxed()
+    } else if spoiled {
+        // a TriG block in Turtle is an error
+        prop_oneof![40 => statement, 5 => directive, 1 => block].boxed()
+    } else {
+        prop_oneof![40 => statement, 5 => directive].boxed()
+    };
+    let preamble = if spoiled {
+        prop_oneof![30 => Just([PREAMBLE, ""]), 4 => Just([PREAMBLE, ODD]), 1 => Just(["", ""])]
+            .boxed()
+    } else {
+        Just([PREAMBLE, ""]).boxed()
+    };
     (
-        prop::bool::weighted(0.97),
-        prop::collection::vec(item, 0..max),
-        prop::bool::weighted(0.03),
+        preamble,
+        prop::collection::vec(item, if spoiled { 0 } else { 2 }..max),
+        prop::bool::weighted(if spoiled { 0.05 } else { 0.0 }),
     )
         .prop_map(|(preamble, items, bom)| {
             format!(
                 "{}{}{}",
                 if bom { "\u{feff}" } else { "" },
-                if preamble { PREAMBLE } else { "" },
+                preamble.concat(),
                 items.concat()
             )
         })
 }
 
-/// `text` with a line end after a name that ends in an escaped dot. At the end of its input,
-/// `oxttl` drops that dot with the one that ends the statement.
+/// `text` with a line end after a last name that has an escape. At the end of its input,
+/// `oxttl` takes a dot of such a name for the one that ends the statement.
 fn ended(mut text: String) -> String {
-    if text.trim_end_matches('.').ends_with('\\') {
+    let last = text.rsplit(char::is_whitespace).next().unwrap_or("");
+    if last.ends_with('.') && last.contains('\\') {
         text.push('\n');
     }
     text
 }
 
 fn ttl_input() -> impl Strategy<Value = Input> {
-    any::<bool>().prop_flat_map(|trig| {
+    (any::<bool>(), spoiled()).prop_flat_map(|(trig, spoiled)| {
         (
-            ttl_text(trig, 8),
+            ttl_text(spoiled, trig, 8),
             edits(),
             prop::bool::weighted(0.25),
-            prop::option::weighted(0.7, select(&["http://base/", "http://base/a/b?q#f"][..])),
+            prop::option::weighted(0.85, select(&["http://base/", "http://base/a/b?q#f"][..])),
             graph_name(),
             1usize..160,
         )
@@ -1182,13 +1330,13 @@ fn ttl_input() -> impl Strategy<Value = Input> {
     })
 }
 
-fn check_turtle(input: &Input) -> Result<(), TestCaseError> {
+/// As `check_lines`.
+fn check_turtle(input: &Input) -> Result<bool, TestCaseError> {
     let want = oracle(input);
+    let mut cut = false;
     agree("owned", input, owned(input, 1), &want, false)?;
     agree("owned, 4 threads", input, owned(input, 4), &want, true)?;
 
-    // the borrowed reader has no RDF 1.2 terms
-    let rdf12 = ["<<", "{|", "~"].iter().any(|t| input.text.contains(t));
     let bytes = input.text.as_bytes();
     let mut quads = Vec::new();
     let got = parse_ttl_borrowed::<Error>(
@@ -1203,10 +1351,8 @@ fn check_turtle(input: &Input) -> Result<(), TestCaseError> {
             Ok(())
         },
     );
-    if got.is_ok() || !rdf12 {
-        let got = got.map(|p| (vec![quads], p)).map_err(|e| e.to_string());
-        agree("borrowed", input, got, &want, false)?;
-    }
+    let got = got.map(|p| (vec![quads], p));
+    agree_borrowed("borrowed", input, got, &want, false)?;
     if !input.lenient {
         let got = parse_ttl_parallel_borrowed_in_chunks::<Error, Vec<Quad>, _, _>(
             bytes,
@@ -1222,23 +1368,16 @@ fn check_turtle(input: &Input) -> Result<(), TestCaseError> {
                 Ok(())
             },
         );
-        if got.is_ok() || !rdf12 {
-            let got = got
-                .map(|(w, p)| (vec![w.concat()], p))
-                .map_err(|e| e.to_string());
-            agree("borrowed, 4 threads", input, got, &want, true)?;
-        }
+        cut = got.as_ref().is_ok_and(|(w, _)| filled(w) > 1);
+        let got = got.map(|(w, p)| (vec![w.concat()], p));
+        agree_borrowed("borrowed, 4 threads", input, got, &want, true)?;
     }
-    Ok(())
+    Ok(cut)
 }
 
-proptest! {
-    #![proptest_config(cases(1500))]
-
-    #[test]
-    fn turtle_and_trig_agree_with_oxttl(input in ttl_input()) {
-        check_turtle(&input)?;
-    }
+#[test]
+fn turtle_and_trig_agree_with_oxttl() {
+    check_inputs(1500, ttl_input(), 20, check_turtle);
 }
 
 /// Plain statements, which bring a document over the size below which `oxttl` does not cut
@@ -1252,31 +1391,34 @@ fn padding(from: usize, statements: usize) -> String {
     s
 }
 
-proptest! {
-    #![proptest_config(cases(60))]
-
-    /// A document of about 100 kB, with generated statements and directives among plain
-    /// ones, so that each piece holds many statements.
-    #[test]
-    fn padded_turtle_and_trig_agree_with_oxttl(
-        mut input in ttl_input(),
-        middle in ttl_text(false, 3),
-        at in 0usize..1000,
-        min_chunk in prop::sample::select(&[1usize << 10, 8 << 10, 16 << 10, 24 << 10][..]),
-    ) {
-        let middle = middle.strip_prefix(PREAMBLE).unwrap_or(&middle);
-        input.text = format!(
-            "{PREAMBLE}{}{middle}\n{}{}",
-            padding(0, at),
-            padding(at, 1000 - at),
-            input.text.strip_prefix(PREAMBLE).unwrap_or(&input.text),
-        );
-        input.min_chunk = min_chunk;
-        input.graph = None;
-        let want = oracle(&input);
-        agree("owned", &input, owned(&input, 1), &want, false)?;
-        agree("owned, 4 threads", &input, owned(&input, 4), &want, true)?;
-    }
+/// A document of about 100 kB, with generated statements and directives among plain ones, so
+/// that each piece holds many statements.
+#[test]
+fn padded_turtle_and_trig_agree_with_oxttl() {
+    let middle = spoiled().prop_flat_map(|spoiled| ttl_text(spoiled, false, 3));
+    let min_chunk = select(&[1usize << 10, 8 << 10, 16 << 10, 24 << 10][..]);
+    let input = (ttl_input(), middle, 0usize..1000, min_chunk).prop_map(
+        |(mut input, middle, at, min_chunk)| {
+            let middle = middle.strip_prefix(PREAMBLE).unwrap_or(&middle);
+            input.text = format!(
+                "{PREAMBLE}{}{middle}\n{}{}",
+                padding(0, at),
+                padding(at, 1000 - at),
+                input.text.strip_prefix(PREAMBLE).unwrap_or(&input.text),
+            );
+            input.min_chunk = min_chunk;
+            input.graph = None;
+            input
+        },
+    );
+    check_inputs(60, input, 20, |input| {
+        let want = oracle(input);
+        agree("owned", input, owned(input, 1), &want, false)?;
+        let got = owned(input, 4);
+        let cut = !input.lenient && got.as_ref().is_ok_and(|(p, _)| filled(p) > 1);
+        agree("owned, 4 threads", input, got, &want, true)?;
+        Ok(cut)
+    });
 }
 
 /// A prefix declared again within the first half of a document applies to the rest of it,
@@ -1460,65 +1602,255 @@ fn trimmed(table: &Table) -> (&ResultsHeader, Vec<Vec<Option<Term>>>) {
     (&table.header, table.rows.iter().map(row).collect())
 }
 
-#[derive(Clone, Debug)]
-struct ResultsDoc {
-    text: String,
-    /// The document has a defect that `sparesults` lets pass and the fast readers refuse.
-    lax: bool,
-    /// Bytes of the generated document were changed.
-    edited: bool,
-}
-
-fn check_results(format: QueryResultsFormat, doc: &ResultsDoc) -> Result<(), TestCaseError> {
-    let ResultsDoc { text, lax, edited } = doc;
-    let want = results_oracle(format, text.as_bytes());
+fn check_results(format: QueryResultsFormat, text: &str) -> Result<(), TestCaseError> {
     let read = read_results(format, text.as_bytes());
     let triples = ["triple", "<<"].iter().any(|t| text.contains(t));
     readers_agree(text, &read, triples)?;
-    match (&read.1, &want) {
-        (Ok(got), Ok(want)) if matches!(format, QueryResultsFormat::Xml) => {
+    let want = results_oracle(format, text.as_bytes());
+    compare_results(format, text, &read.1, &want)
+}
+
+/// Fail unless `got`, which a fast reader made of `text`, is `want` of `sparesults`, or one
+/// of the known defects of `sparesults` is the reason. Each of those is shown by the document
+/// itself: by an independent check, or by a repaired document on which both sides agree.
+fn compare_results(
+    format: QueryResultsFormat,
+    text: &str,
+    got: &Result<Table, String>,
+    want: &Result<Table, String>,
+) -> Result<(), TestCaseError> {
+    let known = match (got, want) {
+        (Ok(got), Ok(want)) => match format {
             // `sparesults` drops the white space around a literal, even when it is escaped
-            prop_assert_eq!(trimmed(got), trimmed(want), "{:?}", text);
-        }
-        (Ok(got), Ok(want)) => prop_assert_eq!(got, want, "{:?}", text),
-        (Err(_), Err(_)) => {}
-        // The fast readers check the whole document, and `sparesults` stops at the end of
-        // the results. A changed document can have any of the defects behind that.
-        (Err(_), Ok(_)) if *lax || *edited => {}
-        // the fast reader skips the declaration without a look at it
-        (Ok(got), Err(_)) if *edited && text.starts_with("<?") => {
-            let rest = text[2..].split_once("?>").map_or("", |(_, rest)| rest);
-            let want = results_oracle(format, rest.as_bytes());
-            let want = want.map_err(|e| TestCaseError::fail(format!("{e} of {text:?}")))?;
-            prop_assert_eq!(trimmed(got), trimmed(&want), "{:?}", text);
-        }
-        // and of two members with one name, it takes the last
-        (Ok(_), Err(e)) if *edited && e.starts_with("Unexpected term type") => {}
-        // and a member of a term that it does not know
-        (Ok(_), Err(e)) if *edited && e.starts_with("Unsupported term key") => {}
-        // `sparesults` has no string in single quotes, which Turtle and so TSV have
-        (Ok(_), Err(_)) if *edited && matches!(format, QueryResultsFormat::Tsv) => {
-            // nor all the labels of Turtle and N-Triples
-            let label = text
-                .split(char::is_whitespace)
-                .filter_map(|cell| cell.split_once("_:"))
-                .any(|(_, l)| l.contains(':') || l.contains(".."));
-            prop_assert!(
-                label || text.contains('\''),
-                "an invalid document was read: {text:?}"
-            );
-        }
-        (got, want) => prop_assert!(false, "got {got:#?}\nwant {want:#?}\nof {text:?}"),
-    }
+            QueryResultsFormat::Xml => {
+                trimmed(got) == trimmed(want) || has_foreign_datatype(text, got)
+            }
+            QueryResultsFormat::Json => got == want || has_odd_members(text, got),
+            _ => got == want,
+        },
+        (Err(_), Err(_)) => true,
+        (Err(_), Ok(want)) => match format {
+            QueryResultsFormat::Json => !is_json(text),
+            QueryResultsFormat::Tsv => {
+                has_bare_exponent(text, want) || has_spare_returns(text, want)
+            }
+            _ => !is_xml_results(text),
+        },
+        (Ok(got), Err(_)) => match format {
+            QueryResultsFormat::Json => has_odd_members(text, got),
+            QueryResultsFormat::Tsv => has_turtle_terms(text, got),
+            _ => has_odd_declaration(text, got),
+        },
+    };
+    prop_assert!(known, "got {got:#?}\nwant {want:#?}\nof {text:?}");
     Ok(())
 }
 
-fn results_doc(text: impl Strategy<Value = (String, bool)>) -> impl Strategy<Value = ResultsDoc> {
-    (text, edits()).prop_map(|((text, lax), edits)| ResultsDoc {
-        edited: !edits.is_empty(),
-        text: edited(text, &edits),
-        lax,
+/// `sparesults` stops at the end of the results or of the value of a boolean, so what comes
+/// after that need not be JSON.
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// `sparesults` reads a double without a digit before its exponent, such as `e1` and `.e1`.
+fn has_bare_exponent(text: &str, want: &Table) -> bool {
+    let bare = |term: &Term| match term {
+        Term::Literal(l) if l.datatype() == xsd::DOUBLE => {
+            let digits = |s: &str| s.contains(|c: char| c.is_ascii_digit());
+            let mantissa = l.value().split_once(['e', 'E']).map(|(m, _)| m);
+            mantissa.is_some_and(|m| !digits(m))
+                && text.split(['\t', '\n']).any(|c| c.trim() == l.value())
+        }
+        _ => false,
+    };
+    want.rows.iter().flatten().flatten().any(bare)
+}
+
+/// `sparesults` skips a carriage return before the suffix of a literal. Without the ones that
+/// end no line, the document means the same.
+fn has_spare_returns(text: &str, want: &Table) -> bool {
+    let repaired = text
+        .split("\r\n")
+        .map(|line| line.replace('\r', ""))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let read = read_results(QueryResultsFormat::Tsv, repaired.as_bytes()).1;
+    repaired != text && read.as_ref() == Ok(want)
+}
+
+/// The fast reader ignores a member of a term that it does not know, and takes the last of
+/// two members with one name. Without those, `sparesults` reads the same.
+fn has_odd_members(text: &str, got: &Table) -> bool {
+    use serde_json::Value;
+    fn repair(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("type") {
+                    o.retain(|k, _| {
+                        ["type", "value", "xml:lang", "its:dir", "datatype"].contains(&k.as_str())
+                    });
+                }
+                o.values_mut().for_each(repair);
+            }
+            Value::Array(a) => a.iter_mut().for_each(repair),
+            _ => {}
+        }
+    }
+    let Ok(mut repaired) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    repair(&mut repaired);
+    let want = results_oracle(QueryResultsFormat::Json, repaired.to_string().as_bytes());
+    want.as_ref() == Ok(got)
+}
+
+/// `sparesults` has no string in single quotes and not all the blank node labels of Turtle.
+/// With other quotes and other labels, both sides read the same.
+fn has_turtle_terms(text: &str, got: &Table) -> bool {
+    let mut repaired = text.to_owned();
+    let mut labels: Vec<&str> = got
+        .rows
+        .iter()
+        .flatten()
+        .filter_map(|cell| match cell {
+            Some(Term::BlankNode(b)) if b.as_str().contains(':') || b.as_str().contains("..") => {
+                Some(b.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    // a label can be the start of another
+    labels.sort_unstable_by_key(|l| std::cmp::Reverse(l.len()));
+    for label in &labels {
+        repaired = repaired.replace(&format!("_:{label}"), &format!("_:{}", plain(label)));
+    }
+    let cells: Vec<String> = repaired
+        .split_inclusive(['\t', '\n'])
+        .map(|cell| {
+            let quoted = cell
+                .trim_start_matches(' ')
+                .strip_prefix('\'')
+                .and_then(|c| c.rsplit_once('\''));
+            match quoted {
+                Some((body, suffix)) => format!("\"{}\"{suffix}", body.replace('"', "\\\"")),
+                None => cell.to_owned(),
+            }
+        })
+        .collect();
+    let want = results_oracle(QueryResultsFormat::Tsv, cells.concat().as_bytes());
+    let renamed = |term: &Term| match term {
+        Term::BlankNode(b) if labels.contains(&b.as_str()) => {
+            BlankNode::new_unchecked(plain(b.as_str())).into()
+        }
+        term => term.clone(),
+    };
+    want.is_ok_and(|want| {
+        want.header == got.header
+            && want.rows
+                == got
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| c.as_ref().map(renamed)).collect())
+                    .collect::<Vec<Vec<_>>>()
     })
+}
+
+/// A label that every reader knows for one that `sparesults` does not.
+fn plain(label: &str) -> String {
+    label.replace(':', "_c_").replace("..", "_d_")
+}
+
+/// `sparesults` takes a datatype from an attribute of any namespace. Under another name, it
+/// ignores the attribute as the fast reader does.
+fn has_foreign_datatype(text: &str, got: &Table) -> bool {
+    let repaired = text.replace(":datatype", ":other");
+    results_oracle(QueryResultsFormat::Xml, repaired.as_bytes())
+        .is_ok_and(|want| trimmed(got) == trimmed(&want))
+}
+
+/// The fast reader skips the XML declaration without a look at it. Without the declaration,
+/// `sparesults` reads the same.
+fn has_odd_declaration(text: &str, got: &Table) -> bool {
+    text.trim_ascii_start()
+        .strip_prefix("<?")
+        .and_then(|t| t.split_once("?>"))
+        .and_then(|(_, rest)| results_oracle(QueryResultsFormat::Xml, rest.as_bytes()).ok())
+        .is_some_and(|want| trimmed(got) == trimmed(&want))
+}
+
+/// Whether `text` is one well-formed element with character data in terms only. `sparesults`
+/// stops at the end of the results, takes the end of the input for that, and allows a
+/// document type, text between the elements, a binding without a term, a blank node without
+/// a label and a language beside another datatype.
+fn is_xml_results(text: &str) -> bool {
+    let mut reader = quick_xml::Reader::from_str(text);
+    reader.config_mut().expand_empty_elements = true;
+    let mut open: Vec<String> = Vec::new();
+    let mut roots = 0;
+    // whether the last tag opened an element, which then has neither a child nor a text
+    let mut opened = false;
+    loop {
+        let in_term = open
+            .last()
+            .is_some_and(|name| ["uri", "bnode", "literal", "boolean"].contains(&name.as_str()));
+        match reader.read_event() {
+            Err(_) | Ok(Event::DocType(_)) => return false,
+            Ok(Event::Eof) => return open.is_empty() && roots == 1,
+            Ok(Event::Start(e)) => {
+                roots += u32::from(open.is_empty());
+                let mut attributes = HashMap::new();
+                for a in e.attributes() {
+                    let Ok(a) = a else {
+                        return false;
+                    };
+                    attributes.insert(a.key.as_ref().to_owned(), a.value.into_owned());
+                }
+                let name = e.local_name().as_ref().to_owned();
+                // `sparesults` takes the name of a variable from an attribute with any prefix
+                let nameless = matches!(name.as_str(), "variable" | "binding")
+                    && !attributes.contains_key("name");
+                if in_term || nameless || name == "literal" && contradictory(&attributes) {
+                    return false;
+                }
+                open.push(name);
+                opened = true;
+            }
+            Ok(Event::End(_)) => {
+                if opened
+                    && open
+                        .last()
+                        .is_some_and(|name| name == "binding" || name == "bnode")
+                {
+                    return false;
+                }
+                open.pop();
+                opened = false;
+            }
+            Ok(Event::Text(t)) if t.trim_ascii().is_empty() => {}
+            Ok(Event::Text(_) | Event::GeneralRef(_)) if in_term => opened = false,
+            Ok(Event::Text(_) | Event::GeneralRef(_)) => return false,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Whether the attributes of a literal name two kinds of literal.
+fn contradictory(attributes: &HashMap<String, String>) -> bool {
+    let has = |name: &str| attributes.contains_key(name);
+    let datatype = attributes.get("datatype");
+    let rdf = |name: &str| {
+        let iri = format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#{name}");
+        datatype == Some(&iri)
+    };
+    let (lang, dir) = (has("xml:lang"), has("its:dir"));
+    dir && !lang
+        || rdf("langString") && (dir || !lang)
+        || rdf("dirLangString") && !(dir && lang)
+        || lang && datatype.is_some() && !rdf("langString") && !rdf("dirLangString")
+}
+
+fn results_doc(text: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
+    (text, edits()).prop_map(|(text, edits)| edited(text, &edits))
 }
 
 const VARS: [&str; 4] = ["s", "o", "n_1", "\u{e9}"];
@@ -1638,7 +1970,7 @@ fn json_gap() -> BoxedStrategy<String> {
     token(&["", "", " ", "\n  ", "\t", "\r\n"], &["\u{a0}"])
 }
 
-fn json_doc() -> impl Strategy<Value = (String, bool)> {
+fn json_doc() -> impl Strategy<Value = String> {
     let extra = || {
         select(
             &[
@@ -1692,10 +2024,7 @@ fn json_doc() -> impl Strategy<Value = (String, bool)> {
                 if !root_extra.is_empty() {
                     members.insert(0, root_extra.to_owned());
                 }
-                (
-                    format!("{gap}{{{gap}{}}}{gap}", members.join(&format!("{gap},"))),
-                    false,
-                )
+                format!("{gap}{{{gap}{}}}{gap}", members.join(&format!("{gap},")))
             },
         );
     let boolean = token(
@@ -1705,8 +2034,7 @@ fn json_doc() -> impl Strategy<Value = (String, bool)> {
             "{\"boolean\":true}",
         ],
         &["{\"head\":{}}", "{\"boolean\":1}", "{}", "[]", "", "true"],
-    )
-    .prop_map(|d| (d, false));
+    );
     prop_oneof![9 => table, 1 => boolean]
 }
 
@@ -1769,7 +2097,7 @@ fn tsv_cell() -> BoxedStrategy<String> {
     .boxed()
 }
 
-fn tsv_doc() -> impl Strategy<Value = (String, bool)> {
+fn tsv_doc() -> impl Strategy<Value = String> {
     let eol = || {
         token(
             &["\n", "\n", "\n", "\r\n"],
@@ -1804,15 +2132,14 @@ fn tsv_doc() -> impl Strategy<Value = (String, bool)> {
                     text.push_str(&ends[i]);
                 }
             }
-            (text, false)
+            text
         });
     let odd = token(
         &[
             "true", "false\n", "TRUE\r\n", "\n\n", "\n", "", "\n\n\n", " true \n",
         ],
         &["\n\t\n", "true\nfalse\n", "?", "?s\n\t\n", "?s\t?s\n"],
-    )
-    .prop_map(|d| (d, false));
+    );
     prop_oneof![9 => table, 1 => odd]
 }
 
@@ -1848,8 +2175,7 @@ fn xml_text() -> BoxedStrategy<String> {
 }
 
 /// A term with `NS` before the name of each element.
-fn xml_term() -> BoxedStrategy<(String, bool)> {
-    let exact = |s: String| (s, false);
+fn xml_term() -> BoxedStrategy<String> {
     let uri = token(
         &[
             "http://e/a",
@@ -1883,12 +2209,12 @@ fn xml_term() -> BoxedStrategy<(String, bool)> {
             "<NSliteral datatype=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\">x</NSliteral>",
         ][..],
     )
-    .prop_map(|s| (s.to_owned(), true));
+    .prop_map(str::to_owned);
     let leaf = prop_oneof![
-        40 => uri.prop_map(exact),
-        20 => bnode.prop_map(exact),
-        60 => literal.prop_map(exact),
-        5 => empty.prop_map(exact),
+        40 => uri,
+        20 => bnode,
+        60 => literal,
+        5 => empty,
         1 => contradictory,
     ];
     leaf.prop_recursive(2, 4, 1, |inner| {
@@ -1896,25 +2222,15 @@ fn xml_term() -> BoxedStrategy<(String, bool)> {
             &["<NSuri>http://e/s</NSuri>", "<NSbnode>b</NSbnode>"],
             &["<NSliteral>x</NSliteral>", ""],
         );
-        (node, inner).prop_map(|(s, (o, lax))| {
+        (node, inner).prop_map(|(s, o)| {
             let p = "<NSpredicate><NSuri>http://e/p</NSuri></NSpredicate>";
-            (
-                format!(
-                    "<NStriple><NSsubject>{s}</NSsubject>\n{p}<NSobject>{o}</NSobject></NStriple>"
-                ),
-                lax,
-            )
+            format!("<NStriple><NSsubject>{s}</NSsubject>\n{p}<NSobject>{o}</NSobject></NStriple>")
         })
     })
     .boxed()
 }
 
-/// `sparesults` ignores a document type, and text between the elements.
-fn bare(prologue: &str) -> bool {
-    matches!(prologue, "x" | "<!DOCTYPE sparql>")
-}
-
-fn xml_doc() -> impl Strategy<Value = (String, bool)> {
+fn xml_doc() -> impl Strategy<Value = String> {
     let prologue = token(
         &[
             "",
@@ -1945,7 +2261,6 @@ fn xml_doc() -> impl Strategy<Value = (String, bool)> {
         prop::bool::weighted(0.04),
     )
         .prop_map(|(prologue, (n, rows), gap, qualified, link, repeated)| {
-            let mut lax = gap == "x" || bare(&prologue);
             let mut vars: Vec<&str> = VARS[..n].to_vec();
             if repeated {
                 vars.extend(vars.first().copied());
@@ -1958,8 +2273,7 @@ fn xml_doc() -> impl Strategy<Value = (String, bool)> {
             for row in rows {
                 s.push_str("<NSresult>");
                 for (v, cell) in VARS.iter().zip(row) {
-                    let Some((cell, is_lax)) = cell else { continue };
-                    lax |= is_lax;
+                    let Some(cell) = cell else { continue };
                     s.push_str(&format!(
                         "{gap}<NSbinding name='{v}'>{gap}{cell}{gap}</NSbinding>"
                     ));
@@ -1967,7 +2281,7 @@ fn xml_doc() -> impl Strategy<Value = (String, bool)> {
                 s.push_str(&format!("</NSresult>{gap}"));
             }
             s.push_str(&format!("</NSresults>{gap}</NSsparql>{gap}"));
-            (named(&s, qualified), lax)
+            named(&s, qualified)
         });
     let boolean = (
         prologue,
@@ -1977,7 +2291,7 @@ fn xml_doc() -> impl Strategy<Value = (String, bool)> {
         .prop_map(|(prologue, b, qualified)| {
             let s =
                 format!("{prologue}<NSsparql XMLNS><NShead/><NSboolean>{b}</NSboolean></NSsparql>");
-            (named(&s, qualified), bare(&prologue))
+            named(&s, qualified)
         });
     prop_oneof![9 => table, 1 => boolean]
 }
@@ -1999,23 +2313,25 @@ fn named(text: &str, qualified: bool) -> String {
     .replace("NS", prefix)
 }
 
-proptest! {
-    #![proptest_config(cases(3000))]
+#[test]
+fn json_results_agree_with_sparesults() {
+    run(3000, results_doc(json_doc()), |text| {
+        check_results(QueryResultsFormat::Json, &text)
+    });
+}
 
-    #[test]
-    fn json_results_agree_with_sparesults(doc in results_doc(json_doc())) {
-        check_results(QueryResultsFormat::Json, &doc)?;
-    }
+#[test]
+fn tsv_results_agree_with_sparesults() {
+    run(3000, results_doc(tsv_doc()), |text| {
+        check_results(QueryResultsFormat::Tsv, &text)
+    });
+}
 
-    #[test]
-    fn tsv_results_agree_with_sparesults(doc in results_doc(tsv_doc())) {
-        check_results(QueryResultsFormat::Tsv, &doc)?;
-    }
-
-    #[test]
-    fn xml_results_agree_with_sparesults(doc in results_doc(xml_doc())) {
-        check_results(QueryResultsFormat::Xml, &doc)?;
-    }
+#[test]
+fn xml_results_agree_with_sparesults() {
+    run(3000, results_doc(xml_doc()), |text| {
+        check_results(QueryResultsFormat::Xml, &text)
+    });
 }
 
 // ------------------------------------------------------------------ Thrift ------
@@ -2147,19 +2463,15 @@ fn decimal(value: i64, scale: i64) -> String {
     format!("{}{digits}", if value < 0 { "-" } else { "" })
 }
 
-proptest! {
-    #![proptest_config(cases(1500))]
-
-    #[test]
-    fn thrift_results_round_trip(
-        (vars, rows) in (0usize..=VARS.len()).prop_flat_map(|n| {
-            let row = prop::collection::vec(prop::option::weighted(0.8, term()), n..=n);
-            (Just(VARS[..n].iter().map(|v| (*v).to_owned()).collect::<Vec<_>>()),
-             prop::collection::vec(row, 0..4))
-        }),
-        cut in any::<usize>(),
-        (at, byte) in (any::<usize>(), any::<u8>()),
-    ) {
+#[test]
+fn thrift_results_round_trip() {
+    let table = (0usize..=VARS.len()).prop_flat_map(|n| {
+        let row = prop::collection::vec(prop::option::weighted(0.8, term()), n..=n);
+        let vars: Vec<String> = VARS[..n].iter().map(|v| (*v).to_owned()).collect();
+        (Just(vars), prop::collection::vec(row, 0..4))
+    });
+    let damage = any::<(usize, usize, u8)>();
+    run(1500, (table, damage), |((vars, rows), (cut, at, byte))| {
         let mut writer = ThriftResults::new(Vec::new(), &vars).unwrap();
         for row in &rows {
             writer.row(row).unwrap();
@@ -2168,7 +2480,13 @@ proptest! {
         let triples = rows.iter().flatten().flatten().any(Term::is_triple);
         let read = read_thrift(&bytes);
         readers_agree("the rows", &read, triples)?;
-        prop_assert_eq!(read.1, Ok(Table { header: ResultsHeader::Solutions(vars), rows }));
+        prop_assert_eq!(
+            read.1,
+            Ok(Table {
+                header: ResultsHeader::Solutions(vars),
+                rows
+            })
+        );
 
         // damaged, the readers still agree, and neither panics
         let read = read_thrift(&bytes[..cut % (bytes.len() + 1)]);
@@ -2176,30 +2494,34 @@ proptest! {
         let mut changed = bytes;
         let at = at % changed.len();
         changed[at] = byte;
-        readers_agree("the changed rows", &read_thrift(&changed), true)?;
-    }
+        readers_agree("the changed rows", &read_thrift(&changed), true)
+    });
+}
 
-    #[test]
-    fn thrift_values_have_their_lexical_forms(
-        values in prop::collection::vec(
-            prop_oneof![
-                1 => any::<i64>().prop_map(Value::Integer),
-                1 => any::<f64>().prop_map(Value::Double),
-                4 => (
-                    prop_oneof![any::<i64>(), -200i64..200],
-                    prop_oneof![
-                        8 => -20i64..30,
-                        2 => select(&[-1000i64, 1000, 999, -999][..]),
-                        1 => select(&[-1001i64, 1001, 1 << 32, -(1 << 32), i64::MAX, i64::MIN][..]),
-                    ],
-                ).prop_map(|(v, s)| Value::Decimal(v, s)),
-            ],
-            0..5,
-        ),
-    ) {
+#[test]
+fn thrift_values_have_their_lexical_forms() {
+    let values = prop::collection::vec(
+        prop_oneof![
+            1 => any::<i64>().prop_map(Value::Integer),
+            1 => any::<f64>().prop_map(Value::Double),
+            4 => (
+                prop_oneof![any::<i64>(), -200i64..200],
+                prop_oneof![
+                    8 => -20i64..30,
+                    2 => select(&[-1000i64, 1000, 999, -999][..]),
+                    1 => select(&[-1001i64, 1001, 1 << 32, -(1 << 32), i64::MAX, i64::MIN][..]),
+                ],
+            ).prop_map(|(v, s)| Value::Decimal(v, s)),
+        ],
+        0..5,
+    );
+    run(1500, values, |values| {
         let read = read_thrift(&thrift_values(&values));
         readers_agree("the values", &read, false)?;
-        if values.iter().any(|v| matches!(v, Value::Decimal(_, s) if s.unsigned_abs() > 1000)) {
+        if values
+            .iter()
+            .any(|v| matches!(v, Value::Decimal(_, s) if s.unsigned_abs() > 1000))
+        {
             prop_assert!(read.1.is_err(), "a scale out of bounds was read");
             return Ok(());
         }
@@ -2216,7 +2538,8 @@ proptest! {
             .collect();
         let header = ResultsHeader::Solutions(vec!["x".to_owned()]);
         prop_assert_eq!(read.1, Ok(Table { header, rows }));
-    }
+        Ok(())
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2247,6 +2570,10 @@ fn turtle_names_that_extend_an_authority() {
         ("@prefix e: <http://> . e:a\\. e:p 1 .", true, true),
         ("@prefix e: <http://a> . e:b e:p 1 .", true, true),
         ("@prefix e: <http://e/b[> . e:b e:p 1 .", false, true),
+        // an escaped `#` is a second one, which lenient mode allows only after a path
+        ("@prefix e: <http://e#> . e:a\\#b e:p 1 .", false, false),
+        ("@prefix e: <http://e/#> . e:a\\#b e:p 1 .", false, true),
+        ("@prefix e: <http://e#> . e:a\\/b e:p 1 .", true, true),
         // and one panicked at an escaped character of more than one byte
         ("@prefix e: <http://e/> . e:a\\\u{a0} e:p 1 .", false, false),
         // nor did they check that an IRI does not start with a second `<`
@@ -2276,26 +2603,24 @@ fn check_both_modes(text: &str, strict: bool, lenient: bool) {
 
 /// Fail unless both readers and `sparesults` accept or refuse `text` as `valid` says.
 fn check_minimized(format: QueryResultsFormat, text: &str, valid: bool) {
-    let doc = ResultsDoc {
-        text: text.to_owned(),
-        lax: false,
-        edited: false,
-    };
     assert_eq!(
         read_results(format, text.as_bytes()).1.is_ok(),
         valid,
         "{text:?}"
     );
-    check_results(format, &doc).unwrap();
+    check_results(format, text).unwrap();
 }
 
 #[test]
-fn json_solutions_need_declared_variables() {
+fn json_solutions_need_declared_variables_and_valid_numbers() {
     for (text, valid) in [
         (r#"{"head":{},"results":{"bindings":[]}}"#, false),
         (r#"{"results":{"bindings":[]},"head":{"link":[]}}"#, false),
         (r#"{"head":{"vars":[]},"results":{"bindings":[{}]}}"#, true),
         (r#"{"head":{},"boolean":true}"#, true),
+        // a number in a member without a meaning could start with a zero
+        (r#"{"n":[0,-0.5,10],"boolean":true}"#, true),
+        (r#"{"n":[01],"boolean":true}"#, false),
     ] {
         check_minimized(QueryResultsFormat::Json, text, valid);
     }
@@ -2311,6 +2636,14 @@ fn tsv_literals_may_have_space_before_their_suffix() {
     ] {
         check_minimized(QueryResultsFormat::Tsv, text, valid);
     }
+}
+
+#[test]
+fn tsv_variables_are_declared_once_beside_triple_terms() {
+    // the reader of documents with triple terms did not look for a second declaration
+    let row = "<http://e/a>\t<<( <http://e/a> <http://e/p> 1 )>>\n";
+    check_minimized(QueryResultsFormat::Tsv, &format!("?s\t?o\n{row}"), true);
+    check_minimized(QueryResultsFormat::Tsv, &format!("?s\t?s\n{row}"), false);
 }
 
 #[test]
@@ -2334,6 +2667,10 @@ fn xml_results_text_attributes_and_repeated_variables() {
         ("<variable name=\"s\"/><link href=\"a>b\"/>", uri, true),
         // a name could have more than one prefix
         ("<a:b:variable name=\"s\"/>", uri, false),
+        // an attribute could have no name, be there twice, or be malformed after another one
+        (s, "<literal xml:lang=\"en\"=\"en\">x</literal>", false),
+        ("<variable name=\"s\" name=\"s\"/>", uri, false),
+        ("<variable name=\"s\" x/>", uri, false),
         // a variable could be declared twice
         ("<variable name=\"s\"/><variable name=\"s\"/>", uri, false),
     ] {
@@ -2375,4 +2712,128 @@ fn borrowed_thrift_results_hold_decimals() {
         .collect();
     let decimal = |lexical| format!("\"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
     assert_eq!(cells, ["123.45", "-0.005", "4200"].map(decimal));
+}
+
+// ---------------------------------------------------------------------------
+// Disagreements that the comparisons must not let pass
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_borrowed_reader_may_refuse_only_triple_terms() {
+    let unsupported = || Err(Error::Unsupported("no form for this".to_owned()));
+    let refused = || Err(Error::invalid("line 1: refused"));
+    for format in [RdfFormat::NTriples, RdfFormat::Turtle] {
+        // the marks of RDF 1.2 in a comment, a string and an IRI
+        for (text, holds) in [
+            ("<http://e/s> <http://e/p> \"<< {| ~\" . # ~ << {|", false),
+            ("<http://e/~s> <http://e/p> <http://e/~> .", false),
+            (
+                "<http://e/s> <http://e/p> <<( <http://e/s> <http://e/p> \"o\" )>> .",
+                true,
+            ),
+        ] {
+            let input = Input {
+                text: text.to_owned(),
+                format,
+                lenient: false,
+                base: None,
+                graph: None,
+                min_chunk: 1,
+            };
+            let want = oracle(&input);
+            assert!(want.quads.is_ok(), "{text}");
+            let agrees = |got| agree_borrowed("borrowed", &input, got, &want, true).is_ok();
+            assert_eq!(agrees(unsupported()), holds, "{text}");
+            assert!(!agrees(refused()), "{text}");
+            assert!(!agrees(Ok((Vec::new(), Prefixes::new()))), "{text}");
+        }
+    }
+    // a reader must not accept what `oxttl` refuses
+    let input = Input {
+        text: "<http://e/s> <http://e/p> \"<<\" , .".to_owned(),
+        format: RdfFormat::NTriples,
+        lenient: false,
+        base: None,
+        graph: None,
+        min_chunk: 1,
+    };
+    let got = Ok((Vec::new(), Prefixes::new()));
+    assert!(agree_borrowed("borrowed", &input, got, &oracle(&input), true).is_err());
+}
+
+#[test]
+fn unrelated_disagreements_about_results_fail() {
+    let refused = || Err("refused".to_owned());
+    let xml = |prologue: &str, body: &str| {
+        format!(
+            "{prologue}<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">{body}</sparql>"
+        )
+    };
+    let solution = "<head><variable name=\"s\"/></head><results><result><binding name=\"s\">\
+                    <literal xml:lang=\"en\">'_:a:b' e1</literal></binding></result></results>";
+    let json =
+        r#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"literal","value":"_:"}}]}}"#;
+    // valid documents, with text in them that looks like that of a known difference
+    for (format, text) in [
+        (QueryResultsFormat::Json, json.to_owned()),
+        (
+            QueryResultsFormat::Json,
+            r#"{"boolean":true,"head":{}}"#.to_owned(),
+        ),
+        (
+            QueryResultsFormat::Tsv,
+            "?s\n\"'e1' _:a:b\"\r\n_:a\n1e1\n".to_owned(),
+        ),
+        (
+            QueryResultsFormat::Xml,
+            xml("<?xml version=\"1.0\"?>", solution),
+        ),
+        (
+            QueryResultsFormat::Xml,
+            xml("<!-- <!DOCTYPE x> -->", "<head/><boolean>true</boolean>"),
+        ),
+    ] {
+        let want = results_oracle(format, text.as_bytes());
+        let mut other = results_oracle(format, text.as_bytes()).expect("a valid document");
+        compare_results(format, &text, &want, &want).unwrap();
+        // a fast reader refuses the document, reads more than `sparesults`, or reads it wrong
+        assert!(
+            compare_results(format, &text, &refused(), &want).is_err(),
+            "{text}"
+        );
+        other.rows.push(Vec::new());
+        let other = Ok(other);
+        assert!(
+            compare_results(format, &text, &other, &want).is_err(),
+            "{text}"
+        );
+        assert!(
+            compare_results(format, &text, &other, &refused()).is_err(),
+            "{text}"
+        );
+    }
+    // documents with a known difference, which a fast reader reads wrong
+    for (format, text) in [
+        (
+            QueryResultsFormat::Json,
+            json.replace("\"value\"", "\"x\":1,\"value\""),
+        ),
+        (QueryResultsFormat::Tsv, "?s\n_:a:b\n'x'\n".to_owned()),
+        (
+            QueryResultsFormat::Xml,
+            xml("<?xml versio=\"1.0\"?>", solution),
+        ),
+    ] {
+        check_results(format, &text).unwrap();
+        let mut got = read_results(format, text.as_bytes())
+            .1
+            .expect("a fast reader reads it");
+        let want = results_oracle(format, text.as_bytes());
+        assert!(want.is_err(), "{text}");
+        got.rows.pop();
+        assert!(
+            compare_results(format, &text, &Ok(got), &want).is_err(),
+            "{text}"
+        );
+    }
 }

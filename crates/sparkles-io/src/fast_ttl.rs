@@ -152,30 +152,49 @@ fn has_rdf12_outside_literals(bytes: &[u8]) -> bool {
     false
 }
 
+/// The IRI of a prefix, with what a check of the names in it needs to know.
+#[derive(Clone)]
+pub(crate) struct Namespace {
+    pub(crate) iri: String,
+    /// Whether an ASCII local name without `:`, `%` and `\` always gives a valid IRI.
+    pub(crate) safe: bool,
+    /// Whether the IRI has no path, so that a local name can change its other parts.
+    pub(crate) pathless: bool,
+}
+
+impl Namespace {
+    fn new(iri: String) -> Self {
+        Self {
+            safe: is_safe_prefix_namespace(&iri),
+            pathless: Iri::parse_unchecked(iri.as_str()).path().is_empty(),
+            iri,
+        }
+    }
+}
+
 /// Fast prefix table: linear scan for small prefix sets (<= 16 entries, the 99% case)
 /// with automatic `FxHashMap` acceleration for large ontology headers.
 #[derive(Clone, Default)]
 pub(crate) struct PrefixTable {
-    entries: Vec<(String, String, bool)>,
+    entries: Vec<(String, Namespace)>,
     index: FxHashMap<String, usize>,
 }
 
 impl PrefixTable {
     #[inline]
     pub(crate) fn insert(&mut self, prefix: String, ns: String) {
-        let safe = is_safe_prefix_namespace(&ns);
+        let ns = Namespace::new(ns);
         if self.entries.len() <= 16 && self.index.is_empty() {
-            for (p, existing_ns, existing_safe) in &mut self.entries {
+            for (p, existing) in &mut self.entries {
                 if p == &prefix {
-                    *existing_ns = ns;
-                    *existing_safe = safe;
+                    *existing = ns;
                     return;
                 }
             }
-            self.entries.push((prefix, ns, safe));
+            self.entries.push((prefix, ns));
             if self.entries.len() > 16 {
                 self.index.reserve(self.entries.len());
-                for (i, (p, _, _)) in self.entries.iter().enumerate() {
+                for (i, (p, _)) in self.entries.iter().enumerate() {
                     self.index.insert(p.clone(), i);
                 }
             }
@@ -183,34 +202,30 @@ impl PrefixTable {
         }
         if let Some(&idx) = self.index.get(&prefix) {
             self.entries[idx].1 = ns;
-            self.entries[idx].2 = safe;
         } else {
             let idx = self.entries.len();
             self.index.insert(prefix.clone(), idx);
-            self.entries.push((prefix, ns, safe));
+            self.entries.push((prefix, ns));
         }
     }
 
     #[inline]
-    pub(crate) fn get(&self, prefix: &str) -> Option<(&str, bool)> {
+    pub(crate) fn get(&self, prefix: &str) -> Option<&Namespace> {
         if self.index.is_empty() {
-            for (p, ns, safe) in &self.entries {
-                if p == prefix {
-                    return Some((ns.as_str(), *safe));
-                }
-            }
-            None
+            self.entries
+                .iter()
+                .find(|(p, _)| p == prefix)
+                .map(|(_, ns)| ns)
         } else {
             let &idx = self.index.get(prefix)?;
-            let (_, ns, safe) = &self.entries[idx];
-            Some((ns.as_str(), *safe))
+            Some(&self.entries[idx].1)
         }
     }
 
     pub(crate) fn to_btree_map(&self) -> BTreeMap<String, String> {
         self.entries
             .iter()
-            .map(|(k, v, _)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.iri.clone()))
             .collect()
     }
 }
@@ -712,17 +727,17 @@ impl<'a> ParserState<'a> {
         prefix: &str,
         out: &'b mut String,
     ) -> Result<&'b str, E> {
-        let Some((ns, safe_ns)) = self.prefixes.get(prefix) else {
+        let Some(ns) = self.prefixes.get(prefix) else {
             return Err(self.err(format!("undeclared prefix '{prefix}:'")));
         };
         out.clear();
-        out.push_str(ns);
+        out.push_str(&ns.iri);
 
         let bytes = self.bytes;
         let len = bytes.len();
         let start = self.pos;
         let mut p = start;
-        let mut needs_validate = !safe_ns;
+        let mut needs_validate = !ns.safe;
         let mut trailing_dots = 0usize;
         let mut copied_up_to = start;
 
@@ -804,9 +819,10 @@ impl<'a> ParserState<'a> {
         }
         self.pos = effective_end;
 
-        // Even in lenient mode, `oxttl` checks an IRI whose authority the local name can extend.
+        // Even in lenient mode, `oxttl` checks the names of a namespace without a path, where a
+        // local name can extend the authority and an escaped `#` can be a second one.
         let checked = if self.lenient {
-            !safe_ns && Iri::parse_unchecked(ns).path().is_empty()
+            ns.pathless
         } else {
             needs_validate
         };
@@ -2467,7 +2483,7 @@ where
     M: Fn() -> W + Sync,
     F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
 {
-    parse_ttl_parallel_borrowed_in_chunks(
+    parse_ttl_parallel_borrowed_cut(
         slice,
         format,
         default_graph,
@@ -2480,11 +2496,44 @@ where
     )
 }
 
-/// [`parse_ttl_parallel_borrowed`] with chunks of at least `min_chunk` bytes. Hidden, for
+/// [`parse_ttl_parallel_borrowed`] with chunks of at least `min_chunk` bytes, for
 /// tests that need a small document to be cut.
+#[cfg(feature = "failpoints")]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn parse_ttl_parallel_borrowed_in_chunks<E, W, M, F>(
+    slice: &[u8],
+    format: RdfFormat,
+    default_graph: Option<&NamedNode>,
+    base: Option<&str>,
+    name: &str,
+    parallelism: usize,
+    min_chunk: usize,
+    make_worker: M,
+    on_quad: F,
+) -> Result<(Vec<W>, BTreeMap<String, String>), E>
+where
+    E: FromIoError + Send,
+    W: Send,
+    M: Fn() -> W + Sync,
+    F: Fn(&mut W, BorrowedQuad<'_>) -> Result<(), E> + Sync,
+{
+    parse_ttl_parallel_borrowed_cut(
+        slice,
+        format,
+        default_graph,
+        base,
+        name,
+        parallelism,
+        min_chunk,
+        make_worker,
+        on_quad,
+    )
+}
+
+/// [`parse_ttl_parallel_borrowed`] with chunks of at least `min_chunk` bytes.
+#[allow(clippy::too_many_arguments)]
+fn parse_ttl_parallel_borrowed_cut<E, W, M, F>(
     slice: &[u8],
     format: RdfFormat,
     default_graph: Option<&NamedNode>,

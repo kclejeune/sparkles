@@ -665,14 +665,17 @@ of verdicts of each kind in both modes.
 
 ### Fast parser comparison
 
-`mbx test -p sparkles-io --all-features --test fast_parsers_proptest` gives random documents
-to the fast parsers and to the reference parsers, and fails when they disagree. The documents
-are N-Triples, N-Quads, Turtle, TriG and SPARQL results in JSON, TSV and XML, and some hold a
+`mbx test -p sparkles-io --test fast_parsers_proptest` gives random documents to the fast
+parsers and to the reference parsers, and fails when they disagree. The documents are
+N-Triples, N-Quads, Turtle, TriG and SPARQL results in JSON, TSV and XML, and some hold a
 small defect. The RDF parsers also run on several threads with small chunks, so that a piece
-can start in any part of a document. SPARQL results in RDF Thrift have no reference parser and
-are written and read back. `PROPTEST_CASES` scales the number of documents from its default
-of 256, so `PROPTEST_CASES=25600` runs a hundred times as many. The known differences from
-`sparesults` are listed where the test allows them.
+can start in any part of a document. The test counts the documents that strict mode reads in
+more than one piece and fails when they are too few to say much about the parallel readers.
+SPARQL results in RDF Thrift have no reference parser and are written and read back.
+`PROPTEST_CASES` scales the number of documents from its default of 256, so
+`PROPTEST_CASES=25600` runs a hundred times as many. The test allows a known difference from
+`sparesults` only where the document itself shows it, through an independent check or a
+repaired document on which both sides agree.
 
 ### Feature builds and cited paths
 

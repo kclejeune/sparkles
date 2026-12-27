@@ -6228,6 +6228,7 @@ dependencies = [
  "serde_json",
  "sparesults",
  "spargebra",
+ "sparkles-io",
  "sparkles-ontology",
  "stacker",
  "tempfile",

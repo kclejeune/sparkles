@@ -462,7 +462,8 @@ impl<'a> JsonScanner<'a> {
                 while p < self.bytes.len() && self.bytes[p].is_ascii_digit() {
                     p += 1;
                 }
-                if p == dstart {
+                // a number has at least one digit, and no zero before another one
+                if p == dstart || (self.bytes[dstart] == b'0' && p > dstart + 1) {
                     return Err(self.err("invalid JSON number"));
                 }
                 if p < self.bytes.len() && self.bytes[p] == b'.' {
@@ -1707,26 +1708,8 @@ fn parse_tsv_cell<'a, E: FromIoError>(
     }
 }
 
-/// Zero-allocation borrowed SPARQL Results TSV parser over an in-memory UTF-8 slice.
-pub fn parse_sparql_tsv_borrowed<E: FromIoError>(
-    bytes: &[u8],
-    mut on_row: impl FnMut(&[Option<BorrowedTerm<'_>>]) -> Result<(), E>,
-) -> Result<ResultsHeader, E> {
-    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = std::str::from_utf8(body).map_err(|e| {
-        E::from(Error::RdfParse(format!(
-            "SPARQL TSV results: invalid UTF-8: {e}"
-        )))
-    })?;
-    let tb = text.as_bytes();
-    let header_end = memchr::memchr(b'\n', tb).unwrap_or(tb.len());
-    let header_line = text[..header_end].trim_matches(|c| matches!(c, ' ' | '\r' | '\n'));
-    if header_line.eq_ignore_ascii_case("true") {
-        return Ok(ResultsHeader::Boolean(true));
-    }
-    if header_line.eq_ignore_ascii_case("false") {
-        return Ok(ResultsHeader::Boolean(false));
-    }
+/// The variables of the header line of TSV results.
+fn parse_tsv_header<E: FromIoError>(header_line: &str) -> Result<Vec<String>, E> {
     let mut vars = Vec::new();
     if !header_line.is_empty() {
         for col in header_line.split('\t') {
@@ -1749,7 +1732,30 @@ pub fn parse_sparql_tsv_borrowed<E: FromIoError>(
             vars.push(name.to_owned());
         }
     }
+    Ok(vars)
+}
 
+/// Zero-allocation borrowed SPARQL Results TSV parser over an in-memory UTF-8 slice.
+pub fn parse_sparql_tsv_borrowed<E: FromIoError>(
+    bytes: &[u8],
+    mut on_row: impl FnMut(&[Option<BorrowedTerm<'_>>]) -> Result<(), E>,
+) -> Result<ResultsHeader, E> {
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = std::str::from_utf8(body).map_err(|e| {
+        E::from(Error::RdfParse(format!(
+            "SPARQL TSV results: invalid UTF-8: {e}"
+        )))
+    })?;
+    let tb = text.as_bytes();
+    let header_end = memchr::memchr(b'\n', tb).unwrap_or(tb.len());
+    let header_line = text[..header_end].trim_matches(|c| matches!(c, ' ' | '\r' | '\n'));
+    if header_line.eq_ignore_ascii_case("true") {
+        return Ok(ResultsHeader::Boolean(true));
+    }
+    if header_line.eq_ignore_ascii_case("false") {
+        return Ok(ResultsHeader::Boolean(false));
+    }
+    let vars = parse_tsv_header(header_line)?;
     let ncols = vars.len();
     let mut val_bufs: Vec<String> = (0..ncols).map(|_| String::new()).collect();
     let mut dt_bufs: Vec<String> = (0..ncols).map(|_| String::new()).collect();
@@ -1864,23 +1870,7 @@ pub fn parse_sparql_tsv_owned<E: FromIoError>(
     if header_line.eq_ignore_ascii_case("false") {
         return Ok(ResultsHeader::Boolean(false));
     }
-    let mut vars = Vec::new();
-    if !header_line.is_empty() {
-        for col in header_line.split('\t') {
-            let col = col.trim();
-            let Some(name) = col.strip_prefix('?').or_else(|| col.strip_prefix('$')) else {
-                return Err(E::from(Error::RdfParse(format!(
-                    "SPARQL TSV results: invalid variable header '{col}'"
-                ))));
-            };
-            if !valid_var_name(name) {
-                return Err(E::from(Error::RdfParse(format!(
-                    "SPARQL TSV results: invalid variable name '{name}'"
-                ))));
-            }
-            vars.push(name.to_owned());
-        }
-    }
+    let vars = parse_tsv_header(header_line)?;
     let ncols = vars.len();
     let mut val_buf = String::new();
     let mut dt_buf = String::new();
@@ -2159,6 +2149,7 @@ fn find_xml_attr<'a, E: FromIoError>(
     let bytes = attrs.as_bytes();
     let len = bytes.len();
     let mut p = 0usize;
+    let mut found = None;
     while p < len {
         while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
             p += 1;
@@ -2174,9 +2165,9 @@ fn find_xml_attr<'a, E: FromIoError>(
         while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
             p += 1;
         }
-        if p >= len || bytes[p] != b'=' {
+        if key.is_empty() || p >= len || bytes[p] != b'=' {
             return Err(E::from(Error::RdfParse(
-                "SPARQL XML results: expected '=' in attribute".into(),
+                "SPARQL XML results: expected a name and '=' in attribute".into(),
             )));
         }
         p += 1;
@@ -2198,21 +2189,27 @@ fn find_xml_attr<'a, E: FromIoError>(
         };
         let raw_val = &attrs[v_start..v_start + q_off];
         p = v_start + q_off + 1;
-        if key == want {
-            if memchr::memchr(b'&', raw_val.as_bytes()).is_none() {
-                return Ok(Some(JsonStr::Slice(raw_val)));
-            }
-            let unescaped = quick_xml::escape::unescape(raw_val).map_err(|e| {
-                E::from(Error::RdfParse(format!(
-                    "SPARQL XML results: invalid entity in attribute: {e}"
-                )))
-            })?;
-            buf.clear();
-            buf.push_str(&unescaped);
-            return Ok(Some(JsonStr::Buf));
+        // the rest is still checked after the wanted one
+        if key == want && found.replace(raw_val).is_some() {
+            return Err(E::from(Error::RdfParse(format!(
+                "SPARQL XML results: duplicate attribute '{key}'"
+            ))));
         }
     }
-    Ok(None)
+    let Some(raw_val) = found else {
+        return Ok(None);
+    };
+    if memchr::memchr(b'&', raw_val.as_bytes()).is_none() {
+        return Ok(Some(JsonStr::Slice(raw_val)));
+    }
+    let unescaped = quick_xml::escape::unescape(raw_val).map_err(|e| {
+        E::from(Error::RdfParse(format!(
+            "SPARQL XML results: invalid entity in attribute: {e}"
+        )))
+    })?;
+    buf.clear();
+    buf.push_str(&unescaped);
+    Ok(Some(JsonStr::Buf))
 }
 
 fn expect_closing_sparql<E: FromIoError>(

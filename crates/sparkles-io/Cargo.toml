@@ -34,6 +34,9 @@ zstd = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The differential tests cut small documents with the test hooks of the `failpoints`
+# feature, whichever packages a test run selects.
+sparkles-io = { workspace = true, features = ["failpoints"] }
 proptest.workspace = true
 sparesults.workspace = true
 
@@ -43,7 +46,7 @@ default = []
 zstd = ["dep:zstd"]
 # brotli inputs, dumps and backups (pure Rust)
 brotli = ["dep:brotli"]
-# test hooks (`parse_lines_in_blocks`) for downstream tests
+# test hooks (`parse_lines_in_blocks`, `parse_source_in_chunks`) for tests
 failpoints = []
 
 [lints]
