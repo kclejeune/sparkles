@@ -175,3 +175,48 @@ test('the job records choice ends with the inferences, the grant and the caller'
   await submit();
   await expect(jobs).not.toBeChecked();
 });
+
+test('the job records choice ends as soon as the caller is read again', async ({ page }) => {
+  // the caller stays the same administrator, and only the answer is held back
+  let held: PromiseWithResolvers<void> | null = null;
+  await page.route('**/$/whoami', async (route) => {
+    await held?.promise;
+    await route.fulfill({
+      json: {
+        authEnabled: true,
+        principal: { kind: 'user', name: 'alice' },
+        method: 'basic',
+        server: [],
+        datasets: { foaf: 'admin' },
+        canMintTokens: false,
+        logout: false,
+      },
+    });
+  });
+  const bodies: Record<string, unknown>[] = [];
+  await page.route('**/$/datasets/foaf/clone', (route) => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({ status: 401, json: { error: 'sign in' } });
+  });
+  const dialog = await openClone(page, 'foaf');
+  const jobs = dialog.getByLabel('Copy job records');
+  const clone = dialog.getByRole('button', { name: 'Clone', exact: true });
+  await jobs.check();
+
+  held = Promise.withResolvers<void>();
+  const asked = page.waitForRequest('**/$/whoami');
+  await clone.click();
+  await asked;
+  await expect(jobs).toBeHidden();
+  // a submission before the answer leaves the job records out
+  await clone.click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[0]).toHaveProperty('jobs', 'copy');
+  expect(bodies[1]).not.toHaveProperty('jobs');
+  await expect(jobs).toBeHidden();
+
+  held.resolve();
+  await expect(jobs).toBeVisible();
+  await expect(jobs).toBeEnabled();
+  await expect(jobs).not.toBeChecked();
+});

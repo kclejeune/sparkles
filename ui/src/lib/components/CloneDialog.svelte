@@ -74,7 +74,10 @@
       .map((g) => ({ name: g.name ?? 'default', quads: g.quads }))
       .filter((g) => g.name !== INFERRED_GRAPH),
   );
-  const jobsOffered = $derived(offersJobs(auth.confirmed(source, 'admin'), branch));
+  // While the caller is read again, the last answer confirms nothing.
+  const jobsOffered = $derived(
+    offersJobs(!auth.rechecking && auth.confirmed(source, 'admin'), branch),
+  );
   const everything = $derived(copiesEverything({ hasInferences, inferences, partial }));
   const scope = $derived(
     jobsScope({ caller: principalKey(auth.who), offered: jobsOffered, everything, source }),
