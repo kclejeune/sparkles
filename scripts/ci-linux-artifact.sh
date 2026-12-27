@@ -60,8 +60,11 @@ case $kind in
   server)
     test -s /src/ui/build/index.html
     cp -r /src/ui/build ui/build
+    # Match the x86_64 GNU candidate and keep the server's ELF line tables.
+    export CARGO_PROFILE_RELEASE_DEBUG=0
     mbx sparkles-task -- bash -ec '
-      mbx build --locked --release -p sparkles-server --bin sparkles --target "$target"
+      mbx build --locked --release --config profile.release.package.sparkles-server.debug=1 \
+        -p sparkles-server --bin sparkles --target "$target"
       git config --global --add safe.directory /src
       python3 scripts/server-artifact.py pack --target "$target" --source /src \
         --binary "target/$target/release/sparkles" --builder "$builder" --out /out/dist

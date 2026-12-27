@@ -54,6 +54,9 @@ let
     pname = "sparkles";
     inherit version;
     strictDeps = true;
+    # Keep the engine's single codegen unit within the hosted image builder's
+    # memory limit. All layers must use the same release profile.
+    CARGO_PROFILE_RELEASE_DEBUG = "0";
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
   };
 

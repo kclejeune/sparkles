@@ -47,7 +47,9 @@ export SPARKLES_ARTIFACT_OUT="$out"
 mbx sparkles-task -- bash -euo pipefail << 'BUILD'
 mise run ui:wasm
 mise run ui:build
-mbx build --locked --release -p sparkles-server --bin sparkles --target x86_64-unknown-linux-gnu
+# Keep line tables for the ELF debug companion without emitting them for the engine.
+mbx build --locked --release --config profile.release.package.sparkles-server.debug=1 \
+  -p sparkles-server --bin sparkles --target x86_64-unknown-linux-gnu
 python3 scripts/server-artifact.py pack \
   --binary target/x86_64-unknown-linux-gnu/release/sparkles \
   --builder "$SPARKLES_ARTIFACT_BUILDER_IMAGE" --out "$SPARKLES_ARTIFACT_OUT"
