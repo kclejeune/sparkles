@@ -1,0 +1,212 @@
+// What the caller may see of the resource catalog (spec C30, phase 3C), shared by the shell's
+// navigation, the Sources pages and the Sources tab of a dataset.
+//
+// The list of resources is also the capability probe. A caller without a grant gets `404`,
+// and nothing else is asked about a source until the probe has answered. Every answer
+// replaces what is kept, so a source that a grant change hides leaves no cached record.
+
+import { untrack } from 'svelte';
+import { ApiError, errorMessage } from './api';
+import type { PollRetry } from './poll';
+import { DatasetRead } from './read-state.svelte';
+import * as sources from './sources-api';
+import type { Resource, ResourceList, ResourceUsage } from './sources-api';
+import { LatestRun } from './supersede';
+
+export type CatalogPhase =
+  /** The probe has not answered yet. */
+  | 'unknown'
+  /** The caller has no grant, or the server has no catalog. */
+  | 'hidden'
+  | 'visible'
+  /** The probe failed and there is no earlier answer. */
+  | 'failed';
+
+/** Usage reads walk the manifests of every dataset, so only a few run at once. */
+const MAX_READS = 4;
+const USAGE_STALE_MS = 10 * 60_000;
+
+const usageRead = () =>
+  new DatasetRead<ResourceUsage>(
+    (key, signal, retry) => sources.resourceUsage(key, { signal, retry }),
+    USAGE_STALE_MS,
+  );
+/** What {@link SourceCatalog.usage} answers for a resource that the caller does not see. */
+const NO_USAGE = usageRead();
+
+/** Whether `e` says that a resource is hidden from the caller or does not exist. */
+export const sourceGone = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 404 && e.code !== 'no-such-version';
+
+class SourceCatalog {
+  phase = $state<CatalogPhase>('unknown');
+  resources = $state.raw<Resource[]>([]);
+  access = $state.raw<ResourceList['access'] | null>(null);
+  /** Why the newest probe failed, while an earlier answer may still show. */
+  error = $state<string | null>(null);
+  /** Bumped when a source operation may have changed schedules, usage or stored bytes. */
+  epoch = $state(0);
+
+  /** The caller that the state belongs to. */
+  #session: string | null = null;
+  #json = '';
+  #runs = new LatestRun();
+  #usage = new Map<string, DatasetRead<ResourceUsage>>();
+  /** Bumped when `#usage` gains or loses entries, so that views take the new ones. */
+  #entries = $state(0);
+  #queue: string[] = [];
+  #reading = 0;
+
+  get visible(): boolean {
+    return this.phase === 'visible';
+  }
+
+  /** Whether the caller administers the catalog. */
+  get admin(): boolean {
+    return this.access?.admin === true;
+  }
+
+  /** Whether some record offers a change, or the caller may create one. */
+  get manages(): boolean {
+    return (
+      (this.access?.create?.length ?? 0) > 0 ||
+      this.resources.some((r) => (r.access?.actions?.length ?? 0) > 0)
+    );
+  }
+
+  find(id: string): Resource | undefined {
+    return this.resources.find((r) => r.id === id);
+  }
+
+  /** Forget everything when another caller signs in. True when the caller changed. */
+  use(session: string | null): boolean {
+    if (session === this.#session) return false;
+    this.#session = session;
+    untrack(() => this.reset());
+    return true;
+  }
+
+  /** Back to the state before the first probe. */
+  reset(): void {
+    this.#runs.abortAll();
+    this.#forget('unknown');
+  }
+
+  /** Asks what the caller may see now. True when the answer differs from the last one. */
+  async refresh(retry?: PollRetry): Promise<boolean> {
+    const owns = this.#runs.claim('probe');
+    try {
+      const list = await sources.listResources({ signal: this.#runs.signal('probe'), retry });
+      if (!owns()) return false;
+      const text = JSON.stringify(list);
+      const changed = text !== this.#json || this.phase !== 'visible';
+      if (changed) {
+        this.#json = text;
+        const resources = list.resources ?? [];
+        this.#align(resources);
+        this.access = list.access ?? null;
+        this.resources = resources;
+        this.phase = 'visible';
+      }
+      this.error = null;
+      return changed;
+    } catch (e) {
+      if (!owns()) return false;
+      if (e instanceof ApiError && (e.status === 404 || e.status === 403)) {
+        const changed = this.phase !== 'hidden';
+        this.#forget('hidden');
+        return changed;
+      }
+      this.error = errorMessage(e);
+      if (this.phase === 'unknown') this.phase = 'failed';
+      return false;
+    }
+  }
+
+  /** A source operation ended: the records, and all that is read beside them, may differ. */
+  async changed(): Promise<void> {
+    await this.refresh();
+    this.epoch++;
+    this.readUsage(
+      [...this.#usage].filter(([, r]) => r.data !== null || r.error !== null).map(([id]) => id),
+      true,
+    );
+  }
+
+  /** Check the caller's grants again when a request found a source missing. */
+  noteFailure(e: unknown): void {
+    if (sourceGone(e) || (e instanceof ApiError && e.status === 403)) void this.refresh();
+  }
+
+  /** The usage of `id`, empty until {@link readUsage} fills it. */
+  usage(id: string): DatasetRead<ResourceUsage> {
+    void this.#entries;
+    return this.#usage.get(id) ?? NO_USAGE;
+  }
+
+  /** The usage answers read so far for the visible resources. */
+  usages(ids: readonly string[] = this.resources.map((r) => r.id)): ResourceUsage[] {
+    return ids.flatMap((id) => this.usage(id).data ?? []);
+  }
+
+  /** Read the usage of `ids`: those not asked for yet, or all of them with `again`. */
+  readUsage(ids: readonly string[], again = false): void {
+    // an effect that asks for usage must not run again because of the answers
+    untrack(() => {
+      for (const id of ids) {
+        if (!this.find(id) || this.#queue.includes(id)) continue;
+        const read = this.usage(id);
+        if (!again && (read.data !== null || read.error !== null || read.loading)) continue;
+        this.#queue.push(id);
+      }
+      this.#pump();
+    });
+  }
+
+  #pump(): void {
+    while (this.#reading < MAX_READS) {
+      const id = this.#queue.shift();
+      if (id === undefined) return;
+      const read = this.usage(id);
+      this.#reading++;
+      void read.load(id).finally(() => {
+        this.#reading--;
+        if (this.#usage.get(id) === read && read.error !== null) this.noteFailure(read.error);
+        this.#pump();
+      });
+    }
+  }
+
+  /**
+   * Keep one usage read for each of `resources` and drop the others. The reads are made here
+   * and not when a view asks, since a `$derived` never tracks the state that it creates.
+   */
+  #align(resources: readonly Resource[]): void {
+    const ids = new Set(resources.map((r) => r.id));
+    this.#queue = this.#queue.filter((id) => ids.has(id));
+    let differs = false;
+    for (const [id, read] of this.#usage) {
+      if (ids.has(id)) continue;
+      read.stop();
+      this.#usage.delete(id);
+      differs = true;
+    }
+    for (const id of ids) {
+      if (this.#usage.has(id)) continue;
+      this.#usage.set(id, usageRead());
+      differs = true;
+    }
+    if (differs) this.#entries++;
+  }
+
+  #forget(phase: CatalogPhase): void {
+    this.phase = phase;
+    this.resources = [];
+    this.access = null;
+    this.error = null;
+    this.#json = '';
+    this.#align([]);
+  }
+}
+
+export const sourceCatalog = new SourceCatalog();

@@ -1,0 +1,495 @@
+// What the Sources pages say and decide, without requests or state: which controls a record
+// offers, the storage figures of the bindings a caller sees, and the words for a transfer, a
+// check and a refusal.
+
+import { ApiError, errorMessage, type Task } from './api';
+import { fmtBytes, fmtCount, fmtDuration } from './format';
+import type {
+  Resource,
+  ResourceCreate,
+  ResourceUpdate,
+  ResourceUsage,
+  ResourceVersion,
+  ResourceVersionInput,
+  SourceAction,
+  SourceBinding,
+  SourceRecipe,
+  SourceSchedule,
+  SourceScheduleInput,
+  SourceTask,
+} from './sources-api';
+
+/** Whether the record offers `action` now. The tier and role names never decide this. */
+export const allows = (r: Resource | null | undefined, action: SourceAction): boolean =>
+  r?.access?.actions?.includes(action) ?? false;
+
+/** Whether `action` applies to this version: a retired one refuses loads and promotions. */
+export const allowsVersion = (
+  r: Resource,
+  v: ResourceVersion,
+  action: Extract<SourceAction, 'retire' | 'fetch' | 'load' | 'mirror' | 'remove-version'>,
+): boolean => allows(r, action) && (action === 'remove-version' || !v.retired);
+
+/** The current version: the one added last that is not retired. */
+export const currentVersion = (r: Resource): ResourceVersion | undefined =>
+  r.versions.findLast((v) => !v.retired);
+
+export const findVersion = (r: Resource, version: string): ResourceVersion | undefined =>
+  r.versions.find((v) => v.version === version);
+
+/** Whether one of the creation scopes (`*`, `prefix*` or an id) covers `id`. */
+export const mayCreate = (scopes: readonly string[], id: string): boolean =>
+  scopes.some((s) => (s.endsWith('*') ? id.startsWith(s.slice(0, -1)) : s === id));
+
+export const RESOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** A path segment `.` or `..` would change the address of the version. */
+export const VERSION_ID = /^(?!\.{1,2}$)[A-Za-z0-9._+-]{1,64}$/;
+const SHA256 = /^[0-9a-f]{64}$/i;
+
+export type DistributionDraft = {
+  url: string;
+  sha256: string;
+  mediaType: string;
+  byteSize: string;
+};
+export type VersionDraft = {
+  version: string;
+  issued: string;
+  notes: string;
+  distributions: DistributionDraft[];
+};
+
+export const emptyDistribution = (): DistributionDraft => ({
+  url: '',
+  sha256: '',
+  mediaType: '',
+  byteSize: '',
+});
+export const emptyVersion = (): VersionDraft => ({
+  version: '',
+  issued: '',
+  notes: '',
+  distributions: [emptyDistribution()],
+});
+
+/** A draft of a version that a document or an origin proposes. */
+export const versionDraft = (v: {
+  version?: string | null;
+  issued?: string;
+  notes?: string;
+  distributions?: ResourceVersionInput['distributions'];
+}): VersionDraft => ({
+  version: v.version ?? '',
+  issued: v.issued ?? '',
+  notes: v.notes ?? '',
+  distributions: v.distributions?.length
+    ? v.distributions.map((d) => ({
+        url: d.url,
+        sha256: d.sha256 ?? '',
+        mediaType: d.mediaType ?? '',
+        byteSize: d.byteSize == null ? '' : String(d.byteSize),
+      }))
+    : [emptyDistribution()],
+});
+
+/**
+ * Why the caller may not register `url`, or null. Only server administrators register a
+ * source that the server reads with its own authority. The server decides again, and also
+ * knows which URLs have a credential.
+ */
+export function urlProblem(url: string, admin: boolean): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'Enter an absolute URL.';
+  }
+  if (parsed.username || parsed.password)
+    return 'Remove the credentials from the URL. The server operator configures credentials.';
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return null;
+  if (parsed.protocol !== 's3:' && parsed.protocol !== 'file:')
+    return 'Use an HTTP, HTTPS, S3 or file URL.';
+  return admin ? null : 'Only server administrators register S3 and file URLs.';
+}
+
+/** The first problem of a version draft, or null when it can be sent. */
+export function versionProblem(draft: VersionDraft, admin: boolean): string | null {
+  if (!VERSION_ID.test(draft.version))
+    return 'A version has 1 to 64 letters, digits, dots, plus signs, hyphens or underscores.';
+  for (const d of draft.distributions) {
+    if (!d.url && !d.sha256 && !d.mediaType && !d.byteSize) continue;
+    const problem = urlProblem(d.url, admin);
+    if (problem) return problem;
+    if (d.sha256 && !SHA256.test(d.sha256)) return 'A SHA-256 digest has 64 hexadecimal digits.';
+    if (d.byteSize && !/^\d{1,15}$/.test(d.byteSize)) return 'A file size is a number of bytes.';
+  }
+  return null;
+}
+
+export function versionInput(draft: VersionDraft): ResourceVersionInput {
+  const distributions = draft.distributions
+    .filter((d) => d.url)
+    .map((d) => ({
+      url: d.url,
+      ...(d.sha256 ? { sha256: d.sha256.toLowerCase() } : {}),
+      ...(d.mediaType ? { mediaType: d.mediaType } : {}),
+      ...(d.byteSize ? { byteSize: Number(d.byteSize) } : {}),
+    }));
+  return {
+    version: draft.version,
+    ...(draft.issued ? { issued: draft.issued } : {}),
+    ...(draft.notes ? { notes: draft.notes } : {}),
+    ...(distributions.length ? { distributions } : {}),
+  };
+}
+
+/** The descriptive members that the edit form changes. */
+export type ResourceDraft = {
+  title: string;
+  description: string;
+  homepage: string;
+  license: string;
+  licenseClass: '' | NonNullable<Resource['licenseClass']>;
+  licenseUrl: string;
+  attribution: string;
+};
+const DESCRIPTIVE = [
+  'description',
+  'homepage',
+  'license',
+  'licenseClass',
+  'licenseUrl',
+  'attribution',
+] as const;
+
+export const resourceDraft = (r?: Partial<Resource>): ResourceDraft => ({
+  title: r?.title ?? '',
+  description: r?.description ?? '',
+  homepage: r?.homepage ?? '',
+  license: r?.license ?? '',
+  licenseClass: r?.licenseClass ?? '',
+  licenseUrl: r?.licenseUrl ?? '',
+  attribution: r?.attribution ?? '',
+});
+
+function described<T extends object>(base: T, draft: ResourceDraft): T & { title: string } {
+  const out: Record<string, unknown> = { ...base, title: draft.title };
+  for (const key of DESCRIPTIVE) {
+    if (draft[key]) out[key] = draft[key];
+    else delete out[key];
+  }
+  return out as T & { title: string };
+}
+
+export const resourceCreate = (
+  id: string,
+  kind: Resource['kind'],
+  draft: ResourceDraft,
+  version: VersionDraft | null,
+): ResourceCreate => ({
+  ...described({ id, kind }, draft),
+  ...(version ? { versions: [versionInput(version)] } : {}),
+});
+
+/** The replacement body of an edit. A `PUT` drops what it leaves out, so the rest is kept. */
+export function resourceUpdate(r: Resource, draft: ResourceDraft): ResourceUpdate {
+  const { versions: _v, access: _a, created: _c, modified: _m, acceptance: _t, ...rest } = r;
+  return described(rest, draft);
+}
+
+// --- storage ---------------------------------------------------------------------------
+
+export type StorageFigures = {
+  /** Raw bytes, counted for each binding of a graph. */
+  logical: number;
+  /** Stored bytes of each distinct digest, in full whatever it shares with another. */
+  stored: number;
+  /** What binding one stored file more than once and compressing it saves. */
+  saved: number;
+  /** Bindings whose raw size is unknown, which `logical` leaves out. */
+  unsized: number;
+  bindings: number;
+};
+
+/**
+ * The figures of the bindings that `keep` accepts, over the usage of every resource read. A
+ * digest that two resources or two graphs share is stored once. The chunks that different
+ * digests share are only in the store totals, which need server administration.
+ */
+export function storageFigures(
+  usages: readonly ResourceUsage[],
+  keep: (b: SourceBinding) => boolean = () => true,
+): StorageFigures {
+  const sizes = new Map<string, number>();
+  for (const u of usages)
+    for (const v of u.versions)
+      for (const f of v.files)
+        if (f.sha256 && f.storedBytes != null) sizes.set(f.sha256.toLowerCase(), f.storedBytes);
+  const out: StorageFigures = { logical: 0, stored: 0, saved: 0, unsized: 0, bindings: 0 };
+  const counted = new Set<string>();
+  let known = 0;
+  for (const u of usages)
+    for (const b of u.bindings) {
+      if (!keep(b)) continue;
+      out.bindings++;
+      if (b.logicalBytes == null) out.unsized++;
+      else out.logical += b.logicalBytes;
+      const digest = b.sha256.toLowerCase();
+      const size = sizes.get(digest);
+      if (size === undefined) continue;
+      // a saving compares only files whose raw and stored sizes are both known
+      known += b.logicalBytes ?? 0;
+      if (counted.has(digest)) continue;
+      counted.add(digest);
+      out.stored += size;
+      if (b.logicalBytes == null) known += size;
+    }
+  out.saved = Math.max(0, known - out.stored);
+  return out;
+}
+
+export type DatasetUsage = StorageFigures & { dataset: string; resources: string[] };
+
+/** The figures of every dataset that has a graph from a catalog resource. */
+export function usageByDataset(usages: readonly ResourceUsage[]): DatasetUsage[] {
+  const resources = new Map<string, Set<string>>();
+  for (const u of usages)
+    for (const b of u.bindings) {
+      const of = resources.get(b.dataset) ?? new Set<string>();
+      resources.set(b.dataset, of.add(u.resource));
+    }
+  return [...resources]
+    .map(([dataset, ids]) => ({
+      dataset,
+      resources: [...ids].sort(),
+      ...storageFigures(usages, (b) => b.dataset === dataset),
+    }))
+    .sort((a, b) => b.logical - a.logical || a.dataset.localeCompare(b.dataset));
+}
+
+export type BoundGraph = SourceBinding & { resource: string };
+
+/** The graphs of `dataset` with the source version that each was last loaded from. */
+export const graphsOf = (usages: readonly ResourceUsage[], dataset: string): BoundGraph[] =>
+  usages
+    .flatMap((u) => u.bindings.map((b) => ({ ...b, resource: u.resource })))
+    .filter((b) => b.dataset === dataset)
+    .sort((a, b) => a.graph.localeCompare(b.graph) || a.resource.localeCompare(b.resource));
+
+/** `38%` of `whole`, or null when there is nothing to compare. */
+export const share = (part: number, whole: number): string | null =>
+  whole > 0 ? `${Math.round((100 * part) / whole)}%` : null;
+
+/** The catalog records that pin `version` of `id`, as an import or as a graph's source. */
+export function pinnedBy(
+  resources: readonly Resource[],
+  id: string,
+  version: string,
+): { resource: string; version: string }[] {
+  const pins = (v: ResourceVersion) => [
+    ...(v.imports ?? []),
+    ...(v.graphs ?? []).flatMap((g) => g.sources ?? []),
+  ];
+  return resources.flatMap((r) =>
+    r.versions
+      .filter((v) => pins(v).some((p) => p.resource === id && p.version === version))
+      .map((v) => ({ resource: r.id, version: v.version })),
+  );
+}
+
+// --- loads -----------------------------------------------------------------------------
+
+export type LoadInput = { resource: string; version: string; graph: string; files: string };
+
+export const loadRecipeOf = (inputs: readonly LoadInput[]): SourceRecipe => ({
+  kind: 'recipe',
+  format: 1,
+  inputs: inputs.map((i) => ({
+    source: { resource: i.resource, version: i.version },
+    graph: i.graph,
+    ...(i.files ? { files: i.files } : {}),
+  })),
+});
+
+/** Why `iri` cannot be a target graph, or null. */
+export function graphProblem(iri: string): string | null {
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|\\^`]+$/.test(iri))
+    return 'Enter an absolute IRI for the target graph.';
+  if (/^urn:x-sparkles:/i.test(iri)) return 'Sparkles reserves the namespace urn:x-sparkles:.';
+  return null;
+}
+
+// --- tasks -----------------------------------------------------------------------------
+
+export const isSourceTask = (t: Pick<Task, 'kind'>): t is SourceTask =>
+  t.kind.startsWith('source-');
+
+const TASK_LABELS: Record<string, string> = {
+  'source-load': 'Load',
+  'source-check': 'Update check',
+  'source-fetch': 'Fetch',
+  'source-mirror': 'Mirror promotion',
+};
+export const sourceTaskLabel = (t: Pick<Task, 'kind'>): string => TASK_LABELS[t.kind] ?? t.kind;
+
+const PHASES: Record<string, string> = {
+  connecting: 'Connecting to the origin',
+  transferring: 'Transferring',
+  verifying: 'Verifying the digest',
+  installing: 'Installing into the source store',
+  publishing: 'Publishing the commit',
+};
+
+/** The step of a running task in words. */
+export const phaseText = (t: SourceTask): string =>
+  PHASES[t.phase ?? t.detail?.progress?.phase ?? ''] ??
+  (t.state === 'queued' ? 'Waiting for a task slot' : 'Starting');
+
+/** `3 MiB of 12 MiB received`, or null before the first byte. */
+export function transferText(t: SourceTask): string | null {
+  const p = t.detail?.progress;
+  if (!p) return null;
+  if (p.reused) return 'The source store already held the file';
+  if (!p.receivedBytes) return p.totalBytes == null ? null : `${fmtBytes(p.totalBytes)} to receive`;
+  return p.totalBytes == null
+    ? `${fmtBytes(p.receivedBytes)} received, total unknown`
+    : `${fmtBytes(p.receivedBytes)} of ${fmtBytes(p.totalBytes)} received`;
+}
+
+export const resumedText = (t: SourceTask): string | null => {
+  const from = t.detail?.progress?.resumedFrom;
+  return from ? `Resumed at ${fmtBytes(from)}` : null;
+};
+
+/** The share of the current file that has arrived, from 0 to 100, or null when unknown. */
+export function transferPercent(t: SourceTask): number | null {
+  const p = t.detail?.progress;
+  if (!p || !p.totalBytes) return null;
+  return Math.min(100, Math.floor((100 * p.receivedBytes) / p.totalBytes));
+}
+
+/** Whether `t` works on the resource `id`, as far as its progress says. */
+export const taskOf = (t: SourceTask, id: string): boolean => t.detail?.progress?.resource === id;
+
+// --- checks ----------------------------------------------------------------------------
+
+type CheckResult = NonNullable<SourceSchedule['lastCheck']>['result'];
+
+export const CHECK_RESULTS: Record<CheckResult, { label: string; tone: string }> = {
+  unchanged: { label: 'Unchanged', tone: 'ok' },
+  known: { label: 'Serves an earlier version', tone: '' },
+  proposed: { label: 'New version proposed', tone: 'info' },
+  promoted: { label: 'New version added', tone: 'ok' },
+  failed: { label: 'Failed', tone: 'danger' },
+  skipped: { label: 'Skipped', tone: 'warn' },
+};
+
+export const INTERVALS: { label: string; seconds: number | null }[] = [
+  { label: 'Only on request', seconds: null },
+  { label: 'Every 15 minutes', seconds: 900 },
+  { label: 'Every hour', seconds: 3600 },
+  { label: 'Every 6 hours', seconds: 21_600 },
+  { label: 'Every day', seconds: 86_400 },
+  { label: 'Every week', seconds: 604_800 },
+];
+
+export const intervalText = (seconds: number | null | undefined): string =>
+  INTERVALS.find((i) => i.seconds === (seconds ?? null))?.label ??
+  `Every ${fmtDuration(seconds ?? 0)}`;
+
+export type ScheduleDraft = {
+  interval: number | null;
+  watch: 'version' | 'file' | 'registry';
+  url: string;
+  kind: NonNullable<NonNullable<SourceSchedule['watch']>['kind']>;
+  entry: string;
+  promote: boolean;
+};
+
+export const scheduleDraft = (s: SourceSchedule | null): ScheduleDraft => ({
+  interval: s?.intervalSeconds ?? null,
+  watch: !s?.watch ? 'version' : s.watch.kind ? 'registry' : 'file',
+  url: s?.watch?.url ?? '',
+  kind: s?.watch?.kind ?? 'obo-foundry',
+  entry: s?.watch?.entry ?? '',
+  promote: s?.promote ?? false,
+});
+
+export function scheduleInput(d: ScheduleDraft): SourceScheduleInput {
+  return {
+    intervalSeconds: d.interval,
+    promote: d.promote,
+    watch:
+      d.watch === 'version'
+        ? null
+        : d.watch === 'file'
+          ? { url: d.url }
+          : { url: d.url, kind: d.kind, ...(d.entry ? { entry: d.entry } : {}) },
+  };
+}
+
+// --- refusals --------------------------------------------------------------------------
+
+const REFUSALS: Record<string, string> = {
+  'hidden-dependency': 'The version depends on a resource outside your catalog grants.',
+  'license-unaccepted': 'A server administrator has to accept the terms of this source first.',
+  'mirror-exists': 'The dataset already mirrors another resource or graph.',
+  'mirror-graph-in-use': 'The graph holds other data. Choose an empty graph.',
+  'mirror-superseded': 'A newer promotion replaced this one.',
+  'profile-managed-graph': 'The graph is a mirror, and only a promotion writes it.',
+  'resource-exists': 'A resource with this ID already exists.',
+  'resource-in-use': 'Another resource or graph still references it.',
+  'source-check-budget': 'The source used up its daily transfer limit for checks.',
+  'source-check-running': 'A check of this source is already running.',
+  'source-check-superseded': 'The source or its schedule changed during the check.',
+  'source-credential-required':
+    'The origin needs a credential, which the server operator configures.',
+  'source-plan-changed': 'The source changed while the operation ran. Review it and try again.',
+  'source-quota': 'The source store is full. A server administrator can raise its limit.',
+  'source-retry-later': 'The origin asked the server to wait before the next check.',
+  'version-exists': 'The resource already has this version.',
+  'version-retired': 'The version is retired and cannot be loaded, fetched or promoted.',
+};
+
+/** What a refused or failed source request means, with the server's own words after it. */
+export function sourceError(e: unknown): string {
+  if (!(e instanceof ApiError)) return errorMessage(e);
+  const known =
+    (e.code && REFUSALS[e.code]) ||
+    (e.status === 412
+      ? 'It changed since you opened it. Review the current state and try again.'
+      : e.status === 507
+        ? 'The server has no room for the files.'
+        : e.status === 403
+          ? 'Your access does not allow this.'
+          : '');
+  return known ? `${known} ${errorMessage(e)}` : errorMessage(e);
+}
+
+/** The outcome of a finished task in words. */
+export function taskOutcome(t: SourceTask): string | null {
+  if (t.state === 'cancelled')
+    return t.kind === 'source-load' || t.kind === 'source-mirror'
+      ? 'Cancelled without a commit. A retry continues the saved transfer.'
+      : 'Cancelled. A retry continues the saved transfer.';
+  if (t.state === 'failed') {
+    const error = t.detail?.error as { code?: string; error?: string } | undefined;
+    const known = error?.code ? REFUSALS[error.code] : undefined;
+    const said = error?.error ?? t.message ?? 'The source operation failed.';
+    return known ? `${known} ${said}` : said;
+  }
+  if (t.state !== 'done') return null;
+  const result = (t.detail?.result ?? {}) as Record<string, unknown>;
+  if (t.kind === 'source-check') {
+    const said = CHECK_RESULTS[result.result as CheckResult]?.label;
+    return said ? `${said}.` : 'Done.';
+  }
+  if (t.kind === 'source-mirror' && typeof result.commit === 'number')
+    return result.changed === false
+      ? 'The mirror already held this version.'
+      : `Published in commit ${result.commit}.`;
+  if (t.kind === 'source-fetch' && Array.isArray(result.files))
+    return `The source store holds ${fmtCount(result.files.length, 'file')}.`;
+  const receipt = result.receipt as { commit?: { seq?: number } } | undefined;
+  return receipt?.commit?.seq != null ? `Loaded in commit ${receipt.commit.seq}.` : 'Done.';
+}

@@ -404,7 +404,11 @@ export type TaskKind =
   | 'algo-run'
   | 'algo-view'
   | 'backfill'
-  | 'introduced';
+  | 'introduced'
+  | 'source-load'
+  | 'source-check'
+  | 'source-fetch'
+  | 'source-mirror';
 /** `queued`: waiting for a task slot; `cancelled`: stopped by `DELETE /$/tasks/{id}`. */
 export type TaskState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export type Task = {
