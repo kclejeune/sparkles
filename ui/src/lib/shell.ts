@@ -69,13 +69,19 @@ export interface NavAccess {
   backupsVisible?: boolean;
   /** The Workbench: callers who may write the open dataset. */
   workbench?: boolean;
+  /** Sources: callers whom the resource catalog answers. */
+  sources?: boolean;
 }
 
 /**
  * The rail's pages in order. Readers get Browse; writers also get the Workbench's editors.
  * The Ask page of the ask-ui lane goes after Query.
  */
-export function navItems({ backupsVisible = false, workbench = false }: NavAccess = {}): NavItem[] {
+export function navItems({
+  backupsVisible = false,
+  workbench = false,
+  sources = false,
+}: NavAccess = {}): NavItem[] {
   return [
     { href: '/query', label: 'Query', icon: 'query', group: 'work' },
     { href: '/ask', label: 'Ask', icon: 'sparkle', group: 'work' },
@@ -106,6 +112,9 @@ export function navItems({ backupsVisible = false, workbench = false }: NavAcces
     },
     { href: '/memory', label: 'Memory', icon: 'brain', group: 'work' },
     { href: '/datasets', label: 'Datasets', icon: 'database', group: 'admin' },
+    ...(sources
+      ? [{ href: '/sources', label: 'Sources', icon: 'download', group: 'admin' as const }]
+      : []),
     {
       href: '/admin/server',
       label: 'Admin',

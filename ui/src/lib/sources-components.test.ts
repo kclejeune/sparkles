@@ -1,0 +1,126 @@
+// What each tier sees of the Sources pages. The server renders the markup, so the controls
+// can be compared without a browser.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from 'svelte/server';
+import Layout from '../routes/sources/+layout.svelte';
+import Index from '../routes/sources/+page.svelte';
+import SourceDetail from './components/sources/SourceDetail.svelte';
+import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
+import VersionDetail from './components/sources/VersionDetail.svelte';
+import { sourceCatalog } from './source-catalog.svelte';
+import { navItems } from './shell';
+import { list, readOnly, resource, sourceTask } from './sources-fixture';
+import { routes } from './routes';
+
+vi.mock('$app/state', () => ({
+  page: { url: new URL('http://localhost/ui/sources'), params: {} },
+}));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+
+let answer: { status: number; body: unknown };
+beforeEach(() => {
+  sourceCatalog.reset();
+  vi.stubGlobal('fetch', async () => new Response(JSON.stringify(answer.body), answer));
+});
+const see = async (status: number, body: unknown) => {
+  answer = { status, body };
+  await sourceCatalog.refresh();
+};
+
+const go = resource('obo-go');
+/** The labels of the buttons in `html`. */
+const buttons = (html: string) =>
+  [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) =>
+    m[1]
+      .replace(/<[^>]*>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+const CHANGES =
+  /Edit|Delete|Load|Add version|Fetch|Retire|Remove|Check now|mirror|Promote|Register|Accept|Withdraw|Reload/i;
+
+describe('the pages of a hidden catalog', () => {
+  it('render the not-found view and name no source', async () => {
+    await see(404, { error: 'no such resource', code: 'no-such-resource' });
+    const html = render(Layout, { props: { children: (() => 'SECRET') as never } }).body;
+    expect(html).toContain('Page not found');
+    expect(html).not.toMatch(/SECRET|source|catalog/i);
+  });
+
+  it('have no entry in the navigation', () => {
+    const hrefs = (sources: boolean) => navItems({ sources }).map((i) => i.href);
+    expect(hrefs(false)).not.toContain('/sources');
+    expect(hrefs(true)).toContain('/sources');
+    expect(navItems().map((i) => i.href)).not.toContain('/sources');
+  });
+});
+
+describe('a reader', () => {
+  beforeEach(() => see(200, list([readOnly(go)], [])));
+
+  it('sees the list without a control that changes it', () => {
+    const html = render(Index).body;
+    expect(html).toContain('Title of obo-go');
+    expect(html).toContain('read-only');
+    expect(buttons(html).filter((b) => CHANGES.test(b))).toEqual([]);
+  });
+
+  it('sees every section of a record and no mutating control', () => {
+    const r = readOnly(go);
+    const html = render(SourceDetail, { props: { resource: r } }).body;
+    for (const title of ['Record', 'Versions', 'Upstream', 'Usage and storage', 'Mirrors'])
+      expect(html).toContain(`>${title}</h2>`);
+    expect(buttons(html).filter((b) => CHANGES.test(b))).toEqual([]);
+    const version = render(VersionDetail, { props: { resource: r, version: r.versions[0] } }).body;
+    expect(version).toContain('https://example.org/obo-go-1.nt');
+    expect(buttons(version).filter((b) => CHANGES.test(b))).toEqual([]);
+  });
+
+  it('cannot cancel or retry a task', () => {
+    const task = sourceTask();
+    const html = render(SourceTaskCard, { props: { task, retry: async () => task } }).body;
+    expect(html).toContain('1.0 KiB of 4.0 KiB received');
+    expect(buttons(html)).toEqual([]);
+  });
+});
+
+describe('a writer', () => {
+  beforeEach(() => see(200, list([go], ['obo-*'])));
+
+  it('gets the controls that the record lists', () => {
+    const html = render(SourceDetail, { props: { resource: go } }).body;
+    const shown = buttons(html);
+    for (const label of ['Edit', 'Delete', 'Add version', 'Check now', 'Create mirror'])
+      expect(shown).toContain(label);
+    expect(shown.filter((b) => b === 'Retire version')).toHaveLength(2);
+    // the terms are a server administrator's to accept
+    expect(shown.join()).not.toMatch(/Accept terms/);
+    expect(buttons(render(Index).body)).toContain('Register source');
+  });
+
+  it('gets no load, fetch or promotion of a retired version', () => {
+    const version = { ...go.versions[0], retired: { at: go.created.at, by: 'user:ana' } };
+    const r = { ...go, versions: [version] };
+    const shown = buttons(render(VersionDetail, { props: { resource: r, version } }).body);
+    expect(shown.filter((b) => CHANGES.test(b))).toEqual(['Remove version…']);
+  });
+
+  it('may cancel a running transfer, which shows its bytes and resumed offset', () => {
+    const task = sourceTask({ progress: { resumedFrom: 512 } });
+    const html = render(SourceTaskCard, { props: { task, manage: true } }).body;
+    expect(buttons(html)).toEqual(['Cancel']);
+    expect(html).toContain('aria-valuenow="25"');
+    expect(html).toContain('Resumed at 512 B');
+    const done = sourceTask({ state: 'cancelled', cancellable: false });
+    const again = render(SourceTaskCard, {
+      props: { task: done, manage: true, retry: async () => done },
+    }).body;
+    expect(buttons(again)).toEqual(['Retry']);
+    expect(again).toContain('without a commit');
+  });
+});
+
+it('escapes the ids and versions of an address', () => {
+  expect(routes.sourceVersion('obo-go', '1.0+a')).toMatch(/\/sources\/obo-go\/versions\/1\.0%2Ba$/);
+  expect(routes.sources({ view: null })).toMatch(/\/sources$/);
+});

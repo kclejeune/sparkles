@@ -15,6 +15,7 @@ import {
   type LauncherItem,
   type LauncherProvider,
 } from './launcher.svelte';
+import { sourceCatalog } from './source-catalog.svelte';
 import { datasetSwitchHref, navItems, navLink } from './shell';
 
 import { rank } from './fuzzy';
@@ -78,6 +79,7 @@ const KEYWORDS: Record<string, string[]> = {
   '/admin/backups': ['backup', 'snapshots', 'restore'],
   '/admin/replication': ['replica', 'follower', 'primary', 'failover', 'promote'],
   '/admin/storage': ['compaction', 'generations', 'disk', 'bytes per branch'],
+  '/sources': ['catalog', 'licences', 'mirrors', 'update checks', 'provenance'],
   '/graphql': ['graphiql', 'playground', 'sdl', 'schema', 'mutation'],
   '/workbench/ontology': ['editor', 'owl', 'classes', 'dl query', 'edit ontology'],
   '/workbench/thesaurus': ['editor', 'skos', 'concepts', 'edit thesaurus'],
@@ -95,6 +97,7 @@ export function pageProvider(
     const out: (LauncherItem & { keywords?: string[] })[] = navItems({
       backupsVisible: backupsVisible(),
       workbench: canWrite(ds),
+      sources: sourceCatalog.visible,
     }).flatMap((n) =>
       n.children
         ? n.children.map((c) => ({

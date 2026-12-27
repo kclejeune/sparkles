@@ -8,6 +8,7 @@
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { fmtInt, fmtRelative } from '$lib/format';
   import { useCommands } from '$lib/launcher.svelte';
   import DatasetDialogs from '$components/DatasetDialogs.svelte';
@@ -93,8 +94,8 @@
       <button class="btn" onclick={refresh} disabled={refreshing}>
         <Icon name="refresh" size={14} /> Refresh
       </button>
-      {#if auth.hasServer('server-admin')}
-        <a class="btn" href={resolve('/admin/sources')}>Sources</a>
+      {#if sourceCatalog.visible}
+        <a class="btn" href={resolve('/sources')}>Sources</a>
       {/if}
       {#if canCreate}
         <button class="btn primary" data-primary onclick={() => (createOpen = true)}

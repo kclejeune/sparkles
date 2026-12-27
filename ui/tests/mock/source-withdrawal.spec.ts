@@ -476,18 +476,28 @@ test('the graphs of a dataset and of a source load offer the preview', async ({ 
   await page.keyboard.press('Escape');
   await expect(graph).toBeFocused();
 
-  await page.route('**/$/resources', (route) => route.fulfill({ json: { resources: [] } }));
+  await page.route('**/$/resources', (route) =>
+    route.fulfill({ json: { access: { admin: false, create: [] }, resources: [] } }),
+  );
   await page.route('**/$/sources/org/manifests/1', (route) =>
     route.fulfill({
       json: {
         by: 'ana',
-        plan: { files: [{ graph: `${EX}loaded`, url: 'https://example.org/a.ttl' }] },
+        reloadedFrom: null,
+        plan: {
+          files: [
+            {
+              graph: `${EX}loaded`,
+              url: 'https://example.org/a.ttl',
+              source: { resource: 'a', version: '1' },
+            },
+          ],
+        },
       },
     }),
   );
-  await page.goto('/ui/admin/sources');
-  await page.getByRole('combobox', { name: 'Dataset', exact: true }).selectOption('org');
-  await page.getByRole('spinbutton', { name: /Commit on/ }).fill('1');
+  await page.goto('/ui/datasets/org?tab=sources');
+  await page.getByRole('spinbutton', { name: 'Commit' }).fill('1');
   await page.getByRole('button', { name: 'Read manifest' }).click();
   await page.getByRole('button', { name: `Preview withdrawal of ${EX}loaded` }).click();
   await settled(page, 'ready');

@@ -45,6 +45,7 @@
   import { readLang, validateLangKey, type ValidateLang } from '$lib/shex';
   import { load, save } from '$lib/storage';
   import { routes } from '$lib/routes';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { useCommands, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneMethodText, originSummary } from '$lib/clone';
@@ -88,6 +89,7 @@
   import ReasoningPanel from '$components/ReasoningPanel.svelte';
   import ShexPanel from '$components/ShexPanel.svelte';
   import SpatialIndexPanel from '$components/SpatialIndexPanel.svelte';
+  import DatasetSources from '$components/sources/DatasetSources.svelte';
   import TaskList from '$components/TaskList.svelte';
   import TermView from '$components/TermView.svelte';
   import TurtleEditor from '$components/TurtleEditor.svelte';
@@ -107,11 +109,15 @@
   const target = $derived(onBranch(name, branch));
   const prefixes = $derived(app.prefixes(target));
 
-  type Tab = 'overview' | 'communities' | 'settings';
+  type Tab = 'overview' | 'sources' | 'communities' | 'settings';
   const tab = $derived<Tab>(
-    ((t) => (t === 'settings' || t === 'communities' ? t : 'overview'))(
-      page.url.searchParams.get('tab'),
-    ),
+    ((t) =>
+      t === 'settings' ||
+      t === 'communities' ||
+      // a caller without the catalog gets no hint that the tab exists
+      (t === 'sources' && sourceCatalog.visible)
+        ? t
+        : 'overview')(page.url.searchParams.get('tab')),
   );
 
   // Every dataset can offer branches; older servers may answer 404 or 501.
@@ -223,11 +229,14 @@
     void reviewCounts.refresh(name);
   });
 
-  const TABS: { id: Tab; label: string; icon: string }[] = [
+  const TABS = $derived<{ id: Tab; label: string; icon: string }[]>([
     { id: 'overview', label: 'Overview', icon: 'database' },
+    ...(sourceCatalog.visible
+      ? [{ id: 'sources' as const, label: 'Sources', icon: 'download' }]
+      : []),
     { id: 'communities', label: 'Communities', icon: 'layers' },
     { id: 'settings', label: 'Settings', icon: 'filter' },
-  ];
+  ]);
   function setTab(t: Tab) {
     goto(withParams({ tab: t === 'overview' ? null : t, at: null, task: null }), {
       // a tab is a step that Back returns to (ROADMAP item 633)
@@ -1092,6 +1101,12 @@ ex:PersonShape a sh:NodeShape ;
     <div class="tabpanel" role="tabpanel" id="ds-panel-settings" aria-labelledby="ds-tab-settings">
       {#key name}
         <DatasetSettingsTab {name} {branch} {readOnly} canAdmin={auth.can(name, 'admin')} />
+      {/key}
+    </div>
+  {:else if tab === 'sources'}
+    <div class="tabpanel" role="tabpanel" id="ds-panel-sources" aria-labelledby="ds-tab-sources">
+      {#key name}
+        <DatasetSources ds={name} prefixes={app.prefixes(name)} onchanged={refreshAll} />
       {/key}
     </div>
   {:else if tab === 'communities'}

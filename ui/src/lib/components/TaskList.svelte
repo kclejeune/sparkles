@@ -7,6 +7,7 @@
   import { cancelTask } from '$lib/backups';
   import { cloneDetail, cloneMethodText } from '$lib/clone';
   import { fmtRelative, fmtRemaining } from '$lib/format';
+  import { isSourceTask } from '$lib/sources';
   import { followTasks, taskActive, taskFeed } from '$lib/tasks.svelte';
 
   let {
@@ -75,7 +76,9 @@
   const mayCancel = (t: api.Task) =>
     t.cancellable === true &&
     active(t) &&
-    (t.dataset ? auth.can(t.dataset, 'admin') : auth.hasServer('server-admin'));
+    // the server lists a source task only to its starter and to server administrators
+    (isSourceTask(t) ||
+      (t.dataset ? auth.can(t.dataset, 'admin') : auth.hasServer('server-admin')));
   let cancelling = $state<Record<string, boolean>>({});
 
   async function cancel(t: api.Task) {

@@ -30,6 +30,7 @@
   import ReadNotice from '$components/ReadNotice.svelte';
   import ServerAdminNotice from '$components/ServerAdminNotice.svelte';
   import TaskProgress from '$components/TaskProgress.svelte';
+  import SourceStorePanel from '$components/sources/SourceStorePanel.svelte';
 
   // Compaction moves while the page is open, and its status is cheap. The sizes walk the
   // dataset's files, so they follow slowly, and at once when a new generation appears.
@@ -529,6 +530,7 @@
       {/if}
     </section>
   {/if}
+  {#if auth.serverAdmin}<SourceStorePanel />{/if}
 </div>
 
 <ConfirmDangerModal

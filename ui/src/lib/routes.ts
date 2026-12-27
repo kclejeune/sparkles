@@ -62,6 +62,14 @@ export const routes = {
   },
   adminServer: () => `${base}/admin/server`,
   adminBackups: (params: Params = {}) => `${base}/admin/backups${q(params)}`,
+  /** The resource catalog, on `view` of its resources, datasets or tasks. */
+  sources: (params: Params = {}) => `${base}/sources${q(params)}`,
+  source: (id: string) => `${base}/sources/${encodeURIComponent(id)}`,
+  sourceVersion: (id: string, version: string) =>
+    `${base}/sources/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
+  /** A dataset's own page, such as its Sources tab. */
+  dataset: (name: string, params: Params = {}) =>
+    `${base}/datasets/${encodeURIComponent(name)}${q(params)}`,
   adminTokens: () => `${base}/admin/tokens`,
   /** The caller's watches on entities. */
   watches: (params: Params = {}) => `${base}/watches${q(params)}`,

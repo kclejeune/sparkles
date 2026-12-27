@@ -1,0 +1,231 @@
+<script lang="ts">
+  // Register a resource, by hand or from the metadata that a registry publishes. A metadata
+  // preview parses the pasted document on the server and registers nothing.
+  import { errorMessage } from '$lib/api';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
+  import {
+    emptyVersion,
+    mayCreate,
+    RESOURCE_ID,
+    resourceCreate,
+    resourceDraft,
+    sourceError,
+    versionDraft,
+    versionProblem,
+  } from '$lib/sources';
+  import * as api from '$lib/sources-api';
+  import Modal from '$components/Modal.svelte';
+  import ResourceFields from './ResourceFields.svelte';
+  import VersionFields from './VersionFields.svelte';
+
+  let { onclose, ondone }: { onclose: () => void; ondone: (id: string) => void } = $props();
+
+  let id = $state('');
+  let kind = $state<api.Resource['kind']>('source');
+  let draft = $state(resourceDraft());
+  let withVersion = $state(true);
+  let version = $state(emptyVersion());
+  let busy = $state(false);
+  let error = $state<string | null>(null);
+
+  let harvestKind = $state<api.HarvestKind>('dcat');
+  let document = $state('');
+  let candidates = $state.raw<api.HarvestPreview['candidates'] | null>(null);
+  let previewing = $state(false);
+  let previewError = $state<string | null>(null);
+
+  const scopes = $derived(sourceCatalog.access?.create ?? []);
+  const problem = $derived.by(() => {
+    if (!id) return null;
+    if (!RESOURCE_ID.test(id))
+      return 'An ID has 1 to 64 letters, digits, dots, hyphens or underscores and starts with a letter or digit.';
+    if (!mayCreate(scopes, id)) return `Your grants let you register ${scopes.join(', ')}.`;
+    return null;
+  });
+
+  async function preview() {
+    previewing = true;
+    previewError = null;
+    candidates = null;
+    try {
+      candidates = (await api.harvest(harvestKind, document)).candidates;
+    } catch (e) {
+      previewError = sourceError(e);
+    } finally {
+      previewing = false;
+    }
+  }
+
+  async function readFile(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      document = await file.text();
+    } catch (e) {
+      previewError = errorMessage(e);
+    }
+  }
+
+  function use(c: api.HarvestPreview['candidates'][number]) {
+    id = c.id;
+    draft.title = c.title;
+    version = versionDraft({ version: c.version, distributions: c.distributions });
+    withVersion = c.version !== null || c.distributions.length > 0;
+  }
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    error = problem ?? (withVersion ? versionProblem(version, sourceCatalog.admin) : null);
+    if (error) return;
+    busy = true;
+    try {
+      const made = await api.createResource(
+        resourceCreate(id, kind, draft, withVersion ? version : null),
+      );
+      await sourceCatalog.changed();
+      ondone(made.id);
+    } catch (e) {
+      sourceCatalog.noteFailure(e);
+      error = sourceError(e);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<Modal open title="Register a source" width={640} {onclose} closeDisabled={busy}>
+  <details>
+    <summary>Fill in from registry metadata</summary>
+    <div class="stack">
+      <label class="field"
+        >Document format
+        <select class="select" bind:value={harvestKind}>
+          <option value="dcat">DCAT</option>
+          <option value="obo-foundry">OBO Foundry registry</option>
+          <option value="bioregistry">Bioregistry</option>
+          <option value="lov">Linked Open Vocabularies</option>
+          <option value="ckan">CKAN</option>
+          <option value="databus">Databus</option>
+        </select></label
+      >
+      <label class="field"
+        >Document <textarea class="textarea mono" rows="4" bind:value={document}></textarea></label
+      >
+      <div class="row">
+        <label class="btn sm file-btn"
+          >Choose a file<input
+            type="file"
+            onchange={(e) => void readFile(e.currentTarget)}
+          /></label
+        >
+        <button
+          type="button"
+          class="btn sm"
+          disabled={!document.trim() || previewing}
+          onclick={preview}>{previewing ? 'Reading…' : 'Preview metadata'}</button
+        >
+      </div>
+      {#if previewError}<div class="error-box" role="alert">{previewError}</div>{/if}
+      {#if candidates}
+        <ul aria-label="Sources in the document">
+          {#each candidates.slice(0, 50) as c, i (i)}
+            <li>
+              <span>{c.title} <span class="mono faint">{c.id} {c.version ?? ''}</span></span>
+              <button type="button" class="btn sm" aria-label="Use {c.id}" onclick={() => use(c)}
+                >Use</button
+              >
+            </li>
+          {:else}
+            <li class="faint">The document names no source.</li>
+          {/each}
+        </ul>
+        {#if candidates.length > 50}
+          <p class="faint">Showing 50 of {candidates.length} sources.</p>
+        {/if}
+      {/if}
+    </div>
+  </details>
+  <form id="register-source" class="stack" onsubmit={submit}>
+    <div class="two">
+      <label class="field"
+        >ID <input
+          class="input mono"
+          bind:value={id}
+          required
+          aria-invalid={problem ? 'true' : undefined}
+          aria-describedby={problem ? 'register-id-problem' : undefined}
+        /></label
+      >
+      <label class="field"
+        >Kind
+        <select class="select" bind:value={kind}>
+          <option value="source">Source</option>
+          <option value="vocabulary">Vocabulary</option>
+          <option value="dataset">Dataset</option>
+        </select></label
+      >
+    </div>
+    {#if problem}<p id="register-id-problem" class="bad">{problem}</p>{/if}
+    <ResourceFields bind:draft />
+    <label class="form-row"
+      ><input type="checkbox" bind:checked={withVersion} /> Add a first version</label
+    >
+    {#if withVersion}
+      <VersionFields bind:draft={version} admin={sourceCatalog.admin} />
+    {:else}
+      <p class="faint">
+        A check schedule that watches a file or a registry entry can propose the first version.
+      </p>
+    {/if}
+  </form>
+  {#if error}<div class="error-box" role="alert">{error}</div>{/if}
+  {#snippet actions()}
+    <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
+    <button class="btn primary" form="register-source" disabled={busy}>
+      {#if busy}<span class="spinner"></span>{/if} Register
+    </button>
+  {/snippet}
+</Modal>
+
+<style>
+  .stack {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+  }
+  details > .stack {
+    padding-top: var(--sp-3);
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .two {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: var(--sp-3);
+  }
+  ul {
+    display: grid;
+    gap: var(--sp-1);
+    max-height: 14rem;
+    overflow: auto;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    overflow-wrap: anywhere;
+  }
+  p {
+    margin: 0;
+    font-size: var(--fs-sm);
+  }
+  .bad {
+    color: var(--danger);
+  }
+</style>

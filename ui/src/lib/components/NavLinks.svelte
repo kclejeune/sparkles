@@ -8,6 +8,7 @@
   import { page } from '$app/state';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { reviewCounts } from '$lib/review-count.svelte';
   import { navActive, navItems, navLink, type NavItem, type NavLink } from '$lib/shell';
   import Icon from './Icon.svelte';
@@ -25,7 +26,7 @@
   const workbench = $derived(
     !!auth.who && !auth.error && !!app.current && auth.can(app.current, 'write'),
   );
-  const items = $derived(navItems({ backupsVisible, workbench }));
+  const items = $derived(navItems({ backupsVisible, workbench, sources: sourceCatalog.visible }));
   const review = $derived(reviewCounts.of(app.current));
 
   const isActive = (l: NavLink) =>
