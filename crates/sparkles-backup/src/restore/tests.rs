@@ -1059,8 +1059,15 @@ fn swap_dir_refuses_an_open_database() {
     let restored = db_with(dir.path(), "db.restore-1", "new");
     let e = swap_dir(&target, &restored, false).unwrap_err();
     assert_eq!(e.code(), Code::DatasetBusy);
-    let pid = format!("pid {}", std::process::id());
-    assert!(e.to_string().contains(&pid), "{e}");
+    assert!(e.to_string().contains(target.to_str().unwrap()), "{e}");
+    #[cfg(unix)]
+    assert!(
+        e.to_string()
+            .contains(&format!("pid {}", std::process::id())),
+        "{e}"
+    );
+    #[cfg(windows)]
+    assert!(!e.to_string().contains("pid "), "{e}");
     for text in [e.message().to_string(), e.public().to_string()] {
         assert!(text.contains("in use by another process"), "{text}");
         assert!(!text.contains("pid"), "{text}");
@@ -1068,6 +1075,22 @@ fn swap_dir_refuses_an_open_database() {
     }
     drop(s);
     assert!(target.join("CURRENT").exists() && restored.exists());
+}
+
+#[test]
+fn swap_dir_refuses_a_held_lock_without_a_recorded_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = db_with(dir.path(), "db", "old");
+    let restored = db_with(dir.path(), "db.restore-1", "new");
+    let _lock = lock_database(&target).unwrap();
+    let e = swap_dir(&target, &restored, false).unwrap_err();
+    assert_eq!(e.code(), Code::DatasetBusy);
+    assert!(!e.to_string().contains("pid "), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(target.join("marker")).unwrap(),
+        "old"
+    );
+    assert!(restored.exists());
 }
 
 #[test]

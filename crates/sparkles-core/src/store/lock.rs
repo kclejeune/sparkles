@@ -1,5 +1,7 @@
 use std::fs::File;
+use std::io::Read;
 use std::ops::Deref;
+use std::path::Path;
 
 /// The logical owner of an already acquired exclusive file lock.
 ///
@@ -23,6 +25,22 @@ pub struct ProcessLock {
 }
 
 impl ProcessLock {
+    /// Report contention on a freshly opened database lock. Windows denies reads
+    /// through a second handle while the exclusive byte-range lock is held.
+    #[doc(hidden)]
+    pub fn contention_error(root: &Path, file: File) -> crate::Error {
+        // A decimal u32 and its newline fit in 11 bytes. Reject longer records.
+        let mut holder = String::new();
+        let pid = match file.take(12).read_to_string(&mut holder) {
+            Ok(..12) => holder.trim().parse().ok(),
+            _ => None,
+        };
+        crate::Error::Locked {
+            path: root.to_path_buf(),
+            pid,
+        }
+    }
+
     /// Take ownership of `file`, which the calling process has just locked exclusively.
     pub fn from_locked_file(file: File) -> Self {
         Self {

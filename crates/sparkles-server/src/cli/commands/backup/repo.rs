@@ -2647,12 +2647,9 @@ fn refuse_if_open(dir: &Path) -> Result<()> {
         // the probe unlocks explicitly, so a child forked meanwhile cannot keep the lock
         Ok(()) => drop(sparkles::store::ProcessLock::from_locked_file(f)),
         Err(std::fs::TryLockError::WouldBlock) => {
-            let pid = std::fs::read_to_string(&path).unwrap_or_default();
-            return Err(busy(sparkles_backup::BackupError::in_use(format_args!(
-                "database {} is locked by pid {}",
-                dir.display(),
-                pid.trim()
-            ))));
+            return Err(busy(
+                sparkles::store::ProcessLock::contention_error(dir, f).into(),
+            ));
         }
         Err(std::fs::TryLockError::Error(_)) => (),
     }

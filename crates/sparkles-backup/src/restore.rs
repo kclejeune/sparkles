@@ -1258,12 +1258,7 @@ fn lock_database(root: &Path) -> Result<ProcessLock> {
         // unlocked explicitly when dropped, so a child forked meanwhile cannot keep it
         Ok(()) => Ok(ProcessLock::from_locked_file(f)),
         Err(std::fs::TryLockError::WouldBlock) => {
-            let pid = std::fs::read_to_string(&path).unwrap_or_default();
-            Err(BackupError::in_use(format_args!(
-                "database {} is locked by pid {}",
-                root.display(),
-                pid.trim()
-            )))
+            Err(ProcessLock::contention_error(root, f).into())
         }
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }

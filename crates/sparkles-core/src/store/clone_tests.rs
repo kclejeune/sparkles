@@ -653,6 +653,18 @@ fn an_archive_takes_the_index_settings_of_a_captured_memory_store() {
     assert!(src.index_config_files().unwrap().is_empty());
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("dst");
+    // Check the verifier's open directly, even on systems that allow renaming
+    // the directory while an index builder still holds its files.
+    let parent = dir.path().to_owned();
+    let indexes: Vec<_> = expected.iter().map(|(file, _)| *file).collect();
+    crate::store::lock_tests::set_after_open(move || {
+        let mut children = std::fs::read_dir(parent).unwrap();
+        let staged = children.next().unwrap().unwrap().path();
+        assert!(staged.join("CURRENT").is_file());
+        for file in indexes {
+            assert!(!staged.join(file).try_exists().unwrap(), "{file}");
+        }
+    });
     Store::import_archive(&wire[..], &out, &Default::default(), &Default::default()).unwrap();
     for (file, bytes) in expected {
         assert_eq!(std::fs::read(out.join(file)).unwrap(), bytes, "{file}");

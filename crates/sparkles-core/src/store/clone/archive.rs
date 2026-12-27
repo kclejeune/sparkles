@@ -28,21 +28,27 @@ struct Header {
     views: BTreeMap<String, (u32, String)>,
 }
 
+const INDEX_SETTINGS: [&str; 3] = [
+    "text.json",
+    crate::geo::CONFIG_FILE,
+    crate::vector::config::CONFIG_FILE,
+];
+
 pub(super) fn settings() -> impl Iterator<Item = &'static str> {
-    crate::guard::config::FILES.into_iter().chain([
-        crate::stored::FILE,
-        crate::stored_mappings::FILE,
-        crate::algo::catalog::FILE,
-        "graphql.json",
-        "cypher.json",
-        "gate.json",
-        "text.json",
-        crate::geo::CONFIG_FILE,
-        crate::vector::config::CONFIG_FILE,
-        crate::store::DESCRIBE_FILE,
-        crate::store::AGGREGATE_ERRORS_FILE,
-        crate::store::SERVICE_CACHE_FILE,
-    ])
+    crate::guard::config::FILES
+        .into_iter()
+        .chain([
+            crate::stored::FILE,
+            crate::stored_mappings::FILE,
+            crate::algo::catalog::FILE,
+            "graphql.json",
+            "cypher.json",
+            "gate.json",
+            crate::store::DESCRIBE_FILE,
+            crate::store::AGGREGATE_ERRORS_FILE,
+            crate::store::SERVICE_CACHE_FILE,
+        ])
+        .chain(INDEX_SETTINGS)
 }
 
 fn write_block(out: &mut impl Write, hash: &mut Sha256, data: &[u8]) -> Result<()> {
@@ -360,7 +366,13 @@ impl Store {
             &dir.join("prefixes.json"),
             &serde_json::to_vec_pretty(&h.prefixes).expect("prefixes serialize"),
         )?;
-        for (file, value) in h.settings {
+        // Opening a configured index can start workers that retain generation
+        // files after the verifier closes. Windows then refuses the directory
+        // rename. Leave index startup to the first open at the published path.
+        let mut settings = h.settings;
+        for (file, value) in
+            settings.extract_if(.., |name, _| !INDEX_SETTINGS.contains(&name.as_str()))
+        {
             write_atomic(&dir.join(file), value.as_bytes())?;
         }
         definitions::write_all(dir, &views, Some("cloned"))?;
@@ -374,6 +386,9 @@ impl Store {
             return Err(Error::invalid("archive graph count mismatch"));
         }
         drop(check);
+        for (file, value) in settings {
+            write_atomic(&dir.join(file), value.as_bytes())?;
+        }
         sync_dir(dir)?;
         let bytes = dir_size(dir);
         if options.max_disk_bytes.is_some_and(|limit| bytes > limit) {

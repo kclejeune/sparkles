@@ -4528,16 +4528,7 @@ fn acquire_dir(root: &Path) -> Result<ProcessLock> {
             lock_tests::after_acquire(&f);
             Ok(f)
         }
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let mut pid = String::new();
-            if let Ok(Some(mut f)) = open_nofollow_read(&path, "database lock file") {
-                let _ = f.read_to_string(&mut pid);
-            }
-            Err(Error::Locked {
-                path: root.to_path_buf(),
-                pid: pid.trim().parse().ok(),
-            })
-        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(ProcessLock::contention_error(root, f)),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
