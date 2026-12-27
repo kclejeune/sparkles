@@ -2214,6 +2214,10 @@ same answers without them in the meantime.
 The `branch` and `at` parameters select the source. A clone POST with that media
 type takes the destination in `?name=NEW`. A JSON clone request can instead name
 a remote dataset with `{"name":"NEW","remote":{"url":"https://a.example/prod","branch":"dev","at":"commit:57","credential":"prod"}}`.
+With authentication enabled, both forms require `admin` on `{ds}` and the target
+name. A remote clone also requires `federate` on the receiving server. Without
+it, the server returns `403` before reserving the name or starting a download.
+
 The optional credential names an operator-provided bearer file under
 `.source-credentials` in the server data directory. Its basename is the lowercase
 hex SHA-256 of `archive:`, the name, a newline and the normalized source dataset
@@ -15513,7 +15517,7 @@ levels are `read` < `write` < `admin`.
 There are three server permissions:
 
 * `metrics` allows `/$/metrics` and the full `/$/ready` list.
-* `federate` allows `SERVICE` and `LOAD <http…>`.
+* `federate` allows `SERVICE`, `LOAD <http…>` and [remote clones](#archive-transfer).
 * `server-admin` allows everything: `admin` on every dataset, creating datasets, every
   token, and `LOAD <file:…>`. `LOAD <file:…>` also needs `serve --load-dir` and reads only
   files under it.

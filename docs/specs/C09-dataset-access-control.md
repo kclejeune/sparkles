@@ -467,7 +467,7 @@ on Solid WAC's modes: `Control` becomes `admin`, and `Append` is dropped (§14).
 | Permission | Allows |
 |---|---|
 | `metrics` | `/$/metrics` (text and JSON), and the full dataset list in `/$/ready` |
-| `federate` | outbound HTTP from queries and updates: `SERVICE`, `LOAD <http(s)…>` |
+| `federate` | Allows outbound HTTP for `SERVICE`, `LOAD <http(s)…>` and remote clones. |
 | `server-admin` | `admin` on every dataset, plus `metrics`, `federate`, `POST /$/datasets`, all tasks, all tokens (list and revoke), `LOAD <file:…>` |
 
 - `--no-service` still disables SERVICE for everyone.
@@ -508,6 +508,9 @@ Tokens intersect this with their owner or parent (§2.3.1).
   `level(p, NEW) == Admin`. Otherwise it is 403
   `no admin access to the target name /NEW`. That leaks nothing, because the caller
   typed the name, and the 409 existence check runs only after the target check passes.
+- A clone request with a `remote` source also needs `federate` on the receiving server.
+  Without it the server returns 403 before reserving the target name or starting a task.
+  Local clones and archive uploads need only the dataset grants.
 
 ### 3.4 Route table
 
@@ -535,7 +538,7 @@ The `Need` values are:
 | `/$/datasets` | POST | S(server-admin) | |
 | `/$/datasets/{ds}` | GET | R | |
 | `/$/datasets/{ds}` | DELETE | A | |
-| `/$/datasets/{ds}/clone` | POST | A | plus the target check (§3.3) |
+| `/$/datasets/{ds}/clone` | POST | A | plus the target check and `federate` for remote clones (§3.3) |
 | `/$/stats/{ds}`, `/$/schema/{ds}`, `/$/schema/{ds}/classes`, `/$/schema/{ds}/predicates`, `/$/prefixes/{ds}` | GET | R | |
 | `/$/compact/{ds}`, `/$/backup/{ds}`, `/$/cache/clear/{ds}` | POST | A | |
 | `/$/reason/{ds}` | GET | R | |
@@ -592,6 +595,7 @@ is on or off.
 |---|---|---|
 | `SERVICE <http(s)…>` | allowed unless `--no-service` | needs `federate` |
 | `LOAD <http(s)…>` | allowed | needs `federate` |
+| Remote clone | allowed | needs `federate` |
 | `LOAD <file:…>` | allowed today (open question 7) | needs `server-admin` |
 
 SHACL refuses SERVICE for every caller, even one with federate. The prohibition
@@ -2244,7 +2248,7 @@ failed credential.
   address without `--auth-config` unless `--allow-open-network` is given.
 - Open question 7: `LOAD <file:…>` needs `serve --load-dir` and reads only under it, with
   or without auth.
-- `federate` does not open every URL. `SERVICE` and `LOAD <http…>` also follow the
+- `federate` does not open every URL. `SERVICE`, `LOAD <http…>` and remote clones follow the
   server's outbound policy, which allows only public addresses unless others are
   allowed.
 

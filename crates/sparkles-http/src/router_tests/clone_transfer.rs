@@ -922,6 +922,45 @@ async fn an_upload_that_breaks_off_releases_the_name() {
     nothing_left(&b);
 }
 
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn remote_clone_authorization_requires_federate_before_starting_a_task() {
+    use crate::auth_test_support::{post_json_user, user_pw};
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = source(dir.path(), DATA, |_| {});
+    let addr = listen(router(origin.clone())).await;
+    let destination = super::auth::build_extra(format!(
+        r#"
+[[users]]
+name = "cloner"
+password = "{}"
+datasets = {{ wiki = "admin", "wiki-*" = "admin" }}
+server = ["federate"]
+"#,
+        user_pw("cloner"),
+    ));
+    let uri = "/$/datasets/wiki/clone";
+    let body = format!(r#"{{"name":"wiki-copy","remote":{{"url":"http://{addr}/prod"}}}}"#);
+    // Carol has the same dataset grants as cloner, without the server permission.
+    let denied = post_json_user(&destination.app, "carol", uri, &body).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert!(
+        denied.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("federate")
+    );
+    assert!(find(&destination.state, "clone").is_none());
+    assert!(find(&origin, EXPORT_TASK).is_none());
+
+    let accepted = post_json_user(&destination.app, "cloner", uri, &body).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text());
+    let task = ended(&destination.state, accepted.json()["id"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{task:?}");
+    assert!(destination.state.get("wiki-copy").is_some());
+}
+
 /// The source decides who may export, and the destination sends only the credential that
 /// its operator stored for that source.
 #[cfg(feature = "auth")]

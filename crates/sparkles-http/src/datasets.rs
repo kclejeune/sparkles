@@ -1426,6 +1426,12 @@ async fn transfer(
     if p.level(&format!("{name}@main")) != Some(Level::Admin) {
         return Err(err(StatusCode::FORBIDDEN, "target admin access required"));
     }
+    if remote.is_some() && !p.has(ServerPerm::Federate) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "remote clone requires the federate permission",
+        ));
+    }
     task_start_check(&st, None, &source)?;
     let id = st.next_task_id();
     let reservation = st
