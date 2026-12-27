@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Bulk loads of large compressed files
+
+- The bulk loader reads several large compressed N-Triples and N-Quads files at a time on
+  one pool of parser workers. The files share their batches, so a file no longer ends with
+  a small batch per worker.
+- The terms of a batch are sorted on cached eight-byte windows of their keys, which reads
+  the keys less often than comparing them.
+- Permutation builds decode sorted runs, collect statistics and write blocks on separate
+  threads, and collect the next predicates while a large one is written in object order.
+- A 62M-quad sample of DBpedia in 37 zstd files loads in 22.9 s instead of 31.8 s with 12
+  threads on `atlas`, with identical index files. The parse takes 10.7 s instead of 16.5 s.
+
 ### Resource catalog grants
 
 - `source-grants.json` and `/$/source-grants` give users, roles, groups and tokens read-only
