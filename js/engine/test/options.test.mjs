@@ -201,6 +201,65 @@ for (const [shape, shaped] of Object.entries(SHAPES))
     await repository.close();
   });
 
+test('a call reads each of its options once', async (t) => {
+  control.reset();
+  control.wait = turn;
+  const ds = Dataset.memory();
+  const repository = await Repository.open({ name: 'r', type: 'fs', path: 'unused' });
+  // each getter gives its value once, and an unusable one after that
+  const aborted = AbortSignal.abort(new Error('read twice'));
+  const live = new AbortController().signal;
+  const calls = {
+    applyPatch: [
+      (o) => ds.applyPatch('', o),
+      { ifHead: [7n, 8n], dryRun: [undefined, true], signal: [live, aborted], timeout: [5000, 0] },
+    ],
+    'repository.gc': [
+      (o) => repository.gc(o),
+      { dryRun: [true, false], signal: [live, aborted], timeout: [5000, 0] },
+    ],
+    'repository.list': [
+      (o) => repository.list(o),
+      { limit: [1, 2], signal: [live, aborted], timeout: [5000, 0] },
+    ],
+    queryToStream: [
+      async (o) => new Response(await ds.queryToStream(SELECT, o)).text(),
+      {
+        maxBytes: [1 << 20, 0],
+        chunkBytes: [1 << 16, 0],
+        maxRows: [10, 0],
+        signal: [live, aborted],
+        timeout: [5000, 0],
+      },
+    ],
+  };
+  const sent = {};
+  for (const [name, [call, fields]] of Object.entries(calls))
+    await t.test(name, async () => {
+      for (const enumerable of [true, false])
+        for (const inherited of [true, false]) {
+          const reads = {};
+          const options = {};
+          for (const [key, [first, later]] of Object.entries(fields))
+            Object.defineProperty(options, key, {
+              enumerable,
+              get: () => ((reads[key] = (reads[key] ?? 0) + 1) === 1 ? first : later),
+            });
+          control.log = [];
+          await call(inherited ? Object.create(options) : options);
+          const once = Object.fromEntries(Object.keys(fields).map((key) => [key, 1]));
+          assert.deepEqual(reads, once, `enumerable ${enumerable}, inherited ${inherited}`);
+          sent[name] = control.log;
+        }
+    });
+  const wire = (name, method, at) => JSON.parse(sent[name].find(([call]) => call === method)[at]);
+  assert.equal(wire('applyPatch', 'NativeDataset.admin', 3).ifHead, '7');
+  assert.equal(wire('repository.gc', 'NativeRepository.admin', 2).dryRun, true);
+  assert.equal(wire('queryToStream', 'NativeDataset.queryStream', 2).maxRows, 10);
+  await repository.close();
+  await ds.close();
+});
+
 test('records without a prototype are copied', async () => {
   control.reset();
   control.wait = turn;

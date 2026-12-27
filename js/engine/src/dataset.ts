@@ -341,26 +341,48 @@ export class Dataset extends Queryable implements QueryAdministration {
     options: UpdateOptions = {},
     lock = true,
   ): Promise<T> {
+    const keys =
+      op === 'algo.stats'
+        ? [
+            'timeout',
+            'signal',
+            'onProgress',
+            'at',
+            'includeInferred',
+            'inference',
+            'maxMemoryBytes',
+          ]
+        : op === 'explain' || op === 'graph.groups' || op === 'graphql.execute'
+          ? [
+              'timeout',
+              'signal',
+              'onProgress',
+              'noWait',
+              'unionDefaultGraph',
+              'includeInferred',
+              'inference',
+              'baseIri',
+              'prefixes',
+              'noCache',
+              'aggregateErrors',
+              'maxRows',
+              'maxRowsProduced',
+              'maxMemoryBytes',
+              ...(op === 'explain' ? ['at', 'bindings'] : []),
+              'defaultGraph',
+              'namedGraphs',
+            ]
+          : adminOptions(op, lock);
+    // one copy for the checks, the run and the wire, since a getter may change its value
+    options = ownOptions(options, [...keys, 'dryRun', 'ifHead']);
     if (options.dryRun)
       throw new UnsupportedError(
         'Administration dryRun is unsupported; use branch previews or update dryRun',
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
-    const control = (keys: readonly string[]) => {
-      options = ownOptions(options, keys);
-      supportedOptions(op, options, keys);
-    };
+    supportedOptions(op, options, keys);
     if (op === 'algo.stats') {
-      control([
-        'timeout',
-        'signal',
-        'onProgress',
-        'at',
-        'includeInferred',
-        'inference',
-        'maxMemoryBytes',
-      ]);
       const { at } = options as QueryOptions;
       if (
         at !== undefined &&
@@ -368,28 +390,6 @@ export class Dataset extends Queryable implements QueryAdministration {
         !(at instanceof Date)
       )
         throw new InvalidInputError('at must be a commit, date or snapshot reference');
-    } else if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
-      control([
-        'timeout',
-        'signal',
-        'onProgress',
-        'noWait',
-        'unionDefaultGraph',
-        'includeInferred',
-        'inference',
-        'baseIri',
-        'prefixes',
-        'noCache',
-        'aggregateErrors',
-        'maxRows',
-        'maxRowsProduced',
-        'maxMemoryBytes',
-        ...(op === 'explain' ? ['at', 'bindings'] : []),
-        'defaultGraph',
-        'namedGraphs',
-      ]);
-    } else {
-      control(adminOptions(op, lock));
     }
     // Only these operations can return a valid answer after a stop request.
     const answersWhenStopped =
@@ -1548,10 +1548,8 @@ export class Dataset extends Queryable implements QueryAdministration {
       'maxBytes',
       'chunkBytes',
     ]);
-    // Read the stream's limits directly, as a dump does. The spread above leaves out
-    // inherited and non-enumerable ones.
-    const maxBytes = byteLimit(options.maxBytes);
-    const chunkBytes = chunkLimit(options.chunkBytes);
+    const maxBytes = byteLimit(resolved.maxBytes);
+    const chunkBytes = chunkLimit(resolved.chunkBytes);
     options = { ...resolved, maxBytes: undefined, chunkBytes };
     if (options.factory !== undefined)
       throw new UnsupportedError('queryToStream does not use a term factory');

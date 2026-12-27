@@ -79,11 +79,8 @@ export class Repository {
     }
   }
   list(options: OperationOptions & { dataset?: string; before?: string; limit?: number } = {}) {
-    return this.call<Configuration[]>(
-      'list',
-      ownOptions(options, ['dataset', 'before', 'limit']) as Configuration,
-      options,
-    );
+    const own = ownOptions(options, ['signal', 'timeout', 'dataset', 'before', 'limit']);
+    return this.call<Configuration[]>('list', { ...own }, own);
   }
   stats(o?: OperationOptions) {
     return this.call<Configuration>('stats', {}, o);
@@ -95,11 +92,8 @@ export class Repository {
     return this.call<Configuration>('verify', { names }, o);
   }
   gc(options: OperationOptions & { dryRun?: boolean } = {}) {
-    return this.call<Configuration>(
-      'gc',
-      ownOptions(options, ['dryRun']) as Configuration,
-      options,
-    );
+    const own = ownOptions(options, ['signal', 'timeout', 'dryRun']);
+    return this.call<Configuration>('gc', { ...own }, own);
   }
   locks(o?: OperationOptions) {
     return this.call<Configuration[]>('locks', {}, o);
