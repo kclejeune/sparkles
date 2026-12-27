@@ -1010,6 +1010,13 @@ protocol and streaming-parser tests, and its generated administrative types are
 checked against the OpenAPI document. The release workflow builds the native target
 matrix and runs runtime checks. [Releases](#releases) describes publication to npm.
 
+The `*.property.test.mjs` files under `js/client/test` and `js/engine/test` make random
+sequences of calls with `@anomaly/tear` and check them against a model. Their seed is fixed.
+`PBT_SEED` and `PBT_MAX_RUNS` choose other sequences, and `PBT_REPLAY` repeats a failure
+from the token in its report. Most engine properties run on
+`js/engine/test/fixtures/memory-addon.cjs`, a stand-in for the native addon in JavaScript,
+so they need the TypeScript build alone.
+
 ## Rust HTTP client models
 
 `mise run client:types` regenerates the checked-in administration models in
