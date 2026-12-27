@@ -62,6 +62,19 @@ quad is deleted, and keeps its vocabulary codec for the next build.
 build that does not know Reader 15 refuses a dataset once its first `partitioned`
 generation is published.
 
+During a bulk build, vocabulary merge workers share one open file per nonempty
+partial vocabulary. A single pass can use up to 2,048 such files when the descriptor
+limit leaves room for another 256. The builder also checks the space for cursors,
+restart samples and range maps. If those checks fail, it merges in groups of up to
+64 inputs over multiple passes.
+
+For a default graph that fits in memory, the builder can sort and write the predicate
+order alongside the object and subject orders. This uses an extra copy of the distinct
+rows, at 16 or 32 bytes per row. The builder runs the orders in sequence when the
+copy and both sets of writer buffers would exceed the build budget. An in-memory
+sort can also keep up to 768 KiB of sampled links to avoid reading those rows back
+from the index.
+
 A build-memory limit, which a server applies through its memory pool, also bounds the
 partial compaction of a `partitioned` dataset. The compaction charges the vocabulary it
 adds, its buffers as they grow, the statistics, the predicate patterns and the reifier index against
