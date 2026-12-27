@@ -1153,6 +1153,30 @@ fn elements_that_no_rule_changed_are_taken_over_from_the_checked_graph() {
 }
 
 #[test]
+fn a_search_that_goes_on_from_the_last_hit_finds_what_a_whole_search_finds() {
+    // Every label over six concepts, with every sequence of three questions.
+    for label in 0u32..64 {
+        let held: Vec<(u32, u32)> = (0..6)
+            .filter(|c| label & (1 << c) != 0)
+            .map(|c| (c, 0))
+            .collect();
+        for asked in 0..216u32 {
+            let mut at = 0;
+            for c in [asked % 6, asked / 6 % 6, asked / 36] {
+                let found = validation::find_from(&held, &mut at, c);
+                assert_eq!(found, label & (1 << c) != 0, "{held:?} {asked}");
+            }
+        }
+    }
+    let held: Vec<(u32, u32)> = (0..200).map(|c| (c * 3, 0)).collect();
+    let mut at = 0;
+    for c in (0..620).chain((0..620).rev()).chain((0..620).step_by(37)) {
+        let holds = c % 3 == 0 && c < 600;
+        assert_eq!(validation::find_from(&held, &mut at, c), holds, "{c}");
+    }
+}
+
+#[test]
 fn a_release_declines_when_no_blocking_condition_is_accepted() {
     let refuse = || Controls {
         fault: Fault::RefuseBlocks,

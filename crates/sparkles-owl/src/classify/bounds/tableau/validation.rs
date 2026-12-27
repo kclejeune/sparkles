@@ -80,6 +80,28 @@ fn ensure(holds: bool, reason: &'static str) -> Checked {
     }
 }
 
+/// Whether the sorted label holds `c`. The concepts asked for are mostly in the order of the
+/// label, so the search goes on from `at`, the place after the last hit, and starts over for
+/// one that is out of order.
+pub(super) fn find_from(label: &[(u32, u32)], at: &mut usize, c: u32) -> bool {
+    if *at > 0 && label[*at - 1].0 >= c {
+        *at = 0;
+    }
+    let rest = &label[*at..];
+    let mut end = 1;
+    while end < rest.len() && rest[end - 1].0 < c {
+        end *= 2;
+    }
+    let from = end / 2;
+    match rest[from..end.min(rest.len())].binary_search_by_key(&c, |e| e.0) {
+        Ok(i) => {
+            *at += from + i + 1;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 struct Check<'x, 'm> {
     kb: &'x Kb,
     nodes: &'x [Rc<Node>],
@@ -127,9 +149,14 @@ impl<'x, 'm> Check<'x, 'm> {
 
     /// The first member of `cs` that the label lacks.
     fn missing(&self, x: u32, cs: impl Iterator<Item = u32>) -> Result<Option<u32>, Stop> {
+        let node = self.node(x);
+        let mut at = 0;
         for c in cs {
             self.step()?;
-            if !self.has(x, c) {
+            if c == TOP {
+                continue;
+            }
+            if node.label_bits & (1 << (c % 64)) == 0 || !find_from(&node.label, &mut at, c) {
                 return Ok(Some(c));
             }
         }
