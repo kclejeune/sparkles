@@ -35,26 +35,11 @@
 # placeholder page when the UI is missing, so the Rust jobs do not build the UI.
 name: CI
 
-# A branch with a pull request runs once (for the pull request), not also for its pushes,
-# and changes that cannot affect these checks do not run them at all.
+# Use the complete diff in Changes, including both sides of moves.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/images/**"
-      - "docs/benchmarks/**"
-      - "jvm/**"
-      - ".github/workflows/python-wheels.yml"
-      - ".github/workflows/node-packages.yml"
-      - ".github/workflows/jvm-bindings.yml"
   pull_request:
-    paths-ignore:
-      - "docs/images/**"
-      - "docs/benchmarks/**"
-      - "jvm/**"
-      - ".github/workflows/python-wheels.yml"
-      - ".github/workflows/node-packages.yml"
-      - ".github/workflows/jvm-bindings.yml"
   workflow_dispatch:
     inputs:
       compatibility-features:
@@ -106,8 +91,7 @@ env:
   TIMING_BINARIES: binary_id(=sparkles::nesting)
 
 jobs:
-  # Whether the change can affect the Rust jobs. Changes only to the UI, the JavaScript
-  # packages, the README or the specs run the checks job alone. A manual run runs all.
+  # Checks always runs. An accepted base or a manual run requires all Rust jobs.
   changes:
     name: Changes
     timeout-minutes: 5
@@ -115,10 +99,12 @@ jobs:
     permissions:
       actions: read
       contents: read
-      pull-requests: read
     outputs:
-      # The filter's own answer, so that the result job can tell a missing one from false.
-      rust: ${{ github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true' || steps.filter.outputs.rust }}
+      core: ${{ steps.filter.outputs.core }}
+      owl: ${{ steps.filter.outputs.owl }}
+      rest: ${{ steps.filter.outputs.rest }}
+      doctests: ${{ steps.filter.outputs.doctests }}
+      clippy: ${{ steps.filter.outputs.clippy }}
       base: ${{ steps.base.outputs.base }}
     steps:
       - uses: actions/checkout@v5
@@ -129,20 +115,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}
         run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
-      - uses: dorny/paths-filter@v3
+      - name: Select affected Rust jobs
         id: filter
-        with:
-          # Empty except on a push. A pull request compares with its own base.
-          base: ${{ steps.base.outputs.base }}
-          # a file counts when it matches every pattern, that is, none of the exclusions
-          predicate-quantifier: every
-          filters: |
-            rust:
-              - "**"
-              - "!README.md"
-              - "!docs/specs/**"
-              - "!ui/**"
-              - "!js/**"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || steps.base.outputs.base }}
+          FULL: ${{ github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true' }}
+        run: |
+          if [[ "$FULL" == true ]]; then BASE=; fi
+          python3 scripts/ci-select.py "$BASE" >> "$GITHUB_OUTPUT"
 
   # The checks that need no Rust build. Every step runs even after an earlier one fails,
   # so one push reports every problem, and a cancelled run stops.
@@ -241,7 +221,7 @@ jobs:
   clippy:
     name: Clippy (${{ matrix.platform }})
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.clippy == 'true'
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -342,7 +322,7 @@ jobs:
     # drops most of the state, and the next run compiles those crates from nothing.
     env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rest == 'true'
     timeout-minutes: 60
     # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
     runs-on: &runner-large ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
@@ -496,7 +476,7 @@ jobs:
     name: Build tests (core)
     env: { PART: core, CARGO_PROFILE_DEV_LTO: "off" }
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.core == 'true'
     timeout-minutes: 60
     runs-on: *runner-large
     steps: *build-steps
@@ -505,7 +485,7 @@ jobs:
     name: Build tests (owl)
     env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 1GiB }
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.owl == 'true'
     timeout-minutes: 60
     runs-on: *runner-large
     steps: *build-steps
@@ -515,7 +495,7 @@ jobs:
   doctests:
     name: Doctests
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.doctests == 'true'
     timeout-minutes: 45
     runs-on: *runner
     # the build of the `rest` part, whose caches this job restores
@@ -707,7 +687,7 @@ jobs:
   features:
     name: Features (${{ matrix.set }})
     needs: changes
-    if: github.event_name == 'workflow_dispatch' && inputs.compatibility-features && needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.compatibility-features
     timeout-minutes: 45
     strategy:
       fail-fast: false

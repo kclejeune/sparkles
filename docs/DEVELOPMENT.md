@@ -1550,12 +1550,17 @@ vendors and Oxigraph's JSON-LD documents with `scripts/fetch-test-suites.sh`, so
 conformance tests run in CI as they do on a machine with the sibling checkouts. Raising
 the pinned commits in that script may need updates to the known-failure lists.
 
-A change only to the UI, the JavaScript packages, the README or the specs skips the Rust
-jobs. The Changes job decides this with `dorny/paths-filter`, and Checks and CI result still
-run. A manual run and a push that compares with an accepted base, described below, run every
-ordinary job whatever changed. Changes only to the
-benchmark records, the images, the Kotlin sources or the binding workflows do not start
-`ci.yml`. On `main` a running CI check finishes and a newer push replaces the one queued
+The Changes job compares both trees with rename detection disabled. For workspace
+sources, `scripts/ci-select.py` uses the reverse dependencies from
+`scripts/changed-crates.py` to select the affected test archives, Clippy and doctests.
+The timing, PKCS#11 and Jena client jobs follow the `rest` archive. Rust tests also read
+UI JSON fixtures and the JVM and Node sources named by the binding parity check.
+Changes confined to ordinary documentation, website, deployment or Nix files run
+Checks and CI result alone. Shared inputs, manifests, workflows, unknown paths and
+selection errors run all ordinary jobs. Manual runs and pushes that compare against an
+accepted base do the same.
+
+On `main` a running CI check finishes and a newer push replaces the one queued
 behind it, while the binding workflows keep both running and queued checks. The run of that
 push compares with the last push whose run passed the API inventory check, which
 `scripts/ci-main-base.py` finds, so the Rust jobs and the inventory check also cover the
@@ -1571,8 +1576,8 @@ before running encrypted library tests. This preparation applies only to those t
 processes. The native key-policy test runs before that preparation to exercise the
 unprepared host policy. The engine's shared state goes through snapshot swaps, locks and channels, and
 its relaxed atomics are counters and flags, so the risk of a fault that only arm64's
-weaker memory ordering or macOS would show is low. Pushes run the full Linux x86_64
-suite, while Windows storage tests run separately on a daily schedule and on manual
+weaker memory ordering or macOS would show is low. Pushes run the selected Linux x86_64
+jobs, while Windows storage tests run separately on a daily schedule and on manual
 dispatch.
 
 The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-bindings.yml`,

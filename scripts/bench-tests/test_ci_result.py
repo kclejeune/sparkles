@@ -10,28 +10,43 @@ ci_result = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci_result)
 
 
-def needs(rust, build="success", checks="success"):
-    outputs = {} if rust is None else {"rust": rust}
-    return {"changes": {"result": "success", "outputs": outputs},
-            "checks": {"result": checks, "outputs": {}},
-            "build-core": {"result": build, "outputs": {}}}
+def needs(selected):
+    outputs = {group: str(group in selected).lower() for group in ci_result.GROUPS}
+    states = {"changes": {"result": "success", "outputs": outputs}, "checks": {"result": "success"}}
+    for group, jobs in ci_result.GROUPS.items():
+        for job in jobs:
+            states[job] = {"result": "success" if group in selected else "skipped"}
+    return states
 
 
 class ResultTest(unittest.TestCase):
-    def test_accepts_a_full_run_and_an_intended_skip(self):
-        self.assertEqual(ci_result.problems(needs("true")), [])
-        self.assertEqual(ci_result.problems(needs("false", build="skipped")), [])
+    def test_all_combinations_require_exact_results(self):
+        from itertools import product
 
-    def test_rejects_every_other_result_of_a_required_job(self):
-        for result in ("skipped", "failure", "cancelled"):
-            self.assertEqual(ci_result.problems(needs("true", build=result)),
-                             [f"build-core: {result} instead of success"])
-            self.assertEqual(ci_result.problems(needs("false", build="skipped", checks=result)),
-                             [f"checks: {result} instead of success"])
+        for flags in product((True, False), repeat=len(ci_result.GROUPS)):
+            states = needs({g for g, enabled in zip(ci_result.GROUPS, flags) if enabled})
+            self.assertEqual(ci_result.problems(states), [])
+            for job, state in states.items():
+                expected = state["result"]
+                for actual in {"success", "skipped", "cancelled", "failure"} - {expected}:
+                    state["result"] = actual
+                    self.assertEqual(ci_result.problems(states), [f"{job}: {actual} instead of {expected}"])
+                state["result"] = expected
 
-    def test_rejects_a_missing_filter_answer_when_everything_was_skipped(self):
-        for rust in (None, ""):
-            self.assertIn("changes: the rust output", ci_result.problems(needs(rust, build="skipped"))[0])
+    def test_rejects_missing_or_invalid_outputs_and_jobs(self):
+        for group in ci_result.GROUPS:
+            for invalid in ("", "yes", None, False):
+                states = needs(set())
+                outputs = states["changes"]["outputs"]
+                if invalid is None:
+                    del outputs[group]
+                else:
+                    outputs[group] = invalid
+                self.assertIn(f"changes: the {group} output", ci_result.problems(states)[0])
+        states = needs(set())
+        del states["test-timing"]
+        self.assertIn("test-timing: missing", ci_result.problems(states)[0])
+        self.assertIn("new-job: no result rule", ci_result.problems(dict(needs(set()), **{"new-job": {}})))
 
 
 class WorkflowTest(unittest.TestCase):
@@ -40,6 +55,15 @@ class WorkflowTest(unittest.TestCase):
         jobs = set(re.findall(r"^  ([a-z][a-z0-9-]*):$", text[text.index("\njobs:\n"):], re.M))
         block = text[text.index("\n  result:\n"):]
         listed = set(re.search(r"needs: \[([^\]]*)\]", block).group(1).split(", "))
+        self.assertEqual(listed, set(ci_result.ALWAYS).union(*ci_result.GROUPS.values()))
+        for group, members in ci_result.GROUPS.items():
+            self.assertIn(f"{group}: ${{{{ steps.filter.outputs.{group} }}}}", text)
+            for job in members:
+                job_text = text.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+                if job == members[0]:
+                    self.assertIn(f"if: needs.changes.outputs.{group} == 'true'", job_text)
+                else:
+                    self.assertIn(f"needs: {members[0]}", job_text)
         # Two run only by hand, and the pruner tests nothing.
         self.assertEqual(jobs - listed, {"result", "features", "other-platforms", "prune-caches"})
 

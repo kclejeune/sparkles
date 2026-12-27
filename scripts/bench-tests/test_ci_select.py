@@ -1,0 +1,97 @@
+"""Check hosted CI selection against a dependency graph and real Git diffs."""
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ci = load("ci-select")
+cc = load("changed-crates")
+PACKAGES = {
+    "sparkles-core": ("crates/sparkles-core", set()),
+    "sparkles-owl": ("crates/sparkles-owl", {"sparkles-core"}),
+    "sparkles": ("crates/sparkles", {"sparkles-owl"}),
+    "sparkles-server": ("crates/sparkles-server", {"sparkles"}),
+}
+
+
+class Selection(unittest.TestCase):
+    def select(self, *files):
+        with patch.object(cc, "workspace", return_value=PACKAGES), patch.object(cc, "LIBS", {"sparkles"}):
+            return ci.select(files, cc)
+
+    def test_uses_reverse_dependencies_for_builds_and_doctests(self):
+        self.assertEqual(self.select("crates/sparkles-core/src/lib.rs"), ci.ALL)
+        self.assertEqual(self.select("crates/sparkles-owl/src/lib.rs"), {"owl", "rest", "clippy", "doctests"})
+        self.assertEqual(self.select("crates/sparkles/src/lib.rs"), {"rest", "clippy", "doctests"})
+        self.assertEqual(self.select("crates/sparkles-server/src/main.rs"), {"rest", "clippy"})
+        self.assertEqual(self.select("crates/sparkles-ffi/src/lib.rs"), {"clippy"})
+
+    def test_shared_or_unknown_inputs_override_every_narrow_decision(self):
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "mise.toml", "Dockerfile",
+                     "scripts/ci-select.py", "scripts/new", "testsuite/new", "vendor/patch",
+                     ".config/nextest.toml", ".github/workflows/node-packages.yml", ".github/actions/tool",
+                     "docs/openapi.json", "docs/API.md", "crates/sparkles/Cargo.toml",
+                     "crates/sparkles-ffi/Cargo.lock", "crates/sparkles-server/build.rs",
+                     "crates/unknown/src/lib.rs", "unknown/path"):
+            self.assertEqual(self.select("crates/sparkles-server/src/main.rs", path), ci.ALL, path)
+
+    def test_only_known_non_rust_inputs_skip_the_rust_jobs(self):
+        self.assertEqual(self.select("docs/USAGE.md", "docs/specs/test.md", "docs/images/a.png",
+                                     "website/src/a.ts", "deploy/example", "nix/node.nix",
+                                     "ui/src/abc.test.ts", "ui/src/index.svelte", "js/client/test/a.mjs",
+                                     "jvm/sample-java/src/test/a.java"), set())
+        for path in ("ui/src/lib/provider-presets.json", "ui/src/lib/pattern-fixtures.json",
+                     "js/engine/src/lib.ts", "jvm/sparkles-jena/src/main/kotlin/Api.kt"):
+            self.assertEqual(self.select(path), {"rest"}, path)
+            self.assertEqual(self.select(path, "crates/sparkles-node/src/lib.rs"), {"rest", "clippy"})
+
+    def test_no_base_and_failures_run_everything(self):
+        for value in ("", "main", "a" * 39):
+            self.assertEqual(ci.selection(value), ci.ALL)
+        with patch.object(ci.subprocess, "run", side_effect=OSError):
+            self.assertEqual(ci.selection("a" * 40), ci.ALL)
+        with patch.object(ci.subprocess, "run"), patch.object(ci.subprocess, "check_output", return_value=b"x\0"), \
+                patch.object(ci, "select", side_effect=RuntimeError("metadata unavailable")):
+            self.assertEqual(ci.selection("a" * 40), ci.ALL)
+
+    def test_real_diff_keeps_both_paths_and_handles_unusual_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], text=True, cwd=root).strip()
+
+            def outputs(base):
+                result = subprocess.check_output([sys.executable, SCRIPTS / "ci-select.py", base],
+                                                 text=True, cwd=root)
+                return dict(line.split("=") for line in result.splitlines())
+
+            git("init", "-q")
+            (root / "docs").mkdir()
+            (root / "Cargo.lock").write_text("initial")
+            git("add", ".")
+            git("commit", "-qm", "initial")
+            base = git("rev-parse", "HEAD")
+            (root / "Cargo.lock").rename(root / "docs/moved.md")
+            git("add", "-A")
+            git("commit", "-qm", "move")
+            self.assertEqual(outputs(base), dict.fromkeys(ci.ALL, "true"))
+            base = git("rev-parse", "HEAD")
+            (root / "docs/line\nbreak.md").touch()
+            git("add", ".")
+            git("commit", "-qm", "docs")
+            self.assertEqual(outputs(base), dict.fromkeys(ci.ALL, "false"))
