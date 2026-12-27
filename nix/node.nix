@@ -93,7 +93,7 @@ let
       inherit version;
       pnpm = pnpm_10;
       fetcherVersion = 4;
-      hash = "sha256-l79ozA9fvWxfZ9xdEam4Bjmj2gPbtB684ZZbdrvUhHQ=";
+      hash = "sha256-yNsd6zJJ092HKi6MlQuLhOdrNzKOqu0nGYq07+f1Q8I=";
     };
     buildPhase = ''
       cd js

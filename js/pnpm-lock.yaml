@@ -9,6 +9,8 @@ overrides:
   htmlparser2: ^12.0.0
   semver@>=7.0.0 <7.8.6: ^7.8.6
 
+packageExtensionsChecksum: sha256-evNz33WaXd5VkztCaPhqC4caNuBMj/lVo5km6qhVInY=
+
 importers:
 
   .:
@@ -22,6 +24,15 @@ importers:
       '@napi-rs/cli':
         specifier: 3.10.7
         version: 3.10.7(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(@types/node@24.19.1)
+      '@rdfjs/data-model':
+        specifier: 2.1.2
+        version: 2.1.2
+      '@rdfjs/dataset':
+        specifier: 2.0.3
+        version: 2.0.3
+      '@rdfjs/namespace':
+        specifier: 2.0.1
+        version: 2.0.1
       '@rdfjs/types':
         specifier: 2.0.1
         version: 2.0.1
@@ -1717,6 +1728,17 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     cpu: [x64]
     os: [win32]
+
+  '@rdfjs/data-model@2.1.2':
+    resolution: {integrity: sha512-yoSVlyCltqbaCTse3uSdf5Vo3q4UskcTm+3klaUQTwOq7Z5aCZLtLPZatXTPzr+S0WEcjTZvD++A+r3QmgamsA==}
+    hasBin: true
+
+  '@rdfjs/dataset@2.0.3':
+    resolution: {integrity: sha512-Ur6M0nDFXMJWNYe1IBDBaQV/nIwRbe3+I58syOHnzZNbe7ZHumUOS/0XQ1+9WYF31tmQU7w741MRn6W3J+OTeg==}
+    hasBin: true
+
+  '@rdfjs/namespace@2.0.1':
+    resolution: {integrity: sha512-U85NWVGnL3gWvOZ4eXwUcv3/bom7PAcutSBQqmVWvOaslPy+kDzAJCH1WYBLpdQd4yMmJ+bpJcDl9rcHtXeixg==}
 
   '@rdfjs/types@1.1.2':
     resolution: {integrity: sha512-wqpOJK1QCbmsGNtyzYnojPU8gRDPid2JO0Q0kMtb4j65xhCK880cnKAfEOwC+dX85VJcCByQx5zOwyyfCjDJsg==}
@@ -5816,6 +5838,17 @@ snapshots:
 
   '@oxfmt/binding-win32-x64-msvc@0.71.0':
     optional: true
+
+  '@rdfjs/data-model@2.1.2': {}
+
+  '@rdfjs/dataset@2.0.3':
+    dependencies:
+      '@rdfjs/data-model': 2.1.2
+      '@rdfjs/namespace': 2.0.1
+
+  '@rdfjs/namespace@2.0.1':
+    dependencies:
+      '@rdfjs/data-model': 2.1.2
 
   '@rdfjs/types@1.1.2':
     dependencies:

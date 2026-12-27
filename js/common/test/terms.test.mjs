@@ -53,6 +53,8 @@ test('literal conversion is lossless and validates factory inputs', () => {
   assert.throws(() => factory.fromJs(9007199254740992), InvalidInputError);
   assert.throws(() => factory.namedNode('relative'), InvalidInputError);
   assert.throws(() => factory.literal('x', 'bad tag'), InvalidInputError);
+  assert.equal(factory.literal().value, '');
+  for (const value of [undefined, null, 1]) assert.throws(() => factory.literal(value), TypeError);
 });
 
 test('Unicode blank labels follow Turtle grammar and receipt counts fit u64', () => {

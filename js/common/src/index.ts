@@ -296,10 +296,11 @@ export class Quad extends BaseTerm implements RDF.Quad {
   ) {
     super('');
   }
+  /** Also true for an equal quad without a `termType`, as factories before RDF-star made. */
   override equals(other: RDF.Term | null | undefined) {
     return (
       !!other &&
-      other.termType === 'Quad' &&
+      (other.termType === 'Quad' || (!other.termType && 'subject' in other)) &&
       this.subject.equals(other.subject) &&
       this.predicate.equals(other.predicate) &&
       this.object.equals(other.object) &&
@@ -342,9 +343,10 @@ export const factory: RDF.DataFactory & { fromJs(value: unknown): Literal } = {
   },
   defaultGraph: () => defaultGraph,
   literal: (
-    value: string,
-    languageOrDatatype?: string | RDF.NamedNode | RDF.DirectionalLanguage,
+    ...args: [value?: string, languageOrDatatype?: string | RDF.NamedNode | RDF.DirectionalLanguage]
   ) => {
+    // `literal()` is the empty string, but an undefined value is an error of the caller
+    const [value, languageOrDatatype] = args.length ? args : [''];
     if (typeof value !== 'string') throw new TypeError('Literal value must be a string');
     if (languageOrDatatype === '') return new Literal(value);
     if (
@@ -371,14 +373,17 @@ export const factory: RDF.DataFactory & { fromJs(value: unknown): Literal } = {
     );
   },
   quad: (s, p, o, g = defaultGraph) => new Quad(s, p, o, g),
-  fromTerm: (term: RDF.Term): any => decodeTerm(term),
-  fromQuad: (q: RDF.Quad) =>
-    new Quad(
-      decodeTerm(q.subject) as RDF.Quad_Subject,
-      decodeTerm(q.predicate) as RDF.Quad_Predicate,
-      decodeTerm(q.object) as RDF.Quad_Object,
-      decodeTerm(q.graph) as RDF.Quad_Graph,
-    ),
+  // RDF/JS factories copy a missing term or quad as null
+  fromTerm: (term: RDF.Term | null | undefined): any => (term ? decodeTerm(term) : null),
+  fromQuad: (q: RDF.Quad | null | undefined): any =>
+    q
+      ? new Quad(
+          decodeTerm(q.subject) as RDF.Quad_Subject,
+          decodeTerm(q.predicate) as RDF.Quad_Predicate,
+          decodeTerm(q.object) as RDF.Quad_Object,
+          decodeTerm(q.graph) as RDF.Quad_Graph,
+        )
+      : null,
   fromJs(value: unknown) {
     if (typeof value === 'string') return new Literal(value);
     if (typeof value === 'boolean')

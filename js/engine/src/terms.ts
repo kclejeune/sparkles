@@ -321,6 +321,65 @@ function termBytes(t: RDF.Term): number {
 
 export type QuadInput = Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>;
 
+/**
+ * The quads of an RDF/JS stream. A Node.js Readable and most stream libraries are async
+ * iterables already. The RDF/JS interface promises only `read()` and the `readable`, `end`
+ * and `error` events, so any other stream is read through those. It is listened to from
+ * this call on, since it may end before the first quad is asked for.
+ */
+export function streamQuads(stream: RDF.Stream): QuadInput {
+  const input = stream as RDF.Stream & Partial<AsyncIterable<RDF.Quad> & Iterable<RDF.Quad>>;
+  if (
+    !input ||
+    input[Symbol.asyncIterator] ||
+    input[Symbol.iterator] ||
+    typeof input.read !== 'function' ||
+    typeof input.on !== 'function'
+  )
+    return input as unknown as QuadInput;
+  let ended = false;
+  let failure: { error: unknown } | undefined;
+  let signalled = false;
+  let wake: (() => void) | undefined;
+  const signal = () => {
+    signalled = true;
+    wake?.();
+  };
+  const end = () => {
+    ended = true;
+    signal();
+  };
+  const fail = (error: unknown) => {
+    failure = { error };
+    signal();
+  };
+  input.on('readable', signal);
+  input.on('end', end);
+  input.on('error', fail);
+  return (async function* () {
+    try {
+      while (true) {
+        if (failure) throw failure.error;
+        signalled = false;
+        const quad = input.read();
+        if (quad) {
+          yield quad;
+          continue;
+        }
+        // an event during `read()` itself is not waited for again
+        if (signalled) continue;
+        if (ended) return;
+        await new Promise<void>((resolve) => (wake = resolve));
+        wake = undefined;
+      }
+    } finally {
+      input.removeListener('readable', signal);
+      input.removeListener('end', end);
+      input.removeListener('error', fail);
+    }
+  })();
+}
+
 export async function* quadBatches(
   input: QuadInput,
   limits: { batchSize: number; batchBytes: number },

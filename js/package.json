@@ -14,6 +14,9 @@
   "devDependencies": {
     "@anomaly/tear": "0.4.0",
     "@napi-rs/cli": "3.10.7",
+    "@rdfjs/data-model": "2.1.2",
+    "@rdfjs/dataset": "2.0.3",
+    "@rdfjs/namespace": "2.0.1",
     "@rdfjs/types": "2.0.1",
     "@types/node": "^24.0.0",
     "@types/n3": "^1.26.0",
@@ -27,6 +30,14 @@
     "ignoredOptionalDependencies": [
       "@anomaly/tear-cli-*"
     ],
+    "packageExtensions": {
+      "@rdfjs/dataset": {
+        "dependencies": {
+          "@rdfjs/data-model": "2.1.2",
+          "@rdfjs/namespace": "2.0.1"
+        }
+      }
+    },
     "overrides": {
       "es-toolkit@>=1.26.0 <1.53.1": "^1.53.1",
       "htmlparser2": "^12.0.0",

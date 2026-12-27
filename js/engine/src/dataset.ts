@@ -58,7 +58,7 @@ import {
   type NativeResult,
   type NativeTransaction,
 } from './native.js';
-import { TermCache, quadBatches, type QuadInput } from './terms.js';
+import { TermCache, quadBatches, streamQuads, type QuadInput } from './terms.js';
 import { inputBytes, inputIterator, type RdfInput } from './rdf.js';
 import {
   transactionContext,
@@ -656,22 +656,26 @@ export class Dataset extends Queryable implements QueryAdministration {
     const ds = this;
     const completed = (f: () => Promise<unknown>) => {
       const events = new EventEmitter();
-      queueMicrotask(() => {
-        void f().then(
+      // The write starts after the caller has the emitter to listen on, and an input that
+      // is refused before any request is an `error` event too, not an uncaught exception.
+      void Promise.resolve()
+        .then(f)
+        .then(
           () => events.emit('end'),
           (error) => events.emit('error', error),
         );
-      });
       return events;
     };
     return {
       ...this.source(),
-      import: (stream: RDF.Stream) =>
-        completed(() => ds.addAll(stream as unknown as AsyncIterable<RDF.Quad>)),
-      remove: (stream: RDF.Stream) =>
-        completed(() =>
-          ds.transaction((tx) => tx.deleteAll(stream as unknown as AsyncIterable<RDF.Quad>)),
-        ),
+      import: (stream: RDF.Stream) => {
+        const quads = streamQuads(stream);
+        return completed(() => ds.addAll(quads));
+      },
+      remove: (stream: RDF.Stream) => {
+        const quads = streamQuads(stream);
+        return completed(() => ds.transaction((tx) => tx.deleteAll(quads)));
+      },
       removeMatches: (s, p, o, g) =>
         completed(() => ds.transaction((tx) => tx.removeMatching(s, p, o, g))),
       deleteGraph: (graph) =>
