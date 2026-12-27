@@ -59,7 +59,7 @@ impl Row for Key {
     }
     fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
         permute(rows, from, to);
-        par_radix_sort(rows);
+        rows.par_sort_unstable();
     }
     fn write(
         path: &Path,
@@ -112,37 +112,14 @@ impl Row for Compact {
 
     fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
         permute(rows, from, to);
-        par_radix_sort(rows);
-    }
-
-    fn write(
-        path: &Path,
-        rows: &[Self],
-        group: usize,
-        shift: Option<u8>,
-        order: Perm,
-    ) -> Result<u64> {
-        runs::write_run_from(
-            path,
-            rows.len(),
-            group,
-            &Default::default(),
-            |range, out| {
-                out.extend(
-                    rows[range]
-                        .iter()
-                        .copied()
-                        .map(|row| row.expand(shift, order)),
-                );
-            },
-        )
+        radix(rows, 0);
     }
 }
 
 // A default graph leaves two words for the three terms. Keep the object
 // verbatim, including wide inline literals. Blank nodes precede vocabulary
 // ranks, so their 31-bit payloads can share a word with a single tag bit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Triple(u64, u64);
 
 impl Triple {
@@ -224,174 +201,24 @@ impl Row for Triple {
                 }
             });
         }
-        par_radix_sort(rows);
-    }
-
-    fn write(
-        path: &Path,
-        rows: &[Self],
-        group: usize,
-        shift: Option<u8>,
-        order: Perm,
-    ) -> Result<u64> {
-        runs::write_run_from(
-            path,
-            rows.len(),
-            group,
-            &Default::default(),
-            |range, out| {
-                out.extend(
-                    rows[range]
-                        .iter()
-                        .copied()
-                        .map(|row| row.expand(shift, order)),
-                );
-            },
-        )
+        rows.par_sort_unstable();
     }
 }
 
-/// Fixed-width big-endian unsigned key view for in-place parallel radix sort.
-pub(super) trait RadixKey: Copy + Ord + Send + Sync {
-    const WORDS: usize;
-    fn word(&self, idx: usize) -> u64;
-
-    #[inline]
-    fn byte(&self, byte: usize) -> u8 {
-        (self.word(byte / 8) >> (56 - (byte % 8) * 8)) as u8
-    }
-}
-
-impl RadixKey for Compact {
-    const WORDS: usize = 2;
-    #[inline]
-    fn word(&self, idx: usize) -> u64 {
-        let base = idx * 2;
-        (u64::from(self[base]) << 32) | u64::from(self[base + 1])
-    }
-}
-
-impl RadixKey for Triple {
-    const WORDS: usize = 2;
-    #[inline]
-    fn word(&self, idx: usize) -> u64 {
-        if idx == 0 { self.0 } else { self.1 }
-    }
-}
-
-impl<const N: usize> RadixKey for [u64; N] {
-    const WORDS: usize = N;
-    #[inline]
-    fn word(&self, idx: usize) -> u64 {
-        self[idx]
-    }
-}
-
-/// Parallel in-place 8-bit American Flag MSD radix sort with zero auxiliary row buffers.
-///
-/// Word-level `or`/`and` scans jump directly past leading constant bytes (e.g. fixed tags
-/// or zero high bytes on 64-bit IDs), histograms run in parallel on large slices, and
-/// cycle-following in-place scatter halves memory writes before recursing in parallel
-/// across the 256 buckets. Callers must execute this inside a builder-owned Rayon pool.
-pub(super) fn par_radix_sort<T: RadixKey>(rows: &mut [T]) {
-    msd_radix::<T, true>(rows, 0);
-}
-
-/// Strictly sequential in-place 8-bit American Flag MSD radix sort. Never touches any
-/// Rayon pool, avoiding global-pool deadlocks for medium-sized groups run outside a
-/// builder-owned pool.
-pub(super) fn seq_radix_sort<T: RadixKey>(rows: &mut [T]) {
-    msd_radix::<T, false>(rows, 0);
-}
-
-fn find_first_diff_byte<T: RadixKey, const PARALLEL: bool>(
-    rows: &[T],
-    start_byte: usize,
-) -> Option<usize> {
-    let mut w = start_byte / 8;
-    let bit_off = (start_byte % 8) * 8;
-    while w < T::WORDS {
-        let (or_bits, and_bits) =
-            if PARALLEL && rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
-                rows.par_chunks(32_768)
-                    .map(|chunk| {
-                        let mut or_v = 0u64;
-                        let mut and_v = u64::MAX;
-                        for k in chunk {
-                            let v = k.word(w);
-                            or_v |= v;
-                            and_v &= v;
-                        }
-                        (or_v, and_v)
-                    })
-                    .reduce(|| (0u64, u64::MAX), |(o1, a1), (o2, a2)| (o1 | o2, a1 & a2))
-            } else {
-                let mut or_v = 0u64;
-                let mut and_v = u64::MAX;
-                for k in rows {
-                    let v = k.word(w);
-                    or_v |= v;
-                    and_v &= v;
-                }
-                (or_v, and_v)
-            };
-        let mut diff = or_bits ^ and_bits;
-        if w == start_byte / 8 && bit_off > 0 {
-            diff &= u64::MAX >> bit_off;
-        }
-        if diff != 0 {
-            return Some(w * 8 + (diff.leading_zeros() as usize) / 8);
-        }
-        w += 1;
-    }
-    None
-}
-
-// In-place 8-bit American Flag MSD radix sort with cycle-following scatter.
-fn msd_radix<T: RadixKey, const PARALLEL: bool>(rows: &mut [T], mut byte: usize) {
-    const LEAF: usize = 512;
-    let total_bytes = T::WORDS * 8;
-    if rows.len() <= LEAF {
+// In-place MSD partitioning. The first nonconstant byte separates
+// independent buckets. No second scatter array competes with the rows.
+fn radix(rows: &mut [Compact], mut byte: usize) {
+    if rows.len() < 4096 {
         rows.sort_unstable();
         return;
     }
-    if byte >= total_bytes {
-        return;
-    }
-    // Skip leading constant bytes at word boundaries or on large slices in one scan.
-    if byte.is_multiple_of(8) || rows.len() >= 65_536 {
-        let Some(next_byte) = find_first_diff_byte::<T, PARALLEL>(rows, byte) else {
-            return;
-        };
-        byte = next_byte;
-    }
-    while byte < total_bytes {
-        let counts = if PARALLEL && rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
-            rows.par_chunks(32_768)
-                .map(|chunk| {
-                    let mut c = [0usize; 256];
-                    for k in chunk {
-                        c[k.byte(byte) as usize] += 1;
-                    }
-                    c
-                })
-                .reduce(
-                    || [0usize; 256],
-                    |mut a, b| {
-                        for i in 0..256 {
-                            a[i] += b[i];
-                        }
-                        a
-                    },
-                )
-        } else {
-            let mut c = [0usize; 256];
-            for k in rows.iter() {
-                c[k.byte(byte) as usize] += 1;
-            }
-            c
-        };
-        if counts[rows[0].byte(byte) as usize] == rows.len() {
+    while byte < 16 {
+        let digit = |k: &Compact| (k[byte / 4] >> (24 - (byte % 4) * 8)) as u8 as usize;
+        let mut counts = [0usize; 256];
+        for k in rows.iter() {
+            counts[digit(k)] += 1;
+        }
+        if counts[digit(&rows[0])] == rows.len() {
             byte += 1;
             continue;
         }
@@ -402,47 +229,27 @@ fn msd_radix<T: RadixKey, const PARALLEL: bool>(rows: &mut [T], mut byte: usize)
             start
         });
         let mut end = 0;
-        for (i, &n) in counts.iter().enumerate() {
+        for (i, n) in counts.iter().enumerate() {
             end += n;
             while next[i] < end {
-                let mut cur = rows[next[i]];
-                loop {
-                    let j = cur.byte(byte) as usize;
-                    if j == i {
-                        rows[next[i]] = cur;
-                        next[i] += 1;
-                        break;
-                    }
-                    let dst = next[j];
-                    next[j] = dst + 1;
-                    std::mem::swap(&mut cur, &mut rows[dst]);
+                let j = digit(&rows[next[i]]);
+                if i != j {
+                    rows.swap(next[i], next[j]);
                 }
+                next[j] += 1;
             }
         }
-        if byte + 1 < total_bytes {
-            let parallel = PARALLEL && rows.len() >= 16_384 && rayon::current_num_threads() > 1;
+        if byte < 15 {
             let mut rest = rows;
-            if parallel {
-                let mut parts = Vec::new();
-                for n in counts.into_iter().filter(|&n| n > 0) {
-                    let (part, tail) = rest.split_at_mut(n);
-                    rest = tail;
-                    if n > 1 {
-                        parts.push(part);
-                    }
-                }
-                parts
-                    .into_par_iter()
-                    .for_each(|part| msd_radix::<T, true>(part, byte + 1));
-            } else {
-                for n in counts.into_iter().filter(|&n| n > 0) {
-                    let (part, tail) = rest.split_at_mut(n);
-                    rest = tail;
-                    if n > 1 {
-                        msd_radix::<T, false>(part, byte + 1);
-                    }
+            let mut parts = Vec::new();
+            for n in counts.into_iter().filter(|&n| n > 0) {
+                let (part, tail) = rest.split_at_mut(n);
+                rest = tail;
+                if n > 1 {
+                    parts.push(part);
                 }
             }
+            parts.into_par_iter().for_each(|part| radix(part, byte + 1));
         }
         return;
     }
@@ -562,66 +369,5 @@ mod tests {
             );
             prev = p;
         }
-    }
-
-    #[test]
-    fn par_radix_sort_matches_std_sort_for_all_key_types_at_scale() {
-        // Exercise the parallel histogram (> 65_536 rows), constant-byte skipping,
-        // heavy skew, duplicates, and all-equal slices across all RadixKey types.
-        const N: usize = 70_000;
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next_u64 = || {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            x
-        };
-
-        // 1. Triple with heavy predicate skew and mixed inline/vocab objects
-        let mut triples: Vec<Triple> = (0..N)
-            .map(|i| {
-                let r = next_u64();
-                let s = Id::new(Tag::Vocab, (r % 4096) + 1).0;
-                let p = Id::new(Tag::Vocab, if i % 2 == 0 { 7 } else { (r >> 16) % 19 }).0;
-                let o = if i % 3 == 0 {
-                    Id::new(Tag::Int, r & ((1 << 58) - 1)).0
-                } else {
-                    Id::new(Tag::Vocab, (r >> 24) % 8192).0
-                };
-                Triple::pack([s, p, o, Id::DEFAULT_GRAPH.0]).unwrap()
-            })
-            .collect();
-        let mut expected_triples = triples.clone();
-        expected_triples.sort_unstable();
-        par_radix_sort(&mut triples);
-        assert_eq!(triples, expected_triples);
-
-        // 2. [u64; 2] (Regroup<2> secondary key layout with constant high tag bytes)
-        let mut pairs: Vec<[u64; 2]> = (0..N)
-            .map(|i| {
-                let r = next_u64();
-                let a = Id::new(Tag::Vocab, if i % 4 == 0 { 99 } else { r & 0x3_FFFF }).0;
-                let b = Id::new(Tag::Vocab, (r >> 20) & 0x7_FFFF).0;
-                [a, b]
-            })
-            .collect();
-        let mut expected_pairs = pairs.clone();
-        expected_pairs.sort_unstable();
-        par_radix_sort(&mut pairs);
-        assert_eq!(pairs, expected_pairs);
-
-        // 3. Key ([u64; 4]) with constant graph column and full-width objects
-        let mut keys: Vec<Key> = (0..N)
-            .map(|_| [next_u64() & 0xFFFF, next_u64() & 0xFF, next_u64(), 0])
-            .collect();
-        let mut expected_keys = keys.clone();
-        expected_keys.sort_unstable();
-        par_radix_sort(&mut keys);
-        assert_eq!(keys, expected_keys);
-
-        // 4. All-equal slice exits cleanly without panicking
-        let mut same = vec![[1u64, 2, 3, 4]; N];
-        par_radix_sort(&mut same);
-        assert!(same.iter().all(|&v| v == [1, 2, 3, 4]));
     }
 }

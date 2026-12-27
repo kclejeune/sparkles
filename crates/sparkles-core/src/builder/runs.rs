@@ -923,7 +923,7 @@ impl<'a, const N: usize> Regroup<'a, N> {
             .ok_or_else(|| Error::invalid("spill count overflow"))?;
         let p = TempPath::try_from_path(p)?;
         let bytes = self.pool.install(|| {
-            super::sort::par_radix_sort(&mut self.buf);
+            self.buf.par_sort_unstable();
             write_run_from(
                 &p,
                 self.buf.len(),
@@ -947,10 +947,7 @@ impl<'a, const N: usize> Regroup<'a, N> {
     pub(super) fn finish(&mut self, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
         if self.spills.is_empty() {
             if self.buf.len() >= PAR_SORT_MIN {
-                self.pool
-                    .install(|| super::sort::par_radix_sort(&mut self.buf));
-            } else if self.buf.len() > 256 {
-                super::sort::seq_radix_sort(&mut self.buf);
+                self.pool.install(|| self.buf.par_sort_unstable());
             } else {
                 self.buf.sort_unstable();
             }

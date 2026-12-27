@@ -1252,73 +1252,6 @@ impl Builder {
     ) -> std::result::Result<(), (usize, AddSourceError)> {
         let mut start = 0;
         while start < sources.len() {
-            if let Some((run_len, concurrency)) =
-                lines::parallel_compressed_run(&sources[start..], self.memory)
-            {
-                let batch = &sources[start..start + run_len];
-                for s in batch {
-                    self.report(&format!("parsing {}", s.name));
-                }
-                // Schedule largest compressed files first across `concurrency`
-                // bounded workers so straggler files overlap with smaller ones,
-                // while collecting results in original input order.
-                let mut order: Vec<(usize, u64)> = batch
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let len = match &s.data {
-                            crate::io::SourceData::File(p) => {
-                                p.metadata().map(|m| m.len()).unwrap_or(0)
-                            }
-                            _ => 0,
-                        };
-                        (i, len)
-                    })
-                    .collect();
-                order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let next = AtomicUsize::new(0);
-                let earliest_err = AtomicUsize::new(usize::MAX);
-                type DocResult = std::result::Result<BTreeMap<String, String>, AddSourceError>;
-                let results: Mutex<Vec<Option<DocResult>>> =
-                    Mutex::new((0..run_len).map(|_| None).collect());
-                self.workers
-                    .get()
-                    .map_err(|e| (start, AddSourceError::Sink(e)))?
-                    .install(|| {
-                        rayon::scope(|scope| {
-                            for _ in 0..concurrency {
-                                let order = &order;
-                                let next = &next;
-                                let earliest_err = &earliest_err;
-                                let results = &results;
-                                scope.spawn(move |_| {
-                                    loop {
-                                        let k = next.fetch_add(1, Ordering::Relaxed);
-                                        let Some(&(orig_idx, _)) = order.get(k) else {
-                                            break;
-                                        };
-                                        if orig_idx >= earliest_err.load(Ordering::Relaxed) {
-                                            continue;
-                                        }
-                                        let res =
-                                            self.parse_document(&batch[orig_idx], concurrency);
-                                        if res.is_err() {
-                                            earliest_err.fetch_min(orig_idx, Ordering::Relaxed);
-                                        }
-                                        results.lock()[orig_idx] = Some(res);
-                                    }
-                                });
-                            }
-                        });
-                    });
-                let results = results.into_inner();
-                for (i, result) in results.into_iter().enumerate() {
-                    let result = result.expect("every source up to earliest error was parsed");
-                    self.add_prefixes(result.map_err(|e| (start + i, e))?);
-                }
-                start += run_len;
-                continue;
-            }
             let window = lines::document_window(&sources[start..], self.memory);
             if window < 2 {
                 self.add_source_classified(&sources[start])
@@ -1330,13 +1263,18 @@ impl Builder {
             for s in batch {
                 self.report(&format!("parsing {}", s.name));
             }
-            // Collect in input order. A parallel Result reduction would
-            // return whichever worker failed first, and prefix collisions
-            // must always be resolved by the last successful document.
-            let results: Vec<_> = batch
-                .par_iter()
-                .map(|s| self.parse_document(s, window))
-                .collect();
+            // Collect in input order inside the builder's own worker pool so
+            // multi-file windows never deadlock a saturated global Rayon pool.
+            let results: Vec<_> = self
+                .workers
+                .get()
+                .map_err(|e| (start, AddSourceError::Sink(e)))?
+                .install(|| {
+                    batch
+                        .par_iter()
+                        .map(|s| self.parse_document(s, window))
+                        .collect()
+                });
             for (i, result) in results.into_iter().enumerate() {
                 self.add_prefixes(result.map_err(|e| (start + i, e))?);
             }
@@ -3807,9 +3745,10 @@ mod tests {
                         .with_threads(2)
                         .with_memory_budget(2048 << 20);
                     let builder = Builder::new(&out_dir, opts)?;
-                    assert!(
-                        lines::parallel_compressed_run(&sources, builder.memory).is_some(),
-                        "expected parallel_compressed_run to activate"
+                    assert_eq!(
+                        lines::document_window(&sources, builder.memory),
+                        2,
+                        "expected multi-file document_window to activate"
                     );
                     builder
                         .add_sources_classified(&sources)

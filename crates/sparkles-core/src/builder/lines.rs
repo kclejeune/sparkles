@@ -66,46 +66,6 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
     count.max(1)
 }
 
-/// Detect a contiguous run of at least two compressed regular line-based files
-/// (e.g. multi-file `.nt.zst` / `.nt.gz` loads like 38-file DBpedia).
-///
-/// Each compressed file is decompressed on a single stream reader, so running
-/// multiple files concurrently multiplies decompression throughput without
-/// exceeding the shared `plan.share(128)` decoded-line allowance.
-/// Returns `(run_len, max_concurrent_files)`.
-pub(super) fn parallel_compressed_run(
-    sources: &[Source],
-    plan: BuildPlan,
-) -> Option<(usize, usize)> {
-    let max_slots = plan.workers.min(plan.share(128) / line_slot(plan));
-    if max_slots < 2 || sources.len() < 2 {
-        return None;
-    }
-    let mut count = 0;
-    for src in sources {
-        if src.parse_mode != crate::io::ParseMode::Auto || !line_based(src) {
-            break;
-        }
-        let SourceData::File(path) = &src.data else {
-            break;
-        };
-        let Ok(meta) = path.metadata() else { break };
-        if !meta.is_file() {
-            break;
-        }
-        let Ok(codec) = src.codec() else { break };
-        if codec == Codec::None {
-            break;
-        }
-        count += 1;
-    }
-    if count >= 2 {
-        Some((count, max_slots.min(count)))
-    } else {
-        None
-    }
-}
-
 pub(super) trait LineSink: QuadSink {
     fn record(&mut self, record: Record<'_>) -> Result<()>;
 }
@@ -2216,27 +2176,11 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn parallel_compressed_run_handles_large_compressed_files_and_matches_serial() {
+    fn multi_file_compressed_window_matches_serial_under_bulk_load() {
         let dir = tempfile::tempdir().unwrap();
-        let mut opts = BuildOptions::default().with_threads(11);
-        let plan = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
-        let large_sources: Vec<_> = (0..4)
-            .map(|i| {
-                let path = dir.path().join(format!("big-{i}.nt.gz"));
-                let mut file = File::create(&path).unwrap();
-                file.write_all(&[0x1f, 0x8b]).unwrap();
-                file.set_len((plan.workers * 2 * MIB) as u64).unwrap();
-                Source::from_path(&path, None).unwrap()
-            })
-            .collect();
-        // `document_window` stops at a >=24 MiB file, whereas `parallel_compressed_run`
-        // detects the contiguous compressed run and schedules all 4 concurrently.
-        assert_eq!(document_window(&large_sources, plan), 1);
-        assert_eq!(parallel_compressed_run(&large_sources, plan), Some((4, 4)));
-
         // Functional parity under bulk load (`bulk_threshold: 0`): 6 compressed files
-        // loaded concurrently vs serially, verifying per-file blank-node scoping and
-        // exact structural isomorphism.
+        // loaded concurrently via `document_window` vs serially, verifying per-file
+        // blank-node scoping and exact structural isomorphism.
         let real_sources: Vec<_> = (0..6)
             .map(|i| {
                 let path = dir.path().join(format!("part-{i}.nt.gz"));
