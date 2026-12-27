@@ -6,7 +6,7 @@
 use super::*;
 use crate::builder::ParseDisk;
 
-const RUN: &[u8; 8] = b"VOC-RN02";
+const RUN: &[u8; 8] = b"VOC-RN01";
 const MAP: &[u8; 8] = b"VOC-MP01";
 
 enum Source {
@@ -79,13 +79,14 @@ fn compact(
     writer.write_all(RUN)?;
     let mut prev = Vec::new();
     let mut raw = Vec::new();
+    let mut comp = Vec::new();
     let mut keys = 0u64;
     let mut max_key = 0;
     tournament(inputs, None, check, |c| {
         // Leave room for the additional source varint within the decoder's
         // existing raw block bound, including for a single over-sized key.
         if raw.len() >= BLOCK_BYTES - 10 || (!raw.is_empty() && keys.is_multiple_of(BLOCK_KEYS)) {
-            write_block(&mut writer, &raw, disk)?;
+            write_block(&mut writer, &raw, &mut comp, disk)?;
             raw.clear();
         }
         let shared = if raw.is_empty() {
@@ -105,7 +106,7 @@ fn compact(
         Ok(())
     })?;
     if !raw.is_empty() {
-        write_block(&mut writer, &raw, disk)?;
+        write_block(&mut writer, &raw, &mut comp, disk)?;
     }
     writer.flush()?;
     stats.add(Tmp::VocabRanges, writer.get_ref().metadata()?.len());
@@ -348,7 +349,7 @@ mod tests {
     #[test]
     fn refuses_legacy_and_unknown_vocab_run_versions() {
         let dir = tempfile::tempdir().unwrap();
-        for magic in [b"VOC-RN01", b"VOC-RN99"] {
+        for magic in [b"VOC-RN00", b"VOC-RN99"] {
             let path = dir.path().join("bad.run");
             std::fs::write(&path, magic).unwrap();
             let src = Source::Run {

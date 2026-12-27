@@ -41,6 +41,9 @@ const SHARDS: usize = 256;
 pub(super) const SEEN_BYTES: usize = 64 << 20;
 /// The location and order arrays used to sort each hot id after parsing.
 const SORT_BYTES: u64 = 12;
+/// Skip long literals (e.g. multi-kilobyte abstracts) before touching the Bloom filter or
+/// hot-key budget so one-off strings cannot pollute the filter or displace repeated IRIs.
+const MAX_HOT_KEY_BYTES: usize = 256;
 
 pub(super) struct HotKeys {
     budget: u64,
@@ -81,6 +84,9 @@ impl HotKeys {
     /// The hot id of `key`, if it is hot or is made hot now. A key that stays in its
     /// batch is recorded as seen.
     pub(super) fn classify(&self, key: &[u8]) -> Option<u32> {
+        if key.len() > MAX_HOT_KEY_BYTES {
+            return None;
+        }
         let hash = KeySet::hash(key);
         // the table of a shard uses the low and the top bits of `hash`, so the shard
         // and the filter take theirs from a remix of it
@@ -176,7 +182,7 @@ pub(super) fn write_list(
         write_varint(&mut raw, (id - prev) as u64);
         prev = id;
     }
-    let comp = codec::compress_fast(&raw);
+    let comp = codec::compress(&raw)?;
     disk.admit(4 + comp.len() as u64)?;
     let mut f = BufWriter::new(File::create(path)?);
     f.write_all(&(raw.len() as u32).to_le_bytes())?;
@@ -195,7 +201,7 @@ pub(super) fn read_list(path: &Path, n: u64) -> Result<Vec<u32>> {
         return Err(bad());
     }
     let mut raw = Vec::new();
-    codec::decompress_fast(comp, len, &mut raw, "hot key list")?;
+    codec::decompress(comp, len, &mut raw, "hot key list")?;
     let mut ids = Vec::with_capacity(n as usize);
     let (mut pos, mut id) = (0, 0u64);
     while pos < raw.len() {
@@ -250,5 +256,18 @@ mod tests {
         assert_eq!(hot.classify(b"a"), Some(0));
         assert_eq!(hot.classify(b"b"), None);
         assert!(HotKeys::new(0).classify(b"a").is_none());
+    }
+
+    #[test]
+    fn oversized_keys_are_never_made_hot() {
+        let hot = HotKeys::new(1 << 20);
+        let long = vec![b'x'; MAX_HOT_KEY_BYTES + 1];
+        assert_eq!(hot.classify(&long), None);
+        assert_eq!(hot.classify(&long), None);
+        assert_eq!(hot.len(), 0);
+        let max_ok = vec![b'y'; MAX_HOT_KEY_BYTES];
+        assert_eq!(hot.classify(&max_ok), None);
+        assert_eq!(hot.classify(&max_ok), Some(0));
+        assert_eq!(hot.len(), 1);
     }
 }

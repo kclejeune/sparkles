@@ -126,6 +126,7 @@ pub(super) fn write_partial<'a>(
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
     let mut samples = Vec::new();
     let mut raw = Vec::new();
+    let mut comp = Vec::new();
     let mut prev: &[u8] = &[];
     let mut in_block = 0u64;
     let mut offset = 0u64;
@@ -134,7 +135,7 @@ pub(super) fn write_partial<'a>(
         let rank = rank as u64;
         let sample = rank.is_multiple_of(SAMPLE_EVERY);
         if in_block > 0 && (sample || in_block == BLOCK_KEYS || raw.len() >= BLOCK_BYTES) {
-            offset += write_block(&mut w, &raw, disk)?;
+            offset += write_block(&mut w, &raw, &mut comp, disk)?;
             raw.clear();
             in_block = 0;
         }
@@ -170,21 +171,26 @@ pub(super) fn write_partial<'a>(
         in_block += 1;
     }
     if in_block > 0 {
-        offset += write_block(&mut w, &raw, disk)?;
+        offset += write_block(&mut w, &raw, &mut comp, disk)?;
     }
     w.flush()?;
     Ok((samples, offset, max_key))
 }
 
-fn write_block(w: &mut impl Write, raw: &[u8], disk: &super::ParseDisk) -> Result<u64> {
-    let c = codec::compress_fast(raw);
-    disk.admit(8 + c.len() as u64)?;
+fn write_block(
+    w: &mut impl Write,
+    raw: &[u8],
+    comp: &mut Vec<u8>,
+    disk: &super::ParseDisk,
+) -> Result<u64> {
+    codec::compress_into(raw, comp)?;
+    disk.admit(8 + comp.len() as u64)?;
     let length =
         |n| u32::try_from(n).map_err(|_| Error::invalid("partial vocabulary block too large"));
-    w.write_all(&length(c.len())?.to_le_bytes())?;
+    w.write_all(&length(comp.len())?.to_le_bytes())?;
     w.write_all(&length(raw.len())?.to_le_bytes())?;
-    w.write_all(&c)?;
-    Ok(8 + c.len() as u64)
+    w.write_all(comp)?;
+    Ok(8 + comp.len() as u64)
 }
 
 /// Where some map entries of a batch are: their range and their bytes in the map file.
@@ -706,7 +712,7 @@ fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<
             check_block_lengths(raw, c, parts[part].max_key)?;
             comp.resize(c, 0);
             f.read_exact_at(&mut comp, offset + 8)?;
-            codec::decompress_fast(&comp, raw, &mut block, "partial vocabulary")?;
+            codec::decompress(&comp, raw, &mut block, "partial vocabulary")?;
             let bad = || Error::Corrupt("partial vocabulary".into());
             let (mut pos, mut key) = (0, Vec::new());
             while pos < block.len() {
@@ -783,7 +789,7 @@ struct Cursor {
 }
 
 fn check_block_lengths(raw: usize, comp: usize, max_key: usize) -> Result<()> {
-    if raw > BLOCK_BYTES + max_key + 20 || comp > codec::max_compressed_size_fast(raw) {
+    if raw > BLOCK_BYTES + max_key + 20 || comp > codec::max_compressed_size(raw) {
         return Err(Error::Corrupt("partial vocabulary block length".into()));
     }
     Ok(())
@@ -804,7 +810,7 @@ impl Cursor {
             check_block_lengths(raw, comp, self.max_key)?;
             self.comp.resize(comp, 0);
             self.r.read_exact(&mut self.comp)?;
-            codec::decompress_fast(&self.comp, raw, &mut self.block, "partial vocabulary")?;
+            codec::decompress(&self.comp, raw, &mut self.block, "partial vocabulary")?;
             self.pos = 0;
             self.key.clear();
         }

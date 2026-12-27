@@ -21,7 +21,7 @@ pub(super) trait Row: Copy + Default + Eq + Send + Sync {
         shift: Option<u8>,
         order: Perm,
     ) -> Result<u64> {
-        runs::write_run_from_fast(
+        runs::write_run_from(
             path,
             rows.len(),
             group,
@@ -68,7 +68,7 @@ impl Row for Key {
         _shift: Option<u8>,
         _order: Perm,
     ) -> Result<u64> {
-        runs::write_run_fast(path, rows, group)
+        runs::write_run(path, rows, group)
     }
 }
 
@@ -122,7 +122,7 @@ impl Row for Compact {
         shift: Option<u8>,
         order: Perm,
     ) -> Result<u64> {
-        runs::write_run_from_fast(
+        runs::write_run_from(
             path,
             rows.len(),
             group,
@@ -234,7 +234,7 @@ impl Row for Triple {
         shift: Option<u8>,
         order: Perm,
     ) -> Result<u64> {
-        runs::write_run_from_fast(
+        runs::write_run_from(
             path,
             rows.len(),
             group,

@@ -98,7 +98,26 @@ impl BuildPlan {
         };
         let key_bytes = entries * 32;
         let max_sort_quads = (share(1792) / 32).max(1);
-        let max_hot_bytes = share(256);
+        let flush_group = (bytes / (112 * MIB) / workers).clamp(1, 4);
+        // Reserve the parse working set: worker slots (entries * 120 + flush scratch),
+        // LabelScope (512), HotKeys Bloom filter (64), metadata (96), line streams (128),
+        // and change tap. When the plan has spare headroom (e.g. 7 GiB on a 14 GiB host),
+        // let each worker buffer up to 2x quads (halving quad-triggered partial-vocab
+        // flushes) and expand HotKeys up to share(512) to capture more repeated IRIs.
+        let base_parse = workers * (entries * 120 + flush_group * 8 * MIB)
+            + share(512 + 64 + 96 + 128)
+            + share(128).min(128 * MIB);
+        let spare = bytes.saturating_sub(base_parse.saturating_add(share(256)));
+        let extra_quad_bytes = workers.saturating_mul(entries).saturating_mul(16);
+        let (max_batch_quads, hot_spare) = if entries >= 1 << 20 && extra_quad_bytes <= spare {
+            (
+                entries.saturating_mul(2).min(max_sort_quads),
+                spare - extra_quad_bytes,
+            )
+        } else {
+            (entries.min(max_sort_quads), spare)
+        };
+        let max_hot_bytes = share(256).saturating_add(hot_spare).min(share(512));
         #[cfg(test)]
         let sort_mem_quads = opts
             .sort_mem_quads
@@ -109,10 +128,10 @@ impl BuildPlan {
         #[cfg(test)]
         let batch_quads = opts
             .batch_quads
-            .unwrap_or(entries)
-            .clamp(1, entries.min(sort_mem_quads));
+            .unwrap_or(max_batch_quads)
+            .clamp(1, max_batch_quads.min(sort_mem_quads));
         #[cfg(not(test))]
-        let batch_quads = entries.min(sort_mem_quads).max(1);
+        let batch_quads = max_batch_quads.min(sort_mem_quads).max(1);
         #[cfg(test)]
         let batch_key_bytes = opts.batch_key_bytes.unwrap_or(key_bytes).min(key_bytes);
         #[cfg(not(test))]
@@ -133,7 +152,7 @@ impl BuildPlan {
             sort_mem_quads,
             hot_key_bytes,
             workers,
-            flush_group: (bytes / (112 * MIB) / workers).clamp(1, 4),
+            flush_group,
             remappers: remappers.min(workers),
             fan_in: (bytes / (176 * MIB)).clamp(2, 16),
             orders: (bytes / (640 * MIB)).clamp(1, workers.min(4)),
@@ -700,16 +719,22 @@ mod tests {
             assert_eq!(p.workers, workers);
             assert_eq!(p.sample_budget(), 64 << 20);
             assert!(p.sample_budget() as usize <= p.share(128) / 2);
-            assert_eq!(p.batch_quads, 1 << 21);
+            assert_eq!(p.entries, 1 << 21);
+            assert_eq!(p.batch_quads, 1 << 22);
             assert_eq!(p.batch_key_bytes, 64 * MIB);
+            assert_eq!(p.hot_key_bytes, p.share(512));
             assert_eq!(p.sort_mem_quads, p.share(1792) / 32);
             assert!(p.batch_quads < p.sort_mem_quads);
             assert!(p.entries * 120 * workers <= p.bytes / 2);
             assert!(p.remappers * (8 * p.entries + 2 * 65536) <= p.share(192));
             assert!(p.key_bytes * 32 <= p.share(1280));
             assert!(
-                workers * (p.entries * 120 + p.flush_group * 8 * MIB)
-                    + p.share(512 + 320 + 96 + 128)
+                workers
+                    * (p.entries * 120
+                        + p.batch_quads.saturating_sub(p.entries) * 16
+                        + p.flush_group * 8 * MIB)
+                    + p.share(512 + 64 + 96 + 128)
+                    + p.hot_key_bytes
                     + p.change_tap_bytes()
                     <= p.bytes
             );
@@ -746,10 +771,20 @@ mod tests {
             };
             let plan = BuildPlan::for_capacity(&mut opts, Some(28 << 30)).unwrap();
             assert!(plan.batch_quads > 1 << 20);
-            assert_eq!(plan.batch_key_bytes, plan.batch_quads * 32);
+            assert_eq!(plan.batch_key_bytes, plan.entries * 32);
             assert!(plan.entries * 120 * plan.workers <= plan.bytes / 2);
             assert!(plan.remappers * (8 * plan.entries + 2 * 65536) <= plan.share(192));
             assert!(plan.key_bytes * 32 <= plan.share(1280));
+            assert!(
+                plan.workers
+                    * (plan.entries * 120
+                        + plan.batch_quads.saturating_sub(plan.entries) * 16
+                        + plan.flush_group * 8 * MIB)
+                    + plan.share(512 + 64 + 96 + 128)
+                    + plan.hot_key_bytes
+                    + plan.change_tap_bytes()
+                    <= plan.bytes
+            );
         }
     }
 

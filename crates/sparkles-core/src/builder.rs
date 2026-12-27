@@ -1636,7 +1636,7 @@ impl Builder {
             &self.parse_disk,
         )?;
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, voc_bytes);
-        let q_bytes = runs::write_run_from_fast(
+        let q_bytes = runs::write_run_from(
             &self.tmp.path().join(format!("b{id}.q")),
             quads.len(),
             self.memory.flush_group,
@@ -2283,12 +2283,13 @@ impl Builder {
                                 runs::compact(files, self.memory.fan_in, self.interrupt.as_ref())?;
                             self.tmp_bytes.add(iostat::Tmp::Runs, bytes);
                             let built = std::thread::scope(|rs| {
-                                // Use threaded read-ahead decoders for up to 8 runs when
-                                // multiple orders fit in memory; LZ4 runs hold no C codec state.
+                                // One order's threaded readers hold active codec contexts
+                                // and read-ahead blocks; keep threaded read-ahead to small
+                                // fan-ins when multiple orders share the memory plan.
                                 let mut cursors = files
                                     .iter()
                                     .map(|p| {
-                                        if files.len() <= 8 && self.memory.orders > 1 {
+                                        if files.len() <= 2 && self.memory.orders > 1 {
                                             Ok(runs::Cursor::threaded(rs, p.to_path_buf()))
                                         } else {
                                             runs::Cursor::inline(p)
