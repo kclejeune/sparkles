@@ -1,3 +1,4 @@
+import org.gradle.kotlin.dsl.support.serviceOf
 import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
@@ -335,9 +336,11 @@ tasks.named<KotlinCompile>("compileTestKotlin") {
     compilerOptions.allWarningsAsErrors = false
 }
 if (providers.gradleProperty("sparkles.jenaVersion").orNull?.startsWith("6.") == true) {
-    // Jena 6 removed jena-core's legacy JUnit 3 AbstractTestGraph fixture. The ARQ
-    // dataset/graph/transaction suites and our round-trip tests still run on this line.
-    kotlin.sourceSets.named("test") { kotlin.exclude("**/contract/TestGraphSparkles.kt") }
+    // Jena 6 moved jena-core's JUnit 3 Graph and Model suites to other packages and dropped
+    // their shared fixtures. The ARQ suites and our round-trip tests still run on this line.
+    kotlin.sourceSets.named("test") {
+        kotlin.exclude("**/contract/TestGraphSparkles.kt", "**/contract/TestModelSparkles.kt")
+    }
 }
 
 tasks.named<KotlinCompile>("compileFfiKotlin") {
@@ -350,6 +353,19 @@ tasks.named<KotlinCompile>("compileFfiKotlin") {
 // The HTTP client checks of `mise run test:jena-clients`, which JenaClientsTest runs
 // against Jena's Fuseki over a Sparkles dataset.
 sourceSets.test { java.srcDir(repoRoot.resolve("testsuite/jena-clients")) }
+
+// jena-core's Model suite loads documents by the URL of its resources, and RIOT opens none
+// that is inside a JAR, so they are unpacked ahead of the JAR on the test classpath.
+val jenaTestData = tasks.register<Sync>("jenaTestData") {
+    val archives = serviceOf<ArchiveOperations>()
+    val coreTests = Regex("jena-core-.*-tests\\.jar")
+    from(configurations.testRuntimeClasspath.flatMap { it.elements }.map { jars ->
+        jars.filter { coreTests.matches(it.asFile.name) }.map { archives.zipTree(it) }
+    })
+    include("modelReading/**", "ontology/**", "wg/**")
+    into(layout.buildDirectory.dir("jena-test-data"))
+}
+sourceSets.test { resources.srcDir(jenaTestData) }
 
 dependencies {
     "ffiImplementation"(libs.jna)

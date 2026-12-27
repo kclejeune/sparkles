@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena.internal
 
+import org.apache.jena.datatypes.BaseDatatype
 import org.apache.jena.datatypes.TypeMapper
 import org.apache.jena.graph.Node
 import org.apache.jena.graph.NodeFactory
@@ -391,7 +392,7 @@ internal class ByteReader(private val b: ByteArray, var pos: Int = 0, private va
         }
         Tag.TYPED -> {
             val lex = string()
-            NodeFactory.createLiteralDT(lex, TypeMapper.getInstance().getSafeTypeByName(string()))
+            typed(lex, string())
         }
         Tag.TRIPLE -> {
             val s = termOf(u8())
@@ -402,6 +403,18 @@ internal class ByteReader(private val b: ByteArray, var pos: Int = 0, private va
         Tag.DEFAULT_GRAPH -> Quad.defaultGraphIRI
         Tag.UNION_GRAPH -> Quad.unionGraph
         else -> throw IllegalStateException("unknown term tag $tag")
+    }
+
+    /**
+     * A literal of an uncommon datatype. Jena registers a datatype for the class of a Java
+     * object that a program stores as a literal, and that datatype throws when it parses,
+     * where others make an ill-formed literal. The type then keeps only its IRI, so that one
+     * such literal does not end the read of a graph.
+     */
+    private fun typed(lex: String, iri: String): Node = try {
+        NodeFactory.createLiteralDT(lex, TypeMapper.getInstance().getSafeTypeByName(iri))
+    } catch (_: IllegalArgumentException) {
+        NodeFactory.createLiteralDT(lex, BaseDatatype(iri))
     }
 
     private companion object {

@@ -9,23 +9,32 @@ import org.apache.jena.query.Dataset
 import org.apache.jena.query.DatasetFactory
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.query.TxnType
+import org.apache.jena.riot.system.AbstractTestPrefixMap
+import org.apache.jena.riot.system.PrefixMap
 import org.apache.jena.shared.PrefixMapping
 import org.apache.jena.sparql.JenaTransactionException
 import org.apache.jena.sparql.core.AbstractDatasetGraphFind
 import org.apache.jena.sparql.core.AbstractDatasetGraphFindPatterns
 import org.apache.jena.sparql.core.AbstractDatasetGraphTests
+import org.apache.jena.sparql.core.AbstractTestDataset
 import org.apache.jena.sparql.core.AbstractTestDynamicDataset
 import org.apache.jena.sparql.core.AbstractTestGraphOverDatasetGraph
+import org.apache.jena.sparql.core.AbstractTestQueryExec
 import org.apache.jena.sparql.core.DatasetGraph
 import org.apache.jena.sparql.core.Quad
 import org.apache.jena.sparql.graph.AbstractTestGraphAddDelete
 import org.apache.jena.sparql.graph.AbstractTestPrefixMappingView
+import org.apache.jena.sparql.graph.AbstractTestPrefixMappingX
+import org.apache.jena.sparql.graph.GraphsTests
 import org.apache.jena.sparql.modify.AbstractTestUpdateGraph
+import org.apache.jena.sparql.modify.AbstractTestUpdateGraphMgt
 import org.apache.jena.sparql.sse.SSE
 import org.apache.jena.sparql.transaction.AbstractTestTransPromote
+import org.apache.jena.sparql.transaction.AbstractTestTransactionIsolation
 import org.apache.jena.sparql.transaction.AbstractTestTransactionLifecycle
 import org.apache.jena.system.Txn
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
@@ -229,4 +238,69 @@ class TestPrefixMappingSparkles : AbstractTestPrefixMappingView() {
     }
 
     override fun view(): PrefixMapping = last!!
+}
+
+class TestDatasetSparkles : AbstractTestDataset() {
+    override fun createDataset(): Dataset = DatasetFactory.wrap(autocommit())
+
+    @AfterEach
+    fun after() = closeAll()
+}
+
+class TestQueryExecSparkles : AbstractTestQueryExec() {
+    override fun createDataset(): Dataset = DatasetFactory.wrap(memory())
+
+    override fun releaseDataset(ds: Dataset) = closeAll()
+}
+
+/** Queries on the models of a dataset, with the union graph, by ARQ's dataset query forms. */
+class TestGraphsSparkles : GraphsTests() {
+    override fun createDataset(): Dataset = DatasetFactory.wrap(autocommit())
+
+    @AfterEach
+    fun after() = closeAll()
+}
+
+class TestTransactionIsolationSparkles : AbstractTestTransactionIsolation() {
+    override fun create(): DatasetGraph = memory()
+
+    @AfterEach
+    fun after() = closeAll()
+}
+
+class TestUpdateGraphMgtSparkles : AbstractTestUpdateGraphMgt() {
+    override fun getEmptyDatasetGraph(): DatasetGraph = autocommit()
+
+    @AfterEach
+    fun after() = closeAll()
+}
+
+/** The mapping of a graph, whose bindings are the dataset's. */
+class TestPrefixMappingXSparkles : AbstractTestPrefixMappingX() {
+    override fun getMapping(): PrefixMapping = autocommit().defaultGraph.prefixMapping
+
+    // Jena adapts a dataset's PrefixMap to a PrefixMapping, as it does for TDB2, and its own
+    // suite of that adapter (TestPrefixMappingPrefixMap) replaces these two tests in the
+    // same way. The adapter keeps no reverse map, so any of the prefixes of a namespace is
+    // right, and it cannot be locked.
+
+    override fun testSecondPrefixReplacesReverseMap() {
+        val mapping = getMapping()
+        mapping.setNsPrefix("a", "http://example/test")
+        mapping.setNsPrefix("b", "http://example/test")
+        assertTrue(mapping.getNsURIPrefix("http://example/test") in setOf("a", "b"))
+    }
+
+    override fun testLock() {}
+
+    @AfterEach
+    fun after() = closeAll()
+}
+
+/** RIOT's own prefix interface, which `DatasetGraph.prefixes` returns. */
+class TestPrefixMapSparkles : AbstractTestPrefixMap() {
+    override fun getPrefixMap(): PrefixMap = autocommit().prefixes()
+
+    @AfterEach
+    fun after() = closeAll()
 }
