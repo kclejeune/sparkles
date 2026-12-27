@@ -148,17 +148,21 @@ impl BuildPlan {
         self.share(32).clamp(2 * MIB, 64 * MIB) as u64
     }
 
-    /// Space for the two resident orders after remapping has released
-    /// the hot keys and maps. Two default-graph regroupers can coexist.
-    /// Each stores two u64s per row and allows twice that during growth.
+    /// Space for resident orders after remapping releases the hot keys
+    /// and maps. POS gets 384 shares and each other regrouper gets 192.
     /// Keep 160 MiB per active order for queues, block and spill buffers.
-    pub(super) fn parallel_sort_bytes(self, patterns: usize, metadata: usize) -> usize {
-        if self.orders < 2 || self.workers < 6 {
+    pub(super) fn parallel_sort_bytes(
+        self,
+        orders: usize,
+        patterns: usize,
+        metadata: usize,
+    ) -> usize {
+        if !(2..=3).contains(&orders) || self.orders < orders || self.workers < orders * 3 {
             return 0;
         }
         self.bytes
-            .saturating_sub(self.share(512 + 384 + 192))
-            .saturating_sub(2 * 160 * MIB)
+            .saturating_sub(self.share(512 + 384 + (orders - 1) * 192))
+            .saturating_sub(orders * 160 * MIB)
             .saturating_sub(patterns.min(self.share(1024)))
             .saturating_sub(self.change_tap_bytes())
             .saturating_sub(crate::format6::LIMIT as usize)
@@ -714,15 +718,23 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn two_default_graph_orders_fit_only_with_writer_headroom() {
+    fn parallel_default_graph_orders_fit_only_with_writer_headroom() {
         let mut opts = BuildOptions::default().with_threads(11);
         let p = BuildPlan::for_capacity(&mut opts, Some(14 << 30)).unwrap();
-        let room = p.parallel_sort_bytes(opts.pattern_bytes, 4 * MIB);
+        let room = p.parallel_sort_bytes(2, opts.pattern_bytes, 4 * MIB);
         assert!(room >= (50_143_058 + 41_127_700) * 32);
         assert!(room < 2 * 50_143_058 * 32);
-        assert_eq!(p.parallel_sort_bytes(opts.pattern_bytes, usize::MAX), 0);
+        assert_eq!(p.parallel_sort_bytes(2, opts.pattern_bytes, usize::MAX), 0);
+        let three = p.parallel_sort_bytes(3, opts.pattern_bytes, 4 * MIB);
+        assert!(three >= (50_143_058 + 2 * 41_127_700) * 16);
+        assert!(three < (50_143_058 + 2 * 41_127_700) * 32);
+        assert_eq!(room - three, p.share(192) + 160 * MIB);
+        assert_eq!(
+            BuildPlan { workers: 8, ..p }.parallel_sort_bytes(3, 0, 0),
+            0
+        );
         let small = BuildPlan::for_bytes(&mut opts, 128 * MIB).unwrap();
-        assert_eq!(small.parallel_sort_bytes(0, 0), 0);
+        assert_eq!(small.parallel_sort_bytes(2, 0, 0), 0);
     }
 
     #[test]

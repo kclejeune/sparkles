@@ -2221,19 +2221,26 @@ impl Builder {
         } else {
             0
         };
-        let limit = self
-            .memory
-            .parallel_sort_bytes(patterns, self.metadata.lock().lease.bytes() as usize);
+        let metadata = self.metadata.lock().lease.bytes() as usize;
+        let fits = |orders| {
+            let room = self.memory.parallel_sort_bytes(orders, patterns, metadata);
+            buf.capacity()
+                .saturating_add(buf.len().saturating_mul(orders - 1))
+                <= room / size_of::<R>()
+        };
         let mut other = Vec::new();
         let out = if let [pso] = remaining
             && buf.len() >= 1 << 16
-            && buf.capacity().saturating_add(buf.len()) <= limit / size_of::<R>()
+            && fits(2)
             && other.try_reserve_exact(buf.len()).is_ok()
         {
-            // One extra feeder, outside the compute pool like merge_runs.
-            // POS may need that pool while the caller sorts or waits for SPO.
-            tracing::debug!(target: "sparkles::builder", rows = buf.len(),
-                copy_bytes = buf.len() * size_of::<R>(), "bulk parallel orders");
+            // Two packed copies cost at most one full-width copy. Keep
+            // feeders outside the compute pool so regrouping can use it.
+            let mut objects = Vec::new();
+            let split = R::COMPACT && fits(3) && objects.try_reserve_exact(buf.len()).is_ok();
+            let copies = 1 + usize::from(split);
+            tracing::debug!(target: "sparkles::builder", rows = buf.len(), orders = copies + 1,
+                copy_bytes = copies * buf.len() * size_of::<R>(), "bulk parallel orders");
             self.interrupted()?;
             other.extend_from_slice(&buf);
             std::thread::scope(|scope| -> Result<Vec<Built>> {
@@ -2241,15 +2248,30 @@ impl Builder {
                     let elapsed = sort(&mut other, osp.0, pso.0, false);
                     write(&other, pso, elapsed)
                 });
-                let main = write(&buf, osp, osp_time).and_then(|mut out| {
+                let object = if split {
+                    objects.extend_from_slice(&buf);
+                    Some(scope.spawn(move || write(&objects, osp, osp_time)))
+                } else {
+                    None
+                };
+                let main = if split {
+                    Ok(Vec::new())
+                } else {
+                    write(&buf, osp, osp_time)
+                };
+                let main = main.and_then(|mut out| {
                     self.interrupted()?;
                     let elapsed = sort(&mut buf, osp.0, spo.0, false);
                     out.extend(write(&buf, spo, elapsed)?);
                     Ok(out)
                 });
-                let predicate = predicate.join().map_err(|_| panicked())?;
+                let predicate = predicate.join();
+                let object = object.map(|handle| handle.join());
                 let mut out = main?;
-                out.extend(predicate?);
+                if let Some(result) = object {
+                    out.extend(result.map_err(|_| panicked())??);
+                }
+                out.extend(predicate.map_err(|_| panicked())??);
                 Ok(out)
             })?
         } else {
@@ -3963,6 +3985,7 @@ mod tests {
         // in-memory builds must select identical rows and expand grid ids.
         let serial = build(1, false, false);
         assert_eq!(build(6, false, false), serial);
+        assert_eq!(build(9, false, false), serial);
         assert_eq!(build(6, true, false), serial);
         assert_eq!(build(1, false, true), serial);
     }
