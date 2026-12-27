@@ -42,8 +42,8 @@ approval requirement without inheriting a runbook and fails the shape.
 ## Open worlds and explicit evidence
 
 An OWL existential axiom requiring every service to have a runbook holds in any model
-with an unnamed runbook, whereas an operational contract demands an explicit, retrievable
-IRI in the publisher's own graph. Validating only after inference can also mask an
+that supplies each service with a runbook successor, even an unnamed one, whereas an
+operational contract demands an explicit, retrievable IRI in the publisher's own graph. Validating only after inference can also mask an
 omission by accepting a runbook copied across an alias.
 
 Teams therefore separate data delivery checks over the asserted graph from policy checks

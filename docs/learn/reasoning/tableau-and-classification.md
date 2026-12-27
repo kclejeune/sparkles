@@ -16,9 +16,9 @@ to each object property, and a model is any interpretation that satisfies every 
 class is satisfiable when it has at least one member in some model, and class D subsumes
 C when every model places every member of C inside D.
 
-The preset defines five axioms in abbreviated description logic, where the dot binds a
-property to its required filler class, intersection (`⊓`) requires both conditions, and
-composition (`∘`) chains two successive edges.
+Five relevant axioms from the preset appear below in abbreviated description logic, where
+the dot binds a property to its required filler class, intersection (`⊓`) requires both
+conditions, and composition (`∘`) chains two successive edges.
 
 ```text
 Myocarditis ⊑ Disorder

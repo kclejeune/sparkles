@@ -73,7 +73,8 @@ SELECT ?service ?team WHERE {
 Starting from `ops:owner` produces four candidate services, whereas starting from the
 ledger dependency range isolates billing immediately and probes its owner range for the
 payments team. Both plans produce the same answer while differing in intermediate row
-count; a dependency shared by every service would flip that selectivity tradeoff.
+count; a dependency shared by all four services equalizes the two initial candidate
+counts.
 
 A hash join indexes one input in memory by the shared join key. A merge join walks two
 pre-sorted inputs in lockstep, emitting `m × n` pairs for each matching run of lengths m

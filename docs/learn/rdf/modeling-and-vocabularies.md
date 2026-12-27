@@ -52,8 +52,9 @@ both weekdays and both durations directly onto the service mixes them into four 
 Because blank node labels have document scope, a later feed that updates the Sunday
 window cannot address it through an exported label.
 
-Skolemization replaces each blank node deterministically with a globally unique IRI, often
-under a reserved `/.well-known/genid/` namespace. Persisting that mapping lets later
+Skolemization replaces each blank node consistently within the graph with a fresh,
+globally unique IRI, often under a reserved `/.well-known/genid/` namespace; deterministic
+identifier generation is optional under RDF 1.2. Persisting that mapping lets later
 exports preserve cross-references, while minting fresh identifiers on every run breaks
 those joins. Once a maintenance window needs its own scheduling or cancellation records,
 it warrants a persistent application IRI.

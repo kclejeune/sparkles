@@ -31,7 +31,7 @@ ops:RunbookField a sh:PropertyShape ;
 ```
 
 A class target selects instances of `ops:Service`, including instances reached through
-subclass links in the data graph, while a node target selects one named term. By contrast,
+subclass links in the data graph, while a node target selects a specific term. By contrast,
 targeting subjects of `ops:runbook` would select only the three services that already have
 a runbook and overlook the refund worker.
 

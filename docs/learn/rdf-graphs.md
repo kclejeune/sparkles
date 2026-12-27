@@ -257,7 +257,7 @@ A relational catalog enforces a foreign key from each service to its owning team
 property graph stores a review date directly on a dependency edge. RDF instead uses shared
 IRIs to merge records across independent feeds and reifiers to identify each review as its
 own node. The tradeoff is an extra join from a review record to its triple term whenever a
-query inspects statement metadata.
+query connects statement metadata to the underlying claim.
 
 ## Further reading
 

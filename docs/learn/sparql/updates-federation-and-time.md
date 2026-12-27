@@ -81,7 +81,7 @@ freeze the directory's remote state.
 
 The [pre-migration snapshot](../sparql.md#updates-and-historical-snapshots) pins the
 local graph state, so `at=snapshot:before-migration` still matches the ledger while the
-new head does not. A commit number identifies an exact revision within its dataset, and a
+new head does not. A commit number identifies an exact revision within a branch, and a
 timestamp selector resolves a revision under the store's
 [history policy](../../storage/versioning.md#time-travel-and-snapshots).
 

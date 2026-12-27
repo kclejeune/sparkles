@@ -29,7 +29,7 @@ active graph, crossing the telemetry alias requires a
 [different dataset selection](../sparql.md#named-graphs-and-annotations).
 
 An evaluator can traverse a path by tracking pairs of graph nodes and finite-automaton
-states. Reaching the same node in a new automaton state can unlock a different suffix,
+states. Reaching the same node in a new automaton state can expose a different suffix,
 while revisiting an already seen state pair adds no new reachable endpoints and keeps
 cycles finite.
 

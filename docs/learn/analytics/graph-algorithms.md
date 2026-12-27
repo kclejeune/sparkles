@@ -53,10 +53,11 @@ random walker follows an outgoing link with probability d and restarts uniformly
 otherwise, while nodes with no outgoing links redistribute their mass uniformly across the
 graph.
 
-Starting from equal scores of one seventh on the original catalog, the session cache
-receives half of checkout's mass plus all of the status page's mass, whereas billing
-receives only checkout's other half. Because restart and dangling-node mass apply equally
-to every node, the cache leads after the first iteration for any positive damping factor.
+Starting from equal scores of 1/7 on the original catalog, the session cache receives
+damped incoming edge contributions of d/14 from checkout plus d/7 from the status page,
+whereas billing receives only d/14 from checkout. Because restart and dangling-node mass
+apply equally to every node, the cache leads after the first iteration for any positive
+damping factor.
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
