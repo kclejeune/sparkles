@@ -557,23 +557,23 @@ The effect has not been timed, and item 33 keeps that measurement.
 ### Kept term ids
 
 `Graph.contains` keeps the engine's ids of the terms that a thread probed last. The table
-has 1,024 slots for each thread and holds IRIs and literals without a language of up to
-256 characters. A probe whose terms are all in it crosses as numbers. It replaces a cache
-of one encoded pattern, which helped only a repeat of the same probe. A table takes about
-150 KiB with terms of 50 characters and at most about 1 MiB, and the terms in it stay
-reachable while the thread lives.
+has 1,024 slots for each thread and holds IRIs and literals of Jena's own XSD datatypes
+whose text has at most 256 characters. A probe whose terms are all in it crosses as
+numbers. It replaces a cache of one encoded pattern, which helped only a repeat of the same
+probe. A slot holds the text of its term and not the `Node`, which can keep a parsed value
+or an application's datatype of any size alive. A table takes at most about 600 KiB.
 
 An id is kept with the unique number of its index generation, and the engine refuses the
 ids of another generation. An unknown term is kept with the length of the delta
 vocabulary, and is looked up again when that length has changed. A term added after a
 reader's snapshot is unknown to that reader. Membership is read from the index on every
-call. A write transaction, a wildcard, a blank node, a language tag and the union graph
-use the encoded pattern as before.
+call. A write transaction, a wildcard, a blank node, a language tag, another datatype and
+the union graph use the encoded pattern as before. So does a probe that an application's
+code makes while another probe of the thread is running, such as one in the `getURI` of its
+datatype.
 
-In a [paired run on atlas](../../benchmarks/bindings/RESULTS.md#paired-run-of-the-per-call-paths),
-`Graph.contains` takes 0.725 µs against 1.041 before and 0.522 for Jena's in-memory store.
-`getProperty` and `find` do not use the ids and did not change. Item 33 keeps that
-extension.
+`getProperty` and `find` do not use the ids. Item 33 keeps that extension and the timing of
+`contains` on a quiet Intel host.
 
 ### Remaining integration contract
 

@@ -1,7 +1,12 @@
 package io.github.kclejeune.sparkles.jena.internal
 
+import org.apache.jena.datatypes.RDFDatatype
+import org.apache.jena.datatypes.TypeMapper
+import org.apache.jena.datatypes.xsd.XSDDatatype
 import org.apache.jena.graph.Node
 import org.apache.jena.sparql.core.Quad
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * The engine's ids of the terms a thread probed last, so that a `contains` whose terms are
@@ -13,37 +18,65 @@ import org.apache.jena.sparql.core.Quad
  * with the number of terms that commits had added by then, which the engine compares too.
  * Membership itself is never remembered.
  *
- * Only IRIs and literals without a language are kept. A blank node's label depends on the
- * dataset's labels, and Jena may compare language tags without regard to case. A slot
- * keeps its node reachable, so a longer term than [MAX_CHARS] is not kept. That bounds a
- * thread's table at about 1 MiB, and with terms of 50 characters it takes about 150 KiB.
+ * Only IRIs and literals of Jena's own XSD datatypes are kept. A blank node's label depends
+ * on the dataset's labels, and Jena may compare language tags without regard to case. A
+ * slot holds the text of its term and not the node, because a node can keep a parsed value
+ * or an application's datatype of any size reachable. The text has at most [MAX_CHARS]
+ * characters, which bounds a thread's table at about 600 KiB.
+ *
+ * Reading a node can run an application's code, such as the `getURI` of its own datatype,
+ * and that code can probe again on this thread. Such an inner probe does not use the table,
+ * since the outer one is in the middle of it.
  */
 internal class NodeIds private constructor() {
-    private val nodes = arrayOfNulls<Node>(SLOTS)
+    private val texts = arrayOfNulls<String>(SLOTS)
+
+    /** The datatype of a slot's literal, or null for an IRI. */
+    private val types = arrayOfNulls<RDFDatatype>(SLOTS)
     private val uids = LongArray(SLOTS)
     private val ids = LongArray(SLOTS)
     private val added = LongArray(SLOTS)
     private val out = LongArray(6)
 
-    private fun slot(n: Node): Int = (n.hashCode() * -0x61c88647) ushr SHIFT
+    /** Whether a probe of this thread is using the table. */
+    private var busy = false
+
+    private fun slot(text: String): Int = (text.hashCode() * -0x61c88647) ushr SHIFT
 
     /** The slot that holds `n`, or -1. */
     private fun find(n: Node): Int {
-        val i = slot(n)
-        val held = nodes[i]
-        return if (held === n || (held != null && held == n)) i else -1
+        val text: String
+        val type: RDFDatatype?
+        if (n.isURI) {
+            text = n.uri
+            type = null
+        } else if (n.isLiteral) {
+            text = n.literalLexicalForm
+            type = n.literalDatatype ?: return -1
+        } else {
+            return -1
+        }
+        val i = slot(text)
+        return if (types[i] === type && texts[i] == text) i else -1
     }
 
     private fun keep(n: Node, id: Long) {
-        val short = when {
-            n.isURI -> n.uri.length <= MAX_CHARS
-            n.isLiteral -> n.literalLanguage.isNullOrEmpty() &&
-                n.literalLexicalForm.length + (n.literalDatatypeURI?.length ?: 0) <= MAX_CHARS
-            else -> false
+        val text: String
+        val type: RDFDatatype?
+        if (n.isURI) {
+            text = n.uri
+            type = null
+        } else if (n.isLiteral) {
+            text = n.literalLexicalForm
+            type = n.literalDatatype
+            if (type !in OWN_TYPES) return
+        } else {
+            return
         }
-        if (!short) return
-        val i = slot(n)
-        nodes[i] = n
+        if (text.length > MAX_CHARS) return
+        val i = slot(text)
+        texts[i] = text
+        types[i] = type
         uids[i] = out[0]
         added[i] = out[1]
         ids[i] = id
@@ -98,6 +131,16 @@ internal class NodeIds private constructor() {
         private const val DEFAULT_GRAPH = 1L shl 60
         private const val ABSENT = -1L
 
+        /**
+         * Jena's constants for the XSD datatypes, by identity. They live as long as Jena does,
+         * and none of them runs an application's code.
+         */
+        private val OWN_TYPES: Set<RDFDatatype?> =
+            Collections.newSetFromMap(IdentityHashMap<RDFDatatype?, Boolean>()).also { own ->
+                val xsd = TypeMapper().also(XSDDatatype::loadXSDSimpleTypes)
+                xsd.listTypes().forEachRemaining { if (it is XSDDatatype) own.add(it) }
+            }
+
         private val TABLE: ThreadLocal<NodeIds> = ThreadLocal.withInitial { NodeIds() }
 
         /** Whether a quad matches the pattern on `src`, by ids where the four terms allow it. */
@@ -105,7 +148,15 @@ internal class NodeIds private constructor() {
             if (src.namesTerms && g != null && s != null && p != null && o != null &&
                 g.isConcrete && s.isConcrete && p.isConcrete && o.isConcrete && !Quad.isUnionGraph(g)
             ) {
-                return TABLE.get().contains(src, g, s, p, o)
+                val table = TABLE.get()
+                if (!table.busy) {
+                    table.busy = true
+                    try {
+                        return table.contains(src, g, s, p, o)
+                    } finally {
+                        table.busy = false
+                    }
+                }
             }
             return withPattern(g, s, p, o) { b, n -> src.contains(b, n) }
         }

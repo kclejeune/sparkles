@@ -177,6 +177,84 @@ class JniCallsTest {
         }
     }
 
+    /** A datatype of the application's own, whose URI runs `probe` whenever it is read. */
+    private class ProbingDatatype(uri: String) : org.apache.jena.datatypes.BaseDatatype(uri) {
+        var probe: (() -> Unit)? = null
+        var probes = 0
+
+        override fun getURI(): String {
+            val p = probe
+            if (p != null) {
+                probe = null
+                try {
+                    probes++
+                    p()
+                } finally {
+                    probe = p
+                }
+            }
+            return super.getURI()
+        }
+    }
+
+    @Test
+    fun aProbeInsideAProbeLeavesTheKeptTermIdsAlone() {
+        val dsg = filled(10)
+        val (s, p) = iri("s0") to iri("p0")
+        val v = NodeFactory.createLiteralString("v0")
+        Txn.executeWrite(dsg) { dsg.add(iri("h"), iri("other"), p, v) }
+        val type = ProbingDatatype(ex + "probing")
+        val own = NodeFactory.createLiteralDT("x", type)
+        // each inner probe has a new object, so it looks its terms up and does not find them kept
+        type.probe = { assertFalse(dsg.contains(iri("g"), s, p, NodeFactory.createLiteralString("new${type.probes}"))) }
+        // The terms of the later probes are kept already, so those go by the kept ids alone.
+        val (s1, p1, v1) = Triple(iri("s1"), iri("p1"), NodeFactory.createLiteralString("v1"))
+        assertTrue(dsg.contains(iri("g"), s, p, v))
+        assertTrue(dsg.contains(iri("g"), s1, p1, v1))
+        // the outer probe names another graph, which must not get the id of the inner one's
+        assertFalse(dsg.contains(iri("h"), s, p, own))
+        assertFalse(dsg.contains(iri("h"), s, p, v))
+        assertTrue(dsg.contains(iri("g"), s, p, v))
+        // a subject that is a literal has no ids, and the outer probe must not take the inner one's
+        assertFalse(dsg.contains(iri("g"), own, p1, v))
+        assertTrue(dsg.contains(iri("g"), s1, p1, v1))
+        assertTrue(type.probes > 0)
+        // a probe that fails must not turn the table off or leave it half written
+        type.probe = { throw IllegalStateException("in the datatype") }
+        assertThrows(IllegalStateException::class.java) { dsg.contains(iri("h"), s, p, own) }
+        type.probe = null
+        assertTrue(containsAsFind(dsg, Quad.create(iri("g"), s, p, v)))
+        assertFalse(containsAsFind(dsg, Quad.create(iri("h"), s, p, v)))
+    }
+
+    /** A literal's value, which can be of any size whatever its lexical form is. */
+    private class Value(val content: ByteArray) {
+        override fun toString() = "v0"
+    }
+
+    @Test
+    fun keptTermIdsKeepNoNodeAlive() {
+        val dsg = filled(10)
+        fun probed(): List<WeakReference<out Any>> {
+            val value = Value(ByteArray(1 shl 20))
+            val byValue = NodeFactory.createLiteralByValue(value, org.apache.jena.datatypes.xsd.XSDDatatype.XSDstring)
+            val type = ProbingDatatype(ex + "large")
+            val own = NodeFactory.createLiteralDT("v0", type)
+            repeat(2) {
+                assertTrue(dsg.contains(iri("g"), iri("s0"), iri("p0"), byValue))
+                assertFalse(dsg.contains(iri("g"), iri("s0"), iri("p0"), own))
+            }
+            return listOf(WeakReference(value), WeakReference(type))
+        }
+        val gone = probed()
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (gone.any { it.get() != null } && System.nanoTime() < end) {
+            System.gc()
+            Thread.sleep(20)
+        }
+        for (ref in gone) assertNull(ref.get())
+    }
+
     @Test
     fun keptTermIdsStayWithTheirDatasetGraphAndTerm() {
         val a = filled(10)
