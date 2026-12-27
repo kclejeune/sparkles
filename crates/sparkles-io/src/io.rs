@@ -24,7 +24,7 @@ mod rdfxml_parallel_tests;
 mod rdfxml_split;
 
 /// Minimum bytes per chunk before splitting a document for parallel parsing.
-const PARALLEL_MIN_CHUNK: usize = 8 << 20;
+const PARALLEL_MIN_CHUNK: usize = 1 << 20;
 
 /// Input parsing policy. Streaming avoids a whole decompressed document buffer;
 /// individual terms and syntax-specific parser state still occupy memory.
@@ -1124,7 +1124,7 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let splittable = !src.lenient
         && matches!(
             format,
-            RdfFormat::NTriples | RdfFormat::NQuads | RdfFormat::Turtle
+            RdfFormat::NTriples | RdfFormat::NQuads | RdfFormat::Turtle | RdfFormat::TriG
         );
     let mapped_size = match src.data {
         SourceData::File(p) if codec == Codec::None => {
@@ -1322,6 +1322,41 @@ pub fn parse_triples_ref<E: FromIoError>(
     let err = |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
     let triple = |q: Quad| oxrdf::Triple::new(q.subject, q.predicate, q.object);
     let whole = |parser: RdfParser| -> std::result::Result<(Vec<oxrdf::Triple>, BTreeMap<String, String>), E> {
+        if format == RdfFormat::NTriples {
+            let mut out = Vec::new();
+            crate::fast_nt::parse_lines_owned(
+                slice,
+                format,
+                &parser,
+                src.graph,
+                src.lenient,
+                true,
+                None,
+                err,
+                |q| {
+                    out.push(triple(q));
+                    Ok(())
+                },
+            )?;
+            return Ok((out, BTreeMap::new()));
+        }
+        if format == RdfFormat::Turtle {
+            let mut out = Vec::new();
+            let prefixes = crate::fast_ttl::parse_ttl_slice_owned(
+                slice,
+                format,
+                &parser,
+                src.graph,
+                src.base,
+                src.lenient,
+                src.name,
+                |q| {
+                    out.push(triple(q));
+                    Ok(())
+                },
+            )?;
+            return Ok((out, prefixes));
+        }
         let mut p = parser.for_slice(slice);
         let mut out = Vec::new();
         for q in p.by_ref() {
@@ -1340,6 +1375,66 @@ pub fn parse_triples_ref<E: FromIoError>(
     // the triples of a chunk and the prefixes it ends with
     type Part = (Vec<oxrdf::Triple>, Vec<(String, String)>);
     match format {
+        RdfFormat::NTriples if !src.lenient => {
+            let parts: Vec<Vec<oxrdf::Triple>> = crate::fast_nt::split_line_chunks(slice, n)
+                .into_par_iter()
+                .map(|(chunk_start, chunk)| -> std::result::Result<_, E> {
+                    let mut out = Vec::new();
+                    crate::fast_nt::parse_lines_owned(
+                        chunk,
+                        format,
+                        &parser,
+                        src.graph,
+                        false,
+                        chunk_start == 0,
+                        None,
+                        err,
+                        |q| {
+                            out.push(triple(q));
+                            Ok(())
+                        },
+                    )?;
+                    Ok(out)
+                })
+                .collect::<std::result::Result<_, E>>()?;
+            let mut triples = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+            for t in parts {
+                triples.extend(t);
+            }
+            Ok((triples, BTreeMap::new()))
+        }
+        RdfFormat::Turtle if !src.lenient => {
+            if let Some(split) = crate::fast_ttl::split_ttl_trig(slice, false, false, src.base, n) {
+                let prefixes_ref = &split.prefixes;
+                let base_ref = &split.base;
+                let parts: Vec<Vec<oxrdf::Triple>> = split
+                    .chunks
+                    .into_par_iter()
+                    .map(|chunk| -> std::result::Result<_, E> {
+                        let mut out = Vec::new();
+                        crate::fast_ttl::parse_ttl_chunk_owned(
+                            chunk,
+                            false,
+                            src.graph,
+                            src.name,
+                            prefixes_ref.clone(),
+                            base_ref.clone(),
+                            |q| {
+                                out.push(triple(q));
+                                Ok(())
+                            },
+                        )?;
+                        Ok(out)
+                    })
+                    .collect::<std::result::Result<_, E>>()?;
+                let mut triples = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+                for t in parts {
+                    triples.extend(t);
+                }
+                return Ok((triples, split.prefixes.to_btree_map()));
+            }
+            whole(parser)
+        }
         RdfFormat::NTriples | RdfFormat::Turtle => {
             let parts: Vec<Part> = parser
                 .split_slice_for_parallel_parsing(slice, n)
@@ -1853,7 +1948,7 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let splittable = !src.lenient
         && matches!(
             format,
-            RdfFormat::NTriples | RdfFormat::NQuads | RdfFormat::Turtle
+            RdfFormat::NTriples | RdfFormat::NQuads | RdfFormat::Turtle | RdfFormat::TriG
         );
     let n = if splittable {
         (slice.len() / PARALLEL_MIN_CHUNK).clamp(1, parallelism.max(1))
@@ -1862,6 +1957,68 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     };
     let err = |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
     if n > 1 {
+        if matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
+            let chunks = crate::fast_nt::split_line_chunks(slice, n);
+            chunks.into_par_iter().try_for_each(
+                |(chunk_start, chunk)| -> std::result::Result<(), E> {
+                    let mut sink = make_sink();
+                    let mut meter = SliceMeter::new(on_read, chunk, chunk.len());
+                    crate::fast_nt::parse_lines_owned(
+                        chunk,
+                        format,
+                        &parser,
+                        src.graph,
+                        false,
+                        chunk_start == 0,
+                        None,
+                        err,
+                        |q| {
+                            meter.quad();
+                            sink.quad(q)
+                        },
+                    )?;
+                    meter.finish();
+                    sink.finish()
+                },
+            )?;
+            return Ok(BTreeMap::new());
+        }
+        if matches!(format, RdfFormat::Turtle | RdfFormat::TriG)
+            && let Some(split) = crate::fast_ttl::split_ttl_trig(
+                slice,
+                format == RdfFormat::TriG,
+                false,
+                src.base,
+                n,
+            )
+        {
+            let trig = format == RdfFormat::TriG;
+            let prefixes_ref = &split.prefixes;
+            let base_ref = &split.base;
+            let preamble_len = split.preamble_len;
+            split.chunks.into_par_iter().enumerate().try_for_each(
+                |(i, chunk)| -> std::result::Result<(), E> {
+                    let mut sink = make_sink();
+                    let share = chunk.len() + if i == 0 { preamble_len } else { 0 };
+                    let mut meter = SliceMeter::new(on_read, chunk.as_bytes(), share);
+                    crate::fast_ttl::parse_ttl_chunk_owned(
+                        chunk,
+                        trig,
+                        src.graph,
+                        src.name,
+                        prefixes_ref.clone(),
+                        base_ref.clone(),
+                        |q| {
+                            meter.quad();
+                            sink.quad(q)
+                        },
+                    )?;
+                    meter.finish();
+                    sink.finish()
+                },
+            )?;
+            return Ok(split.prefixes.to_btree_map());
+        }
         let parsers = parser.split_slice_for_parallel_parsing(slice, n);
         let share = slice.len() / parsers.len().max(1);
         parsers
@@ -2111,6 +2268,35 @@ fn parse_whole_slice<E: FromIoError>(
     slice: &[u8],
     mut sink: impl FnMut(Quad) -> std::result::Result<(), E>,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
+    let format = src.rdf_format()?;
+    if matches!(format, RdfFormat::NTriples | RdfFormat::NQuads) {
+        let err =
+            |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
+        crate::fast_nt::parse_lines_owned(
+            slice,
+            format,
+            &parser,
+            src.graph,
+            src.lenient,
+            true,
+            None,
+            err,
+            sink,
+        )?;
+        return Ok(BTreeMap::new());
+    }
+    if matches!(format, RdfFormat::Turtle | RdfFormat::TriG) {
+        return crate::fast_ttl::parse_ttl_slice_owned(
+            slice,
+            format,
+            &parser,
+            src.graph,
+            src.base,
+            src.lenient,
+            src.name,
+            sink,
+        );
+    }
     let mut parsed = parser.for_slice(slice);
     for q in parsed.by_ref() {
         sink(q.map_err(|e| E::from(Error::RdfParse(format!("{}: {e}", src.name))))?)?;
@@ -2604,16 +2790,17 @@ fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
             src.name
         )))
     };
-    for (seen, q) in parser.clone().for_slice(bytes).enumerate() {
-        if let Some(cancel) = cancelled
-            && (seen & 1023) == 0
-            && cancel.load(Ordering::Relaxed)
-        {
-            return Ok(());
-        }
-        sink.quad(q.map_err(|e| err(&e))?)?;
-    }
-    Ok(())
+    crate::fast_nt::parse_lines_owned(
+        bytes,
+        format,
+        parser,
+        src.graph,
+        src.lenient,
+        start == 0,
+        cancelled,
+        err,
+        |q| sink.quad(q),
+    )
 }
 
 fn open_stream_reader<'a, E: FromIoError>(
@@ -3448,6 +3635,9 @@ pub struct DataIssue {
 pub fn check_data(syntax: DataSyntax, text: &str, base: Option<&str>) -> Option<DataIssue> {
     match syntax {
         DataSyntax::Rdf(f) => {
+            if matches!(f, RdfFormat::NTriples | RdfFormat::NQuads) {
+                return crate::fast_nt::check_lines_fast(f, text);
+            }
             let mut parser = RdfParser::from_format(f);
             if let Some(b) = base {
                 parser = parser.with_base_iri(b).ok()?;

@@ -3,6 +3,9 @@
 //! RDF I/O.
 
 pub mod codec;
+pub mod fast_nt;
+pub mod fast_ttl;
+pub mod fast_validate;
 pub mod io;
 pub mod jena_formats;
 pub mod jsonld;

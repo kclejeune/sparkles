@@ -207,8 +207,178 @@ impl Scanner {
 
     /// Scan the next bytes; `Err(max)` once the document nests deeper than `max`.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), usize> {
+        match self.syntax {
+            Syntax::Turtle => self.feed_turtle(bytes),
+            Syntax::Json => self.feed_json(bytes),
+            Syntax::Xml => self.feed_xml(bytes),
+        }
+    }
+
+    fn feed_turtle(&mut self, bytes: &[u8]) -> Result<(), usize> {
+        const NORMAL_SPECIAL: [bool; 256] = {
+            let mut t = [false; 256];
+            t[b'<' as usize] = true;
+            t[b'>' as usize] = true;
+            t[b'#' as usize] = true;
+            t[b'\\' as usize] = true;
+            t[b'"' as usize] = true;
+            t[b'\'' as usize] = true;
+            t
+        };
+        const IRI_END: [bool; 256] = {
+            let mut t = [false; 256];
+            let mut b = 0usize;
+            while b <= b' ' as usize {
+                t[b] = true;
+                b += 1;
+            }
+            t[b'>' as usize] = true;
+            t[b'<' as usize] = true;
+            t[b'"' as usize] = true;
+            t[b'{' as usize] = true;
+            t[b'}' as usize] = true;
+            t[b'|' as usize] = true;
+            t[b'^' as usize] = true;
+            t[b'`' as usize] = true;
+            t
+        };
         let mut i = 0;
-        while i < bytes.len() {
+        let len = bytes.len();
+        while i < len {
+            match self.state {
+                State::Normal => {
+                    while i < len && !NORMAL_SPECIAL[bytes[i] as usize] {
+                        i += 1;
+                    }
+                    if i >= len {
+                        break;
+                    }
+                }
+                State::Iri => {
+                    while i < len && !IRI_END[bytes[i] as usize] {
+                        i += 1;
+                    }
+                    if i >= len {
+                        break;
+                    }
+                }
+                State::Comment => {
+                    if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[i..]) {
+                        i += off + 1;
+                        self.state = State::Normal;
+                        continue;
+                    }
+                    break;
+                }
+                State::Short(q) => {
+                    if let Some(off) = memchr::memchr3(q, b'\\', b'\n', &bytes[i..]) {
+                        if let Some(cr) = memchr::memchr(b'\r', &bytes[i..i + off]) {
+                            i += cr + 1;
+                            self.state = State::Normal;
+                            continue;
+                        }
+                        i += off;
+                    } else if let Some(cr) = memchr::memchr(b'\r', &bytes[i..]) {
+                        i += cr + 1;
+                        self.state = State::Normal;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                State::Long(q, 0) => {
+                    if let Some(off) = memchr::memchr2(q, b'\\', &bytes[i..]) {
+                        i += off;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if self.step(bytes[i])? {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_json(&mut self, bytes: &[u8]) -> Result<(), usize> {
+        const JSON_SPECIAL: [bool; 256] = {
+            let mut t = [false; 256];
+            t[b'[' as usize] = true;
+            t[b'{' as usize] = true;
+            t[b']' as usize] = true;
+            t[b'}' as usize] = true;
+            t[b'"' as usize] = true;
+            t
+        };
+        let mut i = 0;
+        let len = bytes.len();
+        while i < len {
+            match self.state {
+                State::Normal => {
+                    while i < len && !JSON_SPECIAL[bytes[i] as usize] {
+                        i += 1;
+                    }
+                    if i >= len {
+                        break;
+                    }
+                }
+                State::Str => {
+                    if let Some(off) = memchr::memchr2(b'"', b'\\', &bytes[i..]) {
+                        i += off;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if self.step(bytes[i])? {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_xml(&mut self, bytes: &[u8]) -> Result<(), usize> {
+        let mut i = 0;
+        let len = bytes.len();
+        while i < len {
+            match self.state {
+                State::Normal => {
+                    if let Some(off) = memchr::memchr(b'<', &bytes[i..]) {
+                        i += off;
+                    } else {
+                        break;
+                    }
+                }
+                State::Attribute(q) => {
+                    if let Some(off) = memchr::memchr(q, &bytes[i..]) {
+                        i += off + 1;
+                        self.state = State::StartTag;
+                        continue;
+                    }
+                    break;
+                }
+                State::EndTag => {
+                    if let Some(off) = memchr::memchr(b'>', &bytes[i..]) {
+                        i += off + 1;
+                        self.close();
+                        self.state = State::Normal;
+                        continue;
+                    }
+                    break;
+                }
+                State::Decl => {
+                    if let Some(off) = memchr::memchr(b'>', &bytes[i..]) {
+                        i += off + 1;
+                        self.state = State::Normal;
+                        continue;
+                    }
+                    break;
+                }
+                _ => {}
+            }
             if self.step(bytes[i])? {
                 i += 1;
             }
