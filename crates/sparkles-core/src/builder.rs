@@ -1278,33 +1278,39 @@ impl Builder {
                 order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let next = AtomicUsize::new(0);
                 let earliest_err = AtomicUsize::new(usize::MAX);
-                let results: Mutex<
-                    Vec<Option<std::result::Result<BTreeMap<String, String>, AddSourceError>>>,
-                > = Mutex::new((0..run_len).map(|_| None).collect());
-                std::thread::scope(|scope| {
-                    for _ in 0..concurrency {
-                        let order = &order;
-                        let next = &next;
-                        let earliest_err = &earliest_err;
-                        let results = &results;
-                        scope.spawn(move || {
-                            loop {
-                                let k = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(orig_idx, _)) = order.get(k) else {
-                                    break;
-                                };
-                                if orig_idx >= earliest_err.load(Ordering::Relaxed) {
-                                    continue;
-                                }
-                                let res = self.parse_document(&batch[orig_idx], concurrency);
-                                if res.is_err() {
-                                    earliest_err.fetch_min(orig_idx, Ordering::Relaxed);
-                                }
-                                results.lock()[orig_idx] = Some(res);
+                type DocResult = std::result::Result<BTreeMap<String, String>, AddSourceError>;
+                let results: Mutex<Vec<Option<DocResult>>> =
+                    Mutex::new((0..run_len).map(|_| None).collect());
+                self.workers
+                    .get()
+                    .map_err(|e| (start, AddSourceError::Sink(e)))?
+                    .install(|| {
+                        rayon::scope(|scope| {
+                            for _ in 0..concurrency {
+                                let order = &order;
+                                let next = &next;
+                                let earliest_err = &earliest_err;
+                                let results = &results;
+                                scope.spawn(move |_| {
+                                    loop {
+                                        let k = next.fetch_add(1, Ordering::Relaxed);
+                                        let Some(&(orig_idx, _)) = order.get(k) else {
+                                            break;
+                                        };
+                                        if orig_idx >= earliest_err.load(Ordering::Relaxed) {
+                                            continue;
+                                        }
+                                        let res =
+                                            self.parse_document(&batch[orig_idx], concurrency);
+                                        if res.is_err() {
+                                            earliest_err.fetch_min(orig_idx, Ordering::Relaxed);
+                                        }
+                                        results.lock()[orig_idx] = Some(res);
+                                    }
+                                });
                             }
                         });
-                    }
-                });
+                    });
                 let results = results.into_inner();
                 for (i, result) in results.into_iter().enumerate() {
                     let result = result.expect("every source up to earliest error was parsed");
@@ -3722,6 +3728,105 @@ mod tests {
     #[test]
     fn regroup_spill_from_single_global_worker() {
         finish_from_global(true);
+    }
+
+    // Two global Rayon workers saturate a 2-thread global pool while each loads
+    // separate >2 MiB compressed files via `parallel_compressed_run` and builds a
+    // 32,768-row medium POS regroup group (`16_384..65_536` rows with multiple
+    // nontrivial 8-bit buckets). Neither phase may submit work back to the global pool.
+    #[test]
+    fn parallel_compressed_and_medium_regroup_do_not_deadlock_saturated_global_pool() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        const ROOT: &str = "SPARKLES_SATURATED_GLOBAL_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(ROOT, dir.path())
+                .env("RAYON_NUM_THREADS", "2")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "saturated global pool child failed: {status}"
+            );
+            return;
+        };
+        assert_eq!(rayon::current_num_threads(), 2);
+        let root = PathBuf::from(root);
+
+        // Prepare two independent sets of two compressed files each. Each file
+        // decompresses past 2 MiB (`STREAM_CHUNK_BYTES`) and contributes 16,384
+        // triples on a shared predicate (`32,768` total rows in one POS regroup
+        // group across >16 distinct high-byte buckets).
+        let make_set = |set_id: usize| -> Vec<Source> {
+            let set_dir = root.join(format!("set-{set_id}"));
+            std::fs::create_dir_all(&set_dir).unwrap();
+            (0..2usize)
+                .map(|part| {
+                    let path = set_dir.join(format!("part-{part}.nt.gz"));
+                    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+                    for j in 0..16_384u64 {
+                        let id = (part as u64) * 16_384 + j;
+                        let obj = (id * 2654435761) & 0x0FFF_FFFF;
+                        writeln!(
+                            gz,
+                            "<http://example.org/dataset/{set_id}/subject/{id:08}> <http://example.org/p> \"{:064}\"^^<http://example.org/t/{}> .",
+                            obj,
+                            obj & 0xFF
+                        )
+                        .unwrap();
+                    }
+                    let compressed = gz.finish().unwrap();
+                    std::fs::write(&path, compressed).unwrap();
+                    let mut src = Source::from_path(&path, None).unwrap();
+                    src.lenient = set_id == 0;
+                    src
+                })
+                .collect()
+        };
+        let sets = [make_set(0), make_set(1)];
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (set_id, sources) in sets.into_iter().enumerate() {
+            let barrier = barrier.clone();
+            let tx = tx.clone();
+            let out_dir = root.join(format!("out-{set_id}"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+            rayon::spawn(move || {
+                // Ensure both global Rayon threads are simultaneously occupied.
+                barrier.wait();
+                let res = (|| -> Result<u64> {
+                    let opts = BuildOptions::new()
+                        .with_threads(2)
+                        .with_memory_budget(2048 << 20);
+                    let builder = Builder::new(&out_dir, opts)?;
+                    assert!(
+                        lines::parallel_compressed_run(&sources, builder.memory).is_some(),
+                        "expected parallel_compressed_run to activate"
+                    );
+                    builder
+                        .add_sources_classified(&sources)
+                        .map_err(|(_, e)| e.into_inner())?;
+                    let meta = builder.finish()?;
+                    assert_eq!(PermIndex::open(&out_dir, Perm::Pos)?.rows, 32_768);
+                    Ok(meta.quads)
+                })();
+                let _ = tx.send((set_id, res));
+            });
+        }
+        drop(tx);
+        for _ in 0..2 {
+            let (set_id, res) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("saturated 2-worker global Rayon pool deadlocked");
+            assert_eq!(res.unwrap(), 32_768, "set {set_id} row count mismatch");
+        }
     }
 
     #[test]

@@ -1071,7 +1071,7 @@ impl<'a, const N: usize> Regroup<'a, N> {
                 self.pool
                     .install(|| super::sort::par_radix_sort(&mut self.buf));
             } else if self.buf.len() > 256 {
-                super::sort::par_radix_sort(&mut self.buf);
+                super::sort::seq_radix_sort(&mut self.buf);
             } else {
                 self.buf.sort_unstable();
             }

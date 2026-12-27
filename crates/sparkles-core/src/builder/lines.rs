@@ -155,6 +155,26 @@ struct LineScratch {
     g: String,
 }
 
+impl LineScratch {
+    const MAX_RETAINED: usize = 4096;
+
+    #[inline]
+    fn release_oversized(&mut self) {
+        for buf in [
+            &mut self.s,
+            &mut self.p,
+            &mut self.o,
+            &mut self.dt,
+            &mut self.lang,
+            &mut self.g,
+        ] {
+            if buf.capacity() > Self::MAX_RETAINED {
+                *buf = String::new();
+            }
+        }
+    }
+}
+
 #[inline]
 fn skip_ws(rest: &mut &str) {
     let bytes = rest.as_bytes();
@@ -516,6 +536,12 @@ fn take_literal<'a>(
         if crate::sparql::cdt::is_cdt(dt) {
             return None;
         }
+        if !lenient
+            && (dt == oxrdf::vocab::rdf::LANG_STRING.as_str()
+                || dt == oxrdf::vocab::rdf::DIR_LANG_STRING.as_str())
+        {
+            return None;
+        }
         if dt == xsd::STRING.as_str() {
             Some(LiteralRef::new_simple_literal(value))
         } else {
@@ -645,7 +671,10 @@ fn fast_prefix<S: LineSink, const NQ: bool, const LENIENT: bool>(
             };
             match parse_line_into(line_str, NQ, LENIENT, &mut scratch) {
                 LineResult::Skip => {}
-                LineResult::Record(row) => sink.0.record(row)?,
+                LineResult::Record(row) => {
+                    sink.0.record(row)?;
+                    scratch.release_oversized();
+                }
                 LineResult::Fallback => {
                     // Keep a preceding separator so a BOM inside a document
                     // cannot become an initial BOM in the suffix parser.
@@ -746,9 +775,12 @@ pub(super) fn parse<S: LineSink>(
                                 LineResult::Skip => consumed = end + 1,
                                 LineResult::Record(row) => {
                                     sink.0.record(row)?;
+                                    scratch.release_oversized();
                                     consumed = end + 1;
                                 }
-                                LineResult::Fallback => {}
+                                LineResult::Fallback => {
+                                    scratch.release_oversized();
+                                }
                             }
                         }
                         if consumed - reported >= REPORT
@@ -2000,7 +2032,7 @@ mod tests {
             "<http://ex.org/s2> <http://ex.org/p14> \"[1, 2]\"^^<http://w3id.org/awslabs/neptune/SPARQL-CDTs/List> .\n",
         );
 
-        let load_terms = |mode: crate::io::ParseMode, lenient: bool| -> Vec<String> {
+        let load_bulk = |mode: crate::io::ParseMode, lenient: bool| -> Vec<String> {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("sample.nq.gz");
             std::fs::write(&path, gzip(corpus.as_bytes())).unwrap();
@@ -2008,6 +2040,7 @@ mod tests {
             src.parse_mode = mode;
             src.lenient = lenient;
             let store = crate::store::Store::in_memory(crate::store::StoreOptions {
+                bulk_threshold: 0,
                 build: BuildOptions {
                     threads: 2,
                     ..Default::default()
@@ -2016,51 +2049,169 @@ mod tests {
             });
             store.load(&[src]).unwrap();
             let snap = store.snapshot();
-            let mut out = Vec::new();
+            // Verify blank-node identity relationships directly:
+            // _:b1 <p11> _:b2 _:g2 and _:b2 <p12> <o#frag> <g1>.
+            let mut p11 = None;
+            let mut p12_subj = None;
+            let mut ground = Vec::new();
             snap.for_each_quad(|q| {
-                let fmt_id = |id: crate::id::Id| {
-                    let t = snap.term(id).unwrap();
-                    match t {
-                        oxrdf::Term::BlankNode(_) => "_:BLANK".to_string(),
-                        other => other.to_string(),
-                    }
+                let s = snap.term(q[0]).unwrap();
+                let p = snap.term(q[1]).unwrap();
+                let o = snap.term(q[2]).unwrap();
+                let g = if q[3] == crate::id::Id::DEFAULT_GRAPH {
+                    None
+                } else {
+                    Some(snap.term(q[3]).unwrap())
                 };
-                out.push(format!(
-                    "{} {} {} {}",
-                    fmt_id(q[0]),
-                    fmt_id(q[1]),
-                    fmt_id(q[2]),
-                    if q[3] == crate::id::Id::DEFAULT_GRAPH {
-                        "DEFAULT".to_string()
-                    } else {
-                        fmt_id(q[3])
-                    }
-                ));
+                if p.to_string() == "<http://ex.org/p11>" {
+                    p11 = Some((q[0], q[2], q[3]));
+                    assert!(matches!(s, oxrdf::Term::BlankNode(_)));
+                    assert!(matches!(o, oxrdf::Term::BlankNode(_)));
+                    assert!(matches!(g, Some(oxrdf::Term::BlankNode(_))));
+                } else if p.to_string() == "<http://ex.org/p12>" {
+                    p12_subj = Some(q[0]);
+                    assert!(matches!(s, oxrdf::Term::BlankNode(_)));
+                    assert_eq!(o.to_string(), "<http://ex.org/o#frag>");
+                    assert_eq!(g.as_ref().unwrap().to_string(), "<http://ex.org/g1>");
+                } else {
+                    ground.push(format!(
+                        "{s} {p} {o} {}",
+                        g.map_or_else(|| "DEFAULT".to_string(), |t| t.to_string())
+                    ));
+                }
                 Ok(())
             })
             .unwrap();
-            out.sort();
-            out
+            let (b1, b2, g2) = p11.expect("p11 blank-node quad present");
+            assert_ne!(
+                b1, b2,
+                "subject and object blank nodes must remain distinct"
+            );
+            assert_ne!(b1, g2, "subject and graph blank nodes must remain distinct");
+            assert_ne!(b2, g2, "object and graph blank nodes must remain distinct");
+            assert_eq!(
+                p12_subj,
+                Some(b2),
+                "p12 subject must preserve identity with p11 object"
+            );
+            ground.sort();
+            ground
         };
 
-        let expected = load_terms(crate::io::ParseMode::Buffered, false);
-        assert_eq!(expected.len(), 14);
-        assert_eq!(load_terms(crate::io::ParseMode::Auto, false), expected);
-        assert_eq!(load_terms(crate::io::ParseMode::Auto, true), expected);
+        let expected = load_bulk(crate::io::ParseMode::Buffered, false);
+        assert_eq!(expected.len(), 12);
+        assert_eq!(load_bulk(crate::io::ParseMode::Auto, false), expected);
+        assert_eq!(load_bulk(crate::io::ParseMode::Auto, true), expected);
 
-        // Strict rejects unescaped spaces inside IRIs; lenient accepts them.
+        // Strict bulk load rejects unescaped spaces inside IRIs; lenient accepts them.
         let bad_iri = "<http://ex.org/has space> <http://ex.org/p> \"ok\" .\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lenient.nt");
         std::fs::write(&path, bad_iri).unwrap();
         let mut strict_src = Source::from_path(&path, None).unwrap();
         strict_src.lenient = false;
-        let strict_store = crate::store::Store::in_memory(Default::default());
+        let strict_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        });
         assert!(strict_store.load(&[strict_src]).is_err());
         let mut lenient_src = Source::from_path(&path, None).unwrap();
         lenient_src.lenient = true;
-        let lenient_store = crate::store::Store::in_memory(Default::default());
+        let lenient_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        });
         assert_eq!(lenient_store.load(&[lenient_src]).unwrap(), 1);
+    }
+
+    #[test]
+    fn explicit_rdf_lang_datatypes_rejected_in_strict_and_accepted_in_lenient_bulk_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, dt) in [
+            ("langString", oxrdf::vocab::rdf::LANG_STRING.as_str()),
+            ("dirLangString", oxrdf::vocab::rdf::DIR_LANG_STRING.as_str()),
+        ] {
+            let line = format!("<http://ex.org/s> <http://ex.org/p> \"hello\"^^<{dt}> .\n");
+            let nt_path = dir.path().join(format!("{name}.nt"));
+            let gz_path = dir.path().join(format!("{name}.nt.gz"));
+            std::fs::write(&nt_path, line.as_bytes()).unwrap();
+            std::fs::write(&gz_path, gzip(line.as_bytes())).unwrap();
+
+            for path in [&nt_path, &gz_path] {
+                for mode in [crate::io::ParseMode::Auto, crate::io::ParseMode::Buffered] {
+                    let mut strict_src = Source::from_path(path, None).unwrap();
+                    strict_src.lenient = false;
+                    strict_src.parse_mode = mode;
+                    let strict_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+                        bulk_threshold: 0,
+                        build: BuildOptions {
+                            threads: 2,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    let err = strict_store.load(&[strict_src]).unwrap_err();
+                    assert!(
+                        matches!(err, Error::RdfParse(_)),
+                        "expected strict RdfParse for {name} ({mode:?}): {err}"
+                    );
+                }
+
+                let load_lenient = |mode: crate::io::ParseMode| -> Vec<String> {
+                    let mut src = Source::from_path(path, None).unwrap();
+                    src.lenient = true;
+                    src.parse_mode = mode;
+                    let store = crate::store::Store::in_memory(crate::store::StoreOptions {
+                        bulk_threshold: 0,
+                        build: BuildOptions {
+                            threads: 2,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    assert_eq!(store.load(&[src]).unwrap(), 1);
+                    let snap = store.snapshot();
+                    let mut out = Vec::new();
+                    snap.for_each_quad(|q| {
+                        out.push(format!(
+                            "{} {} {}",
+                            snap.term(q[0]).unwrap(),
+                            snap.term(q[1]).unwrap(),
+                            snap.term(q[2]).unwrap(),
+                        ));
+                        Ok(())
+                    })
+                    .unwrap();
+                    out
+                };
+                assert_eq!(
+                    load_lenient(crate::io::ParseMode::Auto),
+                    load_lenient(crate::io::ParseMode::Buffered),
+                    "lenient parity mismatch for {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_scratch_releases_oversized_buffers_between_records() {
+        let mut scratch = LineScratch::default();
+        let big_iri = format!("http://ex.org/{}\\u0030", "a".repeat(16 * 1024));
+        let big_lit = format!("{}\\nend", "b".repeat(16 * 1024));
+        let line = format!("<{big_iri}> <http://ex.org/p> \"{big_lit}\" .");
+        assert!(matches!(
+            parse_line_into(&line, false, false, &mut scratch),
+            LineResult::Record(_)
+        ));
+        assert!(scratch.s.capacity() > LineScratch::MAX_RETAINED);
+        assert!(scratch.o.capacity() > LineScratch::MAX_RETAINED);
+        scratch.release_oversized();
+        assert!(scratch.s.capacity() <= LineScratch::MAX_RETAINED);
+        assert!(scratch.p.capacity() <= LineScratch::MAX_RETAINED);
+        assert!(scratch.o.capacity() <= LineScratch::MAX_RETAINED);
+        assert!(scratch.dt.capacity() <= LineScratch::MAX_RETAINED);
+        assert!(scratch.lang.capacity() <= LineScratch::MAX_RETAINED);
+        assert!(scratch.g.capacity() <= LineScratch::MAX_RETAINED);
     }
 
     #[test]
@@ -2083,12 +2234,15 @@ mod tests {
         assert_eq!(document_window(&large_sources, plan), 1);
         assert_eq!(parallel_compressed_run(&large_sources, plan), Some((4, 4)));
 
-        // Functional parity: 6 compressed files loaded concurrently vs serially,
-        // with per-file blank node scoping and escaping.
+        // Functional parity under bulk load (`bulk_threshold: 0`): 6 compressed files
+        // loaded concurrently vs serially, verifying per-file blank-node scoping and
+        // exact structural isomorphism.
         let real_sources: Vec<_> = (0..6)
             .map(|i| {
                 let path = dir.path().join(format!("part-{i}.nt.gz"));
-                let mut doc = format!("# file {i}\n_:local <http://ex.org/self> _:local .\n");
+                let mut doc = format!(
+                    "# file {i}\n_:local <http://ex.org/self> _:local .\n_:local <http://ex.org/file> <http://ex.org/f{i}> .\n"
+                );
                 for j in 0..200 {
                     doc.push_str(&format!(
                         "<http://ex.org/s{i}_{j}> <http://ex.org/p> \"val\\n{j}\"@en .\n"
@@ -2102,42 +2256,68 @@ mod tests {
             .collect();
 
         let par_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            bulk_threshold: 0,
             build: BuildOptions {
                 threads: 4,
                 ..Default::default()
             },
             ..Default::default()
         });
-        assert_eq!(par_store.load(&real_sources).unwrap(), 6 * 201);
+        assert_eq!(par_store.load(&real_sources).unwrap(), 6 * 202);
 
         let ser_store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            bulk_threshold: 0,
             build: BuildOptions {
                 threads: 1,
                 ..Default::default()
             },
             ..Default::default()
         });
-        assert_eq!(ser_store.load(&real_sources).unwrap(), 6 * 201);
-        let collect_terms = |store: &crate::store::Store| -> Vec<String> {
+        assert_eq!(ser_store.load(&real_sources).unwrap(), 6 * 202);
+
+        // Verify exact ground triples and exact per-file blank-node scoping/identity:
+        // 6 distinct blank nodes, each with a self-loop and a unique <http://ex.org/f{i}> tag.
+        let check_graph = |store: &crate::store::Store| -> (Vec<String>, BTreeMap<String, bool>) {
             let snap = store.snapshot();
-            let mut out = Vec::new();
+            let mut ground = Vec::new();
+            let mut self_loops = std::collections::HashSet::new();
+            let mut bnode_to_file = std::collections::HashMap::new();
             snap.for_each_quad(|q| {
-                let fmt_id = |id: crate::id::Id| match snap.term(id).unwrap() {
-                    oxrdf::Term::BlankNode(_) => "_:B".to_string(),
-                    other => other.to_string(),
-                };
-                out.push(format!(
-                    "{} {} {}",
-                    fmt_id(q[0]),
-                    fmt_id(q[1]),
-                    fmt_id(q[2])
-                ));
+                let s = snap.term(q[0]).unwrap();
+                let p = snap.term(q[1]).unwrap();
+                let o = snap.term(q[2]).unwrap();
+                match p.to_string().as_str() {
+                    "<http://ex.org/self>" => {
+                        assert!(matches!(s, oxrdf::Term::BlankNode(_)));
+                        assert_eq!(q[0], q[2], "blank-node self-loop must match its own id");
+                        assert!(self_loops.insert(q[0]));
+                    }
+                    "<http://ex.org/file>" => {
+                        assert!(matches!(s, oxrdf::Term::BlankNode(_)));
+                        assert!(bnode_to_file.insert(q[0], o.to_string()).is_none());
+                    }
+                    _ => ground.push(format!("{s} {p} {o}")),
+                }
                 Ok(())
             })
             .unwrap();
-            out.sort();
-            out
+            assert_eq!(
+                self_loops.len(),
+                6,
+                "each file must have its own blank node"
+            );
+            assert_eq!(bnode_to_file.len(), 6);
+            let mut files = BTreeMap::new();
+            for (bn, file_iri) in bnode_to_file {
+                assert!(files.insert(file_iri, self_loops.contains(&bn)).is_none());
+            }
+            ground.sort();
+            (ground, files)
         };
-        assert_eq!(collect_terms(&par_store), collect_terms(&ser_store));
+        let (par_ground, par_files) = check_graph(&par_store);
+        let (ser_ground, ser_files) = check_graph(&ser_store);
+        assert_eq!(par_ground, ser_ground);
+        assert_eq!(par_files, ser_files);
+        assert!(par_files.values().all(|&has_loop| has_loop));
     }
 }

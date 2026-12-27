@@ -2990,9 +2990,11 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         return sink.finish();
     }
 
-    // Never park a Rayon worker thread on a Condvar: when already inside Rayon or when
-    // the Rayon pool has at most one thread, parse remaining chunks inline on the caller.
-    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
+    // Never park a Rayon worker thread on a Condvar, and never dispatch to Rayon when
+    // only one worker was requested (such as concurrent single-worker document slots):
+    // parse remaining chunks inline on the caller thread.
+    if workers <= 1 || rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1
+    {
         let sink = make_sink();
         return parse_stream_inline(
             src,

@@ -292,38 +292,49 @@ impl<const N: usize> RadixKey for [u64; N] {
 /// Word-level `or`/`and` scans jump directly past leading constant bytes (e.g. fixed tags
 /// or zero high bytes on 64-bit IDs), histograms run in parallel on large slices, and
 /// cycle-following in-place scatter halves memory writes before recursing in parallel
-/// across the 256 buckets.
+/// across the 256 buckets. Callers must execute this inside a builder-owned Rayon pool.
 pub(super) fn par_radix_sort<T: RadixKey>(rows: &mut [T]) {
-    msd_radix(rows, 0);
+    msd_radix::<T, true>(rows, 0);
 }
 
-fn find_first_diff_byte<T: RadixKey>(rows: &[T], start_byte: usize) -> Option<usize> {
+/// Strictly sequential in-place 8-bit American Flag MSD radix sort. Never touches any
+/// Rayon pool, avoiding global-pool deadlocks for medium-sized groups run outside a
+/// builder-owned pool.
+pub(super) fn seq_radix_sort<T: RadixKey>(rows: &mut [T]) {
+    msd_radix::<T, false>(rows, 0);
+}
+
+fn find_first_diff_byte<T: RadixKey, const PARALLEL: bool>(
+    rows: &[T],
+    start_byte: usize,
+) -> Option<usize> {
     let mut w = start_byte / 8;
     let bit_off = (start_byte % 8) * 8;
     while w < T::WORDS {
-        let (or_bits, and_bits) = if rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
-            rows.par_chunks(32_768)
-                .map(|chunk| {
-                    let mut or_v = 0u64;
-                    let mut and_v = u64::MAX;
-                    for k in chunk {
-                        let v = k.word(w);
-                        or_v |= v;
-                        and_v &= v;
-                    }
-                    (or_v, and_v)
-                })
-                .reduce(|| (0u64, u64::MAX), |(o1, a1), (o2, a2)| (o1 | o2, a1 & a2))
-        } else {
-            let mut or_v = 0u64;
-            let mut and_v = u64::MAX;
-            for k in rows {
-                let v = k.word(w);
-                or_v |= v;
-                and_v &= v;
-            }
-            (or_v, and_v)
-        };
+        let (or_bits, and_bits) =
+            if PARALLEL && rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
+                rows.par_chunks(32_768)
+                    .map(|chunk| {
+                        let mut or_v = 0u64;
+                        let mut and_v = u64::MAX;
+                        for k in chunk {
+                            let v = k.word(w);
+                            or_v |= v;
+                            and_v &= v;
+                        }
+                        (or_v, and_v)
+                    })
+                    .reduce(|| (0u64, u64::MAX), |(o1, a1), (o2, a2)| (o1 | o2, a1 & a2))
+            } else {
+                let mut or_v = 0u64;
+                let mut and_v = u64::MAX;
+                for k in rows {
+                    let v = k.word(w);
+                    or_v |= v;
+                    and_v &= v;
+                }
+                (or_v, and_v)
+            };
         let mut diff = or_bits ^ and_bits;
         if w == start_byte / 8 && bit_off > 0 {
             diff &= u64::MAX >> bit_off;
@@ -337,7 +348,7 @@ fn find_first_diff_byte<T: RadixKey>(rows: &[T], start_byte: usize) -> Option<us
 }
 
 // In-place 8-bit American Flag MSD radix sort with cycle-following scatter.
-fn msd_radix<T: RadixKey>(rows: &mut [T], mut byte: usize) {
+fn msd_radix<T: RadixKey, const PARALLEL: bool>(rows: &mut [T], mut byte: usize) {
     const LEAF: usize = 512;
     let total_bytes = T::WORDS * 8;
     if rows.len() <= LEAF {
@@ -349,13 +360,13 @@ fn msd_radix<T: RadixKey>(rows: &mut [T], mut byte: usize) {
     }
     // Skip leading constant bytes at word boundaries or on large slices in one scan.
     if byte.is_multiple_of(8) || rows.len() >= 65_536 {
-        let Some(next_byte) = find_first_diff_byte(rows, byte) else {
+        let Some(next_byte) = find_first_diff_byte::<T, PARALLEL>(rows, byte) else {
             return;
         };
         byte = next_byte;
     }
     while byte < total_bytes {
-        let counts = if rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
+        let counts = if PARALLEL && rows.len() >= 65_536 && rayon::current_num_threads() > 1 {
             rows.par_chunks(32_768)
                 .map(|chunk| {
                     let mut c = [0usize; 256];
@@ -409,7 +420,7 @@ fn msd_radix<T: RadixKey>(rows: &mut [T], mut byte: usize) {
             }
         }
         if byte + 1 < total_bytes {
-            let parallel = rows.len() >= 16_384 && rayon::current_num_threads() > 1;
+            let parallel = PARALLEL && rows.len() >= 16_384 && rayon::current_num_threads() > 1;
             let mut rest = rows;
             if parallel {
                 let mut parts = Vec::new();
@@ -422,13 +433,13 @@ fn msd_radix<T: RadixKey>(rows: &mut [T], mut byte: usize) {
                 }
                 parts
                     .into_par_iter()
-                    .for_each(|part| msd_radix(part, byte + 1));
+                    .for_each(|part| msd_radix::<T, true>(part, byte + 1));
             } else {
                 for n in counts.into_iter().filter(|&n| n > 0) {
                     let (part, tail) = rest.split_at_mut(n);
                     rest = tail;
                     if n > 1 {
-                        msd_radix(part, byte + 1);
+                        msd_radix::<T, false>(part, byte + 1);
                     }
                 }
             }

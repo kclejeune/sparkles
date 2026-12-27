@@ -6,7 +6,7 @@
 use super::*;
 use crate::builder::ParseDisk;
 
-const RUN: &[u8; 8] = b"VOC-RN01";
+const RUN: &[u8; 8] = b"VOC-RN02";
 const MAP: &[u8; 8] = b"VOC-MP01";
 
 enum Source {
@@ -339,4 +339,27 @@ pub(super) fn merge(
             reads: AtomicUsize::new(0),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_legacy_and_unknown_vocab_run_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        for magic in [b"VOC-RN01", b"VOC-RN99"] {
+            let path = dir.path().join("bad.run");
+            std::fs::write(&path, magic).unwrap();
+            let src = Source::Run {
+                path: tempfile::TempPath::try_from_path(&path).unwrap(),
+                keys: 1,
+                max_key: 8,
+            };
+            let err = cursors(&[src], &[], &|| Ok(()))
+                .err()
+                .expect("legacy/unknown run magic must be refused");
+            assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        }
+    }
 }
