@@ -80,6 +80,10 @@ graph name, so the same term can describe an edge found in several graphs.
 | The trace publisher retracts its review. | Present | The design review remains. |
 | The catalog retires the edge. | Absent | The design review remains. |
 
+A query for the latest review also needs an ordering rule. Two reports can carry the
+same timestamp. A stable review identifier breaks ties for display, while a policy
+that requires independent agreement can retain both reports.
+
 A system that derives the catalog from approved reviews needs a separate maintenance
 rule. It removes an edge when the last approved source withdraws support. Ordinary RDF
 deletion removes only the selected triples. [Cited agent memory](../../use-cases/agent-memory.md)

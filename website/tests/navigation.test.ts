@@ -57,14 +57,35 @@ test("each docs section opens with a landing page that links to its focused page
   for (const section of DOC_SECTIONS.slice(0, 5)) {
     const landing = section.overview;
     assert.ok(landing.sources[0].endsWith("/README.md"), section.label);
-    // The Learn landing page is a lesson index with an order of its own.
-    if (section.label === "Learn") continue;
     const text = docsSite.preparePage(landing).render;
     const groups = (section.groups ?? [])
       .filter((group) => !group.collapsed)
       .map((group) => group.overview ?? group.pages[0]!);
     for (const { id } of [...section.pages, ...groups]) {
       assert.ok(text.includes(`](${routeOf(id)}`), `${section.label} should link to ${routeOf(id)}`);
+    }
+  }
+});
+
+test("the Learn map and chapter overviews link to every section in sidebar order", () => {
+  const learn = DOC_SECTIONS.find((section) => section.label === "Learn")!;
+  const groups = learn.groups ?? [];
+  assert.deepEqual(groups.map((group) => group.overview?.id), [
+    "learn/rdf-graphs", "learn/sparql", "learn/ontologies-and-reasoning",
+    "learn/validation/index", "learn/analytics/index", "learn/internals/index", "use-cases/index",
+  ]);
+  const map = docsSite.preparePage(learn.overview).render.split("## Chapter map")[1]!;
+  let previous = -1;
+  for (const chapter of groups.slice(0, -1)) {
+    const overview = chapter.overview!;
+    const intro = docsSite.preparePage(overview).render;
+    assert.ok(chapter.pages.length >= 3, chapter.label);
+    for (const doc of [overview, ...chapter.pages]) {
+      const link = `](${routeOf(doc.id)})`;
+      const position = map.indexOf(link);
+      assert.ok(position > previous, `Missing or misplaced chapter map link ${link}`);
+      previous = position;
+      if (doc !== overview) assert.ok(intro.includes(link), `${chapter.label} should link to ${doc.id}`);
     }
   }
 });

@@ -108,14 +108,72 @@ const USE_CASES: DocSection = {
 const LEARN: TopSection = {
   label: "Learn",
   icon: "ph:graduation-cap",
-  summary: "Learn RDF, SPARQL and OWL, then find a use case.",
+  summary: "Study RDF, queries, reasoning, validation, analytics and storage.",
   overview: page("learn/index", "Introduction to the Semantic Web", "learn/README.md"),
-  pages: [
-    page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
-    page("learn/sparql", "SPARQL", "learn/sparql.md"),
-    page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
+  pages: [],
+  groups: [
+    {
+      label: "1. RDF and knowledge graphs",
+      collapsed: true,
+      overview: page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
+      pages: [
+        page("learn/rdf/serialization-and-syntax", "Serialization and syntax", "learn/rdf/serialization-and-syntax.md"),
+        page("learn/rdf/rdf-12-and-provenance", "RDF 1.2 and provenance", "learn/rdf/rdf-12-and-provenance.md"),
+        page("learn/rdf/modeling-and-vocabularies", "Identity and vocabularies", "learn/rdf/modeling-and-vocabularies.md"),
+      ],
+    },
+    {
+      label: "2. SPARQL queries and updates",
+      collapsed: true,
+      overview: page("learn/sparql", "SPARQL", "learn/sparql.md"),
+      pages: [
+        page("learn/sparql/algebra-and-evaluation", "Algebra and evaluation", "learn/sparql/algebra-and-evaluation.md"),
+        page("learn/sparql/property-paths-and-aggregates", "Paths and aggregates", "learn/sparql/property-paths-and-aggregates.md"),
+        page("learn/sparql/updates-federation-and-time", "Updates, federation and time", "learn/sparql/updates-federation-and-time.md"),
+      ],
+    },
+    {
+      label: "3. Ontologies and reasoning",
+      collapsed: true,
+      overview: page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
+      pages: [
+        page("learn/reasoning/profiles-and-complexity", "Profiles and complexity", "learn/reasoning/profiles-and-complexity.md"),
+        page("learn/reasoning/tableau-and-classification", "Tableau reasoning and classification", "learn/reasoning/tableau-and-classification.md"),
+        page("learn/reasoning/proofs-and-maintenance", "Proofs and maintenance", "learn/reasoning/proofs-and-maintenance.md"),
+      ],
+    },
+    {
+      label: "4. Structural validation",
+      collapsed: true,
+      overview: page("learn/validation/index", "Structural validation", "learn/validation/README.md"),
+      pages: [
+        page("learn/validation/shacl-shapes-and-constraints", "SHACL shapes and constraints", "learn/validation/shacl-shapes-and-constraints.md"),
+        page("learn/validation/shex-and-schema-design", "ShEx and schema design", "learn/validation/shex-and-schema-design.md"),
+        page("learn/validation/combining-reasoning-and-validation", "Reasoning and validation", "learn/validation/combining-reasoning-and-validation.md"),
+      ],
+    },
+    {
+      label: "5. Search and analytics",
+      collapsed: true,
+      overview: page("learn/analytics/index", "Search and analytics", "learn/analytics/README.md"),
+      pages: [
+        page("learn/analytics/full-text-and-vector-search", "Full-text and vector search", "learn/analytics/full-text-and-vector-search.md"),
+        page("learn/analytics/geosparql-and-spatial-graphs", "GeoSPARQL and spatial graphs", "learn/analytics/geosparql-and-spatial-graphs.md"),
+        page("learn/analytics/graph-algorithms", "Graph algorithms", "learn/analytics/graph-algorithms.md"),
+      ],
+    },
+    {
+      label: "6. Storage and governance",
+      collapsed: true,
+      overview: page("learn/internals/index", "Storage and governance", "learn/internals/README.md"),
+      pages: [
+        page("learn/internals/indexing-and-query-execution", "Indexes and execution", "learn/internals/indexing-and-query-execution.md"),
+        page("learn/internals/mvcc-wal-and-branches", "Snapshots, WAL and branches", "learn/internals/mvcc-wal-and-branches.md"),
+        page("learn/internals/incremental-views-and-access-control", "Views and access control", "learn/internals/incremental-views-and-access-control.md"),
+      ],
+    },
+    USE_CASES,
   ],
-  groups: [USE_CASES],
 };
 
 const GUIDES: TopSection = {

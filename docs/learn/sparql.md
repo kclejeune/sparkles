@@ -7,10 +7,10 @@ description: Query and update RDF graphs from scratch with SPARQL patterns, filt
 A service dependency query matches edges against a pattern. SPARQL, the W3C query
 and update language for RDF, binds variables in that pattern to terms in the graph.
 
-[Query algebra](sparql/algebra-and-evaluation.md) explains which bindings survive a join.
-[Paths and aggregates](sparql/property-paths-and-aggregates.md) counts dependencies
-across several hops. [Updates and federation](sparql/updates-federation-and-time.md)
-examines which inputs a historical query can reproduce.
+The [query algebra](sparql/algebra-and-evaluation.md) determines which bindings
+survive a join. [Paths and aggregates](sparql/property-paths-and-aggregates.md)
+give a dependency count across several hops. A [federated query](sparql/updates-federation-and-time.md)
+can also depend on inputs outside the local snapshot.
 
 The examples use the [operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset).
 Upload `ops-memory.trig` to a fresh dataset and run the queries in the Query page.
@@ -22,7 +22,7 @@ starter queries and different results.
 ### Basic triple patterns and implicit joins
 
 A basic triple pattern replaces one or more terms with variables and matches against
-stored edges:
+stored edges.
 
 ```mermaid
 flowchart TD
@@ -57,7 +57,7 @@ SPARQL joins them automatically with no `JOIN` keyword or foreign-key column.
 #### `FILTER` and `OPTIONAL`
 
 An inner join drops any service missing a runbook. Combining `FILTER` with `OPTIONAL`
-keeps English labels while preserving `ops:refund-worker` with an empty `?runbook`:
+keeps English labels while preserving `ops:refund-worker` with an empty `?runbook`.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -80,7 +80,7 @@ ORDER BY ?name
 
 #### `UNION` and `BIND`
 
-Alternative branches merge with `UNION`, and `BIND` computes a derived column value:
+Alternative branches merge with `UNION`, and `BIND` computes a derived column value.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -98,7 +98,7 @@ The result tags `ops:session-cache` as `"cache"` and `ops:ledger-db` as `"pii"`.
 
 Fixed two-hop patterns break as soon as another service appears between `ops:checkout` and
 `ops:ledger-db`. A **property path** turns a predicate into a regular expression over edge
-labels, matching chains of any length:
+labels, matching chains of any length.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -140,7 +140,7 @@ WHERE {
 }
 ```
 
-That `CONSTRUCT` collapses multi-hop dependencies into direct summary triples:
+That `CONSTRUCT` collapses multi-hop dependencies into direct summary triples.
 
 ```turtle
 PREFIX ops: <https://ops.example/>
@@ -151,7 +151,7 @@ ops:status-page ops:touchesStoreKind ops:CacheStore .
 
 `DESCRIBE` takes multiple IRIs (or bound variables) and defaults to each resource's
 concise bounded description (CBD), including inline blank nodes and RDF 1.2 reifiers
-([DESCRIBE modes](../USAGE.md#describe-modes)):
+([DESCRIBE modes](../USAGE.md#describe-modes)).
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -160,9 +160,8 @@ DESCRIBE ops:checkout ops:billing-api
 
 ### Named graphs and annotations
 
-A plain `WHERE` block reads only the default graph, which hides facts isolated inside
-external feeds. Checking `ops:refund-worker` against the default graph returns `no`
-because `ops:payments-gateway` has no outgoing catalog edges:
+The default graph in the lesson dataset excludes the telemetry feed. Checking `ops:refund-worker` against the default graph returns `no`
+because `ops:payments-gateway` has no outgoing catalog edges.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -170,7 +169,7 @@ ASK { ops:refund-worker ops:dependsOn+/a ops:PiiStore }
 ```
 
 Wrap a pattern in `GRAPH ?graph { ... }` to inspect named graphs and surface the four
-quads inside `ops:telemetry-feed`:
+quads inside `ops:telemetry-feed`.
 
 ```sparql
 SELECT ?graph ?s ?p ?o WHERE {
@@ -179,8 +178,9 @@ SELECT ?graph ?s ?p ?o WHERE {
 ORDER BY ?s ?p
 ```
 
-Combining graphs with `FROM` (using `<urn:x-arq:DefaultGraph>` for the default graph) and
-allowing `owl:sameAs` in either direction flips the answer to `yes`:
+Sparkles recognizes the ARQ name `<urn:x-arq:DefaultGraph>` for the stored default
+graph. Combining that graph with telemetry and following aliases in either direction
+changes the answer to `yes`.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -191,9 +191,9 @@ FROM ops:telemetry-feed
 WHERE { ops:refund-worker (ops:dependsOn|owl:sameAs|^owl:sameAs)+/a ops:PiiStore }
 ```
 
-A negative `ASK` or `FILTER NOT EXISTS` proves only that no supporting triple exists in
-the queried graphs, never that the fact is globally false. To read RDF 1.2 statement
-provenance, match the same `{| ... |}` annotation syntax used when writing triples:
+An unsuccessful match establishes absence only in the selected data. The following
+query uses the same annotation syntax as the original Turtle to retrieve the evidence
+for a dependency.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -209,7 +209,7 @@ That query returns `ops:ledger-db`, `ops:arch-doc-42`, and `"2026-09-15"^^xsd:da
 ### Aggregates
 
 `GROUP BY` collects matching rows, aggregate functions (`COUNT`, `SUM`, averages, extrema,
-and concatenation) summarize each group, and `HAVING` filters groups:
+and concatenation) summarize each group, and `HAVING` filters groups.
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -226,7 +226,8 @@ Only `ops:checkout` qualifies, with `3` distinct transitive dependencies.
 
 ## Updates and historical snapshots
 
-Sparkles commits both templates in one transaction. Before running the update,
+SPARQL Update applies deletion and insertion templates to the same matches.
+Sparkles commits the changes in one transaction. Before running the update,
 create a snapshot named `before-migration` in the dataset page's Snapshots panel.
 The update moves billing from the ledger to a token vault.
 
@@ -271,20 +272,11 @@ SELECT ?item ?label ?score WHERE {
 ORDER BY DESC(?score)
 ```
 
-- **[Full-text search](../search/README.md#full-text-search):** indexes literals with BM25
-  scoring via `text:query`.
-- **[Vector and hybrid search](../search/README.md#vector-search-and-embeddings):** combines
-  HNSW similarity (`spk:vectorSearch`, `spk:hybridSearch`) with graph filters.
-- **[GeoSPARQL](../search/README.md#geosparql):** evaluates spatial predicates and
-  distances through `geof:` functions.
-- **[Path search](../search/README.md#path-search):** finds shortest and weighted paths
-  with edge witnesses via `SERVICE path:search`.
-- **[Graph algorithms](../search/README.md#graph-algorithms):** runs PageRank, centrality,
-  and communities via `SERVICE algo:pageRank` and siblings.
-- **[History queries](../storage/versioning.md#diffs-change-feeds-and-history-queries):**
-  inspects per-commit deltas via `SERVICE hist:changes`.
-- **[Visual query builder](../visualization/explore-and-query.md#query-page):** edits
-  patterns, filters, and optional groups in the browser **Pattern** pane.
+The [search and analytics chapter](analytics/README.md) connects these scores to
+vector retrieval, spatial tests and graph algorithms. Sparkles also exposes
+[change history](../storage/versioning.md#diffs-change-feeds-and-history-queries)
+through a local service. The [visual query builder](../visualization/explore-and-query.md#query-page)
+edits patterns and filters in the browser.
 
 ## Further reading
 

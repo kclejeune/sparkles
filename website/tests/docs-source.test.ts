@@ -104,9 +104,12 @@ describe("publication boundary", () => {
     for (const entry of entries.values()) {
       assert.ok(!entry.body?.includes(CANARY), `${entry.id} exported private text`);
     }
-    for (const file of read) {
-      assert.ok(!/INTERNAL|plans|maintenance|runs/.test(file), `the loader read ${file}`);
-    }
+    // Compare whole paths. A public lesson on proof maintenance has the same
+    // word in its filename as the private maintenance directory.
+    assert.deepEqual(
+      read.map((file) => path.relative(docsDir, file).split(path.sep).join("/")).sort(),
+      DOC_PAGES.map((page) => page.sources[0]).sort(),
+    );
     const workloads = DOC_PAGES.find((p) => p.id === "benchmarks/workloads");
     assert.equal(entries.get("benchmarks/workloads")?.data.title, workloads?.title);
     assert.deepEqual(entries.get("benchmarks/bsbm")?.data.sidebar, { label: "BSBM" });

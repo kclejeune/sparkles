@@ -1,36 +1,23 @@
 ---
-description: Introduction to knowledge graphs, global identifiers, RDF, SPARQL, OWL reasoning, and shape validation for readers with a math or computer science background.
+description: Six chapters connect RDF graphs, SPARQL, reasoning, validation, graph analytics and Sparkles storage through a service catalog and a biomedical ontology.
 ---
 
 # Introduction to the Semantic Web
 
-Relational tables lock schemas inside one application, and vector indexes store text
-chunks without entity identity or formal rules. A Semantic Web knowledge graph models a
-domain as directed, typed edges where every entity and edge type carries a global
-identifier, and domain rules live beside the data in the same format.
+A refund worker depends on a payments gateway. A telemetry feed identifies that
+gateway as the billing API. Connecting those names reveals a dependency on a sensitive
+database and changes the deployment decision.
 
 ## Knowledge graphs and global identity
 
-Formally, a Semantic Web graph is a set of triples `(subject, predicate, object)`.
-Subjects are IRIs or blank nodes, predicates are IRIs, and objects are IRIs, blank nodes,
-literals, or triple terms. IRIs (Internationalized Resource Identifiers) give named
-entities and edge types global identity across independent datasets.
-
-That single representation changes how systems merge, evolve, and query data:
-
-- **Schema-free merging:** independent datasets naming the same entity with the same IRI
-  merge by set union, without reconciling local numeric keys or maintaining join tables.
-- **Explicit typed relationships:** predicates are first-class identifiers with hierarchies
-  and definitions, so queries traverse variable-depth paths without recursive SQL joins.
-- **Exact identity beside unstructured text:** vector indexes rank passages by embedding
-  distance, while a typed graph preserves exact entity identity, provenance, and
-  deterministic constraints.
+A knowledge graph represents entities and their relationships. The Semantic Web
+uses global identifiers for both. Independent publishers can describe the same
+service in separate graphs and join their records through its identifier.
 
 ## The Semantic Web stack
 
-Four W3C layers build on the same triple model: RDF for data, SPARQL for queries and
-updates, RDFS and OWL for vocabularies and inference, and SHACL (a W3C Recommendation) or
-ShEx (a W3C Community Group specification) for structural validation.
+RDF stores facts as triples. SPARQL matches patterns across them. Rules can supply
+additional facts, so the choice of inputs changes what a query or a shape check sees.
 
 ```mermaid
 flowchart TD
@@ -44,36 +31,27 @@ flowchart TD
     derived --> shapes
 ```
 
-- **RDF graphs:** encode statements with global IRIs, isolate feeds in named graphs, and
-  attach provenance directly to statements with RDF 1.2 triple terms and reifiers.
-- **SPARQL:** matches patterns with variables, follows property paths, computes
-  aggregates, constructs graphs, and commits atomic updates.
-- **RDFS and OWL:** store hierarchies, property chains, aliases, and disjointness axioms
-  as triples. Under open-world semantics, a reasoner derives entailed facts with proofs
-  and flags contradictions.
-- **SHACL and ShEx:** enforce closed-world contracts checking required properties,
-  datatypes, and cardinalities.
+A shape requiring a runbook can therefore detect a gap on a service that the
+reasoner classified from its dependencies.
 
 ## Try the lessons live
 
-The lessons share a small operations dataset so every concept builds on the previous one.
-To experiment in the browser without preparing files, start `sparkles serve` (source
-builds need the optional UI build) and open
-[http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
-for the service operations and agent-memory preset, or
-[http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo)
-for an OWL 2 ontology and SHACL shape preset. Both load with starter queries and guided
-steps.
+The [operations preset](http://localhost:3030/ui/datasets?demo=ops-demo) has starter
+queries. For the exact lesson results, load the separate
+[39-quad catalog](rdf-graphs.md#named-graphs-and-the-operations-dataset).
+The [biomedical preset](http://localhost:3030/ui/datasets?demo=bio-demo) supplies
+the class hierarchy and label checks. Both presets run in the [local web UI](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui).
 
 ## Chapter map
 
-- **[RDF graphs](rdf-graphs.md):** triples, global IRIs, Turtle shorthand, RDF 1.2 term
-  kinds, statement annotations, named graphs, and standard vocabularies.
-- **[SPARQL](sparql.md):** triple patterns, joins, filters, optional edges, property
-  paths, result forms, named graphs, aggregates, updates, and time travel.
-- **[Ontologies and reasoning](ontologies-and-reasoning.md):** OWL axioms, deterministic
-  inference, proofs, contradiction checks, open-world reasoning versus SHACL validation,
-  and reasoning profiles.
-- **[Use cases](../use-cases/README.md):** applied graph models for agent memory,
-  document QA with GraphRAG, software operations, biomedical ontologies, and geospatial
-  networks.
+| Chapter | First section | Second section | Third section |
+|---|---|---|---|
+| 1. [RDF and knowledge graphs](rdf-graphs.md) | [Serialization](rdf/serialization-and-syntax.md) | [RDF 1.2 provenance](rdf/rdf-12-and-provenance.md) | [Modeling and vocabularies](rdf/modeling-and-vocabularies.md) |
+| 2. [SPARQL queries and updates](sparql.md) | [Algebra](sparql/algebra-and-evaluation.md) | [Paths and aggregates](sparql/property-paths-and-aggregates.md) | [Updates, federation and time](sparql/updates-federation-and-time.md) |
+| 3. [Ontologies and reasoning](ontologies-and-reasoning.md) | [Profiles and complexity](reasoning/profiles-and-complexity.md) | [Tableaux and classification](reasoning/tableau-and-classification.md) | [Proof maintenance](reasoning/proofs-and-maintenance.md) |
+| 4. [Structural validation](validation/README.md) | [SHACL constraints](validation/shacl-shapes-and-constraints.md) | [ShEx schemas](validation/shex-and-schema-design.md) | [Inference and validation](validation/combining-reasoning-and-validation.md) |
+| 5. [Search and analytics](analytics/README.md) | [Text and vectors](analytics/full-text-and-vector-search.md) | [Spatial graphs](analytics/geosparql-and-spatial-graphs.md) | [Graph algorithms](analytics/graph-algorithms.md) |
+| 6. [Storage and governance](internals/README.md) | [Indexes and execution](internals/indexing-and-query-execution.md) | [Transactions and branches](internals/mvcc-wal-and-branches.md) | [Views and access control](internals/incremental-views-and-access-control.md) |
+
+The [use cases](../use-cases/README.md) apply these concepts to operations, cited memory,
+document retrieval, ontology curation and power networks.
