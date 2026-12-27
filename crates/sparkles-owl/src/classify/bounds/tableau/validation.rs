@@ -307,7 +307,10 @@ impl<'x, 'm> Check<'x, 'm> {
                     (None, None) => Ok(()),
                     (Some(a), Some(b)) => {
                         ensure(
-                            a.comp == b.comp && a.region == b.region,
+                            a.comp == b.comp
+                                && self.equal(&a.region.roles, &b.region.roles)?
+                                && self.equal(&a.region.pos, &b.region.pos)?
+                                && self.equal(&a.region.neg, &b.region.neg)?,
                             "the blocker is a proxy of another region",
                         )?;
                         self.same_anchors(node.parent, other.parent, a.comp)
@@ -318,13 +321,32 @@ impl<'x, 'm> Check<'x, 'm> {
         }
     }
 
-    fn plan(&self, x: u32, comp: u32) -> Option<&'x CountPlanState> {
-        let mut plans = self.node(x).count_plans.iter().filter(|p| p.comp == comp);
-        plans.next().map(|p| &**p)
+    fn plan(&self, x: u32, comp: u32) -> Result<Option<&'x CountPlanState>, Stop> {
+        for plan in &self.node(x).count_plans {
+            self.step()?;
+            if plan.comp == comp {
+                return Ok(Some(plan));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether two lists hold the same entries.
+    fn equal<T: PartialEq>(&self, a: &[T], b: &[T]) -> Result<bool, Stop> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (p, q) in a.iter().zip(b) {
+            self.step()?;
+            if p != q {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn same_anchors(&self, x: u32, y: u32, comp: u32) -> Checked {
-        let (Some(a), Some(b)) = (self.plan(x, comp), self.plan(y, comp)) else {
+        let (Some(a), Some(b)) = (self.plan(x, comp)?, self.plan(y, comp)?) else {
             return ensure(false, "the parent of a proxy has no plan");
         };
         ensure(
@@ -335,8 +357,8 @@ impl<'x, 'm> Check<'x, 'm> {
             self.step()?;
             ensure(
                 self.rep(p.rep)? == self.rep(q.rep)?
-                    && p.chosen_roles == q.chosen_roles
-                    && p.interface_type == q.interface_type,
+                    && self.equal(&p.chosen_roles, &q.chosen_roles)?
+                    && self.equal(&p.interface_type, &q.interface_type)?,
                 "the blocker's parent has other anchors",
             )?;
         }
@@ -457,7 +479,11 @@ impl<'x, 'm> Check<'x, 'm> {
                 None => 1,
                 Some(proxy) => {
                     let mut planned = false;
-                    for &(_, n) in self.plan(body, proxy.comp).iter().flat_map(|p| &p.children) {
+                    for &(_, n) in self
+                        .plan(body, proxy.comp)?
+                        .iter()
+                        .flat_map(|p| &p.children)
+                    {
                         self.step()?;
                         planned |= n == c;
                         if planned {
@@ -588,6 +614,7 @@ impl<'x, 'm> Check<'x, 'm> {
             match n.join {
                 Join::Itself => {
                     for &(r, _) in &node.self_roles {
+                        self.step()?;
                         let has = |t: u32| {
                             self.kb.reflexive[t as usize]
                                 || node.self_roles.binary_search_by_key(&t, |e| e.0).is_ok()
@@ -620,6 +647,7 @@ impl<'x, 'm> Check<'x, 'm> {
                     let up = &self.node(at).up;
                     let has = |t: u32| up.binary_search_by_key(&t, |e| e.0).is_ok();
                     for &(r, _) in up {
+                        self.step()?;
                         self.edge(r, &has, parent, body)?;
                         functional(inv(r))?;
                         observers(inv(r), parent)?;
@@ -627,6 +655,7 @@ impl<'x, 'm> Check<'x, 'm> {
                 }
                 Join::Child(c) => {
                     for &(r, _) in &self.node(c).up {
+                        self.step()?;
                         functional(r)?;
                         observers(r, n.label)?;
                     }
@@ -635,6 +664,7 @@ impl<'x, 'm> Check<'x, 'm> {
                     let links = &node.links[from as usize..to as usize];
                     let has = |t: u32| links.binary_search_by_key(&t, |e| e.1).is_ok();
                     for &(target, r, _) in links {
+                        self.step()?;
                         self.edge(r, &has, body, target)?;
                         functional(r)?;
                         observers(r, target)?;
@@ -848,6 +878,7 @@ impl<'x, 'm> Check<'x, 'm> {
                     && n >= 1
                 {
                     for &sup in &kb.data_sup[d] {
+                        self.step()?;
                         for &c in &kb.data_domains[sup] {
                             self.step()?;
                             ensure(self.has(body, c), "a data property's domain is missing")?;
@@ -1171,14 +1202,15 @@ impl<'m> Search<'_, '_, 'm> {
 mod tests {
     use super::*;
 
-    /// Runs `f` on a check with no steps left, over `n` individuals that no axiom but their
-    /// declaration mentions. The thirty-second entry read then ends the check.
-    fn without_work(n: usize, chained: bool, f: impl FnOnce(&Check<'_, '_>) -> bool) {
-        let mut body = String::from("Prefix(:=<urn:t:>) Ontology(");
-        for i in 0..n {
-            body.push_str(&format!("Declaration(NamedIndividual(:i{i})) "));
-        }
-        body.push(')');
+    /// Runs `f` on a check with no steps left, over the completed graph of a module that
+    /// `change` may alter first. The thirty-second entry read then ends the check.
+    fn without_work(
+        body: &str,
+        mode: CountedMode,
+        change: impl FnOnce(&mut Search<'_, '_, '_>),
+        f: impl FnOnce(&Check<'_, '_>) -> bool,
+    ) {
+        let body = format!("Prefix(:=<urn:t:>) Ontology({body})");
         let axioms = crate::ofn_read::parse(&body).unwrap().axioms;
         let axioms: Vec<Axiom> = axioms.into_iter().collect();
         let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
@@ -1190,16 +1222,11 @@ mod tests {
             limits: &limits,
             work: Cell::new(0),
         };
-        let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+        let mut kb = Kb::read_with_mode(&rows, mode, &s).unwrap().unwrap();
         let mut work = WORK;
         let mut search = Search::new(&mut kb, &s, &mut work);
         assert_eq!(search.run(&[], false, None).unwrap(), Some(true));
-        assert_eq!(search.st.nom_node.len(), n);
-        if chained {
-            for x in 0..n as u32 - 1 {
-                Rc::make_mut(&mut search.st.nodes[x as usize]).merged_into = x + 1;
-            }
-        }
+        change(&mut search);
         let map = vec![BlockState::Unblocked; search.st.nodes.len()];
         let check = Check {
             kb: search.kb,
@@ -1216,17 +1243,105 @@ mod tests {
         kb.free(&s);
     }
 
+    /// `n` individuals that no axiom but their declaration mentions.
+    fn individuals(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("Declaration(NamedIndividual(:i{i})) "))
+            .collect()
+    }
+
     #[test]
     fn individuals_without_assertions_count_as_entries() {
-        without_work(31, false, |check| check.assertions().is_ok());
-        without_work(32, false, |check| {
+        let run = |n, f: fn(&Check<'_, '_>) -> bool| {
+            without_work(&individuals(n), CountedMode::Auto, |_| {}, f);
+        };
+        run(31, |check| check.assertions().is_ok());
+        run(32, |check| {
             matches!(check.assertions(), Err((_, Halt::Stop(Stop::Over))))
         });
     }
 
     #[test]
     fn each_merge_on_the_way_to_a_node_counts_as_an_entry() {
-        without_work(32, true, |check| matches!(check.rep(0), Ok(31)));
-        without_work(33, true, |check| matches!(check.rep(0), Err(Stop::Over)));
+        let run = |n: usize, f: fn(&Check<'_, '_>) -> bool| {
+            let chain = |search: &mut Search<'_, '_, '_>| {
+                for x in 0..n - 1 {
+                    Rc::make_mut(&mut search.st.nodes[x]).merged_into = x as u32 + 1;
+                }
+            };
+            without_work(&individuals(n), CountedMode::Auto, chain, f);
+        };
+        run(32, |check| matches!(check.rep(0), Ok(31)));
+        run(33, |check| matches!(check.rep(0), Err(Stop::Over)));
+    }
+
+    /// No property is functional or counted here, so only the reading of the list is left.
+    #[test]
+    fn each_property_to_a_child_counts_as_an_entry() {
+        let run = |properties: usize, f: fn(&Check<'_, '_>, u32, &[Neighbour]) -> bool| {
+            let mut body = String::from("ClassAssertion(ObjectSomeValuesFrom(:r0 :B) :a)");
+            for i in 1..properties {
+                body.push_str(&format!(" SubObjectPropertyOf(:r0 :r{i})"));
+            }
+            without_work(
+                &body,
+                CountedMode::ExplicitOnly,
+                |_| {},
+                |check| {
+                    let a = check.nom_node[0];
+                    let child = check.node(a).children[0];
+                    assert_eq!(check.node(child).up.len(), properties);
+                    let around = [Neighbour {
+                        join: Join::Child(child),
+                        label: child,
+                        count: 1,
+                        copied: false,
+                    }];
+                    f(check, a, &around)
+                },
+            );
+        };
+        run(31, |check, a, around| check.edges(a, a, around).is_ok());
+        run(32, |check, a, around| {
+            matches!(check.edges(a, a, around), Err(Halt::Stop(Stop::Over)))
+        });
+    }
+
+    #[test]
+    fn each_plan_that_a_lookup_passes_over_counts_as_an_entry() {
+        let run = |plans: usize, f: fn(Result<Option<&CountPlanState>, Stop>) -> bool| {
+            let repeat = |search: &mut Search<'_, '_, '_>| {
+                let node = (search.st.nodes.iter_mut())
+                    .find(|n| !n.count_plans.is_empty())
+                    .unwrap();
+                let plan = Rc::clone(&node.count_plans[0]);
+                Rc::make_mut(node).count_plans = vec![plan; plans];
+            };
+            // A number this large is only read through a plan.
+            let body = "ClassAssertion(:A :a) ClassAssertion(ObjectSomeValuesFrom(:s :A) :a)
+                 SubClassOf(:A ObjectExactCardinality(1000 :r :F))";
+            without_work(body, CountedMode::CountedOnly, repeat, |check| {
+                let x = (check.nodes.iter())
+                    .position(|n| n.count_plans.len() == plans)
+                    .unwrap();
+                let other = check.nodes[x].count_plans[0].comp + 1;
+                f(check.plan(x as u32, other))
+            });
+        };
+        run(31, |plan| matches!(plan, Ok(None)));
+        run(32, |plan| matches!(plan, Err(Stop::Over)));
+    }
+
+    #[test]
+    fn each_entry_of_two_compared_lists_counts() {
+        without_work(
+            &individuals(1),
+            CountedMode::Auto,
+            |_| {},
+            |check| {
+                matches!(check.equal(&[7; 31], &[7; 31]), Ok(true))
+                    && matches!(check.equal(&[7; 2], &[7; 2]), Err(Stop::Over))
+            },
+        );
     }
 }

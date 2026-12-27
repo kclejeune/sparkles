@@ -4913,13 +4913,8 @@ impl Deps {
         }
     }
 
-    fn intern(
-        &mut self,
-        set: Vec<u32>,
-        mem: &mut Ledger<'_>,
-        s: &Scratch<'_>,
-    ) -> Result<u32, Error> {
-        if let Some(&at) = self.index.get(set.as_slice()) {
+    fn intern(&mut self, set: &[u32], mem: &mut Ledger<'_>, s: &Scratch<'_>) -> Result<u32, Error> {
+        if let Some(&at) = self.index.get(set) {
             return Ok(at);
         }
         mem.take(
@@ -4951,7 +4946,8 @@ impl Deps {
             return Ok(at);
         }
         let (x, y) = (&self.sets[a as usize], &self.sets[b as usize]);
-        let mut out = Vec::with_capacity(x.len() + y.len());
+        let mut out = Leased::new(mem);
+        out.reserve(x.len() + y.len(), mem, s)?;
         let (mut i, mut j) = (0, 0);
         while i < x.len() || j < y.len() {
             let next = match (x.get(i), y.get(j)) {
@@ -4978,9 +4974,9 @@ impl Deps {
                 }
                 (None, None) => break,
             };
-            out.push(next);
+            out.vec.push(next);
         }
-        let at = self.intern(out, mem, s)?;
+        let at = self.intern(&out, mem, s)?;
         mem.take(6 * size_of::<u32>(), s)?;
         self.unions.insert(key, at);
         Ok(at)
@@ -4993,7 +4989,7 @@ impl Deps {
         mem: &mut Ledger<'_>,
         s: &Scratch<'_>,
     ) -> Result<u32, Error> {
-        let one = self.intern(vec![level], mem, s)?;
+        let one = self.intern(&[level], mem, s)?;
         self.union(a, one, mem, s)
     }
 
@@ -5004,12 +5000,11 @@ impl Deps {
         mem: &mut Ledger<'_>,
         s: &Scratch<'_>,
     ) -> Result<u32, Error> {
-        let set: Vec<u32> = self.sets[a as usize]
-            .iter()
-            .copied()
-            .filter(|&l| l != level)
-            .collect();
-        self.intern(set, mem, s)
+        let from = &self.sets[a as usize];
+        let mut set = Leased::new(mem);
+        set.reserve(from.len(), mem, s)?;
+        set.vec.extend(from.iter().copied().filter(|&l| l != level));
+        self.intern(&set, mem, s)
     }
 
     fn latest(&self, a: u32) -> Option<u32> {
@@ -5933,8 +5928,10 @@ impl<'m> Search<'_, '_, 'm> {
         if self.stack.is_empty() {
             return Ok(0);
         }
-        let levels: Vec<u32> = (1..=self.stack.len() as u32).collect();
-        Ok(self.deps.intern(levels, &mut self.mem, self.s)?)
+        let mut levels = Leased::new(&self.mem);
+        levels.reserve(self.stack.len(), &mut self.mem, self.s)?;
+        levels.vec.extend(1..=self.stack.len() as u32);
+        Ok(self.deps.intern(&levels, &mut self.mem, self.s)?)
     }
 
     fn proxy_chain_dep(&mut self, mut x: u32, mut dep: u32) -> Result<u32, Stop> {
@@ -6231,6 +6228,7 @@ impl<'m> Search<'_, '_, 'm> {
             Con::Atom(a) => {
                 let gcount = self.kb.atom_disj_groups[a as usize].len();
                 for gi in 0..gcount {
+                    self.s.scan_step()?;
                     let g = self.kb.atom_disj_groups[a as usize][gi];
                     if let Ok(pos) = self.st.nodes[x as usize]
                         .disj_hit
@@ -6261,12 +6259,14 @@ impl<'m> Search<'_, '_, 'm> {
                 if !self.kb.ind_diff_groups[i as usize].is_empty() {
                     let nlen = self.st.nodes[x as usize].noms.len();
                     for ni in 0..nlen {
+                        self.s.scan_step()?;
                         let (j, dj) = self.st.nodes[x as usize].noms[ni];
                         if j != i
-                            && shares_sorted(
+                            && shares_sorted_polled(
                                 &self.kb.ind_diff_groups[i as usize],
                                 &self.kb.ind_diff_groups[j as usize],
-                            )
+                                self.s,
+                            )?
                         {
                             let d = self.union(dep, dj)?;
                             return self.clash_on(x, d);
@@ -6295,6 +6295,7 @@ impl<'m> Search<'_, '_, 'm> {
             Con::Atom(a) => {
                 let gcount = self.kb.atom_disj_groups[a as usize].len();
                 for gi in 0..gcount {
+                    self.s.scan_step()?;
                     let g = self.kb.atom_disj_groups[a as usize][gi];
                     if let Err(pos) = self.st.nodes[x as usize]
                         .disj_hit
@@ -8186,25 +8187,25 @@ impl<'m> Search<'_, '_, 'm> {
         let mut possible = 0usize;
         let mut first_open: Option<(u32, u32)> = None;
         let need = usize::try_from(n).unwrap_or(usize::MAX).saturating_add(1);
-        let mut consider = |search: &Self, y: u32, e: u32| -> bool {
-            if search.has_or_disjoint(y, not) {
-                return false;
+        let mut consider = |search: &Self, y: u32, e: u32| -> Result<bool, ScanStop> {
+            if search.has_or_disjoint(y, not)? {
+                return Ok(false);
             }
             possible += 1;
             if first_open.is_none() && !search.has(y, q) {
                 first_open = Some((y, e));
             }
-            possible >= need && first_open.is_some()
+            Ok(possible >= need && first_open.is_some())
         };
         if let Some(e) = self.self_dep(x, r)
-            && consider(self, x, e)
+            && consider(self, x, e)?
         {
             return Ok(first_open);
         }
         let parent = self.st.nodes[x as usize].parent;
         if parent != u32::MAX
             && let Some(e) = self.edge_dep(x, inv(r))
-            && consider(self, parent, e)
+            && consider(self, parent, e)?
         {
             return Ok(first_open);
         }
@@ -8213,7 +8214,7 @@ impl<'m> Search<'_, '_, 'm> {
             self.scan_tick(&mut seen)?;
             let y = self.st.nodes[x as usize].children[idx];
             if let Some(e) = self.edge_dep(y, r)
-                && consider(self, y, e)
+                && consider(self, y, e)?
             {
                 return Ok(first_open);
             }
@@ -8232,13 +8233,13 @@ impl<'m> Search<'_, '_, 'm> {
             if r2 != r || self.st.nodes[y as usize].pruned {
                 continue;
             }
-            if consider(self, y, e) {
+            if consider(self, y, e)? {
                 return Ok(first_open);
             }
             if copies
                 && !self.st.nodes[y as usize].is_nominal
                 && !self.has(y, q)
-                && !self.has_or_disjoint(y, not)
+                && !self.has_or_disjoint(y, not)?
                 && !self.is_blocked(y)?
             {
                 return Ok(Some((y, e)));
@@ -8486,32 +8487,39 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// Whether `y` holds `q` directly, or holds an atom/nominal that is provably disjoint
     /// from `b`/`i` when `q` is `Not(b)` / `NotNom(i)`.
-    fn has_or_disjoint(&self, y: u32, q: u32) -> bool {
+    fn has_or_disjoint(&self, y: u32, q: u32) -> Result<bool, ScanStop> {
         if self.has(y, q) {
-            return true;
+            return Ok(true);
         }
         let node = &self.st.nodes[y as usize];
         match self.kb.cons[q as usize] {
             Con::Not(b) => {
                 for &g in &self.kb.atom_disj_groups[b as usize] {
+                    self.s.scan_step()?;
                     if let Ok(pos) = node.disj_hit.binary_search_by_key(&g, |e| e.0)
                         && node.disj_hit[pos].1 != b
                     {
-                        return true;
+                        return Ok(true);
                     }
                 }
-                false
+                Ok(false)
             }
             Con::NotNom(i) if !self.kb.ind_diff_groups[i as usize].is_empty() => {
-                node.noms.iter().any(|&(j, _)| {
-                    j != i
-                        && shares_sorted(
+                for &(j, _) in &node.noms {
+                    self.s.scan_step()?;
+                    if j != i
+                        && shares_sorted_polled(
                             &self.kb.ind_diff_groups[i as usize],
                             &self.kb.ind_diff_groups[j as usize],
-                        )
-                })
+                            self.s,
+                        )?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -8583,7 +8591,7 @@ impl<'m> Search<'_, '_, 'm> {
             let mut with = Leased::new(&self.mem);
             for &(y, _) in ns.iter() {
                 self.s.scan_step()?;
-                if self.has_or_disjoint(y, q) {
+                if self.has_or_disjoint(y, q)? {
                     with.push(y, &mut self.mem, self.s)?;
                 }
             }
@@ -8596,7 +8604,7 @@ impl<'m> Search<'_, '_, 'm> {
         let ns = self.neighbours(x, r)?;
         for &(y, _) in ns.iter() {
             self.s.scan_step()?;
-            if !self.has_or_disjoint(y, q) {
+            if !self.has_or_disjoint(y, q)? {
                 continue;
             }
             let ny = &self.st.nodes[y as usize];
@@ -8718,7 +8726,7 @@ impl<'m> Search<'_, '_, 'm> {
                 poll(self.s.limits)?;
             }
             let other = &self.st.nodes[t as usize];
-            if self.can_block(t, x)
+            if self.can_block(t, x)?
                 && (!self.kb.counted.active
                     || (self.same_proxy_region(x, t)
                         && node.proxy.as_ref().is_none_or(|pe| {
@@ -8849,9 +8857,9 @@ impl<'m> Search<'_, '_, 'm> {
     ///    use `pt` (`!has_or_disjoint(pt, q)`) or (`n == 1`) is equally witnessed by `p` over
     ///    `inv(up(x))`, and
     /// 2. `x` has no `Con::Most(_, s, _)` looking back to `p` along `inv(up(x))`.
-    fn can_block(&self, t: u32, x: u32) -> bool {
+    fn can_block(&self, t: u32, x: u32) -> Result<bool, ScanStop> {
         if !self.same(x, t) {
-            return false;
+            return Ok(false);
         }
         let node = &self.st.nodes[x as usize];
         let other = &self.st.nodes[t as usize];
@@ -8861,13 +8869,13 @@ impl<'m> Search<'_, '_, 'm> {
             && other.up.iter().zip(&node.up).all(|(p, q)| p.0 == q.0)
             && self.same(parent, other_parent)
         {
-            return true;
+            return Ok(true);
         }
         if self.blocking < Blocking::Core {
-            return false;
+            return Ok(false);
         }
         if !self.st.nom_node.is_empty() && !self.kb.counted.safe_forward_nominals {
-            return false;
+            return Ok(false);
         }
         // Core single blocking (nominal-free): verify neither inverse `Most` on `x` nor
         // parent-witnessed `Least` on `t` requires the parent to match.
@@ -8875,22 +8883,22 @@ impl<'m> Search<'_, '_, 'm> {
             match self.kb.cons[c as usize] {
                 Con::Most(_, s, _) => {
                     if self.edge_dep(x, inv(s)).is_some() {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 Con::Least(n, s, q)
                     if self.edge_dep(t, inv(s)).is_some()
-                        && self.has_or_disjoint(other_parent, q)
+                        && self.has_or_disjoint(other_parent, q)?
                         && (n != 1
                             || self.edge_dep(x, inv(s)).is_none()
-                            || !self.has_or_disjoint(parent, q)) =>
+                            || !self.has_or_disjoint(parent, q)?) =>
                 {
-                    return false;
+                    return Ok(false);
                 }
                 _ => {}
             }
         }
-        true
+        Ok(true)
     }
 
     /// Checks whether earlier unblocked node `t` soundly subset-blocks `x` (`t < x`) on a
@@ -8968,10 +8976,10 @@ impl<'m> Search<'_, '_, 'm> {
                 }
                 Con::Least(n, s, q)
                     if self.edge_dep(t, inv(s)).is_some()
-                        && self.has_or_disjoint(other_parent, q)
+                        && self.has_or_disjoint(other_parent, q)?
                         && (n != 1
                             || self.edge_dep(x, inv(s)).is_none()
-                            || !self.has_or_disjoint(parent, q)) =>
+                            || !self.has_or_disjoint(parent, q)?) =>
                 {
                     return Ok(false);
                 }
@@ -9056,8 +9064,8 @@ impl<'m> Search<'_, '_, 'm> {
                 if let Con::Most(_, r, q) = self.kb.cons[pc as usize]
                     && q != TOP
                     && self.edge_dep(x, r).is_some()
-                    && self.has_or_disjoint(t, q)
-                    && !self.has_or_disjoint(x, q)
+                    && self.has_or_disjoint(t, q)?
+                    && !self.has_or_disjoint(x, q)?
                 {
                     return Ok(false);
                 }
@@ -10344,7 +10352,7 @@ impl<'m> Search<'_, '_, 'm> {
             for &(c, pos) in slot.interface_type.iter() {
                 self.s.scan_step()?;
                 let want = if pos { c } else { self.kb.not(c, self.s)? };
-                if !self.has_or_disjoint(slot.rep, want) {
+                if !self.has_or_disjoint(slot.rep, want)? {
                     return Ok(false);
                 }
             }
@@ -10373,7 +10381,7 @@ impl<'m> Search<'_, '_, 'm> {
                         if self.edge_dep(child, r).is_none() {
                             continue;
                         }
-                        if q == TOP || self.has_or_disjoint(child, q) {
+                        if q == TOP || self.has_or_disjoint(child, q)? {
                             total = total.saturating_add(plan.shared.counts[ci]);
                         }
                     }
@@ -10382,7 +10390,7 @@ impl<'m> Search<'_, '_, 'm> {
                         if slot.chosen_roles.binary_search(&r).is_err() {
                             continue;
                         }
-                        if q == TOP || self.has_or_disjoint(slot.rep, q) {
+                        if q == TOP || self.has_or_disjoint(slot.rep, q)? {
                             total = total.saturating_add(1);
                         }
                     }
@@ -10402,9 +10410,11 @@ impl<'m> Search<'_, '_, 'm> {
                         if self.edge_dep(child, r).is_none() {
                             continue;
                         }
-                        if q == TOP || self.has_or_disjoint(child, q) {
+                        if q == TOP || self.has_or_disjoint(child, q)? {
                             total = total.saturating_add(plan.shared.counts[ci]);
-                        } else if nq.is_some_and(|not_q| !self.has_or_disjoint(child, not_q)) {
+                        } else if let Some(not_q) = nq
+                            && !self.has_or_disjoint(child, not_q)?
+                        {
                             return Ok(false);
                         }
                     }
@@ -10413,9 +10423,11 @@ impl<'m> Search<'_, '_, 'm> {
                         if slot.chosen_roles.binary_search(&r).is_err() {
                             continue;
                         }
-                        if q == TOP || self.has_or_disjoint(slot.rep, q) {
+                        if q == TOP || self.has_or_disjoint(slot.rep, q)? {
                             total = total.saturating_add(1);
-                        } else if nq.is_some_and(|not_q| !self.has_or_disjoint(slot.rep, not_q)) {
+                        } else if let Some(not_q) = nq
+                            && !self.has_or_disjoint(slot.rep, not_q)?
+                        {
                             return Ok(false);
                         }
                     }
@@ -10742,7 +10754,7 @@ impl<'m> Search<'_, '_, 'm> {
             for (rep, req_roles, _) in req_anchors {
                 step(self.work)?;
                 if req_roles.binary_search(&r).is_ok()
-                    && (q == TOP || self.has_or_disjoint(*rep, q))
+                    && (q == TOP || self.has_or_disjoint(*rep, q)?)
                 {
                     anchor_sat = anchor_sat.saturating_add(1);
                 }
@@ -11341,13 +11353,13 @@ impl<'m> Search<'_, '_, 'm> {
             let mut slot_dep = *edge_dep;
             for (pi, &c) in preds.iter().enumerate() {
                 let nc = self.kb.not(c, self.s)?;
-                if self.has_or_disjoint(*rep, c) {
+                if self.has_or_disjoint(*rep, c)? {
                     pos_bits.set(pi);
                     iface_type.push((c, true));
                     if let Some(dc) = self.dep_of(*rep, c) {
                         slot_dep = self.union(slot_dep, dc)?;
                     }
-                } else if self.has_or_disjoint(*rep, nc) {
+                } else if self.has_or_disjoint(*rep, nc)? {
                     neg_bits.set(pi);
                     iface_type.push((c, false));
                     if let Some(dn) = self.dep_of(*rep, nc) {
@@ -12081,6 +12093,7 @@ impl<'m> Search<'_, '_, 'm> {
             // Refute disjuncts contradicted by negation, disjoint groups, or DifferentIndividuals
             let mut open = Leased::new(&self.mem);
             for &d in ds.iter() {
+                self.s.scan_step()?;
                 if let Some(not) = self.kb.try_not(d, self.s)?
                     && let Some(e) = self.dep_of(x, not)
                 {
@@ -12092,6 +12105,7 @@ impl<'m> Search<'_, '_, 'm> {
                     Con::Atom(a) => {
                         let gcount = self.kb.atom_disj_groups[a as usize].len();
                         for gi in 0..gcount {
+                            self.s.scan_step()?;
                             let g = self.kb.atom_disj_groups[a as usize][gi];
                             if let Ok(pos) = self.st.nodes[x as usize]
                                 .disj_hit
@@ -12110,12 +12124,14 @@ impl<'m> Search<'_, '_, 'm> {
                     Con::Nom(i) if !self.kb.ind_diff_groups[i as usize].is_empty() => {
                         let nlen = self.st.nodes[x as usize].noms.len();
                         for ni in 0..nlen {
+                            self.s.scan_step()?;
                             let (j, dj) = self.st.nodes[x as usize].noms[ni];
                             if j != i
-                                && shares_sorted(
+                                && shares_sorted_polled(
                                     &self.kb.ind_diff_groups[i as usize],
                                     &self.kb.ind_diff_groups[j as usize],
-                                )
+                                    self.s,
+                                )?
                             {
                                 dep = self.union(dep, dj)?;
                                 refuted = true;

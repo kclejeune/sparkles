@@ -157,14 +157,15 @@ nodes. The check accepted all 618,675 completions of the sweep, and none of the 
 joins of two summaries that it tried succeeded.
 
 The check and the charges cost time. Nine interleaved pairs on `forge` compared the
-build before this work, `e2ee1656e`, with this one on the 54 development files that
+build before this work, `e2ee1656e`, with `ffe6b6cfe` on the 54 development files that
 reach the tableau and classify in under five seconds. The geometric mean of the times
 rose to 1.105 of the earlier build on one thread and to 1.070 on four. Fourteen files
 were slower in every pair on one thread and fifteen on four. The largest median ratio
 among them is 1.43, for `ore_ont_9786` at 130.7 against 92.1 ms, and the largest added
-time is 0.58 seconds, for `ore_ont_9151` at 3.48 against 2.90 seconds. The cost is
-accepted because the check guards the answer in release builds, and item 1801 has its
-recovery.
+time is 0.58 seconds, for `ore_ont_9151` at 3.48 against 2.90 seconds. These figures
+leave out the later charges of the group scans and the dependency sets, which item 1801
+measures. The cost is accepted because the check guards the answer in release builds,
+and item 1801 has its recovery.
 
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
@@ -13207,14 +13208,15 @@ pair. `a_pseudo_model_of_a_complement_rules_out_its_own_class` records that no j
 succeeds there. What the summaries save is the repeated test of a class `D` that holds at
 every element.
 
-**Memory and steps.** A test charges its nodes, its saved states and the temporary
-buffers of the rules that merge, choose, count and add edges before it allocates them, and
-it returns the charge on every exit. A saved choice is charged by the room that its list
-of alternatives takes and not by their number. The scans over labels, edges, pairs of
-neighbours and candidates for a set of different neighbours count steps, also for the
-entries that they pass over, against the call's bound, and they poll the deadline and
-the cancellation at most 32 entries apart. A stopped caller gets its own error, and a
-bound that ends a test gives no row.
+**Memory and steps.** A test charges its nodes, its saved states, the temporary buffers
+of the rules that merge, choose, count and add edges, and those of its dependency sets
+before it allocates them, and it returns the charge on every exit. A saved choice is
+charged by the room that its list of alternatives takes and not by their number. The
+scans over labels, edges, plans, pairs of neighbours, groups of disjoint classes or
+different individuals, and candidates for a set of different neighbours count steps
+against the call's bound, also for the entries that they pass over. They poll the
+deadline and the cancellation at most 32 entries apart. A stopped caller gets its own
+error, and a bound that ends a test gives no row.
 
 **What the comparisons cover.** `bounds/tableau/verification_tests.rs` runs worked modules
 under each blocking condition, with and without summaries and kept labels and with

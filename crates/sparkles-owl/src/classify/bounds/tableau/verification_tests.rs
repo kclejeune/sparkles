@@ -1632,3 +1632,137 @@ fn the_scans_over_neighbours_ask_the_caller_every_32_entries() {
         });
     });
 }
+
+/// The class `:A` and the individual `:i` are each in `groups` groups that `:hub` is not in,
+/// and `:hub` is in as many of its own.
+fn apart(groups: usize) -> String {
+    let mut body = String::from("ClassAssertion(:D :hub) ClassAssertion(:E :e)");
+    // An axiom over fewer classes is read as pairs and makes no group.
+    let wide: String = (0..PAIRWISE_DISJOINT).map(|j| format!(" :B{j}")).collect();
+    for k in 0..groups {
+        write!(
+            body,
+            " DisjointClasses(:A{wide} :C{k}) DifferentIndividuals(:i :x{k})
+              DifferentIndividuals(:hub :y{k})"
+        )
+        .unwrap();
+    }
+    body
+}
+
+/// Counts the entries of a scan and how often the caller is asked meanwhile.
+fn scanned(body: &str, f: impl FnOnce(&mut Search<'_, '_, '_>)) -> (usize, usize) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&polls);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            count.fetch_add(1, Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let mut seen = (0, 0);
+    completed(body, &limits, |search| {
+        let before = (search.s.work.get(), polls.load(Relaxed));
+        f(search);
+        seen = (
+            search.s.work.get() - before.0,
+            polls.load(Relaxed) - before.1,
+        );
+    });
+    seen
+}
+
+fn node_of(search: &Search<'_, '_, '_>, name: &str) -> (u32, u32) {
+    let i = search.kb.ind_of[&Individual::named(format!("urn:t:{name}"))];
+    (i, search.st.nom_node[i as usize])
+}
+
+#[test]
+fn the_scans_over_groups_count_every_group_and_ask_the_caller() {
+    let groups = 640;
+    let body = apart(groups);
+    type Kind = fn(&mut Search<'_, '_, '_>) -> u32;
+    let kinds: [(&str, Kind); 2] = [
+        ("class", |search| intern_class(search.kb, "A", search.s)),
+        ("individual", |search| {
+            let i = node_of(search, "i").0;
+            search.kb.intern(Con::Nom(i), search.s).unwrap()
+        }),
+    ];
+    completed(&body, &Limits::default(), |search| {
+        let a = search.kb.atom_of[&class("A")];
+        let i = node_of(search, "i").0;
+        assert_eq!(search.kb.atom_disj_groups[a as usize].len(), groups);
+        assert_eq!(search.kb.ind_diff_groups[i as usize].len(), groups);
+    });
+    for (name, con) in kinds {
+        let counted = |(entries, asked): (usize, usize), rule: &str| {
+            assert!(entries >= groups, "{name}, {rule}: {entries}");
+            assert!(asked >= groups / 32, "{name}, {rule}: {asked}");
+        };
+        let seen = scanned(&body, |search| {
+            let hub = node_of(search, "hub").1;
+            let c = con(search);
+            let not = search.kb.not(c, search.s).unwrap();
+            assert!(!search.has_or_disjoint(hub, not).unwrap());
+        });
+        counted(seen, "choose");
+        // The disjunction waits on the queue, and nothing else is left to do.
+        let seen = scanned(&body, |search| {
+            let hub = node_of(search, "hub").1;
+            let mut ds = [con(search), intern_class(search.kb, "E", search.s)];
+            ds.sort_unstable();
+            let or = search.kb.intern(Con::Or(ds.into()), search.s).unwrap();
+            let node = Rc::make_mut(&mut search.st.nodes[hub as usize]);
+            let at = node.label.binary_search_by_key(&or, |e| e.0).unwrap_err();
+            node.label.insert(at, (or, 0));
+            node.label_bits |= 1 << (or % 64);
+            search.push_or(hub, or).unwrap();
+            assert!(!search.step().unwrap());
+            assert_eq!(search.stack.len(), 1);
+        });
+        counted(seen, "disjunction");
+        let seen = scanned(&body, |search| {
+            let hub = node_of(search, "hub").1;
+            let c = con(search);
+            search.add(hub, c, 0).unwrap();
+        });
+        counted(seen, "insertion");
+    }
+}
+
+#[test]
+fn the_dependency_sets_charge_their_temporary_buffers() {
+    scratch(|s| {
+        let mut mem = Ledger::new(s.meter);
+        let mut deps = Deps::new();
+        let n = 4 * CHUNK as u32;
+        let even: Vec<u32> = (0..n).map(|l| 2 * l).collect();
+        let odd: Vec<u32> = even.iter().map(|l| l + 1).collect();
+        let a = deps.intern(&even, &mut mem, s).unwrap();
+        let b = deps.intern(&odd, &mut mem, s).unwrap();
+        let bytes = 2 * n as usize * size_of::<u32>();
+        let before = mem.leased.get();
+        let both = deps.union(a, b, &mut mem, s).unwrap();
+        assert!(deps.sets[both as usize].iter().copied().eq(0..2 * n));
+        assert_eq!(mem.leased.get() - before, bytes);
+        let before = mem.leased.get();
+        let rest = deps.without(both, 5, &mut mem, s).unwrap();
+        assert_eq!(deps.sets[rest as usize].len(), 2 * n as usize - 1);
+        assert_eq!(mem.leased.get() - before, bytes);
+        // Only the sets that stay are still charged.
+        assert_eq!(mem.nodes.get(), 0);
+    });
+    completed("ClassAssertion(:A :a)", &Limits::default(), |search| {
+        let x = search.st.nom_node[0];
+        for _ in 0..3 {
+            search
+                .choose([Alt::Add(x, TOP), Alt::Add(x, TOP)], 0)
+                .unwrap();
+        }
+        let before = search.mem.leased.get();
+        search.live_choice_dep().unwrap();
+        assert_eq!(search.mem.leased.get() - before, 3 * size_of::<u32>());
+    });
+}
