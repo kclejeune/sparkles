@@ -1,6 +1,6 @@
 # X20: Formal verification
 
-> **Status:** specified.
+> **Status:** implemented in part.
 >
 > **Roadmap:** [item 1223](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below
 > gets its own numbered roadmap item when it is ready to start.
@@ -141,4 +141,24 @@ code from another project is copied.
 
 ## Outcome
 
-Nothing is built. [Item 1223](../../ROADMAP-DETAILS.md#workstreams) tracks the work.
+### Commit acknowledgement and recovery
+
+The [TLA+ pilot](../../../formal/README.md) for [item 1223](../../ROADMAP-DETAILS.md#workstreams)
+checks four write attempts with up to two commits per fence. Crashes can
+leave a torn WAL marker, an incomplete annotation prefix or a lagging catalog.
+Every acknowledged payload must survive in order. Recovery must expose exactly
+the complete prefix, with consecutive commit numbers and intact symbolic
+digest links. Recovery itself is one step.
+
+In `mise run test:tla`, everystate 0.4.13 explores 1,380 distinct states
+from 2,825 generated states at depth 16. TLC 2.19 gives the same counts.
+Both report a violation of `Acknowledged` when the fault configuration
+allows `Write`, `AckBeforeSync`, `Crash` and `Recover` to lose commit 1.
+
+The [Rust test](../../../crates/sparkles-core/tests/wal_mvcc_model_check/commit_recovery.rs)
+uses two transactions of two quads each as its reference. It checks the
+reopened dataset, catalog and F06 digest chain at six crash cuts. The task
+checks each recorded JSONL trace against the same model with `everystate conform`.
+The existing WAL and MVCC tests retain their independent fault and corruption
+checks. The pilot covers serialized groups and buffered writes. Overlapping
+groups and the other candidate phases remain open.

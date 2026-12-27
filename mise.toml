@@ -672,6 +672,10 @@ fi
 mbx test --workspace
 '''
 
+[tasks."test:tla"]
+description = "Check WAL recovery, the early acknowledgement fault and live store traces with everystate"
+run = "scripts/verify-tla.sh"
+
 [tasks."test:w3c"]
 description = "W3C SPARQL 1.0/1.1/1.2 conformance with per-suite summaries"
 # Each suite and cursor batch size is its own test with its own state, so the tests run

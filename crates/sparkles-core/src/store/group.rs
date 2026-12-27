@@ -905,6 +905,8 @@ impl Store {
                 dvocab.flush_to(upto)?;
             }
             wal::write_prefix(&last.wal, at, &mut io.alloc, frames, prealloc)?;
+            #[cfg(feature = "failpoints")]
+            self.failpoint("buffered-wal-before-sync");
             let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
             let synced = sync_commit_reused(&last.wal, dvocab, worker, upto);
             if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {

@@ -237,6 +237,12 @@ triples; [benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency)).
 checkpoint a control keyspace (default cap 256 MiB) to `control.bin` alongside WAL v3 and
 `control.log`.
 
+The [commit recovery model](../../formal/README.md) checks acknowledgement
+and recovery across four write attempts with up to two commits per fence.
+The Rust test reopens six crash images from buffered writes and checks the
+quads, catalog and digest chain. The model serializes groups and treats
+recovery as one step.
+
 ## Encryption at rest
 
 Sparkles encrypts temporary query spill files (`--spill encrypted`),
