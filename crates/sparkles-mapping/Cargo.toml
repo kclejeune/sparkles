@@ -37,6 +37,10 @@ rusqlite = { version = "0.41", features = ["bundled", "column_decltype", "hooks"
 # Arrow
 parquet = { version = "60.2", default-features = false, features = ["snap", "flate2-rust_backend", "lz4", "zstd", "brotli"], optional = true }
 
+[dev-dependencies]
+chrono.workspace = true
+proptest.workspace = true
+
 [features]
 # SQLite sources of R2RML and RML mappings (spec F19 §4.4)
 mapping-sqlite = ["dep:rusqlite"]

@@ -6264,6 +6264,7 @@ name = "sparkles-mapping"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "csv",
  "flate2",
  "json-event-parser",
@@ -6276,6 +6277,7 @@ dependencies = [
  "parking_lot",
  "parquet",
  "percent-encoding",
+ "proptest",
  "regex",
  "rusqlite",
  "rustc-hash 2.1.3",

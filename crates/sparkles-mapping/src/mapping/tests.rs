@@ -977,10 +977,12 @@ mappings:
 #[cfg(feature = "mapping-parquet")]
 mod parquet_source {
     use super::*;
-    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use chrono::{DateTime, TimeDelta, Utc};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type, Int64Type};
     use parquet::file::properties::WriterProperties;
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
+    use proptest::prelude::*;
     use std::sync::Arc;
 
     /// A Parquet file of `groups` row groups of `per` rows: `id` and `name`.
@@ -1019,6 +1021,109 @@ mod parquet_source {
             rg.close().unwrap();
         }
         w.close().unwrap();
+    }
+
+    fn projected_literals(millis: i64, micros: i64, cents: i64, days: i32) -> BTreeSet<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = parse_message_type(
+            "message t {
+                REQUIRED INT64 id;
+                OPTIONAL INT64 instant (TIMESTAMP(MILLIS,true));
+                OPTIONAL INT64 wall (TIMESTAMP(MICROS,false));
+                REQUIRED GROUP event {
+                    REQUIRED GROUP time {
+                        OPTIONAL INT64 instant (TIMESTAMP(MICROS,true));
+                        OPTIONAL INT64 wall (TIMESTAMP(MILLIS,false));
+                    }
+                    OPTIONAL INT64 amount (DECIMAL(12,2));
+                    OPTIONAL INT32 day (DATE);
+                }
+            }",
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("t.parquet")).unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file, Arc::new(schema), Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut id = group.next_column().unwrap().unwrap();
+        id.typed::<Int64Type>()
+            .write_batch(&[1, 2], None, None)
+            .unwrap();
+        id.close().unwrap();
+        // The second row has an id but all its projected values are null.
+        for value in [millis, micros, micros, millis, cents] {
+            let mut col = group.next_column().unwrap().unwrap();
+            col.typed::<Int64Type>()
+                .write_batch(&[value], Some(&[1, 0]), None)
+                .unwrap();
+            col.close().unwrap();
+        }
+        let mut day = group.next_column().unwrap().unwrap();
+        day.typed::<Int32Type>()
+            .write_batch(&[days], Some(&[1, 0]), None)
+            .unwrap();
+        day.close().unwrap();
+        group.close().unwrap();
+        writer.close().unwrap();
+
+        let mapping = parse(
+            r#"mappings:
+  t:
+    sources: [t.parquet]
+    s: http://e/$(id)
+    po:
+      - [http://e/nested, $(event.time.instant)]
+      - [http://e/wall, $(wall)]
+      - [http://e/instant, $(instant)]
+      - [http://e/local, $(event.time.wall)]
+      - [http://e/day, $(event.day)]
+      - [http://e/amount, $(event.amount)]
+"#,
+            MappingKind::Yarrrml,
+            None,
+        )
+        .unwrap();
+        nquads(&mapping, &files(dir.path(), &[]), &RunOptions::default()).unwrap()
+    }
+
+    fn lexical(dt: DateTime<Utc>) -> String {
+        dt.format("%Y-%m-%dT%H:%M:%S.%6f")
+            .to_string()
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn parquet_projections_match_rdf_literals(
+            millis in prop_oneof![Just(0), -3_000_000_000_000i64..3_000_000_000_000],
+            micros in prop_oneof![Just(-1), -3_000_000_000_000_000i64..3_000_000_000_000_000],
+            cents in prop_oneof![-100i64..=100, -999_999_999_999i64..=999_999_999_999],
+            days in -100_000i32..100_000,
+        ) {
+            let ms = lexical(DateTime::from_timestamp_millis(millis).unwrap());
+            let us = lexical(DateTime::from_timestamp_micros(micros).unwrap());
+            let day = DateTime::UNIX_EPOCH + TimeDelta::days(i64::from(days));
+            let sign = if cents < 0 { "-" } else { "" };
+            let value = cents.abs();
+            let mut amount = format!("{sign}{}.{:02}", value / 100, value % 100);
+            if amount.ends_with('0') {
+                amount.pop();
+            }
+            let expected: BTreeSet<_> = [
+                ("instant", format!("{ms}Z"), "dateTime"),
+                ("wall", us.clone(), "dateTime"),
+                ("nested", format!("{us}Z"), "dateTime"),
+                ("local", ms, "dateTime"),
+                ("day", day.date_naive().to_string(), "date"),
+                ("amount", amount, "decimal"),
+            ].into_iter().map(|(predicate, lex, dt)| {
+                format!("<http://e/1> <http://e/{predicate}> \"{lex}\"^^<http://www.w3.org/2001/XMLSchema#{dt}> .")
+            }).collect();
+            prop_assert_eq!(projected_literals(millis, micros, cents, days), expected);
+        }
     }
 
     /// The file of acceptance example A5, 10 million rows in 100 row groups, written to

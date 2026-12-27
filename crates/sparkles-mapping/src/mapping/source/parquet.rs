@@ -172,6 +172,18 @@ fn push<'a>(f: &'a Field, utc: bool, out: &mut Vec<Cell<'a>>, top: bool) {
     out.push(c);
 }
 
+// Follow the same struct path as walk, once per reference. A missing child
+// or a path through a primitive produces no cell.
+fn schema_field<'a>(mut field: &'a Type, path: &[String]) -> Option<&'a Type> {
+    for name in path {
+        let Type::GroupType { fields, .. } = field else {
+            return None;
+        };
+        field = fields.iter().find(|child| child.name() == name)?;
+    }
+    Some(field)
+}
+
 fn walk<'a>(f: &'a Field, path: &[String]) -> Option<&'a Field> {
     let Some((first, rest)) = path.split_first() else {
         return Some(f);
@@ -252,7 +264,7 @@ impl RowSource for ParquetSource {
             .into_iter()
             .map(|(top, rest)| Ref {
                 top: tops.iter().position(|&t| t == top).unwrap_or(0),
-                utc: utc_of(&all[top]),
+                utc: schema_field(&all[top], &rest).is_some_and(utc_of),
                 rest,
             })
             .collect();
