@@ -4,7 +4,14 @@ import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { Catalog, ConflictError, Dataset, InvalidInputError, factory as f } from '../dist/index.js';
+import {
+  Catalog,
+  ConflictError,
+  Dataset,
+  InvalidInputError,
+  UnsupportedError,
+  factory as f,
+} from '../dist/index.js';
 
 test('views preserve counts and closing wakes a pending live read', async () => {
   const ds = Dataset.memory();
@@ -227,6 +234,11 @@ test('clones copy the job records only on request', async () => {
     const refused = join(folder, 'refused');
     await assert.rejects(ds.cloneTo(refused, { jobs: 'copy' }), InvalidInputError);
     await assert.rejects(ds.cloneToMemory('bad', { jobs: 'copy' }), InvalidInputError);
+    for (const options of [false, [], 0, 'jobs', null]) {
+      await assert.rejects(ds.cloneTo(refused, options), InvalidInputError);
+      await assert.rejects(ds.cloneToMemory('bad', options), InvalidInputError);
+    }
+    await assert.rejects(ds.cloneTo(refused, { graphs: ['urn:g'] }), UnsupportedError);
     await assert.rejects(
       ds.cloneToMemory('bad', { jobs: true, graphs: ['default'] }),
       InvalidInputError,
@@ -256,7 +268,25 @@ test('catalog clones copy the job records only on request', async () => {
     await assertCopied(copy, runs);
     assert.equal((await cat.get('copy')).clonedJobs, null);
     await assert.rejects(cat.clone('source', 'bad', { jobs: 'copy' }), InvalidInputError);
+    for (const selection of [{ graphs: ['urn:g'] }, { inferences: 'drop' }, { at: 1 }, { x: 1 }])
+      await assert.rejects(
+        cat.clone('source', 'bad', { jobs: true, ...selection }),
+        UnsupportedError,
+      );
+    for (const options of [false, [], null])
+      await assert.rejects(cat.clone('source', 'bad', options), InvalidInputError);
     assert.equal(await cat.get('bad'), null);
+
+    // A change to the caller's object after the call reaches neither the choice nor the rest.
+    const optedOut = { jobs: false };
+    const without = cat.clone('source', 'without', optedOut);
+    Object.assign(optedOut, { jobs: true, timeout: 0, signal: AbortSignal.abort() });
+    assert.equal((await without).clonedJobs, null);
+    assert.deepEqual((await (await without).jobs.list()).runs, []);
+    const optedIn = { jobs: true };
+    const withJobs = cat.clone('source', 'with', optedIn);
+    optedIn.jobs = false;
+    assert.deepEqual((await withJobs).clonedJobs, clonedCounts);
   } finally {
     await cat.close();
     await rm(folder, { recursive: true, force: true });

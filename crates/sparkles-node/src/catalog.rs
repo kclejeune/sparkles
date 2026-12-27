@@ -44,6 +44,26 @@ pub(crate) fn wrap(ds: Dataset, options: Value, read_only: bool) -> NativeDatase
         cloned_jobs: None,
     }
 }
+/// Refuse options that a catalog clone does not have, so that a selection of graphs or
+/// inferences never becomes a clone of everything.
+fn check_clone_options(options: &Value) -> sparkles::Result<()> {
+    let Some(options) = options.as_object() else {
+        return Err(EngineError::invalid("clone options must be an object"));
+    };
+    for (key, value) in options {
+        match key.as_str() {
+            "timeout" => {}
+            "jobs" if value.is_boolean() => {}
+            "jobs" => return Err(EngineError::invalid("jobs must be a boolean")),
+            _ => {
+                return Err(EngineError::unsupported(format!(
+                    "a catalog clone does not support {key}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) fn shared_for_path(
     path: &Path,
     options: &Value,
@@ -222,6 +242,7 @@ impl NativeCatalog {
             .ok_or_else(|| invalid("source dataset not found"))?;
         let shared = wrap(ds, state.options.clone(), self.read_only).get(false)?;
         let v = parse(&options)?;
+        check_clone_options(&v).map_err(err)?;
         let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let read_only = self.read_only;
@@ -507,5 +528,31 @@ impl NativeCatalog {
             .await?;
             Ok(wrap(ds, options, read_only))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clone_refuses_options_it_does_not_have() {
+        for options in [json!({}), json!({ "timeout": 5, "jobs": true })] {
+            check_clone_options(&options).unwrap();
+        }
+        for (options, code) in [
+            (json!({ "jobs": true, "graphs": ["urn:g"] }), "unsupported"),
+            (json!({ "inferences": "drop" }), "unsupported"),
+            (json!({ "at": "head" }), "unsupported"),
+            (json!({ "jobs": "copy" }), "invalid"),
+            (json!([]), "invalid"),
+        ] {
+            let error = check_clone_options(&options).unwrap_err();
+            assert_eq!(
+                matches!(error, EngineError::Invalid(_)),
+                code == "invalid",
+                "{options}: {error}"
+            );
+        }
     }
 }

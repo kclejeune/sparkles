@@ -7,6 +7,7 @@ import {
   type CommitReceipt,
   type RDF,
   type SparqlDataset,
+  type UpdateOptions,
   parseQuery,
   parseUpdate,
   checkData,
@@ -100,7 +101,21 @@ const future: string[] = await previewSchedule('every 6h', { count: 1, after: ne
 async function clones(ds: Dataset, cat: Catalog, options: { jobs?: boolean }) {
   const plain: Promise<void> = ds.cloneTo('plain');
   const counts: ClonedJobs = await ds.cloneTo('copy', { jobs: true });
-  const either: ClonedJobs | void = await ds.cloneTo('either', options);
+  const either: ClonedJobs | null = await ds.cloneTo('either', options);
+  // Uses of the signature that the jobs option widened keep their types.
+  const update: UpdateOptions = { timeout: 1000 };
+  const optional: Promise<void> = ds.cloneTo('update', update);
+  const off: Promise<void> = ds.cloneTo('off', { jobs: false });
+  const result: ReturnType<Dataset['cloneTo']> = Promise.resolve();
+  const args: Parameters<Dataset['cloneTo']> = ['args', update];
+  const called: Promise<void> = ds.cloneTo.call(ds, 'call', update);
+  const applied: Promise<void> = ds.cloneTo.apply(ds, args);
+  const bound: (path: string, options?: UpdateOptions) => Promise<void> = ds.cloneTo.bind(ds);
+  // @ts-expect-error The job records need a boolean.
+  void ds.cloneTo('bad', { jobs: 'copy' });
+  // @ts-expect-error A catalog clones a whole dataset.
+  void cat.clone('a', 'b', { jobs: true, graphs: ['urn:g'] });
+  void [optional, off, result, called, applied, bound];
   const memory: ClonedJobs | null = (await ds.cloneToMemory('memory', { jobs: true })).clonedJobs;
   const paused: number | undefined = (await cat.clone('a', 'b', { jobs: true })).clonedJobs?.paused;
   void [plain, counts, either, memory, paused];

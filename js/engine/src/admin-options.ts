@@ -160,6 +160,7 @@ const keys: Record<string, readonly string[]> = {
   'evidence.resolveEntities': ['branch'],
   'evidence.findDependents': ['branch', 'transitive'],
   compact: ['maxMemoryBytes'],
+  cloneTo: ['jobs'],
   stats: ['at'],
   applyPatch: ['message', 'ifHead'],
 };

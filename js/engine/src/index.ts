@@ -315,7 +315,10 @@ const describeCallback = (options: QueryOptions | UpdateOptions) => {
   return typeof describe === 'object' ? describe?.handler : undefined;
 };
 /** The `jobs` option of a clone, which copies the job records only for `true`. */
-function cloneJobs(jobs: unknown): boolean {
+function cloneJobs(operation: string, options: { jobs?: unknown }): boolean {
+  if (!options || Object.prototype.toString.call(options) !== '[object Object]')
+    throw new InvalidInputError(`${operation} options must be an object`);
+  const { jobs } = options;
   if (jobs !== undefined && typeof jobs !== 'boolean')
     throw new InvalidInputError('jobs must be a boolean');
   return jobs === true;
@@ -1156,7 +1159,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     options: QueryOptions & { graphs?: string[]; jobs?: boolean } = {},
   ) {
     supportedOptions('Clone', options, ['signal', 'timeout', 'onProgress', 'graphs', 'at', 'jobs']);
-    cloneJobs(options.jobs);
+    cloneJobs('Clone', options);
     const progress = makeProgress(options.onProgress);
     try {
       return Dataset.fromNative(
@@ -1176,12 +1179,20 @@ export class Dataset extends Queryable implements QueryAdministration {
   /**
    * Copy one snapshot into a new database directory. `jobs: true` also copies the job
    * records under new ids with their unfinished work paused, and resolves to their counts.
+   * A clone without them resolves to null.
    */
   cloneTo(path: string, options: UpdateOptions & { jobs: true }): Promise<ClonedJobs>;
   cloneTo(path: string, options?: UpdateOptions & { jobs?: false }): Promise<void>;
-  cloneTo(path: string, options?: UpdateOptions & { jobs?: boolean }): Promise<ClonedJobs | void>;
-  async cloneTo(path: string, { jobs, ...options }: UpdateOptions & { jobs?: boolean } = {}) {
-    return this.admin<ClonedJobs | void>('cloneTo', { path, jobs: cloneJobs(jobs) }, options, true);
+  cloneTo(path: string, options?: UpdateOptions & { jobs?: boolean }): Promise<ClonedJobs | null>;
+  // `ReturnType`, `call`, `apply` and `bind` read the last overload, which stays the one of a
+  // clone without job records.
+  cloneTo(path: string, options?: UpdateOptions & { jobs?: false }): Promise<void>;
+  async cloneTo(
+    path: string,
+    options: UpdateOptions & { jobs?: boolean } = {},
+  ): Promise<ClonedJobs | null | void> {
+    const jobs = cloneJobs('cloneTo', options);
+    return this.admin<ClonedJobs | null>('cloneTo', { path, jobs }, options, true);
   }
   /** Write a compressed N-Quads archive into a directory and return the file path. */
   backup(path: string, options: UpdateOptions = {}) {
@@ -3015,36 +3026,41 @@ export class Catalog {
    * them.
    */
   async clone(source: string, name: string, options: OperationOptions & { jobs?: boolean } = {}) {
-    cloneJobs(options.jobs);
+    const jobs = cloneJobs('Catalog clone', options);
+    supportedOptions('Catalog clone', options, ['signal', 'timeout', 'onProgress', 'jobs']);
+    // The caller may change its object while the source is looked up.
+    const { signal, timeout, onProgress } = options;
+    const captured: OperationOptions & { jobs: boolean } = { timeout, jobs };
+    const wire = wireOptions(captured);
     await this.checkFamily(source);
     this.check();
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const token = new native.Cancellation();
     this.tokens.add(token);
     let timedOut = false;
     const abort = () => token.cancel();
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             abort();
-          }, options.timeout);
-    const progress = makeProgress(options.onProgress);
+          }, timeout);
+    const progress = makeProgress(onProgress);
     return this.track(
       (async () => {
         try {
           const handle = await this.handle.cloneDataset(
             source,
             name,
-            wireOptions(options),
+            wire,
             token,
             progress.callback,
           );
-          if (this.closed || options.signal?.aborted || timedOut) {
+          if (this.closed || signal?.aborted || timedOut) {
             await handle.close();
-            options.signal?.throwIfAborted();
+            signal?.throwIfAborted();
             if (timedOut) throw new QueryTimeoutError();
             throw new InvalidInputError('Catalog is closed');
           }
@@ -3052,14 +3068,14 @@ export class Catalog {
           this.datasets.add(ds);
           return ds;
         } catch (e) {
-          if (options.signal?.aborted) throw options.signal.reason;
+          if (signal?.aborted) throw signal.reason;
           if (timedOut) throw new QueryTimeoutError();
           throw nativeError(e);
         } finally {
           progress.stop();
           this.tokens.delete(token);
           if (timer) clearTimeout(timer);
-          options.signal?.removeEventListener('abort', abort);
+          signal?.removeEventListener('abort', abort);
         }
       })(),
     );
