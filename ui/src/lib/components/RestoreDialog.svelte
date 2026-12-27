@@ -4,8 +4,9 @@
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { datasetNameHint, validDatasetName } from '$lib/dataset-name';
   import * as b from '$lib/backups';
-  import { DATASET_NAME, defaultRestoreName, fmtCommitAge, restoreLoss } from '$lib/backups-format';
+  import { defaultRestoreName, fmtCommitAge, restoreLoss } from '$lib/backups-format';
   import { fmtBytes, fmtInt, fmtTime } from '$lib/format';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
@@ -92,7 +93,7 @@
   const targetOk = $derived(
     mode === 'replace'
       ? canReplace && confirmText === live?.name
-      : DATASET_NAME.test(target) && !targetTaken,
+      : validDatasetName(target) && !targetTaken,
   );
 
   // the identity rule, as the server applies it
@@ -127,7 +128,7 @@
   );
 
   async function submit() {
-    if (!cur || busy) return;
+    if (!cur || busy || readOnly || !targetOk) return;
     const sub = { backup: cur, replace: mode === 'replace', target: finalTarget };
     submitted = sub;
     busy = true;
@@ -276,9 +277,10 @@
               aria-invalid={!!target && !targetOk}
             />
             <span class="hint" class:bad={!!target && !targetOk}>
-              {#if target && !DATASET_NAME.test(target)}Use letters, digits, “_”, “-” or “.” (not
-                first), up to 64.{:else if targetTaken}A dataset with this name already exists.{:else}Served
-                at <span class="mono">/{target || 'name'}/sparql</span>{/if}
+              {#if target && !validDatasetName(target)}{datasetNameHint}{:else if targetTaken}A
+                dataset with this name already exists.{:else}Served at <span class="mono"
+                  >/{target || 'name'}/sparql</span
+                >{/if}
             </span>
           </label>
         {:else if live}

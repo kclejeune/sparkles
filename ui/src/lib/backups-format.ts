@@ -9,9 +9,6 @@ export const REPO_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const POLICY_NAME = REPO_NAME;
 /** Backup names (the snapshot-name grammar). */
 export const BACKUP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** Dataset names a restore may create (the clone rule). */
-export const DATASET_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
-
 // --- ratios and sizes ----------------------------------------------------------------
 
 /** `98×`, `2.4×`, `∞` (nothing new stored), `—` (unknown). */

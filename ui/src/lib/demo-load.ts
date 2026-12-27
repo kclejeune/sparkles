@@ -54,10 +54,6 @@ export function demoAccess(o: {
   return { reason: null, create, writable };
 }
 
-/** A dataset name the server accepts. `/ui` is this console. */
-export const validDatasetName = (name: string) =>
-  /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(name) && name !== 'ui';
-
 /** `base`, or `base-2`, `base-3`, … when a dataset has the name already. */
 export function freeDatasetName(base: string, taken: Iterable<string>): string {
   const names = new Set(taken);

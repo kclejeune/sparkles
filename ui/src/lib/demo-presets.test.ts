@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import * as oxigraph from 'oxigraph';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { validDatasetName } from './dataset-name';
 import type { Whoami } from './auth';
 import {
   demoAccess,
@@ -8,7 +9,6 @@ import {
   demoProblem,
   freeDatasetName,
   loadDemo,
-  validDatasetName,
   type DemoStep,
   type DemoTarget,
 } from './demo-load';

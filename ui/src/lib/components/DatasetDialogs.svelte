@@ -4,6 +4,7 @@
   import { app, toasts } from '$lib/app.svelte';
   import type { Whoami } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
+  import { datasetNameHint, validDatasetName } from '$lib/dataset-name';
   import {
     useDatasetCreateRecovery,
     type DatasetCreateOutcome,
@@ -56,7 +57,7 @@
   // narrows the predicates later
   let text = $state(false);
 
-  const validName = $derived(/^[A-Za-z0-9_.-]+$/.test(name));
+  const validName = $derived(validDatasetName(name));
   const exists = $derived(app.datasets.some((d) => d.name === name));
   const createBusy = $derived(pendingCreate !== null);
   const previousOutcome = $derived(exists ? undefined : recovery()?.get(name));
@@ -301,10 +302,8 @@
         autofocus
       />
       <span class="hint" class:bad={name && (!validName || exists)}>
-        {#if name && !validName}Use letters, digits, “_”, “-” or “.”.{:else if exists}A dataset with
-          this name already exists.{:else}Served at <span class="mono"
-            >/{name || 'name'}/sparql</span
-          >{/if}
+        {#if name && !validName}{datasetNameHint}{:else if exists}A dataset with this name already
+          exists.{:else}Served at <span class="mono">/{name || 'name'}/sparql</span>{/if}
       </span>
     </label>
     <fieldset disabled={createBusy}>

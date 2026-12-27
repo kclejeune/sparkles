@@ -9,6 +9,7 @@
   import { app } from '$lib/app.svelte';
   import { callerSessionKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
+  import { datasetNameHint, validDatasetName } from '$lib/dataset-name';
   import { useDatasetCreateRecovery } from '$lib/dataset-create.svelte';
   import {
     demoAccess,
@@ -16,7 +17,6 @@
     demoProblem,
     freeDatasetName,
     loadDemo,
-    validDatasetName,
     type DemoContents,
     type DemoOutcome,
     type DemoStep,
@@ -405,8 +405,7 @@
               readonly={busy}
             />
             <span class="hint" class:bad={!busy && (!validDatasetName(newName) || taken)}>
-              {#if busy}&nbsp;{:else if !validDatasetName(newName)}Use up to 64 letters, digits,
-                “_”, “-” or “.”, and do not start with “.”. The name “ui” is reserved.{:else if taken}A
+              {#if busy}&nbsp;{:else if !validDatasetName(newName)}{datasetNameHint}{:else if taken}A
                 dataset with this name already exists. Choose another name, or load into the
                 existing dataset.{:else if unsettled}An earlier request to create this dataset may
                 still complete. Choose another name, or check this one under New dataset.{:else}{fmtInt(

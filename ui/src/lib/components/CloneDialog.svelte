@@ -4,6 +4,7 @@
   import { app, toasts } from '$lib/app.svelte';
   import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
+  import { datasetNameHint, validDatasetName } from '$lib/dataset-name';
   import {
     INFERRED_GRAPH,
     copiesEverything,
@@ -65,7 +66,7 @@
     }
   });
 
-  const validName = $derived(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name) && name.length <= 64);
+  const validName = $derived(validDatasetName(name));
   const exists = $derived(app.datasets.some((d) => d.name === name));
   /** The graphs to choose from: the default graph by its keyword, and not the inferred
    *  graph, which the inferences checkbox stands for. */
@@ -138,9 +139,9 @@
         aria-invalid={!!name && (!validName || exists || !!error)}
       />
       <span class="hint" class:bad={!!error || (name && (!validName || exists))}>
-        {#if error}{error}{:else if name && !validName}Use letters, digits, “_”, “-” or “.” (not
-          first).{:else if exists}A dataset with this name already exists.{:else}Served at <span
-            class="mono">/{name || 'name'}/sparql</span
+        {#if error}{error}{:else if name && !validName}{datasetNameHint}{:else if exists}A dataset
+          with this name already exists.{:else}Served at <span class="mono"
+            >/{name || 'name'}/sparql</span
           >{/if}
       </span>
     </label>
