@@ -35,8 +35,8 @@
   catalog from everyone except server administrators and leaves the file unchanged. An
   earlier release ignores the file and requires server `admin` as before.
 - **Format.** `source-state.json` has format 1 and holds check schedules and upstream state.
-  A server that cannot read the file runs no checks and leaves it unchanged. An earlier
-  release ignores it.
+  A server that cannot read the file runs no checks, creates no resources and leaves the file
+  unchanged. An earlier release ignores it.
 - **Format.** `mirror.json` has format 1 and is a managed settings file of a dataset. A
   release that does not know it refuses writes to a dataset with a mirror.
 - **Format.** `resources.json` has format 4 once a version is retired. An earlier release

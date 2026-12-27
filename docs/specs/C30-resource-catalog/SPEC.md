@@ -686,7 +686,10 @@ for each source the validators, the time and result of the last check, the next 
 the failure count, the schedule with its creator, and any proposal. A restart reads it and
 continues with what is due. Repeating an interrupted check or fetch is harmless, because a
 proposal is keyed by source and digest and a fetch resumes from its partial file. An
-unknown format disables checks and schedules and is never rewritten.
+unknown format disables checks and schedules and is never rewritten. While the file cannot
+be read, a new resource is refused with `503 source-state-unreadable`, because its identity
+cannot be recorded and the file can come back with the state of an earlier resource with its
+id.
 
 * At most four checks run at once and at most one for each host. The shortest interval of
   a source is 15 minutes, and each due time carries jitter. Failures back off exponentially

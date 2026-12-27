@@ -9334,9 +9334,11 @@ checks fetch for one source in a UTC day, also those of cancelled checks, to 32 
 default, and `429 source-check-budget` reports the limit.
 
 The state is the file `source-state.json` in the data directory. A server that cannot read it
-answers `503 source-state-unreadable`, runs no checks and leaves the file unchanged. It holds
-only upstream state and schedules, so stopping the server and moving the file away starts
-anew.
+answers `503 source-state-unreadable`, runs no checks and leaves the file unchanged. It also
+refuses to create resources with that answer, because the file can hold the state of an
+earlier resource with the same id. Existing resources can still be read, changed and removed.
+The file holds only upstream state, schedules and internal identities, so stopping the server
+and moving the file away starts anew.
 
 `POST /$/resources/{id}/versions/{version}/fetch` reads and verifies every file of a pinned
 version without a load, so that a later load needs no request to the origin. Checks and

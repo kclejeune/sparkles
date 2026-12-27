@@ -153,45 +153,41 @@ fn run(
                     .to_owned();
                 // it says nothing about another origin
                 let same = |s: &Source| s.plan().watch == before.plan().watch;
-                monitor
-                    .finish(&st.resources, r, before, same, |s| {
-                        s.fail(now, text, failed.retry_after);
-                        true
-                    })
-                    .map_err(api)?;
+                monitor.finish(&st.resources, r, before, same, |s| {
+                    s.fail(now, text, failed.retry_after);
+                    true
+                })?;
             }
             return Err(failed.error);
         }
     };
     let mut version = None;
     let same = |s: &Source| s.schedule == before.schedule;
-    let after = monitor
-        .finish(&st.resources, r, before, same, |s| {
-            if let (Some(by), Some(proposal)) = (promoter, found.proposal.as_mut())
-                && before.plan().promote
-            {
-                match promote(st, r, proposal, by) {
-                    Ok(Some(())) => {
-                        version = Some(proposal.version.version.clone());
-                        found.verdict = Verdict::Promoted;
-                        found.proposal = None;
-                    }
-                    Ok(None) => return false,
-                    Err(reason) => proposal.blocked = Some(reason),
+    let after = monitor.finish(&st.resources, r, before, same, |s| {
+        if let (Some(by), Some(proposal)) = (promoter, found.proposal.as_mut())
+            && before.plan().promote
+        {
+            match promote(st, r, proposal, by) {
+                Ok(Some(())) => {
+                    version = Some(proposal.version.version.clone());
+                    found.verdict = Verdict::Promoted;
+                    found.proposal = None;
                 }
+                Ok(None) => return false,
+                Err(reason) => proposal.blocked = Some(reason),
             }
-            s.files = found.files;
-            s.document = found.document;
-            s.proposal = found.proposal;
-            s.checked = Some(Checked {
-                at: text(now),
-                result: found.verdict,
-                message: None,
-            });
-            s.succeed(now);
-            true
-        })
-        .map_err(api)?;
+        }
+        s.files = found.files;
+        s.document = found.document;
+        s.proposal = found.proposal;
+        s.checked = Some(Checked {
+            at: text(now),
+            result: found.verdict,
+            message: None,
+        });
+        s.succeed(now);
+        true
+    })?;
     let Some((after, checked)) = after.and_then(|s| Some((s.clone(), s.checked?))) else {
         return Err(err_code(
             StatusCode::CONFLICT,
@@ -411,9 +407,7 @@ fn upstream(
                 }
                 let new = load::fetch_new(st, &d.url, limited, &validators, left, opts, progress)?;
                 *today += new.byte_size;
-                monitor
-                    .charge(&st.resources, r, before.incarnation, spent)
-                    .map_err(api)?;
+                monitor.charge(&st.resources, r, before.incarnation, spent)?;
                 Known {
                     validators,
                     sha256: new.sha256,

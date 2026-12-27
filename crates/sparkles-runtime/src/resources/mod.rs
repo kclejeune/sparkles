@@ -336,6 +336,8 @@ pub struct CatalogFile {
 pub enum Error {
     /// the file has a format this build does not read, or does not parse
     Unreadable(String),
+    /// the same for the file of the upstream state
+    StateUnreadable(String),
     /// no such resource or version
     NotFound(&'static str, String),
     /// the request breaks a rule of the catalog
@@ -1375,6 +1377,7 @@ fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, now: &Stamp) 
 pub fn message(e: &Error) -> String {
     match e {
         Error::Unreadable(m)
+        | Error::StateUnreadable(m)
         | Error::NotFound(_, m)
         | Error::Invalid(m)
         | Error::Conflict(_, m)

@@ -11,7 +11,7 @@ mod check;
 use super::load::Validators;
 use super::{Error, Resource, Resources, Result, VersionInput, harvest, invalid, task};
 use crate::auth::Principal;
-use crate::http::{ApiError, ApiResult, blocking, err_code};
+use crate::http::{ApiResult, blocking, err_code};
 use crate::state::AppState;
 use crate::watches::Owner;
 use axum::body::Bytes;
@@ -405,7 +405,7 @@ impl Store {
     fn read(&self, r: &Resource) -> Result<Source> {
         match &*self.state.lock() {
             Ok(file) => Ok(file.of(r)),
-            Err(reason) => Err(Error::Unreadable(reason.clone())),
+            Err(reason) => Err(Error::StateUnreadable(reason.clone())),
         }
     }
 
@@ -434,14 +434,15 @@ impl Store {
                 let s = file.of(&r);
                 Ok((r, s))
             }
-            Err(reason) => Err(api(Error::Unreadable(reason.clone()))),
+            Err(reason) => Err(Error::StateUnreadable(reason.clone()).into()),
         }
     }
 
     /// Run `create`, which adds the resource `id` to the catalog and calls its argument
     /// right before it writes. That call gives the resource a new identity and drops what
     /// an earlier one with its id left, so neither a restart nor a clock that was set back
-    /// can join the two. An unreadable state holds no usable entry and stays as it is.
+    /// can join the two. An unreadable state can come back with what an earlier resource
+    /// left, so it refuses the creation.
     pub(super) fn creating<T>(
         &self,
         id: &str,
@@ -449,9 +450,9 @@ impl Store {
     ) -> Result<T> {
         let mut state = self.state.lock();
         create(&mut || {
-            let Ok(file) = &mut *state else {
-                return Ok(());
-            };
+            let file = state
+                .as_mut()
+                .map_err(|reason| Error::StateUnreadable(reason.clone()))?;
             let source = file.sources.remove(id);
             let created = file.created.insert(id.to_owned(), Uuid::new_v4());
             self.save(file).inspect_err(|_| {
@@ -471,7 +472,7 @@ impl Store {
         let mut state = self.state.lock();
         let file = state
             .as_mut()
-            .map_err(|reason| Error::Unreadable(reason.clone()))?;
+            .map_err(|reason| Error::StateUnreadable(reason.clone()))?;
         let Some(new) = f(file) else {
             return Ok(None);
         };
@@ -642,20 +643,6 @@ impl Store {
     }
 }
 
-fn api(e: Error) -> ApiError {
-    match e {
-        Error::Unreadable(reason) => {
-            sparkles::error::report_internal(format_args!("source state: {reason}"));
-            err_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "source-state-unreadable",
-                "the upstream state cannot be read, so source checks are disabled",
-            )
-        }
-        e => e.into(),
-    }
-}
-
 /// Start the scheduled checks that are due and find a free place.
 #[doc(hidden)]
 pub fn tick(st: &Arc<AppState>, runtime: &tokio::runtime::Handle) {
@@ -788,9 +775,7 @@ pub(super) async fn write_schedule(
         };
         // a schedule can pin the files of a retired version
         let write = || monitor.update(&st.resources, &r, seen.incarnation, replace);
-        let s = super::load::unevicted(&st, write)?
-            .map_err(api)?
-            .ok_or_else(|| super::no_such(&id))?;
+        let s = super::load::unevicted(&st, write)??.ok_or_else(|| super::no_such(&id))?;
         st.resources.monitor.busy.lock().started.remove(&id);
         tracing::info!(
             target: "sparkles::audit",
@@ -982,6 +967,38 @@ mod tests {
         let catalog = Resources::at_dir(dir.path());
         let (_, again) = catalog.monitor.current(&catalog, "open").ok().unwrap();
         assert_eq!((again.incarnation, again.failures), (new.incarnation, 3));
+    }
+
+    #[test]
+    fn an_unreadable_state_that_comes_back_does_not_reach_a_resource_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let catalog = Resources::at_dir(dir.path());
+        create(&catalog);
+        let (first, old) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert!(fail(&catalog, &first, old.incarnation));
+        drop(catalog);
+        let saved = std::fs::read(&path).unwrap();
+
+        std::fs::write(&path, "{").unwrap();
+        let catalog = Resources::at_dir(dir.path());
+        catalog.admin().delete("open", None).unwrap();
+        let input = first.input.clone();
+        let refused = catalog
+            .admin()
+            .create("open", input, Vec::new(), "user:alice");
+        assert!(matches!(refused, Err(Error::StateUnreadable(_))));
+        assert!(catalog.read().unwrap().resources.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        drop(catalog);
+
+        std::fs::write(&path, saved).unwrap();
+        let catalog = Resources::at_dir(dir.path());
+        create(&catalog);
+        created_at(&catalog, &first.created);
+        let (_, new) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert_ne!(new.incarnation, old.incarnation);
+        assert_eq!(new.failures, 0);
     }
 
     #[test]

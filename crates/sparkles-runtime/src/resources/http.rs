@@ -79,6 +79,14 @@ impl From<Error> for ApiError {
                     "the resource catalog cannot be read, and it is left as it is; the server's log holds the reason",
                 )
             }
+            Error::StateUnreadable(m) => {
+                sparkles::error::report_internal(format_args!("source state: {m}"));
+                err_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "source-state-unreadable",
+                    "the upstream state cannot be read, so source checks and new resources are refused; the server's log holds the reason",
+                )
+            }
             Error::NotFound(code, m) => err_code(StatusCode::NOT_FOUND, code, m),
             Error::Invalid(m) => err_code(StatusCode::BAD_REQUEST, "bad-resource", m),
             Error::Conflict(code, m) => err_code(StatusCode::CONFLICT, code, m),

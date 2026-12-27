@@ -484,11 +484,16 @@ async fn an_unknown_state_format_disables_checks_and_is_not_rewritten() {
     }
     monitor::tick(&s.state, &tokio::runtime::Handle::current());
     assert!(origin.requests().is_empty());
-    // the catalog does not depend on the state
+    // what the catalog holds stays available
     let r = send(&s, "bob", "GET", "/$/resources/open", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = send(&s, "bob", "DELETE", "/$/resources/open", None).await;
     assert!(r.status.is_success(), "{}", r.text());
+    // the file can hold the state of an earlier resource with the id of a new one
+    let body = source("open", &origin.at("/a.nt"));
+    let r = send(&s, "alice", "POST", "/$/resources", Some(&body)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.json()["code"], "source-state-unreadable");
     assert_eq!(std::fs::read(&path).unwrap(), future);
 }
 
