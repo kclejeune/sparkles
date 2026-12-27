@@ -466,6 +466,25 @@ fn contains_all_answers_each_pattern_as_contains_does() {
     // in the batch, and `count` decodes its terms first
     assert_eq!(alone(&|pat| ds.count(pat).unwrap() > 0), expected);
     assert_eq!(alone(&|pat| !find_all(&ds, &pat).is_empty()), expected);
+    // the answer that comes with the ids, and the one that the ids then give
+    let by_ids = alone(&|pat| {
+        let snap = ds.head();
+        let labels = ds.inner.labels();
+        let mut kept = [0i64; 6];
+        let answer = ds
+            .reader(&snap, &labels)
+            .resolve_terms(&pat, &mut kept)
+            .unwrap();
+        let [uid, added, ids @ ..] = kept.map(|v| v as u64);
+        let ids = ids.map(sparkles::id::Id);
+        let again = crate::read::contains_terms(&snap, uid, added, &ids).unwrap();
+        assert_eq!(again, (uid != 0).then_some(answer));
+        // the ids of another generation say nothing
+        let other = crate::read::contains_terms(&snap, uid + 1, added, &ids).unwrap();
+        assert_eq!(other, None);
+        answer
+    });
+    assert_eq!(by_ids, expected);
     assert_eq!(ds.contains_all(batch.clone()).unwrap(), expected);
     assert_eq!(
         expected,
@@ -2427,4 +2446,62 @@ fn job_worker_operations_keep_their_error_codes_and_need_a_writable_dataset() {
             .kind(),
         ErrorKind::NotPermitted
     );
+}
+
+/// Kept ids answer for the snapshot they are probed on: an unknown term is looked up again
+/// once a commit has added terms, and a term that a commit added is unknown to an older
+/// snapshot of the generation.
+#[test]
+fn kept_term_ids_answer_for_the_snapshot_they_are_probed_on() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let (s, p, o) = (iri("s"), iri("p"), iri("o"));
+    let add = |s: &Term| {
+        let w = ds.begin_write(None, true).unwrap().unwrap();
+        let mut b = Vec::new();
+        op(&mut b, true, None, s, &p, &o);
+        w.apply(b).unwrap();
+        w.commit().unwrap();
+    };
+    let resolve = |snap: &Arc<sparkles::store::Snapshot>, s: &Term| {
+        let labels = ds.inner.labels();
+        let mut kept = [0i64; 6];
+        let found = ds
+            .reader(snap, &labels)
+            .resolve_terms(&pattern(G::Default, Some(s), Some(&p), Some(&o)), &mut kept)
+            .unwrap();
+        let [uid, added, ids @ ..] = kept.map(|v| v as u64);
+        assert_ne!(uid, 0);
+        (found, uid, added, ids.map(sparkles::id::Id))
+    };
+    let probe = |snap: &sparkles::store::Snapshot,
+                 (_, uid, added, ids): &(bool, u64, u64, [sparkles::id::Id; 4])| {
+        crate::read::contains_terms(snap, *uid, *added, ids).unwrap()
+    };
+    add(&s);
+    let before = ds.head();
+    let later = iri("later");
+    let unknown = resolve(&before, &later);
+    assert!(!unknown.0);
+    assert_eq!(probe(&before, &unknown), Some(false));
+    add(&later);
+    let after = ds.head();
+    assert_eq!(probe(&after, &unknown), None);
+    let known = resolve(&after, &later);
+    assert!(known.0);
+    assert_eq!(probe(&after, &known), Some(true));
+    assert_eq!(probe(&before, &known), Some(false));
+    assert_eq!(probe(&before, &unknown), Some(false));
+    // ids that no term of a quad has are refused, whatever the caller sends
+    let (_, uid, added, ids) = known;
+    for (i, bad) in [
+        (0, 0),
+        (1, 1 << 60),
+        (2, 5 << 60),
+        (3, 8 << 60),
+        (0, 3 << 60),
+    ] {
+        let mut ids = ids;
+        ids[i] = sparkles::id::Id(bad);
+        assert_eq!(probe(&after, &(true, uid, added, ids)), None, "{i} {bad:x}");
+    }
 }

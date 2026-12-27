@@ -30,6 +30,11 @@ internal sealed interface Source {
     fun contains(pattern: ByteArray, len: Int): Boolean
     fun executeOneShot(patterns: ByteArray): ByteArray? = null
 
+    /** Whether [containsTerms] and [resolveTerms] work here, for [NodeIds]. */
+    val namesTerms: Boolean get() = false
+    fun containsTerms(uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long): Int = -1
+    fun resolveTerms(pattern: ByteArray, len: Int, out: LongArray): Boolean = contains(pattern, len)
+
     fun find(pattern: ByteArray, firstRows: Int): FindResult = find(pattern, pattern.size, firstRows)
     fun count(pattern: ByteArray): Long = count(pattern, pattern.size)
     fun contains(pattern: ByteArray): Boolean = contains(pattern, pattern.size)
@@ -54,6 +59,11 @@ internal sealed interface Source {
         override fun executeOneShot(patterns: ByteArray) = ffi { SparklesJni.executeOneShot(ds, patterns) }
         override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(ds, pattern, len) }
         override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(ds, pattern, len) }
+        override val namesTerms get() = SparklesJni.containsTerms
+        override fun containsTerms(uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long) =
+            ffi { SparklesJni.containsTerms(ds, uid, added, s, p, o, g) }
+        override fun resolveTerms(pattern: ByteArray, len: Int, out: LongArray) =
+            ffi { SparklesJni.resolveTerms(ds, pattern, len, out) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(ds, patterns) }
         override fun graphNames() = ffi { ds.graphNames() }
         override fun findAll(pattern: ByteArray) = ffi { ds.findAll(pattern) }
@@ -68,6 +78,11 @@ internal sealed interface Source {
         override fun executeOneShot(patterns: ByteArray) = ffi { SparklesJni.executeOneShot(t, patterns) }
         override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(t, pattern, len) }
         override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(t, pattern, len) }
+        override val namesTerms get() = SparklesJni.containsTerms
+        override fun containsTerms(uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long) =
+            ffi { SparklesJni.containsTerms(t, uid, added, s, p, o, g) }
+        override fun resolveTerms(pattern: ByteArray, len: Int, out: LongArray) =
+            ffi { SparklesJni.resolveTerms(t, pattern, len, out) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(t, patterns) }
         override fun graphNames() = ffi { t.graphNames() }
         override fun findAll(pattern: ByteArray) = ffi { t.findAll(pattern) }

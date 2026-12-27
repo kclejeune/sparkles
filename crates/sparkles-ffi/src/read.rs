@@ -158,6 +158,47 @@ struct Probes<'a> {
     ids: Vec<Option<Option<Id>>>,
 }
 
+/// What stands for the id of a term that a snapshot does not know. No term has this id.
+pub(crate) const ABSENT: Id = Id::MAX;
+
+/// Whether `snap` has the quad of four ids (subject, predicate, object and graph) that
+/// [`SnapReader::resolve_terms`] gave for the generation `uid`, or `None` when they say
+/// nothing about `snap`.
+///
+/// The base vocabulary of a generation never changes, and a published term of its delta
+/// vocabulary keeps its number. A snapshot whose delta vocabulary is shorter does not know
+/// the term. An unknown term stays unknown while the delta vocabulary has the same length,
+/// which was `added` when it was looked up.
+pub(crate) fn contains_terms(
+    snap: &Snapshot,
+    uid: u64,
+    added: u64,
+    ids: &[Id; 4],
+) -> FfiResult<Option<bool>> {
+    use sparkles::id::Tag;
+    if uid == 0 || snap.generation.uid != uid || snap.union_default_graph {
+        return Ok(None);
+    }
+    let mut known = true;
+    for (i, &id) in ids.iter().enumerate() {
+        if id == ABSENT {
+            if added != snap.dvocab_len {
+                return Ok(None);
+            }
+            known = false;
+            continue;
+        }
+        match id.tag() {
+            Tag::Vocab => {}
+            Tag::Delta => known &= id.payload() < snap.dvocab_len,
+            _ if i == 2 && id.is_inline() => {}
+            _ if i == 3 && id == Id::DEFAULT_GRAPH => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(known && snap.contains(ids)?))
+}
+
 impl Probes<'_> {
     fn id(&mut self, term: usize) -> Option<Id> {
         *self.ids[term].get_or_insert_with(|| term_id_in(self.snap, self.terms[term].as_ref()))
@@ -614,74 +655,51 @@ impl SnapReader<'_> {
         }
     }
 
-    /// Return a complete immutable vocabulary probe when all four terms are
-    /// stable. Never cache a negative lookup or a delta, composite or label ID.
-    pub(crate) fn resolve_probe(&self, pattern: &[u8], out: &mut [i64; 5]) -> FfiResult<bool> {
-        match lookup_pattern(self.snap, pattern) {
-            Lookup::Absent => return Ok(false),
-            Lookup::Ids(p) => {
-                if !self.snap.union_default_graph
-                    && pattern.len() <= 512
-                    && let (Some(s), Some(pred), Some(o)) = (p.subject, p.predicate, p.object)
-                    && let Some(g) = match p.graph {
-                        IdGraph::Default => Some(Id::DEFAULT_GRAPH),
-                        IdGraph::Named(id) => Some(id),
-                        IdGraph::Any => None,
-                    }
-                {
-                    self.keep_probe([s, pred, o, g], out);
-                }
-                return Ok(contains_by_ids(self.snap, &p)?);
-            }
-            Lookup::Owned => {}
+    /// The ids of a pattern's subject, predicate, object and graph, each `None` when the
+    /// snapshot does not know the term. There are none for a pattern with a wildcard, a
+    /// blank node, a tagged or composite literal, a triple term or the union graph.
+    fn four_ids(&self, pattern: &[u8]) -> Option<[Option<Id>; 4]> {
+        if self.snap.union_default_graph {
+            return None;
         }
-        let Some(p) = self.pattern(pattern)? else {
-            return Ok(false);
+        let no_labels = |_: &str| -> Option<oxrdf::BlankNode> { None };
+        let mut r = Reader::new(pattern, &no_labels);
+        let (g, s, p, o) = (r.borrowed()?, r.borrowed()?, r.borrowed()?, r.borrowed()?);
+        let (Borrowed::Term(s), Borrowed::Term(p), Borrowed::Term(o)) = (s, p, o) else {
+            return None;
         };
-        if !self.snap.union_default_graph
-            && pattern.len() <= 512
-            && let (
-                Some(NamedOrBlankNode::NamedNode(s)),
-                Some(pred),
-                Some(o @ (Term::NamedNode(_) | Term::Literal(_))),
-            ) = (&p.subject, &p.predicate, &p.object)
-            && !matches!(o, Term::Literal(l) if sparkles::sparql::cdt::is_cdt(l.datatype().as_str()))
-            && matches!(
-                p.graph,
-                GraphMatch::Default | GraphMatch::Named(NamedOrBlankNode::NamedNode(_))
-            )
-        {
-            let g = match &p.graph {
-                GraphMatch::Named(NamedOrBlankNode::NamedNode(n)) => {
-                    term_id_in(self.snap, n.as_ref().into())
-                }
-                _ => Some(Id::DEFAULT_GRAPH),
-            };
-            let (Some(s), Some(pred), Some(o), Some(g)) = (
-                term_id_in(self.snap, s.as_ref().into()),
-                term_id_in(self.snap, pred.as_ref().into()),
-                term_id_in(self.snap, o.as_ref()),
-                g,
-            ) else {
-                return Ok(false);
-            };
-            let ids = [s, pred, o, g];
-            self.keep_probe(ids, out);
-            return Ok(self.snap.contains(&ids)?);
+        if !matches!((s, p), (TermRef::NamedNode(_), TermRef::NamedNode(_))) {
+            return None;
         }
-        Ok(contains_in(self.snap, &p)?)
+        let graph = match g {
+            Borrowed::DefaultGraph => Some(Id::DEFAULT_GRAPH),
+            Borrowed::Term(TermRef::NamedNode(n)) => match n.as_str() {
+                encode::DEFAULT_GRAPH_IRI => Some(Id::DEFAULT_GRAPH),
+                encode::UNION_GRAPH_IRI => return None,
+                _ => term_id_in(self.snap, n.into()),
+            },
+            _ => return None,
+        };
+        let id = |t| term_id_in(self.snap, t);
+        Some([id(s), id(p), id(o), graph])
     }
 
-    /// Hand out the ids of a probe that stay valid for the generation, if they all do.
-    fn keep_probe(&self, ids: [Id; 4], out: &mut [i64; 5]) {
-        if ids
-            .iter()
-            .all(|id| *id == Id::DEFAULT_GRAPH || id.tag() == sparkles::id::Tag::Vocab)
-        {
-            out[0] = self.snap.generation.uid as i64;
-            for (dest, id) in out[1..].iter_mut().zip(ids) {
-                *dest = id.0 as i64;
-            }
+    /// [`contains`](Self::contains), with the ids that a caller may keep for
+    /// [`contains_terms`]: `out` gets the generation's unique id, the length of its delta
+    /// vocabulary, and the ids in the order subject, predicate, object and graph, with
+    /// [`ABSENT`] for an unknown term. It is left as it is when the pattern has none.
+    pub(crate) fn resolve_terms(&self, pattern: &[u8], out: &mut [i64; 6]) -> FfiResult<bool> {
+        let Some(ids) = self.four_ids(pattern) else {
+            return self.contains(pattern);
+        };
+        out[0] = self.snap.generation.uid as i64;
+        out[1] = self.snap.dvocab_len as i64;
+        for (dest, id) in out[2..].iter_mut().zip(ids) {
+            *dest = id.unwrap_or(ABSENT).0 as i64;
+        }
+        match ids {
+            [Some(s), Some(p), Some(o), Some(g)] => Ok(self.snap.contains(&[s, p, o, g])?),
+            _ => Ok(false),
         }
     }
 

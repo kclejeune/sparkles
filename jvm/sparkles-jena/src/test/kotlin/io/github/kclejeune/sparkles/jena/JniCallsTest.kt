@@ -109,19 +109,108 @@ class JniCallsTest {
         }
     }
 
+    /** `contains` asked twice, so that the second answer goes by kept ids, against `find`. */
+    private fun containsAsFind(dsg: DatasetGraphSparkles, q: Quad): Boolean {
+        val it = dsg.find(q.graph, q.subject, q.predicate, q.`object`)
+        val found = it.hasNext()
+        org.apache.jena.atlas.iterator.Iter.close(it)
+        repeat(3) { round -> assertEquals(found, dsg.contains(q), "$q, round $round") }
+        return found
+    }
+
     @Test
-    fun cachedProbeMustRevalidateVocabularyAndCurrentPin() {
-        val ds = filled(10)
-        ds.compact()
-        val quad = Quad.create(Quad.defaultGraphIRI, iri("s0"), iri("p0"), NodeFactory.createLiteralString("v0"))
-        val encoded = encodePattern(quad.graph, quad.subject, quad.predicate, quad.`object`)
-        SparklesJni.beginRead(ds.handle.ffi).use { old ->
-            repeat(2) { assertTrue(SparklesJni.contains(old, encoded, encoded.size)) }
-            Txn.executeWrite(ds) { ds.delete(quad) }
-            assertFalse(ds.contains(quad))
-            assertTrue(SparklesJni.contains(old, encoded, encoded.size))
-            assertFalse(filled(0).contains(quad))
+    fun keptTermIdsFollowCommitsCompactionsAndTransactions() {
+        val dsg = filled(10)
+        val g = Quad.defaultGraphIRI
+        val old = Quad.create(g, iri("s0"), iri("p0"), NodeFactory.createLiteralString("v0"))
+        val added = Quad.create(g, iri("later"), iri("p0"), NodeFactory.createLiteralString("later"))
+        for (compacted in listOf(false, true)) {
+            if (compacted) dsg.compact()
+            assertTrue(containsAsFind(dsg, old))
+            assertFalse(containsAsFind(dsg, added))
+            dsg.begin(org.apache.jena.query.ReadWrite.READ)
+            try {
+                // another thread's commit gives the unknown terms ids while this one reads
+                val other = Executors.newSingleThreadExecutor()
+                try {
+                    other.submit {
+                        Txn.executeWrite(dsg) {
+                            dsg.add(added)
+                            dsg.delete(old)
+                        }
+                        assertTrue(containsAsFind(dsg, added))
+                        assertFalse(containsAsFind(dsg, old))
+                    }.get(60, TimeUnit.SECONDS)
+                } finally {
+                    other.shutdownNow()
+                }
+                assertFalse(containsAsFind(dsg, added))
+                assertTrue(containsAsFind(dsg, old))
+            } finally {
+                dsg.end()
+            }
+            // this thread kept `added` as unknown, and now it is there
+            assertTrue(containsAsFind(dsg, added))
+            assertFalse(containsAsFind(dsg, old))
+            dsg.begin(org.apache.jena.query.ReadWrite.READ)
+            try {
+                assertTrue(containsAsFind(dsg, added))
+            } finally {
+                dsg.end()
+            }
+            dsg.begin(org.apache.jena.query.ReadWrite.WRITE)
+            try {
+                dsg.delete(added)
+                assertFalse(dsg.contains(added))
+                dsg.add(g, iri("aborted"), iri("p0"), iri("aborted"))
+                assertTrue(dsg.contains(g, iri("aborted"), iri("p0"), iri("aborted")))
+            } finally {
+                dsg.abort()
+                dsg.end()
+            }
+            assertTrue(containsAsFind(dsg, added))
+            assertFalse(containsAsFind(dsg, Quad.create(g, iri("aborted"), iri("p0"), iri("aborted"))))
+            Txn.executeWrite(dsg) {
+                dsg.delete(added)
+                dsg.add(old)
+            }
         }
+    }
+
+    @Test
+    fun keptTermIdsStayWithTheirDatasetGraphAndTerm() {
+        val a = filled(10)
+        val b = SparklesDatasets.memory().also { open.add(it) }
+        val number = NodeFactory.createLiteralDT("7", org.apache.jena.datatypes.xsd.XSDDatatype.XSDinteger)
+        val padded = NodeFactory.createLiteralDT("07", org.apache.jena.datatypes.xsd.XSDDatatype.XSDinteger)
+        val v0 = NodeFactory.createLiteralString("v0")
+        val long = NodeFactory.createLiteralString("long ".repeat(200))
+        val blank = NodeFactory.createBlankNode("kept")
+        Txn.executeWrite(b) {
+            // other ids for the same terms, and a quad that only one dataset has
+            b.add(iri("g"), iri("p0"), iri("s0"), v0)
+            b.add(iri("g"), iri("s0"), iri("p0"), number)
+            b.add(iri("g"), iri("s0"), iri("p0"), long)
+            b.add(iri("g"), iri("s0"), iri("p0"), NodeFactory.createLiteralLang("chat", "fr"))
+            b.add(iri("g"), blank, iri("p0"), Quad.unionGraph)
+            b.add(Quad.defaultGraphIRI, Quad.defaultGraphIRI, iri("p0"), v0)
+        }
+        val graphs = listOf(Quad.defaultGraphIRI, Quad.defaultGraphNodeGenerated, Quad.unionGraph, iri("g"), iri("none"), Node.ANY)
+        val objects = listOf(
+            v0, number, padded, long, iri("s0"), Quad.unionGraph, Quad.defaultGraphIRI, NodeFactory.createLiteralString("7"),
+            NodeFactory.createLiteralLang("chat", "fr"), NodeFactory.createLiteralLang("chat", "FR"),
+        )
+        val seen = IntArray(2)
+        repeat(2) {
+            for (g in graphs) for (s in listOf(iri("s0"), iri("p0"), blank, v0, Quad.defaultGraphIRI)) for (o in objects) {
+                val q = Quad.create(g, s, iri("p0"), o)
+                if (containsAsFind(a, q)) seen[0]++
+                if (containsAsFind(b, q)) seen[1]++
+            }
+            b.compact()
+        }
+        assertTrue(seen[0] > 0)
+        assertTrue(seen[1] > 0)
     }
 
     @AfterEach

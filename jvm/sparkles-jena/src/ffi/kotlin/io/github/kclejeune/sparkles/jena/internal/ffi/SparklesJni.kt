@@ -49,7 +49,7 @@ public object SparklesJni {
     public val ENABLED: Boolean = groups.isNotEmpty() && load()
 
     private val extensions = ENABLED && try {
-        readExtensions() == 1
+        readExtensions() == 2
     } catch (_: UnsatisfiedLinkError) {
         false
     }
@@ -148,45 +148,49 @@ public object SparklesJni {
     public fun contains(t: FfiReadTxn, pattern: ByteArray): Boolean = contains(t, pattern, pattern.size)
 
     /** Whether a quad matches the pattern in the first `len` bytes of `pattern`. */
-    // Keep one exact, bounded encoding on each calling thread. The IDs name
-    // immutable vocabulary terms only. Membership always uses the current pin.
-    private class Probe {
-        val ids = LongArray(5)
-        val key = ByteArray(512)
-        var size = -1
-    }
-    private val probes = ThreadLocal.withInitial { Probe() }
-
-    private fun probe(ds: Long, txn: Long, pattern: ByteArray, len: Int): Boolean {
-        val cached = probes.get()
-        val ids = cached.ids
-        if (len == cached.size && java.util.Arrays.equals(cached.key, 0, len, pattern, 0, len)) {
-            // counted native call
-            val hit = jni { containsByIds(ds, txn, ids[0], ids[1], ids[2], ids[3], ids[4]) }
-            if (hit >= 0) return hit != 0
-        }
-        cached.size = -1
-        // counted native call
-        val answer = jni { resolveProbe(ds, txn, pattern, len, ids) }
-        if (ids[0] != 0L) {
-            pattern.copyInto(cached.key, endIndex = len)
-            cached.size = len
-        }
-        return answer
-    }
-
     public fun contains(ds: FfiDataset, pattern: ByteArray, len: Int): Boolean {
         if (!CONTAINS) return ds.contains(exact(pattern, len))
-        if (extensions && len in 1..512 && len <= pattern.size) return ds.uniffiBorrowHandle { probe(it, 0, pattern, len) }
         // counted native call
         return ds.uniffiBorrowHandle { jni { containsHead(it, pattern, len) } }
     }
 
     public fun contains(t: FfiReadTxn, pattern: ByteArray, len: Int): Boolean {
         if (!CONTAINS) return t.contains(exact(pattern, len))
-        if (extensions && len in 1..512 && len <= pattern.size) return t.uniffiBorrowHandle { probe(0, it, pattern, len) }
         // counted native call
         return t.uniffiBorrowHandle { jni { containsRead(it, pattern, len) } }
+    }
+
+    /** Whether [containsTerms] and [resolveTerms] can be called. */
+    public val containsTerms: Boolean get() = CONTAINS && extensions
+
+    /**
+     * Whether a quad of four engine ids is there: 1 or 0, or -1 when the ids are not the
+     * dataset's now. `uid` and the ids come from [resolveTerms]. An id of -1 is a term that
+     * was unknown when commits had added `added` terms.
+     */
+    public fun containsTerms(ds: FfiDataset, uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long): Int {
+        // counted native call
+        return ds.uniffiBorrowHandle { jni { containsTermsNative(it, 0, uid, added, s, p, o, g) } }
+    }
+
+    public fun containsTerms(t: FfiReadTxn, uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long): Int {
+        // counted native call
+        return t.uniffiBorrowHandle { jni { containsTermsNative(0, it, uid, added, s, p, o, g) } }
+    }
+
+    /**
+     * [contains], which also sets `out` to the generation's number, the count of terms that
+     * commits added to it, and the ids of the subject, predicate, object and graph.
+     * `out[0]` is 0 when the pattern has a term whose id cannot be kept.
+     */
+    public fun resolveTerms(ds: FfiDataset, pattern: ByteArray, len: Int, out: LongArray): Boolean {
+        // counted native call
+        return ds.uniffiBorrowHandle { jni { resolveTermsNative(it, 0, pattern, len, out) } }
+    }
+
+    public fun resolveTerms(t: FfiReadTxn, pattern: ByteArray, len: Int, out: LongArray): Boolean {
+        // counted native call
+        return t.uniffiBorrowHandle { jni { resolveTermsNative(0, it, pattern, len, out) } }
     }
 
     /** The number of quads that match the pattern in the first `len` bytes of `pattern`. */
@@ -476,8 +480,8 @@ public object SparklesJni {
     }
 
     @JvmStatic private external fun selfTestNative(kind: Int): Int
-    @JvmStatic private external fun resolveProbe(ds: Long, txn: Long, pattern: ByteArray, len: Int, out: LongArray): Boolean
-    @JvmStatic private external fun containsByIds(ds: Long, txn: Long, uid: Long, s: Long, p: Long, o: Long, g: Long): Int
+    @JvmStatic private external fun resolveTermsNative(ds: Long, txn: Long, pattern: ByteArray, len: Int, out: LongArray): Boolean
+    @JvmStatic private external fun containsTermsNative(ds: Long, txn: Long, uid: Long, added: Long, s: Long, p: Long, o: Long, g: Long): Int
     @JvmStatic private external fun executeOneShotNative(ds: Long, txn: Long, patterns: ByteArray): ByteArray?
     @JvmStatic private external fun readExtensions(): Int
     @JvmStatic private external fun queryDirect(query: Long, cursor: Long, rows: Int, buffer: ByteBuffer, out: LongArray): ByteArray?

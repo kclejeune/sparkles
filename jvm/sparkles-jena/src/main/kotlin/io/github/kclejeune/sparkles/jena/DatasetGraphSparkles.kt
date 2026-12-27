@@ -5,6 +5,7 @@ import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
 import io.github.kclejeune.sparkles.jena.internal.CallbackScope
 import io.github.kclejeune.sparkles.jena.internal.Handle
 import io.github.kclejeune.sparkles.jena.internal.LoadInput
+import io.github.kclejeune.sparkles.jena.internal.NodeIds
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.PrefixMapSparkles
 import io.github.kclejeune.sparkles.jena.internal.QuadIter
@@ -126,7 +127,7 @@ public class DatasetGraphSparkles internal constructor(
     override fun findInAnyNamedGraphs(s: Node?, p: Node?, o: Node?): MutableIterator<Quad> = findQuads(null, s, p, o, namedOnly = true)
 
     override fun contains(g: Node?, s: Node?, p: Node?, o: Node?): Boolean =
-        source().let { src -> withPattern(g, s, p, o) { b, n -> src.contains(b, n) } }
+        NodeIds.contains(source(), g, s, p, o)
 
     override fun contains(quad: Quad): Boolean = contains(quad.graph, quad.subject, quad.predicate, quad.`object`)
 

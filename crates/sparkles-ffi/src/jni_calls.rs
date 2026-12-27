@@ -21,7 +21,7 @@
 
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::query::{Execution, FfiQuery, FfiQueryKind, QueryOpts};
-use crate::read::{Batch, DeliverResult, FfiCursor};
+use crate::read::{Batch, DeliverResult, FfiCursor, contains_terms};
 use crate::{FfiDataset, FfiReadTxn, FfiSelectCursor, FfiWriteTxn, UniFfiTag};
 use jni_sys::{jboolean, jint, jlong, jsize};
 use std::any::Any;
@@ -260,12 +260,13 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     _env: JniEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    1
+    2
 }
 
+/// `contains`, with the ids of the pattern's terms for `containsTermsNative` in `out`.
 // SAFETY: unique JNI-mangled symbol.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_resolveProbe(
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_resolveTermsNative(
     env: JniEnv<'_>,
     _class: JClass<'_>,
     dataset: JHandle<'_, FfiDataset>,
@@ -276,53 +277,46 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 ) -> jboolean {
     call(env, false, || {
         let pattern = env.read_prefix(pattern, len)?;
-        let mut ids = [0; 5];
+        let mut ids = [0; 6];
         let answer = if !txn.is_null() {
             let t = txn.borrow()?;
-            t.reader(&t.ds.labels()).resolve_probe(&pattern, &mut ids)?
+            t.reader(&t.ds.labels()).resolve_terms(&pattern, &mut ids)?
         } else {
             let ds = dataset.borrow()?;
             ds.reader(&ds.head(), &ds.inner.labels())
-                .resolve_probe(&pattern, &mut ids)?
+                .resolve_terms(&pattern, &mut ids)?
         };
         env.set_outs(out, &ids)?;
         Ok(answer)
     })
 }
 
+/// Whether the quad of four ids is there: 1 or 0, or -1 when the ids say nothing about
+/// what the dataset or the transaction reads.
 // SAFETY: unique JNI-mangled symbol.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsByIds(
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsTermsNative(
     env: JniEnv<'_>,
     _class: JClass<'_>,
     dataset: JHandle<'_, FfiDataset>,
     txn: JHandle<'_, FfiReadTxn>,
     uid: jlong,
+    added: jlong,
     s: jlong,
     p: jlong,
     o: jlong,
     g: jlong,
 ) -> jint {
     call(env, -1, || {
-        use sparkles::id::{Id, Tag};
-        // Never use a commit number as an identity.
-        let snap = if !txn.is_null() {
-            txn.borrow()?.snap.clone()
+        let ids = [s, p, o, g].map(|v| sparkles::id::Id(v as u64));
+        let probe =
+            |snap: &sparkles::store::Snapshot| contains_terms(snap, uid as u64, added as u64, &ids);
+        let answer = if !txn.is_null() {
+            probe(&txn.borrow()?.snap)?
         } else {
-            dataset.borrow()?.head()
+            probe(&dataset.borrow()?.head())?
         };
-        let ids = [s, p, o, g].map(|v| Id(v as u64));
-        if uid == 0
-            || snap.generation.uid != uid as u64
-            || snap.union_default_graph
-            || ids
-                .iter()
-                .enumerate()
-                .any(|(i, id)| !(id.tag() == Tag::Vocab || (i == 3 && *id == Id::DEFAULT_GRAPH)))
-        {
-            return Ok(-1);
-        }
-        Ok(i32::from(snap.contains(&ids)?))
+        Ok(answer.map_or(-1, i32::from))
     })
 }
 
@@ -1179,7 +1173,7 @@ mod tests {
         let dataset = || bad_handle(raw);
         let txn = || bad_handle(raw);
         assert!(
-            !Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_resolveProbe(
+            !Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_resolveTermsNative(
                 h.env(),
                 JRef::null(),
                 dataset(),
@@ -1189,9 +1183,9 @@ mod tests {
                 out8
             )
         );
-        assert_refused(&h, "resolveProbe");
+        assert_refused(&h, "resolveTermsNative");
         assert_eq!(
-            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsByIds(
+            Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsTermsNative(
                 h.env(),
                 JRef::null(),
                 dataset(),
@@ -1200,11 +1194,12 @@ mod tests {
                 0,
                 0,
                 0,
+                0,
                 0
             ),
             -1
         );
-        assert_refused(&h, "containsByIds");
+        assert_refused(&h, "containsTermsNative");
         assert!(
             Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_executeOneShotNative(
                 h.env(),
