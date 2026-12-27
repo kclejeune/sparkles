@@ -85,8 +85,8 @@ use std::process::ExitCode;
 ///
 /// # Safety
 ///
-/// For `serve` this function sets an option of the allocator that allocating threads read
-/// without synchronization. Call it only during single-threaded process startup, before
+/// For `serve`, `infer` and `reason run` this function sets an option of the allocator that
+/// allocating threads read without synchronization. Call it only during single-threaded process startup, before
 /// any other thread exists that could allocate.
 pub unsafe fn main() -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
@@ -165,11 +165,6 @@ unsafe fn run() -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
     } else {
-        if matches!(cli.cmd, Cmd::Infer(_)) {
-            // SAFETY: as for `serve`, only the command line has been parsed. The pools of
-            // the reasoner and the bulk build start later.
-            unsafe { alloc::release_promptly() };
-        }
         // Serve applies its resolved value before previewing declared settings.
         settings::prefixes::set_max(cli.store.max_prefixes);
     }
@@ -184,6 +179,12 @@ unsafe fn run() -> Result<ExitCode> {
         }
         cli
     };
+    // `reason run` has become `infer` above.
+    if matches!(cli.cmd, Cmd::Infer(_)) {
+        // SAFETY: as for `serve`, only the command line has been parsed and routed. The
+        // pools of the reasoner and the bulk build start later.
+        unsafe { alloc::release_promptly() };
+    }
     let update_target = match &cli.cmd {
         Cmd::Update(args) => Some(args.resolve(cli.branch.as_deref(), cli.store.commit_digests)?),
         _ => None,
