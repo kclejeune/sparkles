@@ -9,7 +9,8 @@ of each family and deletes the others.
 
 A family is a key with its trailing version stripped. For keys starting with mbx-store-
 that is a 40-character commit SHA, and for keys starting with v0-rust- it is rust-cache's
-two 8-character hashes. A key without such a suffix is never deleted. Only entries whose
+two 8-character hashes. The standalone Node test server uses a SHA-256 input digest.
+A key without such a suffix is never deleted. Only entries whose
 key starts with one of the given prefixes and whose ref is the given ref are considered,
 and the newest entry of a family is kept by its creation time, so two overlapping runs
 both keep the latest commit's entry.
@@ -28,6 +29,7 @@ import urllib.parse
 import urllib.request
 
 SUFFIXES = (
+    ("node-client-server-default-", re.compile(r"-[0-9a-f]{64}$")),
     ("mbx-store-", re.compile(r"-[0-9a-f]{40}$")),
     ("v0-rust-", re.compile(r"-[0-9a-f]{8}-[0-9a-f]{8}$")),
 )

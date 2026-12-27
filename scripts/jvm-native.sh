@@ -24,11 +24,15 @@ profile="${JVM_PROFILE:-release}"
 dir=debug
 [ "$profile" = dev ] || dir="$profile"
 
-# the generator runs once per build and needs no optimizations; it is built in the dev
-# profile so that the library's own build keeps its features
-mbx build --locked --manifest-path "$crate/Cargo.toml" --target-dir target \
-  --features bindgen --bin uniffi-bindgen
+# In development, compile the engine once for the library and the generator.
+# Release libraries retain their own features and use an unoptimized generator.
 features=()
+if [ "$profile" = dev ]; then
+  features+=(--features bindgen --bin uniffi-bindgen)
+else
+  mbx build --locked --manifest-path "$crate/Cargo.toml" --target-dir target \
+    --features bindgen --bin uniffi-bindgen
+fi
 if [ "${SPARKLES_JVM_TEST_ALGORITHM_PROBE:-0}" = 1 ]; then
   features+=(--features algorithm-test-probe)
 fi

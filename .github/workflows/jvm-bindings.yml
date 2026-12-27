@@ -33,6 +33,15 @@ on:
       - "crates/sparkles-shacl/**"
       - "crates/sparkles-shex/**"
       - "crates/sparkles-text/**"
+      - ".cargo/**"
+      - ".mbx.toml"
+      - "crates/sparkles-client/**"
+      - "crates/sparkles-cypher/**"
+      - "crates/sparkles-embed/**"
+      - "crates/sparkles-lsp/**"
+      - "crates/sparkles-owl/**"
+      - "crates/sparkles-shaclc/**"
+      - "crates/sparkles-tls/**"
       - "!crates/sparkles*/tests/**"
       - "!crates/sparkles*/benches/**"
       - "!crates/sparkles*/examples/**"
@@ -119,7 +128,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
           workspaces: crates/sparkles-ffi -> ../../target
           shared-key: jvm-${{ matrix.platform }}-${{ env.JVM_PROFILE }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -156,7 +165,9 @@ jobs:
       - name: Run native and Jena contract tests
         shell: bash
         run: |
-          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --lib
+          features=()
+          if [[ "$JVM_PROFILE" == dev ]]; then features+=(--features bindgen); fi
+          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --lib "${features[@]}"
           cd jvm
           ./gradlew --no-daemon --console=plain :sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build
       - name: Collect the mbx store to its size limit
@@ -191,6 +202,13 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.platform == 'linux-x86_64' && (github.event_name != 'push' || github.ref_type == 'tag')
+        with:
+          name: jvm-kotlin
+          path: target/jvm/uniffi/
+          if-no-files-found: error
+
   # The all-platform jars and the Java and Jena version matrix: pull requests, tags and
   # manual runs. A push to main stops after the natives job's tests.
   jars:
@@ -206,34 +224,12 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       # saves Gradle's caches from main only, by default
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with: { cache: false, rustflags: "" }
-      # the Linux x86_64 dev natives' caches, which hold the dev bindings generator
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          env-vars: *rust-cache-env
-          workspaces: crates/sparkles-ffi -> ../../target
-          shared-key: jvm-linux-x86_64-dev
-          save-if: false
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: *mbx-store
-          key: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add the native
-      # libraries to the saved store
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
-        with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: jvm-kotlin, path: target/jvm/uniffi }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { pattern: "jvm-native-*", path: target/jvm/natives, merge-multiple: true }
-      - name: Generate bindings and assemble all-platform artifacts
+      - name: Assemble all-platform artifacts with the matching Kotlin bindings
         run: |
-          mbx build --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --features bindgen --bin uniffi-bindgen
-          target/debug/uniffi-bindgen generate --library target/jvm/natives/linux-x86_64/libsparkles_ffi.so --language kotlin --no-format --metadata-no-deps --config crates/sparkles-ffi/bindgen.toml --out-dir target/jvm/uniffi
           cd jvm
           ./gradlew --no-daemon --console=plain -Psparkles.nativeDir=../target/jvm/natives :sparkles-jena:assemble :sparkles-jena-natives:assemble :sparkles-jena-all:assemble
       - name: Stage the complete Maven repository locally
@@ -272,33 +268,11 @@ jobs:
         with: { distribution: temurin, java-version: "${{ matrix.java }}" }
       # saves Gradle's caches from main only, by default
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with: { cache: false, rustflags: "" }
-      # the Linux x86_64 dev natives' caches, which hold the dev bindings generator
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          env-vars: *rust-cache-env
-          workspaces: crates/sparkles-ffi -> ../../target
-          shared-key: jvm-linux-x86_64-dev
-          save-if: false
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: *mbx-store
-          key: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add the native
-      # libraries to the saved store
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
-        with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: jvm-kotlin, path: target/jvm/uniffi }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: jvm-native-linux-x86_64, path: target/jvm/natives }
       - run: |
-          mbx build --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --features bindgen --bin uniffi-bindgen
-          target/debug/uniffi-bindgen generate --library target/jvm/natives/linux-x86_64/libsparkles_ffi.so --language kotlin --no-format --metadata-no-deps --config crates/sparkles-ffi/bindgen.toml --out-dir target/jvm/uniffi
           cd jvm
           ./gradlew --no-daemon --console=plain -Psparkles.nativeDir=../target/jvm/natives -Psparkles.javaVersion=${{ matrix.java }} -Psparkles.jenaVersion=${{ matrix.jena }} :sparkles-jena:test :sample-java:build
 

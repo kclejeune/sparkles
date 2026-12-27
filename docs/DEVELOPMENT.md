@@ -1580,7 +1580,10 @@ run on pushes to `main` and pull requests that touch the binding or a crate it b
 leaving out those crates' tests, benches and examples. Such a run builds the binding in
 the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
 tracks the default-feature server and its dependencies for the remote client test, which
-builds its debug server and runs in a second job beside the addon's. Shared
+runs in a second job beside the addon's. On ordinary pushes and pull requests, that job
+can reuse a tested standalone binary from `main` when only `js/` changes and the compiler
+and platform match. This fixture reports an unknown commit. A cache miss builds the
+server with its default features. The workspace test binary enables extra features. Shared
 core patch fixtures also trigger the Python wheel tests that read them. Pull requests also run
 the JVM compatibility matrix. The matrix and JAR assembly run in parallel after the native
 artifacts are available. Release tags and manual runs build and test every platform in the
@@ -1803,9 +1806,9 @@ build's.
 The binding workflows use the same caches, with keys that
 also name the platform and the build profile. The JVM natives and the Node addon build on
 the runner and use both caches. Their rust-cache entry is kept for each platform and
-profile, and its cleanup keeps the binding workspace's dependencies. The JVM jars and
-compatibility jobs restore the Linux x86_64 dev natives' caches without saving, since they
-build the dev bindings generator on that platform. The Linux wheels build in a
+profile, and its cleanup keeps the binding workspace's dependencies. In the development profile the JVM build compiles
+the library and UniFFI generator together. JAR assembly and compatibility tests download
+the Kotlin sources generated from the Linux x86_64 library in the same run. The Linux wheels build in a
 container and cache only the object store. The Alpine addons cache
 only their Rustup, Cargo tool and pnpm downloads, and their store starts empty. A binding
 workflow saves only on a push to `main`, which builds the dev profile on Linux x86_64.

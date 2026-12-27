@@ -25,6 +25,11 @@ class FamilyTest(unittest.TestCase):
         self.assertEqual(prune.family("v0-rust-tests-Linux-x64-f59e8b09-814e10a8"),
                          "v0-rust-tests-Linux-x64")
 
+    def test_node_server_family_is_scoped_to_the_variant_and_platform(self):
+        prefix = "node-client-server-default-dev-v1-Linux-X64"
+        self.assertEqual(prune.family(f"{prefix}-{TOOLCHAIN}"), prefix)
+        self.assertIsNone(prune.family(f"{prefix}-{SHA_A}"))
+
     def test_keys_without_a_known_suffix_have_no_family(self):
         for key in ("mbx-store-tests-Linux-X64-mbx1.29.1-short", "v0-rust-tests-Linux-x64-f59e8b09",
                     "node-musl-tools-Linux-X64-" + "c" * 64, "gradle-home-v1|Linux-X64-" + SHA_A,
@@ -64,7 +69,7 @@ class WorkflowTest(unittest.TestCase):
             "ci.yml": ["mbx-store-clippy-", "v0-rust-clippy-", "mbx-store-tests-", "v0-rust-tests-"],
             "windows-storage.yml": ["v0-rust-windows-storage-"],
             "jvm-bindings.yml": ["mbx-store-jvm-", "v0-rust-jvm-"],
-            "node-packages.yml": ["mbx-store-node-", "v0-rust-node-"],
+            "node-packages.yml": ["mbx-store-node-", "v0-rust-node-", "node-client-server-default-"],
             "python-wheels.yml": ["mbx-store-python-"],
         }
         for name, prefixes in expected.items():

@@ -1,0 +1,99 @@
+"""Check native build reuse without building the bindings."""
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import tomllib
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github/workflows"
+JVM = (WORKFLOWS / "jvm-bindings.yml").read_text()
+NODE = (WORKFLOWS / "node-packages.yml").read_text()
+
+
+class BindingWorkflows(unittest.TestCase):
+    def test_both_workflows_cover_the_shared_binding_closure(self):
+        config = tomllib.loads((ROOT / "mise.toml").read_text())
+        deps = config["task_config"]["input_groups"]["binding-deps"]
+        for crate in {path.split("/")[1] for path in deps if path.startswith("crates/")}:
+            for workflow in (JVM, NODE):
+                self.assertIn(f"crates/{crate}/**", workflow.split("  pull_request:")[0])
+
+    def test_jvm_dev_uses_one_build_and_release_keeps_bindgen_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy(ROOT / "scripts/jvm-native.sh", root / "scripts")
+            for name, command in [("mbx", 'echo "$*" >> calls'), ("target/debug/uniffi-bindgen", "exit 0")]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"#!/bin/sh\n{command}\n")
+                path.chmod(0o755)
+            for profile in ("dev", "release"):
+                env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", SPARKLES_JVM_LOCKED="1",
+                           JVM_PROFILE=profile, SPARKLES_JVM_TEST_ALGORITHM_PROBE="1")
+                subprocess.run(["bash", "scripts/jvm-native.sh"], cwd=root, env=env, check=True)
+                calls = (root / "calls").read_text().splitlines()
+                (root / "calls").unlink()
+                self.assertEqual(len(calls), 1 if profile == "dev" else 2)
+                self.assertIn("--features bindgen --bin uniffi-bindgen", calls[0])
+                self.assertIn(f"--profile {profile} --lib", calls[-1])
+                self.assertIn("--features algorithm-test-probe", calls[-1])
+                if profile == "release":
+                    self.assertNotIn("bindgen", calls[-1])
+
+    def test_jvm_consumers_use_generated_kotlin_from_linux(self):
+        self.assertIn("matrix.platform == 'linux-x86_64'", JVM)
+        self.assertIn("path: target/jvm/uniffi/", JVM)
+        for job in ("jars", "compatibility"):
+            block = JVM.split(f"\n  {job}:\n")[1].split("\n\n", 1)[0]
+            self.assertIn("needs: natives", block)
+            self.assertIn("name: jvm-kotlin, path: target/jvm/uniffi", block)
+            self.assertNotIn("uniffi-bindgen", block)
+
+    def test_node_cache_is_exact_and_only_main_saves_a_tested_server(self):
+        job = NODE.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]
+        self.assertNotIn("server-debug", job)
+        self.assertNotIn("restore-keys", job)
+        self.assertIn("if: env.NODE_PROFILE == 'dev'", job)
+        self.assertIn("if: steps.server.outputs.cache-hit != 'true'", job.split("on a cache miss")[1])
+        self.assertIn("mbx build --locked -p sparkles-server --bin sparkles\n", job)
+        self.assertLess(job.index("Test Node 26"), job.index("actions/cache/save"))
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                      job.split("actions/cache/save")[1])
+
+    def test_server_key_reuses_js_edits_but_detects_renames_and_toolchain_changes(self):
+        command = NODE.split("id: inputs\n", 1)[1].split("run: |\n", 1)[1].split("      - uses:", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_OUTPUT=str(root / "output"))
+            for name in ("rustc", "ldd"):
+                (root / name).write_text('#!/bin/sh\necho "fixture"\n')
+                (root / name).chmod(0o755)
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            def key():
+                git("add", "crates", "js")
+                git("commit", "--allow-empty", "-m", "fixture")
+                subprocess.run(["bash", "-euo", "pipefail", "-c", textwrap.dedent(command)],
+                               cwd=root, env=env, check=True)
+                return (root / "output").read_text().splitlines()[-1]
+
+            git("init")
+            (root / "crates").mkdir()
+            (root / "js").mkdir()
+            (root / "crates/lib.rs").write_text("a")
+            initial = key()
+            (root / "js/client.ts").write_text("b")
+            self.assertEqual(key(), initial)
+            (root / "crates/lib.rs").rename(root / "crates/main.rs")
+            renamed = key()
+            self.assertNotEqual(renamed, initial)
+            (root / "rustc").write_text("#!/bin/sh\necho newer\n")
+            self.assertNotEqual(key(), renamed)
