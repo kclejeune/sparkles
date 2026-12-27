@@ -110,8 +110,11 @@ export const promoteVersion = (
  */
 export const importLock = (id: string, version: string, init?: ReadOptions) =>
   json<SourceImportLock>(`${versionOf(id, version)}/lock`, init);
-export const installBundle = (id: string, version: string, ds: string) =>
-  json<SourceTask>(`${versionOf(id, version)}/bundle/${enc(ds)}?async=true`, send('POST'));
+export const installBundle = (id: string, version: string, ds: string, beforeSend?: () => void) =>
+  json<SourceTask>(`${versionOf(id, version)}/bundle/${enc(ds)}?async=true`, {
+    ...send('POST'),
+    beforeSend,
+  });
 
 export const planLoad = (recipe: SourceRecipe) =>
   json<SourceLoadPlan>('/$/sources/plan', send('POST', recipe));
