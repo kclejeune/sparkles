@@ -10219,10 +10219,10 @@ impl Store {
 
     fn check_build_finished(&self, o: &crate::guard::WriteOptions, dir: &Path) -> Result<()> {
         o.check()?;
-        if self.root.is_some() {
-            let floor = self.opts.min_free_disk_bytes.unwrap_or(0);
-            drop(crate::disk::Reservation::new(dir, floor, 0)?);
-        }
+        // An in-memory store also builds on disk. Other writers can hold
+        // reservations on that temporary volume even when our floor is zero.
+        let floor = self.opts.min_free_disk_bytes.unwrap_or(0);
+        drop(crate::disk::Reservation::new(dir, floor, 0)?);
         Ok(())
     }
 

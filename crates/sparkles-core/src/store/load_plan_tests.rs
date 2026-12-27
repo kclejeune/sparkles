@@ -411,13 +411,17 @@ fn bulk_polls_cancel_immediately_and_recheck_shared_disk_pressure_before_handoff
     };
     let poll = store.build_interrupt(&opts, path).unwrap();
     poll().unwrap();
+    let memory = Store::in_memory(StoreOptions::default());
+    memory.check_build_finished(&opts, path).unwrap();
     // An external write consumes part of another writer's promise. Even
     // a load with no floor must see it on its next disk check.
     std::fs::write(path.join("external"), [0]).unwrap();
-    assert!(matches!(
-        store.check_build_finished(&opts, path),
-        Err(Error::StorageFull(_))
-    ));
+    for target in [&store, &memory] {
+        assert!(matches!(
+            target.check_build_finished(&opts, path),
+            Err(Error::StorageFull(_))
+        ));
+    }
     let other = store.build_interrupt(&opts, path).unwrap();
     assert!(matches!(other(), Err(Error::StorageFull(_))));
     for _ in 1..2048 {
