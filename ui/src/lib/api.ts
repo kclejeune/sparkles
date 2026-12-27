@@ -1382,6 +1382,8 @@ export type QueryOptions = {
   /** Read a past state: `head`, `42`, `commit:42`, `time:<RFC 3339>`, `snapshot:NAME`. */
   at?: string;
   signal?: AbortSignal;
+  /** Runs right before each request of the read is sent, as in `request`. */
+  beforeSend?: () => void;
 };
 
 function queryParams(opts: QueryOptions): string {
@@ -1514,6 +1516,7 @@ export async function queryWithReplay(
         },
         body: payload,
         signal,
+        beforeSend: opts.beforeSend,
       },
       maxBytes,
     );
@@ -2830,8 +2833,12 @@ export type BranchList = {
 /**
  * `GET /$/branches/{ds}`: `main` first, then by name.
  */
-export const branches = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
-  json<BranchList>(`/$/branches/${enc(ds)}`, { signal, retry, cache: 'no-store' });
+export const branches = (
+  ds: string,
+  signal?: AbortSignal,
+  retry?: PollRetry,
+  beforeSend?: () => void,
+) => json<BranchList>(`/$/branches/${enc(ds)}`, { signal, retry, beforeSend, cache: 'no-store' });
 
 /**
  * `POST /$/branches/{ds}`: a branch of `from` (default `main`) at `at` (default the head;
@@ -4590,26 +4597,28 @@ export type StoredQueryCatalog = {
 export async function storedQueryCatalog(
   ds: string,
   signal?: AbortSignal,
+  beforeSend?: () => void,
 ): Promise<StoredQueryCatalog> {
   const body = await json<StoredQueryCatalog>(`/$/queries/${enc(ds)}`, {
     signal,
+    beforeSend,
     cache: 'no-store',
   });
   return { queries: body?.queries ?? [], warning: body?.warning };
 }
 
-export const storedQueries = async (ds: string, signal?: AbortSignal) =>
-  (await storedQueryCatalog(ds, signal)).queries;
+export const storedQueries = async (ds: string, signal?: AbortSignal, beforeSend?: () => void) =>
+  (await storedQueryCatalog(ds, signal, beforeSend)).queries;
 
 /** A definition with its text: the latest version, or an older one while it is kept. */
 export const storedQuery = (
   ds: string,
   name: string,
-  opts: { version?: number; signal?: AbortSignal } = {},
+  opts: { version?: number; signal?: AbortSignal; beforeSend?: () => void } = {},
 ) =>
   json<StoredQuery>(
     `/$/queries/${enc(ds)}/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
-    { signal: opts.signal, cache: 'no-store' },
+    { signal: opts.signal, beforeSend: opts.beforeSend, cache: 'no-store' },
   );
 
 export const putStoredQuery = (ds: string, name: string, def: StoredDefinition) =>

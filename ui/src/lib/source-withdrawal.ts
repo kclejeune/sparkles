@@ -1021,8 +1021,9 @@ export async function previewWithdrawal(
   return out;
 }
 
-async function headStands(ds: string, revision: Revision, signal: AbortSignal) {
-  const head = listedRevision(ds, await api.branches(splitTarget(ds).name, signal));
+async function headStands(ds: string, revision: Revision, signal: AbortSignal, check?: () => void) {
+  const listed = await api.branches(splitTarget(ds).name, signal, undefined, check);
+  const head = listedRevision(ds, listed);
   signal.throwIfAborted();
   if (!sameRevision(head, revision)) throw new Error(changed);
 }
@@ -1032,16 +1033,19 @@ export async function previewStands(ds: string, p: WithdrawalPreview, signal: Ab
   return headStands(ds, p.revision, signal);
 }
 
-/** The caller's access ended before a write, which was then not sent. */
+/** The caller's access ended before a request, which was then not sent. */
 class AccessLost extends Error {}
 
+export const COMPARISON_ENDED =
+  'The caller or their access changed, so the comparison ended. A draft branch may remain.';
+
 /**
- * The last check of a write, right before it is sent: the run behind it still stands, and
+ * The last check of a request, right before it is sent: the run behind it still stands, and
  * the caller may still make it. A write is not aborted once it is sent.
  */
-const gate = (signal: AbortSignal, may: () => boolean) => () => {
+const gate = (signal: AbortSignal, may: () => boolean, message: string) => () => {
   signal.throwIfAborted();
-  if (!may()) throw new AccessLost('Your access changed, so the withdrawal was not written.');
+  if (!may()) throw new AccessLost(message);
 };
 
 // --- registered answers -------------------------------------------------------------
@@ -1076,6 +1080,7 @@ async function compareAnswer(
   query: StoredQuery,
   p: WithdrawalPreview,
   signal: AbortSignal,
+  check: () => void,
 ): Promise<WithdrawalItem> {
   const item = { id: `answer ${query.name}`, kind: 'answer' as const, name: query.name };
   const unknown = (reason: string) => ({ ...item, verdict: 'unknown' as const, reason });
@@ -1083,11 +1088,14 @@ async function compareAnswer(
     return unknown('The query takes parameters, so it has no single answer to compare.');
   try {
     // A branch does not carry stored queries, so the draft runs the text.
-    const definition = await api.storedQuery(splitTarget(ds).name, query.name, { signal });
+    const definition = await api.storedQuery(splitTarget(ds).name, query.name, {
+      signal,
+      beforeSend: check,
+    });
     if (!sameVersion(query, definition)) return unknown(QUERY_CHANGED);
     const text = definition.query;
     if (!text) return unknown('The text of the query is not readable.');
-    const read = { send: ROW_LIMIT, signal };
+    const read = { send: ROW_LIMIT, signal, beforeSend: check };
     // The draft's materialized inferences are those of the state before the withdrawal, so
     // both sides derive at query time, and the registered answer checks that this agrees.
     const derive = {
@@ -1102,7 +1110,7 @@ async function compareAnswer(
     ]);
     return { ...item, ...judgeAnswer(registered, before, after) };
   } catch (e) {
-    if (isAbort(e)) throw e;
+    if (isAbort(e) || e instanceof AccessLost) throw e;
     return unknown(`The comparison failed. ${api.errorMessage(e)}`);
   }
 }
@@ -1112,9 +1120,10 @@ async function compareAnswer(
  * Every read names the commit it is of, and the draft and the queries are identified again
  * after the last one. The draft is a real branch, reported through `ondraft` as soon as it
  * exists, and stays after the comparison because a branch cannot be deleted conditionally
- * on its identity. `may` is asked again as the branch and the write on it are sent, since
- * the caller's access can end before that. Aborting `signal` stops every later request, and
- * a write that was already sent then has no answer here.
+ * on its identity. `may` is asked again as each request is sent, since the caller's access
+ * can end before that, and the caller of this function asks once more before it shows the
+ * result. Aborting `signal` stops every later request too, and a write that was already sent
+ * then has no answer here.
  */
 export async function compareAnswers(
   ds: string,
@@ -1125,8 +1134,8 @@ export async function compareAnswers(
 ): Promise<WithdrawalPreview> {
   if (!p.canApply) throw new Error('This withdrawal cannot be written to a draft branch.');
   const { name, branch: source } = splitTarget(ds);
-  const check = gate(signal, may);
-  await headStands(ds, p.revision, signal);
+  const check = gate(signal, may, COMPARISON_ENDED);
+  await headStands(ds, p.revision, signal, check);
   const requested = `withdrawal-${crypto.randomUUID().slice(0, 13)}`;
   const branch = await api.createBranch(
     name,
@@ -1139,6 +1148,7 @@ export async function compareAnswers(
     check,
   );
   signal.throwIfAborted();
+  // a lost grant does not hide the branch that now exists
   ondraft(branch.name);
   if (
     !isRequestedDraft(branch, requested, source, p.revision.commit) ||
@@ -1149,11 +1159,11 @@ export async function compareAnswers(
   const created = { ...p.revision, branchId: branch.id };
   const at = { ...created, commit: await write(draft, p, created, check) };
   const judged = await pool(p.queries.slice(0, ANSWER_LIMIT), (q) =>
-    compareAnswer(ds, draft, at, q, p, signal),
+    compareAnswer(ds, draft, at, q, p, signal, check),
   );
   const [branches, definitions] = await Promise.all([
-    api.branches(name, signal),
-    api.storedQueries(name, signal),
+    api.branches(name, signal, undefined, check),
+    api.storedQueries(name, signal, check),
   ]);
   signal.throwIfAborted();
   if (!sameRevision(listedRevision(ds, branches), p.revision)) throw new Error(changed);
@@ -1224,7 +1234,7 @@ export async function confirmWithdrawal(
       uncertain: false,
       failure: { state: 'unsupported', message: CLAIM_PREVIEW_ONLY },
     };
-  const check = gate(signal, may);
+  const check = gate(signal, may, 'Your access changed, so the withdrawal was not written.');
   try {
     await headStands(ds, p.revision, signal);
     check();

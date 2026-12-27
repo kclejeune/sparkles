@@ -14,6 +14,7 @@
   import {
     bucket,
     compareAnswers,
+    COMPARISON_ENDED,
     confirmWithdrawal,
     failureOf,
     isIncomplete,
@@ -75,8 +76,6 @@
     report: 'Report',
   } as const;
   const SHOWN = 20;
-  const ENDED =
-    'The caller or their access changed, so the comparison ended. A draft branch may remain.';
   const uid = $props.id();
 
   let open = $state(true);
@@ -137,7 +136,7 @@
       if (busy !== 'answers') return;
       runs.claim('work');
       busy = '';
-      answersError = ENDED;
+      answersError = COMPARISON_ENDED;
     });
   });
   const canConfirm = $derived(
@@ -196,25 +195,22 @@
     const owns = runs.claim('work');
     // `tenure` ends at once with the caller, and the run with the target or the page
     const signal = AbortSignal.any([auth.tenure, runs.signal('work')!]);
+    // the effect above runs too late to stop what a lost grant leaves on its way
+    const stands = () => !signal.aborted && writer === by && may(from.target);
     busy = 'answers';
     answersError = '';
     consent = null;
     try {
-      const result = await compareAnswers(
-        ds,
-        from,
-        signal,
-        () => writer === by && may(from.target),
-        (name) => {
-          if (owns()) draft = name;
-        },
-      );
-      signal.throwIfAborted();
-      if (owns()) preview = result;
+      const result = await compareAnswers(ds, from, signal, stands, (name) => {
+        if (owns()) draft = name;
+      });
+      if (!owns()) return;
+      if (stands()) preview = result;
+      else answersError = COMPARISON_ENDED;
     } catch (e) {
       if (!owns()) return;
-      if (isAbort(e)) {
-        answersError = ENDED;
+      if (isAbort(e) || !stands()) {
+        answersError = COMPARISON_ENDED;
         return;
       }
       const f = failureOf(e);

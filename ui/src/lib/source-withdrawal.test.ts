@@ -8,6 +8,7 @@ import {
   bucket,
   candidatesQuery,
   compareAnswers,
+  COMPARISON_ENDED,
   confirmWithdrawal,
   failureOf,
   graphFactsQuery,
@@ -915,11 +916,11 @@ describe('registered answers', () => {
     const draft = vi.fn();
     const compare = () => compareAnswers('ds', p, live(), () => may, draft);
     // during the read of the head, no branch is created
-    await expect(compare()).rejects.toThrow('Your access changed');
+    await expect(compare()).rejects.toThrow(COMPARISON_ENDED);
     expect(draft).not.toHaveBeenCalled();
     // during the creation of the branch, nothing is withdrawn on it
     [may, ends] = [true, 'POST'];
-    await expect(compare()).rejects.toThrow('Your access changed');
+    await expect(compare()).rejects.toThrow(COMPARISON_ENDED);
     expect(draft).toHaveBeenCalledOnce();
     expect(server.calls.filter((c) => c.headers.get('Content-Type') === APPLY)).toEqual([]);
   });

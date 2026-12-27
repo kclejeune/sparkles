@@ -87,7 +87,7 @@ class Server {
   /** Answers of these kinds wait, after the server did what was asked. */
   hold = new Set<Stage>();
   waiting: (() => void)[] = [];
-  readonly head = 7;
+  head = 7;
 
   release() {
     this.hold.clear();
@@ -835,23 +835,44 @@ for (const [name, end] of Object.entries(ENDINGS)) {
   });
 }
 
-// The caller can be read again between any two steps of a request, such as when another
-// request is refused. Each round starts that read one microtask later than the last.
-test.each(STAGES)('nothing follows a new read of the caller after the %s', async (stage) => {
+// Either can happen between any two steps of a request, before the page has reacted to it.
+// Each round starts it one microtask later than the last, until the comparison is done.
+const RACES = (['a new read of the caller', 'a lost grant on a source'] as const).flatMap((name) =>
+  STAGES.map((stage) => [name, stage] as const),
+);
+async function race(name: (typeof RACES)[number][0], stage: Stage, last: 'ready' | 'stale') {
   let ended = 0;
-  for (let ticks = 0; ticks < 60; ticks++)
+  let done = false;
+  for (let ticks = 0; !done; ticks++) {
+    expect(ticks, 'the comparison never finishes').toBeLessThan(400);
     await withDialog(explorer, async () => {
+      if (last === 'stale') server.head++;
       server.hold.add(stage);
       button(COMPARE)?.click();
       await settle();
       server.release();
       for (let i = 0; i < ticks; i++) await Promise.resolve();
+      // show what is published by now, so that only a later publication counts as stale
+      flushSync();
+      done = phase() === last;
       const sent = [...server.log];
-      const done = phase() === 'ready';
-      void auth.recheck();
+      void ENDINGS[name](async () => {});
       await settle();
       expect(server.log, `a later request, after ${ticks} ticks`).toEqual(sent);
-      if (!done && phase() === 'incomplete') ended++;
+      if (done) return;
+      ended++;
+      const text = document.body.textContent;
+      expect(phase(), `a stale result, after ${ticks} ticks`).toBe('incomplete');
+      expect(text).not.toContain('Loses 1 of 2 rows.');
+      expect(text, `after ${ticks} ticks`).toContain('so the comparison ended');
     });
+  }
   expect(ended).toBeGreaterThan(0);
-});
+}
+test.each(RACES)('nothing follows %s at any moment after the %s', (name, stage) =>
+  race(name, stage, 'ready'),
+);
+test.each(['a new read of the caller', 'a lost grant on a source'] as const)(
+  'a comparison that fails after %s does not report its failure',
+  (name) => race(name, 'head', 'stale'),
+);
