@@ -990,8 +990,10 @@ names only the source that it transfers now, so a tab that did not start a load 
 cancellation to administrators only.
 The dataset tab offers a withdrawal and its draft branch only after the usage of every
 visible source has been read in full. Each write of a withdrawal checks the access again
-after the read of the head, and the confirmed one also checks the consent. A loss of access takes back the consent, and a
-later grant does not restore it. The task feed of the shell polls source tasks, and a retry starts the same operation
+after the read of the head, and the confirmed one also checks the consent. The consent
+belongs to the confirmed caller who gave it. A loss of access, a new read of the caller or a
+change of caller takes it back, and a later grant does not restore it. A comparison on a
+draft branch stops in the same cases. The task feed of the shell polls source tasks, and a retry starts the same operation
 again, which resumes from the partial file.
 
 A load reviews the plan of the server first and names the graphs that hold data. A load that

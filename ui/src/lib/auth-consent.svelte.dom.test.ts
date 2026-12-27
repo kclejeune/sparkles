@@ -61,6 +61,9 @@ class Server {
   /** Whether each write that arrived was one the test allows at that moment. */
   writes: boolean[] = [];
   allowed = () => false;
+  /** The same for each draft branch, which a comparison of answers writes to. */
+  drafts: boolean[] = [];
+  draftAllowed = () => false;
   /** While set, reads of the dataset's head wait. */
   holdHead = false;
   heads: (() => void)[] = [];
@@ -83,6 +86,11 @@ class Server {
         this.clones.push(JSON.parse(String(init.body)));
         return this.cloneStatus === 401 ? this.#refuse() : reply({ error: 'taken' }, 409);
       case `/$/branches/${DS}`:
+        if (init.method === 'POST') {
+          this.drafts.push(this.draftAllowed());
+          // refused, so that the comparison can be asked for again
+          return reply({ error: 'taken', code: 'branch-exists' }, 409);
+        }
         if (this.holdHead) await new Promise<void>((resolve) => this.heads.push(resolve));
         return reply({
           dataset: DS,
@@ -92,7 +100,7 @@ class Server {
       case `/$/reason/${DS}`:
         return reply({ reasoning: null, head: this.head });
       case `/$/queries/${DS}`:
-        return reply({ queries: [] });
+        return reply({ queries: [{ name: 'members', kind: 'SELECT' }] });
       case `/${DS}/sparql`:
         return reply({
           queryType: 'SELECT',
@@ -466,16 +474,12 @@ propTest(
     .cover('ended by refuse', 3),
 );
 
-type WithdrawAction = AuthAction | { do: 'consent' | 'confirm' | 'preview' | 'hold' | 'release' };
+type WithdrawAction =
+  | AuthAction
+  | { do: 'consent' | 'confirm' | 'compare' | 'preview' | 'hold' | 'release' };
 
-/**
- * Run a sequence against the withdrawal explorer. With `personal`, consent must also end
- * when another caller who may write takes over, which it does not today.
- */
-async function withdraw(
-  actions: WithdrawAction[],
-  { personal, collect }: { personal: boolean; collect: (tag: string) => void },
-) {
+/** Run a sequence against the withdrawal explorer, after Alice gave her consent. */
+async function withdraw(actions: WithdrawAction[], collect: (tag: string) => void = () => {}) {
   const props = {
     ds: DS,
     target: { kind: 'graph' as const, iri: GRAPH },
@@ -491,22 +495,29 @@ async function withdraw(
       const newest = { seq: 1 };
       /** Who gave the consent that still counts. */
       let by: Name | null = null;
+      /** Who asked for the comparison that may still write its draft. */
+      let comparing: Name | null = null;
       const box = () => labelled('I want to withdraw', 'input');
       const state = () =>
         document.querySelector<HTMLElement>('[data-testid=withdrawal-explorer]')?.dataset.state;
-      expect(state()).toBe('ready');
-      /** The caller of the last answer, while the server grants it the write. */
+      // the registered answer is unknown until it is compared
+      const previewed = () => state() === 'incomplete';
+      expect(state()).toBe('incomplete');
+      /** The confirmed caller, while the server grants it the write. */
       const writer = () => {
         const now = server.published?.caller;
-        return now && ['write', 'admin'].includes(now.grant) ? now : null;
+        if (auth.rechecking || auth.error !== null || !now) return null;
+        return ['write', 'admin'].includes(now.grant) ? now : null;
       };
-      server.allowed = () => by !== null && writer() !== null;
+      server.allowed = () => by !== null && writer()?.name === by;
+      server.draftAllowed = () => comparing !== null && writer()?.name === comparing;
       box()?.click();
       by = 'alice';
       await settle();
       for (const action of actions) {
         const held = by;
         const writes = server.writes.length;
+        const drafts = server.drafts.length;
         switch (action.do) {
           case 'consent': {
             const input = box();
@@ -518,12 +529,20 @@ async function withdraw(
           case 'confirm':
             button('Withdraw')?.click();
             break;
+          case 'compare': {
+            const compare = button('Compare answers on a draft branch');
+            if (!compare || compare.disabled) break;
+            comparing = writer()?.name ?? null;
+            by = null;
+            compare.click();
+            break;
+          }
           case 'preview': {
             const again = button('Preview again') ?? button('Preview withdrawal');
             // off during a write, which keeps the consent it was given
             if (!again || again.disabled) break;
             again.click();
-            by = null;
+            by = comparing = null;
             break;
           }
           case 'hold':
@@ -535,15 +554,20 @@ async function withdraw(
             break;
           default:
             await actOnAuth(action);
+            // the consent ends as the caller is read again, whatever the answer is
+            if (action.do === 'caller' && action.seen) by = comparing = null;
         }
         await settle();
         checkAuth(newest);
+        expect(server.drafts.slice(drafts), 'a draft for another caller').not.toContain(false);
+        if (server.drafts.length > drafts) collect('drafted');
         expect(server.writes.slice(writes), 'a write without consent').not.toContain(false);
         if (server.writes.length > writes) collect('written');
         const now = writer();
-        if (!now || state() !== 'ready') by = null;
-        else if (by && by !== now.name) by = personal ? null : now.name;
-        if (held && !now) collect('ended by the grant');
+        if (now?.name !== by || !previewed()) by = null;
+        if (now?.name !== comparing) comparing = null;
+        if (held && !by && (action.do === 'caller' || action.do === 'answer'))
+          collect('ended by the caller');
         if (!now) expect(box(), 'the choice is offered').toBeNull();
         if (box()) expect(box()?.checked, 'the consent').toBe(by !== null);
         if (button('Withdraw')?.disabled === false) expect(by, 'the button').not.toBeNull();
@@ -552,8 +576,16 @@ async function withdraw(
   );
 }
 
-/** After Alice consented, Bob, who may also write, signs in elsewhere in the browser. */
-const TAKEN_OVER: WithdrawAction[] = [{ do: 'caller', name: 'bob', grant: 'admin', seen: true }];
+/** Bob, who may also write, signs in elsewhere in the browser. */
+const BOB: WithdrawAction = { do: 'caller', name: 'bob', grant: 'admin', seen: true };
+const TAKEN_OVER: WithdrawAction[] = [BOB, { do: 'confirm' }];
+/** The same while a confirmed write, or a comparison, still reads the head. */
+const TAKEN_OVER_MIDWAY = (['confirm', 'compare'] as const).map((action): WithdrawAction[] => [
+  { do: 'hold' },
+  { do: action },
+  BOB,
+  { do: 'release' },
+]);
 
 /** The grant is lost and comes back while a confirmed write still reads the head. */
 const LOST_MIDWAY: WithdrawAction[] = [
@@ -565,7 +597,7 @@ const LOST_MIDWAY: WithdrawAction[] = [
 ];
 
 propTest(
-  'consent to a withdrawal ends with the grant, and nothing is written without it',
+  'consent to a withdrawal ends with the caller or the grant, and nothing is written without it',
   options,
   property(
     gen.array(
@@ -578,21 +610,34 @@ propTest(
         [1, signIn],
         [3, gen.record({ do: gen.constant('confirm') })],
         [2, gen.record({ do: gen.constantFrom('hold', 'release') })],
+        [1, gen.record({ do: gen.constant('compare') })],
         [2, gen.record({ do: gen.constant('preview') })],
       ]),
       sequence,
     ),
-    (actions: WithdrawAction[], cx) =>
-      withdraw(actions, { personal: false, collect: (tag) => cx.collect(tag) }),
+    (actions: WithdrawAction[], cx) => withdraw(actions, (tag) => cx.collect(tag)),
   )
     .example([TAKEN_OVER])
     .example([LOST_MIDWAY])
     .cover('written', 5)
-    .cover('ended by the grant', 2),
+    .cover('ended by the caller', 3)
+    .cover('drafted', 1),
 );
 
-// Known gap: the clone dialog drops consent when the caller changes, and the explorer keeps
-// it for the next caller. The property above runs the same sequence without this rule, so
-// nothing else in it fails. Once the explorer drops the consent, pass `personal: true` there.
-test.fails('consent to a withdrawal ends when another writer takes over', () =>
-  withdraw(TAKEN_OVER, { personal: true, collect: () => {} }));
+test('a withdrawal is never sent for a caller who did not consent to it', async () => {
+  for (const actions of [TAKEN_OVER, ...TAKEN_OVER_MIDWAY]) {
+    await withdraw(actions);
+    expect([server.writes, server.drafts]).toEqual([[], []]);
+    expect(auth.who?.principal.name).toBe('bob');
+  }
+  // the same caller consents again after a read that confirms them
+  await withdraw([{ do: 'recheck' }, { do: 'answer', back: 0, ok: true }, { do: 'confirm' }]);
+  expect(server.writes).toEqual([]);
+  await withdraw([
+    { do: 'recheck' },
+    { do: 'answer', back: 0, ok: true },
+    { do: 'consent' },
+    { do: 'confirm' },
+  ]);
+  expect(server.writes).toEqual([true]);
+});

@@ -6673,9 +6673,10 @@ to 1,000 rows on both states. An answer stays unknown when its query takes param
 changes during the comparison, or when it used outdated inferences. The draft branch
 remains until someone deletes it.
 
-**Withdraw** needs an explicit consent. A commit made after the preview
-clears the consent, and the server refuses the write if the branch has moved. What the
-withdrawal writes depends on the target.
+**Withdraw** needs an explicit consent. A commit made after the preview clears it, and
+so does each new check of who is signed in, so consent never passes to another caller. The
+server refuses the write if the branch has moved. What the withdrawal writes depends on
+the target.
 
 - A source keeps its records. The facts that only it supports are deleted, and the source
   and their reifiers get `prov:invalidatedAtTime`. A source withdrawn earlier does not

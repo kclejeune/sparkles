@@ -6,6 +6,8 @@
   import { resolve } from '$app/paths';
   import type { PrefixMap } from '$lib/rdf';
   import { displayIri } from '$lib/rdf';
+  import { principalKey } from '$lib/auth';
+  import { auth } from '$lib/auth.svelte';
   import { splitTarget } from '$lib/branches';
   import { fmtInt } from '$lib/format';
   import { isAbort, LatestRun } from '$lib/supersede';
@@ -84,7 +86,8 @@
   let problem = $state('');
   let answersError = $state('');
   let draft = $state('');
-  let consent = $state(false);
+  /** The caller who consented to the withdrawal. */
+  let consent = $state<string | null>(null);
   let uncertain = $state(false);
   let applied = $state<number | null>(null);
   let expanded = $state<Partial<Record<Verdict, boolean>>>({});
@@ -118,16 +121,26 @@
   /** Without this the dialog only previews, and offers neither a draft branch nor a write. */
   const may = (t: WithdrawalTarget) => (typeof canWrite === 'function' ? canWrite(t) : canWrite);
   const writable = $derived(may({ kind, iri: iri.trim() }));
-  /** Counts the losses of access, so that an action started before one does not resume after it. */
-  let losses = 0;
-  // consent given before a loss of access does not return with a later grant
+  /** The confirmed caller who may write. While the caller is read again, nobody is confirmed. */
+  const writer = $derived(
+    writable && !auth.rechecking && auth.error === null ? principalKey(auth.who) : null,
+  );
+  const agreed = $derived(consent !== null && consent === writer);
+  /** Counts the changes of writer, so that an action of an earlier one does not resume. */
+  let changes = 0;
+  // consent does not pass to another caller, or return with a later grant
   $effect(() => {
-    if (writable) return;
-    losses++;
-    consent = false;
+    void writer;
+    changes++;
+    consent = null;
   });
   const canConfirm = $derived(
-    writable && !!preview?.canApply && !preview.blocked && !failure && !busy && applied === null,
+    writer !== null &&
+      !!preview?.canApply &&
+      !preview.blocked &&
+      !failure &&
+      !busy &&
+      applied === null,
   );
 
   /** Drop what describes the previous target or state, and stop the reads behind it. */
@@ -139,7 +152,7 @@
     problem = '';
     answersError = '';
     draft = '';
-    consent = false;
+    consent = null;
     uncertain = false;
     expanded = {};
     why = null;
@@ -165,25 +178,26 @@
   /** The preview no longer describes the head: take the consent back with it. */
   async function invalidate(f: Failure) {
     failure = f;
-    consent = false;
+    consent = null;
     await tick();
     previewButton?.focus();
   }
 
   async function answers() {
-    if (!writable || !preview || busy || failure) return;
+    if (writer === null || !preview || busy || failure) return;
     const from = preview;
-    const before = losses;
+    const by = writer;
+    const before = changes;
     const owns = runs.claim('work');
     busy = 'answers';
     answersError = '';
-    consent = false;
+    consent = null;
     try {
       const result = await compareAnswers(
         ds,
         from,
         runs.signal('work')!,
-        () => losses === before && may(from.target),
+        () => changes === before && writer === by && may(from.target),
         (name) => {
           if (owns()) draft = name;
         },
@@ -214,7 +228,7 @@
   }
 
   async function confirm() {
-    if (!canConfirm || !consent || !preview) return;
+    if (!canConfirm || !agreed || !preview) return;
     const from = preview;
     const owns = runs.claim('work');
     busy = 'confirm';
@@ -224,13 +238,13 @@
         from,
         runs.signal('work')!,
         // the consent can end during the read of the head, though the access is back by now
-        () => consent && may(from.target),
+        () => agreed && may(from.target),
       );
       if (!owns()) return;
       busy = '';
       if (result.ok) {
         applied = result.commit;
-        consent = false;
+        consent = null;
         onapplied?.(result.commit);
         await tick();
         receipt?.focus();
@@ -464,8 +478,11 @@
               Comparing registered answers creates a draft branch, withdraws the target there and
               runs each query on both states. The draft branch remains afterwards.
             </p>
-            <button type="button" class="btn" disabled={!!busy} onclick={() => void answers()}
-              >Compare answers on a draft branch</button
+            <button
+              type="button"
+              class="btn"
+              disabled={!!busy || writer === null}
+              onclick={() => void answers()}>Compare answers on a draft branch</button
             >
           </section>
         {/if}
@@ -477,8 +494,8 @@
           <label class="consent">
             <input
               type="checkbox"
-              bind:checked={consent}
-              onchange={() => consent && void recheck()}
+              bind:checked={() => agreed, (on) => (consent = on ? writer : null)}
+              onchange={() => agreed && void recheck()}
             />
             <span>
               I want to withdraw <span class="mono">{preview.target.iri}</span> from {branch.name}
@@ -509,7 +526,7 @@
     {#if applied === null && writable}
       <button
         class="btn danger solid"
-        disabled={!canConfirm || !consent}
+        disabled={!canConfirm || !agreed}
         onclick={() => void confirm()}>Withdraw</button
       >
     {/if}
