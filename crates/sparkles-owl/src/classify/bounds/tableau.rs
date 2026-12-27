@@ -5025,6 +5025,25 @@ fn shares_sorted_polled(a: &[u32], b: &[u32], s: &Scratch<'_>) -> Result<bool, S
     Ok(false)
 }
 
+/// Whether two lists are as long and `same` holds for each pair of their entries.
+fn agree<T>(
+    a: &[T],
+    b: &[T],
+    same: impl Fn(&T, &T) -> bool,
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (p, q) in a.iter().zip(b) {
+        s.scan_step()?;
+        if !same(p, q) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn shares_sorted(a: &[u32], b: &[u32]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -8630,59 +8649,81 @@ impl<'m> Search<'_, '_, 'm> {
         Ok(self.satisfied_status(x, n, r, q, false)?.0)
     }
 
-    fn same(&self, a: u32, b: u32) -> bool {
+    /// Whether two nodes have the same concepts, self-loops and links.
+    fn same(&self, a: u32, b: u32) -> Result<bool, ScanStop> {
+        if a == b {
+            return Ok(true);
+        }
         let (x, y) = (&self.st.nodes[a as usize], &self.st.nodes[b as usize]);
-        a == b
-            || (x.sig == y.sig
-                && x.links_sig == y.links_sig
-                && x.label.len() == y.label.len()
-                && x.self_roles.len() == y.self_roles.len()
-                && x.links.len() == y.links.len()
-                && x.label.iter().zip(&y.label).all(|(p, q)| p.0 == q.0)
-                && x.self_roles
-                    .iter()
-                    .zip(&y.self_roles)
-                    .all(|(p, q)| p.0 == q.0)
-                && x.links
-                    .iter()
-                    .zip(&y.links)
-                    .all(|(p, q)| p.0 == q.0 && p.1 == q.1))
+        Ok(x.sig == y.sig
+            && x.links_sig == y.links_sig
+            && x.label.len() == y.label.len()
+            && x.self_roles.len() == y.self_roles.len()
+            && x.links.len() == y.links.len()
+            && agree(&x.label, &y.label, |p, q| p.0 == q.0, self.s)?
+            && agree(&x.self_roles, &y.self_roles, |p, q| p.0 == q.0, self.s)?
+            && self.same_links(x, y)?)
+    }
+
+    fn same_links(&self, x: &Node, y: &Node) -> Result<bool, ScanStop> {
+        agree(&x.links, &y.links, |p, q| p.0 == q.0 && p.1 == q.1, self.s)
     }
 
     /// Whether two nodes have identical semantic counted-proxy obligations (omitting
     /// incoming multiplicity, owner ID, and dependency sets).
-    fn same_proxy_region(&self, a: u32, b: u32) -> bool {
+    fn same_proxy_region(&self, a: u32, b: u32) -> Result<bool, ScanStop> {
         match (
             &self.st.nodes[a as usize].proxy,
             &self.st.nodes[b as usize].proxy,
         ) {
-            (None, None) => true,
-            (Some(pa), Some(pb)) => pa.comp == pb.comp && pa.region == pb.region,
-            _ => false,
+            (None, None) => Ok(true),
+            (Some(pa), Some(pb)) => {
+                let (a, b) = (&pa.region, &pb.region);
+                Ok(pa.comp == pb.comp
+                    && agree(&a.roles, &b.roles, u32::eq, self.s)?
+                    && agree(&a.pos, &b.pos, u32::eq, self.s)?
+                    && agree(&a.neg, &b.neg, u32::eq, self.s)?)
+            }
+            _ => Ok(false),
         }
     }
 
-    /// Whether two parent nodes have identical resolved anchor interfaces for component `comp`.
-    fn same_parent_anchors(&self, pa: u32, pb: u32, comp: u32) -> bool {
-        let plan_a = self.st.nodes[pa as usize]
-            .count_plans
-            .iter()
-            .find(|p| p.comp == comp);
-        let plan_b = self.st.nodes[pb as usize]
-            .count_plans
-            .iter()
-            .find(|p| p.comp == comp);
-        match (plan_a, plan_b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.anchor_slots.len() == b.anchor_slots.len()
-                    && a.anchor_slots.iter().zip(&b.anchor_slots).all(|(sa, sb)| {
-                        sa.rep == sb.rep
-                            && sa.chosen_roles == sb.chosen_roles
-                            && sa.interface_type == sb.interface_type
-                    })
+    /// The plan of node `x` for component `comp`.
+    fn plan_of(&self, x: u32, comp: u32) -> Result<Option<&CountPlanState>, ScanStop> {
+        for plan in &self.st.nodes[x as usize].count_plans {
+            self.s.scan_step()?;
+            if plan.comp == comp {
+                return Ok(Some(plan));
             }
-            _ => false,
+        }
+        Ok(None)
+    }
+
+    /// Whether two parent nodes have identical resolved anchor interfaces for component `comp`.
+    fn same_parent_anchors(&self, pa: u32, pb: u32, comp: u32) -> Result<bool, ScanStop> {
+        match (self.plan_of(pa, comp)?, self.plan_of(pb, comp)?) {
+            (None, None) => Ok(true),
+            (Some(a), Some(b)) => {
+                if a.anchor_slots.len() != b.anchor_slots.len() {
+                    return Ok(false);
+                }
+                for (sa, sb) in a.anchor_slots.iter().zip(&b.anchor_slots) {
+                    self.s.scan_step()?;
+                    if sa.rep != sb.rep
+                        || !agree(&sa.chosen_roles, &sb.chosen_roles, u32::eq, self.s)?
+                        || !agree(
+                            &sa.interface_type,
+                            &sb.interface_type,
+                            <(u32, bool)>::eq,
+                            self.s,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -8713,30 +8754,27 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// The same exact blocker must be chosen for a lazy prefix and a full map.
     /// A single signature can have many incompatible parent interfaces.
-    fn exact_blocker(
-        &self,
-        earlier: &[u32],
-        x: u32,
-        steps: &mut usize,
-    ) -> Result<Option<u32>, Stop> {
-        let node = &self.st.nodes[x as usize];
+    fn exact_blocker(&self, earlier: &[u32], x: u32) -> Result<Option<u32>, ScanStop> {
         for &t in earlier {
-            *steps += 1;
-            if steps.is_multiple_of(32) {
-                poll(self.s.limits)?;
-            }
-            let other = &self.st.nodes[t as usize];
-            if self.can_block(t, x)?
-                && (!self.kb.counted.active
-                    || (self.same_proxy_region(x, t)
-                        && node.proxy.as_ref().is_none_or(|pe| {
-                            self.same_parent_anchors(node.parent, other.parent, pe.comp)
-                        })))
-            {
+            self.s.scan_step()?;
+            if self.can_block(t, x)? && (!self.kb.counted.active || self.same_proxy(t, x)?) {
                 return Ok(Some(t));
             }
         }
         Ok(None)
+    }
+
+    /// Whether two nodes have the same counted obligations and parents with the same anchors.
+    fn same_proxy(&self, t: u32, x: u32) -> Result<bool, ScanStop> {
+        if !self.same_proxy_region(x, t)? {
+            return Ok(false);
+        }
+        let node = &self.st.nodes[x as usize];
+        let other = &self.st.nodes[t as usize];
+        match &node.proxy {
+            None => Ok(true),
+            Some(edge) => self.same_parent_anchors(node.parent, other.parent, edge.comp),
+        }
     }
 
     /// Computes pairwise anywhere blocking with actual blocker IDs.
@@ -8753,7 +8791,6 @@ impl<'m> Search<'_, '_, 'm> {
         let mut blocked = HeldVec::new(self.s.meter, vec![BlockState::Unblocked; n]);
         let mut seen = Blockers::new(self.s.meter);
         let mut by_atoms = Blockers::new(self.s.meter);
-        let mut blocker_steps = 0;
         for x in 0..n as u32 {
             if x % 32 == 0 {
                 self.tick()?;
@@ -8785,8 +8822,7 @@ impl<'m> Search<'_, '_, 'm> {
                 continue;
             }
             let key = self.blocking_key(&self.st.nodes[x as usize])?;
-            let mut blocker =
-                self.exact_blocker(seen.get(&key).unwrap_or_default(), x, &mut blocker_steps)?;
+            let mut blocker = self.exact_blocker(seen.get(&key).unwrap_or_default(), x)?;
             if blocker.is_none() && use_subset && !is_proxy {
                 let mut cands = [0u32; 8];
                 let mut n_cands = 0usize;
@@ -8858,16 +8894,15 @@ impl<'m> Search<'_, '_, 'm> {
     ///    `inv(up(x))`, and
     /// 2. `x` has no `Con::Most(_, s, _)` looking back to `p` along `inv(up(x))`.
     fn can_block(&self, t: u32, x: u32) -> Result<bool, ScanStop> {
-        if !self.same(x, t) {
+        if !self.same(x, t)? {
             return Ok(false);
         }
         let node = &self.st.nodes[x as usize];
         let other = &self.st.nodes[t as usize];
         let parent = node.parent;
         let other_parent = other.parent;
-        if other.up.len() == node.up.len()
-            && other.up.iter().zip(&node.up).all(|(p, q)| p.0 == q.0)
-            && self.same(parent, other_parent)
+        if agree(&other.up, &node.up, |p, q| p.0 == q.0, self.s)?
+            && self.same(parent, other_parent)?
         {
             return Ok(true);
         }
@@ -8880,6 +8915,7 @@ impl<'m> Search<'_, '_, 'm> {
         // Core single blocking (nominal-free): verify neither inverse `Most` on `x` nor
         // parent-witnessed `Least` on `t` requires the parent to match.
         for &(c, _) in &node.label {
+            self.s.scan_step()?;
             match self.kb.cons[c as usize] {
                 Con::Most(_, s, _) => {
                     if self.edge_dep(x, inv(s)).is_some() {
@@ -8916,21 +8952,17 @@ impl<'m> Search<'_, '_, 'm> {
             let same_links = if self.st.nom_node.is_empty() {
                 node.links.is_empty() && other.links.is_empty()
             } else {
-                node.links.len() == other.links.len()
-                    && node
-                        .links
-                        .iter()
-                        .zip(&other.links)
-                        .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+                self.same_links(node, other)?
             };
             if node.label.len() > other.label.len()
                 || node.self_roles.len() != other.self_roles.len()
                 || !same_links
-                || !node
-                    .self_roles
-                    .iter()
-                    .zip(&other.self_roles)
-                    .all(|(p, q)| p.0 == q.0)
+                || !agree(
+                    &node.self_roles,
+                    &other.self_roles,
+                    |p, q| p.0 == q.0,
+                    self.s,
+                )?
             {
                 return Ok(false);
             }
@@ -9159,7 +9191,6 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let use_subset = self.blocking >= Blocking::Subset
             && (self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals);
-        let mut blocker_steps = 0;
         for x in from as u32..n as u32 {
             if (x - from as u32).is_multiple_of(32) {
                 self.tick()?;
@@ -9181,11 +9212,7 @@ impl<'m> Search<'_, '_, 'm> {
             let is_proxy = self.kb.counted.active && node.proxy.is_some();
             let key = self.blocking_key(node)?;
             let mut found = self
-                .exact_blocker(
-                    self.blocked_seen.get(&key).unwrap_or_default(),
-                    x,
-                    &mut blocker_steps,
-                )?
+                .exact_blocker(self.blocked_seen.get(&key).unwrap_or_default(), x)?
                 .is_some();
             let akey = node.atoms_sig;
             if !found && use_subset && !is_proxy {

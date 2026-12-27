@@ -163,9 +163,9 @@ rose to 1.105 of the earlier build on one thread and to 1.070 on four. Fourteen 
 were slower in every pair on one thread and fifteen on four. The largest median ratio
 among them is 1.43, for `ore_ont_9786` at 130.7 against 92.1 ms, and the largest added
 time is 0.58 seconds, for `ore_ont_9151` at 3.48 against 2.90 seconds. These figures
-leave out the later charges of the group scans and the dependency sets, which item 1801
-measures. The cost is accepted because the check guards the answer in release builds,
-and item 1801 has its recovery.
+leave out the later charges of the group scans, the dependency sets and the comparisons of
+exact blocking, which item 1801 measures. The cost is accepted because the check guards the
+answer in release builds, and item 1801 has its recovery.
 
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
@@ -13214,7 +13214,8 @@ before it allocates them, and it returns the charge on every exit. A saved choic
 charged by the room that its list of alternatives takes and not by their number. The
 scans over labels, edges, plans, pairs of neighbours, groups of disjoint classes or
 different individuals, and candidates for a set of different neighbours count steps
-against the call's bound, also for the entries that they pass over. They poll the
+against the call's bound, also for the entries that they pass over. So do the comparisons
+of two nodes, their parents and their anchors that exact blocking makes. They poll the
 deadline and the cancellation at most 32 entries apart. A stopped caller gets its own
 error, and a bound that ends a test gives no row.
 

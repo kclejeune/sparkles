@@ -1428,12 +1428,19 @@ fn a_clique_search_ends_at_its_work_bound() {
 
 /// Completes the graph of a module and gives it to `f` before the search ends.
 fn completed(body: &str, limits: &Limits, f: impl FnOnce(&mut Search<'_, '_, '_>)) {
+    completed_with(body, CountedMode::ExplicitOnly, limits, f);
+}
+
+fn completed_with(
+    body: &str,
+    mode: CountedMode,
+    limits: &Limits,
+    f: impl FnOnce(&mut Search<'_, '_, '_>),
+) {
     let axioms = ontology(body);
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
     scratch_with(limits, |s| {
-        let mut kb = Kb::read_with_mode(&rows, CountedMode::ExplicitOnly, s)
-            .unwrap()
-            .unwrap();
+        let mut kb = Kb::read_with_mode(&rows, mode, s).unwrap().unwrap();
         let mut work = WORK;
         let mut search = Search::new(&mut kb, s, &mut work);
         assert_eq!(search.run(&[], false, None).unwrap(), Some(true));
@@ -1765,4 +1772,210 @@ fn the_dependency_sets_charge_their_temporary_buffers() {
         search.live_choice_dep().unwrap();
         assert_eq!(search.mem.leased.get() - before, 3 * size_of::<u32>());
     });
+}
+
+/// Compares two nodes with one long list each and says whether the scan counts every entry of
+/// the list, asks the caller on the way and stops when it has no steps left or is cancelled.
+fn metered(
+    search: &mut Search<'_, '_, '_>,
+    cancelled: &AtomicBool,
+    asked: &AtomicUsize,
+    entries: usize,
+    compare: &dyn Fn(&mut Search<'_, '_, '_>) -> Result<bool, Stop>,
+) -> Result<(), String> {
+    let s = search.s;
+    s.work.set(0);
+    asked.store(0, Relaxed);
+    let equal = compare(search);
+    assert!(matches!(equal, Ok(true)), "the nodes agree: {equal:?}");
+    let (read, polls) = (s.work.get(), asked.load(Relaxed));
+    s.work.set(ROW_WORK - entries / 2);
+    let over = compare(search);
+    s.work.set(0);
+    cancelled.store(true, Relaxed);
+    let stopped = compare(search);
+    cancelled.store(false, Relaxed);
+    let until = s.work.get();
+    s.work.set(0);
+    if read >= entries
+        && polls >= entries / 32
+        && matches!(over, Err(Stop::Over))
+        && matches!(stopped, Err(Stop::Fail(Error::Cancelled)))
+        && until <= 32
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{read} entries, {polls} polls, {over:?} without steps, {stopped:?} after {until}"
+    ))
+}
+
+/// Limits that count how often the caller is asked and stop once the flag is set.
+fn watched() -> (Limits, Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (flag, count) = (Arc::clone(&cancelled), Arc::clone(&asked));
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            count.fetch_add(1, Relaxed);
+            flag.load(Relaxed)
+        })),
+        ..Limits::default()
+    };
+    (limits, cancelled, asked)
+}
+
+/// Two nodes without entries under two parents without entries, as `[p, q, t, x]`.
+fn two_nodes(search: &mut Search<'_, '_, '_>) -> [u32; 4] {
+    let p = search.node(u32::MAX).unwrap();
+    let q = search.node(u32::MAX).unwrap();
+    let nodes = [p, q, search.node(p).unwrap(), search.node(q).unwrap()];
+    for y in nodes {
+        let node = Rc::make_mut(&mut search.st.nodes[y as usize]);
+        node.label.clear();
+        node.up.clear();
+        (node.sig, node.links_sig, node.label_bits) = (0, 0, 0);
+    }
+    nodes
+}
+
+#[test]
+fn exact_blocking_counts_every_entry_and_asks_the_caller() {
+    let n = 640;
+    let mut body = String::from("ClassAssertion(:C0 :a)");
+    for i in 0..n {
+        write!(body, " Declaration(Class(:C{i}))").unwrap();
+    }
+    type Change = fn(&mut Node, &[(u32, u32)]);
+    let label: Change = |node, label| node.label = label.to_vec();
+    let loops: Change = |node, label| node.self_roles = label.to_vec();
+    let links: Change = |node, label| node.links = label.iter().map(|e| (0, e.0, 0)).collect();
+    let up: Change = |node, label| node.up = label.to_vec();
+    // The list to fill, whether the parents have it, whether they differ, and the entries.
+    let cases = [
+        ("label", label, false, false, n),
+        ("loops", loops, false, false, n),
+        ("links", links, false, false, n),
+        ("properties from the parent", up, false, false, n),
+        ("label of the parent", label, true, false, n),
+        ("loops of the parent", loops, true, false, n),
+        ("links of the parent", links, true, false, n),
+        ("label under other parents", label, false, true, 2 * n),
+    ];
+    let mut wrong = Vec::new();
+    for (name, change, parents, differ, entries) in cases {
+        let (limits, cancelled, asked) = watched();
+        completed(&body, &limits, |search| {
+            let mut long: Vec<(u32, u32)> = (0..n)
+                .map(|i| (intern_class(search.kb, &format!("C{i}"), search.s), 0))
+                .collect();
+            long.sort_unstable();
+            let [p, q, t, x] = two_nodes(search);
+            for y in if parents { [p, q] } else { [t, x] } {
+                change(Rc::make_mut(&mut search.st.nodes[y as usize]), &long);
+            }
+            Rc::make_mut(&mut search.st.nodes[p as usize]).sig = u64::from(differ);
+            search.blocking = Blocking::Core;
+            search.kb.counted.safe_forward_nominals = true;
+            let compare = |search: &mut Search<'_, '_, '_>| Ok(search.can_block(t, x)?);
+            if let Err(e) = metered(search, &cancelled, &asked, entries, &compare) {
+                wrong.push(format!("{name}: {e}"));
+            }
+            // Subset blocking reads the loops and the links in the same way.
+            if name == "loops" || name == "links" {
+                let compare = |search: &mut Search<'_, '_, '_>| search.can_subset_block(t, x);
+                if let Err(e) = metered(search, &cancelled, &asked, entries, &compare) {
+                    wrong.push(format!("{name} for a subset: {e}"));
+                }
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_comparison_of_two_proxies_counts_every_entry_and_asks_the_caller() {
+    let n = 640;
+    // A number this large is only read through a plan.
+    let body = "ClassAssertion(:A :a) ClassAssertion(ObjectSomeValuesFrom(:s :A) :a)
+         SubClassOf(:A ObjectExactCardinality(1000 :r :F))";
+    let ids: Box<[u32]> = (0..n as u32).collect();
+    let none = || SemanticRegionKey {
+        roles: Box::new([]),
+        pos: Box::new([]),
+        neg: Box::new([]),
+    };
+    let slot = || AnchorSlot {
+        rep: 0,
+        required_roles: Box::new([]),
+        chosen_roles: Box::new([]),
+        interface_type: Box::new([]),
+        dep: 0,
+    };
+    let region = |change: &dyn Fn(&mut SemanticRegionKey)| {
+        let mut region = none();
+        change(&mut region);
+        (region, vec![slot()], 1)
+    };
+    let anchors = |change: &dyn Fn(&mut AnchorSlot)| {
+        let mut slot = slot();
+        change(&mut slot);
+        (none(), vec![slot], 1)
+    };
+    let cases = [
+        ("roles", region(&|r| r.roles = ids.clone())),
+        ("concepts", region(&|r| r.pos = ids.clone())),
+        ("excluded concepts", region(&|r| r.neg = ids.clone())),
+        ("chosen roles", anchors(&|a| a.chosen_roles = ids.clone())),
+        (
+            "type of an anchor",
+            anchors(&|a| a.interface_type = ids.iter().map(|&c| (c, true)).collect()),
+        ),
+        ("anchors", (none(), vec![slot(); n], 1)),
+        ("plans", (none(), vec![slot()], n)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, (region, anchor_slots, plans)) in cases {
+        let (limits, cancelled, asked) = watched();
+        completed_with(body, CountedMode::CountedOnly, &limits, |search| {
+            let shared = (search.st.nodes.iter())
+                .find_map(|node| node.count_plans.first())
+                .map(|plan| Rc::clone(&plan.shared))
+                .unwrap();
+            let plan = |comp| {
+                Rc::new(CountPlanState {
+                    comp,
+                    shared: Rc::clone(&shared),
+                    children: Vec::new(),
+                    anchor_slots: anchor_slots.clone(),
+                    enum_complete: true,
+                    plan_dep: 0,
+                    interface_sig: 0,
+                    bytes: 0,
+                    live: Rc::default(),
+                })
+            };
+            let [p, q, t, x] = two_nodes(search);
+            for (parent, y) in [(p, t), (q, x)] {
+                let node = Rc::make_mut(&mut search.st.nodes[parent as usize]);
+                node.count_plans = vec![plan(1); plans - 1];
+                node.count_plans.push(plan(0));
+                let node = Rc::make_mut(&mut search.st.nodes[y as usize]);
+                node.proxy = Some(ProxyEdge {
+                    owner: parent,
+                    comp: 0,
+                    region: region.clone(),
+                    multiplicity: 1,
+                    existence_dep: 0,
+                });
+            }
+            assert!(search.kb.counted.active);
+            let compare =
+                |search: &mut Search<'_, '_, '_>| Ok(search.exact_blocker(&[t], x)? == Some(t));
+            if let Err(e) = metered(search, &cancelled, &asked, n, &compare) {
+                wrong.push(format!("{name}: {e}"));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

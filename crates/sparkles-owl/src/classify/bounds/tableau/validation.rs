@@ -1092,7 +1092,7 @@ impl<'m> Search<'_, '_, 'm> {
         };
         let Some(_defect) = defect else {
             #[cfg(test)]
-            self.count_blocks(map);
+            self.count_blocks(map)?;
             return Ok(true);
         };
         #[cfg(test)]
@@ -1151,8 +1151,10 @@ impl<'m> Search<'_, '_, 'm> {
         Ok(())
     }
 
+    /// Counts the blocks of each kind. Its scans take no steps from the search.
     #[cfg(test)]
-    fn count_blocks(&self, map: &[BlockState]) {
+    fn count_blocks(&self, map: &[BlockState]) -> Result<(), Stop> {
+        let steps = self.s.work.get();
         let tally = &self.kb.controls.tally;
         tally.accepted.add(1);
         for (x, state) in map.iter().enumerate() {
@@ -1160,9 +1162,9 @@ impl<'m> Search<'_, '_, 'm> {
                 continue;
             };
             let (node, other) = (&self.st.nodes[x], &self.st.nodes[t as usize]);
-            if !self.same(x as u32, t) {
+            if !self.same(x as u32, t)? {
                 tally.subset_blocks.add(1);
-            } else if self.same(node.parent, other.parent)
+            } else if self.same(node.parent, other.parent)?
                 && node.up.iter().map(|e| e.0).eq(other.up.iter().map(|e| e.0))
             {
                 tally.pairwise_blocks.add(1);
@@ -1170,6 +1172,8 @@ impl<'m> Search<'_, '_, 'm> {
                 tally.core_blocks.add(1);
             }
         }
+        self.s.work.set(steps);
+        Ok(())
     }
 
     #[cfg(test)]
