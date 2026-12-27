@@ -5,7 +5,7 @@
 // 1. An install goes on only for the caller who chose it, and not after a loss of access, even
 //    when the access is back by the time the dialog has read the imports.
 // 2. No bundle is installed unless the newest answer of the server confirmed the caller's write
-//    access to the dataset since then.
+//    access to the dataset since then, or after the dataset left the list.
 // 3. A late answer of `whoami`, of the catalog or of a usage read changes nothing.
 //
 // The clone dialog and the withdrawal explorer have their own model in
@@ -20,10 +20,12 @@ import { callerSessionKey, type Level, type Whoami } from './auth';
 import { auth } from './auth.svelte';
 import BundleDialog from './components/sources/BundleDialog.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
-import { forgetSourceTasks } from './source-tasks.svelte';
+import { forgetSourceTasks, retryOf, taskConcerns } from './source-tasks.svelte';
 import { list, readOnly, resource, sourceTask, usage } from './sources-fixture';
 
-vi.mock('$app/state', () => ({ page: { url: new URL('http://test/ui/datasets/one') } }));
+vi.mock('$app/state', () => ({
+  page: { url: new URL('http://test/ui/datasets/one') },
+}));
 vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}) }));
 
 // Svelte reads the choice of a menu as its `:checked` option, a selector that happy-dom knows
@@ -58,7 +60,10 @@ function random(seed: number) {
 type Random = ReturnType<typeof random>;
 
 /** A request that waits for the test to answer it. */
-type Waiting = { name: string; answer: (how: 'ok' | 'refused' | 'failed') => void };
+type Waiting = {
+  name: string;
+  answer: (how: 'ok' | 'refused' | 'failed') => void;
+};
 
 const has = (who: Whoami | null, ds: string, need: Level) => {
   const order: (Level | undefined)[] = ['read', 'write', 'admin'];
@@ -265,7 +270,12 @@ function listed(names: readonly string[]) {
 }
 
 function start(world: World) {
-  const bundle = { id: 'v1', version: '1', resources: ['v1'], onclose: () => {} };
+  const bundle = {
+    id: 'v1',
+    version: '1',
+    resources: ['v1'],
+    onclose: () => {},
+  };
 
   const root = document.body.appendChild(document.createElement('div'));
   const mounted = mount(BundleDialog, { target: root, props: bundle });
@@ -422,6 +432,9 @@ function start(world: World) {
         (r) => {
           const names = r.pick([DATASETS, DATASETS, ['one'], ['two']]);
           listed(names);
+          // the choice ends with the dataset, even if the list has it again later
+          if (world.installing && !names.some((n) => n === world.installing))
+            world.installing = null;
           return names.join(', ');
         },
       ],
@@ -476,6 +489,7 @@ function choice(steps: ReturnType<typeof start>['steps'], r: Random) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   document.body.replaceChildren();
 });
 
@@ -538,3 +552,194 @@ it('installs a bundle only for the confirmed caller who chose it', async () => {
   // the sequences are worth nothing if they reach no request
   expect(bundles).toBeGreaterThan(SEQUENCES / 4);
 }, 60_000);
+
+/** What a request waits for: the import lock, a CSRF token, or its answer. */
+type Held = 'lock' | 'token' | 'install';
+
+/**
+ * The dialog for a caller who may install in `one`, with every wait of an install in the hands
+ * of the test. `until` answers the waits before the one that it names.
+ */
+async function dialogFor(user: User) {
+  const waits = new Map<Held, () => void>();
+  const wait = (name: Held) => new Promise<void>((done) => waits.set(name, done));
+  const world = new World();
+  const identity = (name: User): Whoami => {
+    world.caller = name;
+    // without a token in the answer, a change waits for the first load
+    return { ...world.identity(), csrfToken: undefined };
+  };
+  let imports = ['v1'];
+  let readable: string[] = [];
+  const sent: string[] = [];
+  vi.spyOn(auth, 'ensure').mockImplementation(() => wait('token'));
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, 'http://test').pathname;
+    if (path === '/$/auth/config') return Response.json({ enabled: true, methods: [] });
+    if (path === '/$/whoami') return Response.json(auth.who);
+    if (path === '/$/tasks') return Response.json([]);
+    if (path === '/$/resources')
+      return Response.json(
+        list(
+          ['v1', 'v2']
+            .map((id) => resource(id))
+            .map((r) => (readable.includes(r.id) ? readOnly(r) : r)),
+        ),
+      );
+    if (path.endsWith('/lock')) {
+      await wait('lock');
+      const [root, ...rest] = imports.map((id) => ({ pin: { resource: id } }));
+      return Response.json({ root, imports: rest });
+    }
+    sent.push(path);
+    await wait('install');
+    return Response.json(sourceTask({ id: `${sent.length}` }));
+  });
+  forgetSourceTasks();
+  sourceCatalog.use(null);
+  sourceCatalog.reset();
+  auth.who = identity(user);
+  auth.error = null;
+  auth.loaded = true;
+  listed(DATASETS);
+  await sourceCatalog.refresh();
+
+  const onclose = vi.fn();
+  const root = document.body.appendChild(document.createElement('div'));
+  const props = { id: 'v1', version: '1', resources: ['v1'], onclose };
+  const mounted = mount(BundleDialog, { target: root, props });
+  flushSync();
+  const menu = root.querySelector('select')!;
+  menu.value = 'one';
+  menu.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  const answer = async (...names: Held[]) => {
+    for (const name of names) {
+      const done = waits.get(name);
+      waits.delete(name);
+      expect(done, `the attempt waits for the ${name}`).toBeDefined();
+      done!();
+      await settle();
+    }
+  };
+  return {
+    sent,
+    onclose,
+    answer,
+    until: (held: Held) =>
+      answer(...({ lock: [], token: ['lock'], install: ['lock', 'token'] } as const)[held]),
+    install: async () => {
+      root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+      await settle();
+    },
+    /** Finish the waits that are left, and count what was sent. */
+    finish: async () => {
+      while (waits.size) await answer([...waits.keys()][0]!);
+      return sent.length;
+    },
+    error: () => root.querySelector('[role=alert]')?.textContent ?? '',
+    become: (name: User) => (auth.who = identity(name)),
+    imports: (ids: string[]) => (imports = ids),
+    revoke: async (id: string) => {
+      readable = [id];
+      await sourceCatalog.refresh();
+    },
+    /** The task of the first request, as it looks after a failure. */
+    failed: () => ({ ...sourceTask({ id: '1' }), state: 'failed' as const }),
+    close: () => unmount(mounted),
+  };
+}
+
+for (const held of ['lock', 'token'] as const) {
+  it(`sends no install when the dataset leaves the list in the wait for the ${held}`, async () => {
+    for (const back of [false, true]) {
+      const dialog = await dialogFor('ana');
+      await dialog.install();
+      await dialog.until(held);
+      listed(['two']);
+      await settle();
+      if (back) listed(DATASETS);
+      await settle();
+      expect(await dialog.finish()).toBe(0);
+      expect(dialog.error()).toContain('Your access to the dataset changed');
+      expect(dialog.onclose).not.toHaveBeenCalled();
+      await dialog.close();
+    }
+  });
+
+  it(`sends no install after its dialog went away in the wait for the ${held}`, async () => {
+    const dialog = await dialogFor('ana');
+    await dialog.install();
+    await dialog.until(held);
+    await dialog.close();
+    expect(await dialog.finish()).toBe(0);
+    expect(dialog.onclose).not.toHaveBeenCalled();
+  });
+
+  it(`sends no install after a loss of a source in the wait for the ${held}`, async () => {
+    const dialog = await dialogFor('ana');
+    // the version has an import that it did not have when the dialog opened
+    dialog.imports(['v1', 'v2']);
+    await dialog.install();
+    await dialog.until(held);
+    await dialog.revoke('v2');
+    expect(await dialog.finish()).toBe(0);
+    expect(dialog.error()).toContain('Your access to the source changed');
+    await dialog.close();
+  });
+
+  it(`sends no retry for another caller than the one who chose it, in the wait for the ${held}`, async () => {
+    const dialog = await dialogFor('ana');
+    await dialog.install();
+    expect(await dialog.finish()).toBe(1);
+    expect(dialog.onclose).toHaveBeenCalledOnce();
+    await dialog.close();
+    // a retry outlives the dialog
+    const again = retryOf(dialog.failed())!();
+    await settle();
+    expect(await dialog.finish()).toBe(2);
+    await again;
+
+    for (const change of [
+      // the caller is read again, and the access is the same afterwards
+      () => auth.recheck(),
+      () => listed(['two']),
+      () => dialog.revoke('v1'),
+    ]) {
+      const retry = retryOf(dialog.failed())!();
+      const refused = expect(retry).rejects.toThrow('Your access');
+      await settle();
+      await dialog.until(held);
+      await change();
+      await settle();
+      expect(await dialog.finish()).toBe(2);
+      await refused;
+      listed(DATASETS);
+      await settle();
+    }
+  });
+}
+
+it('gives a late answer of an install to nobody but its caller', async () => {
+  const dialog = await dialogFor('ana');
+  await dialog.install();
+  await dialog.until('install');
+  expect(dialog.sent).toHaveLength(1);
+  dialog.become('ben');
+  await settle();
+  await dialog.finish();
+  expect(dialog.onclose).not.toHaveBeenCalled();
+  expect(taskConcerns(dialog.failed(), 'v1')).toBe(false);
+  expect(retryOf(dialog.failed())).toBeNull();
+  await dialog.close();
+});
+
+it('does not close another dialog with a late answer, and keeps the task', async () => {
+  const dialog = await dialogFor('ana');
+  await dialog.install();
+  await dialog.until('install');
+  await dialog.close();
+  await dialog.finish();
+  expect(dialog.onclose).not.toHaveBeenCalled();
+  expect(retryOf(dialog.failed())).not.toBeNull();
+});

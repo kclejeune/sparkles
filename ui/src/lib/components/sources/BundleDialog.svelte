@@ -1,7 +1,9 @@
 <script lang="ts">
   // Install a vocabulary version with its pinned imports, one graph for each, and bind the
   // namespaces as prefixes of the dataset.
+  import { onDestroy } from 'svelte';
   import { app } from '$lib/app.svelte';
+  import { callerSessionKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { startSourceTask } from '$lib/source-tasks.svelte';
   import { lockResources, sourceError } from '$lib/sources';
@@ -32,30 +34,53 @@
     if (dataset && !datasets.some((d) => d.name === dataset)) dataset = '';
   });
 
+  let open = true;
+  onDestroy(() => (open = false));
+
+  /** Refuses to install in `ds` once the dataset is gone, even if another takes its name. */
+  function watchDataset(ds: string, wanted: () => boolean) {
+    const listed = () => app.datasets.some((d) => d.name === ds);
+    let gone = false;
+    const end = $effect.root(() => {
+      $effect(() => {
+        if (!listed()) gone = true;
+      });
+    });
+    const check = () => {
+      if (gone || !listed() || !may(ds) || !wanted())
+        throw new Error('Your access to the dataset changed, so nothing was sent.');
+    };
+    return { check, end };
+  }
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     if (busy || !resources || !writable) return;
     busy = true;
     error = null;
+    const [r, v, ds, caller] = [id, version, dataset, callerSessionKey(auth.who)];
+    // A late answer must not close the dialog of the next caller, or another dialog.
+    const current = () => open && callerSessionKey(auth.who) === caller;
+    // The first attempt ends with the dialog. A retry starts from the task, after it closed.
+    let first = true;
+    const watch = () => {
+      const initial = first;
+      first = false;
+      return watchDataset(ds, () => !initial || open);
+    };
     try {
-      const [r, v, ds, tenure] = [id, version, dataset, auth.tenure];
       // The server loads every pinned import too, so each of them needs the grant. A version
       // can be removed and added again with other imports, so each start reads them anew.
       const wanted = async () => lockResources(await importLock(r, v));
-      let first = true;
-      await startSourceTask(wanted, 'load', () => {
-        // A retry is a new choice, which the caller of that moment makes.
-        const chosen = first ? tenure : auth.tenure;
-        first = false;
-        // the access can end during the read of the imports, and in the wait for a CSRF token
-        return installBundle(r, v, ds, () => {
-          if (chosen.aborted || !may(ds))
-            throw new Error('Your access to the dataset changed, so nothing was sent.');
-        });
-      });
-      onclose();
+      await startSourceTask(
+        wanted,
+        'load',
+        (beforeSend) => installBundle(r, v, ds, beforeSend),
+        watch,
+      );
+      if (current()) onclose();
     } catch (e) {
-      error = sourceError(e);
+      if (current()) error = sourceError(e);
     } finally {
       busy = false;
     }

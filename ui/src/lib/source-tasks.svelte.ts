@@ -3,20 +3,38 @@
 // it, so both are kept here for the resource's page and for Retry.
 
 import { app, toasts } from './app.svelte';
+import { callerSessionKey } from './auth';
+import { auth } from './auth.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import * as api from './sources-api';
 import type { SourceAction, SourceTask } from './sources-api';
 import { isSourceTask, sourceTaskLabel, taskOf, taskOutcome } from './sources';
 import { followTasks, taskActive, taskFeed } from './tasks.svelte';
 
-type Start = () => Promise<SourceTask>;
+/**
+ * Sends the request. `beforeSend` goes to the API function, which runs it right before the
+ * request leaves. It throws when the caller or a grant changed since the attempt began.
+ */
+type Start = (beforeSend: () => void) => Promise<SourceTask>;
+/**
+ * What an operation relies on besides the caller and the grants on its resources. It is
+ * called once at the start of each attempt, before any wait. `check` throws when the attempt
+ * must not go on, and `end` runs when the attempt is over.
+ */
+type Watch = () => { check: () => void; end: () => void };
 /**
  * The resources that an operation works on, or a read of them for one whose resources can
  * change between two starts. The read runs before every start, so a retry never relies on an
  * earlier answer.
  */
 type Resources = readonly string[] | (() => Promise<string[]>);
-type Started = { resources: string[]; wanted: Resources; action: SourceAction; start: Start };
+type Started = {
+  resources: string[];
+  wanted: Resources;
+  action: SourceAction;
+  start: Start;
+  watch?: Watch;
+};
 
 /** A restarted server gives out the same ids again. */
 const keyOf = (t: SourceTask) => `${t.id} ${t.startedAt}`;
@@ -34,24 +52,39 @@ const ACTIONS: Record<string, SourceAction> = {
 
 /**
  * Start an operation that needs `action` on each of `wanted`, and follow its task. A
- * refusal rejects, and so does a grant that no longer covers the operation.
+ * refusal rejects, and so does a grant that no longer covers the operation. An attempt
+ * belongs to the caller who began it, and goes no further once that caller is read again.
  */
 export async function startSourceTask(
   wanted: Resources,
   action: SourceAction,
   start: Start,
+  watch?: Watch,
 ): Promise<SourceTask> {
+  const tenure = auth.tenure;
+  const caller = callerSessionKey(auth.who);
+  const watched = watch?.();
   try {
     const resources = typeof wanted === 'function' ? await wanted() : [...wanted];
-    sourceCatalog.demand(resources, action);
-    const task = await start();
-    started.set(keyOf(task), { resources, wanted, action, start });
-    if (started.size > MAX_STARTED) started.delete(started.keys().next().value!);
+    const check = () => {
+      if (tenure.aborted) throw new Error('Your access changed, so nothing was sent.');
+      sourceCatalog.demand(resources, action);
+      watched?.check();
+    };
+    check();
+    const task = await start(check);
+    // the answer to an earlier caller gives the present one nothing to retry or cancel
+    if (callerSessionKey(auth.who) === caller) {
+      started.set(keyOf(task), { resources, wanted, action, start, watch });
+      if (started.size > MAX_STARTED) started.delete(started.keys().next().value!);
+    }
     void taskFeed.refresh();
     return task;
   } catch (e) {
     sourceCatalog.noteFailure(e);
     throw e;
+  } finally {
+    watched?.end();
   }
 }
 
@@ -88,7 +121,7 @@ export function retryOf(t: SourceTask): (() => Promise<SourceTask>) | null {
   const mine = started.get(keyOf(t));
   if (mine)
     return sourceCatalog.permits(mine.resources, mine.action)
-      ? () => startSourceTask(mine.wanted, mine.action, mine.start)
+      ? () => startSourceTask(mine.wanted, mine.action, mine.start, mine.watch)
       : null;
   const p = t.detail?.progress;
   const action = ACTIONS[t.kind];

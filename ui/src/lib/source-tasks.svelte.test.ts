@@ -1,5 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from './api';
+import type { Whoami } from './auth';
+import { auth } from './auth.svelte';
 import { sourceCatalog } from './source-catalog.svelte';
 import {
   forgetSourceTasks,
@@ -9,17 +11,30 @@ import {
   taskConcerns,
 } from './source-tasks.svelte';
 import { list, readOnly, resource, sourceTask } from './sources-fixture';
+import type { SourceTask } from './sources-api';
 
 let records = [resource('obo-go')];
 let create: string[] = [];
 let calls: string[] = [];
+const caller = (name: string): Whoami => ({
+  authEnabled: true,
+  principal: { kind: 'user', name },
+  method: 'session',
+  csrfToken: `csrf-${name}`,
+  server: [],
+  datasets: {},
+  canMintTokens: false,
+  logout: true,
+});
 beforeEach(async () => {
   forgetSourceTasks();
   records = [resource('obo-go')];
   create = [];
   calls = [];
+  auth.who = caller('ana');
   vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
     calls.push(`${init?.method ?? 'GET'} ${path}`);
+    if (path === '/$/whoami') return Response.json(auth.who);
     const body = path === '/$/resources' ? list(records, create) : sourceTask({ id: '2' });
     return new Response(JSON.stringify(body));
   });
@@ -39,7 +54,11 @@ it('repeats the exact request that this tab started', async () => {
 
 it('does not take a task of a restarted server for its own', async () => {
   const task = await startSourceTask(['obo-go'], 'load', async () => sourceTask());
-  const other = { ...task, startedAt: '2027-01-01T00:00:00Z', state: 'failed' as const };
+  const other = {
+    ...task,
+    startedAt: '2027-01-01T00:00:00Z',
+    state: 'failed' as const,
+  };
   expect(retryOf(other)).toBeNull();
 });
 
@@ -131,4 +150,49 @@ it('reads the resources of a bundle again before each start', async () => {
   expect(start).toHaveBeenCalledTimes(2);
   // the task that the retry started has the new resources
   expect(taskConcerns(task, 'obo-chebi')).toBe(false);
+});
+
+it('keeps no task for the caller after the one who started it', async () => {
+  const answer = Promise.withResolvers<SourceTask>();
+  const starting = startSourceTask(['obo-go'], 'load', () => answer.promise);
+  auth.who = caller('ben');
+  answer.resolve(sourceTask({ progress: { resource: '' } }));
+  const task = await starting;
+  expect(taskConcerns(task, 'obo-go')).toBe(false);
+  expect(retryOf({ ...task, state: 'failed' })).toBeNull();
+});
+
+it('checks the caller, the grants and the watch of an attempt right before it is sent', async () => {
+  let lost = false;
+  const end = vi.fn();
+  const watch = vi.fn(() => ({
+    check: () => {
+      if (lost) throw new Error('lost');
+    },
+    end,
+  }));
+  /** An attempt whose request leaves after `change`. */
+  const attempt = (change: () => unknown) =>
+    startSourceTask(
+      async () => ['obo-go'],
+      'load',
+      async (beforeSend) => {
+        await change();
+        beforeSend();
+        return sourceTask();
+      },
+      watch,
+    );
+  await attempt(() => {});
+  await expect(attempt(() => (lost = true))).rejects.toThrow('lost');
+  lost = false;
+  const readAgain = attempt(() => auth.recheck());
+  await expect(readAgain).rejects.toThrow('Your access changed');
+  const revoked = attempt(() => {
+    records = [readOnly(records[0])];
+    return sourceCatalog.refresh();
+  });
+  await expect(revoked).rejects.toThrow('Your access to the source');
+  expect(watch).toHaveBeenCalledTimes(4);
+  expect(end).toHaveBeenCalledTimes(4);
 });
