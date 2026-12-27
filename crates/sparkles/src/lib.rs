@@ -10,7 +10,7 @@ pub use sparkles_core::{
 };
 #[doc(hidden)]
 pub use sparkles_core::{
-    builder, check, chunking, codec, disk, duration, formats, fsutil, id, index, io, ioacct,
+    builder, check, chunking, codec, disk, dump, duration, formats, fsutil, id, index, io, ioacct,
     jena_formats, migrate, nesting, spill, threads,
 };
 pub use sparkles_incremental as incr;

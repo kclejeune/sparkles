@@ -2361,8 +2361,42 @@ impl Dataset {
                 ));
             }
         };
-        let snap = self.inner.store.snapshot();
+        let snap = self.inner.store.snapshot().without_cache_fill();
         let quads_format = format.supports_datasets();
+        let prefixes: Vec<(String, String)>;
+        let fast_fmt = match format {
+            oxrdfio::RdfFormat::NQuads => Some(crate::dump::DumpFormat::NQuads),
+            oxrdfio::RdfFormat::NTriples => Some(crate::dump::DumpFormat::NTriples),
+            oxrdfio::RdfFormat::Turtle => {
+                prefixes = self.inner.store.prefixes().into_iter().collect();
+                Some(crate::dump::DumpFormat::Turtle {
+                    prefixes: &prefixes,
+                })
+            }
+            oxrdfio::RdfFormat::TriG => {
+                prefixes = self.inner.store.prefixes().into_iter().collect();
+                Some(crate::dump::DumpFormat::TriG {
+                    prefixes: &prefixes,
+                })
+            }
+            _ => None,
+        };
+        if let Some(dfmt) = fast_fmt {
+            return crate::dump::dump_snapshot_format(
+                &snap,
+                w,
+                crate::dump::DumpOptions {
+                    format: dfmt,
+                    graph: if quads_format {
+                        None
+                    } else {
+                        Some(Id::DEFAULT_GRAPH)
+                    },
+                    parallel: true,
+                },
+                &crate::task::Control::none(),
+            );
+        }
         let ser = crate::io::with_prefixes(
             oxrdfio::RdfSerializer::from_format(format),
             self.inner.store.prefixes(),
@@ -2392,8 +2426,28 @@ impl Dataset {
     }
 
     fn dump_jena(&self, w: impl Write, format: crate::jena_formats::JenaFormat) -> Result<u64> {
-        let snap = self.inner.store.snapshot();
+        let snap = self.inner.store.snapshot().without_cache_fill();
         let quads_format = format.quads();
+        if let Some(dfmt) = match format {
+            crate::jena_formats::JenaFormat::Thrift => {
+                Some(crate::dump::DumpFormat::Thrift { quads: true })
+            }
+            crate::jena_formats::JenaFormat::Protobuf => {
+                Some(crate::dump::DumpFormat::Protobuf { quads: true })
+            }
+            _ => None,
+        } {
+            return crate::dump::dump_snapshot_format(
+                &snap,
+                w,
+                crate::dump::DumpOptions {
+                    format: dfmt,
+                    graph: None,
+                    parallel: true,
+                },
+                &crate::task::Control::none(),
+            );
+        }
         let mut out = crate::jena_formats::RdfWriter::new(format, w);
         let mut n = 0;
         snap.for_each_quad(|q| {
@@ -2460,6 +2514,47 @@ impl Dataset {
                 ));
             }
         };
+        let snap = self.inner.store.snapshot().without_cache_fill();
+        let graph_id = match graph {
+            GraphNameRef::DefaultGraph => Some(Id::DEFAULT_GRAPH),
+            GraphNameRef::NamedNode(n) => snap.lookup_iri(n.as_str()),
+            GraphNameRef::BlankNode(b) => crate::store::parse_bnode_label(b.as_str()),
+        };
+        let prefixes: Vec<(String, String)>;
+        let fast_fmt = match format {
+            oxrdfio::RdfFormat::NTriples => Some(crate::dump::DumpFormat::NTriples),
+            oxrdfio::RdfFormat::Turtle => {
+                prefixes = self.inner.store.prefixes().into_iter().collect();
+                Some(crate::dump::DumpFormat::Turtle {
+                    prefixes: &prefixes,
+                })
+            }
+            _ => None,
+        };
+        if let Some(dfmt) = fast_fmt {
+            if let Some(gid) = graph_id {
+                return crate::dump::dump_snapshot_format(
+                    &snap,
+                    w,
+                    crate::dump::DumpOptions {
+                        format: dfmt,
+                        graph: Some(gid),
+                        parallel: true,
+                    },
+                    &crate::task::Control::none(),
+                );
+            } else {
+                // Graph does not exist: write prelude (for Turtle) and return 0.
+                return crate::dump::dump_snapshot_graphs(
+                    &snap,
+                    &[],
+                    w,
+                    dfmt,
+                    false,
+                    &crate::task::Control::none(),
+                );
+            }
+        }
         let ser = crate::io::with_prefixes(
             oxrdfio::RdfSerializer::from_format(format),
             self.inner.store.prefixes(),
@@ -2481,6 +2576,35 @@ impl Dataset {
         w: impl Write,
         format: crate::jena_formats::JenaFormat,
     ) -> Result<u64> {
+        let snap = self.inner.store.snapshot().without_cache_fill();
+        let graph_id = match graph {
+            GraphNameRef::DefaultGraph => Some(Id::DEFAULT_GRAPH),
+            GraphNameRef::NamedNode(n) => snap.lookup_iri(n.as_str()),
+            GraphNameRef::BlankNode(b) => crate::store::parse_bnode_label(b.as_str()),
+        };
+        if let Some(dfmt) = match format {
+            crate::jena_formats::JenaFormat::Thrift => {
+                Some(crate::dump::DumpFormat::Thrift { quads: false })
+            }
+            crate::jena_formats::JenaFormat::Protobuf => {
+                Some(crate::dump::DumpFormat::Protobuf { quads: false })
+            }
+            _ => None,
+        } {
+            return match graph_id {
+                Some(gid) => crate::dump::dump_snapshot_format(
+                    &snap,
+                    w,
+                    crate::dump::DumpOptions {
+                        format: dfmt,
+                        graph: Some(gid),
+                        parallel: true,
+                    },
+                    &crate::task::Control::none(),
+                ),
+                None => Ok(0),
+            };
+        }
         let mut out = crate::jena_formats::RdfWriter::new(format, w);
         let mut n = 0;
         for q in self.quads(Some(graph), None, None, None) {

@@ -222,7 +222,7 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         cancelled: plan.cancelled.clone(),
     };
     let w = codec.writer(
-        std::io::BufWriter::with_capacity(1 << 16, sink),
+        std::io::BufWriter::with_capacity(1 << 20, sink),
         a.compress.level(),
         a.compress.threads(),
     )?;
@@ -471,6 +471,80 @@ fn write_local(
         sparkles::store::dump_snapshot_with(&snap, &mut w, &plan.bar.control())?;
         w.finish()?;
         return Ok(());
+    }
+    // Direct-from-Format-6 fast path for N-Quads, N-Triples, Turtle, TriG, RDF-Thrift,
+    // and RDF-Protobuf (when no JSON-LD framing/compaction plan is active).
+    if plan.jsonld.is_none() {
+        let prefixes: Vec<(String, String)>;
+        let fast_fmt = match plan.syntax {
+            Syntax::Rdf(RdfFormat::NQuads) => Some(if plan.merge {
+                sparkles::dump::DumpFormat::NTriples
+            } else {
+                sparkles::dump::DumpFormat::NQuads
+            }),
+            Syntax::Rdf(RdfFormat::NTriples) => Some(sparkles::dump::DumpFormat::NTriples),
+            Syntax::Rdf(RdfFormat::Turtle) => {
+                prefixes = store.prefixes().into_iter().collect();
+                Some(sparkles::dump::DumpFormat::Turtle {
+                    prefixes: &prefixes,
+                })
+            }
+            Syntax::Rdf(RdfFormat::TriG) => {
+                prefixes = store.prefixes().into_iter().collect();
+                Some(if plan.merge {
+                    sparkles::dump::DumpFormat::Turtle {
+                        prefixes: &prefixes,
+                    }
+                } else {
+                    sparkles::dump::DumpFormat::TriG {
+                        prefixes: &prefixes,
+                    }
+                })
+            }
+            Syntax::Jena(sparkles::jena_formats::JenaFormat::Thrift) => {
+                Some(sparkles::dump::DumpFormat::Thrift { quads: !plan.merge })
+            }
+            Syntax::Jena(sparkles::jena_formats::JenaFormat::Protobuf) => {
+                Some(sparkles::dump::DumpFormat::Protobuf { quads: !plan.merge })
+            }
+            _ => None,
+        };
+        if let Some(dfmt) = fast_fmt {
+            if plan.graphs.is_empty() {
+                sparkles::dump::dump_snapshot_format(
+                    &snap,
+                    &mut w,
+                    sparkles::dump::DumpOptions::new(dfmt),
+                    &plan.bar.control(),
+                )?;
+            } else {
+                let mut gids = Vec::with_capacity(plan.graphs.len());
+                for g in &plan.graphs {
+                    let id = match g {
+                        GraphSel::Default => Some(Id::DEFAULT_GRAPH),
+                        GraphSel::Named(iri) => snap.lookup_iri(iri),
+                    };
+                    match id {
+                        Some(id) => gids.push(id),
+                        None => {
+                            if let GraphSel::Named(iri) = g {
+                                eprintln!("warning: no graph <{iri}>");
+                            }
+                        }
+                    }
+                }
+                sparkles::dump::dump_snapshot_graphs(
+                    &snap,
+                    &gids,
+                    &mut w,
+                    dfmt,
+                    true,
+                    &plan.bar.control(),
+                )?;
+            }
+            w.finish()?;
+            return Ok(());
+        }
     }
     let mut out = GraphWriter::new(plan, w);
     out.inner.start(store.prefixes());

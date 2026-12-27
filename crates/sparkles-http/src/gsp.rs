@@ -162,10 +162,81 @@ async fn graph_body(
     // an export reads every block once: keep the blocks queries use cached
     let snap = Arc::new(snap.without_cache_fill());
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
-    let deadline = opts.deadline;
-    let rdfs = opts.rdfs.is_some().then(|| {
-        let snap = snap.clone();
-        move || {
+    let limit = st.limits.max_export_bytes;
+    let direct = matches!(fmt, OutFormat::Rdf(RdfFormat::JsonLd { .. }))
+        .then(|| jsonld::Direct::current(None))
+        .flatten();
+    let cancel = cancel_guard.0.clone();
+    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
+        let _prepared = prepared;
+        // Fast direct-from-Format-6 streaming path for unrestricted dataset / single-graph
+        // exports without RDFS materialization.
+        let unrestricted = view.as_ref().is_none_or(|v| v.reads_all());
+        if opts.rdfs.is_none() && unrestricted && matches!(what, Export::Dataset | Export::Graph(_))
+        {
+            let prefix_list: Vec<(String, String)>;
+            let fast_fmt = match (what, fmt) {
+                (Export::Dataset, OutFormat::Rdf(RdfFormat::NQuads)) => {
+                    Some(sparkles::dump::DumpFormat::NQuads)
+                }
+                (Export::Graph(_), OutFormat::Rdf(RdfFormat::NTriples)) => {
+                    Some(sparkles::dump::DumpFormat::NTriples)
+                }
+                (Export::Graph(_), OutFormat::Rdf(RdfFormat::Turtle)) => {
+                    prefix_list = prefixes
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    Some(sparkles::dump::DumpFormat::Turtle {
+                        prefixes: &prefix_list,
+                    })
+                }
+                (Export::Dataset, OutFormat::Rdf(RdfFormat::TriG)) => {
+                    prefix_list = prefixes
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    Some(sparkles::dump::DumpFormat::TriG {
+                        prefixes: &prefix_list,
+                    })
+                }
+                (Export::Dataset, OutFormat::Jena(jena_formats::JenaFormat::Thrift)) => {
+                    Some(sparkles::dump::DumpFormat::Thrift { quads: true })
+                }
+                (Export::Graph(_), OutFormat::Jena(jena_formats::JenaFormat::Thrift)) => {
+                    Some(sparkles::dump::DumpFormat::Thrift { quads: false })
+                }
+                (Export::Dataset, OutFormat::Jena(jena_formats::JenaFormat::Protobuf)) => {
+                    Some(sparkles::dump::DumpFormat::Protobuf { quads: true })
+                }
+                (Export::Graph(_), OutFormat::Jena(jena_formats::JenaFormat::Protobuf)) => {
+                    Some(sparkles::dump::DumpFormat::Protobuf { quads: false })
+                }
+                _ => None,
+            };
+            if let Some(dfmt) = fast_fmt {
+                let graph = match what {
+                    Export::Graph(g) => Some(g),
+                    Export::Dataset | Export::Union => None,
+                };
+                let n = sparkles::dump::dump_snapshot_format(
+                    &snap,
+                    w,
+                    sparkles::dump::DumpOptions {
+                        format: dfmt,
+                        graph,
+                        // Streaming HTTP responses stay single-threaded so each chunk
+                        // honors SwitchWriter backpressure, deadlines, and byte budgets.
+                        parallel: false,
+                    },
+                    &sparkles::task::Control::none(),
+                )?;
+                counted.store(n, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        let deadline = opts.deadline;
+        let cursor = if opts.rdfs.is_some() {
             // The graph cursor runs the same per-graph rewrite as a SPARQL
             // CONSTRUCT. Keep named and default bindings disjoint in a quad export.
             let query = match what {
@@ -176,87 +247,85 @@ async fn graph_body(
                 }
                 _ => "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             };
-            sparkles::sparql::graph_cursor(snap, query, &opts, &Default::default())
-        }
-    });
-    let export = move |mut s: GraphOut<'_, &mut LimitedWriter<stream::SwitchWriter>>,
-                       cursor: Option<sparkles::sparql::GraphCursor>|
-          -> sparkles::Result<()> {
-        let _prepared = prepared;
-        if let Some(mut cursor) = cursor {
-            while let Some(batch) = cursor.next_batch()? {
-                for q in batch.quads() {
-                    if matches!(what, Export::Dataset) {
-                        s.quad(q)?;
-                    } else {
-                        s.triple(q.clone().into())?;
-                    }
-                }
-                counted.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-            s.finish()?;
-            return Ok(());
-        }
-        let (perm, prefix) = match what {
-            Export::Graph(g) => (Perm::Gspo, vec![g.0]),
-            Export::Dataset => (Perm::Gspo, Vec::new()),
-            // SPOG order: the copies of a triple in several graphs are adjacent
-            Export::Union => (Perm::Spo, Vec::new()),
+            Some(sparkles::sparql::graph_cursor(
+                snap.clone(),
+                query,
+                &opts,
+                &Default::default(),
+            )?)
+        } else {
+            None
         };
-        let mut n = 0u64;
-        let mut last: Option<[u64; 3]> = None;
-        // the whole dataset through a graph view: the quads of the graphs it reads
-        let mut readable: std::collections::HashMap<u64, bool> = Default::default();
-        let view = view.filter(|v| !v.reads_all());
-        let mut write = |k: &[u64; 4]| -> sparkles::Result<()> {
-            let quad = perm.to_quad(k);
-            if let Some(v) = &view
-                && !*readable
-                    .entry(quad[3].0)
-                    .or_insert_with(|| v.readable_id(&snap, quad[3]))
-            {
+        let export = move |mut s: GraphOut<'_, &mut LimitedWriter<stream::SwitchWriter>>,
+                           cursor: Option<sparkles::sparql::GraphCursor>|
+              -> sparkles::Result<()> {
+            if let Some(mut cursor) = cursor {
+                while let Some(batch) = cursor.next_batch()? {
+                    for q in batch.quads() {
+                        if matches!(what, Export::Dataset) {
+                            s.quad(q)?;
+                        } else {
+                            s.triple(q.clone().into())?;
+                        }
+                    }
+                    counted.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                s.finish()?;
                 return Ok(());
             }
-            if let Export::Union = what {
-                let spo = [quad[0].0, quad[1].0, quad[2].0];
-                if quad[3] == Id::DEFAULT_GRAPH || last == Some(spo) {
+            let (perm, prefix) = match what {
+                Export::Graph(g) => (Perm::Gspo, vec![g.0]),
+                Export::Dataset => (Perm::Gspo, Vec::new()),
+                // SPOG order: the copies of a triple in several graphs are adjacent
+                Export::Union => (Perm::Spo, Vec::new()),
+            };
+            let mut n = 0u64;
+            let mut last: Option<[u64; 3]> = None;
+            // the whole dataset through a graph view: the quads of the graphs it reads
+            let mut readable: std::collections::HashMap<u64, bool> = Default::default();
+            let view = view.filter(|v| !v.reads_all());
+            let mut write = |k: &[u64; 4]| -> sparkles::Result<()> {
+                let quad = perm.to_quad(k);
+                if let Some(v) = &view
+                    && !*readable
+                        .entry(quad[3].0)
+                        .or_insert_with(|| v.readable_id(&snap, quad[3]))
+                {
                     return Ok(());
                 }
-                last = Some(spo);
-            }
-            if let Some(q) = snap.quad_to_terms(&quad) {
-                if let Export::Dataset = what {
-                    s.quad(&q)?;
-                } else {
-                    s.triple(q.into())?;
+                if let Export::Union = what {
+                    let spo = [quad[0].0, quad[1].0, quad[2].0];
+                    if quad[3] == Id::DEFAULT_GRAPH || last == Some(spo) {
+                        return Ok(());
+                    }
+                    last = Some(spo);
                 }
-                n += 1;
-            }
+                if let Some(q) = snap.quad_to_terms(&quad) {
+                    if let Export::Dataset = what {
+                        s.quad(&q)?;
+                    } else {
+                        s.triple(q.into())?;
+                    }
+                    n += 1;
+                }
+                Ok(())
+            };
+            // serialize while scanning: nothing but the current block is held
+            snap.scan(perm, &prefix, |c| {
+                match c {
+                    Chunk::Block(b, start, end) => {
+                        for i in start..end {
+                            write(&b.key(i))?;
+                        }
+                    }
+                    Chunk::Row(k) => write(&k)?,
+                }
+                Ok(true)
+            })?;
+            counted.store(n, std::sync::atomic::Ordering::Relaxed);
+            s.finish()?;
             Ok(())
         };
-        // serialize while scanning: nothing but the current block is held
-        snap.scan(perm, &prefix, |c| {
-            match c {
-                Chunk::Block(b, start, end) => {
-                    for i in start..end {
-                        write(&b.key(i))?;
-                    }
-                }
-                Chunk::Row(k) => write(&k)?,
-            }
-            Ok(true)
-        })?;
-        counted.store(n, std::sync::atomic::Ordering::Relaxed);
-        s.finish()?;
-        Ok(())
-    };
-    let limit = st.limits.max_export_bytes;
-    let direct = matches!(fmt, OutFormat::Rdf(RdfFormat::JsonLd { .. }))
-        .then(|| jsonld::Direct::current(None))
-        .flatten();
-    let cancel = cancel_guard.0.clone();
-    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| {
-        let cursor = rdfs.map(|open| open()).transpose()?;
         match direct {
             Some(direct) => {
                 let budget = cursor.as_ref().map(|c| c.output_budget());
