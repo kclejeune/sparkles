@@ -142,6 +142,13 @@ impl Plan {
     fn plain_nquads(&self) -> bool {
         self.syntax == Syntax::Rdf(RdfFormat::NQuads) && self.graphs.is_empty() && !self.merge
     }
+
+    /// Progress and Ctrl-C cancellation control for local dump operations.
+    fn control(&self) -> sparkles::task::Control {
+        let mut ctl = self.bar.control();
+        ctl.cancel = sparkles::task::Cancel::from_flag(self.cancelled.clone());
+        ctl
+    }
 }
 
 pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
@@ -467,8 +474,9 @@ fn write_local(
 ) -> Result<()> {
     // a dump reads every block once: keep the blocks queries use cached
     let snap = snap.without_cache_fill();
+    let ctl = plan.control();
     if plan.plain_nquads() {
-        sparkles::store::dump_snapshot_with(&snap, &mut w, &plan.bar.control())?;
+        sparkles::store::dump_snapshot_with(&snap, &mut w, &ctl)?;
         w.finish()?;
         return Ok(());
     }
@@ -515,7 +523,7 @@ fn write_local(
                     &snap,
                     &mut w,
                     sparkles::dump::DumpOptions::new(dfmt),
-                    &plan.bar.control(),
+                    &ctl,
                 )?;
             } else {
                 let mut gids = Vec::with_capacity(plan.graphs.len());
@@ -533,14 +541,7 @@ fn write_local(
                         }
                     }
                 }
-                sparkles::dump::dump_snapshot_graphs(
-                    &snap,
-                    &gids,
-                    &mut w,
-                    dfmt,
-                    true,
-                    &plan.bar.control(),
-                )?;
+                sparkles::dump::dump_snapshot_graphs(&snap, &gids, &mut w, dfmt, true, &ctl)?;
             }
             w.finish()?;
             return Ok(());

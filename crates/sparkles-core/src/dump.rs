@@ -29,8 +29,11 @@ use crate::vocab::Vocab;
 use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
 use std::io::Write;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// Rows processed per chunk inside a block (coalesces vocab lookups while staying L2-hot).
 const CHUNK_ROWS: usize = 4096;
@@ -43,11 +46,34 @@ const HOT_ARENA_CAP: usize = 1 << 20;
 /// Maximum formatted byte length of a single cached term (longer literals stay chunk-local).
 const HOT_MAX_ENTRY_BYTES: usize = 512;
 
+/// Maximum bytes retained in `chunk_arena` for one 4,096-row slice (4 MiB).
+const CHUNK_ARENA_CAP: usize = 4 << 20;
+/// Maximum single formatted term stored in `chunk_arena` (64 KiB); larger terms stream directly.
+const CHUNK_MAX_ENTRY_BYTES: usize = 64 << 10;
+
+/// Flush threshold for sequential / HTTP streaming exports (256 KiB).
+const SEQ_FLUSH_BYTES: usize = 256 << 10;
+/// Maximum retained buffer capacity after flushing a sequential piece (2 MiB).
+const SEQ_RETAIN_CAP: usize = 2 << 20;
+
+/// Target maximum bytes per parallel worker piece before handing off to the writer (4 MiB).
+const PAR_PIECE_MAX_BYTES: usize = 4 << 20;
+/// Maximum retained buffer capacity when returning a buffer to the parallel pool (6 MiB).
+const PAR_RETAIN_CAP: usize = 6 << 20;
+
+/// Poll interval while waiting on the parallel queue so cancellation/deadlines wake promptly.
+const WAIT_POLL: Duration = Duration::from_millis(25);
+
 /// Quads between progress reports in the single-threaded fallback path.
 const PROGRESS_STRIDE: u64 = 65_536;
 
 /// Maximum worker threads used by the parallel block formatter.
 const MAX_WORKERS: usize = 16;
+
+#[cfg(test)]
+static TEST_WORKER_PANIC_VISIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(test)]
+static TEST_WORKER_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Output syntax supported by the fast snapshot exporter.
 #[derive(Clone, Copy, Debug)]
@@ -1699,18 +1725,30 @@ impl WorkerState {
 
             tmp_term.clear();
             let kind = mode.format_key(key, tmp_term);
-            let off = chunk_arena.len();
-            chunk_arena.extend_from_slice(tmp_term);
-            if let Some(sref) = SliceRef::pack(off, tmp_term.len(), kind) {
-                chunk_map.insert(id, sref);
+            if tmp_term.len() <= CHUNK_MAX_ENTRY_BYTES
+                && chunk_arena.len() + tmp_term.len() <= CHUNK_ARENA_CAP
+            {
+                let off = chunk_arena.len();
+                chunk_arena.extend_from_slice(tmp_term);
+                if let Some(sref) = SliceRef::pack(off, tmp_term.len(), kind) {
+                    chunk_map.insert(id, sref);
+                }
             }
             hot.insert(id, tmp_term, kind);
         });
+        if self.tmp_term.capacity() > (1 << 20) {
+            self.tmp_term = Vec::with_capacity(512);
+        }
+        if self.vocab_scratch.capacity() > (1 << 20) {
+            self.vocab_scratch = Vec::with_capacity(4096);
+        }
     }
 
-    /// Format rows `[start, end)` of `blk` (in `Perm::Gspo` column order) into `out`.
-    /// Returns the number of valid quads emitted.
-    fn format_block_range(
+    /// Format rows `[start, end)` of `blk` (in `Perm::Gspo` column order) into `out`,
+    /// flushing bounded pieces through `sink` and checking cancellation periodically.
+    /// Returns the number of valid quads emitted after the last `sink.flush_piece`.
+    #[allow(clippy::too_many_arguments)]
+    fn format_block_range<S: EmitSink>(
         &mut self,
         snap: &Snapshot,
         mode: &FormatMode,
@@ -1719,9 +1757,10 @@ impl WorkerState {
         start: usize,
         end: usize,
         out: &mut Vec<u8>,
-    ) -> u64 {
+        sink: &mut S,
+    ) -> Result<u64> {
         if start >= end {
-            return 0;
+            return Ok(0);
         }
         let g_col = &blk.cols[0][..];
         let s_col = &blk.cols[1][..];
@@ -1729,9 +1768,9 @@ impl WorkerState {
         let o_col = &blk.cols[3][..];
 
         match mode {
-            FormatMode::NQuads | FormatMode::NTriples => {
-                self.format_line_block(snap, mode, g_col, s_col, p_col, o_col, start, end, out)
-            }
+            FormatMode::NQuads | FormatMode::NTriples => self.format_line_block(
+                snap, mode, g_col, s_col, p_col, o_col, start, end, out, sink,
+            ),
             FormatMode::Turtle(_) | FormatMode::TriG(_) => self.format_terse_block(
                 snap,
                 mode,
@@ -1743,18 +1782,19 @@ impl WorkerState {
                 start,
                 end,
                 out,
+                sink,
             ),
             FormatMode::Thrift { quads } => self.format_thrift_block(
-                snap, mode, *quads, g_col, s_col, p_col, o_col, start, end, out,
+                snap, mode, *quads, g_col, s_col, p_col, o_col, start, end, out, sink,
             ),
             FormatMode::Protobuf { quads } => self.format_protobuf_block(
-                snap, mode, *quads, g_col, s_col, p_col, o_col, start, end, out,
+                snap, mode, *quads, g_col, s_col, p_col, o_col, start, end, out, sink,
             ),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_line_block(
+    fn format_line_block<S: EmitSink>(
         &mut self,
         snap: &Snapshot,
         mode: &FormatMode,
@@ -1765,10 +1805,12 @@ impl WorkerState {
         start: usize,
         end: usize,
         out: &mut Vec<u8>,
-    ) -> u64 {
+        sink: &mut S,
+    ) -> Result<u64> {
         let uses_graph = mode.uses_graph();
         let vocab = &snap.generation.vocab;
-        let mut emitted = 0u64;
+        let flush_at = sink.flush_threshold();
+        let mut piece_emitted = 0u64;
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = false;
@@ -1785,6 +1827,7 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
+            sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
             self.prefetch_slice(
                 vocab, mode, None, g_col, s_col, p_col, o_col, c_start, c_end,
@@ -1857,18 +1900,22 @@ impl WorkerState {
                 out.extend_from_slice(&self.last_sp_bytes);
                 if self.emit_object(snap, mode, Id(o_col[i]), out) {
                     out.extend_from_slice(&self.last_g_bytes);
-                    emitted += 1;
+                    piece_emitted += 1;
+                    if out.len() >= flush_at {
+                        sink.flush_piece(out, piece_emitted)?;
+                        piece_emitted = 0;
+                    }
                 } else {
                     out.truncate(mark);
                 }
             }
             c_start = c_end;
         }
-        emitted
+        Ok(piece_emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_terse_block(
+    fn format_terse_block<S: EmitSink>(
         &mut self,
         snap: &Snapshot,
         mode: &FormatMode,
@@ -1880,10 +1927,12 @@ impl WorkerState {
         start: usize,
         end: usize,
         out: &mut Vec<u8>,
-    ) -> u64 {
+        sink: &mut S,
+    ) -> Result<u64> {
         let uses_graph = mode.uses_graph();
         let vocab = &snap.generation.vocab;
-        let mut emitted = 0u64;
+        let flush_at = sink.flush_threshold();
+        let mut piece_emitted = 0u64;
 
         let mut open_g: Option<Id> = None;
         let mut in_named_graph = false;
@@ -1900,6 +1949,7 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
+            sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
             self.prefetch_slice(
                 vocab,
@@ -2020,7 +2070,22 @@ impl WorkerState {
                 }
 
                 if self.emit_object(snap, mode, Id(o_col[i]), out) {
-                    emitted += 1;
+                    piece_emitted += 1;
+                    if out.len() >= flush_at {
+                        // Close open subject/graph cleanly so every yielded piece is valid Turtle/TriG.
+                        if open_s.is_some() {
+                            out.extend_from_slice(b" .\n");
+                            open_s = None;
+                            open_p = None;
+                        }
+                        if in_named_graph {
+                            out.extend_from_slice(b"}\n");
+                            in_named_graph = false;
+                        }
+                        open_g = None;
+                        sink.flush_piece(out, piece_emitted)?;
+                        piece_emitted = 0;
+                    }
                 } else {
                     out.truncate(mark);
                     open_g = prev_open_g;
@@ -2038,11 +2103,11 @@ impl WorkerState {
         if in_named_graph {
             out.extend_from_slice(b"}\n");
         }
-        emitted
+        Ok(piece_emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_thrift_block(
+    fn format_thrift_block<S: EmitSink>(
         &mut self,
         snap: &Snapshot,
         mode: &FormatMode,
@@ -2054,10 +2119,12 @@ impl WorkerState {
         start: usize,
         end: usize,
         out: &mut Vec<u8>,
-    ) -> u64 {
+        sink: &mut S,
+    ) -> Result<u64> {
         let vocab = &snap.generation.vocab;
         let row_tag: u8 = if quads { 0x3C } else { 0x2C };
-        let mut emitted = 0u64;
+        let flush_at = sink.flush_threshold();
+        let mut piece_emitted = 0u64;
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = !quads;
@@ -2073,6 +2140,7 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
+            sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
             self.prefetch_slice(
                 vocab, mode, None, g_col, s_col, p_col, o_col, c_start, c_end,
@@ -2146,18 +2214,22 @@ impl WorkerState {
                 out.extend_from_slice(&self.last_sp_bytes);
                 if self.emit_object(snap, mode, Id(o_col[i]), out) {
                     out.extend_from_slice(&self.last_g_bytes);
-                    emitted += 1;
+                    piece_emitted += 1;
+                    if out.len() >= flush_at {
+                        sink.flush_piece(out, piece_emitted)?;
+                        piece_emitted = 0;
+                    }
                 } else {
                     out.truncate(mark);
                 }
             }
             c_start = c_end;
         }
-        emitted
+        Ok(piece_emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_protobuf_block(
+    fn format_protobuf_block<S: EmitSink>(
         &mut self,
         snap: &Snapshot,
         mode: &FormatMode,
@@ -2169,10 +2241,12 @@ impl WorkerState {
         start: usize,
         end: usize,
         out: &mut Vec<u8>,
-    ) -> u64 {
+        sink: &mut S,
+    ) -> Result<u64> {
         let vocab = &snap.generation.vocab;
         let row_field: u64 = if quads { 3 } else { 2 };
-        let mut emitted = 0u64;
+        let flush_at = sink.flush_threshold();
+        let mut piece_emitted = 0u64;
 
         let mut last_g = Id::MAX;
         let mut last_g_valid = !quads;
@@ -2187,6 +2261,7 @@ impl WorkerState {
 
         let mut c_start = start;
         while c_start < end {
+            sink.check_cancel()?;
             let c_end = (c_start + CHUNK_ROWS).min(end);
             self.prefetch_slice(
                 vocab, mode, None, g_col, s_col, p_col, o_col, c_start, c_end,
@@ -2263,13 +2338,67 @@ impl WorkerState {
                     out.extend_from_slice(&self.last_sp_bytes);
                     pb_write_bytes(out, 3, &o_buf);
                     out.extend_from_slice(&self.last_g_bytes);
-                    emitted += 1;
+                    piece_emitted += 1;
+                    if o_buf.capacity() > (1 << 20) {
+                        o_buf = Vec::with_capacity(256);
+                    }
+                    self.pb_obj_buf = o_buf;
+                    if out.len() >= flush_at {
+                        sink.flush_piece(out, piece_emitted)?;
+                        piece_emitted = 0;
+                    }
+                } else {
+                    self.pb_obj_buf = o_buf;
                 }
-                self.pb_obj_buf = o_buf;
             }
             c_start = c_end;
         }
-        emitted
+        Ok(piece_emitted)
+    }
+}
+
+/// Sink receiving bounded formatted byte pieces during block formatting.
+trait EmitSink {
+    fn flush_threshold(&self) -> usize;
+    fn flush_piece(&mut self, buf: &mut Vec<u8>, emitted: u64) -> Result<()>;
+    fn check_cancel(&self) -> Result<()>;
+}
+
+struct SeqSink<'a, W: Write + ?Sized, F: Fn(u64)> {
+    w: &'a mut W,
+    ctl: &'a Control,
+    report: &'a F,
+    total_emitted: u64,
+    next_report: u64,
+}
+
+impl<W: Write + ?Sized, F: Fn(u64)> EmitSink for SeqSink<'_, W, F> {
+    #[inline]
+    fn flush_threshold(&self) -> usize {
+        SEQ_FLUSH_BYTES
+    }
+
+    fn flush_piece(&mut self, buf: &mut Vec<u8>, emitted: u64) -> Result<()> {
+        self.ctl.check()?;
+        if !buf.is_empty() {
+            self.w.write_all(buf)?;
+            if buf.capacity() > SEQ_RETAIN_CAP {
+                *buf = Vec::with_capacity(SEQ_FLUSH_BYTES);
+            } else {
+                buf.clear();
+            }
+        }
+        self.total_emitted += emitted;
+        if self.total_emitted >= self.next_report {
+            (self.report)(self.total_emitted);
+            self.next_report = self.total_emitted + PROGRESS_STRIDE;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_cancel(&self) -> Result<()> {
+        self.ctl.check()
     }
 }
 
@@ -2451,11 +2580,11 @@ pub fn dump_snapshot_format(
     }
 
     let (lo, hi) = range_bounds(opts.graph);
-    if opts.parallel
+    let n = if opts.parallel
         && let Some(visits) = plan_visits(snap, &lo, &hi)
         && visits.len() >= 2
     {
-        let n = dump_parallel(
+        dump_parallel(
             snap,
             &mode,
             rdf_type_id,
@@ -2465,13 +2594,12 @@ pub fn dump_snapshot_format(
             &mut w,
             ctl,
             &report,
-        )?;
-        w.flush()?;
-        return Ok(n);
-    }
-
-    let n = dump_sequential(snap, &mode, rdf_type_id, opts.graph, &mut w, ctl, &report)?;
+        )?
+    } else {
+        dump_sequential(snap, &mode, rdf_type_id, opts.graph, &mut w, ctl, &report)?
+    };
     w.flush()?;
+    ctl.check()?;
     Ok(n)
 }
 
@@ -2516,6 +2644,7 @@ pub fn dump_snapshot_graphs(
 
     let mut total_written = 0u64;
     for &g in graphs {
+        ctl.check()?;
         let base_written = total_written;
         let sub_report = |seen: u64| report(base_written + seen);
         let (lo, hi) = range_bounds(Some(g));
@@ -2540,15 +2669,19 @@ pub fn dump_snapshot_graphs(
         total_written += wrote;
     }
     w.flush()?;
+    ctl.check()?;
     Ok(total_written)
 }
 
-/// Bounded-memory, deadlock-free parallel block formatter overlapped with sequential writing.
+/// Bounded-memory, panic-safe, deadlock-free parallel block formatter overlapped with
+/// sequential writing.
 ///
 /// Each worker thread retains its own warm [`WorkerState`] (`HotTermCache` + scratch)
-/// across all blocks it formats. Output buffers are strictly bounded (`workers + 4`) and
-/// recycled back from the writer thread, eliminating 4 MiB page-fault churn while
-/// guaranteeing deterministic `GSPO` block order.
+/// across all blocks it formats. Output buffers are strictly bounded (`workers + 4`
+/// buffers, each handed off once it reaches [`PAR_PIECE_MAX_BYTES`]) and recycled back
+/// from the writer thread, guaranteeing bounded peak memory and deterministic `GSPO`
+/// order. RAII drop guards on both the coordinator and every worker close the queue on
+/// unwind or error so neither side can ever hang waiting on a dead peer.
 #[allow(clippy::too_many_arguments)]
 fn dump_parallel(
     snap: &Snapshot,
@@ -2567,31 +2700,180 @@ fn dump_parallel(
         .min(visits.len());
     if workers <= 1 {
         let mut state = WorkerState::new();
-        let mut buf = Vec::with_capacity(2 << 20);
-        let mut total_emitted = 0u64;
+        let mut buf = Vec::with_capacity(SEQ_FLUSH_BYTES);
+        let mut sink = SeqSink {
+            w,
+            ctl,
+            report,
+            total_emitted: 0,
+            next_report: PROGRESS_STRIDE,
+        };
         for visit in visits {
             ctl.check()?;
             let (blk, s, e) = load_merged_block(snap, visit, lo, hi)?;
-            buf.clear();
-            let emitted = state.format_block_range(snap, mode, rdf_type_id, &blk, s, e, &mut buf);
-            if !buf.is_empty() {
-                w.write_all(&buf)?;
-            }
-            total_emitted += emitted;
-            report(total_emitted);
+            let tail = state.format_block_range(
+                snap,
+                mode,
+                rdf_type_id,
+                &blk,
+                s,
+                e,
+                &mut buf,
+                &mut sink,
+            )?;
+            sink.flush_piece(&mut buf, tail)?;
         }
-        return Ok(total_emitted);
+        ctl.check()?;
+        return Ok(sink.total_emitted);
+    }
+
+    struct Piece {
+        buf: Vec<u8>,
+        emitted: u64,
+        is_last: bool,
+    }
+
+    struct SharedQueue {
+        ready: std::collections::BTreeMap<(usize, usize), Result<Piece>>,
+        free_bufs: Vec<Vec<u8>>,
+        expect_visit: usize,
+        closed: bool,
+        worker_panicked: bool,
+        active_workers: usize,
+    }
+
+    struct CoordinatorGuard<'a> {
+        queue: &'a (Mutex<SharedQueue>, Condvar),
+        abort: &'a AtomicBool,
+    }
+
+    impl Drop for CoordinatorGuard<'_> {
+        fn drop(&mut self) {
+            self.abort.store(true, Ordering::Release);
+            let (lock, cv) = self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            cv.notify_all();
+        }
+    }
+
+    struct WorkerGuard<'a> {
+        queue: &'a (Mutex<SharedQueue>, Condvar),
+        abort: &'a AtomicBool,
+        panicking: bool,
+    }
+
+    impl Drop for WorkerGuard<'_> {
+        fn drop(&mut self) {
+            let (lock, cv) = self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.active_workers = q.active_workers.saturating_sub(1);
+            if self.panicking {
+                self.abort.store(true, Ordering::Release);
+                q.closed = true;
+                q.worker_panicked = true;
+            }
+            cv.notify_all();
+        }
+    }
+
+    fn wait_duration(ctl: &Control) -> Duration {
+        match ctl.deadline {
+            Some(d) => d
+                .saturating_duration_since(std::time::Instant::now())
+                .min(WAIT_POLL),
+            None => WAIT_POLL,
+        }
+    }
+
+    /// Acquire a recycled buffer from `queue`.
+    ///
+    /// To prevent multi-piece deadlocks, 1 buffer is reserved exclusively for the visit
+    /// currently awaited by the coordinator (`visit_idx == Some(q.expect_visit)`). Any
+    /// other worker requires `free_bufs.len() > 1`.
+    fn acquire_buf(
+        queue: &(Mutex<SharedQueue>, Condvar),
+        abort: &AtomicBool,
+        ctl: &Control,
+        visit_idx: Option<usize>,
+    ) -> Result<Option<Vec<u8>>> {
+        let (lock, cv) = queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if q.closed || abort.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            ctl.check()?;
+            let is_expected = visit_idx.is_some_and(|v| v == q.expect_visit);
+            let min_free = if is_expected { 1 } else { 2 };
+            if q.free_bufs.len() >= min_free {
+                return Ok(q.free_bufs.pop());
+            }
+            let (guard, _) = cv
+                .wait_timeout(q, wait_duration(ctl))
+                .unwrap_or_else(|e| e.into_inner());
+            q = guard;
+        }
+    }
+
+    struct ParPieceSink<'a> {
+        visit_idx: usize,
+        piece_idx: usize,
+        queue: &'a (Mutex<SharedQueue>, Condvar),
+        abort: &'a AtomicBool,
+        ctl: &'a Control,
+    }
+
+    impl EmitSink for ParPieceSink<'_> {
+        #[inline]
+        fn flush_threshold(&self) -> usize {
+            PAR_PIECE_MAX_BYTES
+        }
+
+        fn flush_piece(&mut self, buf: &mut Vec<u8>, emitted: u64) -> Result<()> {
+            self.check_cancel()?;
+            let finished = std::mem::take(buf);
+            let key = (self.visit_idx, self.piece_idx);
+            self.piece_idx += 1;
+            {
+                let (lock, cv) = self.queue;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if q.closed || self.abort.load(Ordering::Acquire) {
+                    return Err(crate::Error::Cancelled);
+                }
+                q.ready.insert(
+                    key,
+                    Ok(Piece {
+                        buf: finished,
+                        emitted,
+                        is_last: false,
+                    }),
+                );
+                cv.notify_all();
+            }
+            // Acquire the next recycled buffer for subsequent pieces of this visit.
+            match acquire_buf(self.queue, self.abort, self.ctl, Some(self.visit_idx))? {
+                Some(mut next) => {
+                    next.clear();
+                    *buf = next;
+                    Ok(())
+                }
+                None => Err(crate::Error::Cancelled),
+            }
+        }
+
+        #[inline]
+        fn check_cancel(&self) -> Result<()> {
+            if self.abort.load(Ordering::Relaxed) {
+                return Err(crate::Error::Cancelled);
+            }
+            self.ctl.check()
+        }
     }
 
     let policy = tier::Policy::capture();
     let total_visits = visits.len();
     let max_inflight = workers + 4;
-
-    struct SharedQueue {
-        ready: std::collections::BTreeMap<usize, Result<(Vec<u8>, u64)>>,
-        free_bufs: Vec<Vec<u8>>,
-        closed: bool,
-    }
 
     let mut initial_bufs = Vec::with_capacity(max_inflight);
     for _ in 0..max_inflight {
@@ -2604,7 +2886,10 @@ fn dump_parallel(
         Mutex::new(SharedQueue {
             ready: std::collections::BTreeMap::new(),
             free_bufs: initial_bufs,
+            expect_visit: 0,
             closed: false,
+            worker_panicked: false,
+            active_workers: 0,
         }),
         Condvar::new(),
     );
@@ -2612,128 +2897,196 @@ fn dump_parallel(
     let mut write_result: Result<u64> = Ok(0);
 
     std::thread::scope(|scope| {
+        // Dropped BEFORE `std::thread::scope` joins worker threads on any early exit or
+        // panic (including `scope.spawn`, `w.write_all`, or `report`), waking all workers.
+        let _coord_guard = CoordinatorGuard {
+            queue: &queue,
+            abort: &abort,
+        };
+
         for _ in 0..workers {
+            {
+                let (lock, _) = &queue;
+                lock.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_workers += 1;
+            }
             let policy = &policy;
             let next_visit = &next_visit;
             let abort = &abort;
             let queue = &queue;
             scope.spawn(move || {
+                let mut guard = WorkerGuard {
+                    queue,
+                    abort,
+                    panicking: true,
+                };
                 let _policy = policy.enter();
                 let mut state = WorkerState::new();
                 loop {
-                    if abort.load(Ordering::Relaxed) {
-                        return;
+                    if abort.load(Ordering::Acquire) {
+                        break;
                     }
-                    // Acquire a recycled output buffer BEFORE claiming a visit index.
-                    // Because `max_inflight > workers`, the worker that claims
-                    // `next_to_write` always already holds its buffer -> deadlock-free.
-                    let mut buf = {
-                        let (lock, cv) = queue;
-                        let mut q = lock.lock().unwrap();
-                        loop {
-                            if q.closed || abort.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if let Some(b) = q.free_bufs.pop() {
-                                break b;
-                            }
-                            q = cv.wait(q).unwrap();
+                    let mut buf = match acquire_buf(queue, abort, ctl, None) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => break,
+                        Err(_) => {
+                            abort.store(true, Ordering::Release);
+                            let (lock, cv) = queue;
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            q.closed = true;
+                            cv.notify_all();
+                            break;
                         }
                     };
 
                     let idx = next_visit.fetch_add(1, Ordering::Relaxed);
                     if idx >= total_visits {
                         let (lock, cv) = queue;
-                        let mut q = lock.lock().unwrap();
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         q.free_bufs.push(buf);
                         cv.notify_all();
-                        return;
+                        break;
+                    }
+
+                    #[cfg(test)]
+                    {
+                        if TEST_WORKER_PANIC_VISIT.load(Ordering::Relaxed) == idx {
+                            panic!("injected worker panic on visit {idx}");
+                        }
+                        let delay_ms = TEST_WORKER_DELAY_MS.load(Ordering::Relaxed);
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
                     }
 
                     buf.clear();
-                    let res = load_merged_block(snap, &visits[idx], lo, hi).map(|(blk, s, e)| {
-                        let emitted =
-                            state.format_block_range(snap, mode, rdf_type_id, &blk, s, e, &mut buf);
-                        (buf, emitted)
+                    let mut sink = ParPieceSink {
+                        visit_idx: idx,
+                        piece_idx: 0,
+                        queue,
+                        abort,
+                        ctl,
+                    };
+                    let res = ctl.check().and_then(|()| {
+                        let (blk, s, e) = load_merged_block(snap, &visits[idx], lo, hi)?;
+                        let tail_emitted = state.format_block_range(
+                            snap,
+                            mode,
+                            rdf_type_id,
+                            &blk,
+                            s,
+                            e,
+                            &mut buf,
+                            &mut sink,
+                        )?;
+                        Ok(Piece {
+                            buf,
+                            emitted: tail_emitted,
+                            is_last: true,
+                        })
                     });
 
+                    let final_key = (idx, sink.piece_idx);
                     let (lock, cv) = queue;
-                    let mut q = lock.lock().unwrap();
-                    q.ready.insert(idx, res);
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    q.ready.insert(final_key, res);
                     cv.notify_all();
                 }
+                guard.panicking = false;
             });
         }
 
-        // Main thread: write formatted blocks in strict ascending visit order and recycle buffers.
+        // Main thread: write formatted pieces in strict ascending `(visit, piece)` order.
         let mut total_emitted = 0u64;
-        for expect in 0..total_visits {
-            if let Err(e) = ctl.check() {
-                abort.store(true, Ordering::Relaxed);
-                let (lock, cv) = &queue;
-                let mut q = lock.lock().unwrap();
-                q.closed = true;
-                cv.notify_all();
-                write_result = Err(e);
-                return;
-            }
-            let item = {
-                let (lock, cv) = &queue;
-                let mut q = lock.lock().unwrap();
-                loop {
-                    if let Some(res) = q.ready.remove(&expect) {
-                        break res;
-                    }
-                    q = cv.wait(q).unwrap();
-                }
-            };
-            match item {
-                Ok((mut buf, emitted)) => {
-                    if !buf.is_empty()
-                        && let Err(e) = w.write_all(&buf)
-                    {
-                        abort.store(true, Ordering::Relaxed);
-                        let (lock, cv) = &queue;
-                        let mut q = lock.lock().unwrap();
-                        q.closed = true;
-                        cv.notify_all();
-                        write_result = Err(e.into());
-                        return;
-                    }
-                    total_emitted += emitted;
-                    report(total_emitted);
-
-                    // Cap recycled buffer capacity to avoid pinning an outlier huge block.
-                    if buf.capacity() > (16 << 20) {
-                        buf = Vec::with_capacity(1 << 20);
-                    } else {
-                        buf.clear();
-                    }
-                    let (lock, cv) = &queue;
-                    let mut q = lock.lock().unwrap();
-                    q.free_bufs.push(buf);
-                    cv.notify_all();
-                }
-                Err(e) => {
-                    abort.store(true, Ordering::Relaxed);
-                    let (lock, cv) = &queue;
-                    let mut q = lock.lock().unwrap();
-                    q.closed = true;
-                    cv.notify_all();
+        for expect_visit in 0..total_visits {
+            let mut expect_piece = 0usize;
+            loop {
+                if let Err(e) = ctl.check() {
                     write_result = Err(e);
                     return;
                 }
+                let item = {
+                    let (lock, cv) = &queue;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if q.worker_panicked {
+                            // Let `_coord_guard` close the queue and `scope` re-raise the
+                            // worker's exact panic payload.
+                            return;
+                        }
+                        if let Some(res) = q.ready.remove(&(expect_visit, expect_piece)) {
+                            break res;
+                        }
+                        if let Err(e) = ctl.check() {
+                            write_result = Err(e);
+                            return;
+                        }
+                        if q.closed || q.active_workers == 0 {
+                            write_result =
+                                Err(ctl.check().err().unwrap_or(crate::Error::Cancelled));
+                            return;
+                        }
+                        let (guard, _) = cv
+                            .wait_timeout(q, wait_duration(ctl))
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = guard;
+                    }
+                };
+                if let Err(e) = ctl.check() {
+                    write_result = Err(e);
+                    return;
+                }
+                match item {
+                    Ok(Piece {
+                        mut buf,
+                        emitted,
+                        is_last,
+                    }) => {
+                        if !buf.is_empty()
+                            && let Err(e) = w.write_all(&buf)
+                        {
+                            write_result = Err(e.into());
+                            return;
+                        }
+                        total_emitted += emitted;
+                        report(total_emitted);
+
+                        if buf.capacity() > PAR_RETAIN_CAP {
+                            buf = Vec::with_capacity(1 << 20);
+                        } else {
+                            buf.clear();
+                        }
+                        let (lock, cv) = &queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if is_last {
+                            q.expect_visit = expect_visit + 1;
+                        }
+                        q.free_bufs.push(buf);
+                        cv.notify_all();
+
+                        if is_last {
+                            break;
+                        }
+                        expect_piece += 1;
+                    }
+                    Err(e) => {
+                        write_result = Err(e);
+                        return;
+                    }
+                }
             }
         }
-        write_result = Ok(total_emitted);
+        write_result = ctl.check().map(|()| total_emitted);
     });
 
     write_result
 }
 
-/// Fast single-threaded streaming path (used for small datasets, derived layers, or
-/// huge uncommitted deltas). Still uses zero-alloc formatting, SWAR escaping, `HotTermCache`,
-/// and batch-sorted `Vocab::get_sorted_in`.
+/// Fast single-threaded streaming path (used for small datasets, derived layers, HTTP
+/// streaming exports, or huge uncommitted deltas). Flushes bounded [`SEQ_FLUSH_BYTES`]
+/// pieces directly into `w` and checks cancellation via `scan_checked` and per-chunk
+/// control checks.
 #[allow(clippy::too_many_arguments)]
 fn dump_sequential(
     snap: &Snapshot,
@@ -2745,20 +3098,23 @@ fn dump_sequential(
     report: &impl Fn(u64),
 ) -> Result<u64> {
     let mut state = WorkerState::new();
-    let mut out = Vec::with_capacity(256 << 10);
-    let mut total_emitted = 0u64;
-    let mut seen = 0u64;
-    let mut next_report = PROGRESS_STRIDE;
+    let mut out = Vec::with_capacity(SEQ_FLUSH_BYTES);
+    let mut sink = SeqSink {
+        w,
+        ctl,
+        report,
+        total_emitted: 0,
+        next_report: PROGRESS_STRIDE,
+    };
 
-    // Buffer standalone `Chunk::Row` items from delta/derived merges into small columnar batches
-    // so they share the exact same block formatter.
+    // Buffer standalone `Chunk::Row` items from delta/derived merges into small columnar
+    // batches so they share the exact same block formatter.
     let mut row_cols: [Vec<u64>; 4] = std::array::from_fn(|_| Vec::new());
 
     let flush_rows = |state: &mut WorkerState,
                       row_cols: &mut [Vec<u64>; 4],
                       out: &mut Vec<u8>,
-                      w: &mut dyn Write,
-                      total_emitted: &mut u64|
+                      sink: &mut SeqSink<'_, _, _>|
      -> Result<()> {
         if row_cols[0].is_empty() {
             return Ok(());
@@ -2766,12 +3122,8 @@ fn dump_sequential(
         let rows = row_cols[0].len();
         let taken: [Vec<u64>; 4] = std::array::from_fn(|c| std::mem::take(&mut row_cols[c]));
         let blk = Block::from_cols(taken, rows);
-        out.clear();
-        *total_emitted += state.format_block_range(snap, mode, rdf_type_id, &blk, 0, rows, out);
-        if !out.is_empty() {
-            w.write_all(out)?;
-        }
-        Ok(())
+        let tail = state.format_block_range(snap, mode, rdf_type_id, &blk, 0, rows, out, sink)?;
+        sink.flush_piece(out, tail)
     };
 
     let prefix_buf: [u64; 1];
@@ -2783,56 +3135,44 @@ fn dump_sequential(
         None => &[],
     };
 
-    snap.scan(Perm::Gspo, prefix, |chunk| {
-        match chunk {
-            Chunk::Block(blk, s, e) => {
-                flush_rows(&mut state, &mut row_cols, &mut out, w, &mut total_emitted)?;
-                let mut pos = s;
-                while pos < e {
-                    ctl.check()?;
-                    let chunk_end = (pos + CHUNK_ROWS).min(e);
-                    out.clear();
-                    total_emitted += state.format_block_range(
+    snap.scan_checked(
+        Perm::Gspo,
+        prefix,
+        || ctl.check(),
+        |chunk| {
+            match chunk {
+                Chunk::Block(blk, s, e) => {
+                    flush_rows(&mut state, &mut row_cols, &mut out, &mut sink)?;
+                    let tail = state.format_block_range(
                         snap,
                         mode,
                         rdf_type_id,
                         blk,
-                        pos,
-                        chunk_end,
+                        s,
+                        e,
                         &mut out,
-                    );
-                    if !out.is_empty() {
-                        w.write_all(&out)?;
-                    }
-                    seen += (chunk_end - pos) as u64;
-                    if seen >= next_report {
-                        report(seen);
-                        next_report = seen + PROGRESS_STRIDE;
-                    }
-                    pos = chunk_end;
+                        &mut sink,
+                    )?;
+                    sink.flush_piece(&mut out, tail)?;
                 }
-            }
-            Chunk::Row(k) => {
-                for c in 0..4 {
-                    row_cols[c].push(k[c]);
-                }
-                seen += 1;
-                if row_cols[0].len() >= CHUNK_ROWS {
-                    ctl.check()?;
-                    flush_rows(&mut state, &mut row_cols, &mut out, w, &mut total_emitted)?;
-                    if seen >= next_report {
-                        report(seen);
-                        next_report = seen + PROGRESS_STRIDE;
+                Chunk::Row(k) => {
+                    for c in 0..4 {
+                        row_cols[c].push(k[c]);
+                    }
+                    if row_cols[0].len() >= CHUNK_ROWS {
+                        ctl.check()?;
+                        flush_rows(&mut state, &mut row_cols, &mut out, &mut sink)?;
                     }
                 }
             }
-        }
-        Ok(true)
-    })?;
+            Ok(true)
+        },
+    )?;
 
     ctl.check()?;
-    flush_rows(&mut state, &mut row_cols, &mut out, w, &mut total_emitted)?;
-    Ok(total_emitted)
+    flush_rows(&mut state, &mut row_cols, &mut out, &mut sink)?;
+    ctl.check()?;
+    Ok(sink.total_emitted)
 }
 
 #[cfg(test)]
@@ -3171,5 +3511,318 @@ mod tests {
             assert!(text.contains("ex:s1 "));
             assert!(text.contains("a ex:Person"));
         }
+    }
+
+    static TEST_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Build a multi-block store (> 2 Format 6 blocks = > 65,536 quads) so `dump_parallel`
+    /// exercises multiple worker threads.
+    fn multi_block_store(n_quads: u32) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut nt = String::with_capacity(n_quads as usize * 56);
+        for i in 0..n_quads {
+            let _ = writeln!(nt, "<http://e/s{i:06}> <http://e/p> \"v{i}\" .");
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn parallel_panicking_writer_and_progress_never_deadlock() {
+        let _lock = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, store) = multi_block_store(100_000);
+
+        // 1. Panicking writer must wake workers and propagate panic promptly.
+        struct PanicWriter;
+        impl Write for PanicWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("injected writer panic");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let snap = store.snapshot();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dump_snapshot_format(
+                    &snap,
+                    PanicWriter,
+                    DumpOptions::new(DumpFormat::NQuads),
+                    &Control::none(),
+                );
+            }));
+            let _ = tx.send(res.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("parallel dump deadlocked on panicking writer");
+        handle.join().unwrap();
+        assert!(panicked, "writer panic must propagate");
+
+        // 2. Panicking progress callback must wake workers and propagate panic promptly.
+        let snap = store.snapshot();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let calls = AtomicUsize::new(0);
+            let ctl = Control {
+                progress: crate::task::Progress::new(move |_, _| {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                        panic!("injected progress panic");
+                    }
+                }),
+                ..Control::none()
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dump_snapshot_format(
+                    &snap,
+                    std::io::sink(),
+                    DumpOptions::new(DumpFormat::NQuads),
+                    &ctl,
+                );
+            }));
+            let _ = tx.send(res.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("parallel dump deadlocked on panicking progress callback");
+        handle.join().unwrap();
+        assert!(panicked, "progress panic must propagate");
+    }
+
+    #[test]
+    fn parallel_panicking_worker_never_deadlocks() {
+        let _lock = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, store) = multi_block_store(100_000);
+        let snap = store.snapshot();
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                TEST_WORKER_PANIC_VISIT.store(usize::MAX, Ordering::Relaxed);
+            }
+        }
+        let _reset = ResetHook;
+        TEST_WORKER_PANIC_VISIT.store(1, Ordering::Relaxed);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dump_snapshot_format(
+                    &snap,
+                    std::io::sink(),
+                    DumpOptions::new(DumpFormat::NQuads),
+                    &Control::none(),
+                );
+            }));
+            let _ = tx.send(res.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("parallel dump deadlocked on panicking worker");
+        handle.join().unwrap();
+        assert!(panicked, "worker panic must propagate cleanly");
+    }
+
+    #[test]
+    fn repeated_64k_literals_bound_inflight_bytes_and_honor_limited_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 300 distinct subjects all sharing one 64 KiB literal -> ~19.5 MiB expanded.
+        let big_lit = "a".repeat(64 << 10);
+        let mut nt = String::with_capacity(300 * (64 << 10) + 32_768);
+        for i in 0..300u32 {
+            let _ = writeln!(nt, "<http://e/s{i:05}> <http://e/big> \"{big_lit}\" .");
+        }
+        // Add enough tiny rows to span 2 Format 6 blocks so parallel mode also runs.
+        for i in 0..40_000u32 {
+            let _ = writeln!(nt, "<http://e/t{i:06}> <http://e/p> \"{i}\" .");
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+
+        struct MaxWriteObserver {
+            max_write: usize,
+            total: usize,
+        }
+        impl Write for MaxWriteObserver {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.max_write = self.max_write.max(buf.len());
+                self.total += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Sequential mode: every write stays bounded near SEQ_FLUSH_BYTES + 1 statement.
+        let mut obs = MaxWriteObserver {
+            max_write: 0,
+            total: 0,
+        };
+        dump_snapshot_format(
+            &snap,
+            &mut obs,
+            DumpOptions {
+                format: DumpFormat::NQuads,
+                graph: None,
+                parallel: false,
+            },
+            &Control::none(),
+        )
+        .unwrap();
+        assert!(obs.total > (18 << 20));
+        assert!(
+            obs.max_write <= SEQ_FLUSH_BYTES + (80 << 10),
+            "sequential write chunk exceeded bound: {} bytes",
+            obs.max_write
+        );
+
+        // 2. Parallel mode: every piece stays bounded near PAR_PIECE_MAX_BYTES + 1 statement.
+        let mut obs_par = MaxWriteObserver {
+            max_write: 0,
+            total: 0,
+        };
+        dump_snapshot_format(
+            &snap,
+            &mut obs_par,
+            DumpOptions {
+                format: DumpFormat::NQuads,
+                graph: None,
+                parallel: true,
+            },
+            &Control::none(),
+        )
+        .unwrap();
+        assert_eq!(obs_par.total, obs.total);
+        assert!(
+            obs_par.max_write <= PAR_PIECE_MAX_BYTES + (80 << 10),
+            "parallel piece exceeded bound: {} bytes",
+            obs_par.max_write
+        );
+
+        // 3. LimitedWriter with a 1 MiB cap stops sequential export early with BudgetExceeded.
+        let mut limited =
+            crate::sparql::results::LimitedWriter::new(std::io::sink(), Some(1 << 20), None);
+        let err = dump_snapshot_format(
+            &snap,
+            &mut limited,
+            DumpOptions {
+                format: DumpFormat::NQuads,
+                graph: None,
+                parallel: false,
+            },
+            &Control::none(),
+        )
+        .unwrap_err();
+        let err = limited.classify(err);
+        assert!(
+            matches!(err, crate::Error::BudgetExceeded(_)),
+            "expected BudgetExceeded from LimitedWriter, got {err:?}"
+        );
+        assert!(limited.written() <= (1 << 20));
+    }
+
+    #[test]
+    fn cancellation_and_post_wait_deadline_abort_promptly() {
+        let _lock = TEST_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, store) = multi_block_store(100_000);
+        let snap = store.snapshot();
+
+        // 1. Mid-format cancellation via Cancel flag (sequential and parallel).
+        for parallel in [false, true] {
+            let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let ctl = Control::with_cancel(cancel_flag.clone());
+            struct CancelOnFirstWrite(std::sync::Arc<AtomicBool>);
+            impl Write for CancelOnFirstWrite {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.store(true, Ordering::Relaxed);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let err = dump_snapshot_format(
+                &snap,
+                CancelOnFirstWrite(cancel_flag),
+                DumpOptions {
+                    format: DumpFormat::NQuads,
+                    graph: None,
+                    parallel,
+                },
+                &ctl,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Cancelled),
+                "parallel={parallel}: expected Cancelled, got {err:?}"
+            );
+        }
+
+        // 2. Post-wait deadline expiration while coordinator waits on slow workers.
+        struct ResetDelay;
+        impl Drop for ResetDelay {
+            fn drop(&mut self) {
+                TEST_WORKER_DELAY_MS.store(0, Ordering::Relaxed);
+            }
+        }
+        let _reset = ResetDelay;
+        TEST_WORKER_DELAY_MS.store(200, Ordering::Relaxed);
+
+        let ctl = Control {
+            deadline: Some(std::time::Instant::now() + Duration::from_millis(50)),
+            ..Control::none()
+        };
+        let t0 = std::time::Instant::now();
+        let err = dump_snapshot_format(
+            &snap,
+            std::io::sink(),
+            DumpOptions {
+                format: DumpFormat::NQuads,
+                graph: None,
+                parallel: true,
+            },
+            &ctl,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Timeout),
+            "expected Timeout on expired deadline, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "deadline abort took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

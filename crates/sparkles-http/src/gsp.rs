@@ -219,6 +219,22 @@ async fn graph_body(
                     Export::Graph(g) => Some(g),
                     Export::Dataset | Export::Union => None,
                 };
+                let mut cancel = opts
+                    .cancel
+                    .as_ref()
+                    .map(|f| sparkles::task::Cancel::from_flag(f.clone()))
+                    .unwrap_or_default();
+                if let Some(sources) = &opts.cancellation {
+                    cancel = cancel.with_sources(sources.clone());
+                }
+                let deadline = opts
+                    .deadline
+                    .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t));
+                let ctl = sparkles::task::Control {
+                    cancel,
+                    deadline,
+                    ..sparkles::task::Control::none()
+                };
                 let n = sparkles::dump::dump_snapshot_format(
                     &snap,
                     w,
@@ -229,7 +245,7 @@ async fn graph_body(
                         // honors SwitchWriter backpressure, deadlines, and byte budgets.
                         parallel: false,
                     },
-                    &sparkles::task::Control::none(),
+                    &ctl,
                 )?;
                 counted.store(n, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
