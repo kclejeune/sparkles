@@ -22,6 +22,8 @@ const NOTES_EX = 'http://example.org/';
 const APPLY = 'application/vnd.sparkles.update-apply+json';
 
 const hex = (seed: string) => seed.repeat(64).slice(0, 64);
+const FIXED_NOW = '2026-12-27T18:00:00Z';
+const ORG_MODIFIED = '2026-12-27T17:45:00Z';
 const byAna = { at: '2026-12-20T14:30:00Z', by: 'user:ana' };
 const byCi = { at: '2026-12-26T08:15:00Z', by: 'service:catalog-bot' };
 
@@ -530,7 +532,9 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
         };
         return route.fulfill({
           json: {
-            datasets: data.datasets.map((d) => (d.name === 'org' ? { ...d, head: 7 } : d)),
+            datasets: data.datasets.map((d) =>
+              d.name === 'org' ? { ...d, head: 7, modified: ORG_MODIFIED } : d,
+            ),
           },
         });
       }
@@ -728,10 +732,10 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
             committed: false,
             outcome: 'commit',
             wouldCommit: true,
-            commit: { seq: 8, parent: 7, inserted: 0, deleted: 1 },
+            commit: { seq: 8, parent: 7, inserted: 0, deleted: 2 },
             changes: {
               limit: 200,
-              total: 1,
+              total: 2,
               truncated: false,
               quads: [
                 {
@@ -739,6 +743,13 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
                   subject: '<http://purl.obolibrary.org/obo/GO_0008150>',
                   predicate: '<http://www.w3.org/2000/01/rdf-schema#label>',
                   object: '"biological_process"',
+                  graph: `<${GO_GRAPH}>`,
+                },
+                {
+                  op: '-',
+                  subject: '<http://purl.obolibrary.org/obo/GO_0005575>',
+                  predicate: '<http://www.w3.org/2000/01/rdf-schema#subClassOf>',
+                  object: '<http://purl.obolibrary.org/obo/BFO_0000040>',
                   graph: `<${GO_GRAPH}>`,
                 },
               ],
@@ -770,6 +781,7 @@ let showTasks = true;
 
 test.beforeEach(async ({ page, colorScheme }) => {
   showTasks = true;
+  await page.clock.setFixedTime(new Date(FIXED_NOW));
   const theme: ShotTheme = colorScheme === 'light' ? 'light' : 'dark';
   await page.addInitScript((t) => {
     localStorage.setItem('sparkles.theme', t);
