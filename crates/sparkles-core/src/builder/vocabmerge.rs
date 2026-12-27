@@ -472,16 +472,14 @@ fn range_files(
         Err(e) if descriptor_limit(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if inputs > MAX_INPUTS {
-        // Probe for simultaneous range spills, their reader and vocabulary
-        // partition output. Drop the probes before starting the workers.
-        let mut spare = Vec::with_capacity(workers + 8);
-        for _ in 0..workers + 8 {
-            match output.try_clone() {
-                Ok(file) => spare.push(file),
-                Err(e) if descriptor_limit(&e) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
+    // Even a single batch can spill. Probe for simultaneous range spills,
+    // their reader and vocabulary output before starting the workers.
+    let mut spare = Vec::with_capacity(workers + 8);
+    for _ in 0..workers + 8 {
+        match output.try_clone() {
+            Ok(file) => spare.push(file),
+            Err(e) if descriptor_limit(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(Some((files, output)))
@@ -1537,7 +1535,14 @@ mod tests {
             .collect();
         let plan = BuildPlan::for_bytes(&mut Default::default(), 512 * MIB).unwrap();
         // Exhaust descriptors on the last input, the map, or a spill.
-        for free in [INPUTS - 1, INPUTS, INPUTS + 1] {
+        // At the sequential fan-in limit only the map and sparse index
+        // fit alongside the inputs. A range spill would need another file.
+        for (inputs, free) in [
+            (INPUTS, INPUTS - 1),
+            (INPUTS, INPUTS),
+            (INPUTS, INPUTS + 1),
+            (MAX_INPUTS, MAX_INPUTS + 2),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             // Account for precisely the descriptors the writer will hold.
             let writer = VocabWriter::create(dir.path()).unwrap();
@@ -1554,7 +1559,7 @@ mod tests {
             let (terms, maps) = merge(
                 dir.path(),
                 tmp.path(),
-                &parts,
+                &parts[..inputs],
                 2,
                 plan,
                 VocabCodec::Front,
@@ -1568,7 +1573,7 @@ mod tests {
             assert_eq!(terms, 1);
             assert!(matches!(maps.directory, Directory::Linked { .. }));
             assert_eq!(
-                maps.read_with_room(INPUTS - 1, 1, 0, &|| Ok(())).unwrap().0,
+                maps.read_with_room(inputs - 1, 1, 0, &|| Ok(())).unwrap().0,
                 [0]
             );
             maps.remove().unwrap();
