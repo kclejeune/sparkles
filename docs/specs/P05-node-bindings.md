@@ -1692,7 +1692,7 @@ it while its queries run.
   planning and evaluation.
 * **Per-call overhead** (item 33). The published benchmark has `has()` at 1.9 µs against
   N3.js's 1.3 µs ([BENCHMARKS](../BENCHMARKS.md)). On the laptop, in a hot loop, it took
-  0.63 µs against 0.10 µs (Outcome above). The export of 500,000 rows takes 1.44 times
+  0.63 µs against 0.10 µs (Outcome above). The export of 105,300 rows takes 1.44 times
   N3.js with Comunica, because each row's terms cross into JavaScript. Sketch:
   * *Term ids on the JavaScript side.* The term table remembers the engine id of each term
     it has sent, keyed by the snapshot's generation and the delta vocabulary's length, as
