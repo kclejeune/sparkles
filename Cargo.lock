@@ -6225,6 +6225,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "sparesults",
  "spargebra",
  "sparkles-ontology",
  "stacker",
@@ -6514,7 +6515,7 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
- "zstd 0.14.3",
+ "zstd",
 ]
 
 [[package]]

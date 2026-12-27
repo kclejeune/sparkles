@@ -35,6 +35,7 @@ brotli = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+sparesults.workspace = true
 
 [features]
 default = []

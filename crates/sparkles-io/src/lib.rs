@@ -12,6 +12,7 @@ pub mod jsonld;
 #[doc(hidden)]
 pub mod mapping;
 pub mod nesting;
+pub mod sparql_results;
 pub mod syntaxes;
 pub mod trix;
 
