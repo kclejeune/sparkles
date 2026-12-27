@@ -700,6 +700,7 @@ pub fn check_features(what: &str, features: &[String], written_by: Option<&str>)
 
 struct BatchInfo {
     narrow: bool,
+    triple: bool,
     has_vocab_id: bool,
     id: usize,
     /// the place of the batch in the order of `id`, set before the vocabulary merge
@@ -1504,11 +1505,9 @@ impl Builder {
             self.named_graphs.store(true, Ordering::Relaxed);
         }
         // A pre-encoded Slot::Id is already a label, never a rank to shift.
-        let mut has_vocab_id = false;
-        let narrow = quads.wide.iter().copied().all(|id| {
-            has_vocab_id |= Id(id).tag() == Tag::Vocab;
-            sort::fits(id)
-        });
+        let has_vocab_id = quads.wide.iter().any(|&id| Id(id).tag() == Tag::Vocab);
+        let narrow = quads.wide.iter().copied().all(sort::fits);
+        let triple = quads.triple_resources();
         if let Some(start) = start {
             tracing::debug!(target: "sparkles::builder", id, ?file, trigger, rows = quads.len(),
                 keys = key_count, key_bytes = keys.bytes(), wide = quads.wide.len(),
@@ -1516,6 +1515,7 @@ impl Builder {
         }
         self.batches.lock().push(BatchInfo {
             narrow,
+            triple,
             has_vocab_id,
             id,
             pos: 0,
@@ -1709,8 +1709,12 @@ impl Builder {
         let narrow = terms <= 1 << 28
             && batches.iter().all(|b| b.narrow)
             && (self.full.is_none() || (!named && !batches.iter().any(|b| b.has_vocab_id)));
+        let triple = !narrow
+            && !named
+            && terms <= 1 << 31
+            && batches.iter().all(|b| b.triple && !b.has_vocab_id);
         tracing::debug!(target: "sparkles::builder", partitioned = self.full.is_some(),
-            virtual_gspo, named, narrow, "bulk index plan");
+            virtual_gspo, named, narrow, triple, "bulk index plan");
         self.begin(LoadPhase::Sorting);
         let mut resident = None;
         let mut built = if total_in
@@ -1728,6 +1732,15 @@ impl Builder {
                     rdf_type,
                     &mut resident,
                 )?
+            } else if triple {
+                self.build_in_memory::<sort::Triple>(
+                    &batches,
+                    maps,
+                    hot,
+                    &plan,
+                    rdf_type,
+                    &mut resident,
+                )?
             } else {
                 self.build_in_memory::<Key>(&batches, maps, hot, &plan, rdf_type, &mut resident)?
             };
@@ -1737,6 +1750,8 @@ impl Builder {
             let runs = self.workers.get()?.install(|| {
                 if narrow {
                     self.sorted_runs::<sort::Compact>(&batches, maps, &hot, &plan)
+                } else if triple {
+                    self.sorted_runs::<sort::Triple>(&batches, maps, &hot, &plan)
                 } else {
                     self.sorted_runs::<Key>(&batches, maps, &hot, &plan)
                 }
@@ -2068,6 +2083,7 @@ impl Builder {
                     &buf,
                     self.memory.remappers * 2,
                     self.full.as_ref().map(|f| f.shift),
+                    *first,
                 )?;
                 if let Some((start, sorted)) = timing {
                     tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
@@ -2182,7 +2198,7 @@ impl Builder {
             let start = debug_start();
             let built = self.build_perms(*first, derived, rdf_type, |emit| {
                 let shift = self.full.as_ref().map(|f| f.shift);
-                rows.iter().try_for_each(|&k| emit(k.expand(shift)))
+                rows.iter().try_for_each(|&k| emit(k.expand(shift, *first)))
             })?;
             if let (Some(sort_time), Some(start)) = (sort_time, start) {
                 tracing::debug!(target: "sparkles::builder", order = first.name(), rows = rows.len(),
@@ -2600,6 +2616,22 @@ impl QuadBuf {
                 }
             })
         }));
+    }
+
+    // Each subject and predicate must be a batch-local rank or a
+    // stored blank node whose payload fits beside a single tag bit.
+    fn triple_resources(&self) -> bool {
+        let fits = |v: u32| {
+            if v & Self::WIDE == 0 {
+                return true;
+            }
+            if v == Self::DEFAULT_GRAPH {
+                return false;
+            }
+            let id = Id(self.wide[(v & !Self::WIDE) as usize]);
+            id.tag() == Tag::BNode && id.payload() < 1 << 31
+        };
+        self.slots.iter().all(|q| fits(q[0]) && fits(q[1]))
     }
 
     /// Whether a quad is in a graph other than the default graph.
@@ -3914,7 +3946,9 @@ mod tests {
             }
             enc.finish().unwrap();
             if wide {
-                b.batches.lock()[0].narrow = false;
+                let mut batches = b.batches.lock();
+                batches[0].narrow = false;
+                batches[0].triple = false;
             }
             let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
             assert_eq!(meta.quads, 65536);
@@ -3960,7 +3994,9 @@ _:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
                 .unwrap();
                 if force_wide {
                     // Keep the input identical while selecting the old full-build path.
-                    b.batches.lock()[0].narrow = false;
+                    let mut batches = b.batches.lock();
+                    batches[0].narrow = false;
+                    batches[0].triple = false;
                 }
                 let meta = b
                     .finish_partitioned(uuid::Uuid::new_v4(), 1, prefer_virtual)
@@ -4024,15 +4060,23 @@ _:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
                 assert_eq!(build("", spill, prefer_virtual, false, 16), wide);
             }
         }
-        // A final batch can disqualify every earlier chunk.
-        for extra in [
-            "<urn:z> <urn:p> <urn:a> <urn:g> .",
-            r#"<urn:z> <urn:p> "268435456"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        // A late named graph widens all earlier chunks. A wide object
+        // can stay in a 16-byte triple across both sort paths.
+        for (extra, width) in [
+            ("<urn:z> <urn:p> <urn:a> <urn:g> .", 32),
+            (
+                r#"<urn:z> <urn:p> "268435456"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+                16,
+            ),
+            (
+                r#"<urn:z> <urn:p> "-1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+                16,
+            ),
         ] {
-            assert_eq!(
-                build(extra, true, true, false, 32),
-                build(extra, false, true, true, 32)
-            );
+            let wide = build(extra, false, true, true, 32);
+            for spill in [false, true] {
+                assert_eq!(build(extra, spill, true, false, width), wide);
+            }
         }
     }
 

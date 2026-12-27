@@ -565,7 +565,7 @@ impl SortedSpo {
                     check()?;
                 }
                 let at = links::position(i, rows.len() as u64, links::LIMIT);
-                let [s, p, o, _] = rows[at as usize].expand(shift);
+                let [s, p, o, _] = rows[at as usize].expand(shift, Perm::Spo);
                 edges.push([s, p, o]);
             }
             Some(edges)
@@ -846,7 +846,7 @@ impl Columns {
             let start = m.row_start as usize;
             let values = rows[start..start + m.rows as usize]
                 .iter()
-                .map(|row| row.expand(*shift)[c])
+                .map(|row| row.expand(*shift, Perm::Spo)[c])
                 .collect::<Vec<_>>();
             return Ok(values.into());
         }
@@ -926,7 +926,7 @@ impl<'a> Rows<'a> {
                 self.i = m.row_start as usize;
                 self.n = self.i + m.rows as usize;
             }
-            let row = rows[self.i].expand(*shift);
+            let row = rows[self.i].expand(*shift, Perm::Spo);
             self.i += 1;
             out.copy_from_slice(&row[..3]);
             return Ok(true);

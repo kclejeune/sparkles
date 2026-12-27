@@ -1,6 +1,7 @@
 //! In-memory sort rows. Only the sort representation changes. Spill files
 //! and permutation writers always receive logical 64-bit keys.
 use super::{Key, Perm, Result, runs};
+use crate::id::{Id, Tag};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -10,22 +11,41 @@ pub(super) trait Row: Copy + Default + Eq + Send + Sync {
     fn retained_spo(_rows: Vec<Self>) -> Option<Vec<Compact>> {
         None
     }
-    fn expand(self, shift: Option<u8>) -> Key;
-    fn sort(rows: &mut [Self]);
-    fn write(path: &Path, rows: &[Self], group: usize, shift: Option<u8>) -> Result<u64>;
+    fn expand(self, shift: Option<u8>, order: Perm) -> Key;
+    fn sort_as(rows: &mut [Self], from: Perm, to: Perm);
 
-    fn reorder(self, order: [usize; 4]) -> Self;
+    fn write(
+        path: &Path,
+        rows: &[Self],
+        group: usize,
+        shift: Option<u8>,
+        order: Perm,
+    ) -> Result<u64> {
+        runs::write_run_from(
+            path,
+            rows.len(),
+            group,
+            &Default::default(),
+            |range, out| {
+                out.extend(
+                    rows[range]
+                        .iter()
+                        .copied()
+                        .map(|row| row.expand(shift, order)),
+                );
+            },
+        )
+    }
+}
 
-    fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
-        if from != to {
-            let order = to
-                .order()
-                .map(|slot| from.order().iter().position(|&i| i == slot).unwrap());
-            rows.par_iter_mut()
-                .with_min_len(1 << 14)
-                .for_each(|row| *row = row.reorder(order));
-        }
-        Self::sort(rows);
+fn permute<T: Copy + Send>(rows: &mut [[T; 4]], from: Perm, to: Perm) {
+    if from != to {
+        let order = to
+            .order()
+            .map(|slot| from.order().iter().position(|&i| i == slot).unwrap());
+        rows.par_iter_mut()
+            .with_min_len(1 << 14)
+            .for_each(|row| *row = order.map(|i| row[i]));
     }
 }
 
@@ -34,16 +54,20 @@ impl Row for Key {
     fn pack(key: Key) -> Result<Self> {
         Ok(key)
     }
-    fn expand(self, _shift: Option<u8>) -> Key {
+    fn expand(self, _shift: Option<u8>, _order: Perm) -> Key {
         self
     }
-    fn reorder(self, order: [usize; 4]) -> Self {
-        order.map(|i| self[i])
-    }
-    fn sort(rows: &mut [Self]) {
+    fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
+        permute(rows, from, to);
         rows.par_sort_unstable();
     }
-    fn write(path: &Path, rows: &[Self], group: usize, _shift: Option<u8>) -> Result<u64> {
+    fn write(
+        path: &Path,
+        rows: &[Self],
+        group: usize,
+        _shift: Option<u8>,
+        _order: Perm,
+    ) -> Result<u64> {
         runs::write_run(path, rows, group)
     }
 }
@@ -69,7 +93,7 @@ impl Row for Compact {
         Ok(key.map(|id| ((id >> 32) | (id & MASK)) as u32))
     }
 
-    fn expand(self, shift: Option<u8>) -> Key {
+    fn expand(self, shift: Option<u8>, _order: Perm) -> Key {
         self.map(|id| {
             let value = u64::from(id);
             let tag = (value & !MASK) << 32;
@@ -86,23 +110,98 @@ impl Row for Compact {
         })
     }
 
-    fn reorder(self, order: [usize; 4]) -> Self {
-        order.map(|i| self[i])
-    }
-    fn sort(rows: &mut [Self]) {
+    fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
+        permute(rows, from, to);
         radix(rows, 0);
     }
+}
 
-    fn write(path: &Path, rows: &[Self], group: usize, shift: Option<u8>) -> Result<u64> {
-        runs::write_run_from(
-            path,
-            rows.len(),
-            group,
-            &Default::default(),
-            |range, out| {
-                out.extend(rows[range].iter().copied().map(|row| row.expand(shift)));
-            },
-        )
+// A default graph leaves two words for the three terms. Keep the object
+// verbatim, including wide inline literals. Blank nodes precede vocabulary
+// ranks, so their 31-bit payloads can share a word with a single tag bit.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Triple(u64, u64);
+
+impl Triple {
+    const VOCAB: u64 = 1 << 31;
+
+    fn resource(raw: u64) -> Result<u64> {
+        let id = Id(raw);
+        if id.payload() < Self::VOCAB {
+            match id.tag() {
+                Tag::BNode => return Ok(id.payload()),
+                Tag::Vocab => return Ok(Self::VOCAB | id.payload()),
+                _ => {}
+            }
+        }
+        Err(crate::Error::Corrupt(
+            "invalid packed triple resource".into(),
+        ))
+    }
+}
+
+impl Row for Triple {
+    const COMPACT: bool = true;
+
+    fn pack([s, p, o, g]: Key) -> Result<Self> {
+        if g != Id::DEFAULT_GRAPH.0 {
+            return Err(crate::Error::Corrupt("named graph in packed triple".into()));
+        }
+        Ok(Self((Self::resource(s)? << 32) | Self::resource(p)?, o))
+    }
+
+    fn expand(self, shift: Option<u8>, order: Perm) -> Key {
+        let (pair, object) = match order {
+            Perm::Osp => (self.1, self.0),
+            Perm::Spo | Perm::Pso => (self.0, self.1),
+            _ => unreachable!("only primary triple orders are sorted"),
+        };
+        let label = |rank| {
+            Id::new(
+                Tag::Vocab,
+                match shift {
+                    Some(bits) => (rank + 1) << bits,
+                    None => rank,
+                },
+            )
+            .0
+        };
+        let resource = |word| {
+            if word < Self::VOCAB {
+                Id::bnode(word).0
+            } else {
+                label(word - Self::VOCAB)
+            }
+        };
+        let a = resource(pair >> 32);
+        let b = resource(pair & u64::from(u32::MAX));
+        let o = if shift.is_some() && Id(object).tag() == Tag::Vocab {
+            label(Id(object).payload())
+        } else {
+            object
+        };
+        if order == Perm::Osp {
+            [o, a, b, Id::DEFAULT_GRAPH.0]
+        } else {
+            [a, b, o, Id::DEFAULT_GRAPH.0]
+        }
+    }
+
+    fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
+        if from != to {
+            rows.par_iter_mut().with_min_len(1 << 14).for_each(|row| {
+                if from == Perm::Osp {
+                    std::mem::swap(&mut row.0, &mut row.1);
+                }
+                if from == Perm::Pso || to == Perm::Pso {
+                    row.0 = row.0.rotate_left(32);
+                }
+                if to == Perm::Osp {
+                    std::mem::swap(&mut row.0, &mut row.1);
+                }
+            });
+        }
+        rows.par_sort_unstable();
     }
 }
 
@@ -159,7 +258,64 @@ fn radix(rows: &mut [Compact], mut byte: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::{Id, Tag};
+
+    #[test]
+    fn packed_triples_preserve_wide_objects_in_all_primary_orders() {
+        assert_eq!(size_of::<Triple>(), 16);
+        let max = (1 << 31) - 1;
+        let vocab = |rank| Id::new(Tag::Vocab, rank).0;
+        let graph = Id::DEFAULT_GRAPH.0;
+        for bad in [Id::bnode(max + 1).0, vocab(max + 1), graph] {
+            assert!(Triple::pack([bad, vocab(0), 0, graph]).is_err());
+            assert!(Triple::pack([vocab(0), bad, 0, graph]).is_err());
+        }
+        assert!(Triple::pack([vocab(1); 4]).is_err());
+        let mut keys = Vec::new();
+        for s in [vocab(max), Id::bnode(max).0, vocab(0), Id::bnode(0).0] {
+            for p in [vocab(3), vocab(max)] {
+                for o in [
+                    Id::new(Tag::Int, crate::id::PAYLOAD_MASK).0,
+                    vocab(max),
+                    Id::bnode(1 << 40).0,
+                    vocab(0),
+                    Id::new(Tag::Decimal, 1 << 58).0,
+                    vocab(0),
+                ] {
+                    keys.push([s, p, o, graph]);
+                }
+            }
+        }
+        let mut rows: Vec<_> = keys.iter().map(|&key| Triple::pack(key).unwrap()).collect();
+        let mut from = Perm::Spo;
+        for to in [
+            Perm::Spo,
+            Perm::Osp,
+            Perm::Pso,
+            Perm::Spo,
+            Perm::Pso,
+            Perm::Osp,
+            Perm::Spo,
+        ] {
+            Triple::sort_as(&mut rows, from, to);
+            for shift in [None, Some(24)] {
+                let mut expected: Vec<_> = keys
+                    .iter()
+                    .map(|key| {
+                        super::super::reorder(Perm::Spo, to, key).map(|v| match shift {
+                            Some(n) if Id(v).tag() == Tag::Vocab => {
+                                vocab((Id(v).payload() + 1) << n)
+                            }
+                            _ => v,
+                        })
+                    })
+                    .collect();
+                expected.sort_unstable();
+                assert!(rows.iter().map(|row| row.expand(shift, to)).eq(expected));
+            }
+            from = to;
+        }
+    }
+
     #[test]
     fn format6_compact_grid_boundaries() {
         for terms in [1, 2, MASK, MASK + 1] {
@@ -171,10 +327,10 @@ mod tests {
                 Id::DEFAULT_GRAPH.0,
             ];
             let row = Compact::pack(key).unwrap();
-            assert_eq!(row.expand(None), key);
+            assert_eq!(row.expand(None, Perm::Spo), key);
             key[0] = Id::new(Tag::Vocab, 1 << shift).0;
             key[1] = Id::new(Tag::Vocab, terms << shift).0;
-            assert_eq!(row.expand(Some(shift)), key);
+            assert_eq!(row.expand(Some(shift), Perm::Spo), key);
         }
         assert!(Compact::pack([Id::new(Tag::Vocab, MASK + 1).0; 4]).is_err());
     }
@@ -208,7 +364,7 @@ mod tests {
                 small
                     .iter()
                     .copied()
-                    .map(|row| row.expand(None))
+                    .map(|row| row.expand(None, p))
                     .eq(full.iter().copied())
             );
             prev = p;
