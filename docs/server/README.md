@@ -84,7 +84,7 @@ prevents double counting. Definitions live in
 
 The catalog holds sources, unique-namespace vocabularies, immutable versions and datasets at [`/$/resources`](../API.md#resource-catalog), exporting JSON or DCAT 3,
 PROV-O and SPDX RDF (`--license-policy enforce` blocks restricted or unknown licences).
-Sources stage and verify through **Datasets → Sources**, `sparkles source` or `catalog_*`
+Sources stage and verify through the **Sources** page of the web UI, `sparkles source` or `catalog_*`
 MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-catalog/README.md));
 loading replaces selected graphs. [Catalog grants](../API.md#catalog-grants) make a
 resource read-only or read-write for a user, role, group or token. Other callers cannot
@@ -108,6 +108,10 @@ and propose what they find. A [mirror](../API.md#source-mirrors) is a graph that
 promotions of a catalog version write, each in one commit that survives a restart. A mirror
 does not follow a schedule by itself, and a promotion larger than the memory of a
 transaction is item [1816](../ROADMAP-DETAILS.md#tier-3-big-bets).
+
+The [Sources page](../visualization/README.md#sources) of the web UI registers sources, loads
+them with visible progress, promotes mirrors and retires versions. It shows each caller only
+the records and controls of that caller's grants.
 
 ### Linked-data publishing
 

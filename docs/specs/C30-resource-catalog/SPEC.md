@@ -915,7 +915,7 @@ and checks the separate review and merge receipt for the case definition.
 
 [Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
 and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
-are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the management UI open. The [X18 compose path](../X18-fragment-composition/README.md)
+are available. The web UI manages the catalog as [Phase 3C](#phase-3c-first-class-dataset-and-source-management) describes. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
 Phase 2 verifies and resumes pinned HTTP and HTTPS distributions, including
 operator-authenticated ingestion. Graph provenance survives pruning, backup,
@@ -970,9 +970,30 @@ caller may read, and the second reads every object manifest under the store's sh
 `resources::monitor` holds the [checks](#checks-and-fetches) and their schedules, and
 `resources::mirror` the [promotions](#mirrors-and-retirement). A one-second tick starts due
 checks and continues promotions that an earlier server left. Loads, checks, fetches and
-promotions share one task type, whose progress and cancellation Phase 3C displays. Item
+promotions share one task type, whose progress and cancellation the web UI displays. Item
 [1816](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers promotions beyond the memory of a
 transaction and the release of a mirror graph.
+
+Phase 3C adds the Sources pages, the Sources tab of a dataset and the source store panel of
+`/admin/storage`. `lib/source-catalog.svelte.ts` holds the capability probe and everything
+read beside it, so an answer of `404` drops the records and aborts the reads together. The
+probe repeats every minute, and also when a request finds a source missing or refused.
+Navigation, routes and controls follow that one state and the `access.actions` of each
+record. The task feed of the shell polls source tasks, and a retry starts the same operation
+again, which resumes from the partial file.
+
+A load reviews the plan of the server first and names the graphs that hold data. A load that
+replaces one asks for a confirmation and sends `If-Match` with the reviewed head, so its task
+fails without a commit when the dataset changed since then. A retry sends the same tag. A
+load into new graphs sends no tag, so an unrelated commit does not end it. Promotion, retirement, version removal and deletion list the
+affected graphs. The manifest reader, the reload and the withdrawal preview of the earlier
+administration page moved to the Sources tab.
+
+The usage route reports one resource, so the dataset tab reads the usage of every visible
+resource, four at a time. The state file keeps the last check of a source and no earlier
+ones, which is all that its page shows. Item [1817](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers both.
+A mock of the Phase 3B routes answers the browser tests, and no browser test drives a
+transfer of a real server.
 
 The catalog is per server, as the non-goals require. A vocabulary resource names the
 dataset graphs that hold the vocabulary, and each dataset keeps its own term dictionary.

@@ -33,6 +33,29 @@ IRI.
 - **Source withdrawals:** **Preview withdrawal** on a source or named graph lists
   affected facts, inferences and registered answers ([usage](../USAGE.md#withdrawing-a-source)).
 
+### Sources
+
+**Sources** in the navigation manages the [resource catalog](../server/README.md#resource-catalog).
+The entry and its pages exist only for callers with a [catalog grant](../API.md#catalog-grants).
+A reader inspects every record they may see, and controls that change a record appear only
+where the grant allows the change.
+
+- **Catalog:** the page lists resources with their licence, the graphs loaded from them and
+  their logical and stored bytes. **By dataset** groups the same figures by dataset, and
+  **Tasks** lists transfers and promotions.
+- **Source and version pages:** these show versions, files and pins, the graphs and mirrors
+  that use them, the schedule, the last check and a proposed version.
+- **Loads:** a load reviews its files and asks for a confirmation before it replaces a graph
+  that holds data. A task shows received and total bytes and can be cancelled. A retry
+  resumes the transfer and shows the offset it started from.
+- **Dataset tab:** **Sources** on a dataset page links each graph to its source version, and
+  reads and reloads the manifest of a load.
+- **Store totals:** **Admin > Storage** shows server administrators the savings, pinned and
+  reclaimable bytes of the source store.
+
+The dataset tab reads the usage of each visible resource in turn, and a source page shows
+only the last check. Item [1817](../ROADMAP-DETAILS.md#tier-3-big-bets) covers both.
+
 ![Ask query, Ana Lima and Kai Ito at commit 4, and highlighted citation.](../images/ask-answer.png)
 
 ## Web UI

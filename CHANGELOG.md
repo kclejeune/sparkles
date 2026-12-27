@@ -29,6 +29,11 @@
   and the next server continues it after a stop. `POST .../retire` keeps a version's
   provenance, refuses new loads of it and pins its files while a graph, a mirror or a
   schedule depends on them.
+- The web UI has a **Sources** page with a page for each source and version, and a **Sources**
+  tab on each dataset. Callers with read-write access register, load, check, schedule,
+  promote and retire there, with transfer progress, cancellation and retry. Readers inspect
+  the same records, and the entry is absent for everyone else. `/admin/sources` redirects to
+  it, and **Admin > Storage** shows the totals of the source store.
 - A harvest preview of a DCAT document reports `dcat:version`.
 - `storage` is a reserved name for new datasets.
 - **Format.** `source-grants.json` has format 1. A server that cannot read the file hides the

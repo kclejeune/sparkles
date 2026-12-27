@@ -6648,7 +6648,7 @@ existing entity instead of a new one, **Edit value** replaces a fact's object, a
 
 **Preview withdrawal** answers what stops being true if a source is removed. The
 **Sources** card of the Memory page offers it for each cited source, the **Graphs** table
-of a dataset for each named graph, and **Admin > Sources** for each graph of a load.
+of a dataset for each named graph, and the **Sources** tab of a dataset for each graph of a load.
 **Preview a claim withdrawal** on the Memory page opens the same dialog for a claim IRI.
 A preview writes nothing, but it is a dry run of the write, so the server refuses it to a
 caller without `write` permission.
