@@ -912,7 +912,7 @@ root `target` directory and writes its generated Kotlin to `target/jvm/uniffi`.
 `jvm:build`, `jvm:test` and `jvm:sample` run Gradle through `scripts/jvm-gradle.sh`, which
 runs the same script first inside the target lease that Gradle then runs in. It holds a
 checkout lock from that build until Gradle exits, so two JVM tasks at once do not
-regenerate the bindings while the other's Gradle reads them. `JVM_PROFILE=dev` builds it without optimizations. The Gradle build in `jvm/` runs through
+regenerate the bindings while the other's Gradle reads them. The Gradle build in `jvm/` runs through
 its checked-in wrapper and reads both paths, which the Gradle properties
 `sparkles.nativeLib` and `sparkles.bindings` can change. It compiles the generated code
 on its own, puts the library into the jar under
@@ -921,6 +921,12 @@ library in explicit API mode with warnings as errors. `mise run jvm:test` runs J
 contract tests from Jena's published test jars, the acceptance examples of the spec, and
 jena-core's JUnit 3 graph suite. `mise run jvm:sample` builds the Java sample with
 `-Xlint:all -Werror` and runs it.
+
+`JVM_PROFILE=dev` selects the development build, which reserves more stack per query
+plan level. Gradle runs its tests with `-Xss4m` for Java threads and
+`RUST_MIN_STACK=4194304` for Rust workers in this profile. These settings keep the
+tests' query and update callbacks on the original thread stacks. HotSpot can refuse
+a JNA callback on a stack segment that the engine allocates for a deeper plan.
 
 The library also exports hand-written JNI entry points for the reads that small requests
 make most often (`crates/sparkles-ffi/src/jni_calls.rs`). The Kotlin side of them is

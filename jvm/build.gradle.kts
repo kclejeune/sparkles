@@ -16,6 +16,16 @@ allprojects {
     }
 }
 subprojects {
+    // The dev engine budgets 256 KiB per plan level (sparql/depth.rs). HotSpot
+    // can reject JNA callbacks from a stacker segment, so give both the Java
+    // query thread and the Rust transaction worker room on their own stacks.
+    if (providers.environmentVariable("JVM_PROFILE").orNull == "dev") {
+        tasks.withType<Test>().configureEach {
+            jvmArgs("-Xss4m")
+            environment("RUST_MIN_STACK", 4 * 1024 * 1024)
+        }
+    }
+
     plugins.withId("maven-publish") {
         extensions.configure<PublishingExtension> {
             val publishUrl = providers.gradleProperty("sparkles.publishUrl")

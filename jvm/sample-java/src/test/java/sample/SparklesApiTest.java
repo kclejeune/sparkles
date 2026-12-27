@@ -76,6 +76,8 @@ class SparklesApiTest {
             var row = q.select().next();
             assertEquals("26!", row.get("r").getLiteralLexicalForm());
             assertEquals("7", row.get("f").getLiteralLexicalForm());
+            assertEquals(1L, ds.stats().getNativeQueries());
+            assertEquals(0L, ds.stats().getFallbackQueries());
         }
     }
 
