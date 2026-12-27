@@ -102,6 +102,8 @@ pub const REGISTRY: &[(Subject, Placement)] = &[
     (Kind("internal-circuit-state"), NodeDerived),
     (Kind("prewarm"), NodeDerived),
     (Kind("service-cache"), NodeDerived),
+    // Each server fetches its own copy of the catalog's source bytes.
+    (Kind("source-store"), NodeDerived),
     (Kind("derived-layer"), NodeDerived),
     (Kind("kept-classification"), NodeDerived),
     (Kind("reasoning-witnesses"), NodeDerived),
@@ -303,6 +305,7 @@ mod tests {
             (Dataset("replication.json"), NodeOperational),
             (Dataset("holds.json"), NodeOperational),
             (Kind("control-log"), NodeOperational),
+            (Kind("source-store"), NodeDerived),
             (Kind("runtime-secrets"), NodeSecret),
             (Kind("secrets-key"), NodeSecret),
             (Server("tokens.json"), NodeSecret),
