@@ -4,16 +4,18 @@ description: Turn domain policy into OWL axioms, derive facts with formal proofs
 
 # Ontologies and reasoning
 
-The cross-graph query on the [previous page](sparql.md#named-graphs-and-annotations)
-hard-coded two domain rules inside one path expression: dependencies are transitive (`+`),
-and `owl:sameAs` applies in both directions. Repeating those rules in every query breaks
-as soon as a tool omits a branch or policy adds a new store class.
+The [telemetry query](sparql.md#named-graphs-and-annotations) follows dependency
+chains and aliases explicitly. An ontology records those rules once so that a
+reasoner can derive the same approval requirement for every caller using that policy.
 
-An **ontology** stores domain rules once as RDF triples beside the data. A deterministic
-reasoner derives consequences uniformly for every query and flags contradictions before an
-agent acts on conflicting beliefs.
+[Profiles and complexity](reasoning/profiles-and-complexity.md) relates the available
+rules to their cost. [Classification](reasoning/tableau-and-classification.md) derives
+a biomedical hierarchy from class definitions. [Proof maintenance](reasoning/proofs-and-maintenance.md)
+tracks an approval after one source withdraws its claim.
 
-## Vocabulary, axiom, ontology, and reasoner
+## Operations policy
+
+### Vocabulary, axiom, ontology, and reasoner
 
 - **Vocabulary:** agreed classes and predicates such as `ops:Service` and `ops:dependsOn`.
   Public vocabularies like [SKOS](https://www.w3.org/TR/skos-reference/) and
@@ -24,7 +26,7 @@ agent acts on conflicting beliefs.
 - **Reasoner:** an inference engine deriving entailed facts with verifiable proof trees
   and reporting complete or partial classifier coverage.
 
-To inspect OWL classification and SHACL shapes interactively with zero setup, start
+To inspect OWL classification and SHACL shapes in the workbench, start
 `sparkles serve` and open
 [http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo).
 It loads a heart-disorder ontology and a `NamedClassLabelShape` graph ready for
@@ -36,7 +38,7 @@ To follow the exact operations policy below, create a fresh dataset (for example
 snippets below. Using a fresh dataset keeps the SPARQL page's migration update from
 changing these results.
 
-## Derived facts and proofs
+### Derived facts and proofs
 
 Facts split across the default catalog and live telemetry combine under OWL 2 RL rules to
 derive an approval requirement and catch a conflicting agent claim.
@@ -103,13 +105,15 @@ With **Materialized** selected in the Query page **Reasoning selector**, the com
 query needs no property path and no alias handling:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 SELECT ?service WHERE { ?service a ops:RequiresHumanApproval } ORDER BY ?service
 ```
 
-Four resources match even though no source tagged them directly: `ops:billing-api`,
-`ops:checkout`, `ops:payments-gateway`, and `ops:refund-worker`. Selecting a derived edge
-or clicking **Why?** in Explore displays the derivation tree (shown here in text
-rendering):
+The four matches are `ops:billing-api`, `ops:checkout`, `ops:payments-gateway` and
+`ops:refund-worker`.
+
+The Why? action in Explore displays a derivation tree. The following rendering uses
+example commit numbers and blank node labels.
 
 ```text
 derivation 1 of 1 (depth 4, from commit 2):
@@ -138,11 +142,12 @@ Reading bottom to top, each rule points back to its source graph:
 When a conclusion is disputed, the proof names the exact asserted triple or axiom to
 inspect.
 
-## Contradiction checks
+### Contradiction checks
 
 Suppose an agent reads an outdated ticket and writes an eligible-to-deploy claim:
 
 ```sparql
+PREFIX ops: <https://ops.example/>
 INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }
 ```
 
@@ -157,9 +162,9 @@ cax-dw         ops:refund-worker is an instance of the disjoint classes ops:Auto
 violations-found: 1 finding (19 checks; this is not a full OWL consistency check)
 ```
 
-Those 19 checks catch common OWL 2 RL inconsistencies over derived facts; full consistency
-checking over richer axioms lives in
-[OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification).
+The 19 diagnostics test specific inconsistency patterns. For broader consistency
+checks, [OWL classification](../reasoning/owl-classification.md#owl-2-classification)
+reports the coverage of the result.
 
 ## Open-world reasoning and closed-world validation
 
@@ -170,11 +175,11 @@ reasoning and validation make opposite assumptions about missing data:
 flowchart TD
     missing["Missing: ops:refund-worker ops:runbook"] --> owa["Open world (RDFS / OWL)"]
     missing --> cwa["Closed world (SHACL / ShEx)"]
-    owa --> unknown["Unknown, not false (no error)"]
+    owa --> unknown["Unknown (no error)"]
     cwa --> violation["Contract violation (focus node + path)"]
 ```
 
-Under the **open-world assumption (OWA)**, an absent triple means *unknown*; another feed
+Under the **open-world assumption (OWA)**, an absent triple leaves the value unknown. Another feed
 might supply a runbook later. Under the **closed-world assumption (CWA)**, operational
 checks confirm that required fields exist in the current snapshot.
 
@@ -212,24 +217,16 @@ a compact grammar for similar contracts, and Sparkles enforces either language a
 [write-time validation guard](../reasoning/validation.md#write-time-validation) before
 commits land.
 
-## Reasoning profiles and rules
+## Reasoning in applications
 
-Richer logic costs more time and memory. W3C standardized RDFS, three polynomial-time
-**OWL 2 profiles** (RL, EL, QL), and full **OWL 2 DL**, alongside the **SWRL** W3C Member
-Submission (conjunctive query answering stays NP-complete in query complexity across all
-three profiles).
+### Reasoning profiles and rules
 
-| Profile | Primary focus | Key tradeoff |
-|---|---|---|
-| **RDFS** | Class/property hierarchies, domains, ranges. | No transitivity, `owl:sameAs`, restrictions, or disjointness. |
-| **OWL 2 RL** | Instance graphs with materialized rules. | No invented unnamed individuals; strong default for apps and agents. |
-| **OWL 2 EL** | Large class taxonomies and definitions. | No inverse properties, unions, negation, or general cardinality. |
-| **OWL 2 QL** | Query-time rewriting on read-heavy stores. | No transitivity, property chains, or counting. |
-| **OWL 2 DL** | Full decidable logic (unions, complements, cardinality). | Trades away polynomial worst-case bounds. |
-| **DL-safe SWRL** | Literal comparisons (`swrlb:`) inside OWL 2 RL rules. | Individual variables stay bound to named individuals in the graph. |
+RDFS supports hierarchies, domains and ranges. OWL 2 RL adds rules over instances,
+EL supports classification of existential definitions and QL supports query rewriting.
+OWL 2 DL admits richer class expressions under global restrictions. The choice depends
+on the [reasoning problem](reasoning/profiles-and-complexity.md).
 
-Where OWL 2 RL reasoned over running instances above, OWL 2 EL classifies **class
-definitions** before any instance exists. Upload `ops-classes.ttl` and run **Inferred →
+OWL 2 EL classifies definitions before any instance exists. Upload `ops-classes.ttl` and run **Inferred →
 Classify tree** in **Workbench → Ontology** (`/ui/workbench/ontology`):
 
 ```turtle
@@ -265,7 +262,7 @@ numeric or string comparisons on the same entity:
 errorRate(?s, ?r) ∧ errorBudget(?s, ?b) ∧ swrlb:greaterThan(?r, ?b) → FreezeDeploy(?s)
 ```
 
-## Agent guardrails
+### Agent guardrails
 
 Formal semantics gives autonomous agents deterministic checks independent of prompt
 instructions:
@@ -283,7 +280,7 @@ instructions:
    [ontology workbench](../visualization/ontology-workbench.md).
 4. **Publish atomically:** merge data, axioms, and RDF-stored shapes in one auditable
    commit. Branch-local validation settings and copied guard shapes do not merge across
-   branches; the target branch's guard checks the merged state before commit.
+   branches. The target branch checks the merged state before commit.
 
 ## Further reading
 
