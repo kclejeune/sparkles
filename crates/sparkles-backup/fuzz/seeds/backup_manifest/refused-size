@@ -1,0 +1,103 @@
+{
+  "commit": {
+    "bulk": false,
+    "deleted": 0,
+    "exact": true,
+    "generation": "gen-0001",
+    "inserted": 1,
+    "kind": "update",
+    "parent": 3,
+    "quads": 3,
+    "ref": "commit:4",
+    "seq": 4,
+    "timestamp": "2026-01-02T03:04:05.000Z"
+  },
+  "completed": "2026-01-02T03:04:06.000Z",
+  "created": "2026-01-02T03:04:05.000Z",
+  "dataset": {
+    "id": "3f1c9a2e-0000-4000-8000-000000000003",
+    "name": "ds",
+    "type": "persistent"
+  },
+  "derived": {
+    "text": null
+  },
+  "encryption": null,
+  "files": [
+    {
+      "blobs": [
+        {
+          "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 18446744073709551615
+        },
+        {
+          "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 9
+        }
+      ],
+      "kind": "immutable",
+      "path": "CURRENT",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 8
+    },
+    {
+      "blobs": [
+        {
+          "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 64
+        }
+      ],
+      "kind": "immutable",
+      "path": "commits.bin",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 64
+    },
+    {
+      "blobs": [
+        {
+          "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 207
+        }
+      ],
+      "kind": "immutable",
+      "path": "gen-0001/spo.dat",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 207
+    },
+    {
+      "blobs": [
+        {
+          "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 0
+        }
+      ],
+      "kind": "immutable",
+      "path": "gen-0001/wal.log",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 0
+    }
+  ],
+  "format": 1,
+  "generation": "gen-0001",
+  "id": "0b6e5c1a-0000-4000-8000-000000000001",
+  "indexFormat": 5,
+  "kind": "sparkles-backup",
+  "millis": 106,
+  "name": "b1",
+  "note": null,
+  "parent": null,
+  "policy": null,
+  "repositoryId": "7d0e5c1a-0000-4000-8000-000000000002",
+  "run": null,
+  "server": {
+    "version": "0.1.0"
+  },
+  "stats": {
+    "addedBytes": 0,
+    "blobs": 0,
+    "files": 0,
+    "logicalBytes": 0,
+    "newBlobs": 0,
+    "reusedBlobs": 0
+  }
+}

@@ -509,6 +509,15 @@ flag "--jobs <n>" help="fuzzing processes per target" default="2"
 '''
 run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-core/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
 
+[tasks."backup:fuzz"]
+description = "Fuzz the backup repository readers with cargo-fuzz (needs a nightly toolchain and cargo-fuzz; see crates/sparkles-backup/fuzz/README.md); not part of ci"
+usage = '''
+arg "[target]..." help="backup_manifest, backup_blob or backup_marker (default: all three)" var=#true
+flag "--time <seconds>" help="seconds per target" default="1800"
+flag "--jobs <n>" help="fuzzing processes per target" default="2"
+'''
+run = 'python3 scripts/mise-args.py usage_target "" crates/sparkles-backup/fuzz/run.sh --time "$usage_time" --jobs "$usage_jobs"'
+
 [tasks."fmt:wasm"]
 sources = ["@group:rust"]
 outputs = []

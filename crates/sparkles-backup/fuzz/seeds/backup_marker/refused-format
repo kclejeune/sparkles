@@ -1,0 +1,10 @@
+{
+  "created": "2026-01-02T03:04:05.000Z",
+  "createdBy": "sparkles 0.1.0",
+  "encryption": null,
+  "format": 99,
+  "hash": "sha256",
+  "id": "7d0e5c1a-0000-4000-8000-000000000002",
+  "kind": "sparkles-backup-repository",
+  "pieceBytes": 33554432
+}
