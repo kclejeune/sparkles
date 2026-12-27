@@ -1,0 +1,164 @@
+{
+ "suite": "owl2bench",
+ "scale": 1,
+ "profile": "owl-rl",
+ "recorded": "2026-12-26T17:46:51Z",
+ "host": {
+  "name": "atlas",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "kernel": "7.3.3"
+ },
+ "sparkles": {
+  "binary": ".artifacts/lanes/845/bin/new",
+  "version": "sparkles 0.1.0",
+  "sha256": "ab8bb0e38d06caa9bb4d66ebaac2bacebe066fd2909199e4f85dd5d1cb1080f4",
+  "commit": "e50990dc8+wip"
+ },
+ "nemo": {
+  "binary": ".artifacts/lanes/845/gcroots/nemo/bin/nmo",
+  "version": "nemo-cli 0.10.1"
+ },
+ "config": {
+  "runs": 3,
+  "threads": 20,
+  "incremental": false,
+  "delta_every": 100,
+  "mem_max": "9G",
+  "memory_scope": true,
+  "run_timeout": 3600,
+  "kill_after": 30,
+  "max_inferred": 0
+ },
+ "base_triples": 54815,
+ "change_triples": 462,
+ "derived_triples": 1400688,
+ "correctness": {
+  "aligned": {
+   "sparkles": 1400688,
+   "reference": 1400688,
+   "common": 1400688,
+   "subset": false,
+   "differences": {
+    "sparkles": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    },
+    "reference": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    }
+   },
+   "unexplained": 0
+  },
+  "verified": true,
+  "unverified": [],
+  "core": 0
+ },
+ "runs": [
+  {
+   "run": "nemo-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 20.03,
+   "max_rss_kib": 133044,
+   "nemo_import_seconds": 1.672,
+   "nemo_reasoning_seconds": 17.715,
+   "nemo_export_seconds": 0.632,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.26,
+   "max_rss_kib": 190348,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 2.37,
+   "max_rss_kib": 204368,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "nemo-full",
+   "round": 2,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 19.95,
+   "max_rss_kib": 132316,
+   "nemo_import_seconds": 1.66,
+   "nemo_reasoning_seconds": 17.647,
+   "nemo_export_seconds": 0.63,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 2,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.27,
+   "max_rss_kib": 188592,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 2,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 2.3,
+   "max_rss_kib": 201588,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "nemo-full",
+   "round": 3,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 19.87,
+   "max_rss_kib": 131708,
+   "nemo_import_seconds": 1.605,
+   "nemo_reasoning_seconds": 17.594,
+   "nemo_export_seconds": 0.653,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 3,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 2.28,
+   "max_rss_kib": 188680,
+   "derived_triples": 1400688,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 3,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 2.4,
+   "max_rss_kib": 204204,
+   "derived_triples": 1400688,
+   "agrees": true
+  }
+ ]
+}

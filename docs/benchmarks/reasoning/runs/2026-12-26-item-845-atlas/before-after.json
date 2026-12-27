@@ -1,0 +1,233 @@
+{
+ "host": "atlas",
+ "quiet": false,
+ "memory_cap": "9G",
+ "command": "sparkles infer --loc DB --profile owl-rl --full --threads N --max-inferred 0",
+ "rss": "ru_maxrss of the process",
+ "builds": {
+  "base": "e50990dc8c2f460f5d2c209edd5afb80867611a4",
+  "new": "base with the item 845 changes to sparkles-core, sparkles-runtime and sparkles-server"
+ },
+ "runs": [
+  {
+   "round": 1,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 23.817,
+   "user_seconds": 6.5,
+   "system_seconds": 18.28,
+   "max_rss_mib": 266,
+   "derived": 1400688
+  },
+  {
+   "round": 1,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 21.802,
+   "user_seconds": 5.81,
+   "system_seconds": 17.71,
+   "max_rss_mib": 306,
+   "derived": 1400688
+  },
+  {
+   "round": 1,
+   "build": "base",
+   "input": "owl2bench-5",
+   "threads": 1,
+   "seconds": 818.739,
+   "user_seconds": 283.16,
+   "system_seconds": 641.83,
+   "max_rss_mib": 2028,
+   "derived": 52966139
+  },
+  {
+   "round": 1,
+   "build": "base",
+   "input": "owl2bench-5",
+   "threads": 20,
+   "seconds": 820.949,
+   "user_seconds": 277.22,
+   "system_seconds": 651.56,
+   "max_rss_mib": 2049,
+   "derived": 52966139
+  },
+  {
+   "round": 1,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 2.232,
+   "user_seconds": 1.86,
+   "system_seconds": 1.37,
+   "max_rss_mib": 205,
+   "derived": 1400688
+  },
+  {
+   "round": 1,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 2.227,
+   "user_seconds": 1.93,
+   "system_seconds": 1.76,
+   "max_rss_mib": 219,
+   "derived": 1400688
+  },
+  {
+   "round": 1,
+   "build": "new",
+   "input": "owl2bench-5",
+   "threads": 1,
+   "seconds": 68.096,
+   "user_seconds": 95.27,
+   "system_seconds": 50.42,
+   "max_rss_mib": 342,
+   "derived": 52966139
+  },
+  {
+   "round": 1,
+   "build": "new",
+   "input": "owl2bench-5",
+   "threads": 20,
+   "seconds": 70.065,
+   "user_seconds": 97.05,
+   "system_seconds": 52.41,
+   "max_rss_mib": 430,
+   "derived": 52966139
+  },
+  {
+   "round": 2,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 21.689,
+   "user_seconds": 5.69,
+   "system_seconds": 17.1,
+   "max_rss_mib": 277,
+   "derived": 1400688
+  },
+  {
+   "round": 2,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 21.968,
+   "user_seconds": 5.82,
+   "system_seconds": 17.85,
+   "max_rss_mib": 303,
+   "derived": 1400688
+  },
+  {
+   "round": 2,
+   "build": "base",
+   "input": "owl2bench-5",
+   "threads": 1,
+   "seconds": 874.233,
+   "user_seconds": 294.18,
+   "system_seconds": 682.87,
+   "max_rss_mib": 2018,
+   "derived": 52966139
+  },
+  {
+   "round": 2,
+   "build": "base",
+   "input": "owl2bench-5",
+   "threads": 20,
+   "seconds": 797.974,
+   "user_seconds": 262.95,
+   "system_seconds": 637.2,
+   "max_rss_mib": 2103,
+   "derived": 52966139
+  },
+  {
+   "round": 2,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 2.264,
+   "user_seconds": 1.8,
+   "system_seconds": 1.45,
+   "max_rss_mib": 206,
+   "derived": 1400688
+  },
+  {
+   "round": 2,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 2.064,
+   "user_seconds": 1.96,
+   "system_seconds": 1.59,
+   "max_rss_mib": 220,
+   "derived": 1400688
+  },
+  {
+   "round": 2,
+   "build": "new",
+   "input": "owl2bench-5",
+   "threads": 1,
+   "seconds": 67.709,
+   "user_seconds": 89.73,
+   "system_seconds": 48.02,
+   "max_rss_mib": 344,
+   "derived": 52966139
+  },
+  {
+   "round": 2,
+   "build": "new",
+   "input": "owl2bench-5",
+   "threads": 20,
+   "seconds": 70.373,
+   "user_seconds": 95.13,
+   "system_seconds": 54.31,
+   "max_rss_mib": 429,
+   "derived": 52966139
+  },
+  {
+   "round": 3,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 21.851,
+   "user_seconds": 5.77,
+   "system_seconds": 17.14,
+   "max_rss_mib": 280,
+   "derived": 1400688
+  },
+  {
+   "round": 3,
+   "build": "base",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 21.639,
+   "user_seconds": 5.88,
+   "system_seconds": 17.31,
+   "max_rss_mib": 323,
+   "derived": 1400688
+  },
+  {
+   "round": 3,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 1,
+   "seconds": 2.046,
+   "user_seconds": 1.76,
+   "system_seconds": 1.2,
+   "max_rss_mib": 205,
+   "derived": 1400688
+  },
+  {
+   "round": 3,
+   "build": "new",
+   "input": "owl2bench-1",
+   "threads": 20,
+   "seconds": 2.012,
+   "user_seconds": 1.92,
+   "system_seconds": 1.49,
+   "max_rss_mib": 223,
+   "derived": 1400688
+  }
+ ]
+}

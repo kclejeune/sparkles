@@ -719,6 +719,11 @@
 
 ### Reasoner memory
 
+- `sparkles infer --full` peaks at about a fifth of its former memory on OWL2Bench(5) and
+  three quarters on OWL2Bench(1). The commit sorts named-graph rows in 16 bytes and in
+  bounded runs, and the command returns freed memory to the system at once.
+- Fixed bulk commits that checked the free disk space at every step of decoding a term,
+  which made a materialization of OWL2Bench(1) ten times slower.
 - Materialization sorts the derived facts of large runs through entries of 8 bytes instead
   of 16 when their terms fit 32 bits, and keeps the ids of a closure as intervals instead
   of lists. Both lower the memory that a run needs while it indexes a large closure.

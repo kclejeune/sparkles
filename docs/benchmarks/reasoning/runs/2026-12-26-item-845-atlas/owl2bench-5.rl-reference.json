@@ -1,0 +1,98 @@
+{
+ "suite": "owl2bench",
+ "scale": 5,
+ "profile": "owl-rl",
+ "recorded": "2026-12-26T19:21:09Z",
+ "host": {
+  "name": "atlas",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "kernel": "7.3.3"
+ },
+ "sparkles": {
+  "binary": ".artifacts/lanes/845/bin/new",
+  "version": "sparkles 0.1.0",
+  "sha256": "ab8bb0e38d06caa9bb4d66ebaac2bacebe066fd2909199e4f85dd5d1cb1080f4",
+  "commit": "e50990dc8+wip"
+ },
+ "nemo": {
+  "binary": ".artifacts/lanes/845/gcroots/nemo/bin/nmo",
+  "version": "nemo-cli 0.10.1"
+ },
+ "config": {
+  "runs": 1,
+  "threads": 20,
+  "incremental": false,
+  "delta_every": 100,
+  "mem_max": "9G",
+  "memory_scope": true,
+  "run_timeout": 3600,
+  "kill_after": 30,
+  "max_inferred": 0
+ },
+ "base_triples": 349607,
+ "change_triples": 3004,
+ "derived_triples": 52966139,
+ "correctness": {
+  "aligned": {
+   "sparkles": 52966139,
+   "reference": 52966139,
+   "common": 52966139,
+   "subset": false,
+   "differences": {
+    "sparkles": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    },
+    "reference": {
+     "total": 0,
+     "by_explanation": {},
+     "by_predicate": {},
+     "examples": {}
+    }
+   },
+   "unexplained": 0
+  },
+  "verified": true,
+  "unverified": [],
+  "core": 0
+ },
+ "runs": [
+  {
+   "run": "nemo-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 1014.87,
+   "max_rss_kib": 2980880,
+   "nemo_import_seconds": 52.495,
+   "nemo_reasoning_seconds": 899.149,
+   "nemo_export_seconds": 62.829,
+   "derived_triples": 52966139,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 1,
+   "status": "ok",
+   "seconds": 91.37,
+   "max_rss_kib": 325460,
+   "derived_triples": 52966139,
+   "agrees": true
+  },
+  {
+   "run": "sparkles-full",
+   "round": 1,
+   "threads": 20,
+   "status": "ok",
+   "seconds": 70.91,
+   "max_rss_kib": 418384,
+   "derived_triples": 52966139,
+   "agrees": true
+  }
+ ]
+}

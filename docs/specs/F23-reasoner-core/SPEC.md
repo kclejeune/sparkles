@@ -167,6 +167,31 @@ input, typed fallback, budget reporting and exact parity verification surface ov
 reasoner and fixed-point maintenance engines. The other core and convergence phases remain
 under [item 456](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
 
+### Memory of a full materialization
+
+The peak resident set of `sparkles infer --full` on OWL2Bench is reached in the commit and
+not in the rules. On OWL2Bench(5) the reasoner's budget peaks at 63 MB, since the compact
+components keep the large closures out of the tier. The commit then rebuilds the index of
+the whole dataset through the bulk builder, which held the 53 million rows in one sort of
+32 bytes per row. Four changes under item 845 lower that peak.
+
+* Rows with a named graph sort in 16 bytes, as default-graph rows already did, when the
+  vocabulary has at most 2^28 terms and the values fit. The inferred graph is a named
+  graph, so no materialization had used the short rows before.
+* A graph replaced from sorted runs is rebuilt with sorts of about 8 million rows, and with
+  half of that in each buffer that regroups a permutation. A sort takes more rows when
+  smaller runs would need a second merge pass. Other bulk loads keep the share of their
+  memory plan. The files of the index are the same for every sort size.
+* `sparkles infer` returns freed memory to the system at once instead of after a second,
+  so a phase does not run on top of the memory of the one before it. The next phase faults
+  its pages in again. `MIMALLOC_PURGE_DELAY` sets another delay.
+* The copy of the old rows and the inferred rows checks for cancellation and free disk
+  space once in 32 steps. It had checked at every step of a key's decoding, each time with
+  two system calls, which took most of the time of a materialization.
+
+The [measurements](../../benchmarks/reasoning/RESULTS.md#memory-of-the-commit) are from a
+shared host. Nemo still uses less memory on OWL2Bench(1).
+
 ### Columnar derived tier
 
 `crates/sparkles-reasoner/src/tier` holds the derived facts. A fact gets a dense `u32`

@@ -272,6 +272,37 @@ The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-15-rl
 [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json) and
 [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 
+### Memory of the commit
+
+The table compares `sparkles infer --full` under `owl-rl` before and after the memory work
+of roadmap item 845. Both builds ran in alternation on `atlas` under a 9 GiB cap. Other
+work shared the host, so the times are approximate, and the published comparison above
+stays on its quiet builds.
+
+| Input | Threads | Rounds | Peak RSS before | Peak RSS after | Time before | Time after |
+|---|---:|---:|---:|---:|---:|---:|
+| OWL2Bench(1) | 1 | 3 | 266–280 MiB | 205–206 MiB | 21.7–23.8 s | 2.0–2.3 s |
+| OWL2Bench(1) | 20 | 3 | 303–323 MiB | 219–223 MiB | 21.6–22.0 s | 2.0–2.2 s |
+| OWL2Bench(5) | 1 | 2 | 2,018–2,028 MiB | 342–344 MiB | 819–874 s | 68 s |
+| OWL2Bench(5) | 20 | 2 | 2,049–2,103 MiB | 429–430 MiB | 798–821 s | 70 s |
+
+The build before spent most of its time on a check of the free disk space at every step of
+a key's decoding, which is a defect newer than the published build. The times therefore
+show its repair and no gain over the published times.
+
+The [reference harness](README.md#the-owl-2-rl-reference) then compared the new build with
+Nemo 0.10.1 on the same host and cap, in rounds of its own. Both closures were equal triple
+for triple.
+
+| Input | Rounds | Nemo | Sparkles, 1 thread | Sparkles, 20 threads | Peak RSS, Nemo | Peak RSS, 1 thread | Peak RSS, 20 threads |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OWL2Bench(1) | 3 | 19.95 s | 2.27 s | 2.37 s | **129 MiB** | 185 MiB | 199 MiB |
+| OWL2Bench(5) | 1 | 1,014.9 s | 91.4 s | 70.9 s | 2,911 MiB | **317 MiB** | 408 MiB |
+
+The records are [before-after.json](runs/2026-12-26-item-845-atlas/before-after.json),
+[owl2bench-1.rl-reference.json](runs/2026-12-26-item-845-atlas/owl2bench-1.rl-reference.json)
+and [owl2bench-5.rl-reference.json](runs/2026-12-26-item-845-atlas/owl2bench-5.rl-reference.json).
+
 ## Directed closure
 
 The [single-cycle experiment](README.md#directed-closure) compared `12113680c`
