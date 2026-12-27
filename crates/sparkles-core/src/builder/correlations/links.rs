@@ -5,7 +5,12 @@
 use super::{CharSet, Columns, Result, in_item, sig_hash};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const LIMIT: usize = 1 << 15;
+pub(super) const LIMIT: usize = 1 << 15;
+
+/// Midpoint of stratum i, identical for the in-memory and block readers.
+pub(super) fn position(i: usize, rows: u64, n: usize) -> u64 {
+    ((2 * i + 1) as u128 * rows as u128 / (2 * n) as u128) as u64
+}
 
 /// Peak vectors for the edges, two endpoints per edge, sorted signature index,
 /// degrees, sorted pairs and output. The node pass already budgets block scratch.
@@ -42,29 +47,39 @@ impl Sample {
         spo: &Columns,
         rows: u64,
         predicates: &[crate::builder::PredicateStat],
+        sampled: Option<Vec<[u64; 3]>>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let n = rows.min(LIMIT as u64) as usize;
-        let mut edges = Vec::with_capacity(n);
-        let mut nodes = Vec::with_capacity(2 * n);
-        let mut start = 0;
-        let mut buf = super::ColumnBuffer::default();
-        let position = |i: usize| ((2 * i + 1) as u128 * rows as u128 / (2 * n) as u128) as u64;
-        for (b, meta) in spo.blocks.iter().enumerate() {
-            check()?;
-            let end = start + u64::from(meta.rows);
-            if edges.len() < n && position(edges.len()) < end {
-                let s = spo.column(b, 0, &mut buf)?;
-                let p = spo.column(b, 1, &mut buf)?;
-                let o = spo.column(b, 2, &mut buf)?;
-                while edges.len() < n && position(edges.len()) < end {
-                    let i = (position(edges.len()) - start) as usize;
-                    edges.push([s[i], p[i], o[i]]);
-                    nodes.push((s[i], AtomicU64::new(0)));
-                    nodes.push((o[i], AtomicU64::new(0)));
-                }
+        let edges = if let Some(edges) = sampled {
+            if edges.len() != n {
+                return Err(crate::Error::Corrupt("SPO link sample size".into()));
             }
-            start = end;
+            edges
+        } else {
+            let mut edges = Vec::with_capacity(n);
+            let mut start = 0;
+            let mut buf = super::ColumnBuffer::default();
+            for (b, meta) in spo.blocks.iter().enumerate() {
+                check()?;
+                let end = start + u64::from(meta.rows);
+                if edges.len() < n && position(edges.len(), rows, n) < end {
+                    let s = spo.column(b, 0, &mut buf)?;
+                    let p = spo.column(b, 1, &mut buf)?;
+                    let o = spo.column(b, 2, &mut buf)?;
+                    while edges.len() < n && position(edges.len(), rows, n) < end {
+                        let i = (position(edges.len(), rows, n) - start) as usize;
+                        edges.push([s[i], p[i], o[i]]);
+                    }
+                }
+                start = end;
+            }
+            edges
+        };
+        let mut nodes = Vec::with_capacity(2 * n);
+        for &[s, _, o] in &edges {
+            nodes.push((s, AtomicU64::new(0)));
+            nodes.push((o, AtomicU64::new(0)));
         }
         nodes.sort_unstable_by_key(|x| x.0);
         nodes.dedup_by_key(|x| x.0);

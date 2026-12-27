@@ -2159,7 +2159,7 @@ impl Builder {
         hot: Vec<u64>,
         plan: &Plan,
         rdf_type: Option<u64>,
-        resident: &mut Option<Vec<sort::Compact>>,
+        resident: &mut Option<correlations::SortedSpo>,
     ) -> Result<Vec<Built>> {
         let mut buf: Vec<R> = Vec::new();
         let loaded = AtomicU64::new(0);
@@ -2247,7 +2247,12 @@ impl Builder {
             }
             out
         };
-        *resident = R::retained_spo(buf);
+        *resident = Some(correlations::SortedSpo::retain(
+            buf,
+            self.full.as_ref().map(|f| f.shift),
+            &self.metadata,
+            &|| self.interrupted(),
+        )?);
         Ok(out)
     }
 
@@ -3880,11 +3885,16 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn parallel_default_graph_orders_match_serial_members_and_statistics() {
-        let build = |workers, wide| {
+        let build = |workers, wide, spill| {
             let dir = tempfile::tempdir().unwrap();
-            let opts = BuildOptions::new()
+            let mut opts = BuildOptions::new()
                 .with_threads(workers)
                 .with_memory_budget(7 << 30);
+            opts.batch_quads = Some(1 << 15);
+            opts.hot_key_bytes = Some(0);
+            if spill {
+                opts.sort_mem_quads = Some(1 << 15);
+            }
             let b = Builder::new(dir.path(), opts).unwrap();
             let mut enc = b.encoder(b.new_scope());
             // One full writer batch plus duplicates. All objects of a
@@ -3913,9 +3923,12 @@ mod tests {
                 .map(|(_, f)| f.clone())
                 .collect::<Vec<_>>()
         };
-        let serial = build(1, false);
-        assert_eq!(build(6, false), serial);
-        assert_eq!(build(6, true), serial);
+        // The external build samples from the written SPO blocks. The
+        // in-memory builds must select identical rows and expand grid ids.
+        let serial = build(1, false, false);
+        assert_eq!(build(6, false, false), serial);
+        assert_eq!(build(6, true, false), serial);
+        assert_eq!(build(1, false, true), serial);
     }
 
     #[test]

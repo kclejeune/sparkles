@@ -539,6 +539,45 @@ pub(crate) fn node_sets_with_links(
     )
 }
 
+/// An in-memory sort ends in SPO order. Capture the link sample before
+/// releasing wide rows or deciding whether the compact rows fit the scan.
+#[derive(Default)]
+pub(super) struct SortedSpo {
+    compact: Option<Vec<super::sort::Compact>>,
+    sample: Option<Vec<[u64; 3]>>,
+}
+
+impl SortedSpo {
+    pub(super) fn retain<R: super::sort::Row>(
+        rows: Vec<R>,
+        shift: Option<u8>,
+        metadata: &Mutex<sparkles_budget::MemoryLease>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        // The sample lives across the end of the sort and the node pass.
+        // If the metadata grant is full, use the ordinary block reader.
+        let bytes = (links::LIMIT * size_of::<[u64; 3]>()) as u64;
+        let sample = if rows.len() >= links::LIMIT && metadata.lock().try_grow(bytes).is_ok() {
+            let mut edges = Vec::with_capacity(links::LIMIT);
+            for i in 0..links::LIMIT {
+                if i.is_multiple_of(256) {
+                    check()?;
+                }
+                let at = links::position(i, rows.len() as u64, links::LIMIT);
+                let [s, p, o, _] = rows[at as usize].expand(shift);
+                edges.push([s, p, o]);
+            }
+            Some(edges)
+        } else {
+            None
+        };
+        Ok(Self {
+            compact: R::retained_spo(rows),
+            sample,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn node_sets_budgeted(
     dir: &Path,
@@ -547,14 +586,15 @@ pub(super) fn node_sets_budgeted(
     seen: usize,
     bytes: usize,
     predicates: &[super::PredicateStat],
-    resident: Option<Vec<super::sort::Compact>>,
+    resident: Option<SortedSpo>,
     full: Option<&crate::format6::writer::full::Full>,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest, links::Links)> {
     let mut spo = Columns::open(dir, Perm::Spo, bytes / 10, full)?;
     // Use only the mapping allowance already reserved for SPO. In
     // particular, never take memory from the node sets or OPS scratch.
-    if let Some(rows) = resident
+    let SortedSpo { compact, sample } = resident.unwrap_or_default();
+    if let Some(rows) = compact
         && rows.len() as u64 == spo.rows
         && rows.capacity() <= bytes / 10 / size_of::<super::sort::Compact>()
     {
@@ -598,7 +638,7 @@ pub(super) fn node_sets_budgeted(
     let _link_credit = pool
         .reserve(links::scratch(rows / 2, predicates.len()))
         .map_err(memory::refused)?;
-    let sample = links::Sample::new(&spo, rows / 2, predicates, interrupted)?;
+    let sample = links::Sample::new(&spo, rows / 2, predicates, sample, interrupted)?;
     let first = count_pass(
         Some(&sample),
         &spo,
