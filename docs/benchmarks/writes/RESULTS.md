@@ -40,6 +40,33 @@ The comparative `updates` mode (`mise run bench 100000 .artifacts/bench --mode u
 
 *Measured on Forge. Revisions, dates and a second 1.05M pair (778 vs 809 commits/s) appear in [Run environment](#run-environment).*
 
+#### Persistent HTTP write dispatch
+
+Persistent SPARQL writes previously ran a `no_wait` attempt on the Tokio worker thread,
+which could still seal and drive a durability fence in place. The server now dispatches
+persistent HTTP SPARQL writes to the blocking pool before parsing, so one blocking task
+parses, commits and builds the response while eligible in-memory updates and dry runs
+keep the in-place path (`f6c5933e7`, measured as `a6a7b8d2f` against `e6a888073`).
+
+The table compares `e6a888073` against `a6a7b8d2f` on quiet `forge` Intel hardware
+(`rustc 1.99.1`, `mbx 2.4.0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, identical `.comment` and
+no `.debug_info`). Five balanced ABBA blocks ran 10 fresh processes per arm and operation
+on a 100,000-person dataset with 200 warmup commits and 2,000 measured single-triple
+commits per process, pinning the server to CPUs `0-11` and the client to CPUs `12-13`.
+All 10 processes per arm stayed fast with median latency below 1,000 µs. Overhead is
+mean request latency minus mean sync time, and the delta is the median block
+difference with a 95% confidence interval over five blocks.
+
+| Operation | Base p50 (µs) | Tip p50 (µs) | Base sync (µs) | Tip sync (µs) | Base overhead (µs) | Tip overhead (µs) | Overhead delta (95% CI, µs) | Fast / runs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `literal` | 485 | **449** | 255 | 251 | 243 | **211** | **−34** [−46, −17] | 10/10 |
+| `iri` | 472 | **454** | 248 | 241 | 235 | **223** | **−21** [−54, −2] | 10/10 |
+| `delete` | 486 | **444** | 245 | 236 | 251 | **212** | **−44** [−48, −28] | 10/10 |
+
+Every operation improved with its 95% confidence interval strictly below zero. This run
+covered default persistent HTTP writes without secondary indexes. Indexed cases,
+ungrouped single-writer mode and annotation controls remain open for item 1490.
+
 ### Serial writes with reader work
 
 The [bounded assessment](../2026-10-25-durable-write-assessment-forge.json) used `4f2e1633` before write-through fences. At 10.5M triples, serial literal insert medians were 1.254 and 1.167 ms for Sparkles (about 0.25 ms direct sync) against 0.625 and 0.594 ms for unsynced Oxigraph.
@@ -532,6 +559,7 @@ Inferred-view rounds matched one-off queries (17.5 ms RDFS team sizes, 6.3 ms RD
 | Counted windows and views maintained at commit | `forge` (Intel Core i5-13500, CPUs 0–11, 12 Rayon threads) | Sparkles `77f79b095` against `8aa3e48d3`, 2026-12-25 | [2026-12-25-ordered-windows-commit-views-forge](runs/2026-12-25-ordered-windows-commit-views-forge/README.md) |
 | Incremental view gate baseline | `forge` (12 Rayon threads) | Sparkles `64391e7f` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-incr-gate-forge-64391e7f/record.json), [run.sh.txt](runs/2026-11-01-incr-gate-forge-64391e7f/run.sh.txt) |
 | Pre-Wave D write churn screen and cold reopen parity | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision | [README.md](../synthetic/records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](../synthetic/records/step4-baseline-b6365e2e8/atlas-writes-results.txt), [summary](../synthetic/RESULTS.md#quiet-atlas-write-screen-and-reopen-durability) |
+| Persistent HTTP write dispatch (item 1490, 100k people) | `forge` (Intel, Linux `7.3.3`, quiet, CPUs `0-11` server and `12-13` client) | Base `e6a888073` vs. `a6a7b8d2f` (`f6c5933e7`), `rustc 1.99.1`, `CARGO_PROFILE_RELEASE_DEBUG=0`, 5 ABBA blocks | Inline A/B summary (raw outputs archived in `.artifacts/forge-ab/`) |
 
 <!-- Immutable run records link to these historical fragments. -->
 
