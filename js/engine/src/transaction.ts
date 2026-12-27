@@ -154,8 +154,12 @@ export class Transaction extends Queryable {
     this.inflight++;
     try {
       const value = await request;
-      if (signal?.aborted) throw signal.reason;
-      if (timedOut) throw new QueryTimeoutError();
+      if (signal?.aborted || timedOut) {
+        // nobody receives the result of a request that was stopped as it answered
+        const handle = value as { close?(): Promise<void> } | null;
+        if (typeof handle?.close === 'function') await handle.close().catch(() => {});
+        throw timedOut && !signal?.aborted ? new QueryTimeoutError() : signal!.reason;
+      }
       return value;
     } catch (e) {
       if (signal?.aborted) throw signal.reason;

@@ -16,7 +16,8 @@ import { propTest } from '@anomaly/tear/pbt/node';
 const addon = fileURLToPath(new URL('./fixtures/memory-addon.cjs', import.meta.url));
 process.env.SPARKLES_NODE_NATIVE = addon;
 const { control } = createRequire(import.meta.url)(addon);
-const { Catalog, Dataset, Repository, factory } = await import('../dist/index.js');
+const { Catalog, Dataset, Repository, factory, parse, serialize } =
+  await import('../dist/index.js');
 
 const options = { seed: 20261227, failureDir: 'none', maxRuns: 1500, timeout: 120_000 };
 const S = factory.namedNode('urn:s');
@@ -183,6 +184,12 @@ const CALLS = {
     [['a', 'b'], operation],
   ],
   restoreToDir: [({ repository }, o) => repository.restoreToDir('saved', 'path', o), [operation]],
+  // streams of RDF, which start with their first read
+  parse: [
+    (_, o) => first(parse('', o), 9),
+    [{ timeout: 60_000, format: 'ttl', baseIri: 'urn:base', lenient: true }],
+  ],
+  serialize: [(_, o) => text(serialize([quad(1)], o)), [{ timeout: 60_000, format: 'nt' }]],
   // openings, whose options the handles keep
   openDataset: [
     async (_, o) => {

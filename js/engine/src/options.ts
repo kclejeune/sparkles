@@ -326,19 +326,33 @@ export function wireObject(options: QueryOptions | UpdateOptions, cancel?: Nativ
     throw new InvalidInputError('timeout must be a nonnegative integer');
   return object;
 }
+/** Options that calls read by name, so an object may also inherit them or hide them from a copy. */
+const NAMED = [
+  ...['signal', 'timeout', 'onProgress', 'noWait', 'ifHead', 'at', 'dryRun', 'message'],
+  ...['after', 'batch', 'factory'],
+];
 /**
  * A copy of the options that a call reads again after it has returned, since the caller may
  * change its object meanwhile. The arrays, records and dates that options hold are copied too.
  */
 export function capture<T extends object>(options: T): T {
   if (Object.prototype.toString.call(options) !== '[object Object]') return options;
-  const copy = (value: unknown) => {
+  const copy = (key: string, value: unknown) => {
+    // a data factory is an object to call, whatever its prototype
+    if (key === 'factory') return value;
     if (Array.isArray(value)) return [...value];
     if (value instanceof Date) return new Date(value);
-    const plain = value && Object.getPrototypeOf(value) === Object.prototype;
-    return plain ? { ...(value as object) } : value;
+    if (typeof value !== 'object' || value === null) return value;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null ? { ...value } : value;
   };
-  return Object.fromEntries(Object.entries(options).map(([k, v]) => [k, copy(v)])) as T;
+  const captured = Object.fromEntries(Object.entries(options).map(([k, v]) => [k, copy(k, v)]));
+  for (const key of NAMED) {
+    if (key in captured) continue;
+    const value = (options as Record<string, unknown>)[key];
+    if (value !== undefined) captured[key] = copy(key, value);
+  }
+  return captured as T;
 }
 export function updateResult(text: string): UpdateResult {
   const v = JSON.parse(text);

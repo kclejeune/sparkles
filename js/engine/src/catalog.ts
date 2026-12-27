@@ -286,6 +286,8 @@ export class Catalog {
     const { signal, timeout, onProgress } = options;
     const captured: OperationOptions & { jobs: boolean } = { timeout, jobs };
     const wire = wireOptions(captured);
+    // first, since it throws for a callback that is not a function
+    const progress = makeProgress(onProgress);
     await this.checkFamily(source);
     this.check();
     signal?.throwIfAborted();
@@ -301,7 +303,6 @@ export class Catalog {
             timedOut = true;
             abort();
           }, timeout);
-    const progress = makeProgress(onProgress);
     return this.track(
       (async () => {
         try {
@@ -380,6 +381,8 @@ export class Catalog {
     this.check();
     // The caller may change its object before the restore ends.
     const { signal, timeout } = options;
+    // before the signal and the timer, since it throws for a callback that is not a function
+    const progress = makeProgress(options.onProgress);
     signal?.throwIfAborted();
     const cancel = new native.Cancellation();
     this.tokens.add(cancel);
@@ -393,7 +396,6 @@ export class Catalog {
             timedOut = true;
             abort();
           }, timeout);
-    const progress = makeProgress(options.onProgress);
     try {
       const handle = await this.handle.restore(
         repository.nativeHandle(),

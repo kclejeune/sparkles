@@ -330,6 +330,17 @@ test('repository backup handles round trip independent restored identity', async
     await rm(path, { recursive: true, force: true });
   }
 });
+test('a transaction checks an ifHead that its options inherit', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  await ds.update('INSERT DATA { <urn:s> <urn:p> 1 }');
+  const write = (tx) => tx.update('INSERT DATA { <urn:s> <urn:p> 2 }');
+  for (const options of [
+    Object.create({ ifHead: 0n }),
+    Object.defineProperty({}, 'ifHead', { value: 0n }),
+  ])
+    await assert.rejects(ds.transaction(write, options), ConflictError);
+  assert.equal(await ds.count(), 1n);
+});
 test('a change feed starts after the given commit', { timeout: 30000 }, async (t) => {
   const ds = t.resource(Dataset.memory());
   const { receipt } = await ds.update('INSERT DATA { <urn:s> <urn:p> 1 }');

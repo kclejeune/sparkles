@@ -105,9 +105,19 @@ import { Repository } from './repository.js';
  * The options of a write that commits before the addon answers, so an abort, a timeout or a
  * close that comes with the answer must not report it as failed.
  */
-const published = (options: OperationOptions): OperationOptions & { publishedWins: true } => ({
-  ...options,
+const published = ({
+  signal,
+  timeout,
+}: OperationOptions): OperationOptions & { publishedWins: true } => ({
+  signal,
+  timeout,
   publishedWins: true,
+});
+
+/** What a load answers from the addon's wire form. */
+const loaded = (result: { inserted: string; receipt: any }) => ({
+  inserted: BigInt(result.inserted),
+  receipt: receiptOf(result.receipt)!,
 });
 
 export class Dataset extends Queryable implements QueryAdministration {
@@ -387,7 +397,8 @@ export class Dataset extends Queryable implements QueryAdministration {
     // Native compaction flushes final progress after publishing. That callback
     // can abort the signal or close the dataset before the promise settles.
     const runOptions = {
-      ...options,
+      signal: options.signal,
+      timeout: options.timeout,
       answersWhenStopped,
       publishedWins:
         op === 'compact' || (lock && /^(jobs|gate|views)\.|^queries\.update$/.test(op)),
@@ -841,7 +852,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     options = {
       baseIri: this.queryDefaults.baseIri,
       prefixes: this.queryDefaults.prefixes,
-      ...options,
+      ...capture(options),
     };
     const handle = await this.run<NativePreparedQuery>(options, () =>
       this.handle.prepare(
@@ -1102,7 +1113,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     ]);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use update dryRun');
-    options = { ...options };
+    options = capture(options);
     const started = performance.now();
     const handle = await this.run<NativeTransaction>(
       options,
@@ -1202,7 +1213,7 @@ export class Dataset extends Queryable implements QueryAdministration {
             true,
           ),
         );
-        return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+        return loaded(result);
       } finally {
         progress.stop();
       }
@@ -1286,10 +1297,12 @@ export class Dataset extends Queryable implements QueryAdministration {
             // The worker's own answer is the load's: its receipt when it committed before
             // the input ended, or the error that stopped it.
             const result = JSON.parse(await upload.finish(progress.callback));
-            return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+            return loaded(result);
           } catch (e) {
             upload.abort();
-            await upload.finish().catch(() => {});
+            // the worker may have committed before it heard of the stop
+            const committed = await upload.finish().catch(() => undefined);
+            if (committed !== undefined) return loaded(JSON.parse(committed));
             throw e;
           } finally {
             signal.removeEventListener('abort', abort);
@@ -1332,7 +1345,7 @@ export class Dataset extends Queryable implements QueryAdministration {
           true,
         ),
       );
-      return { inserted: BigInt(result.inserted), receipt: receiptOf(result.receipt)! };
+      return loaded(result);
     } finally {
       progress.stop();
     }

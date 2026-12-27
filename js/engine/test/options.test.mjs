@@ -4,13 +4,15 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const addon = fileURLToPath(new URL('./fixtures/memory-addon.cjs', import.meta.url));
 process.env.SPARKLES_NODE_NATIVE = addon;
 const { control } = createRequire(import.meta.url)(addon);
-const { Catalog, Dataset, Repository } = await import('../dist/index.js');
+const { Catalog, Dataset, Repository, factory, parse, serialize } =
+  await import('../dist/index.js');
 
 const UPDATE = 'INSERT DATA { <urn:s> <urn:p> 1 }';
 const turn = () => new Promise((resolve) => setImmediate(resolve));
@@ -60,4 +62,104 @@ test('a queued transaction update keeps the options that it was called with', as
   assert.equal(JSON.parse(sent[1][2]).baseIri, 'urn:first');
   await tx.rollback();
   await ds.close();
+});
+
+// options that a class or a shared default object gives, which a spread would drop
+const SHAPES = {
+  inherited: (options) => Object.create(options),
+  'non-enumerable': (options) =>
+    Object.defineProperties(
+      {},
+      Object.fromEntries(Object.entries(options).map(([key, value]) => [key, { value }])),
+    ),
+};
+const quad = factory.quad(
+  factory.namedNode('urn:s'),
+  factory.namedNode('urn:p'),
+  factory.literal(''),
+);
+for (const [shape, shaped] of Object.entries(SHAPES)) {
+  test(`${shape} signals and timeouts stop a call`, async () => {
+    control.reset();
+    control.wait = turn;
+    const catalog = Catalog.memory();
+    const ds = await catalog.create('d');
+    const stalled = async function* () {
+      yield '';
+      await new Promise(() => {});
+    };
+    const calls = {
+      update: (o) => ds.update(UPDATE, o),
+      addAll: (o) => ds.addAll([quad], o),
+      transaction: (o) => ds.transaction((tx) => tx.add(quad), o),
+      load: (o) => ds.load('', o),
+      'a streaming load': (o) => ds.load(stalled(), o),
+      loadFiles: (o) => ds.loadFiles(['a'], o),
+      prepare: (o) => ds.prepare('ASK {}', o),
+      compact: (o) => ds.compact(o),
+      changes: (o) => ds.changes(o).next(),
+      dumpToString: (o) => ds.dumpToString(o),
+      parse: (o) => parse(stalled(), o).next(),
+      serialize: async (o) => new Response(serialize([quad], o)).text(),
+    };
+    for (const [name, call] of Object.entries(calls)) {
+      const signal = AbortSignal.abort(new Error('stopped'));
+      await assert.rejects(async () => call(shaped({ signal })), { message: 'stopped' }, name);
+    }
+    control.wait = () => new Promise((resolve) => setTimeout(resolve, 50));
+    for (const name of ['update', 'addAll', 'load', 'a streaming load', 'prepare', 'parse'])
+      await assert.rejects(
+        calls[name](shaped({ timeout: 5 })),
+        { name: 'QueryTimeoutError' },
+        name,
+      );
+    control.wait = turn;
+    assert.equal(await ds.count(), 0n);
+    await catalog.close();
+  });
+  test(`${shape} controls of a transaction reach the addon`, async () => {
+    control.reset();
+    control.wait = turn;
+    const ds = Dataset.memory();
+    await ds.addAll([quad], shaped({ ifHead: 0n, noWait: true, message: 'm' }));
+    const [, wire] = control.log.find(([call]) => call === 'NativeDataset.begin');
+    assert.deepEqual(JSON.parse(wire), { ifHead: '0', noWait: true, message: 'm' });
+    await ds.close();
+  });
+}
+
+test('records without a prototype are copied', async () => {
+  control.reset();
+  control.wait = turn;
+  const ds = Dataset.memory();
+  const prefixes = Object.assign(Object.create(null), { a: 'urn:first' });
+  const running = ds.algorithms.run({ algorithm: 'pageRank' }, { prefixes });
+  prefixes.a = 'urn:second';
+  await (await running).close();
+  const [, , wire] = control.log.find(([call]) => call === 'NativeDataset.query');
+  assert.deepEqual(JSON.parse(wire).prefixes, { a: 'urn:first' });
+  await ds.close();
+});
+
+test('a clone or a restore with an invalid progress callback leaves nothing behind', async () => {
+  control.reset();
+  control.wait = turn;
+  const catalog = Catalog.memory();
+  const ds = await catalog.create('d');
+  const repository = await Repository.open({ name: 'r', type: 'fs', path: 'unused' });
+  await ds.backups(repository).create('saved');
+  const { signal } = new AbortController();
+  const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
+  const running = timers();
+  const options = { signal, timeout: 60_000, onProgress: 'invalid' };
+  for (const call of [
+    () => catalog.clone('d', 'made', options),
+    () => catalog.restore(repository, 'saved', 'made', options),
+  ]) {
+    await assert.rejects(call, TypeError);
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    assert.equal(timers(), running);
+  }
+  await catalog.close();
+  await repository.close();
 });

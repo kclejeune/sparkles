@@ -313,7 +313,9 @@
 - Calls of `@sparkles-rdf/engine` and `client.request()` read their options once, so a
   caller may change its options object while a call runs.
 - Updates, loads, clones and restores of the engine report their result once they have
-  committed, even if an abort, a timeout or a close races with the answer.
+  committed, even if an abort or a timeout races with the answer. Closing the dataset does
+  not hide a committed update or load either. A clone or restore still fails when its
+  catalog closes first, although the catalog may hold the new dataset.
 - A transaction that begins while its dataset closes no longer keeps the writer, and results
   that arrive after their transaction or dataset ended are closed. A failed match that
   nobody reads no longer raises an unhandled rejection.

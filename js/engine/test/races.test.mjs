@@ -116,6 +116,54 @@ for (const [name, start] of Object.entries({
       });
     });
 
+test('a query of a transaction that an abort overtakes leaves no result open', async () => {
+  await atEachStep(async (step) => {
+    const ds = Dataset.memory();
+    await ds.addAll([quad(1), quad(2), quad(3)]);
+    const tx = await ds.beginTransaction();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const started = outcome(tx.query(SELECT, { batchSize: 1, signal }));
+    await steps(step);
+    controller.abort(new Error('stopped'));
+    const { value, error } = await started;
+    if (error) assert.equal(error.message, 'stopped');
+    await turn();
+    // the transaction is still open, so it did not close the result itself
+    assert.equal(control.open().results, 0, `step ${step}`);
+    if (value) await assert.rejects(value.toArray(), { message: 'stopped' });
+    await tx.rollback();
+    await ds.close();
+  });
+});
+
+test('a streaming load reports what it stored when an abort or a close overtakes it', async () => {
+  for (const end of ['abort', 'close']) {
+    const seen = new Set();
+    await atEachStep(async (step) => {
+      const catalog = Catalog.memory();
+      const ds = await catalog.create('d');
+      const other = await catalog.get('d');
+      // the worker commits at this chunk, while the input stalls
+      const input = (async function* () {
+        yield 'commit';
+        await new Promise(() => {});
+      })();
+      const controller = new AbortController();
+      const load = outcome(ds.load(input, { format: 'nt', signal: controller.signal }));
+      await steps(step);
+      if (end === 'abort') controller.abort(new Error('stopped'));
+      else await ds.close();
+      const { value, error } = await load;
+      assert.equal(await other.count(), error ? 0n : 1n, `${end} at step ${step}: ${error}`);
+      if (value) assert.equal(value.inserted, 1n);
+      seen.add(error === undefined);
+      await catalog.close();
+    });
+    assert.equal(seen.size, 2, 'the abort came both before and after the commit');
+  }
+});
+
 test('a transaction that begins while its dataset closes frees the writer', async () => {
   await atEachStep(async (step) => {
     const catalog = Catalog.memory();

@@ -9,6 +9,7 @@ import {
   encodeTerm,
   nativeError,
 } from '@sparkles-rdf/common';
+import { capture } from './options.js';
 import { native, type NativeRdfParser, type NativeRdfSerializer } from './native.js';
 
 export type RdfInput =
@@ -179,6 +180,8 @@ export function parse(
   input: RdfInput,
   options: ParseOptions = {},
 ): AsyncIterableIterator<RDF.Quad> {
+  // The input is read from the first `next()`, when the caller may have changed its object.
+  options = capture(options);
   let life: Lifetime | undefined;
   let handle: NativeRdfParser | undefined;
   let ended = false;
@@ -284,6 +287,7 @@ export function serialize(
   quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>,
   options: SerializeOptions = {},
 ): ReadableStream<Uint8Array> {
+  options = capture(options);
   const life = new Lifetime(options);
   let handle: NativeRdfSerializer | undefined;
   try {

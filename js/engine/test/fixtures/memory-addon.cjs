@@ -244,6 +244,42 @@ class ByteStream {
   close() {}
 }
 
+/** Parses any input to one quad. */
+class NativeRdfParser {
+  #cancel;
+  #rows = 1;
+  constructor(options, cancel) {
+    control.log.push(['NativeRdfParser', options]);
+    this.#cancel = cancel;
+  }
+  push() {
+    return answer(this.#cancel);
+  }
+  end() {}
+  async nextQuads() {
+    await answer(this.#cancel);
+    if (this.#rows-- <= 0) return null;
+    const node = (value) => ({ termType: 'NamedNode', value });
+    const graph = { termType: 'DefaultGraph', value: '' };
+    const quad = { termType: 'Quad', value: '', subject: node('urn:s'), predicate: node('urn:p') };
+    return [JSON.stringify({ ...quad, object: node('urn:o'), graph })];
+  }
+  close() {}
+}
+/** Serializes any quads to the text of a `ByteStream`. */
+class NativeRdfSerializer {
+  #bytes = new ByteStream();
+  constructor(options) {
+    control.log.push(['NativeRdfSerializer', options]);
+  }
+  async push() {}
+  end() {}
+  nextBytes() {
+    return this.#bytes.next();
+  }
+  close() {}
+}
+
 class NativeTransaction {
   #store;
   #terms;
@@ -483,11 +519,26 @@ class NativeDataset {
   }
   async loadStart(_options, cancel) {
     await answer(cancel);
-    const receipt = { inserted: '0', receipt: this.#store.receipt(0, 0) };
+    const store = this.#store;
+    let inserted = 0;
+    let stop;
+    const stopped = new Promise((resolve) => (stop = resolve));
     return {
-      push: () => answer(cancel),
-      finish: async () => (await answer(cancel), JSON.stringify(receipt)),
-      stopped: () => new Promise(() => {}),
+      // the worker commits at a chunk `commit`, before the input ends, as it does once a
+      // compressed body is complete
+      async push(bytes) {
+        await answer(cancel);
+        if (bytes.toString() !== 'commit') return;
+        inserted = update(store, store.quads, 'INSERT DATA { <urn:s> <urn:p> 1 }')[0];
+        store.seq++;
+        await control.wait();
+        stop();
+      },
+      async finish() {
+        await (inserted ? control.wait() : answer(cancel));
+        return JSON.stringify({ inserted, receipt: store.receipt(inserted, 0) });
+      },
+      stopped: () => stopped,
       abort() {},
     };
   }
@@ -619,6 +670,8 @@ control.reset = () => {
   NativeDataset.open.clear();
 };
 exports.Cancellation = Cancellation;
+exports.NativeRdfParser = NativeRdfParser;
+exports.NativeRdfSerializer = NativeRdfSerializer;
 exports.NativeDataset = {
   memory: (options) => {
     control.log.push(['memory', options]);
