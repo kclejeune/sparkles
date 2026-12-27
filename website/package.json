@@ -50,5 +50,14 @@
     "typescript": "^5.9.3",
     "wrangler": "^4.95.0"
   },
+  "pnpm": {
+    "overrides": {
+      "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1",
+      "css-select@<7.0.0": "^7.0.0",
+      "css-what@<8.1.0": "^8.1.0",
+      "fflate@>=0.7.0 <0.7.5": "0.7.5",
+      "katex@<0.18.2": "^0.18.2"
+    }
+  },
   "description": "Sparkles product and documentation site at https://sparkles.kclj.io, deployed to Cloudflare Workers static assets."
 }
