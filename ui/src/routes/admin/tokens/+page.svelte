@@ -1,11 +1,12 @@
 <script lang="ts">
   import PageActions from '$components/PageActions.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { LatestRun } from '$lib/supersede';
   import { errorMessage } from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import * as authApi from '$lib/auth-api';
-  import { ALL_ACCESS, fmtExpires, scopeSummary, type Scope } from '$lib/auth';
+  import { ALL_ACCESS, fmtExpires, principalKey, scopeSummary, type Scope } from '$lib/auth';
   import { fmtRelative } from '$lib/format';
   import ConfirmDangerModal from '$components/ConfirmDangerModal.svelte';
   import Icon from '$components/Icon.svelte';
@@ -25,36 +26,69 @@
   let created = $state<(authApi.TokenInfo & { token: string }) | null>(null);
   let copied = $state(false);
 
-  const admin = $derived(auth.serverAdmin);
+  const caller = $derived(
+    auth.signedIn && !auth.rechecking && auth.error === null ? auth.who : null,
+  );
+  const admin = $derived(!!caller && auth.serverAdmin);
+  const lists = new LatestRun();
+  let lifetime: AbortSignal | undefined;
+  let refusedList: string | null = null;
+
+  // The HTTP client handles 401 before it returns to the page. A late refusal
+  // must not invalidate a newer view or a replacement session.
+  function tokenRequest(signal: AbortSignal, operation: 'list' | 'write') {
+    return {
+      signal,
+      onUnauthorized: () => {
+        if (signal.aborted) return;
+        if (operation === 'list') refusedList = principalKey(caller);
+        void auth.unauthorized();
+      },
+    };
+  }
 
   async function refresh() {
+    if (!caller || !lifetime || lifetime.aborted) return;
+    const all = showAll && admin;
+    const current = lists.claim('tokens');
+    const signal = AbortSignal.any([lifetime, lists.signal('tokens')!]);
+    const active = () => current() && !signal.aborted && all === showAll && (!all || admin);
     loading = true;
+    loadError = null;
+    tokens = [];
     try {
-      tokens = await authApi.listTokens(showAll && admin);
-      loadError = null;
+      const result = await authApi.listTokens(all, tokenRequest(signal, 'list'));
+      if (active()) tokens = result;
     } catch (e) {
-      loadError = errorMessage(e);
+      if (active()) loadError = errorMessage(e);
     } finally {
-      loading = false;
+      if (active()) loading = false;
     }
   }
 
   async function create() {
+    const signal = lifetime;
+    if (creating || !caller?.canMintTokens || !signal || signal.aborted) return;
     creating = true;
     try {
-      created = await authApi.mintToken({
-        name,
-        datasets: scope.datasets,
-        server: scope.server,
-        expiresIn,
-      });
+      const result = await authApi.mintToken(
+        {
+          name,
+          datasets: scope.datasets,
+          server: scope.server,
+          expiresIn,
+        },
+        tokenRequest(signal, 'write'),
+      );
+      if (signal.aborted) return;
+      created = result;
       createOpen = false;
       copied = false;
       await refresh();
     } catch (e) {
-      toasts.error('Could not create the token', e);
+      if (!signal.aborted) toasts.error('Could not create the token', e);
     } finally {
-      creating = false;
+      if (!signal.aborted) creating = false;
     }
   }
 
@@ -65,28 +99,31 @@
 
   async function revoke() {
     const t = revoking;
-    if (!t) return;
+    const signal = lifetime;
+    if (!t || revokeBusy || !caller || !signal || signal.aborted) return;
     revokeBusy = true;
     revokeError = null;
     try {
-      await authApi.revokeToken(t.id);
+      await authApi.revokeToken(t.id, tokenRequest(signal, 'write'));
+      if (signal.aborted) return;
       toasts.push('success', `Token ${t.name} revoked`);
       if (revoking === t) revoking = null;
       await refresh();
     } catch (e) {
-      revokeError = `Could not revoke the token: ${errorMessage(e)}`;
+      if (!signal.aborted) revokeError = `Could not revoke the token: ${errorMessage(e)}`;
     } finally {
-      revokeBusy = false;
+      if (!signal.aborted) revokeBusy = false;
     }
   }
 
   async function copy() {
-    if (!created) return;
+    const token = created;
+    if (!token) return;
     try {
-      await navigator.clipboard.writeText(created.token);
-      copied = true;
+      await navigator.clipboard.writeText(token.token);
+      if (created === token) copied = true;
     } catch {
-      copied = false;
+      if (created === token) copied = false;
     }
   }
 
@@ -95,9 +132,41 @@
       v ?? ''
     ] ?? v;
 
-  onMount(async () => {
-    await auth.ensure();
-    await refresh();
+  onMount(() => void auth.ensure());
+
+  // A recheck ends the previous caller's work immediately, even if the same
+  // account returns. Never carry a secret, a confirmation or the all-owner view over.
+  $effect(() => {
+    if (!caller) return;
+    const page = new AbortController();
+    lifetime = AbortSignal.any([auth.tenure, page.signal]);
+    // A 401 triggers a caller check. If the same caller returns, wait for
+    // an explicit refresh instead of looping between the list and whoami.
+    if (refusedList === principalKey(caller)) {
+      loadError = 'The server refused the request. Refresh to try again.';
+    } else {
+      untrack(() => void refresh());
+    }
+    refusedList = null;
+    return () => {
+      page.abort();
+      lists.abortAll();
+      tokens = [];
+      loading = false;
+      showAll = false;
+      loadError = null;
+      revoking = null;
+      revokeBusy = false;
+      revokeError = null;
+      createOpen = false;
+      creating = false;
+      created = null;
+      copied = false;
+      name = 'token';
+      expiresIn = '30d';
+      scope = ALL_ACCESS;
+      search = '';
+    };
   });
   import { useCommands, useSearchField } from '$lib/launcher.svelte';
   let search = $state('');
@@ -107,7 +176,7 @@
     {
       id: 'tokens.new',
       label: 'New token',
-      active: () => !!auth.who?.canMintTokens,
+      active: () => !!caller?.canMintTokens,
       run: () => {
         createOpen = true;
       },
@@ -140,10 +209,10 @@
           <input type="checkbox" bind:checked={showAll} onchange={refresh} /> All tokens
         </label>
       {/if}
-      <button class="btn" onclick={refresh} disabled={loading}>
+      <button class="btn" onclick={refresh} disabled={loading || !caller}>
         <Icon name="refresh" size={14} /> Refresh
       </button>
-      {#if auth.who?.canMintTokens}
+      {#if caller?.canMintTokens}
         <button class="btn primary" data-primary onclick={() => (createOpen = true)}>
           <Icon name="plus" size={14} /> New token
         </button>
@@ -229,7 +298,7 @@
 </ConfirmDangerModal>
 
 <Modal bind:open={createOpen} title="New API token" width={480}>
-  <TokenScopeForm who={auth.who} bind:name bind:expiresIn bind:scope />
+  <TokenScopeForm who={caller} bind:name bind:expiresIn bind:scope />
   {#snippet actions()}
     <button class="btn" onclick={() => (createOpen = false)}>Cancel</button>
     <button class="btn primary" onclick={create} disabled={creating || !name.trim()}>

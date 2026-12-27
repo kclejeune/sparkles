@@ -48,9 +48,15 @@ export type TokenInfo = {
   grants?: string;
 };
 
-export async function listTokens(all = false): Promise<TokenInfo[]> {
+type TokenRequestOptions = { signal?: AbortSignal; onUnauthorized?: () => void };
+
+export async function listTokens(
+  all = false,
+  options: TokenRequestOptions = {},
+): Promise<TokenInfo[]> {
   const r = await json<{ tokens: TokenInfo[] }>(`/$/auth/tokens${all ? '?all=true' : ''}`, {
     cache: 'no-store',
+    ...options,
   });
   return r?.tokens ?? [];
 }
@@ -63,11 +69,14 @@ export type MintRequest = {
 };
 
 /** Mint a token; the response is the only time the token is shown. */
-export const mintToken = (m: MintRequest) =>
-  json<TokenInfo & { token: string }>('/$/auth/tokens', jsonInit('POST', { ...m, via: 'ui' }));
+export const mintToken = (m: MintRequest, options: TokenRequestOptions = {}) =>
+  json<TokenInfo & { token: string }>('/$/auth/tokens', {
+    ...jsonInit('POST', { ...m, via: 'ui' }),
+    ...options,
+  });
 
-export async function revokeToken(id: string) {
-  await request(`/$/auth/tokens/${enc(id)}`, { method: 'DELETE' });
+export async function revokeToken(id: string, options: TokenRequestOptions = {}) {
+  await request(`/$/auth/tokens/${enc(id)}`, { method: 'DELETE', ...options });
 }
 
 export type DeviceGrant = {
