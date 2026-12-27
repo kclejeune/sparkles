@@ -2211,12 +2211,47 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json(
 for_each_layout!(open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json);
 
 /// The ways a generation's log can be unreadable in the tests below.
-const UNREADABLE_LOGS: [&str; 4] = [
+const UNREADABLE_LOGS: [&str; 7] = [
     "I/O error",
     "damaged header",
     "future version",
     "damage before the last commit",
+    "repeated transaction",
+    "commit number going back",
+    "gap in the commit numbers",
 ];
+
+/// The indexes of the first and the last commit record of a log.
+fn commit_records(log: &[u8]) -> (usize, usize) {
+    let recs = log.as_chunks::<WAL_REC>().0;
+    let first = recs.iter().position(|r| r[0] == WAL_COMMIT).unwrap();
+    let last = recs.iter().rposition(|r| r[0] == WAL_COMMIT).unwrap();
+    assert!(first < last, "the log needs two commits");
+    (first, last)
+}
+
+/// The number in the commit record at index `at`.
+fn commit_number(log: &[u8], at: usize) -> u64 {
+    let rec = &log.as_chunks::<WAL_REC>().0[at];
+    u64::from_le_bytes(rec[9..17].try_into().unwrap())
+}
+
+/// Give the last commit of a log the number `seq`, under a valid checksum.
+fn renumber_last_commit(log: &mut [u8], seq: u64) {
+    let (_, last) = commit_records(log);
+    let recs = log.as_chunks_mut::<WAL_REC>().0;
+    let start = recs[..last]
+        .iter()
+        .rposition(|r| matches!(r[0], WAL_COMMIT | WAL_HEADER))
+        .unwrap()
+        + 1;
+    let data = recs[start..last].concat();
+    let (_, ts, kind, flags) = commit::open_wal_commit(&recs[last], &data)
+        .unwrap()
+        .unwrap();
+    let unfenced = recs[last][28];
+    commit::seal_wal_commit_unfenced(&mut recs[last], seq, ts, kind, flags, unfenced, &data);
+}
 
 /// Make the log at `path` unreadable in the way `case` names.
 fn make_log_unreadable(path: &Path, case: &str) {
@@ -2233,6 +2268,24 @@ fn make_log_unreadable(path: &Path, case: &str) {
         "future version" => b[8..12].copy_from_slice(&u32::MAX.to_le_bytes()),
         // the later commits prove that the damaged first one was durable
         "damage before the last commit" => b[WAL_REC + 1] ^= 0xff,
+        // the next cases keep every checksum valid, so that only the numbers are wrong
+        "repeated transaction" => {
+            let (first, last) = commit_records(&b);
+            let copy = b[WAL_REC..(first + 1) * WAL_REC].to_vec();
+            let at = (last + 1) * WAL_REC;
+            b.splice(at..at, copy);
+        }
+        "commit number going back" => {
+            // to the number of the base commit, as if the log held no commit
+            let (first, _) = commit_records(&b);
+            let base = commit_number(&b, first) - 1;
+            renumber_last_commit(&mut b, base);
+        }
+        "gap in the commit numbers" => {
+            let (_, last) = commit_records(&b);
+            let skipped = commit_number(&b, last) + 1;
+            renumber_last_commit(&mut b, skipped);
+        }
         _ => unreachable!("{case}"),
     }
     std::fs::write(path, b).unwrap();
@@ -2311,6 +2364,13 @@ fn an_unreadable_log_has_no_end(options: fn() -> StoreOptions) {
         let e = wal_end(&copy, &base).expect_err(case);
         assert!(e.to_string().contains("wal.log"), "{case}: {e}");
     }
+    // no commit follows the last possible number
+    let full = CommitInfo {
+        seq: u64::MAX,
+        ..base
+    };
+    let e = wal_end(&root.join(&cur), &full).unwrap_err();
+    assert!(e.to_string().contains("last possible commit"), "{e}");
     // a torn last commit was never acknowledged, so the log ends before it
     let copy = dir.path().join("torn");
     copy_dir(&root.join(&cur), &copy);

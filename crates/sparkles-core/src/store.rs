@@ -17235,8 +17235,9 @@ fn delta_ids_end<'a>(quads: impl IntoIterator<Item = &'a [Id; 4]>) -> u64 {
 /// for a missing log or one without commits. Damage that a later record proves durable is
 /// told from a torn tail by the rule of [`replay_wal`] (see [`wal_torn_from`]). A log that
 /// cannot be read, whose version this build does not read, or that is damaged before its
-/// tail is an error. It may hold commits, and callers decide from the end which
-/// generations nothing needs, so an unreadable log must not pass for an empty one.
+/// tail is an error, and so is a commit whose number does not follow the one before it.
+/// Such a log may hold commits past the end it seems to have, and callers decide from the
+/// end which generations nothing needs, so it must not pass for a shorter or empty one.
 pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
     let path = dir.join("wal.log");
     let buf = match std::fs::read(&path) {
@@ -17249,6 +17250,16 @@ pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
     let recs = buf.as_chunks::<WAL_REC>().0;
     let version = wal::committed_version_of(&buf, &path)?;
     let (mut end, mut txn_start) = (base.seq, 0usize);
+    // the number of the commit after `end`, which none can have past the last one
+    let next = |end: u64, i: usize| {
+        end.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!(
+                "{}: the record at byte {} follows the last possible commit {end}",
+                path.display(),
+                i * WAL_REC
+            ))
+        })
+    };
     for (i, rec) in recs.iter().enumerate() {
         match rec[0] {
             WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => continue,
@@ -17261,6 +17272,14 @@ pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
                 if let Some(Ok((seq, _, _, flags))) = commit::open_wal_commit(rec, data) {
                     // a sealed malformed binding is corruption, as it is to the replay
                     wal::configuration_records(data, version, flags)?;
+                    let expected = next(end, i)?;
+                    if seq != expected {
+                        return Err(Error::Corrupt(format!(
+                            "{}: commit {seq} at byte {} where commit {expected} is expected",
+                            path.display(),
+                            i * WAL_REC
+                        )));
+                    }
                     end = seq;
                     txn_start = i + 1;
                     continue;
@@ -17268,7 +17287,7 @@ pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
             }
             _ => {}
         }
-        if wal_torn_from(&buf, i, end + 1) {
+        if wal_torn_from(&buf, i, next(end, i)?) {
             break;
         }
         return Err(Error::Corrupt(format!(
