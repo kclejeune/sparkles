@@ -100,24 +100,44 @@ impl BuildPlan {
         let max_sort_quads = (share(1792) / 32).max(1);
         let flush_group = (bytes / (112 * MIB) / workers).clamp(1, 4);
         // Reserve the parse working set: worker slots (entries * 120 + flush scratch),
-        // LabelScope (512), HotKeys Bloom filter (64), metadata (96), line streams (128),
-        // and change tap. When the plan has spare headroom (e.g. 7 GiB on a 14 GiB host),
-        // let each worker buffer up to 2x quads (halving quad-triggered partial-vocab
-        // flushes) and expand HotKeys up to share(512) to capture more repeated IRIs.
-        let base_parse = workers * (entries * 120 + flush_group * 8 * MIB)
-            + share(512 + 64 + 96 + 128)
+        // LabelScope (512), metadata lease (128), line streams (128), and change tap.
+        // Account for HotKeys and its actual Bloom filter allocation before distributing
+        // spare bytes to 2x batch_quads and expanded HotKeys (up to share(512)).
+        let non_hot = workers * (entries * 120 + flush_group * 8 * MIB)
+            + share(512 + 128 + 128)
             + share(128).min(128 * MIB);
-        let spare = bytes.saturating_sub(base_parse.saturating_add(share(256)));
+        let base_hot = share(256);
+        let base_hot_total = base_hot.saturating_add(super::hotkeys::bloom_bytes(base_hot));
+        let spare = bytes.saturating_sub(non_hot.saturating_add(base_hot_total));
         let extra_quad_bytes = workers.saturating_mul(entries).saturating_mul(16);
-        let (max_batch_quads, hot_spare) = if entries >= 1 << 20 && extra_quad_bytes <= spare {
+        let (max_batch_quads, hot_budget_limit) = if entries >= 1 << 20 && extra_quad_bytes <= spare
+        {
             (
                 entries.saturating_mul(2).min(max_sort_quads),
-                spare - extra_quad_bytes,
+                bytes.saturating_sub(non_hot.saturating_add(extra_quad_bytes)),
             )
         } else {
-            (entries.min(max_sort_quads), spare)
+            (entries.min(max_sort_quads), bytes.saturating_sub(non_hot))
         };
-        let max_hot_bytes = share(256).saturating_add(hot_spare).min(share(512));
+        let mut max_hot_bytes = if hot_budget_limit <= base_hot_total {
+            base_hot
+        } else {
+            let cap = share(512);
+            let fit = if hot_budget_limit >= 5 * super::hotkeys::SEEN_BYTES {
+                hot_budget_limit.saturating_sub(super::hotkeys::SEEN_BYTES)
+            } else {
+                hot_budget_limit / 5 * 4
+            };
+            fit.clamp(base_hot, cap)
+        };
+        if max_hot_bytes > base_hot
+            && max_hot_bytes.saturating_add(super::hotkeys::bloom_bytes(max_hot_bytes))
+                > hot_budget_limit
+        {
+            max_hot_bytes = hot_budget_limit
+                .saturating_sub(super::hotkeys::bloom_bytes(max_hot_bytes))
+                .max(base_hot);
+        }
         #[cfg(test)]
         let sort_mem_quads = opts
             .sort_mem_quads
@@ -733,10 +753,37 @@ mod tests {
                     * (p.entries * 120
                         + p.batch_quads.saturating_sub(p.entries) * 16
                         + p.flush_group * 8 * MIB)
-                    + p.share(512 + 64 + 96 + 128)
+                    + p.share(512 + 128 + 128)
                     + p.hot_key_bytes
+                    + crate::builder::hotkeys::bloom_bytes(p.hot_key_bytes)
                     + p.change_tap_bytes()
                     <= p.bytes
+            );
+        }
+    }
+
+    #[test]
+    fn tight_explicit_budgets_account_for_full_metadata_and_actual_bloom() {
+        for (mib, expected_workers) in [(512usize, 2), (1024, 4), (2048, 8), (2816, 11)] {
+            let mut opts = BuildOptions {
+                threads: 20,
+                memory_budget: Some((mib * MIB) as u64),
+                ..Default::default()
+            };
+            let p = BuildPlan::for_capacity(&mut opts, None).unwrap();
+            assert_eq!(p.workers, expected_workers, "{mib} MiB");
+            let total = p.workers
+                * (p.entries * 120
+                    + p.batch_quads.saturating_sub(p.entries) * 16
+                    + p.flush_group * 8 * MIB)
+                + p.share(512 + 128 + 128)
+                + p.hot_key_bytes
+                + crate::builder::hotkeys::bloom_bytes(p.hot_key_bytes)
+                + p.change_tap_bytes();
+            assert!(
+                total <= p.bytes,
+                "{mib} MiB ({expected_workers} workers): parse total {total} > plan {} ({p:?})",
+                p.bytes
             );
         }
     }
@@ -780,8 +827,9 @@ mod tests {
                     * (plan.entries * 120
                         + plan.batch_quads.saturating_sub(plan.entries) * 16
                         + plan.flush_group * 8 * MIB)
-                    + plan.share(512 + 64 + 96 + 128)
+                    + plan.share(512 + 128 + 128)
                     + plan.hot_key_bytes
+                    + crate::builder::hotkeys::bloom_bytes(plan.hot_key_bytes)
                     + plan.change_tap_bytes()
                     <= plan.bytes
             );

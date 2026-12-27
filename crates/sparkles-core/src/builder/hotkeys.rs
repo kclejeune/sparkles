@@ -39,6 +39,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 const SHARDS: usize = 256;
 /// The bytes of the Bloom filter of seen keys, over all shards.
 pub(super) const SEEN_BYTES: usize = 64 << 20;
+
+/// Total bytes allocated across all shards for the seen-key Bloom filter at `budget`.
+pub(super) fn bloom_bytes(budget: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let words = (budget / 4).min(SEEN_BYTES) / (8 * SHARDS);
+    words.max(1) * 8 * SHARDS
+}
 /// The location and order arrays used to sort each hot id after parsing.
 const SORT_BYTES: u64 = 12;
 /// Skip long literals (e.g. multi-kilobyte abstracts) before touching the Bloom filter or
