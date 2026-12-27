@@ -89,13 +89,9 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn now(by: &str) -> Stamp {
-        Stamp::at(by, chrono::Utc::now())
-    }
-
-    fn at(by: &str, time: chrono::DateTime<chrono::Utc>) -> Stamp {
         Stamp {
             by: by.to_string(),
-            at: time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         }
     }
 }
@@ -863,8 +859,6 @@ pub struct Resources {
     /// the catalog in memory without a file; with one, the lock of read-modify-write
     mem: Mutex<CatalogFile>,
     export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
-    /// The last creation time that this process gave to a resource, in milliseconds.
-    last_created: Mutex<i64>,
     pub grants: grants::Store,
     pub monitor: monitor::Store,
     pub mirrors: mirror::Running,
@@ -891,24 +885,10 @@ impl Resources {
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),
             export_cache: Mutex::new(None),
-            last_created: Mutex::default(),
             grants: grants::Store::open(dir),
             monitor: monitor::Store::open(dir),
             mirrors: Default::default(),
         }
-    }
-
-    /// The stamp of a new resource. Its time tells the resource from an earlier one with its
-    /// id, so it is later than every one given before, also within one millisecond and
-    /// after the clock was set back.
-    fn creation(&self, by: &str) -> Stamp {
-        let mut last = self.last_created.lock();
-        let now = chrono::Utc::now();
-        *last = now.timestamp_millis().max(*last + 1);
-        Stamp::at(
-            by,
-            chrono::DateTime::from_timestamp_millis(*last).unwrap_or(now),
-        )
     }
 
     fn load(&self, mem: &CatalogFile) -> Result<CatalogFile> {
@@ -1021,6 +1001,16 @@ impl Resources {
 
     /// Change the catalog: `f` changes a copy, which is checked whole and written.
     pub fn update<T>(&self, f: impl FnOnce(&mut CatalogFile) -> Result<T>) -> Result<T> {
+        self.update_after(f, || Ok(()))
+    }
+
+    /// [`update`](Self::update) that runs `prepare` right before the write, once the
+    /// change is known to be valid.
+    fn update_after<T>(
+        &self,
+        f: impl FnOnce(&mut CatalogFile) -> Result<T>,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
         let mut mem = self.mem.lock();
         let mut c = self.load(&mem)?;
         let out = f(&mut c)?;
@@ -1044,6 +1034,7 @@ impl Resources {
                 bytes.len()
             )));
         }
+        prepare()?;
         match &self.path {
             Some(path) => sparkles::fsutil::write_atomic(path, &bytes)
                 .map_err(|e| Error::Io(format!("writing {}: {e}", path.display())))?,
@@ -1079,23 +1070,35 @@ impl Acting<'_> {
     /// [`Resources::update`] over the resources that the caller sees. The others are put
     /// back before the whole catalog is checked.
     fn update<T>(&self, f: impl FnOnce(&mut CatalogFile) -> Result<T>) -> Result<T> {
+        self.update_after(f, || Ok(()))
+    }
+
+    /// [`Resources::update_after`] over the resources that the caller sees.
+    fn update_after<T>(
+        &self,
+        f: impl FnOnce(&mut CatalogFile) -> Result<T>,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
         if self.view.is_admin() {
-            return self.store.update(f);
+            return self.store.update_after(f, prepare);
         }
         let mut limited = false;
         self.store
-            .update(|c| {
-                let (seen, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut c.resources)
-                    .into_iter()
-                    .partition(|r| self.view.sees(&r.id));
-                c.resources = seen;
-                let out = f(c)?;
-                let visible = check(c);
-                c.resources.extend(hidden);
-                check(c).map_err(|e| self.view.veil(e, visible))?;
-                limited = true;
-                Ok(out)
-            })
+            .update_after(
+                |c| {
+                    let (seen, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut c.resources)
+                        .into_iter()
+                        .partition(|r| self.view.sees(&r.id));
+                    c.resources = seen;
+                    let out = f(c)?;
+                    let visible = check(c);
+                    c.resources.extend(hidden);
+                    check(c).map_err(|e| self.view.veil(e, visible))?;
+                    limited = true;
+                    Ok(out)
+                },
+                prepare,
+            )
             // past `f`, a limit can only be the size of the whole file
             .map_err(|e| match e {
                 Error::Limit(_) if limited => grants::full(),
@@ -1123,27 +1126,30 @@ impl Acting<'_> {
         for v in &versions {
             self.view.registers(self.store.data_dir(), v)?;
         }
-        self.update(|c| {
+        let added = |c: &mut CatalogFile| {
             if find(c, id).is_some() {
                 return Err(Error::Conflict(
                     "resource-exists",
                     format!("the resource {id} exists"),
                 ));
             }
-            let stamp = self.store.creation(by);
+            let stamp = Stamp::now(by);
             c.resources.push(Resource {
                 id: id.to_string(),
                 input,
                 acceptance: None,
                 versions: Vec::new(),
                 created: stamp.clone(),
-                modified: stamp,
+                modified: stamp.clone(),
             });
             for v in versions {
-                add_version(c, id, v, by)?;
+                add_version(c, id, v, &stamp)?;
             }
             Ok(find(c, id).cloned().expect("just added"))
-        })
+        };
+        self.store
+            .monitor
+            .creating(id, |begin| self.update_after(added, begin))
     }
 
     /// Replace a resource's descriptive members. A change of its licence withdraws the
@@ -1203,7 +1209,7 @@ impl Acting<'_> {
         self.view.changes(id)?;
         self.view.registers(self.store.data_dir(), &v)?;
         self.update(|c| {
-            add_version(c, id, v, by)?;
+            add_version(c, id, v, &Stamp::now(by))?;
             Ok(find(c, id).cloned().expect("exists"))
         })
     }
@@ -1218,7 +1224,7 @@ impl Acting<'_> {
             if !same {
                 return Err(Error::Conflict("resource-changed", String::new()));
             }
-            add_version(c, &seen.id, v, by)
+            add_version(c, &seen.id, v, &Stamp::now(by))
         });
         if same { added.map(Some) } else { Ok(None) }
     }
@@ -1316,7 +1322,7 @@ pub fn no_such_version(id: &str, version: &str) -> Error {
     Error::NotFound("no-such-version", format!("{id} has no version {version}"))
 }
 
-fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, by: &str) -> Result<()> {
+fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, now: &Stamp) -> Result<()> {
     let kind = find(c, id).ok_or_else(|| no_such(id))?.input.kind;
     for d in &v.distributions {
         if let Some((scheme, _)) = d.url.split_once(':')
@@ -1358,10 +1364,10 @@ fn add_version(c: &mut CatalogFile, id: &str, mut v: VersionInput, by: &str) -> 
     let r = find_mut(c, id)?;
     r.versions.push(Version {
         input: v,
-        added: Stamp::now(by),
+        added: now.clone(),
         retired: None,
     });
-    r.modified = Stamp::now(by);
+    r.modified = now.clone();
     Ok(())
 }
 

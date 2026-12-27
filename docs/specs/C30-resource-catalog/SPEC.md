@@ -714,10 +714,12 @@ unknown format disables checks and schedules and is never rewritten.
 * A check records its result, and adds a version, only while the schedule and the resource
   are the ones it started with. Both are compared under the lock of the state file, and
   each replacement of the schedule counts as a change, also when the members come back. The
-  state of a removed resource is not written again. The creation time of a resource tells it
-  from an earlier one with its id, so every new resource gets a later time than the one
-  before it. A failure counts as long as the watched entry and the resource are the same,
-  so that the origin's `Retry-After` is kept.
+  state of a removed resource is not written again. A new resource gets a random identity
+  in `source-state.json` right before the catalog is written, and the state of an earlier
+  resource with its id goes in the same write. Checks compare that identity and not only
+  the creation time, which can repeat after the clock was set back. It is internal, so the
+  catalog file and the API do not show it. A failure counts as long as the watched entry
+  and the resource are the same, so that the origin's `Retry-After` is kept.
 * A schedule runs with the authority of its creator. Each run evaluates the creator's tier
   and does nothing when it is below read-write. The roles and the tier are evaluated again
   before the run adds a version.

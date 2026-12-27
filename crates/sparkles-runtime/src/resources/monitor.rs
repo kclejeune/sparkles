@@ -9,7 +9,7 @@
 mod check;
 
 use super::load::Validators;
-use super::{Error, Resource, Result, VersionInput, harvest, invalid, task};
+use super::{Error, Resource, Resources, Result, VersionInput, harvest, invalid, task};
 use crate::auth::Principal;
 use crate::http::{ApiError, ApiResult, blocking, err_code};
 use crate::state::AppState;
@@ -29,6 +29,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 /// The state's file in the data directory.
 pub const FILE: &str = "source-state.json";
@@ -190,6 +191,10 @@ impl Spent {
 struct Source {
     /// When the resource was created. A later resource with its id starts anew.
     since: String,
+    /// Tells the resource from another one with its id and creation time, which a clock
+    /// that was set back can give. See [`Sources::created`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     files: BTreeMap<String, Known>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,9 +218,10 @@ struct Source {
 }
 
 impl Source {
-    fn new(resource: &Resource) -> Source {
+    fn new(resource: &Resource, incarnation: Option<Uuid>) -> Source {
         Source {
             since: resource.created.at.clone(),
+            incarnation,
             files: BTreeMap::new(),
             document: None,
             checked: None,
@@ -226,12 +232,6 @@ impl Source {
             proposal: None,
             spent: Spent::default(),
         }
-    }
-
-    /// The state `old` if it belongs to `r`, and a new one otherwise.
-    fn of(old: Option<Source>, r: &Resource) -> Source {
-        old.filter(|s| s.since == r.created.at)
-            .unwrap_or_else(|| Source::new(r))
     }
 
     fn plan(&self) -> Plan {
@@ -249,7 +249,7 @@ impl Source {
     /// sources of one schedule spread out.
     fn wait(&mut self, now: Time, seconds: u64) {
         let spread = Duration::from_secs(seconds).as_millis() as u64 / 10;
-        let jitter = uuid::Uuid::new_v4().as_u64_pair().0 % spread.max(1);
+        let jitter = Uuid::new_v4().as_u64_pair().0 % spread.max(1);
         let at = now + Duration::from_secs(seconds) + Duration::from_millis(jitter);
         self.due = self.interval().map(|_| text(at));
     }
@@ -276,14 +276,6 @@ impl Source {
     }
 }
 
-/// Whether the catalog still has the resource that `r` was read from, and not a later one
-/// with its id.
-fn exists(st: &AppState, r: &Resource) -> bool {
-    st.resources
-        .read()
-        .is_ok_and(|c| super::find(&c, &r.id).is_some_and(|now| now.created == r.created))
-}
-
 /// Every digest that the versions of `r` pin.
 fn digests(r: &Resource) -> BTreeSet<&str> {
     r.versions
@@ -297,6 +289,35 @@ fn digests(r: &Resource) -> BTreeSet<&str> {
 #[serde(deny_unknown_fields)]
 struct Sources {
     sources: BTreeMap<String, Source>,
+    /// The identity of each resource by its id. It is written before the catalog gets a
+    /// new resource. One that an earlier release created has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    created: BTreeMap<String, Uuid>,
+}
+
+impl Sources {
+    fn incarnation(&self, id: &str) -> Option<Uuid> {
+        self.created.get(id).copied()
+    }
+
+    fn belongs(&self, s: &Source, r: &Resource) -> bool {
+        s.since == r.created.at && s.incarnation == self.incarnation(&r.id)
+    }
+
+    /// Put back what a change that was not written took out.
+    fn restore(&mut self, id: &str, source: Option<Source>, created: Option<Uuid>) {
+        self.sources.extend(source.map(|s| (id.to_owned(), s)));
+        self.created.extend(created.map(|c| (id.to_owned(), c)));
+    }
+
+    /// The state of `r`, which is a new one when the entry belongs to an earlier resource.
+    fn of(&self, r: &Resource) -> Source {
+        self.sources
+            .get(&r.id)
+            .filter(|s| self.belongs(s, r))
+            .cloned()
+            .unwrap_or_else(|| Source::new(r, self.incarnation(&r.id)))
+    }
 }
 
 type Loaded = std::result::Result<Sources, String>;
@@ -383,12 +404,7 @@ impl Store {
 
     fn read(&self, r: &Resource) -> Result<Source> {
         match &*self.state.lock() {
-            Ok(file) => Ok(file
-                .sources
-                .get(&r.id)
-                .filter(|s| s.since == r.created.at)
-                .cloned()
-                .unwrap_or_else(|| Source::new(r))),
+            Ok(file) => Ok(file.of(r)),
             Err(reason) => Err(Error::Unreadable(reason.clone())),
         }
     }
@@ -406,89 +422,156 @@ impl Store {
             .map_err(|e| Error::Io(format!("writing {}: {e}", path.display())))
     }
 
-    fn change(&self, id: &str, f: impl FnOnce(Option<Source>) -> Option<Source>) -> Result<()> {
+    /// A resource of the catalog with its state. A resource is created under the lock of the
+    /// state, so the two belong together.
+    fn current(&self, catalog: &Resources, id: &str) -> ApiResult<(Resource, Source)> {
+        let state = self.state.lock();
+        let r = super::find(&catalog.read()?, id)
+            .cloned()
+            .ok_or_else(|| super::no_such(id))?;
+        match &*state {
+            Ok(file) => {
+                let s = file.of(&r);
+                Ok((r, s))
+            }
+            Err(reason) => Err(api(Error::Unreadable(reason.clone()))),
+        }
+    }
+
+    /// Run `create`, which adds the resource `id` to the catalog and calls its argument
+    /// right before it writes. That call gives the resource a new identity and drops what
+    /// an earlier one with its id left, so neither a restart nor a clock that was set back
+    /// can join the two. An unreadable state holds no usable entry and stays as it is.
+    pub(super) fn creating<T>(
+        &self,
+        id: &str,
+        create: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.state.lock();
+        create(&mut || {
+            let Ok(file) = &mut *state else {
+                return Ok(());
+            };
+            let source = file.sources.remove(id);
+            let created = file.created.insert(id.to_owned(), Uuid::new_v4());
+            self.save(file).inspect_err(|_| {
+                file.created.remove(id);
+                file.restore(id, source, created);
+            })
+        })
+    }
+
+    /// Replace the state under `id` by what `f` makes of the file. Without a result
+    /// nothing is written.
+    fn change(
+        &self,
+        id: &str,
+        f: impl FnOnce(&Sources) -> Option<Source>,
+    ) -> Result<Option<Source>> {
         let mut state = self.state.lock();
         let file = state
             .as_mut()
             .map_err(|reason| Error::Unreadable(reason.clone()))?;
-        let old = file.sources.remove(id);
-        if let Some(new) = f(old.clone()) {
-            file.sources.insert(id.to_owned(), new);
-        }
+        let Some(new) = f(file) else {
+            return Ok(None);
+        };
+        let old = file.sources.insert(id.to_owned(), new.clone());
         if let Err(e) = self.save(file) {
             file.sources.remove(id);
-            file.sources.extend(old.map(|old| (id.to_owned(), old)));
+            file.restore(id, old, None);
             return Err(e);
         }
-        Ok(())
+        Ok(Some(new))
     }
 
-    /// Change the state of `r`, unless the resource was removed or created again since `r`
-    /// was read.
+    /// Change the state of `r`, unless the resource was removed or created again since it
+    /// was read as `seen`.
     fn update(
         &self,
-        st: &AppState,
+        catalog: &Resources,
         r: &Resource,
+        seen: Option<Uuid>,
         f: impl FnOnce(&mut Source),
     ) -> Result<Option<Source>> {
-        let mut out = None;
-        self.change(&r.id, |old| {
-            if !exists(st, r) {
-                return old;
-            }
-            let mut new = Source::of(old, r);
-            f(&mut new);
-            out = Some(new.clone());
-            Some(new)
-        })?;
-        Ok(out)
+        self.change(&r.id, |file| {
+            let same = file.incarnation(&r.id) == seen
+                && catalog.read().is_ok_and(|c| {
+                    super::find(&c, &r.id).is_some_and(|now| now.created == r.created)
+                });
+            same.then(|| {
+                let mut new = file.of(r);
+                f(&mut new);
+                new
+            })
+        })
     }
 
-    /// Record what a check of `r` learned, unless the resource changed since or `fence`
-    /// refuses the state as it is now. A change of the schedule waits for `f`, which can
-    /// still give up by returning false. Returns `None` when nothing was recorded.
+    /// Record what a check of `r` learned that started with the state `before`, unless the
+    /// resource changed since or `fence` refuses the state as it is now. A change of the
+    /// schedule waits for `f`, which can still give up by returning false. Returns `None`
+    /// when nothing was recorded.
     fn finish(
         &self,
-        st: &AppState,
+        catalog: &Resources,
         r: &Resource,
+        before: &Source,
         fence: impl FnOnce(&Source) -> bool,
         f: impl FnOnce(&mut Source) -> bool,
     ) -> Result<Option<Source>> {
-        let mut out = None;
-        self.change(&r.id, |old| {
-            let mut new = Source::of(old.clone(), r);
-            let same = st
-                .resources
-                .read()
-                .is_ok_and(|c| super::find(&c, &r.id) == Some(r));
-            if !same || !fence(&new) || !f(&mut new) {
-                return old;
-            }
-            out = Some(new.clone());
-            Some(new)
-        })?;
-        Ok(out)
+        self.change(&r.id, |file| {
+            let same = file.incarnation(&r.id) == before.incarnation
+                && catalog
+                    .read()
+                    .is_ok_and(|c| super::find(&c, &r.id) == Some(r));
+            let mut new = file.of(r);
+            (same && fence(&new) && f(&mut new)).then_some(new)
+        })
     }
 
     /// Count the bytes of a file that a check of `r` completed, whatever becomes of the
     /// check. A resource that was removed meanwhile leaves no state behind.
-    fn charge(&self, st: &AppState, r: &Resource, spent: &Spent) -> Result<()> {
-        self.update(st, r, |s| s.spent = spent.clone()).map(|_| ())
+    fn charge(
+        &self,
+        catalog: &Resources,
+        r: &Resource,
+        seen: Option<Uuid>,
+        spent: &Spent,
+    ) -> Result<()> {
+        self.update(catalog, r, seen, |s| s.spent = spent.clone())
+            .map(|_| ())
     }
 
     /// Drop the state under `id` unless it belongs to the resource that `catalog` has now.
     /// The catalog is read under the lock of the state, so the state of a resource that was
     /// created again meanwhile stays. An unreadable catalog keeps every state. An entry
-    /// that stays by mistake is ignored, since a new resource has another creation time.
-    pub(super) fn forget(&self, catalog: &super::Resources, id: &str) {
-        let known = matches!(&*self.state.lock(), Ok(f) if f.sources.contains_key(id));
-        let dropped = |old: Option<Source>| {
-            let Ok(now) = catalog.read() else {
-                return old;
-            };
-            old.filter(|s| super::find(&now, id).is_some_and(|r| r.created.at == s.since))
+    /// that stays by mistake is ignored, since a new resource has another identity.
+    pub(super) fn forget(&self, catalog: &Resources, id: &str) {
+        let mut state = self.state.lock();
+        let Ok(file) = &mut *state else {
+            return;
         };
-        if known && let Err(e) = self.change(id, dropped) {
+        if !file.sources.contains_key(id) && !file.created.contains_key(id) {
+            return;
+        }
+        let Ok(now) = catalog.read() else {
+            return;
+        };
+        let resource = super::find(&now, id);
+        let keeps = |r| {
+            file.sources
+                .get(id)
+                .is_none_or(|s: &Source| file.belongs(s, r))
+        };
+        if resource.is_some_and(keeps) {
+            return;
+        }
+        let source = file.sources.remove(id);
+        let created = match resource {
+            Some(_) => None,
+            None => file.created.remove(id),
+        };
+        if let Err(e) = self.save(file) {
+            file.restore(id, source, created);
             tracing::warn!(target: "sparkles::resources", error = %super::message(&e), "cannot drop the upstream state of a removed resource");
         }
     }
@@ -573,13 +656,6 @@ fn api(e: Error) -> ApiError {
     }
 }
 
-fn resource(st: &AppState, id: &str) -> ApiResult<Resource> {
-    let catalog = st.resources.read()?;
-    Ok(super::find(&catalog, id)
-        .cloned()
-        .ok_or_else(|| super::no_such(id))?)
-}
-
 /// Start the scheduled checks that are due and find a free place.
 #[doc(hidden)]
 pub fn tick(st: &Arc<AppState>, runtime: &tokio::runtime::Handle) {
@@ -654,8 +730,7 @@ pub(super) async fn read_schedule(
 ) -> ApiResult<Response> {
     super::manager::view(&st, &p).reads(&id)?;
     blocking(move || {
-        let r = resource(&st, &id)?;
-        let s = st.resources.monitor.read(&r).map_err(api)?;
+        let (r, s) = st.resources.monitor.current(&st.resources, &id)?;
         Ok(Json(shown(&st, &r, &s)).into_response())
     })
     .await
@@ -694,7 +769,8 @@ pub(super) async fn write_schedule(
         watch.check(&st, &view)?;
     }
     blocking(move || {
-        let r = resource(&st, &id)?;
+        let monitor = &st.resources.monitor;
+        let (r, seen) = monitor.current(&st.resources, &id)?;
         let replace = |s: &mut Source| {
             if s.plan().watch != plan.watch {
                 s.document = None;
@@ -711,8 +787,8 @@ pub(super) async fn write_schedule(
             });
         };
         // a schedule can pin the files of a retired version
-        let monitor = &st.resources.monitor;
-        let s = super::load::unevicted(&st, || monitor.update(&st, &r, replace))?
+        let write = || monitor.update(&st.resources, &r, seen.incarnation, replace);
+        let s = super::load::unevicted(&st, write)?
             .map_err(api)?
             .ok_or_else(|| super::no_such(&id))?;
         st.resources.monitor.busy.lock().started.remove(&id);
@@ -775,8 +851,8 @@ pub(super) async fn check_now(
         &headers,
         move |st, p| {
             st.resources.grants.view(p).changes(&id)?;
-            let r = resource(st, &id)?;
-            check::ready(&st.resources.monitor.read(&r).map_err(api)?)
+            let (_, now) = st.resources.monitor.current(&st.resources, &id)?;
+            check::ready(&now)
         },
         move |st, p, opts, progress| check::requested(st, p, &source, opts, progress),
     )
@@ -817,63 +893,112 @@ pub(super) async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resources::Resources;
 
     fn create(catalog: &Resources) -> Resource {
         let input = serde_json::from_value(json!({"kind": "source", "title": "t"})).unwrap();
+        let version = VersionInput {
+            version: "1".into(),
+            ..Default::default()
+        };
         catalog
             .admin()
-            .create("open", input, Vec::new(), "user:alice")
+            .create("open", input, vec![version], "user:alice")
             .unwrap()
+    }
+
+    /// Give the resource three failures, unless it is not the one with `seen`.
+    fn fail(catalog: &Resources, r: &Resource, seen: Option<Uuid>) -> bool {
+        catalog
+            .monitor
+            .update(catalog, r, seen, |s| s.failures = 3)
+            .unwrap()
+            .is_some()
+    }
+
+    /// What a clock that was set back does to a resource that is created again.
+    fn created_at(catalog: &Resources, stamp: &crate::resources::Stamp) {
+        catalog
+            .update(|c| {
+                c.resources[0].created = stamp.clone();
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
     fn a_late_cleanup_keeps_the_state_of_a_resource_that_was_created_again() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Resources::at_dir(dir.path());
-        let failing = |r: &Resource| Source {
-            failures: 3,
-            ..Source::new(r)
-        };
-        let first = create(&catalog);
-        let old = failing(&first);
-        catalog.monitor.change("open", |_| Some(old)).unwrap();
+        create(&catalog);
+        let (first, old) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert!(fail(&catalog, &first, old.incarnation));
         catalog.admin().delete("open", None).unwrap();
-        let second = create(&catalog);
-        let new = failing(&second);
-        catalog
-            .monitor
-            .change("open", |old| {
-                assert_eq!(old, None);
-                Some(new)
-            })
-            .unwrap();
-        // a check that read the first resource cleans up only now
+        create(&catalog);
+        created_at(&catalog, &first.created);
+        let (second, new) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert_eq!(new.failures, 0);
+        // a check that read the first resource writes nothing
+        assert!(!fail(&catalog, &first, old.incarnation));
+        assert!(fail(&catalog, &second, new.incarnation));
+        // and it cleans up only now
         catalog.monitor.forget(&catalog, "open");
-        assert_eq!(catalog.monitor.read(&second).unwrap().failures, 3);
-        assert_eq!(catalog.monitor.read(&first).unwrap().failures, 0);
-
-        // what a removed resource left behind goes
-        let stale = failing(&first);
-        catalog.monitor.change("open", |_| Some(stale)).unwrap();
+        let (_, kept) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert_eq!(kept.failures, 3);
+        // an entry of the first resource goes
+        catalog.monitor.change("open", |_| Some(old)).unwrap();
         catalog.monitor.forget(&catalog, "open");
-        catalog
-            .monitor
-            .change("open", |old| {
-                assert_eq!(old, None);
-                None
-            })
-            .unwrap();
+        let file = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        let file: Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(file["sources"], json!({}));
+        assert_eq!(file["created"]["open"], json!(new.incarnation));
     }
 
     #[test]
-    fn a_resource_that_is_created_again_at_once_has_another_creation_time() {
+    fn a_restart_and_a_clock_set_back_do_not_join_two_resources_with_one_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Resources::at_dir(dir.path());
+        create(&catalog);
+        let (first, old) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert!(fail(&catalog, &first, old.incarnation));
+        // the server stops after it removed the resource and before it dropped the state
+        catalog
+            .update(|c| {
+                c.resources.clear();
+                Ok(())
+            })
+            .unwrap();
+        drop(catalog);
+
+        let catalog = Resources::at_dir(dir.path());
+        create(&catalog);
+        created_at(&catalog, &first.created);
+        let (second, new) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert_eq!(second.created, first.created);
+        assert_ne!(new.incarnation, old.incarnation);
+        assert_eq!(new.failures, 0);
+        assert!(fail(&catalog, &second, new.incarnation));
+        drop(catalog);
+        // the resource keeps its identity and its state
+        let catalog = Resources::at_dir(dir.path());
+        let (_, again) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+        assert_eq!((again.incarnation, again.failures), (new.incarnation, 3));
+    }
+
+    #[test]
+    fn a_refused_creation_keeps_the_state_and_the_times_of_a_new_resource_agree() {
         let catalog = Resources::at_dir(std::path::Path::new(""));
-        let mut last = String::new();
-        for _ in 0..200 {
+        for _ in 0..50 {
             let r = create(&catalog);
-            assert!(r.created.at > last, "{} after {last}", r.created.at);
-            last = r.created.at;
+            assert_eq!(r.created, r.modified);
+            assert_eq!(r.created, r.versions[0].added);
+            let (_, before) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+            let input = r.input.clone();
+            let refused = catalog
+                .admin()
+                .create("open", input, Vec::new(), "user:bob");
+            assert!(refused.is_err());
+            let (_, after) = catalog.monitor.current(&catalog, "open").ok().unwrap();
+            assert_eq!(after, before);
             catalog.admin().delete("open", None).unwrap();
         }
     }

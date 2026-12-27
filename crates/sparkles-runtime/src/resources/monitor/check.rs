@@ -73,19 +73,16 @@ pub(super) fn requested(
     view.changes(id)?;
     let monitor = &st.resources.monitor;
     let _turn = monitor.begin(id, opts)?;
-    let r = resource(st, id)?;
-    let before = monitor.read(&r).map_err(api)?;
+    let (r, before) = monitor.current(&st.resources, id)?;
     run(st, &view, &r, &before, None, opts, progress)
 }
 
 /// A check that is due. It needs the grants that the schedule's creator has now.
 pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     let monitor = &st.resources.monitor;
-    let Ok(r) = resource(st, id) else {
+    let Ok((r, before)) = monitor.current(&st.resources, id) else {
+        // this keeps the state while it or the catalog is unreadable
         monitor.forget(&st.resources, id);
-        return;
-    };
-    let Ok(before) = monitor.read(&r) else {
         return;
     };
     if before.schedule.is_none() {
@@ -98,7 +95,7 @@ pub(super) fn scheduled(st: &Arc<AppState>, id: &str, _turn: Turn) {
     let view = principal.as_ref().map(|p| st.resources.grants.view(p));
     let (Some(creator), Some(view)) = (creator, view.filter(|v| v.writes(id))) else {
         let same = |s: &Source| s.schedule == before.schedule;
-        let skipped = monitor.finish(st, &r, same, |s| {
+        let skipped = monitor.finish(&st.resources, &r, &before, same, |s| {
             let now = Utc::now();
             s.checked = Some(Checked {
                 at: text(now),
@@ -157,7 +154,7 @@ fn run(
                 // it says nothing about another origin
                 let same = |s: &Source| s.plan().watch == before.plan().watch;
                 monitor
-                    .finish(st, r, same, |s| {
+                    .finish(&st.resources, r, before, same, |s| {
                         s.fail(now, text, failed.retry_after);
                         true
                     })
@@ -169,7 +166,7 @@ fn run(
     let mut version = None;
     let same = |s: &Source| s.schedule == before.schedule;
     let after = monitor
-        .finish(st, r, same, |s| {
+        .finish(&st.resources, r, before, same, |s| {
             if let (Some(by), Some(proposal)) = (promoter, found.proposal.as_mut())
                 && before.plan().promote
             {
@@ -414,7 +411,9 @@ fn upstream(
                 }
                 let new = load::fetch_new(st, &d.url, limited, &validators, left, opts, progress)?;
                 *today += new.byte_size;
-                monitor.charge(st, r, spent).map_err(api)?;
+                monitor
+                    .charge(&st.resources, r, before.incarnation, spent)
+                    .map_err(api)?;
                 Known {
                     validators,
                     sha256: new.sha256,
