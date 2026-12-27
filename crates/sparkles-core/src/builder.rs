@@ -1303,30 +1303,45 @@ impl Builder {
     /// workers and their encoders. A batch then holds quads of several documents, and no
     /// document ends with a small batch per worker.
     ///
-    /// After an error no other document is started. Those being read are read to their
-    /// end, and the error of the first failed one in the order of `sources` is returned.
+    /// The error returned is that of the first damaged document in the order of `sources`,
+    /// as if they were read one by one. After a failure the documents before the failed
+    /// one are still read, and no later one is started. Those being read are read to
+    /// their end. An interrupt or a failed write ends the run without that search.
     fn add_lanes(
         &self,
         sources: &[Source],
         run: &lines::Lanes,
     ) -> std::result::Result<(), (usize, AddSourceError)> {
-        let shared = SharedParsers {
-            readers: run.readers,
-            workers: sparkles_io::io::LineWorkers::new(self.memory.workers),
-            idle: Mutex::new(Vec::new()),
-        };
+        let shared = self.shared_parsers(run.readers);
         let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
+        // Documents from this one on are not started.
+        let end = AtomicUsize::new(usize::MAX);
         let mut results: Vec<_> = std::thread::scope(|scope| {
             let read = || {
                 let mut results = Vec::new();
-                while !failed.load(Ordering::Relaxed)
-                    && let Some(&i) = run.order.get(next.fetch_add(1, Ordering::Relaxed))
-                {
-                    self.report(&format!("parsing {}", sources[i].name));
-                    let result = self.parse_document(&sources[i], 1, Some(&shared));
-                    if result.is_err() {
-                        failed.store(true, Ordering::Relaxed);
+                while let Some(&i) = run.order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if i >= end.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let result = self.interrupted().map_err(AddSourceError::Sink);
+                    let result = result.and_then(|()| {
+                        let parse = || {
+                            self.report(&format!("parsing {}", sources[i].name));
+                            self.parse_document(&sources[i], 1, Some(&shared))
+                        };
+                        // Caught here, a panic still tells its document.
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
+                            .unwrap_or_else(|_| Err(AddSourceError::Sink(panicked())))
+                    });
+                    if let Err(e) = &result {
+                        let stop = match e {
+                            AddSourceError::Sink(
+                                Error::Cancelled | Error::StorageFull(_) | Error::Io(_),
+                            ) => 0,
+                            _ if self.interrupted().is_err() => 0,
+                            _ => i,
+                        };
+                        end.fetch_min(stop, Ordering::Relaxed);
                     }
                     results.push((i, result));
                 }
@@ -1336,9 +1351,8 @@ impl Builder {
             handles
                 .into_iter()
                 .flat_map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        vec![(run.sources.start, Err(AddSourceError::Sink(panicked())))]
-                    })
+                    h.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                 })
                 .collect()
         });
@@ -1359,6 +1373,15 @@ impl Builder {
             self.record_failure(&e);
             (run.sources.end - 1, AddSourceError::Sink(e))
         })
+    }
+
+    fn shared_parsers(&self, readers: usize) -> SharedParsers<'_> {
+        SharedParsers {
+            readers,
+            workers: sparkles_io::io::LineWorkers::new(self.memory.workers),
+            idle: Mutex::new(Vec::new()),
+            no_scope: Arc::new(LabelScope::new(self.tmp.path(), 0, self.parse_disk.clone())),
+        }
     }
 
     fn parse_document<'b>(
@@ -1462,8 +1485,8 @@ impl Builder {
             src,
             preview_rows: self.preview_rows.as_ref(),
             inner: {
-                let idle = shared.map(|s| &s.idle);
-                let mut encoder = idle.and_then(|idle| idle.lock().pop()).unwrap_or_else(|| {
+                let idle = shared.and_then(|s| s.idle.lock().pop());
+                let mut encoder = idle.unwrap_or_else(|| {
                     // Successful parsers explicitly finish their sinks. On an
                     // error, discard any incomplete batch without retrying I/O.
                     let mut encoder = self.encoder(scope.clone());
@@ -1471,7 +1494,7 @@ impl Builder {
                     encoder
                 });
                 encoder.start_document(scope.clone(), file);
-                Lent { encoder, idle }
+                Lent { encoder, shared }
             },
             sink_err: Arc::clone(&sink_err),
         };
@@ -3245,23 +3268,27 @@ struct SharedParsers<'b> {
     workers: sparkles_io::io::LineWorkers,
     /// The encoders that no chunk uses, at most one per worker, with unfinished batches.
     idle: Mutex<Vec<Encoder<'b>>>,
+    /// The scope of an idle encoder. It has no labels, and it lets the scope of a finished
+    /// document free its memory and its spill file.
+    no_scope: Arc<LabelScope>,
 }
 
 /// The encoder of one sink. A sink takes it from the idle encoders of the shared parsers,
 /// if there are any, and finishing the sink returns it there with its batch.
 struct Lent<'a, 'b> {
     encoder: Encoder<'b>,
-    idle: Option<&'a Mutex<Vec<Encoder<'b>>>>,
+    shared: Option<&'a SharedParsers<'b>>,
 }
 
 impl QuadSink for Lent<'_, '_> {
     fn quad(&mut self, q: Quad) -> Result<()> {
         self.encoder.quad(q)
     }
-    fn finish(self) -> Result<()> {
-        match self.idle {
-            Some(idle) => {
-                idle.lock().push(self.encoder);
+    fn finish(mut self) -> Result<()> {
+        match self.shared {
+            Some(shared) => {
+                self.encoder.scope = shared.no_scope.clone();
+                shared.idle.lock().push(self.encoder);
                 Ok(())
             }
             None => self.encoder.finish(),

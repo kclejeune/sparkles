@@ -80,16 +80,21 @@ pub(super) struct Lanes {
 /// threads. A run of files with most of its bytes in two or more large ones therefore
 /// leaves processors idle when its files are read one after another. Runs of small files
 /// stay with [`document_window`], which gives each file a parser thread.
+///
+/// The plan covers one decompressor. The decoders of the other readers must fit in what
+/// the line streams and the rest of the parse leave of the plan, each with the most
+/// memory that its format can ask for.
 pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
     // Each reader has the chunks in flight of a whole parser pool, and may instead grow
     // one buffer to the longest record.
     let chunks = (plan.workers + 2) * 2 * MIB;
-    let most = (plan.workers / 3).min(plan.share(128) / chunks.max(line_slot(plan)));
+    let stream = chunks.max(line_slot(plan));
+    let most = (plan.workers / 3).min(plan.share(128) / stream);
     let mut out = Vec::new();
     if most < 2 {
         return out;
     }
-    let len = |src: &Source| {
+    let input = |src: &Source| {
         if !line_based(src) || src.parse_mode != crate::io::ParseMode::Auto {
             return None;
         }
@@ -98,13 +103,22 @@ pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
         };
         // Never open a FIFO ahead of its turn, and leave errors to the file's own turn.
         let meta = path.metadata().ok().filter(|m| m.is_file())?;
-        (src.codec().ok()? != Codec::None).then_some(meta.len())
+        let codec = src.codec().ok().filter(|&c| c != Codec::None)?;
+        Some((meta.len(), codec.decoder_bytes()))
     };
     let mut start = 0;
     while start < sources.len() {
-        let lens: Vec<u64> = sources[start..].iter().map_while(len).collect();
+        let (lens, mut decoders): (Vec<u64>, Vec<usize>) =
+            sources[start..].iter().map_while(input).unzip();
         let large = |n: &&u64| **n >= (plan.workers * 2 * MIB) as u64;
+        decoders.sort_unstable_by_key(|&bytes| std::cmp::Reverse(bytes));
+        // Any of the files can be read together, so count the largest decoders.
+        let fits = |readers: &usize| {
+            let others: usize = decoders[1..*readers].iter().sum();
+            readers * stream + others <= plan.share(128) + plan.parse_spare()
+        };
         let readers = most.min(lens.iter().filter(large).count());
+        let readers = (2..=readers).rev().find(fits).unwrap_or(1);
         let large_bytes: u64 = lens.iter().filter(large).sum();
         if readers >= 2 && large_bytes >= lens.iter().sum::<u64>() / 2 {
             // Largest first, so that no large file is left to a single reader at the end.
@@ -1147,7 +1161,9 @@ impl<R: Read> Read for Lines<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::{AddSourceError, BuildOptions, Builder, FORMAT_VERSION, INTERRUPT_EVERY};
+    use crate::builder::{
+        AddSourceError, BuildOptions, Builder, FORMAT_VERSION, INTERRUPT_EVERY, LabelScope, Lent,
+    };
     use crate::error::{BudgetKind, Error};
     use crate::index::Perm;
     use crate::io::ParseMode;
@@ -2059,50 +2075,181 @@ mod tests {
     }
 
     #[test]
-    fn lanes_report_the_first_error_and_start_no_other_document() {
+    fn lanes_report_the_first_error_in_input_order() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sources = lane_sources(dir.path(), false);
-        let bad = |src: &Source, doc: String| {
-            let SourceData::File(path) = &src.data else {
-                unreachable!()
-            };
-            std::fs::write(path, gzip(doc.as_bytes())).unwrap();
+        let sources = lane_sources(dir.path(), false);
+        let write = |i: usize, doc: String| {
+            std::fs::write(dir.path().join(format!("{i}.nt.gz")), gzip(doc.as_bytes())).unwrap();
         };
         let line = "<urn:s> <urn:p> <urn:o> .\n";
-        bad(&sources[3], format!("{}broken\n", line.repeat(200_000)));
-        bad(&sources[4], "broken\n".into());
-        let last = dir.path().join("2.nt.gz");
-        sources.push(Source::from_path(&last, None).unwrap());
-        let started = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        write(1, format!("{}broken\n", line.repeat(100_000)));
+        write(3, "broken\n".into());
+        write(4, "broken\n".into());
+        for readers in [1, 2, 3] {
+            for order in [
+                vec![4, 3, 2, 1, 0],
+                vec![3, 0, 4, 2, 1],
+                vec![1, 3, 4, 0, 2],
+                vec![0, 1, 2, 3, 4],
+            ] {
+                let started = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let log = started.clone();
+                let opts = BuildOptions {
+                    threads: 4,
+                    ..Default::default()
+                };
+                let out = tempfile::tempdir().unwrap();
+                let builder = Builder::new(&out.path().join("out"), opts)
+                    .unwrap()
+                    .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
+                let run = Lanes {
+                    sources: 0..5,
+                    order: order.clone(),
+                    readers,
+                };
+                let Err((i, e)) = builder.add_lanes(&sources, &run) else {
+                    panic!("damaged documents were loaded")
+                };
+                assert_eq!(i, 1, "{readers} {order:?}");
+                assert!(matches!(&e, AddSourceError::Source(_)));
+                assert!(e.into_inner().to_string().contains("1.nt.gz"));
+                let started = started.lock();
+                let read = |i: usize| started.iter().any(|s| s.contains(&format!("{i}.nt.gz")));
+                assert!(read(0) && read(1));
+                if readers == 1 {
+                    // One reader skips what follows a failed document.
+                    let expected = match order[0] {
+                        4 => [true, true, true, true, true],
+                        3 => [true, true, true, true, false],
+                        1 => [true, true, false, false, false],
+                        _ => [true, true, false, false, false],
+                    };
+                    assert_eq!(std::array::from_fn(read), expected, "{order:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lanes_name_the_document_of_a_panic_and_stop_on_an_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = lane_sources(dir.path(), false);
+        let opts = || BuildOptions {
+            threads: 4,
+            ..Default::default()
+        };
+        let run = Lanes {
+            sources: 0..5,
+            order: vec![3, 1, 4, 2, 0],
+            readers: 2,
+        };
+        // A damaged document after the panic does not hide it, and one before it does.
+        for (damaged, first) in [(4, 2), (0, 0)] {
+            let path = dir.path().join(format!("{damaged}.nt.gz"));
+            let whole = std::fs::read(&path).unwrap();
+            std::fs::write(&path, gzip(b"broken\n")).unwrap();
+            let builder = Builder::new(&dir.path().join(format!("panic{damaged}")), opts())
+                .unwrap()
+                .with_progress(Arc::new(|s| assert!(!s.contains("2.nt.gz"), "test panic")));
+            let (i, e) = builder.add_lanes(&sources, &run).err().unwrap();
+            assert_eq!(i, first);
+            assert_eq!(matches!(e, AddSourceError::Sink(_)), first == 2);
+            std::fs::write(&path, whole).unwrap();
+        }
+        // An interrupt starts no document.
+        let started = Arc::new(parking_lot::Mutex::new(0));
         let log = started.clone();
+        let builder = Builder::new(&dir.path().join("interrupted"), opts())
+            .unwrap()
+            .with_interrupt(Arc::new(|| Err(Error::Cancelled)))
+            .with_progress(Arc::new(move |_| *log.lock() += 1));
+        let (_, e) = builder.add_lanes(&sources, &run).err().unwrap();
+        assert!(matches!(e, AddSourceError::Sink(Error::Cancelled)));
+        assert_eq!(*started.lock(), 0);
+    }
+
+    #[test]
+    fn idle_encoders_release_the_labels_of_finished_documents() {
+        let dir = tempfile::tempdir().unwrap();
         let opts = BuildOptions {
             threads: 4,
             ..Default::default()
         };
-        let builder = Builder::new(&dir.path().join("out"), opts)
-            .unwrap()
-            .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
-        // Both readers start with a damaged document, and no other one follows.
-        let run = Lanes {
-            sources: 0..6,
-            order: vec![3, 4, 0, 1, 2, 5],
-            readers: 2,
+        let builder = Builder::new(&dir.path().join("out"), opts).unwrap();
+        let shared = builder.shared_parsers(2);
+        // Without memory of its own the scope spills its first label.
+        let scope = Arc::new(LabelScope::new(dir.path(), 0, Default::default()));
+        let released = Arc::downgrade(&scope);
+        let mut encoder = builder.encoder(shared.no_scope.clone());
+        encoder.start_document(scope, None);
+        let mut lent = Lent {
+            encoder,
+            shared: Some(&shared),
         };
-        let Err((i, e)) = builder.add_lanes(&sources, &run) else {
-            panic!("damaged documents were loaded")
+        let node = oxrdf::BlankNode::new("x").unwrap();
+        let p = oxrdf::NamedNode::new("urn:p").unwrap();
+        let quad = oxrdf::Quad::new(node.clone(), p, node, oxrdf::GraphName::DefaultGraph);
+        lent.quad(quad).unwrap();
+        assert!(released.upgrade().is_some());
+        lent.finish().unwrap();
+        assert!(released.upgrade().is_none());
+        for src in lane_sources(dir.path(), false) {
+            assert!(builder.parse_document(&src, 1, Some(&shared)).is_ok());
+            let idle = shared.idle.lock();
+            assert!((1..=4).contains(&idle.len()));
+            for encoder in idle.iter() {
+                assert!(Arc::ptr_eq(&encoder.scope, &shared.no_scope));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn lanes_count_the_decoders_of_their_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = |bytes: usize| {
+            BuildPlan::for_bytes(&mut BuildOptions::default().with_threads(12), bytes).unwrap()
         };
-        // The second one may fail before the first one starts.
-        let started = started.lock();
-        let first = if started.iter().any(|s| s.contains("3.nt.gz")) {
-            3
-        } else {
-            4
+        let sources = |name: &str, magic: &[u8]| -> Vec<Source> {
+            (0..6)
+                .map(|i| {
+                    let path = dir.path().join(format!("{i}.nt.{name}"));
+                    std::fs::write(&path, magic).unwrap();
+                    let file = std::fs::OpenOptions::new().write(true).open(&path);
+                    file.unwrap().set_len(24 * MIB as u64).unwrap();
+                    Source::from_path(&path, None).unwrap()
+                })
+                .collect()
         };
-        assert_eq!(i, first);
-        assert!(matches!(e, AddSourceError::Source(_)));
-        assert!(started.len() <= 3, "{started:?}");
-        // No batch of a failed load is written on the way out.
-        assert_eq!(builder.batches.lock().len(), 0);
+        let gzip = sources("gz", &[0x1f, 0x8b, 8]);
+        let zstd = sources("zst", &[0x28, 0xb5, 0x2f, 0xfd]);
+        let xz = sources("xz", &[0xfd, b'7', b'z', b'X', b'Z', 0]);
+        let readers =
+            |sources: &[Source], plan| lanes(sources, plan).first().map_or(1, |l| l.readers);
+        // Two decoders of 256 MiB do not fit in 2 GiB beside the rest of the parse.
+        assert_eq!(readers(&gzip, plan(2048 * MIB)), 2);
+        assert_eq!(readers(&zstd, plan(2048 * MIB)), 1);
+        assert_eq!(readers(&xz, plan(2048 * MIB)), 1);
+        assert_eq!(readers(&zstd, plan(7700 * MIB)), 4);
+        assert_eq!(readers(&xz, plan(7700 * MIB)), 3);
+        for mib in (512..16 << 10).step_by(256) {
+            let plan = plan(mib * MIB);
+            let stream = line_slot(plan).max((plan.workers + 2) * 2 * MIB);
+            for (sources, codec) in [(&gzip, Codec::Gzip), (&zstd, Codec::Zstd), (&xz, Codec::Xz)] {
+                let n = readers(sources, plan);
+                if n > 1 {
+                    let held = n * stream + (n - 1) * codec.decoder_bytes();
+                    assert!(
+                        held <= plan.share(128) + plan.parse_spare(),
+                        "{mib} {codec:?}"
+                    );
+                }
+            }
+        }
+        // A mixed run counts its largest decoders.
+        let mut mixed = sources("gz", &[0x1f, 0x8b, 8]);
+        mixed.extend(xz.into_iter().take(2));
+        assert_eq!(readers(&mixed, plan(2048 * MIB)), 1);
     }
 
     #[test]

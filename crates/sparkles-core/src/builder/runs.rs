@@ -998,8 +998,9 @@ impl<'a, const N: usize> Regroup<'a, N> {
 
     /// Regroup the batches that `feed` passes on while a thread of its own emits the
     /// groups before the current one to `out`, so that `feed` does not wait for them.
-    /// The groups in memory hold at most the rows of one budget together, and at most
-    /// [`Waiting::SPILLED`] groups before the current one are on disk.
+    /// The groups in memory, with their places in the queue, hold at most the bytes of one
+    /// budget together. At most [`Waiting::SPILLED`] groups before the current one are on
+    /// disk, besides the runs of the current one.
     pub(super) fn overlapped(
         &mut self,
         feed: impl FnOnce(&mut dyn FnMut(Key) -> Result<()>) -> Result<()>,
@@ -1023,7 +1024,7 @@ impl<'a, const N: usize> Regroup<'a, N> {
             let send = |group: Option<Group<N>>| {
                 let Some(group) = group else { return Ok(()) };
                 let (rows, spilled) = group.size();
-                waiting.add(rows, spilled)?;
+                waiting.add(rows, spilled, budget)?;
                 tx.send(group).map_err(|_| Error::Cancelled)
             };
             let fed = feed(&mut |k| {
@@ -1064,9 +1065,14 @@ fn key<const N: usize>(leader: u64, row: &[u64; N]) -> Key {
 }
 
 impl<const N: usize> Group<N> {
-    /// The rows it holds memory for, and whether it is on disk.
+    /// The memory of a waiting group besides its rows, in rows: its place in the queue, with
+    /// the queue's links and the allocator's header of the row buffer.
+    const QUEUED: usize =
+        (size_of::<Self>() + 4 * size_of::<usize>()).div_ceil(size_of::<[u64; N]>());
+
+    /// The rows it holds memory for while it waits, and whether it is on disk.
     fn size(&self) -> (usize, bool) {
-        (self.rows.capacity(), !self.spills.is_empty())
+        (self.rows.capacity() + Self::QUEUED, !self.spills.is_empty())
     }
 
     /// Pass the keys to `out` in order and return the row buffer. With `threads`, spilled
@@ -1142,8 +1148,13 @@ impl Waiting {
         self.wait(|s| s.rows <= rows).map(drop)
     }
 
-    fn add(&self, rows: usize, spilled: bool) -> Result<()> {
-        let mut state = self.wait(|s| !spilled || s.spilled < Self::SPILLED)?;
+    /// Add a group of `rows` rows once it fits in `budget` with the others. A group that
+    /// does not fit by itself waits alone.
+    fn add(&self, rows: usize, spilled: bool, budget: usize) -> Result<()> {
+        let mut state = self.wait(|s| {
+            (s.rows == 0 || s.rows.saturating_add(rows) <= budget)
+                && (!spilled || s.spilled < Self::SPILLED)
+        })?;
         state.rows += rows;
         state.spilled += usize::from(spilled);
         Ok(())
@@ -1466,6 +1477,40 @@ mod tests {
             assert_eq!(rg.spilled_bytes > 0, budget <= 1000);
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapped_regroup_bounds_the_queue_of_single_row_groups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = super::super::BulkWorkers::new(2);
+        let budget = 200;
+        let most = budget / (4 + Group::<2>::QUEUED);
+        let mut rg = Regroup::<2>::new(pool.get().unwrap(), dir.path(), "q", budget, 3, None);
+        let emitted = AtomicUsize::new(0);
+        let mut longest = 0;
+        rg.overlapped(
+            |add| {
+                for i in 0..5000 {
+                    add([i as u64, 1, 2, crate::id::Id::DEFAULT_GRAPH.0])?;
+                    // The current group is not queued, and one group is being emitted.
+                    longest = longest.max(i - emitted.load(Ordering::SeqCst));
+                }
+                Ok(())
+            },
+            |k| {
+                if k[0] == 0 {
+                    // The feeding side fills the queue meanwhile.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                emitted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted.into_inner(), 5000);
+        assert!(longest <= most + 1, "{longest} groups of {most}");
+        assert_eq!(rg.spilled_bytes, 0);
     }
 
     #[test]

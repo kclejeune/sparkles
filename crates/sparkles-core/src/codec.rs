@@ -123,6 +123,11 @@ impl Codec {
         self.to_io().expansion()
     }
 
+    /// The most memory that a decoder of [`reader`](Self::reader) holds.
+    pub(crate) fn decoder_bytes(self) -> usize {
+        self.to_io().decoder_bytes()
+    }
+
     /// Whether this build can read the codec.
     pub fn supported(self) -> bool {
         self.to_io().supported()

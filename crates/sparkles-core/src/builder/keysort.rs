@@ -71,8 +71,9 @@ pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 /// Sort `entries`, whose keys share their first `at` bytes.
 ///
-/// Small groups leave the largest of the groups that tie to this loop, so the recursion
-/// halves the entries at each level and keys of any length need little stack.
+/// This loop goes on with the largest of the groups that tie and recurses only into the
+/// others. Each of those has at most half of the entries, so the stack grows with the
+/// logarithm of their number, whatever the length of the keys.
 fn refine<'k>(keys: impl KeyOf<'k>, mut entries: &mut [Entry], mut at: usize) {
     loop {
         if entries.len() <= SMALL {
@@ -94,12 +95,18 @@ fn refine<'k>(keys: impl KeyOf<'k>, mut entries: &mut [Entry], mut at: usize) {
         let end = at + WINDOW;
         if entries.len() >= PARALLEL {
             entries.par_sort_unstable_by_key(|e| e.0);
-            let groups: Vec<_> = entries.chunk_by_mut(|x, y| x.0 == y.0).collect();
-            groups
-                .into_par_iter()
-                .filter(|group| group.len() > 1)
-                .for_each(|group| refine(keys, longer(keys, group, end), end));
-            return;
+            let (mut start, mut len, mut from) = (0, 0, 0);
+            for group in entries.chunk_by(|x, y| x.0 == y.0) {
+                if group.len() > len {
+                    (start, len) = (from, group.len());
+                }
+                from += group.len();
+            }
+            let (before, rest) = entries.split_at_mut(start);
+            let (largest, after) = rest.split_at_mut(len);
+            rayon::join(|| ties(keys, before, end), || ties(keys, after, end));
+            (entries, at) = (longer(keys, largest, end), end);
+            continue;
         }
         entries.sort_unstable_by_key(|e| e.0);
         let mut largest: &mut [Entry] = &mut [];
@@ -114,6 +121,34 @@ fn refine<'k>(keys: impl KeyOf<'k>, mut entries: &mut [Entry], mut at: usize) {
         }
         (entries, at) = (largest, end);
     }
+}
+
+/// Sort the groups of `entries` that tie, whose windows end at `end`. The entries are
+/// sorted on their windows. They are halved for the workers in place, with no list of the
+/// groups.
+fn ties<'k>(keys: impl KeyOf<'k>, entries: &mut [Entry], end: usize) {
+    if entries.len() < PARALLEL {
+        for group in entries.chunk_by_mut(|x, y| x.0 == y.0) {
+            if group.len() > 1 {
+                refine(keys, longer(keys, group, end), end);
+            }
+        }
+        return;
+    }
+    let middle = entries[entries.len() / 2].0;
+    let from = entries.partition_point(|e| e.0 < middle);
+    let to = entries.partition_point(|e| e.0 <= middle);
+    let (rest, after) = entries.split_at_mut(to);
+    let (before, group) = rest.split_at_mut(from);
+    rayon::join(
+        || ties(keys, before, end),
+        || {
+            rayon::join(
+                || refine(keys, longer(keys, group, end), end),
+                || ties(keys, after, end),
+            )
+        },
+    );
 }
 
 /// Order the keys of `group` that end at or before `end`, and return the longer ones.
@@ -204,6 +239,40 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn long_chains_above_the_parallel_limit_need_little_stack() {
+        // Each level ends or splits off a few keys, and most of the rest still tie. The
+        // group stays above the parallel limit for hundreds of levels.
+        const LEVELS: usize = 1500;
+        const EACH: usize = 20;
+        let len = |id: usize| id / EACH * WINDOW;
+        let prefix = vec![b'a'; LEVELS * WINDOW];
+        let keys: Vec<Vec<u8>> = (0..LEVELS * EACH)
+            .map(|id| {
+                let mut key = prefix[..len(id)].to_vec();
+                if id % EACH > 0 {
+                    key.push(b'b');
+                    key.extend_from_slice(&(id as u16 % EACH as u16).to_be_bytes());
+                }
+                key
+            })
+            .collect();
+        assert!(keys.len() > PARALLEL + 10_000);
+        let key = |id: u32| keys[id as usize].as_slice();
+        // A multiplier coprime to the length shuffles the ids.
+        let n = keys.len() as u32;
+        let mut order: Vec<u32> = (0..n).map(|id| id * 7919 % n).collect();
+        let mut expected = order.clone();
+        expected.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(128 << 10)
+            .build()
+            .unwrap()
+            .install(|| sort(key, &mut order));
+        assert!(order == expected);
     }
 
     #[test]

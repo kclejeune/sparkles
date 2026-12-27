@@ -229,6 +229,26 @@ impl Codec {
         }
     }
 
+    /// The most memory that a decoder of [`reader`](Self::reader) holds, whatever its input
+    /// declares. The window of a format is most of it.
+    pub fn decoder_bytes(self) -> usize {
+        const MIB: usize = 1 << 20;
+        match self {
+            Codec::None => 0,
+            // a window of 32 KiB and the input buffers
+            Codec::Gzip => MIB,
+            Codec::Xz => Self::XZ_MEMORY_LIMIT as usize,
+            // four bytes for each byte of a block of 900 kB
+            Codec::Bzip2 => 4 * MIB,
+            // libzstd refuses windows above 128 MiB unless it is told otherwise
+            Codec::Zstd => 129 * MIB,
+            // a window of 16 MiB, its ring buffer's tail and the prefix code tables
+            Codec::Brotli => 24 * MIB,
+            // two blocks of 8 MiB in the legacy frames, or three of 4 MiB
+            Codec::Lz4 => 17 * MIB,
+        }
+    }
+
     /// Whether this build can read the codec.
     // without the zstd and brotli features both arms are `false` and clippy asks for
     // `matches!`, which would hide the per-feature mapping

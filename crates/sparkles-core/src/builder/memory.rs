@@ -214,6 +214,18 @@ impl BuildPlan {
         self.share(128).min(128 * MIB)
     }
 
+    /// What the working set of the parse leaves of the plan: the slots of the workers, the
+    /// labels, the metadata, the line streams, the change tap and the hot keys.
+    pub(super) fn parse_spare(self) -> usize {
+        let wide_batches = self.batch_quads.saturating_sub(self.entries) * 16;
+        let slot = self.entries * 120 + wide_batches + self.flush_group * 8 * MIB;
+        let hot = self.hot_key_bytes + super::hotkeys::bloom_bytes(self.hot_key_bytes);
+        self.bytes
+            .saturating_sub(self.workers * slot)
+            .saturating_sub(self.share(512 + 128 + 128) + self.change_tap_bytes())
+            .saturating_sub(hot)
+    }
+
     /// Phase allocation in proportion to a 2816 MiB build.
     pub fn share(self, mib: usize) -> usize {
         self.bytes / (BASE_BYTES / MIB) * mib
