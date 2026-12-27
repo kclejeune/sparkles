@@ -1186,9 +1186,9 @@ pub struct Planner<'a> {
     /// Optional raw-`Id` input table injected into base join groups by
     /// [`Planner::plan_with_input_table`], shared across branches via `Arc`.
     pub(super) input_table: Option<Arc<Table>>,
-    /// The variables of `subst` that a sub-select hides unless it projects them: a
-    /// `LATERAL`'s substitutions, where a variable a sub-select does not project is a
-    /// different variable. Initial bindings and EXISTS substitute everywhere.
+    /// The variables of `subst` that a sub-select hides unless it projects them: the
+    /// substitutions of a `LATERAL` and of an `EXISTS`, where a variable a sub-select does
+    /// not project is a different variable. Initial bindings substitute everywhere.
     pub scoped: FxHashSet<VarId>,
     pub(super) property_inputs: FxHashSet<VarId>,
     /// True only while planning the substituted pattern of a per-row `EXISTS` evaluation.
@@ -2656,7 +2656,8 @@ impl<'a> Planner<'a> {
                 for variable in variables {
                     vars.push(self.branch_var(variable.as_str())?);
                 }
-                // A LATERAL's substitution does not reach variables hidden by the sub-select.
+                // A LATERAL's or an EXISTS's substitution does not reach variables hidden by
+                // the sub-select.
                 let mut hidden = self.planning_vec()?;
                 for v in self.scoped.iter().filter(|v| !vars.contains(v)) {
                     if let Some(id) = self.subst.get(v) {
@@ -11664,6 +11665,7 @@ pub fn eval_exists(ctx: &Ctx, spec: &ExistsSpec, key: &[Id], schema: &[VarId]) -
         for (v, id) in spec.vars.iter().zip(key) {
             if !id.is_undef() {
                 p.subst.insert(*v, *id);
+                p.scoped.insert(*v);
             }
         }
         let graph = match &spec.graph {

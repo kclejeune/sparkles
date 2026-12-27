@@ -2834,6 +2834,35 @@ mod generator_divergences {
         check(&s, &cases);
     }
 
+    // The ?x of the sub-select is not the outer ?x, since it is not projected, also when
+    // the rest of the EXISTS group reads the outer one. `:a :p :b` gives {x=a, y=b}, and
+    // the sub-select has the solution {z=a} whatever ?x is outside.
+    #[test]
+    fn exists_does_not_substitute_into_the_hidden_variables_of_a_sub_select() {
+        let s = store_with(":a :p :b .");
+        let cases: Vec<(String, Vec<&str>)> = [
+            ("{ SELECT ?z { ?z :p ?x } } BIND(?x AS ?w)", vec!["a"]),
+            ("{ SELECT ?z { ?z :p ?x } } FILTER(?x = :a)", vec!["a"]),
+            ("{ SELECT DISTINCT ?z { ?z :p ?x } } ?x :p ?w", vec!["a"]),
+            (
+                "{ SELECT (COUNT(*) AS ?n) { ?z :p ?x } } FILTER(?n = 1 && ?x = :a)",
+                vec!["a"],
+            ),
+            // a projected variable is the outer one
+            ("{ SELECT ?x { ?z :p ?x } } BIND(?x AS ?w)", vec![]),
+            ("{ SELECT ?x { ?x :p ?z } } BIND(?x AS ?w)", vec!["a"]),
+        ]
+        .into_iter()
+        .map(|(group, want)| {
+            (
+                format!("SELECT ?x WHERE {{ ?x :p ?y FILTER EXISTS {{ {group} }} }}"),
+                want,
+            )
+        })
+        .collect();
+        check(&s, &cases);
+    }
+
     // A dataset of FROM NAMED clauses has an empty default graph, where a zero-length path
     // still joins a term to itself, whether or not the store has it. The graph has no
     // nodes, so a path between two variables has no solution, and neither has a graph

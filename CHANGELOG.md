@@ -8414,6 +8414,11 @@ A zero-length path joins a term to itself in the empty default graph of a query 
 only `FROM NAMED` clauses, so `SELECT * FROM NAMED :g { :a :q* ?x }` returns `:a`. It
 returned no row before.
 
+A variable of a sub-select inside `EXISTS` that the sub-select does not project is no
+longer replaced by the outer variable of the same name when the rest of the `EXISTS` group
+reads the outer one. `?x :p ?y FILTER EXISTS { { SELECT ?z { ?z :p ?x } } BIND(?x AS ?w) }`
+now keeps each `?x` for which the sub-select has any solution.
+
 A dataset can set how long its scratch branches may sit idle before they expire, with
 `memory.scratchBranches.ttl`. The value is a duration from `1m` to `3650d`, such as
 `24h`, or `off`. It overrides `--mcp-scratch-branch-ttl` for that dataset, so the flag
