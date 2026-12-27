@@ -2059,6 +2059,7 @@ impl<'a> XmlResultsScanner<'a> {
         let qname = &inner[..name_end];
         let local = qname.split_once(':').map_or(qname, |(_, l)| l);
         let attrs = &inner[name_end..];
+        check_xml_attrs(attrs)?;
         Ok(Some(XmlTag {
             qname,
             local,
@@ -2140,64 +2141,81 @@ impl<'a> XmlResultsScanner<'a> {
     }
 }
 
-/// Extract a named attribute value from a raw XML attribute slice (zero-copy when escape-free).
+/// The name and the raw value of the attribute at `p` in `attrs`, the part of a start tag
+/// after its name. White space comes before each attribute.
+fn next_xml_attr<'a, E: FromIoError>(
+    attrs: &'a str,
+    p: &mut usize,
+) -> Result<Option<(&'a str, &'a str)>, E> {
+    let err = |what: &str| E::from(Error::RdfParse(format!("SPARQL XML results: {what}")));
+    let bytes = attrs.as_bytes();
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let skip = |from: usize, on: &dyn Fn(u8) -> bool| {
+        let rest = &bytes[from..];
+        from + rest.iter().position(|&b| !on(b)).unwrap_or(rest.len())
+    };
+    let start = skip(*p, &is_ws);
+    if start == bytes.len() {
+        return Ok(None);
+    }
+    if start == *p {
+        return Err(err("expected white space before an attribute"));
+    }
+    let end = skip(start, &|b| b != b'=' && !is_ws(b));
+    let eq = skip(end, &is_ws);
+    if end == start || bytes.get(eq) != Some(&b'=') {
+        return Err(err("expected a name and '=' in attribute"));
+    }
+    let open = skip(eq + 1, &is_ws);
+    let Some(&quote @ (b'"' | b'\'')) = bytes.get(open) else {
+        return Err(err("expected quoted attribute value"));
+    };
+    let value = open + 1;
+    let Some(len) = memchr::memchr(quote, &bytes[value..]) else {
+        return Err(err("unterminated attribute value"));
+    };
+    *p = value + len + 1;
+    Ok(Some((&attrs[start..end], &attrs[value..value + len])))
+}
+
+/// Refuse malformed attributes and two attributes with one name.
+fn check_xml_attrs<E: FromIoError>(attrs: &str) -> Result<(), E> {
+    let mut p = 0;
+    let Some((first, _)) = next_xml_attr(attrs, &mut p)? else {
+        return Ok(());
+    };
+    // most tags have one attribute, which needs no list
+    let mut names = Vec::new();
+    while let Some((name, _)) = next_xml_attr(attrs, &mut p)? {
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.push(first);
+    names.sort_unstable();
+    match names.windows(2).find(|w| w[0] == w[1]) {
+        Some(w) => Err(E::from(Error::RdfParse(format!(
+            "SPARQL XML results: duplicate attribute '{}'",
+            w[0]
+        )))),
+        None => Ok(()),
+    }
+}
+
+/// The value of the attribute `want` in the attributes of a tag that `next_tag` checked.
 fn find_xml_attr<'a, E: FromIoError>(
     attrs: &'a str,
     want: &str,
     buf: &mut String,
 ) -> Result<Option<JsonStr<'a>>, E> {
-    let bytes = attrs.as_bytes();
-    let len = bytes.len();
-    let mut p = 0usize;
-    let mut found = None;
-    while p < len {
-        while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
+    let mut p = 0;
+    let raw_val = loop {
+        match next_xml_attr(attrs, &mut p)? {
+            Some((name, value)) if name == want => break value,
+            Some(_) => {}
+            None => return Ok(None),
         }
-        if p >= len {
-            break;
-        }
-        let k_start = p;
-        while p < len && !matches!(bytes[p], b'=' | b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
-        }
-        let key = &attrs[k_start..p];
-        while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
-        }
-        if key.is_empty() || p >= len || bytes[p] != b'=' {
-            return Err(E::from(Error::RdfParse(
-                "SPARQL XML results: expected a name and '=' in attribute".into(),
-            )));
-        }
-        p += 1;
-        while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-            p += 1;
-        }
-        if p >= len || !matches!(bytes[p], b'"' | b'\'') {
-            return Err(E::from(Error::RdfParse(
-                "SPARQL XML results: expected quoted attribute value".into(),
-            )));
-        }
-        let q = bytes[p];
-        p += 1;
-        let v_start = p;
-        let Some(q_off) = memchr::memchr(q, &bytes[v_start..]) else {
-            return Err(E::from(Error::RdfParse(
-                "SPARQL XML results: unterminated attribute value".into(),
-            )));
-        };
-        let raw_val = &attrs[v_start..v_start + q_off];
-        p = v_start + q_off + 1;
-        // the rest is still checked after the wanted one
-        if key == want && found.replace(raw_val).is_some() {
-            return Err(E::from(Error::RdfParse(format!(
-                "SPARQL XML results: duplicate attribute '{key}'"
-            ))));
-        }
-    }
-    let Some(raw_val) = found else {
-        return Ok(None);
     };
     if memchr::memchr(b'&', raw_val.as_bytes()).is_none() {
         return Ok(Some(JsonStr::Slice(raw_val)));

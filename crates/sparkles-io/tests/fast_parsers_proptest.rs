@@ -23,7 +23,7 @@ use oxrdfio::{RdfFormat, RdfParser};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::test_runner::TestRunner;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use sparesults::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 use sparkles_io::Error;
 use sparkles_io::fast_nt::{parse_lines_borrowed, parse_lines_parallel_borrowed_in_chunks};
@@ -1553,11 +1553,15 @@ fn finish_borrowed(
     }
 }
 
-/// Both readers give the same table or both refuse the document.
-fn readers_agree(text: &str, (borrowed, owned): &Read, triples: bool) -> Result<(), TestCaseError> {
+/// Both readers give the same table or both refuse the document. The borrowed reader may
+/// have no form for a term only when the owned one read a triple term or refuses too.
+fn readers_agree(text: &str, (borrowed, owned): &Read) -> Result<(), TestCaseError> {
     let Some(borrowed) = borrowed else {
+        let holds = owned.as_ref().map_or(true, |table| {
+            table.rows.iter().flatten().flatten().any(Term::is_triple)
+        });
         prop_assert!(
-            triples,
+            holds,
             "the borrowed reader has no form for a term of {text:?}"
         );
         return Ok(());
@@ -1604,8 +1608,7 @@ fn trimmed(table: &Table) -> (&ResultsHeader, Vec<Vec<Option<Term>>>) {
 
 fn check_results(format: QueryResultsFormat, text: &str) -> Result<(), TestCaseError> {
     let read = read_results(format, text.as_bytes());
-    let triples = ["triple", "<<"].iter().any(|t| text.contains(t));
-    readers_agree(text, &read, triples)?;
+    readers_agree(text, &read)?;
     let want = results_oracle(format, text.as_bytes());
     compare_results(format, text, &read.1, &want)
 }
@@ -1682,24 +1685,27 @@ fn has_spare_returns(text: &str, want: &Table) -> bool {
 /// two members with one name. Without those, `sparesults` reads the same.
 fn has_odd_members(text: &str, got: &Table) -> bool {
     use serde_json::Value;
-    fn repair(v: &mut Value) {
-        match v {
-            Value::Object(o) => {
-                if o.contains_key("type") {
-                    o.retain(|k, _| {
-                        ["type", "value", "xml:lang", "its:dir", "datatype"].contains(&k.as_str())
-                    });
-                }
-                o.values_mut().for_each(repair);
-            }
-            Value::Array(a) => a.iter_mut().for_each(repair),
-            _ => {}
+    fn repair(term: &mut Value) {
+        let Value::Object(term) = term else {
+            return;
+        };
+        term.retain(|k, _| {
+            ["type", "value", "xml:lang", "its:dir", "datatype"].contains(&k.as_str())
+        });
+        // the terms of a triple term
+        if let Some(Value::Object(triple)) = term.get_mut("value") {
+            triple.values_mut().for_each(repair);
         }
     }
     let Ok(mut repaired) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    repair(&mut repaired);
+    let rows = repaired.pointer_mut("/results/bindings");
+    for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Value::Object(row) = row {
+            row.values_mut().for_each(repair);
+        }
+    }
     let want = results_oracle(QueryResultsFormat::Json, repaired.to_string().as_bytes());
     want.as_ref() == Ok(got)
 }
@@ -1760,10 +1766,40 @@ fn plain(label: &str) -> String {
     label.replace(':', "_c_").replace("..", "_d_")
 }
 
+/// The names of the attributes of a tag of `text`, with their places in `text`.
+fn attribute_names(text: &str, tag: &BytesStart<'_>) -> Vec<(usize, String)> {
+    tag.attributes()
+        .flatten()
+        .map(|a| {
+            let name: &str = a.key.as_ref();
+            // the reader of a slice borrows from it
+            let at = name.as_ptr() as usize - text.as_ptr() as usize;
+            assert_eq!(&text[at..at + name.len()], name);
+            (at, name.to_owned())
+        })
+        .collect()
+}
+
 /// `sparesults` takes a datatype from an attribute of any namespace. Under another name, it
 /// ignores the attribute as the fast reader does.
 fn has_foreign_datatype(text: &str, got: &Table) -> bool {
-    let repaired = text.replace(":datatype", ":other");
+    let mut repaired = text.to_owned();
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                for (at, name) in attribute_names(text, &e) {
+                    if name.ends_with(":datatype") {
+                        // a name of the same length, so that the later places stay right
+                        let local = at + name.len() - "datatype".len()..at + name.len();
+                        repaired.replace_range(local, "elsewise");
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
     results_oracle(QueryResultsFormat::Xml, repaired.as_bytes())
         .is_ok_and(|want| trimmed(got) == trimmed(&want))
 }
@@ -1805,11 +1841,16 @@ fn is_xml_results(text: &str) -> bool {
                     };
                     attributes.insert(a.key.as_ref().to_owned(), a.value.into_owned());
                 }
+                // `quick_xml` does not ask for white space between two attributes
+                let spaced = attribute_names(text, &e)
+                    .iter()
+                    .all(|&(at, _)| text.as_bytes()[at - 1].is_ascii_whitespace());
                 let name = e.local_name().as_ref().to_owned();
                 // `sparesults` takes the name of a variable from an attribute with any prefix
                 let nameless = matches!(name.as_str(), "variable" | "binding")
                     && !attributes.contains_key("name");
-                if in_term || nameless || name == "literal" && contradictory(&attributes) {
+                if in_term || !spaced || nameless || name == "literal" && contradictory(&attributes)
+                {
                     return false;
                 }
                 open.push(name);
@@ -2477,9 +2518,8 @@ fn thrift_results_round_trip() {
             writer.row(row).unwrap();
         }
         let bytes = writer.finish().unwrap();
-        let triples = rows.iter().flatten().flatten().any(Term::is_triple);
         let read = read_thrift(&bytes);
-        readers_agree("the rows", &read, triples)?;
+        readers_agree("the rows", &read)?;
         prop_assert_eq!(
             read.1,
             Ok(Table {
@@ -2490,11 +2530,17 @@ fn thrift_results_round_trip() {
 
         // damaged, the readers still agree, and neither panics
         let read = read_thrift(&bytes[..cut % (bytes.len() + 1)]);
-        readers_agree("the cut rows", &read, triples)?;
+        readers_agree("the cut rows", &read)?;
         let mut changed = bytes;
         let at = at % changed.len();
         changed[at] = byte;
-        readers_agree("the changed rows", &read_thrift(&changed), true)
+        let read = read_thrift(&changed);
+        // a damaged row can have a triple term that a later field replaces, which only the
+        // owned reader gets past
+        if read.0.is_some() {
+            readers_agree("the changed rows", &read)?;
+        }
+        Ok(())
     });
 }
 
@@ -2517,7 +2563,7 @@ fn thrift_values_have_their_lexical_forms() {
     );
     run(1500, values, |values| {
         let read = read_thrift(&thrift_values(&values));
-        readers_agree("the values", &read, false)?;
+        readers_agree("the values", &read)?;
         if values
             .iter()
             .any(|v| matches!(v, Value::Decimal(_, s) if s.unsigned_abs() > 1000))
@@ -2671,6 +2717,12 @@ fn xml_results_text_attributes_and_repeated_variables() {
         (s, "<literal xml:lang=\"en\"=\"en\">x</literal>", false),
         ("<variable name=\"s\" name=\"s\"/>", uri, false),
         ("<variable name=\"s\" x/>", uri, false),
+        ("<variable name=\"s\" x=\"1\" x=\"2\"/>", uri, false),
+        ("<variable name=\"s\"x=\"1\"/>", uri, false),
+        ("<variable name=\"s\" x=\"1\" y=\"2\"/>", uri, true),
+        // also in a tag whose attributes have no meaning
+        (s, "<uri x=\"1\" x=\"2\">http://e/a</uri>", false),
+        (s, "<uri x=\"1\"y=\"2\">http://e/a</uri>", false),
         // a variable could be declared twice
         ("<variable name=\"s\"/><variable name=\"s\"/>", uri, false),
     ] {
@@ -2836,4 +2888,57 @@ fn unrelated_disagreements_about_results_fail() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn repairs_reach_only_the_defect() {
+    let table = |rows: Vec<Vec<Option<Term>>>, vars: &[&str]| Table {
+        header: ResultsHeader::Solutions(vars.iter().map(|v| (*v).to_owned()).collect()),
+        rows,
+    };
+    let term = |v: &str| Some(Term::from(Literal::new_simple_literal(v)));
+
+    // a row with a variable `type` is not a term, and keeps its other variables
+    let json = r#"{"head":{"vars":["type","s"]},"results":{"bindings":[{
+        "type":{"type":"literal","value":"t"},
+        "s":{"type":"literal","value":"x","odd":1}}]}}"#;
+    let format = QueryResultsFormat::Json;
+    check_results(format, json).unwrap();
+    let want = results_oracle(format, json.as_bytes());
+    assert!(want.is_err(), "sparesults knows the member");
+    let whole = Ok(table(vec![vec![term("t"), term("x")]], &["type", "s"]));
+    compare_results(format, json, &whole, &want).unwrap();
+    let lost = Ok(table(vec![vec![term("t"), None]], &["type", "s"]));
+    assert!(compare_results(format, json, &lost, &want).is_err());
+
+    // `:datatype` in a text is not an attribute
+    let xml = |attribute: &str| {
+        format!(
+            "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\" xmlns:x=\"http://e/\">\
+             <head><variable name=\"s\"/></head><results><result><binding name=\"s\">\
+             <literal{attribute}>a:datatype=</literal></binding></result></results></sparql>"
+        )
+    };
+    let format = QueryResultsFormat::Xml;
+    let changed = Ok(table(vec![vec![term("a:elsewise=")]], &["s"]));
+    let kept = Ok(table(vec![vec![term("a:datatype=")]], &["s"]));
+    for attribute in ["", " x:datatype=\"http://e/d\""] {
+        let text = xml(attribute);
+        check_results(format, &text).unwrap();
+        let want = results_oracle(format, text.as_bytes());
+        assert_eq!(want != kept, !attribute.is_empty(), "{text}");
+        compare_results(format, &text, &kept, &want).unwrap();
+        assert!(compare_results(format, &text, &changed, &want).is_err());
+    }
+
+    // words of a triple term in a text do not excuse the borrowed reader
+    let rows = || vec![vec![term("<<( triple )>>")]];
+    assert!(readers_agree("", &(None, Ok(table(rows(), &["s"])))).is_err());
+    let triple = Triple::new(
+        NamedNode::new_unchecked("http://e/s"),
+        NamedNode::new_unchecked("http://e/p"),
+        Literal::new_simple_literal("o"),
+    );
+    let rows = vec![vec![Some(triple.into())]];
+    readers_agree("", &(None, Ok(table(rows, &["s"])))).unwrap();
 }
