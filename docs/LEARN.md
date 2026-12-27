@@ -4,7 +4,7 @@ description: Choose a short Sparkles exercise or follow a change from a draft gr
 
 # Choose a learning path
 
-The [six-chapter textbook](learn/README.md#chapter-map) assumes a background in
+The [seven-chapter textbook](learn/README.md#chapter-map) assumes a background in
 mathematics or computer science. The [quick start](GETTING-STARTED.md) sets up
 a local dataset for the examples.
 

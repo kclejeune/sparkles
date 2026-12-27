@@ -1,5 +1,5 @@
 ---
-description: Six chapters connect RDF graphs, SPARQL, reasoning, validation, graph analytics and Sparkles storage through a service catalog and a biomedical ontology.
+description: Seven chapters connect RDF graphs, SPARQL, reasoning, validation, graph analytics, Sparkles storage and applied use cases through a service catalog and a biomedical ontology.
 ---
 
 # Introduction to the Semantic Web
@@ -55,5 +55,9 @@ hierarchy and label checks, and both presets run in the
 | 5. [Search and analytics](analytics/README.md) | [Text and vectors](analytics/full-text-and-vector-search.md) | [Spatial graphs](analytics/geosparql-and-spatial-graphs.md) | [Graph algorithms](analytics/graph-algorithms.md) |
 | 6. [Storage and governance](internals/README.md) | [Indexes and execution](internals/indexing-and-query-execution.md) | [Transactions and branches](internals/mvcc-wal-and-branches.md) | [Views and access control](internals/incremental-views-and-access-control.md) |
 
-The [use cases](../use-cases/README.md) apply these concepts to operations, cited memory,
-document retrieval, ontology curation and power networks.
+Chapter 7, [Applied use cases](../use-cases/README.md), applies these concepts to
+[cited agent memory](../use-cases/agent-memory.md),
+[document QA and GraphRAG](../use-cases/document-qa-graphrag.md),
+[software operations](../use-cases/software-operations.md),
+[biomedical ontologies](../use-cases/biomedical-ontology.md) and
+[geospatial networks](../use-cases/geospatial-network.md).

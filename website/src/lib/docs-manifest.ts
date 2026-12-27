@@ -94,7 +94,8 @@ const GET_STARTED: TopSection = {
 };
 
 const USE_CASES: DocSection = {
-  label: "Use cases",
+  label: "7. Applied use cases",
+  collapsed: true,
   overview: page("use-cases/index", "Use cases", "use-cases/README.md"),
   pages: [
     page("use-cases/agent-memory", "Cited agent memory", "use-cases/agent-memory.md"),
