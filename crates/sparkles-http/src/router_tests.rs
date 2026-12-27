@@ -51,6 +51,7 @@ mod rename;
 mod sd;
 mod startup;
 mod tabular;
+mod task_lifecycle;
 mod tasks;
 mod views;
 mod wire;

@@ -164,6 +164,8 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
         written?;
         tmp.as_file().sync_all()?;
         ctl.check()?;
+        ds.store.failpoint("http-backup-publish");
+        h.begin_publication()?;
         tmp.persist(&path)?;
         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
         Ok(format!(
