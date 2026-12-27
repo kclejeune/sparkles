@@ -193,6 +193,7 @@ for (const [shape, shaped] of Object.entries(SHAPES))
       () => ds.load('', shaped({ dryRun: true })),
       () => ds.addAll([quad], shaped({ dryRun: true })),
       () => ds.compact(shaped({ dryRun: true })),
+      () => ds.compact(shaped({ ifHead: 0n })),
       () => ds.backups(repository).create('b', shaped({ dryRun: true })),
       () => catalog.restore(repository, 'b', 'made', shaped({ dryRun: true })),
     ])
@@ -213,6 +214,10 @@ test('a call reads each of its options once', async (t) => {
     applyPatch: [
       (o) => ds.applyPatch('', o),
       { ifHead: [7n, 8n], dryRun: [undefined, true], signal: [live, aborted], timeout: [5000, 0] },
+    ],
+    'applyPatch without a head': [
+      (o) => ds.applyPatch('', o),
+      { ifHead: [undefined, 0n], dryRun: [undefined, true] },
     ],
     'repository.gc': [
       (o) => repository.gc(o),
@@ -254,6 +259,7 @@ test('a call reads each of its options once', async (t) => {
     });
   const wire = (name, method, at) => JSON.parse(sent[name].find(([call]) => call === method)[at]);
   assert.equal(wire('applyPatch', 'NativeDataset.admin', 3).ifHead, '7');
+  assert.deepEqual(wire('applyPatch without a head', 'NativeDataset.admin', 3), {});
   assert.equal(wire('repository.gc', 'NativeRepository.admin', 2).dryRun, true);
   assert.equal(wire('queryToStream', 'NativeDataset.queryStream', 2).maxRows, 10);
   await repository.close();

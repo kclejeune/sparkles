@@ -374,7 +374,8 @@ export class Dataset extends Queryable implements QueryAdministration {
             ]
           : adminOptions(op, lock);
     // one copy for the checks, the run and the wire, since a getter may change its value
-    options = ownOptions(options, [...keys, 'dryRun', 'ifHead']);
+    const refused = op === 'applyPatch' ? ['dryRun'] : ['dryRun', 'ifHead'];
+    options = ownOptions(options, [...keys, ...refused]);
     if (options.dryRun)
       throw new UnsupportedError(
         'Administration dryRun is unsupported; use branch previews or update dryRun',

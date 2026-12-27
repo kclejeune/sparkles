@@ -829,7 +829,8 @@ export function ownOptions<T extends object>(options: T, keys: readonly string[]
     Object.getOwnPropertyNames(options).length === Object.keys(own).length
   )
     return own;
-  for (const key of keys) {
+  // a set, since a key that gave undefined is not in the copy and would be read again
+  for (const key of new Set(keys)) {
     if (Object.hasOwn(own, key)) continue;
     const value = (options as Record<string, unknown>)[key];
     if (value !== undefined) (own as Record<string, unknown>)[key] = value;
