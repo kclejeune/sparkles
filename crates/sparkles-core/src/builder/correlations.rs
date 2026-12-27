@@ -551,13 +551,14 @@ impl SortedSpo {
     pub(super) fn retain<R: super::sort::Row>(
         rows: Vec<R>,
         shift: Option<u8>,
-        metadata: &Mutex<sparkles_budget::MemoryLease>,
+        metadata: &Mutex<super::vocabmerge::Metadata>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         // The sample lives across the end of the sort and the node pass.
         // If the metadata grant is full, use the ordinary block reader.
         let bytes = (links::LIMIT * size_of::<[u64; 3]>()) as u64;
-        let sample = if rows.len() >= links::LIMIT && metadata.lock().try_grow(bytes).is_ok() {
+        let sample = if rows.len() >= links::LIMIT && metadata.lock().lease.try_grow(bytes).is_ok()
+        {
             let mut edges = Vec::with_capacity(links::LIMIT);
             for i in 0..links::LIMIT {
                 if i.is_multiple_of(256) {

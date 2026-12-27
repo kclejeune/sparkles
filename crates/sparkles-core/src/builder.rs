@@ -767,7 +767,7 @@ pub struct Builder {
     opts: BuildOptions,
     memory: BuildPlan,
     collector_pool: sparkles_budget::ParentHandle,
-    metadata: Mutex<sparkles_budget::MemoryLease>,
+    metadata: Mutex<vocabmerge::Metadata>,
     batches: Mutex<Vec<BatchInfo>>,
     parse_disk: ParseDisk,
     // No failed encoder may leave an apparently complete generation.
@@ -992,11 +992,11 @@ impl Builder {
             opts,
             memory,
             collector_pool: memory::pool(memory.share(512)),
-            metadata: Mutex::new(
+            metadata: Mutex::new(vocabmerge::Metadata::new(
                 memory::pool(memory.share(128))
                     .reserve(0)
                     .map_err(memory::refused)?,
-            ),
+            )),
             batches: Mutex::new(Vec::new()),
             parse_disk: ParseDisk::default(),
             flush_error: Mutex::new(None),
@@ -2207,7 +2207,7 @@ impl Builder {
         };
         let limit = self
             .memory
-            .parallel_sort_bytes(patterns, self.metadata.lock().bytes() as usize);
+            .parallel_sort_bytes(patterns, self.metadata.lock().lease.bytes() as usize);
         let mut other = Vec::new();
         let out = if let [pso] = remaining
             && buf.len() >= 1 << 16
@@ -3542,7 +3542,9 @@ mod tests {
         append(&b, 1);
         assert_eq!(b.input_quads(), 1);
         // Allow the batch descriptor, then refuse the first vocabulary sample.
-        b.metadata = Mutex::new(memory::pool(512).reserve(0).unwrap());
+        b.metadata = Mutex::new(vocabmerge::Metadata::new(
+            memory::pool(512).reserve(0).unwrap(),
+        ));
         append(&b, 2);
         append(&b, 3);
         assert!(

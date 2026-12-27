@@ -64,9 +64,30 @@ const RANGE_MEMORY: usize = 384;
 /// A range takes memory from [`RANGE_MEMORY`] in steps of this many bytes.
 const RANGE_STEP: u64 = 1 << 20;
 
-/// A sampled key of a partial vocabulary: its rank, the byte offset of the block it
-/// starts, and the key.
-pub(super) type Sample = (u64, u64, Box<[u8]>);
+/// Restart points can outnumber the samples used to train the FSST tables.
+#[derive(Clone)]
+pub(super) struct Sample {
+    rank: u64,
+    offset: u64,
+    key: Box<[u8]>,
+    train: bool,
+}
+
+/// Preserve the original 2 MiB allowance for descriptors and FSST samples.
+/// Concurrent flushes decide eligibility in the same lock as the byte charge.
+pub(super) struct Metadata {
+    pub(super) lease: MemoryLease,
+    training_left: u64,
+}
+
+impl Metadata {
+    pub(super) fn new(lease: MemoryLease) -> Self {
+        Self {
+            training_left: (2u64 << 20).saturating_sub(lease.bytes()),
+            lease,
+        }
+    }
+}
 
 /// One batch's partial vocabulary.
 pub(super) struct Partial {
@@ -90,13 +111,17 @@ pub(super) struct Partial {
 pub(super) fn write_partial<'a>(
     path: &Path,
     keys: impl Iterator<Item = &'a [u8]>,
-    metadata: &Mutex<MemoryLease>,
+    metadata: &Mutex<Metadata>,
     sample_budget: u64,
     disk: &super::ParseDisk,
 ) -> Result<(Vec<Sample>, u64, usize)> {
     // Batch descriptors persist into sorting. Samples, their quantile
     // pointers and training offsets persist through the vocabulary merge.
-    metadata.lock().try_grow(512).map_err(memory::refused)?;
+    {
+        let mut meta = metadata.lock();
+        meta.lease.try_grow(512).map_err(memory::refused)?;
+        meta.training_left = meta.training_left.saturating_sub(512);
+    }
     let mut max_key = 0;
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
     let mut codec = BlockCodec::new()?;
@@ -116,10 +141,22 @@ pub(super) fn write_partial<'a>(
         }
         if sample {
             let cost = 128 + k.len() as u64;
-            let mut lease = metadata.lock();
-            if cost <= sample_budget.saturating_sub(lease.bytes()) {
-                lease.try_grow(cost).map_err(memory::refused)?;
-                samples.push((rank, offset, k.into()));
+            let mut meta = metadata.lock();
+            // A long key may fit only as a restart. Leave the remaining
+            // training bytes available for later, shorter keys.
+            let train = cost <= meta.training_left;
+            let room = sample_budget.saturating_sub(meta.lease.bytes());
+            if train || cost <= room.saturating_sub(meta.training_left) {
+                meta.lease.try_grow(cost).map_err(memory::refused)?;
+                if train {
+                    meta.training_left -= cost;
+                }
+                samples.push(Sample {
+                    rank,
+                    offset,
+                    key: k.into(),
+                    train,
+                });
             }
         }
         let shared = if in_block == 0 {
@@ -532,7 +569,7 @@ pub(super) fn merge(
     // the range boundaries: quantiles of the sampled keys
     let mut all: Vec<&[u8]> = parts
         .iter()
-        .flat_map(|p| p.samples.iter().map(|s| &*s.2))
+        .flat_map(|p| p.samples.iter().map(|s| &*s.key))
         .collect();
     all.sort_unstable();
     all.dedup();
@@ -658,8 +695,8 @@ fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<
             .flat_map(|(i, p)| {
                 p.samples
                     .iter()
-                    .filter(|s| usize::from(!fsst::is_first_kind(&s.2)) == kind)
-                    .map(move |s| (i, s.1))
+                    .filter(|s| s.train && usize::from(!fsst::is_first_kind(&s.key)) == kind)
+                    .map(move |s| (i, s.offset))
             })
             .collect();
         let step = at.len().div_ceil(TRAIN_BLOCKS).max(1);
@@ -974,9 +1011,9 @@ fn seek(
     let (mut rank, mut offset) = (0, 0);
     if let Some(lo) = lo {
         // the last sample at or below `lo`
-        let i = p.samples.partition_point(|s| *s.2 <= *lo);
+        let i = p.samples.partition_point(|s| *s.key <= *lo);
         if i > 0 {
-            (rank, offset) = (p.samples[i - 1].0, p.samples[i - 1].1);
+            (rank, offset) = (p.samples[i - 1].rank, p.samples[i - 1].offset);
         }
     }
     let input = Input::Range {
@@ -1283,6 +1320,80 @@ mod tests {
     }
 
     #[test]
+    fn extra_restarts_preserve_fsst_training_and_encoded_vocabulary() {
+        let mut iris: Vec<_> = (0..SAMPLE_EVERY + 256)
+            .map(|i| format!("<urn:{i:05}"))
+            .collect();
+        // The second restart exceeds the training allowance. A short
+        // sample in the next partial still fits after its descriptor.
+        iris[SAMPLE_EVERY as usize].push_str(&"x".repeat(1024));
+        let literals: Vec<_> = (0..256).map(|i| format!("\"value-{i:03}")).collect();
+        let build = |budget| {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let prior = (2 << 20) - 2 * 512 - 300;
+            let metadata = Mutex::new(Metadata::new(
+                memory::pool(128 * MIB).reserve(prior).unwrap(),
+            ));
+            let parts: Vec<_> = [&iris, &literals]
+                .into_iter()
+                .enumerate()
+                .map(|(i, keys)| {
+                    let voc = tmp.path().join(format!("b{i}.voc"));
+                    let (samples, bytes, max_key) = write_partial(
+                        &voc,
+                        keys.iter().map(String::as_bytes),
+                        &metadata,
+                        budget,
+                        &Default::default(),
+                    )
+                    .unwrap();
+                    Partial {
+                        voc,
+                        keys: keys.len() as u64,
+                        bytes,
+                        max_key,
+                        samples,
+                    }
+                })
+                .collect();
+            assert_eq!(
+                parts[0].samples.len(),
+                if budget == 2 << 20 { 1 } else { 2 }
+            );
+            assert!(parts[0].samples[0].train);
+            assert!(parts[1].samples[0].train);
+            let training = training_sample(&parts, &|| Ok(())).unwrap();
+            let (_, maps) = merge(
+                dir.path(),
+                tmp.path(),
+                &parts,
+                2,
+                BuildPlan::for_bytes(&mut Default::default(), 512 * MIB).unwrap(),
+                VocabCodec::Fsst,
+                None,
+                &Default::default(),
+                &Default::default(),
+                &|| Ok(()),
+                &|_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(maps.directory, Directory::Ranges(_)),
+                budget > 2 << 20
+            );
+            (dir, training)
+        };
+        let (original, before) = build(2 << 20);
+        let (expanded, after) = build(64 << 20);
+        assert_eq!(before, after);
+        for name in ["vocab.fsst", "vocab.dat", "vocab.off", "vocab.idx"] {
+            let read = |dir: &tempfile::TempDir| std::fs::read(dir.path().join(name)).unwrap();
+            assert!(read(&original) == read(&expanded), "{name} changed");
+        }
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn document_tails_share_descriptors_across_ranges_under_a_14_gib_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1294,7 +1405,9 @@ mod tests {
         .unwrap();
         // Model 108 document batches and the hot vocabulary. Start above
         // the old 2 MiB sample limit so that every restart exercises the grant.
-        let metadata = Mutex::new(memory::pool(plan.share(128)).reserve(2 << 20).unwrap());
+        let metadata = Mutex::new(Metadata::new(
+            memory::pool(plan.share(128)).reserve(2 << 20).unwrap(),
+        ));
         let mut parts = Vec::new();
         for i in 0..109 {
             let voc = tmp.path().join(format!("b{i}.voc"));
@@ -1404,7 +1517,7 @@ mod tests {
         setrlimit(Resource::RLIMIT_NOFILE, limit, limit).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let voc = tmp.path().join("shared.voc");
-        let metadata = Mutex::new(memory::pool(MIB).reserve(0).unwrap());
+        let metadata = Mutex::new(Metadata::new(memory::pool(MIB).reserve(0).unwrap()));
         let (samples, bytes, max_key) = write_partial(
             &voc,
             [b"duplicate".as_slice()].into_iter(),
@@ -1467,7 +1580,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let voc = tmp.path().join("shared.voc");
-        let metadata = Mutex::new(memory::pool(128 * MIB).reserve(0).unwrap());
+        let metadata = Mutex::new(Metadata::new(memory::pool(128 * MIB).reserve(0).unwrap()));
         let (_, bytes, max_key) = write_partial(
             &voc,
             [b"duplicate".as_slice()].into_iter(),
@@ -1530,7 +1643,7 @@ mod tests {
                 sets.push(vec![vec![b'a' + i; 2 * MIB], vec![b'z']]);
             }
         }
-        let metadata = Mutex::new(memory::pool(128 * MIB).reserve(0).unwrap());
+        let metadata = Mutex::new(Metadata::new(memory::pool(128 * MIB).reserve(0).unwrap()));
         let parts: Vec<Partial> = sets
             .iter()
             .enumerate()
@@ -1666,7 +1779,7 @@ mod tests {
         let tmp = dir.path();
         let voc = tmp.join("part");
         let keys: Vec<_> = (0..20 * MAP_BUF).map(|i| format!("<k{i:06}")).collect();
-        let metadata = Mutex::new(memory::pool(MIB).reserve(0).unwrap());
+        let metadata = Mutex::new(Metadata::new(memory::pool(MIB).reserve(0).unwrap()));
         let (samples, bytes, max_key) = write_partial(
             &voc,
             keys.iter().map(String::as_bytes),
