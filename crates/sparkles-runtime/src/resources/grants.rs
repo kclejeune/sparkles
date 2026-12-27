@@ -12,7 +12,7 @@
 //! states of the file.
 
 use super::{CatalogFile, Error, Pin, Resource, ResourceInput, Result, VersionInput, invalid};
-use crate::auth::{Level, Principal, ServerPerm};
+use crate::auth::{Endpoint, Level, Principal, ServerPerm};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -356,6 +356,16 @@ impl View {
             .is_none_or(|p| p.can(name, Level::Read))
     }
 
+    /// Whether the caller may know that the dataset `name` holds the graph `graph`. A
+    /// caller whose grants leave the graph out learns its name nowhere else.
+    pub fn reads_graph(&self, name: &str, graph: &str) -> bool {
+        self.principal.as_ref().is_none_or(|p| {
+            p.can(name, Level::Read)
+                && p.view(name, Endpoint::Info)
+                    .is_none_or(|v| v.read.allows_named_iri(graph))
+        })
+    }
+
     fn writes_dataset(&self, name: &str) -> bool {
         self.principal
             .as_ref()
@@ -401,12 +411,19 @@ impl View {
     }
 
     /// Remove what the caller may not know from a record it sees: references to hidden
-    /// resources and datasets that it may not read.
+    /// resources and to datasets and graphs that it may not read.
     pub fn redact(&self, r: &mut Resource) {
         if self.is_admin() {
             return;
         }
-        r.input.graphs.retain(|l| self.reads_dataset(&l.dataset));
+        r.input
+            .graphs
+            .retain(|l| self.reads_graph(&l.dataset, &l.graph));
+        if let Some(d) = &r.input.dataset {
+            for v in &mut r.versions {
+                v.input.graphs.retain(|g| self.reads_graph(d, &g.graph));
+            }
+        }
         if r.input
             .dataset
             .as_deref()
@@ -429,7 +446,7 @@ impl View {
             return;
         }
         for l in &old.graphs {
-            if !self.reads_dataset(&l.dataset) && !new.graphs.contains(l) {
+            if !self.reads_graph(&l.dataset, &l.graph) && !new.graphs.contains(l) {
                 new.graphs.push(l.clone());
             }
         }

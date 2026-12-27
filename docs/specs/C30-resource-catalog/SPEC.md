@@ -629,8 +629,8 @@ the caller may take now, with these restrictions applied.
 * A record that names a dataset changes the vocabularies and licence checks of that
   dataset, so naming one needs write access to it. The refusal does not tell whether the
   dataset exists.
-* A visible record leaves out its references to hidden resources and to datasets that the
-  caller may not read, and writing the record back keeps them. The entity tag covers the
+* A visible record leaves out its references to hidden resources and to datasets and graphs
+  that the caller may not read, and writing the record back keeps them. The entity tag covers the
   whole record. An operation that expands a closure with a hidden member answers
   `409 hidden-dependency` without naming it.
 * A load needs read-write on every source in its recipe and the existing grants of its

@@ -47,6 +47,9 @@
 - The catalog and source routes and the `catalog_*` MCP tools check these grants in place of
   server `admin`. Loads and reloads need read-write on every source. Records and lists carry
   `access` with the caller's actions.
+- A record, its header report and its licence report leave out the graphs that the caller's
+  dataset grants hide. They named them before to a caller with a catalog grant and access to
+  some graphs of the dataset. Writing such a record back keeps the graphs left out.
 - A reader of a whole dataset may read its load manifests, and the licence report and NOTICE
   of a dataset resource, without a catalog grant. The URL, title and size of a hidden source
   are left out. The NOTICE and the licence report now list SHA-256 digests.

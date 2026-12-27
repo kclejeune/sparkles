@@ -9089,6 +9089,10 @@ the acceptance of restricted terms, need server `admin`. Naming a dataset in `da
 `graphs` needs write access to it. An import lock, recipe, bundle or lock proposal that
 depends on a hidden resource answers `409 hidden-dependency`.
 
+A record, its RDF description, its header report and its licence report leave out the
+datasets and the graphs that the caller may not read, and writing the record back keeps
+them. The entity tag covers the whole record.
+
 Each record carries `access` with the caller's `tier` and the `actions` it may take now. A
 list carries `access` with `admin` and `create`, the id scopes in which the caller may
 create resources. A caller without any grant gets `404 no-such-resource` from

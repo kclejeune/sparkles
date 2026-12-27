@@ -532,7 +532,10 @@ fn license_report(
     let view = view(st, p);
     let c = store(st).read()?;
     let mut rep = if view.sees(id) {
-        report::license_report(&c, id, version, st.license_policy)?
+        let ds = find(&c, id).and_then(|r| r.input.dataset.as_deref());
+        report::license_report_of(&c, id, version, st.license_policy, |graph| {
+            ds.is_none_or(|ds| view.reads_graph(ds, graph))
+        })?
     } else {
         let ds = find(&c, id)
             .and_then(|r| r.input.dataset.as_deref())
@@ -732,7 +735,8 @@ async fn header_read(
     Path(id): Path<String>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult {
-    view(&st, &p).reads(&id)?;
+    let view = view(&st, &p);
+    view.reads(&id)?;
     blocking(move || {
         let c = store(&st).read()?;
         let r = find(&c, &id).ok_or_else(|| super::no_such(&id))?;
@@ -752,7 +756,8 @@ async fn header_read(
                 &l.dataset,
                 crate::auth::Endpoint::Query,
                 crate::auth::Level::Read,
-            ) {
+            ) || !view.reads_graph(&l.dataset, &l.graph)
+            {
                 continue;
             }
             let ds = match crate::http::dataset(&st, &l.dataset) {
