@@ -380,6 +380,17 @@ and a `package()` filter runs only the chosen packages' tests. The doctests run 
 chosen packages that have a library. The batch gate uses the same
 selection for the packages of a batch, as [Batch gate](#batch-gate) describes.
 
+For a shorter local cycle, `mise run dev:check:changed [base]` uses the same selection
+and passes the packages to both compilation and nextest. The base defaults to
+`origin/main`. It checks all targets, builds library tests, runs nextest and runs the
+selected doctests. An empty selection skips those commands. Package selection can
+change the Cargo features that dependencies share, so the gate still checks the
+workspace configuration.
+
+`mise run dev:check:server-lean` and `mise run dev:check:http-lean` enable only
+`auth` on the selected crate. These local checks leave the UI alone. The server
+embeds an existing UI build or uses its built-in placeholder.
+
 Run these checks on available local implementation and build hosts first. Use
 Boat for overflow, isolation or additional parallel capacity, after checking the actual
 worker's tools and resources. Keep designated benchmark workers free of builds and gates

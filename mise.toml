@@ -562,6 +562,19 @@ run = [
   "mbx sparkles-task -- bash -ec 'mbx build -p sparkles-server && python3 scripts/test-quickstart.py'",
 ]
 
+[tasks."dev:check:server-lean"]
+description = "Check the server with only authentication enabled, without rebuilding the UI"
+run = "mbx check -p sparkles-server --no-default-features --features auth"
+
+[tasks."dev:check:http-lean"]
+description = "Check the HTTP crate with only authentication enabled"
+run = "mbx check -p sparkles-http --no-default-features --features auth"
+
+[tasks."dev:check:changed"]
+description = "Check and test affected workspace packages locally, including their dependents"
+usage = 'arg "[base]" default="origin/main" help="Compare the working tree to the merge base with this revision"'
+run = 'mbx sparkles-task -- python3 scripts/changed-crates.py --dev "$usage_base"'
+
 [tasks.check]
 description = "Fast compile check of all crates and targets + UI type check"
 depends = ["ui:check", "ui:build"]

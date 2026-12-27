@@ -22,6 +22,7 @@ sparkles-core selects it and its dependents like any other crate. The batch gate
 batch through scripts/gate/select-checks.py, and the nightly gate runs the whole workspace.
 
 Usage:
+  changed-crates.py --dev BASE   check, compile and test only the selected packages locally
   changed-crates.py BASE         print `all`, `none` or the chosen packages, one per line,
                                  and the reason for each on standard error
   changed-crates.py --cargo-args [--doc | --nextest]
@@ -104,7 +105,8 @@ NO_RUST = [
 ]
 
 
-LIBS = set()
+LIBS = set()  # Libraries with doctests.
+TEST_LIBS = set()
 
 
 def git(*args):
@@ -284,8 +286,11 @@ def workspace():
         deps = {d["name"] for d in p["dependencies"] if d.get("path")}
         deps |= cross_reads(os.path.join(root, rel))
         packages[p["name"]] = (rel, deps)
-        if any(("lib" in t["kind"] or "proc-macro" in t["kind"]) and t.get("doctest", True) for t in p["targets"]):
-            LIBS.add(p["name"])
+        for target in p["targets"]:
+            if "lib" in target["kind"] or "proc-macro" in target["kind"]:
+                TEST_LIBS.add(p["name"])
+                if target.get("doctest", True):
+                    LIBS.add(p["name"])
     return packages
 
 
@@ -408,7 +413,45 @@ def nextest_filter(packages=None):
     return f"({packages})&!group({group})"
 
 
+def dev_check(base):
+    """Scope compilation as well as execution. CI keeps its workspace feature union."""
+    selection, why = choose(base)
+    if selection == "none":
+        print(why)
+        return
+    print("changed packages:", selection if selection == "all" else " ".join(selection), flush=True)
+    def args(allowed=None):
+        if selection == "all":
+            return ["--workspace"]
+        return [arg for n in selection if allowed is None or n in allowed for arg in ("-p", n)]
+
+    packages, libs, docs = args(), args(TEST_LIBS), args(LIBS)
+    exclude = nextest_filter()
+
+    def run(*args):
+        subprocess.run(["mbx", *args], check=True)
+
+    run("check", *packages, "--all-targets")
+    # As in the workspace task, avoid compiling both copies of the server at once.
+    if libs:
+        run("test", *libs, "--no-run", "--lib")
+    if sys.platform == "darwin":
+        import resource
+        run("test", "--locked", "-p", "sparkles-backup", "--features", "encryption", "--lib",
+            "seal::memory::macos_tests::keys_require_explicit_process_preparation", "--", "--exact")
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    run("nextest", "run", *packages, *(["-E", exclude] if exclude else []), "--no-fail-fast")
+    if docs:
+        run("test", *docs, "--doc")
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--dev":
+        try:
+            dev_check(sys.argv[2])
+        except subprocess.CalledProcessError as error:
+            sys.exit(error.returncode)
+        return
     if sys.argv[1:2] == ["--cargo-args"] and sys.argv[2:] in ([], ["--doc"], ["--nextest"]):
         print(cargo_args(sys.argv[2][2:] if len(sys.argv) > 2 else None))
         return

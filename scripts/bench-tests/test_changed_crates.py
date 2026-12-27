@@ -197,6 +197,26 @@ class ChangedCrates(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(cc.cargo_args(), want, value)
 
+    def test_dev_build_and_nextest_use_the_same_selection(self):
+        for selection, args in [("all", ["--workspace"]), ("none", []), (["a", "b"], ["-p", "a", "-p", "b"])]:
+            with self.subTest(selection=selection), mock.patch.object(cc, "choose", return_value=(selection, "reason")), \
+                    mock.patch.object(cc, "TEST_LIBS", {"a", "b"}), mock.patch.object(cc, "LIBS", {"a"}), \
+                    mock.patch.object(cc.subprocess, "run") as run, \
+                    mock.patch.dict(os.environ, {"SPARKLES_TEST_EXCLUDE_GROUP": "host-timing"}), \
+                    mock.patch.object(cc.sys, "platform", "linux"):
+                cc.dev_check("base")
+                if not args:
+                    run.assert_not_called()
+                    continue
+                # Like sparkles-server, b has library unit tests but no doctests.
+                docs = args if selection == "all" else ["-p", "a"]
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    ["mbx", "check", *args, "--all-targets"],
+                    ["mbx", "test", *args, "--no-run", "--lib"],
+                    ["mbx", "nextest", "run", *args, "-E", "!group(host-timing)", "--no-fail-fast"],
+                    ["mbx", "test", *docs, "--doc"],
+                ])
+
     def test_nextest_arguments_build_the_workspace(self):
         env = {k: v for k, v in os.environ.items() if k != "SPARKLES_TEST_EXCLUDE_GROUP"}
         env["SPARKLES_CHANGED_PACKAGES"] = "a b"
