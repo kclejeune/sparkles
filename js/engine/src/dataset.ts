@@ -74,6 +74,7 @@ import {
   makeProgress,
   describeCallback,
   cloneJobs,
+  capture,
   wireOptions,
   wireObject,
   updateResult,
@@ -279,8 +280,10 @@ export class Dataset extends Queryable implements QueryAdministration {
     const admin = this.administration.algorithms;
     return {
       ...admin,
-      run: async (request: Configuration, options: QueryOptions = {}) =>
-        this.query(await admin.queryText(request, false), options),
+      run: async (request: Configuration, options: QueryOptions = {}) => {
+        const read = capture(options);
+        return this.query(await admin.queryText(request, false), read);
+      },
     };
   }
   /**
@@ -660,7 +663,7 @@ export class Dataset extends Queryable implements QueryAdministration {
   ) {
     const ds = this;
     ds.check();
-    const { after: start = 0, ...page } = options;
+    const { after: start = 0, ...page } = capture(options);
     const controller = new AbortController();
     let closed = false;
     let ending: Promise<void> | undefined;
@@ -752,7 +755,13 @@ export class Dataset extends Queryable implements QueryAdministration {
     write = false,
   ): Promise<T> {
     this.check(write);
-    options.signal?.throwIfAborted();
+    // The caller may change its object before the operation ends.
+    const { signal, timeout } = options;
+    const { answersWhenStopped, publishedWins } = options as {
+      answersWhenStopped?: boolean;
+      publishedWins?: boolean;
+    };
+    signal?.throwIfAborted();
     // The native token and the abort signal are made only for an operation that takes
     // them, which most small calls do not.
     const cancel = operation.length >= 1 ? new native.Cancellation() : undefined;
@@ -771,27 +780,23 @@ export class Dataset extends Queryable implements QueryAdministration {
       },
     };
     this.tokens.add(owner);
-    const abort = () => stop(options.signal?.reason);
-    options.signal?.addEventListener('abort', abort, { once: true });
+    const abort = () => stop(signal?.reason);
+    signal?.addEventListener('abort', abort, { once: true });
     let timedOut = false;
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             stop(new QueryTimeoutError());
-          }, options.timeout);
+          }, timeout);
     const task = (async () => {
       try {
         const value = await operation(cancel!, controller?.signal as AbortSignal);
         // a partial classification answers with what it proved when the caller's timeout
         // or signal stops it, but not when the dataset closes, and a write that the addon
         // reports done answers with its result, since it has published
-        if (
-          stopped &&
-          !(stopped.byCaller && (options as { answersWhenStopped?: boolean }).answersWhenStopped) &&
-          !(options as { publishedWins?: boolean }).publishedWins
-        ) {
+        if (stopped && !(stopped.byCaller && answersWhenStopped) && !publishedWins) {
           const handle = value as any;
           if (handle && typeof handle.end === 'function') await handle.end(false);
           else if (handle && typeof handle.close === 'function') await handle.close();
@@ -799,12 +804,12 @@ export class Dataset extends Queryable implements QueryAdministration {
         }
         return value;
       } catch (e) {
-        if (options.signal?.aborted) throw options.signal.reason;
+        if (signal?.aborted) throw signal.reason;
         if (timedOut) throw new QueryTimeoutError();
         throw nativeError(e);
       } finally {
         if (timer) clearTimeout(timer);
-        options.signal?.removeEventListener('abort', abort);
+        signal?.removeEventListener('abort', abort);
         this.tokens.delete(owner);
       }
     })();
@@ -1079,6 +1084,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     ]);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use update dryRun');
+    options = { ...options };
     const started = performance.now();
     const handle = await this.run<NativeTransaction>(
       options,
@@ -1314,6 +1320,8 @@ export class Dataset extends Queryable implements QueryAdministration {
     maxBytes?: number,
     reportPartial = false,
   ) {
+    // The caller may change its object while the stream is read.
+    const { signal, timeout } = options;
     const limit = byteLimit(maxBytes);
     this.check();
     const token = new native.Cancellation();
@@ -1343,26 +1351,26 @@ export class Dataset extends Queryable implements QueryAdministration {
       token.cancel();
       if (handle) await handle.close();
       if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', abort);
       active.results.delete(owner);
     };
     const abort = () => {
-      interrupt(options.signal?.reason);
+      interrupt(signal?.reason);
       void close();
     };
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             interrupt(new QueryTimeoutError());
             void close();
-          }, options.timeout);
+          }, timeout);
     const owner = { close };
     this.results.add(owner);
     const open = async () => {
       try {
-        options.signal?.throwIfAborted();
+        signal?.throwIfAborted();
         if (interruption) throw interruption.reason;
         if (handle) return handle;
         const creating = Promise.resolve(create(token));
@@ -1404,7 +1412,7 @@ export class Dataset extends Queryable implements QueryAdministration {
             if (reportPartial && emitted > 0) {
               const message = `Dump failed after partial output (${emitted} bytes). ${error.message}`;
               const Failure =
-                options.signal?.aborted || error instanceof CancelledError
+                signal?.aborted || error instanceof CancelledError
                   ? CancelledError
                   : error instanceof QueryTimeoutError
                     ? QueryTimeoutError

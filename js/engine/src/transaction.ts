@@ -118,45 +118,52 @@ export class Transaction extends Queryable {
     if (this.producer && transactionContext.getStore()?.has(this.producer))
       throw new ConflictError('A bulk input producer cannot wait on its own transaction');
   }
+  /**
+   * Queue a request. It runs after the ones before it, when the caller may have changed its
+   * options, so `encode` turns them into their wire form at once.
+   */
   private async call<T>(
     options: OperationOptions,
-    f: (cancel: NativeCancellation) => T | Promise<T>,
+    f: (cancel: NativeCancellation, wire: string) => T | Promise<T>,
+    encode: (cancel: NativeCancellation) => string = () => '',
   ): Promise<T> {
     this.checkProducer();
+    const { signal, timeout } = options;
     if (this.ended) throw new InvalidInputError('Transaction has ended');
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     // only an operation that takes the token gets one; a write such as `add` does not
     const token = f.length >= 1 ? new native.Cancellation() : undefined;
+    const wire = encode(token!);
     if (token) this.tokens.add(token);
     const abort = () => token?.cancel();
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     let timedOut = false;
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             abort();
-          }, options.timeout);
+          }, timeout);
     const request = this.requests.then(async () => {
       if (this.ended) throw new InvalidInputError('Transaction has ended');
-      return f(token!);
+      return f(token!, wire);
     });
     this.requests = request.catch(() => {});
     this.inflight++;
     try {
       const value = await request;
-      if (options.signal?.aborted) throw options.signal.reason;
+      if (signal?.aborted) throw signal.reason;
       if (timedOut) throw new QueryTimeoutError();
       return value;
     } catch (e) {
-      if (options.signal?.aborted) throw options.signal.reason;
+      if (signal?.aborted) throw signal.reason;
       if (timedOut) throw new QueryTimeoutError();
       throw nativeError(e);
     } finally {
       this.inflight--;
       if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', abort);
       if (token) this.tokens.delete(token);
     }
   }
@@ -232,8 +239,10 @@ export class Transaction extends Queryable {
       throw new UnsupportedError(
         'Transaction queries require eager execution and do not acquire a reader permit',
       );
-    return this.call(options, (cancel) =>
-      this.handle.query(text, queryWireOptions(options, cancel), cancel),
+    return this.call(
+      options,
+      (cancel, wire) => this.handle.query(text, wire, cancel),
+      (cancel) => queryWireOptions(options, cancel),
     );
   }
   async update(text: string, options: UpdateOptions = {}) {
@@ -253,8 +262,10 @@ export class Transaction extends Queryable {
         'Transaction update ifHead is unsupported; set it when beginning the transaction',
       );
     return updateResult(
-      await this.call<string>(options, (cancel) =>
-        this.handle.update(text, wireOptions(options), cancel),
+      await this.call<string>(
+        options,
+        (cancel, wire) => this.handle.update(text, wire, cancel),
+        () => wireOptions(options),
       ),
     );
   }
@@ -273,8 +284,11 @@ export class Transaction extends Queryable {
       'inference',
       'maxMemoryBytes',
     ]);
-    const text = await this.call(options, (cancel) =>
-      this.handle.algorithmStats(JSON.stringify(request), wireOptions(options), cancel),
+    const wanted = JSON.stringify(request);
+    const text = await this.call(
+      options,
+      (cancel, wire) => this.handle.algorithmStats(wanted, wire, cancel),
+      () => wireOptions(options),
     );
     return adminResult(JSON.parse(text)) as Configuration;
   }

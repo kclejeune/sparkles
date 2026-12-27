@@ -177,13 +177,17 @@ export class Catalog {
     for (const key of Object.keys(options))
       if (key !== 'signal' && key !== 'timeout')
         throw new UnsupportedError(`Policy runs do not support ${key}`);
-    options.signal?.throwIfAborted();
-    wireOptions(options);
+    // The caller may change its objects while the datasets are looked up.
+    const { signal, timeout } = options;
+    const patterns = Array.isArray(policy.datasets) ? [...policy.datasets] : policy.datasets;
+    const wanted = JSON.stringify(policy);
+    signal?.throwIfAborted();
+    wireOptions({ timeout });
     const started = Date.now();
     // Reject same-family transaction owners before capture waits on its writer.
     for (const info of await this.list())
       if (
-        (policy.datasets ?? ['*']).some((p) =>
+        (patterns ?? ['*']).some((p) =>
           new RegExp(
             '^' +
               p
@@ -196,16 +200,15 @@ export class Catalog {
       )
         await this.checkFamily(info.name);
     this.check();
-    options.signal?.throwIfAborted();
-    const remaining =
-      options.timeout === undefined ? undefined : options.timeout - (Date.now() - started);
+    signal?.throwIfAborted();
+    const remaining = timeout === undefined ? undefined : timeout - (Date.now() - started);
     if (remaining !== undefined && remaining <= 0) throw new QueryTimeoutError();
-    const wire = wireOptions({ ...options, timeout: remaining });
+    const wire = wireOptions({ timeout: remaining });
     const token = new native.Cancellation();
     this.tokens.add(token);
     let timedOut = false;
     const abort = () => token.cancel();
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     const timer =
       remaining === undefined
         ? undefined
@@ -213,24 +216,22 @@ export class Catalog {
             timedOut = true;
             abort();
           }, remaining);
-    const progress = makeProgress(options.onProgress);
+    const progress = makeProgress();
     return this.track(
       (async () => {
         try {
           return policyResult(
-            JSON.parse(
-              await this.handle.runPolicy(JSON.stringify(policy), wire, token, progress.callback),
-            ),
+            JSON.parse(await this.handle.runPolicy(wanted, wire, token, progress.callback)),
           );
         } catch (e) {
-          if (options.signal?.aborted) throw options.signal.reason;
+          if (signal?.aborted) throw signal.reason;
           if (timedOut) throw new QueryTimeoutError();
           throw nativeError(e);
         } finally {
           progress.stop();
           this.tokens.delete(token);
           if (timer) clearTimeout(timer);
-          options.signal?.removeEventListener('abort', abort);
+          signal?.removeEventListener('abort', abort);
         }
       })(),
     );
@@ -378,19 +379,21 @@ export class Catalog {
     if (options.dryRun || options.ifHead !== undefined)
       throw new UnsupportedError('Restore does not support dryRun or ifHead');
     this.check();
-    options.signal?.throwIfAborted();
+    // The caller may change its object before the restore ends.
+    const { signal, timeout } = options;
+    signal?.throwIfAborted();
     const cancel = new native.Cancellation();
     this.tokens.add(cancel);
     let timedOut = false;
     const abort = () => cancel.cancel();
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             abort();
-          }, options.timeout);
+          }, timeout);
     const progress = makeProgress(options.onProgress);
     try {
       const handle = await this.handle.restore(
@@ -401,9 +404,9 @@ export class Catalog {
         cancel,
         progress.callback,
       );
-      if (this.closed || options.signal?.aborted || timedOut) {
+      if (this.closed || signal?.aborted || timedOut) {
         await handle.close();
-        options.signal?.throwIfAborted();
+        signal?.throwIfAborted();
         if (timedOut) throw new QueryTimeoutError();
         throw new InvalidInputError('Catalog is closed');
       }
@@ -411,14 +414,14 @@ export class Catalog {
       this.datasets.add(ds);
       return ds;
     } catch (e) {
-      if (options.signal?.aborted) throw options.signal.reason;
+      if (signal?.aborted) throw signal.reason;
       if (timedOut) throw new QueryTimeoutError();
       throw nativeError(e);
     } finally {
       progress.stop();
       this.tokens.delete(cancel);
       if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', abort);
     }
   }
   close() {

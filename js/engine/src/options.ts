@@ -326,6 +326,20 @@ export function wireObject(options: QueryOptions | UpdateOptions, cancel?: Nativ
     throw new InvalidInputError('timeout must be a nonnegative integer');
   return object;
 }
+/**
+ * A copy of the options that a call reads again after it has returned, since the caller may
+ * change its object meanwhile. The arrays, records and dates that options hold are copied too.
+ */
+export function capture<T extends object>(options: T): T {
+  if (Object.prototype.toString.call(options) !== '[object Object]') return options;
+  const copy = (value: unknown) => {
+    if (Array.isArray(value)) return [...value];
+    if (value instanceof Date) return new Date(value);
+    const plain = value && Object.getPrototypeOf(value) === Object.prototype;
+    return plain ? { ...(value as object) } : value;
+  };
+  return Object.fromEntries(Object.entries(options).map(([k, v]) => [k, copy(v)])) as T;
+}
 export function updateResult(text: string): UpdateResult {
   const v = JSON.parse(text);
   return {

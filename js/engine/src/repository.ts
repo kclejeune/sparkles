@@ -46,33 +46,35 @@ export class Repository {
     options: OperationOptions = {},
   ): Promise<T> {
     const handle = this.nativeHandle();
-    options.signal?.throwIfAborted();
+    // The caller may change its object before the operation ends.
+    const { signal, timeout } = options;
+    signal?.throwIfAborted();
     const token = new native.Cancellation();
     this.tokens.add(token);
     const abort = () => token.cancel();
-    options.signal?.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     let timedOut = false;
     const timer =
-      options.timeout === undefined
+      timeout === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             abort();
-          }, options.timeout);
+          }, timeout);
     try {
       const value = await handle.admin(op, JSON.stringify(args), token);
-      options.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       if (timedOut) throw new QueryTimeoutError();
       if (this.closed) throw new InvalidInputError('Repository is closed');
       return adminResult(JSON.parse(value));
     } catch (e) {
-      if (options.signal?.aborted) throw options.signal.reason;
+      if (signal?.aborted) throw signal.reason;
       if (timedOut) throw new QueryTimeoutError();
       throw nativeError(e);
     } finally {
       this.tokens.delete(token);
       if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', abort);
     }
   }
   list(options: OperationOptions & { dataset?: string; before?: string; limit?: number } = {}) {
