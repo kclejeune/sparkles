@@ -186,11 +186,27 @@ Run type checks, unit tests, end-to-end tests and production builds from `ui/`.
 
 ```sh
 pnpm check     # svelte-check, must report 0 errors
-pnpm test      # Vitest unit tests for the pure modules in src/lib (*.test.ts)
+pnpm test      # Vitest unit tests in src/lib: modules (*.test.ts), mounted components (*.dom.test.ts)
 pnpm e2e       # Playwright end-to-end tests (tests/e2e) against a real server, see below
 pnpm build     # writes build/ (index.html + /ui/_app/… assets)
 pnpm preview   # serves build/ at http://localhost:4173/ui/ with the same proxy
 ```
+
+### Model tests
+
+`src/lib/auth-consent.svelte.dom.test.ts` runs random sequences of actions against the
+caller state, the clone dialog and the withdrawal explorer. It uses the property tests of
+[`tear`](https://github.com/anomalyco/tear), which draw each sequence, shrink a failing one
+to its shortest form and print a `tpbt2_` token that replays it. The components are mounted
+in happy-dom, and the test answers each request at the `fetch` boundary.
+
+```sh
+PBT_REPLAY=tpbt2_… pnpm vitest run --project dom -t '<test name>'   # replay one failure
+PBT_MAX_RUNS=1000 pnpm vitest run --project dom                     # a longer search
+```
+
+Rules that hold for one input without any history belong in an ordinary unit test, and
+layout, focus and browser behaviour belong in the Playwright tests.
 
 ## Background requests
 

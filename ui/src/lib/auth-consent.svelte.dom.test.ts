@@ -1,0 +1,598 @@
+// Randomized action sequences over the caller state and the two dialogs that ask for
+// consent. `tear` draws a sequence, shrinks a failing one and prints a `tpbt2_` token that
+// replays it (`PBT_REPLAY=…`). The real `AuthStore`, API client and components run against
+// a server at the `fetch` boundary, which holds every answer to `/$/whoami` until the
+// sequence gives it, in any order.
+//
+// The checks use what the server answered, and never what `auth` says about it.
+
+import { gen, property } from '@anomaly/tear/pbt';
+import { propTest } from '@anomaly/tear/pbt/vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterAll, beforeAll, expect, test, vi } from 'vitest';
+import { request } from './api';
+import type { Level, Whoami } from './auth';
+import { auth } from './auth.svelte';
+import CloneDialog from './components/CloneDialog.svelte';
+import SourceWithdrawalExplorer from './components/SourceWithdrawalExplorer.svelte';
+
+vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}) }));
+vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/ui/datasets/wiki') } }));
+
+const DS = 'wiki';
+const ID = '12345678-0000-4000-a000-000000000001';
+const GRAPH = 'urn:g';
+const APPLY = 'application/vnd.sparkles.update-apply+json';
+
+type Name = 'alice' | 'bob' | 'anonymous';
+type Grant = Level | 'none';
+type Caller = { name: Name; grant: Grant };
+/** One read of `/$/whoami`. Its body is what the server knew when the read arrived. */
+type Read = { seq: number; caller: Caller; answer: (ok: boolean) => void };
+
+const whoami = ({ name, grant }: Caller, seq: number): Whoami => ({
+  authEnabled: true,
+  principal: name === 'anonymous' ? { kind: 'anonymous' } : { kind: 'user', name },
+  method: 'session',
+  // names the read, so that a test can tell which answer was published
+  csrfToken: String(seq),
+  server: [],
+  datasets: grant === 'none' ? {} : { [DS]: grant },
+  canMintTokens: false,
+  logout: true,
+});
+
+const reply = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+
+class Server {
+  caller: Caller = { name: 'alice', grant: 'admin' };
+  /** Every read of the caller, and those that still wait for their answer. */
+  reads: Read[] = [];
+  held: Read[] = [];
+  requests = 0;
+  /** Reads up to this one were superseded, so their answers must change nothing. */
+  fence = 0;
+  cloneStatus = 409;
+  clones: Record<string, unknown>[] = [];
+  /** Whether each write that arrived was one the test allows at that moment. */
+  writes: boolean[] = [];
+  allowed = () => false;
+  /** While set, reads of the dataset's head wait. */
+  holdHead = false;
+  heads: (() => void)[] = [];
+  readonly head = 7;
+
+  fetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    this.requests++;
+    const url = new URL(path, 'http://localhost');
+    switch (url.pathname) {
+      case '/$/auth/config':
+        return reply({ enabled: true });
+      case '/$/auth/logout':
+        this.caller = { name: 'anonymous', grant: 'none' };
+        return reply({ redirect: null });
+      case '/$/whoami':
+        return this.#whoami();
+      case '/$/refused':
+        return this.#refuse();
+      case `/$/datasets/${DS}/clone`:
+        this.clones.push(JSON.parse(String(init.body)));
+        return this.cloneStatus === 401 ? this.#refuse() : reply({ error: 'taken' }, 409);
+      case `/$/branches/${DS}`:
+        if (this.holdHead) await new Promise<void>((resolve) => this.heads.push(resolve));
+        return reply({
+          dataset: DS,
+          datasetId: ID,
+          branches: [{ name: 'main', id: ID, ordinal: 0, head: this.head, from: null }],
+        });
+      case `/$/reason/${DS}`:
+        return reply({ reasoning: null, head: this.head });
+      case `/$/queries/${DS}`:
+        return reply({ queries: [] });
+      case `/${DS}/sparql`:
+        return reply({
+          queryType: 'SELECT',
+          vars: ['s', 'p', 'o', 'elsewhere'],
+          rows: [
+            [
+              { type: 'uri', value: 'urn:s' },
+              { type: 'uri', value: 'urn:p' },
+              { type: 'uri', value: 'urn:o' },
+              { type: 'literal', value: 'false' },
+            ],
+          ],
+          meta: { totalRows: 1, status: 'complete' },
+        });
+      case `/${DS}/update`:
+        return this.#update(new Headers(init.headers).get('Content-Type') === APPLY);
+    }
+    throw new Error(`The test server has no ${path}`);
+  };
+
+  /** The answers so far were given before this refusal, so none of them is evidence now. */
+  #refuse() {
+    if (auth.enabled) this.fence = this.reads.length;
+    return reply({ error: 'sign in' }, 401);
+  }
+
+  #whoami() {
+    const { caller } = this;
+    const seq = this.reads.length + 1;
+    return new Promise<Response>((resolve) => {
+      const read: Read = {
+        seq,
+        caller,
+        answer: (ok) => resolve(ok ? reply(whoami(caller, seq)) : reply({ error: 'down' }, 500)),
+      };
+      this.reads.push(read);
+      this.held.push(read);
+    });
+  }
+
+  #update(apply: boolean) {
+    const headers = { 'Sparkles-Dataset-Id': ID, 'Sparkles-Commit': String(this.head) };
+    const commit = { seq: this.head + 1, parent: this.head, inserted: 0, deleted: 1 };
+    const body = { dataset: DS, datasetId: ID, commit };
+    if (apply) {
+      this.writes.push(this.allowed());
+      // refused, so that the dialog stays open for the rest of the sequence
+      return reply({ error: 'changed', code: 'head-changed' }, 412);
+    }
+    return reply(
+      {
+        ...body,
+        head: this.head,
+        dryRun: true,
+        committed: false,
+        outcome: 'commit',
+        wouldCommit: true,
+        changes: {
+          limit: 200,
+          total: 1,
+          truncated: false,
+          quads: [
+            {
+              op: '-',
+              subject: '<urn:s>',
+              predicate: '<urn:p>',
+              object: '<urn:o>',
+              graph: `<${GRAPH}>`,
+            },
+          ],
+        },
+      },
+      200,
+      {
+        ...headers,
+        'Sparkles-Dry-Run': 'true',
+        'Sparkles-Dry-Run-Outcome': 'commit',
+        'Accept-Post': APPLY,
+      },
+    );
+  }
+
+  /** The read whose answer `auth` shows, with what the server said in it. */
+  get published(): Read | null {
+    const { who } = auth;
+    return who ? this.reads[Number(who.csrfToken) - 1] : null;
+  }
+
+  /** Give the answer to a waiting read, counted from the newest. */
+  take(back: number): Read | undefined {
+    if (!this.held.length) return undefined;
+    const at = this.held.length - 1 - (back % this.held.length);
+    return this.held.splice(at, 1)[0];
+  }
+}
+
+let server = new Server();
+
+/** Run every task and effect that needs no further answer from the server. */
+async function settle() {
+  for (let seen = -1; seen !== server.requests;) {
+    seen = server.requests;
+    for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
+    flushSync();
+  }
+}
+
+// --- actions on the caller ----------------------------------------------------------
+
+type AuthAction =
+  | { do: 'answer'; back: number; ok: boolean }
+  /** The server changes who the caller is, and with `seen` the page reads it at once. */
+  | { do: 'caller'; name: Name; grant: Grant; seen: boolean }
+  | { do: 'recheck' }
+  | { do: 'refuse'; times: number }
+  | { do: 'signIn' }
+  | { do: 'logout' };
+
+const answer = gen.record({
+  do: gen.constant('answer'),
+  back: gen.frequency([
+    [3, gen.constant(0)],
+    [1, gen.int(1, 3)],
+  ]),
+  ok: gen.bool(0.8),
+});
+const caller = gen.record({
+  do: gen.constant('caller'),
+  name: gen.frequency<Name>([
+    [4, gen.constant('alice')],
+    [3, gen.constant('bob')],
+  ]),
+  grant: gen.frequency<Grant>([
+    [4, gen.constant('admin')],
+    [1, gen.constant('write')],
+    [3, gen.constantFrom('read', 'none')],
+  ]),
+  seen: gen.bool(0.5),
+});
+const recheck = gen.record({ do: gen.constant('recheck') });
+const refuse = gen.record({ do: gen.constant('refuse'), times: gen.int(1, 2) });
+const signIn = gen.record({ do: gen.constant('signIn') });
+const logout = gen.record({ do: gen.constant('logout') });
+
+async function actOnAuth(action: AuthAction): Promise<void> {
+  switch (action.do) {
+    case 'caller':
+      server.caller = { name: action.name, grant: action.grant };
+      if (!action.seen) return;
+      void auth.recheck();
+      await settle();
+      return actOnAuth({ do: 'answer', back: 0, ok: true });
+    case 'answer': {
+      const read = server.take(action.back);
+      if (!read) return;
+      const before = { who: auth.who, error: auth.error, rechecking: auth.rechecking };
+      const superseded = read.seq <= server.fence || read.seq < server.reads.length;
+      read.answer(action.ok);
+      await settle();
+      if (superseded) {
+        expect(auth.who, 'a superseded answer changed the caller').toBe(before.who);
+        expect(auth.error, 'a superseded answer changed the error').toBe(before.error);
+        expect(auth.rechecking, 'a superseded answer ended the check').toBe(before.rechecking);
+      } else {
+        expect(auth.rechecking, 'the newest answer ends the check').toBe(false);
+        if (action.ok) expect(auth.who?.csrfToken).toBe(String(read.seq));
+        else expect(auth.error).not.toBeNull();
+      }
+      return;
+    }
+    case 'recheck':
+      void auth.recheck();
+      return;
+    case 'refuse':
+      for (let i = 0; i < action.times; i++) void request('/$/refused').catch(() => {});
+      return;
+    case 'signIn':
+      server.fence = server.reads.length;
+      void auth.load();
+      return;
+    case 'logout':
+      server.fence = server.reads.length;
+      void auth.logout().catch(() => {});
+  }
+}
+
+/** What holds for the caller at rest, whatever happened before. */
+function checkAuth(newest: { seq: number }) {
+  const { published } = server;
+  if (!published) return;
+  expect(published.seq, 'an older answer replaced a newer one').toBeGreaterThanOrEqual(newest.seq);
+  newest.seq = published.seq;
+  if (!auth.rechecking && auth.error === null)
+    expect(published.seq, 'the caller predates a refusal').toBeGreaterThan(server.fence);
+  expect(auth.who).toEqual(whoami(published.caller, published.seq));
+}
+
+// --- running a sequence -------------------------------------------------------------
+
+beforeAll(async () => {
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  // The first load belongs to the page and not to a sequence.
+  const first = auth.ensure();
+  await settle();
+  server.take(0)?.answer(true);
+  await first;
+});
+afterAll(() => vi.unstubAllGlobals());
+
+/** A signed-in administrator on a new server. A read left by an earlier sequence is void. */
+async function start() {
+  server = new Server();
+  void auth.load();
+  await settle();
+  server.take(0)?.answer(true);
+  await settle();
+  expect(auth.who?.csrfToken).toBe('1');
+}
+
+/** Mount a dialog for one sequence, and remove it however the sequence ends. */
+async function withDialog(open: () => Record<string, unknown>, body: () => Promise<void>) {
+  await start();
+  const component = open();
+  try {
+    await settle();
+    await body();
+  } finally {
+    await unmount(component);
+    for (const release of server.heads.splice(0)) release();
+    await settle();
+    document.body.replaceChildren();
+  }
+}
+
+const labelled = <T extends HTMLElement>(text: string, selector: string) =>
+  [...document.querySelectorAll('label')]
+    .find((l) => l.textContent?.includes(text))
+    ?.querySelector<T & HTMLInputElement>(selector) ?? null;
+const button = (text: string) =>
+  [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
+
+// Enough sequences to reach each named case, in about a second for each property.
+const options = { failureDir: 'none', maxRuns: 150, timeout: 60_000 } as const;
+const sequence = { minLength: 1, maxLength: 40 };
+
+// --- properties ---------------------------------------------------------------------
+
+propTest(
+  'an answer about the caller never replaces newer state',
+  options,
+  property(
+    gen.array(
+      gen.frequency([
+        [6, answer],
+        [3, caller],
+        [2, recheck],
+        [2, refuse],
+        [1, signIn],
+        [1, logout],
+      ]),
+      sequence,
+    ),
+    async (actions: AuthAction[], cx) => {
+      await start();
+      const newest = { seq: 1 };
+      for (const action of actions) {
+        if (action.do === 'answer' && server.held.length > 1) cx.collect('answers out of order');
+        await actOnAuth(action);
+        await settle();
+        if (action.do === 'logout') newest.seq = 0;
+        checkAuth(newest);
+      }
+    },
+  ).cover('answers out of order', 10),
+);
+
+type CloneAction =
+  | AuthAction
+  | { do: 'consent' | 'inferences' | 'partial' | 'reopen' }
+  | { do: 'submit'; status: number };
+
+propTest(
+  'consent to copy job records ends with the caller, the grant or the scope',
+  options,
+  property(
+    gen.array(
+      gen.frequency<CloneAction>([
+        [6, gen.record({ do: gen.constant('consent') })],
+        [6, answer],
+        [3, caller],
+        [2, recheck],
+        [2, refuse],
+        [1, signIn],
+        [1, logout],
+        [1, gen.record({ do: gen.constantFrom('inferences', 'partial', 'reopen') })],
+        [2, gen.record({ do: gen.constant('submit'), status: gen.constantFrom(409, 401) })],
+      ]),
+      sequence,
+    ),
+    async (actions: CloneAction[], cx) => {
+      const props = $state({ open: true, source: DS, hasInferences: true });
+      await withDialog(
+        () => mount(CloneDialog, { target: document.body, props }),
+        async () => {
+          const newest = { seq: 1 };
+          /** Who gave the consent that still counts. */
+          let by: Name | null = null;
+          const box = () => labelled('Copy job records', 'input');
+          const whole = () =>
+            labelled('Include inferences', 'input')?.checked === true &&
+            labelled('All graphs', 'input')?.checked === true;
+          const eligible = () => {
+            const now = server.published?.caller;
+            return !auth.rechecking && auth.error === null && now?.grant === 'admin' ? now : null;
+          };
+          // every sequence starts from a consent, which is what the actions can end
+          box()?.click();
+          by = 'alice';
+          await settle();
+          for (const action of actions) {
+            const held = by;
+            switch (action.do) {
+              case 'consent': {
+                const input = box();
+                if (!input || input.disabled) break;
+                input.click();
+                by = by ? null : (eligible()?.name ?? null);
+                break;
+              }
+              case 'inferences':
+                labelled('Include inferences', 'input')?.click();
+                break;
+              case 'partial':
+                labelled(whole() ? 'Only some' : 'All graphs', 'input')?.click();
+                break;
+              case 'reopen':
+                props.open = false;
+                await settle();
+                props.open = true;
+                by = null;
+                break;
+              case 'submit': {
+                const sent = server.clones.length;
+                server.cloneStatus = action.status;
+                button('Clone')?.click();
+                await settle();
+                if (server.clones.length === sent) break;
+                expect(server.clones.at(-1)?.jobs === 'copy', 'the request').toBe(held !== null);
+                if (held) cx.collect('sent with consent');
+                break;
+              }
+              default:
+                await actOnAuth(action);
+                // the choice ends as the caller is read again, whatever the answer is
+                if (action.do === 'caller' && action.seen) by = null;
+            }
+            await settle();
+            if (action.do === 'logout') newest.seq = 0;
+            checkAuth(newest);
+            const now = eligible();
+            if (!now || now.name !== by || !whole()) by = null;
+            if (held && !by && action.do !== 'consent') cx.collect(`ended by ${action.do}`);
+            expect(box() !== null, 'the choice is offered').toBe(now !== null);
+            expect(box()?.checked ?? false, 'the consent').toBe(by !== null);
+          }
+        },
+      );
+    },
+  )
+    .cover('sent with consent', 3)
+    .cover('ended by refuse', 3),
+);
+
+type WithdrawAction = AuthAction | { do: 'consent' | 'confirm' | 'preview' | 'hold' | 'release' };
+
+/**
+ * Run a sequence against the withdrawal explorer. With `personal`, consent must also end
+ * when another caller who may write takes over, which it does not today.
+ */
+async function withdraw(
+  actions: WithdrawAction[],
+  { personal, collect }: { personal: boolean; collect: (tag: string) => void },
+) {
+  const props = {
+    ds: DS,
+    target: { kind: 'graph' as const, iri: GRAPH },
+    // as the dataset and memory pages pass it
+    get canWrite() {
+      return auth.can(DS, 'write');
+    },
+    onclose: () => {},
+  };
+  await withDialog(
+    () => mount(SourceWithdrawalExplorer, { target: document.body, props }),
+    async () => {
+      const newest = { seq: 1 };
+      /** Who gave the consent that still counts. */
+      let by: Name | null = null;
+      const box = () => labelled('I want to withdraw', 'input');
+      const state = () =>
+        document.querySelector<HTMLElement>('[data-testid=withdrawal-explorer]')?.dataset.state;
+      expect(state()).toBe('ready');
+      /** The caller of the last answer, while the server grants it the write. */
+      const writer = () => {
+        const now = server.published?.caller;
+        return now && ['write', 'admin'].includes(now.grant) ? now : null;
+      };
+      server.allowed = () => by !== null && writer() !== null;
+      box()?.click();
+      by = 'alice';
+      await settle();
+      for (const action of actions) {
+        const held = by;
+        const writes = server.writes.length;
+        switch (action.do) {
+          case 'consent': {
+            const input = box();
+            if (!input) break;
+            input.click();
+            by = by ? null : (writer()?.name ?? null);
+            break;
+          }
+          case 'confirm':
+            button('Withdraw')?.click();
+            break;
+          case 'preview': {
+            const again = button('Preview again') ?? button('Preview withdrawal');
+            // off during a write, which keeps the consent it was given
+            if (!again || again.disabled) break;
+            again.click();
+            by = null;
+            break;
+          }
+          case 'hold':
+            server.holdHead = true;
+            break;
+          case 'release':
+            server.holdHead = false;
+            for (const release of server.heads.splice(0)) release();
+            break;
+          default:
+            await actOnAuth(action);
+        }
+        await settle();
+        checkAuth(newest);
+        expect(server.writes.slice(writes), 'a write without consent').not.toContain(false);
+        if (server.writes.length > writes) collect('written');
+        const now = writer();
+        if (!now || state() !== 'ready') by = null;
+        else if (by && by !== now.name) by = personal ? null : now.name;
+        if (held && !now) collect('ended by the grant');
+        if (!now) expect(box(), 'the choice is offered').toBeNull();
+        if (box()) expect(box()?.checked, 'the consent').toBe(by !== null);
+        if (button('Withdraw')?.disabled === false) expect(by, 'the button').not.toBeNull();
+      }
+    },
+  );
+}
+
+/** After Alice consented, Bob, who may also write, signs in elsewhere in the browser. */
+const TAKEN_OVER: WithdrawAction[] = [{ do: 'caller', name: 'bob', grant: 'admin', seen: true }];
+
+/** The grant is lost and comes back while a confirmed write still reads the head. */
+const LOST_MIDWAY: WithdrawAction[] = [
+  { do: 'hold' },
+  { do: 'confirm' },
+  { do: 'caller', name: 'alice', grant: 'read', seen: true },
+  { do: 'caller', name: 'alice', grant: 'admin', seen: true },
+  { do: 'release' },
+];
+
+propTest(
+  'consent to a withdrawal ends with the grant, and nothing is written without it',
+  options,
+  property(
+    gen.array(
+      gen.frequency<WithdrawAction>([
+        [6, gen.record({ do: gen.constant('consent') })],
+        [6, answer],
+        [4, caller],
+        [3, recheck],
+        [1, refuse],
+        [1, signIn],
+        [3, gen.record({ do: gen.constant('confirm') })],
+        [2, gen.record({ do: gen.constantFrom('hold', 'release') })],
+        [2, gen.record({ do: gen.constant('preview') })],
+      ]),
+      sequence,
+    ),
+    (actions: WithdrawAction[], cx) =>
+      withdraw(actions, { personal: false, collect: (tag) => cx.collect(tag) }),
+  )
+    .example([TAKEN_OVER])
+    .example([LOST_MIDWAY])
+    .cover('written', 5)
+    .cover('ended by the grant', 2),
+);
+
+// Known gap: the clone dialog drops consent when the caller changes, and the explorer keeps
+// it for the next caller. The property above runs the same sequence without this rule, so
+// nothing else in it fails. Once the explorer drops the consent, pass `personal: true` there.
+test.fails('consent to a withdrawal ends when another writer takes over', () =>
+  withdraw(TAKEN_OVER, { personal: true, collect: () => {} }));
