@@ -28,7 +28,7 @@ const MAX_NESTING_DEPTH: usize = 256;
 
 /// Returns `true` if `slice` contains RDF 1.2 triple terms, reified triples, or annotation
 /// syntax (`<<`, `{|`, or `~`) outside IRIs, string literals, comments, and `PN_LOCAL_ESC`
-/// escapes (or begins with a UTF-8 BOM that `oxttl` handles).
+/// escapes (or begins with a UTF-8 byte order mark, which `oxttl` refuses with its line).
 #[inline]
 pub(crate) fn needs_oxttl_rdf12(slice: &[u8]) -> bool {
     if slice.starts_with(b"\xEF\xBB\xBF") {
@@ -551,6 +551,9 @@ impl<'a> ParserState<'a> {
         }
         let start = self.pos + 1;
         let rest = &self.bytes[start..];
+        if self.lenient && rest.first() == Some(&b'<') {
+            return Err(self.err("expected an IRI, found '<<'"));
+        }
         let Some(first) = memchr::memchr2(b'>', b'\\', rest) else {
             return Err(self.err("unterminated IRI"));
         };
@@ -599,6 +602,9 @@ impl<'a> ParserState<'a> {
         }
         let start = self.pos + 1;
         let rest = &self.bytes[start..];
+        if self.lenient && rest.first() == Some(&b'<') {
+            return Err(self.err("expected an IRI, found '<<'"));
+        }
         let Some(first) = memchr::memchr2(b'>', b'\\', rest) else {
             return Err(self.err("unterminated IRI"));
         };
@@ -761,7 +767,7 @@ impl<'a> ParserState<'a> {
                             let Some(&esc) = bytes.get(p + 1) else {
                                 return Err(self.err("truncated escape in prefixed name"));
                             };
-                            if !self.lenient && !is_pn_local_esc(esc) {
+                            if !esc.is_ascii() || (!self.lenient && !is_pn_local_esc(esc)) {
                                 return Err(self.err("invalid escape in prefixed name"));
                             }
                             if matches!(esc, b'/' | b'?' | b'#' | b'@' | b'%') {
@@ -798,7 +804,13 @@ impl<'a> ParserState<'a> {
         }
         self.pos = effective_end;
 
-        if !self.lenient && needs_validate && !valid_iri(out.as_str(), false) {
+        // Even in lenient mode, `oxttl` checks an IRI whose authority the local name can extend.
+        let checked = if self.lenient {
+            !safe_ns && Iri::parse_unchecked(ns).path().is_empty()
+        } else {
+            needs_validate
+        };
+        if checked && !valid_iri(out.as_str(), false) {
             return Err(self.err(format!("invalid IRI from prefixed name '{}'", out)));
         }
         Ok(out.as_str())
@@ -1337,10 +1349,15 @@ impl<'a> ParserState<'a> {
             match b {
                 b'@' => {
                     self.pos += 1;
-                    let (kw, has_colon) = self.scan_word_or_prefix();
-                    if has_colon {
-                        return Err(self.err("unexpected ':' in @directive"));
+                    // a prefix may follow `@prefix` with nothing between them, as in `@prefix:`
+                    let start = self.pos;
+                    while self
+                        .peek()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        self.pos += 1;
                     }
+                    let kw = &self.src[start..self.pos];
                     match kw {
                         "prefix" => self.parse_prefix_directive(true)?,
                         "base" => self.parse_base_directive(true)?,
@@ -2365,8 +2382,7 @@ pub(crate) fn parse_ttl_slice_owned<E: FromIoError>(
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect());
     }
-    let body = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
-    let Ok(text) = std::str::from_utf8(body) else {
+    let Ok(text) = std::str::from_utf8(slice) else {
         let mut parsed = parser.clone().for_slice(slice);
         for q in parsed.by_ref() {
             sink(q.map_err(|e| E::from(Error::RdfParse(format!("{name}: {e}"))))?)?;
@@ -2410,8 +2426,7 @@ pub fn parse_ttl_borrowed<E: FromIoError>(
     name: &str,
     mut sink: impl FnMut(BorrowedQuad<'_>) -> Result<(), E>,
 ) -> Result<BTreeMap<String, String>, E> {
-    let body = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
-    let text = std::str::from_utf8(body)
+    let text = std::str::from_utf8(slice)
         .map_err(|e| E::from(Error::RdfParse(format!("{name}: invalid UTF-8: {e}"))))?;
     let initial_base = match base {
         Some(b) => {

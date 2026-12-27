@@ -18,6 +18,7 @@ use crate::{Error, FromIoError};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 
 /// Maximum recursive nesting depth for RDF 1.2 triple terms in SPARQL results decoders
 /// (matching `jena_formats::MAX_DEPTH = 64` so even unoptimized debug builds stay well
@@ -494,10 +495,11 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_head<E: FromIoError>(&mut self) -> Result<Vec<String>, E> {
+    /// The variables of the head, or `None` when it names none, as the head of a boolean does.
+    fn parse_head<E: FromIoError>(&mut self) -> Result<Option<Vec<String>>, E> {
         self.expect_byte(b'{')?;
         self.skip_ws();
-        let mut vars = Vec::new();
+        let mut vars = None;
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(vars);
@@ -512,6 +514,7 @@ impl<'a> JsonScanner<'a> {
             };
             self.expect_byte(b':')?;
             if key == "vars" {
+                let vars = vars.get_or_insert_with(Vec::new);
                 self.expect_byte(b'[')?;
                 self.skip_ws();
                 if self.peek() == Some(b']') {
@@ -956,7 +959,7 @@ pub fn parse_sparql_json_borrowed<E: FromIoError>(
         sc.expect_byte(b':')?;
         match k {
             "head" => {
-                vars = Some(sc.parse_head()?);
+                vars = sc.parse_head()?;
             }
             "boolean" => {
                 sc.skip_ws();
@@ -1000,7 +1003,7 @@ pub fn parse_sparql_json_borrowed<E: FromIoError>(
     if let Some(b) = boolean {
         return Ok(ResultsHeader::Boolean(b));
     }
-    let vars = vars.ok_or_else(|| sc.err("missing 'head' in SPARQL JSON results"))?;
+    let vars = vars.ok_or_else(|| sc.err("missing 'vars' in the head of SPARQL JSON results"))?;
     if !results_parsed {
         let Some(pos) = bindings_pos else {
             return Err(sc.err("missing 'results' or 'boolean' in SPARQL JSON results"));
@@ -1185,7 +1188,7 @@ pub fn parse_sparql_json_owned<E: FromIoError>(
         };
         sc.expect_byte(b':')?;
         match k {
-            "head" => vars = Some(sc.parse_head()?),
+            "head" => vars = sc.parse_head()?,
             "boolean" => {
                 sc.skip_ws();
                 if sc.bytes[sc.pos..].starts_with(b"true") {
@@ -1227,7 +1230,7 @@ pub fn parse_sparql_json_owned<E: FromIoError>(
     if let Some(b) = boolean {
         return Ok(ResultsHeader::Boolean(b));
     }
-    let vars = vars.ok_or_else(|| sc.err("missing 'head' in SPARQL JSON results"))?;
+    let vars = vars.ok_or_else(|| sc.err("missing 'vars' in the head of SPARQL JSON results"))?;
     if !results_parsed {
         let Some(pos) = bindings_pos else {
             return Err(sc.err("missing 'results' or 'boolean' in SPARQL JSON results"));
@@ -1540,6 +1543,8 @@ fn parse_tsv_cell<'a, E: FromIoError>(
                 }
             };
 
+            // a tag or datatype can follow white space, as in Turtle
+            let tail = tail.trim_start_matches(' ');
             if tail.is_empty() {
                 if val_in_buf {
                     return Ok((TsvCellSlot::LitSimpleBuf, "", ""));
@@ -1567,7 +1572,11 @@ fn parse_tsv_cell<'a, E: FromIoError>(
                 lang_buf.push_str(&lower);
                 return Ok((TsvCellSlot::LitLangBuf(raw_val, val_in_buf, dir), "", ""));
             }
-            if let Some(dt_part) = tail.strip_prefix("^^<").and_then(|s| s.strip_suffix('>')) {
+            if let Some(dt_part) = tail
+                .strip_prefix("^^")
+                .and_then(|s| s.trim_start_matches(' ').strip_prefix('<'))
+                .and_then(|s| s.strip_suffix('>'))
+            {
                 let db = dt_part.as_bytes();
                 let (dt_in_buf, dt_str) = if memchr::memchr2(b'\\', b'<', db).is_none() {
                     if !valid_iri(dt_part, false) {
@@ -1980,20 +1989,29 @@ impl<'a> XmlResultsScanner<'a> {
             if self.pos >= len || bytes[self.pos] != b'<' {
                 return Ok(());
             }
-            if bytes[self.pos..].starts_with(b"<!--") {
-                let Some(off) = memchr::memmem::find(&bytes[self.pos + 4..], b"-->") else {
-                    return Err(self.err("unterminated XML comment"));
-                };
-                self.pos += 4 + off + 3;
-            } else if bytes[self.pos..].starts_with(b"<?") {
-                let Some(off) = memchr::memmem::find(&bytes[self.pos + 2..], b"?>") else {
-                    return Err(self.err("unterminated XML processing instruction"));
-                };
-                self.pos += 2 + off + 2;
-            } else {
+            if !self.skip_comment()? {
                 return Ok(());
             }
         }
+    }
+
+    /// Skip the comment or processing instruction at the current position, if there is one.
+    fn skip_comment<E: FromIoError>(&mut self) -> Result<bool, E> {
+        let rest = &self.bytes[self.pos..];
+        if rest.starts_with(b"<!--") {
+            let Some(off) = memchr::memmem::find(&rest[4..], b"-->") else {
+                return Err(self.err("unterminated XML comment"));
+            };
+            self.pos += 4 + off + 3;
+        } else if rest.starts_with(b"<?") {
+            let Some(off) = memchr::memmem::find(&rest[2..], b"?>") else {
+                return Err(self.err("unterminated XML processing instruction"));
+            };
+            self.pos += 2 + off + 2;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Read tag header `<tag attrs>` or `</tag>` or `<tag attrs/>`.
@@ -2007,15 +2025,31 @@ impl<'a> XmlResultsScanner<'a> {
             return Err(self.err("expected '<'"));
         }
         let start = self.pos + 1;
-        let Some(gt_off) = memchr::memchr(b'>', &self.bytes[start..]) else {
-            return Err(self.err("unterminated XML tag"));
-        };
-        let end = start + gt_off;
+        // a `>` in an attribute value does not end the tag
+        let mut quote = None;
+        let mut end = start;
+        loop {
+            let rest = &self.bytes[end..];
+            let off = match quote {
+                None => memchr::memchr3(b'>', b'"', b'\'', rest),
+                Some(q) => memchr::memchr(q, rest),
+            };
+            let Some(off) = off else {
+                return Err(self.err("unterminated XML tag"));
+            };
+            end += off;
+            quote = match (quote, self.bytes[end]) {
+                (None, b'>') => break,
+                (None, q) => Some(q),
+                (Some(_), _) => None,
+            };
+            end += 1;
+        }
         self.pos = end + 1;
         let inner = &self.src[start..end];
         if let Some(rest) = inner.strip_prefix('/') {
             let qname = rest.trim_end_matches([' ', '\t', '\n', '\r']);
-            let local = qname.rsplit_once(':').map_or(qname, |(_, l)| l);
+            let local = qname.split_once(':').map_or(qname, |(_, l)| l);
             return Ok(Some(XmlTag {
                 qname,
                 local,
@@ -2033,7 +2067,7 @@ impl<'a> XmlResultsScanner<'a> {
             .position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(inner.len());
         let qname = &inner[..name_end];
-        let local = qname.rsplit_once(':').map_or(qname, |(_, l)| l);
+        let local = qname.split_once(':').map_or(qname, |(_, l)| l);
         let attrs = &inner[name_end..];
         Ok(Some(XmlTag {
             qname,
@@ -2044,25 +2078,45 @@ impl<'a> XmlResultsScanner<'a> {
         }))
     }
 
-    /// Read text content up to the next `</expected_qname>` tag. Zero-copy when `&` is absent!
+    /// The text up to the next markup in `<expected_qname>`.
+    fn text_run<E: FromIoError>(&mut self, expected_qname: &str) -> Result<&'a str, E> {
+        let start = self.pos;
+        let Some(lt_off) = memchr::memchr(b'<', &self.bytes[start..]) else {
+            return Err(self.err(format!("unterminated <{expected_qname}>")));
+        };
+        self.pos = start + lt_off;
+        Ok(&self.src[start..self.pos])
+    }
+
+    /// Read the text up to the `</expected_qname>` tag, without the comments in it. Zero-copy
+    /// unless it has a comment, an entity or a carriage return.
     fn read_text_until_end<E: FromIoError>(
         &mut self,
         expected_qname: &str,
         buf: &mut String,
     ) -> Result<JsonStr<'a>, E> {
-        let start = self.pos;
-        let Some(lt_off) = memchr::memchr(b'<', &self.bytes[start..]) else {
-            return Err(self.err(format!("unterminated <{expected_qname}>")));
-        };
-        let text_slice = &self.src[start..start + lt_off];
-        self.pos = start + lt_off;
-        let res = if memchr::memchr(b'&', text_slice.as_bytes()).is_none() {
-            JsonStr::Slice(text_slice)
+        let mut text = self.text_run(expected_qname)?;
+        let mut comment = self.skip_comment()?;
+        let res = if !comment && memchr::memchr2(b'&', b'\r', text.as_bytes()).is_none() {
+            JsonStr::Slice(text)
         } else {
-            let unescaped = quick_xml::escape::unescape(text_slice)
-                .map_err(|e| self.err(format!("XML entity error: {e}")))?;
             buf.clear();
-            buf.push_str(&unescaped);
+            loop {
+                // XML reads each line ending as a line feed, but not a `&#13;`
+                let lines = if text.contains('\r') {
+                    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+                } else {
+                    Cow::Borrowed(text)
+                };
+                let unescaped = quick_xml::escape::unescape(&lines)
+                    .map_err(|e| self.err(format!("XML entity error: {e}")))?;
+                buf.push_str(&unescaped);
+                if !comment {
+                    break;
+                }
+                text = self.text_run(expected_qname)?;
+                comment = self.skip_comment()?;
+            }
             JsonStr::Buf
         };
         let Some(end_tag) = self.next_tag()? else {
@@ -2076,6 +2130,23 @@ impl<'a> XmlResultsScanner<'a> {
             )));
         }
         Ok(res)
+    }
+
+    /// Like [`Self::read_text_until_end`] for an IRI or a label, which white space can surround.
+    fn read_name_until_end<E: FromIoError>(
+        &mut self,
+        expected_qname: &str,
+        buf: &mut String,
+    ) -> Result<JsonStr<'a>, E> {
+        let space = [' ', '\t', '\n', '\r'];
+        Ok(match self.read_text_until_end(expected_qname, buf)? {
+            JsonStr::Slice(s) => JsonStr::Slice(s.trim_matches(space)),
+            JsonStr::Buf => {
+                buf.truncate(buf.trim_end_matches(space).len());
+                buf.drain(..buf.len() - buf.trim_start_matches(space).len());
+                JsonStr::Buf
+            }
+        })
     }
 }
 
@@ -2197,6 +2268,9 @@ fn parse_xml_head<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<Vec<
                 };
                 if !valid_var_name(name) {
                     return Err(sc.err(format!("invalid variable name '{name}'")));
+                }
+                if vars.iter().any(|existing| existing == name) {
+                    return Err(sc.err(format!("duplicate variable '{name}'")));
                 }
                 vars.push(name.to_owned());
                 if !tag.is_empty {
@@ -2326,7 +2400,7 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                         let s = if ttag.is_empty {
                             JsonStr::Slice("")
                         } else {
-                            sc.read_text_until_end(ttag.qname, &mut val_bufs[col])?
+                            sc.read_name_until_end(ttag.qname, &mut val_bufs[col])?
                         };
                         let iri = match s {
                             JsonStr::Slice(x) => x,
@@ -2339,7 +2413,7 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                         let s = if ttag.is_empty {
                             JsonStr::Slice("")
                         } else {
-                            sc.read_text_until_end(ttag.qname, &mut val_bufs[col])?
+                            sc.read_name_until_end(ttag.qname, &mut val_bufs[col])?
                         };
                         let label = match s {
                             JsonStr::Slice(x) => x,
@@ -2483,7 +2557,7 @@ fn parse_xml_owned_term<E: FromIoError>(
             let s = if ttag.is_empty {
                 JsonStr::Slice("")
             } else {
-                sc.read_text_until_end(ttag.qname, &mut val_buf)?
+                sc.read_name_until_end(ttag.qname, &mut val_buf)?
             };
             let iri = match s {
                 JsonStr::Slice(x) => x,
@@ -2495,7 +2569,7 @@ fn parse_xml_owned_term<E: FromIoError>(
             let s = if ttag.is_empty {
                 JsonStr::Slice("")
             } else {
-                sc.read_text_until_end(ttag.qname, &mut val_buf)?
+                sc.read_name_until_end(ttag.qname, &mut val_buf)?
             };
             let label = match s {
                 JsonStr::Slice(x) => x,
@@ -3022,6 +3096,20 @@ impl<'a> ThriftResultsSlice<'a> {
         Ok(s)
     }
 
+    /// The lexical form of an `RDF_Decimal`.
+    fn read_decimal<E: FromIoError>(&mut self) -> Result<String, E> {
+        let (mut value, mut scale) = (0i64, 0i64);
+        let mut last = 0i16;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1, 6) => value = self.zigzag()?,
+                (2, 5) => scale = self.zigzag()?,
+                _ => self.skip(ty, 1)?,
+            }
+        }
+        format_thrift_decimal(value, scale)
+    }
+
     fn read_cell_slot<E: FromIoError>(
         &mut self,
         val_buf: &mut String,
@@ -3118,6 +3206,12 @@ impl<'a> ThriftResultsSlice<'a> {
                     val_buf.clear();
                     val_buf.push_str(&format!("{d:E}"));
                     Some(ThriftCellSlot::LitValBuf(xsd::DOUBLE.as_str()))
+                }
+                (12, 12) => {
+                    let lexical = self.read_decimal()?;
+                    val_buf.clear();
+                    val_buf.push_str(&lexical);
+                    Some(ThriftCellSlot::LitValBuf(xsd::DECIMAL.as_str()))
                 }
                 _ => {
                     self.skip(ty, 0)?;
@@ -3224,16 +3318,7 @@ impl<'a> ThriftResultsSlice<'a> {
                     )))
                 }
                 (12, 12) => {
-                    let (mut value, mut scale) = (0i64, 0i64);
-                    let mut dl = 0i16;
-                    while let Some((did, dty)) = self.field(&mut dl)? {
-                        match (did, dty) {
-                            (1, 6) => value = self.zigzag()?,
-                            (2, 5) => scale = self.zigzag()?,
-                            _ => self.skip(dty, 1)?,
-                        }
-                    }
-                    let lexical = format_thrift_decimal::<E>(value, scale)?;
+                    let lexical = self.read_decimal()?;
                     Some(Term::Literal(Literal::new_typed_literal(
                         lexical,
                         xsd::DECIMAL,

@@ -663,6 +663,17 @@ An error of the test, such as a diagnostic check that does
 not finish, fails it whether or not the verdict is listed, and the test pins the number
 of verdicts of each kind in both modes.
 
+### Fast parser comparison
+
+`mbx test -p sparkles-io --all-features --test fast_parsers_proptest` gives random documents
+to the fast parsers and to the reference parsers, and fails when they disagree. The documents
+are N-Triples, N-Quads, Turtle, TriG and SPARQL results in JSON, TSV and XML, and some hold a
+small defect. The RDF parsers also run on several threads with small chunks, so that a piece
+can start in any part of a document. SPARQL results in RDF Thrift have no reference parser and
+are written and read back. `PROPTEST_CASES` scales the number of documents from its default
+of 256, so `PROPTEST_CASES=25600` runs a hundred times as many. The known differences from
+`sparesults` are listed where the test allows them.
+
 ### Feature builds and cited paths
 
 `mise run lint:features` (`scripts/lint-features.sh`) runs clippy, with warnings as
