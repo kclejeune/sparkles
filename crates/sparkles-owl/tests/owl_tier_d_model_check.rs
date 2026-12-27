@@ -28,36 +28,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const EX: &str = "http://ex.org/";
-const MAX_DOMAIN: usize = 5;
-
-fn cls(name: &str) -> Class {
-    Class::new(format!("{EX}{name}"))
-}
-
-fn ce(name: &str) -> ClassExpression {
-    cls(name).into()
-}
-
-fn prop(name: &str) -> ObjectProperty {
-    ObjectProperty::new(format!("{EX}{name}"))
-}
-
-fn ope(name: &str) -> ObjectPropertyExpression {
-    prop(name).into()
-}
-
-fn inv(name: &str) -> ObjectPropertyExpression {
-    ObjectPropertyExpression::InverseOf(prop(name))
-}
-
-fn ind(name: &str) -> Individual {
-    Individual::named(format!("{EX}{name}"))
-}
-
-fn ax(kind: AxiomKind) -> Axiom {
-    Axiom::new(kind)
-}
+#[path = "support/finite_domain.rs"]
+mod finite_domain;
+use finite_domain::*;
 
 fn format_axioms(axioms: &[Axiom]) -> String {
     let writer = ofn::Renderer::new([("", EX)]);
@@ -101,13 +74,6 @@ impl Rng {
 // Exact Finite-Domain OWL 2 Direct Semantics Oracle & Countermodel Finder
 // ============================================================================
 
-type Rel = [u8; MAX_DOMAIN];
-
-#[inline]
-fn top_mask(n: usize) -> u8 {
-    ((1u16 << n) - 1) as u8
-}
-
 #[inline]
 fn top_rel(n: usize) -> Rel {
     let mut r = [0u8; MAX_DOMAIN];
@@ -116,41 +82,6 @@ fn top_rel(n: usize) -> Rel {
         *row = m;
     }
     r
-}
-
-#[inline]
-fn transpose(r: Rel, n: usize) -> Rel {
-    let mut out = [0u8; MAX_DOMAIN];
-    for (x, &row) in r.iter().enumerate().take(n) {
-        let mut bits = row;
-        while bits != 0 {
-            let y = bits.trailing_zeros() as usize;
-            out[y] |= 1u8 << x;
-            bits &= bits - 1;
-        }
-    }
-    out
-}
-
-#[inline]
-fn compose(r1: Rel, r2: Rel, n: usize) -> Rel {
-    let mut out = [0u8; MAX_DOMAIN];
-    for x in 0..n {
-        let mut row = 0u8;
-        let mut bits = r1[x];
-        while bits != 0 {
-            let y = bits.trailing_zeros() as usize;
-            row |= r2[y];
-            bits &= bits - 1;
-        }
-        out[x] = row;
-    }
-    out
-}
-
-#[inline]
-fn rel_subset(a: Rel, b: Rel, n: usize) -> bool {
-    (0..n).all(|x| (a[x] & !b[x]) == 0)
 }
 
 #[inline]
@@ -164,11 +95,6 @@ fn rel_equal(a: Rel, b: Rel, n: usize) -> bool {
 }
 
 #[inline]
-fn rel_functional(r: Rel, n: usize) -> bool {
-    (0..n).all(|x| r[x].count_ones() <= 1)
-}
-
-#[inline]
 fn rel_reflexive(r: Rel, n: usize) -> bool {
     (0..n).all(|x| (r[x] & (1u8 << x)) != 0)
 }
@@ -176,11 +102,6 @@ fn rel_reflexive(r: Rel, n: usize) -> bool {
 #[inline]
 fn rel_irreflexive(r: Rel, n: usize) -> bool {
     (0..n).all(|x| (r[x] & (1u8 << x)) == 0)
-}
-
-#[inline]
-fn rel_transitive(r: Rel, n: usize) -> bool {
-    rel_subset(compose(r, r, n), r, n)
 }
 
 #[derive(Clone, Debug)]
