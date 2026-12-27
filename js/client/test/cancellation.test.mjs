@@ -101,3 +101,73 @@ test('a retry sends the request that was made, not what became of its options', 
     ['POST', 'a', 'a'],
   ]);
 });
+
+test('a retry sends the bytes of the call when the caller reuses its body', async () => {
+  const bodies = {
+    bytes: () => [Buffer.from('first'), (body) => body.fill(120)],
+    'a view': () => {
+      const { buffer } = new TextEncoder().encode('.first.');
+      return [new DataView(buffer, 1, 5), () => new Uint8Array(buffer).fill(120)];
+    },
+    'a buffer': () => {
+      const { buffer } = new TextEncoder().encode('first');
+      return [buffer, () => new Uint8Array(buffer).fill(120)];
+    },
+    parameters: () => [new URLSearchParams('first=1'), (body) => body.set('first', '2')],
+    'a form': () => {
+      const form = new FormData();
+      form.set('first', '1');
+      return [form, () => form.set('first', '2')];
+    },
+  };
+  for (const [name, make] of Object.entries(bodies)) {
+    const [body, change] = make();
+    const sent = [];
+    const fetch = async (request) => {
+      const type = request.headers.get('content-type');
+      sent.push(
+        type?.startsWith('multipart') ? [...(await request.formData())] : await request.text(),
+      );
+      return new Response('', {
+        status: sent.length === 1 ? 503 : 200,
+        headers: { 'retry-after': '0' },
+      });
+    };
+    const client = new SparklesClient('http://example.test', { fetch });
+    const pending = client.request('/$/ping', { method: 'POST', body }, true);
+    change(body);
+    await pending;
+    assert.equal(sent.length, 2, name);
+    assert.deepEqual(sent[1], sent[0], name);
+    assert.match(JSON.stringify(sent[0]), /first/, name);
+  }
+});
+
+test('a request keeps the fields that its init inherits or hides', async () => {
+  const signal = new AbortController().signal;
+  const fields = {
+    method: 'POST',
+    headers: { 'x-test': 'a' },
+    body: 'a',
+    redirect: 'error',
+    cache: 'no-store',
+  };
+  const hidden = Object.entries({ ...fields, signal }).map(([key, value]) => [key, { value }]);
+  for (const init of [
+    Object.create({ ...fields, signal }),
+    Object.defineProperties({}, Object.fromEntries(hidden)),
+  ]) {
+    const sent = [];
+    const fetch = async (request) => {
+      const { method, redirect, cache, headers } = request;
+      sent.push([method, redirect, cache, headers.get('x-test'), await request.text()]);
+      return new Response('');
+    };
+    await new SparklesClient('http://example.test', { fetch }).request('/$/ping', init, true);
+    assert.deepEqual(sent, [['POST', 'error', 'no-store', 'a', 'a']]);
+  }
+  const init = Object.create({ signal: AbortSignal.abort() });
+  const fetch = async () => assert.fail('an aborted request was sent');
+  const client = new SparklesClient('http://example.test', { fetch });
+  await assert.rejects(client.request('/$/ping', init), CancelledError);
+});

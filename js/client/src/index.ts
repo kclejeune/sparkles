@@ -412,6 +412,35 @@ function writeHeaders(options: UpdateOptions, sparkles: boolean): Headers {
   return h;
 }
 
+// `fetch` reads these by name, so an object may also inherit them.
+const INIT_KEYS = [
+  ...['method', 'body', 'signal', 'redirect', 'credentials', 'cache', 'mode', 'referrer'],
+  ...['referrerPolicy', 'integrity', 'keepalive', 'duplex', 'priority', 'window', 'dispatcher'],
+];
+/** A copy of what `fetch` reads of `init`, whose body can be sent again when `replay` is set. */
+function snapshotInit(init: RequestInit, replay: boolean): RequestInit {
+  const copy: Record<string, unknown> = { ...init, headers: new Headers(init.headers) };
+  for (const key of INIT_KEYS) {
+    const value = (init as Record<string, unknown>)[key];
+    if (value !== undefined) copy[key] = value;
+  }
+  const { body } = init;
+  // the first request copies the body at once, so only a retry reads it again
+  if (!replay) return copy;
+  if (body instanceof ArrayBuffer) copy.body = body.slice(0);
+  else if (ArrayBuffer.isView(body))
+    copy.body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+  else if (body instanceof URLSearchParams) copy.body = new URLSearchParams(body);
+  else if (body instanceof FormData) {
+    const form = new FormData();
+    for (const [name, value] of body)
+      if (typeof value === 'string') form.append(name, value);
+      else form.append(name, value, value.name);
+    copy.body = form;
+  }
+  return copy;
+}
+
 /** The caller's signal of each typed administration request, which the request holds weakly. */
 const requestSignals = new WeakMap<Request, AbortSignal>();
 class ApiRequest extends Request {
@@ -613,8 +642,8 @@ export class SparklesClient {
   ): Promise<Response> {
     const url = /^https?:\/\//.test(path) ? path : this.baseUrl + path;
     // A retry must send what the caller asked for, whatever becomes of its object meanwhile.
-    init = { ...init, headers: new Headers(init.headers) };
     const retries = safe ? (this.options.maxRetries ?? 3) : 0;
+    init = snapshotInit(init, retries > 0);
     for (let attempt = 0; ; attempt++) {
       checkSignal(init.signal);
       const response = await this.transport(url, init, safe);
