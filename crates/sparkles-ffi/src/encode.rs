@@ -904,7 +904,33 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn term_of(&mut self, tag: u8) -> Result<Term, Malformed> {
+    fn term_of(&mut self, mut tag: u8) -> Result<Term, Malformed> {
+        // Only the object may itself be a triple. Keep its parents off the host's
+        // call stack, including when the input is a long run of TRIPLE tags.
+        let mut parents = Vec::new();
+        while tag == TRIPLE {
+            if parents.len() == sparkles::nesting::MAX_TRIPLE_TERMS {
+                return Err(bad("triple term nesting limit exceeded"));
+            }
+            let subject = match self.byte()? {
+                IRI => NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(self.string()?)),
+                BNODE => NamedOrBlankNode::BlankNode(self.bnode()?),
+                _ => return Err(bad("a triple term's subject is an IRI or a blank node")),
+            };
+            if self.byte()? != IRI {
+                return Err(bad("a triple term's predicate is an IRI"));
+            }
+            parents.push((subject, NamedNode::new_unchecked(self.string()?)));
+            tag = self.byte()?;
+        }
+        let mut term = self.atomic_term(tag)?;
+        for (subject, predicate) in parents.into_iter().rev() {
+            term = Triple::new(subject, predicate, term).into();
+        }
+        Ok(term)
+    }
+
+    fn atomic_term(&mut self, tag: u8) -> Result<Term, Malformed> {
         match tag {
             // Jena accepts any string as an IRI, relative ones included, and so does the
             // store; the parsers are where IRIs are checked
@@ -943,26 +969,8 @@ impl<'a> Reader<'a> {
                 let dt = NamedNode::new_unchecked(self.string()?);
                 Ok(Literal::new_typed_literal(v, dt).into())
             }
-            TRIPLE => {
-                let s = match self.nested()? {
-                    Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-                    Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-                    _ => return Err(bad("a triple term's subject is an IRI or a blank node")),
-                };
-                let Term::NamedNode(p) = self.nested()? else {
-                    return Err(bad("a triple term's predicate is an IRI"));
-                };
-                let o = self.nested()?;
-                Ok(Triple::new(s, p, o).into())
-            }
             t => Err(bad(format!("tag {t}"))),
         }
-    }
-
-    /// A term inside a triple term (no positions, no repeats).
-    fn nested(&mut self) -> Result<Term, Malformed> {
-        let tag = self.byte()?;
-        self.term_of(tag)
     }
 
     fn bnode(&mut self) -> Result<BlankNode, Malformed> {
@@ -977,6 +985,28 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triple_terms_are_bounded_on_the_wire() {
+        let tags = vec![TRIPLE; 100_000];
+        assert!(Reader::new(&tags, &|_| None).item().is_err());
+
+        let parent = [TRIPLE, IRI, 1, b's', IRI, 1, b'p'];
+        let mut bytes = parent.repeat(sparkles::nesting::MAX_TRIPLE_TERMS);
+        bytes.extend([STRING, 0]);
+        let mut reader = Reader::new(&bytes, &|_| None);
+        assert!(matches!(reader.item(), Ok(Item::Term(Term::Triple(_)))));
+        assert!(reader.at_end());
+
+        let over = [parent.as_slice(), &bytes].concat();
+        let deep = parent.repeat(100_000);
+        for error in [
+            Reader::new(&over, &|_| None).item().unwrap_err(),
+            Reader::new(&deep, &|_| None).indexed().unwrap_err(),
+        ] {
+            assert_eq!(error.0, "triple term nesting limit exceeded");
+        }
+    }
 
     /// A length takes at most ten bytes, and the tenth holds one bit. A longer or larger
     /// one is refused and not cut down to 64 bits.
