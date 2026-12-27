@@ -24,6 +24,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
         (lib.fileset.maybeMissing ../ui/src/lib/wasm)
         # documentation edits do not rebuild the UI (and the server that embeds it)
         ../ui/README.md
+        # Vitest files live beside production modules but are never imported by the UI.
+        (lib.fileset.fileFilter (file: lib.hasSuffix ".test.ts" file.name) ../ui/src)
         # the Playwright tests and their output are not part of the build
         (lib.fileset.maybeMissing ../ui/tests)
         (lib.fileset.maybeMissing ../ui/playwright.config.ts)

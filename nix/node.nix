@@ -66,6 +66,15 @@ let
     root = ../.;
     fileset = lib.fileset.difference ../js (
       lib.fileset.unions [
+        ../js/common/test
+        ../js/client/test
+        ../js/engine/test
+        (lib.fileset.difference ../js/scripts (
+          lib.fileset.unions [
+            ../js/scripts/pack-runtime.mjs
+            ../js/scripts/platforms.mjs
+          ]
+        ))
         (lib.fileset.maybeMissing ../js/node_modules)
         (lib.fileset.maybeMissing ../js/engine/native)
         (lib.fileset.fileFilter (file: file.hasExt "node") ../js/engine/npm)
@@ -110,7 +119,6 @@ let
       mkdir -p $out
       export npm_config_cache=$TMPDIR/npm-cache
       node scripts/pack-runtime.mjs $out
-      cp scripts/packed-smoke.mjs scripts/packed-types.mts $out/
     '';
     meta = {
       description = "Sparkles JavaScript package archives";
@@ -124,7 +132,8 @@ let
     cd project
     npm init -y >/dev/null
     npm install --offline --ignore-scripts --omit=optional ${packages}/*.tgz >/dev/null
-    cp ${packages}/packed-smoke.mjs ${packages}/packed-types.mts .
+    cp ${../js/scripts/packed-smoke.mjs} packed-smoke.mjs
+    cp ${../js/scripts/packed-types.mts} packed-types.mts
     node packed-smoke.mjs
     node node_modules/typescript/bin/tsc --noEmit --strict --target es2023 --module nodenext packed-types.mts
     touch $out

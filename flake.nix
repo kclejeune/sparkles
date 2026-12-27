@@ -148,6 +148,7 @@
             };
             # Chromium for the Playwright UI tests (the dev shell and the `ui-e2e` check)
             # the JVM and Node bindings (layered Crane for the native libraries)
+            python = pkgs.callPackage ./nix/python.nix { inherit craneLib rustPlatform; };
             jvm = pkgs.callPackage ./nix/jvm.nix { inherit craneLib; };
             node = pkgs.callPackage ./nix/node.nix { inherit craneLib; };
             playwrightBrowsers = pkgs.playwright-driver.browsers.override {
@@ -183,7 +184,7 @@
               # the host at run time
               sparkles-ocr = self'.packages.sparkles;
               # the Python bindings (crates/sparkles-py) for nixpkgs' python3
-              sparkles-py = pkgs.callPackage ./nix/python.nix { inherit rustPlatform; };
+              sparkles-py = python.package;
               # the JVM bindings' native library (lib/) with its generated Kotlin (share/uniffi)
               sparkles-ffi = jvm.ffi;
               # the sparkles-jena jar (share/java) with the host's native library inside
@@ -272,8 +273,7 @@
                   cargo fmt --manifest-path crates/sparkles-node/Cargo.toml -- --check
                 '';
               };
-              # the wheel, installed, with the pytest suite as its check phase
-              python-bindings = self'.packages.sparkles-py;
+              python-bindings = python.check;
               node-bindings = node.check;
               # THIRD_PARTY_LICENSES-UI.md is the notices file the UI build writes (the build
               # itself fails on a non-permissive license)

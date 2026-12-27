@@ -2225,6 +2225,12 @@ their transitive `binding-deps` workspace closure and the vendored crates, exclu
 `nix/node.nix`, the TypeScript packaging derivation (`sparkles-node`) uses a separate `js/`
 fileset so TypeScript edits do not rebuild `sparkles-node-native`.
 
+The production UI excludes colocated Vitest files. Node package assembly excludes the
+JavaScript test directories, and the installed-package check reads its smoke scripts
+separately. The Python check runs pytest against the installed wheel with its parity
+data and fixtures. Only the JVM check includes the Jena client fixtures, contract tests
+and sample tests. Editing these test inputs leaves the production packages unchanged.
+
 The formatter's WebAssembly module (`nix/fmt-wasm.nix`) uses the same manifest-only dummy
 workspace for its dependency derivation (`wasm32-unknown-unknown` with the `fmt-wasm`
 profile from `Cargo.toml`, which `scripts/build-fmt-wasm.sh` also uses). Its second

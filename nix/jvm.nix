@@ -106,25 +106,33 @@ let
       )
     );
 
-    # jvm/ with the project's license beside it, which the jar carries, and the HTTP client
-    # checks that its tests compile
+    # Only the check compiles the shared HTTP client fixtures and contract tests.
     src = lib.fileset.toSource {
       root = ../.;
-      fileset = lib.fileset.unions [
-        ../LICENSE
-        ../testsuite/jena-clients
-        (lib.fileset.difference ../jvm (
-          lib.fileset.unions [
-            (lib.fileset.maybeMissing ../jvm/build)
-            (lib.fileset.maybeMissing ../jvm/.gradle)
-            (lib.fileset.maybeMissing ../jvm/.kotlin)
-            (lib.fileset.maybeMissing ../jvm/sparkles-jena/build)
-            (lib.fileset.maybeMissing ../jvm/sample-java/build)
-            (lib.fileset.maybeMissing ../jvm/sparkles-jena-natives/build)
-            (lib.fileset.maybeMissing ../jvm/sparkles-jena-all/build)
-          ]
-        ))
-      ];
+      fileset = lib.fileset.unions (
+        [
+          ../LICENSE
+          (lib.fileset.difference ../jvm (
+            lib.fileset.unions (
+              [
+                (lib.fileset.maybeMissing ../jvm/build)
+                (lib.fileset.maybeMissing ../jvm/.gradle)
+                (lib.fileset.maybeMissing ../jvm/.kotlin)
+                (lib.fileset.maybeMissing ../jvm/sparkles-jena/build)
+                (lib.fileset.maybeMissing ../jvm/sample-java/build)
+                (lib.fileset.maybeMissing ../jvm/sparkles-jena-natives/build)
+                (lib.fileset.maybeMissing ../jvm/sparkles-jena-all/build)
+              ]
+              ++ lib.optionals (!finalAttrs.doCheck) [
+                ../jvm/sparkles-jena/src/test
+                ../jvm/sparkles-jena/testing
+                ../jvm/sample-java/src/test
+              ]
+            )
+          ))
+        ]
+        ++ lib.optional finalAttrs.doCheck ../testsuite/jena-clients
+      );
     };
     sourceRoot = "${finalAttrs.src.name}/jvm";
 

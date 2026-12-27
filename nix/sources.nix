@@ -1209,8 +1209,7 @@ let
       + (extraCopyScript real);
     };
 
-  # Dummy source for an excluded binding workspace (`crates/sparkles-ffi` or
-  # `crates/sparkles-node`). Places the binding's own Cargo.lock at
+  # Dummy source for an excluded binding workspace. Places the binding's own Cargo.lock at
   # `crates/<bindingCrate>/Cargo.lock` so `buildDepsOnly` with
   # `sourceRoot = "source/crates/<bindingCrate>"` caches all third-party crates while
   # keeping every workspace crate stubbed.
@@ -1243,12 +1242,13 @@ let
 
   # Cargo validates explicit example targets even in path dependencies.
   # Reuse Crane's placeholders so example edits do not rebuild bindings.
-  bindingExampleStubs = dummySrc: ''
+  bindingExampleStubs = bindingExampleStubsAt "..";
+  bindingExampleStubsAt = cratesDir: dummySrc: ''
     for examples in "${dummySrc}"/crates/*/examples; do
       if [ -d "$examples" ]; then
         crate=$(basename "$(dirname "$examples")")
-        chmod u+w "../$crate"
-        cp -r --no-preserve=mode "$examples" "../$crate/"
+        chmod u+w "${cratesDir}/$crate"
+        cp -r --no-preserve=mode "$examples" "${cratesDir}/$crate/"
       fi
     done
   '';
@@ -1316,6 +1316,7 @@ assert lib.assertMsg (missingFmtWasm == [ ])
     mkWorkspaceLayerSrc
     mkBindingDummySrc
     bindingExampleStubs
+    bindingExampleStubsAt
     mkBindingSrc
     ;
 }
