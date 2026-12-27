@@ -1230,7 +1230,7 @@ impl Builder {
         src: &Source,
     ) -> std::result::Result<(), AddSourceError> {
         self.report(&format!("parsing {}", src.name));
-        self.parse_document(src, 1).map(|p| self.add_prefixes(p))
+        self.parse_document(src, 1, None).map(|p| self.add_prefixes(p))
     }
 
     /// Let sources name the blank nodes of the dataset this build replaces, whose
@@ -1251,9 +1251,22 @@ impl Builder {
         &self,
         sources: &[Source],
     ) -> std::result::Result<(), (usize, AddSourceError)> {
+        let mut lanes = if rayon::current_thread_index().is_none() {
+            lines::lanes(sources, self.memory).into_iter().peekable()
+        } else {
+            // A blocked Rayon worker could keep the readers' chunks from being parsed.
+            Vec::new().into_iter().peekable()
+        };
         let mut start = 0;
         while start < sources.len() {
-            let window = lines::document_window(&sources[start..], self.memory);
+            if let Some(run) = lanes.next_if(|run| run.sources.start == start) {
+                self.add_lanes(sources, &run)?;
+                start = run.sources.end;
+                continue;
+            }
+            // a window must not take the first files of a run
+            let end = lanes.peek().map_or(sources.len(), |run| run.sources.start);
+            let window = lines::document_window(&sources[start..end], self.memory);
             if window < 2 {
                 self.add_source_classified(&sources[start])
                     .map_err(|e| (start, e))?;
@@ -1273,7 +1286,7 @@ impl Builder {
                 .install(|| {
                     batch
                         .par_iter()
-                        .map(|s| self.parse_document(s, window))
+                        .map(|s| self.parse_document(s, window, None))
                         .collect()
                 });
             for (i, result) in results.into_iter().enumerate() {
@@ -1284,10 +1297,73 @@ impl Builder {
         Ok(())
     }
 
-    fn parse_document(
+    /// Parse the sources of `run` with several readers at a time, which share the parser
+    /// workers and their encoders. A batch then holds quads of several documents, and no
+    /// document ends with a small batch per worker.
+    ///
+    /// After an error no other document is started. Those being read are read to their
+    /// end, and the error of the first failed one in the order of `sources` is returned.
+    fn add_lanes(
         &self,
+        sources: &[Source],
+        run: &lines::Lanes,
+    ) -> std::result::Result<(), (usize, AddSourceError)> {
+        let shared = SharedParsers {
+            readers: run.readers,
+            workers: sparkles_io::io::LineWorkers::new(self.memory.workers),
+            idle: Mutex::new(Vec::new()),
+        };
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let mut results: Vec<_> = std::thread::scope(|scope| {
+            let read = || {
+                let mut results = Vec::new();
+                while !failed.load(Ordering::Relaxed)
+                    && let Some(&i) = run.order.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    self.report(&format!("parsing {}", sources[i].name));
+                    let result = self.parse_document(&sources[i], 1, Some(&shared));
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    results.push((i, result));
+                }
+                results
+            };
+            let handles: Vec<_> = (0..run.readers).map(|_| scope.spawn(read)).collect();
+            handles
+                .into_iter()
+                .flat_map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        vec![(run.sources.start, Err(AddSourceError::Sink(panicked())))]
+                    })
+                })
+                .collect()
+        });
+        results.sort_by_key(|(i, _)| *i);
+        for (i, result) in results {
+            self.add_prefixes(result.map_err(|e| (i, e))?);
+        }
+        let flushed = self.workers.get().and_then(|pool| {
+            pool.install(|| {
+                shared
+                    .idle
+                    .into_inner()
+                    .into_par_iter()
+                    .try_for_each(QuadSink::finish)
+            })
+        });
+        flushed.map_err(|e| {
+            self.record_failure(&e);
+            (run.sources.end - 1, AddSourceError::Sink(e))
+        })
+    }
+
+    fn parse_document<'b>(
+        &'b self,
         src: &Source,
         documents: usize,
+        shared: Option<&SharedParsers<'b>>,
     ) -> std::result::Result<BTreeMap<String, String>, AddSourceError> {
         struct TrackedSink<'a, S> {
             src: &'a Source,
@@ -1328,7 +1404,7 @@ impl Builder {
                 })
             }
         }
-        impl lines::LineSink for TrackedSink<'_, Encoder<'_>> {
+        impl lines::LineSink for TrackedSink<'_, Lent<'_, '_>> {
             fn record(&mut self, row: lines::Record<'_>) -> Result<()> {
                 if row.graph == lines::Graph::Iri(crate::guard::RUNS_GRAPH)
                     && self.src.graph.is_none()
@@ -1351,10 +1427,11 @@ impl Builder {
                         .get_or_insert_with(|| preview_too_large(*limit));
                     return Err(Error::Cancelled);
                 }
-                self.inner
+                let encoder = &mut self.inner.encoder;
+                encoder
                     .encode_record(row, graph, self.src.stored_nodes)
                     .map_err(|e| {
-                        self.inner.b.record_failure(&e);
+                        encoder.b.record_failure(&e);
                         self.sink_err.lock().get_or_insert(e);
                         Error::Cancelled
                     })
@@ -1362,7 +1439,7 @@ impl Builder {
         }
         let mut scope = LabelScope::new(
             self.tmp.path(),
-            self.memory.share(512) / documents,
+            self.memory.share(512) / shared.map_or(documents, |s| s.readers),
             self.parse_disk.clone(),
         );
         scope.stored = src.stored_nodes.map(|_| labels::IssuedNodes {
@@ -1379,19 +1456,25 @@ impl Builder {
             .filter(|_| document.as_ref().is_some_and(|d| d.counts()))
             .map(|f| f as &(dyn Fn(u64) + Sync));
         let start = debug_start();
-        let parsed = lines::parse(src, self.memory, documents, on_read, || TrackedSink {
+        let make_sink = || TrackedSink {
             src,
             preview_rows: self.preview_rows.as_ref(),
             inner: {
-                // Successful parsers explicitly finish their sinks. On an
-                // error, discard any incomplete batch without retrying I/O.
-                let mut encoder = self.encoder(scope.clone());
-                encoder.flush_on_drop = false;
-                encoder.file = file;
-                encoder
+                let idle = shared.map(|s| &s.idle);
+                let mut encoder = idle.and_then(|idle| idle.lock().pop()).unwrap_or_else(|| {
+                    // Successful parsers explicitly finish their sinks. On an
+                    // error, discard any incomplete batch without retrying I/O.
+                    let mut encoder = self.encoder(scope.clone());
+                    encoder.flush_on_drop = false;
+                    encoder
+                });
+                encoder.start_document(scope.clone(), file);
+                Lent { encoder, idle }
             },
             sink_err: Arc::clone(&sink_err),
-        });
+        };
+        let workers = shared.map(|s| &s.workers);
+        let parsed = lines::parse(src, self.memory, documents, workers, on_read, make_sink);
         if let Some(start) = start {
             tracing::debug!(target: "sparkles::builder", source = %src.name, documents,
                 elapsed_us = start.elapsed().as_micros(), "bulk document");
@@ -1488,6 +1571,8 @@ impl Builder {
             keybuf: Vec::with_capacity(128),
             taken: 0,
             file: None,
+            file_start: 0,
+            files: Vec::new(),
             flush_on_drop: true,
             last_s: u32::MAX,
             last_p: u32::MAX,
@@ -1501,15 +1586,15 @@ impl Builder {
     /// local id replaced by the rank of its key. The hot keys of the batch (see
     /// [`hotkeys`]) are left out of the partial vocabulary. They are numbered after the
     /// ranks in the order of their hot ids, and the list of their hot ids is written
-    /// instead. `order` and `rank` are buffers kept by the encoder. The quads count for
-    /// the source at `file` of the load.
+    /// instead. `order` and `rank` are buffers kept by the encoder. `files` says how many of
+    /// the quads count for which source of the load.
     fn write_batch(
         &self,
         keys: &KeySet,
         quads: &QuadBuf,
         order: &mut Vec<u32>,
         rank: &mut Vec<u32>,
-        file: Option<usize>,
+        files: &[(Option<usize>, u64)],
         trigger: &'static str,
     ) -> Result<()> {
         if quads.is_empty() {
@@ -1590,7 +1675,9 @@ impl Builder {
             })
             .map_err(|_| Error::invalid("bulk input count overflow"))?;
         if let Some(load) = &self.load {
-            load.encoded(quads.len() as u64, file);
+            for &(file, quads) in files {
+                load.encoded(quads, file);
+            }
         }
         if quads.named_graphs() {
             self.named_graphs.store(true, Ordering::Relaxed);
@@ -1600,7 +1687,7 @@ impl Builder {
         let narrow = quads.wide.iter().copied().all(sort::fits);
         let triple = quads.triple_resources();
         if let Some(start) = start {
-            tracing::debug!(target: "sparkles::builder", id, ?file, trigger, rows = quads.len(),
+            tracing::debug!(target: "sparkles::builder", id, files = files.len(), trigger, rows = quads.len(),
                 keys = key_count, key_bytes = keys.bytes(), wide = quads.wide.len(),
                 hot = used.len(), voc_bytes, elapsed_us = start.elapsed().as_micros(), "bulk flush");
         }
@@ -2980,6 +3067,10 @@ pub struct Encoder<'b> {
     taken: u64,
     /// the position of the document among the sources of a tracked load
     file: Option<usize>,
+    /// the first quad of the batch that is of that document
+    file_start: usize,
+    /// the documents before it in the batch, with their numbers of quads
+    files: Vec<(Option<usize>, u64)>,
     flush_on_drop: bool,
     /// batch-local ids of the last subject and predicate IRIs (u32::MAX when unset)
     last_s: u32,
@@ -2990,6 +3081,39 @@ pub struct Encoder<'b> {
     tapped: Vec<QuadKey>,
     /// the keys of the batch-local ids seen since the last flush, shared by those quads
     tap_keys: FxHashMap<u64, Arc<[u8]>>,
+}
+
+/// What the documents read at the same time by [`Builder::add_lanes`] share.
+struct SharedParsers<'b> {
+    readers: usize,
+    workers: sparkles_io::io::LineWorkers,
+    /// The encoders that no chunk uses, at most one per worker, with unfinished batches.
+    idle: Mutex<Vec<Encoder<'b>>>,
+}
+
+/// The encoder of one sink. A sink takes it from the idle encoders of the shared parsers,
+/// if there are any, and finishing the sink returns it there with its batch.
+struct Lent<'a, 'b> {
+    encoder: Encoder<'b>,
+    idle: Option<&'a Mutex<Vec<Encoder<'b>>>>,
+}
+
+impl QuadSink for Lent<'_, '_> {
+    fn quad(&mut self, q: Quad) -> Result<()> {
+        self.encoder.quad(q)
+    }
+    fn finish(self) -> Result<()> {
+        match self.idle {
+            Some(idle) => {
+                idle.lock().push(self.encoder);
+                Ok(())
+            }
+            None => self.encoder.finish(),
+        }
+    }
+    fn poll(&mut self) -> Result<()> {
+        self.encoder.poll()
+    }
 }
 
 /// Classify a borrowed RDF object before allocating a key or copying a term.
@@ -3071,6 +3195,28 @@ pub(crate) fn write_scoped_key(
 }
 
 impl Encoder<'_> {
+    /// Take the next quads from another document, whose blank nodes are of `scope`. The
+    /// batch goes on, since its quads hold no labels.
+    fn start_document(&mut self, scope: Arc<LabelScope>, file: Option<usize>) {
+        self.scope = scope;
+        if self.file != file {
+            self.end_file();
+            self.file = file;
+        }
+    }
+
+    /// Count the quads of the batch since `file_start` for the document `file`.
+    fn end_file(&mut self) {
+        let quads = (self.quads.len() - self.file_start) as u64;
+        self.file_start = self.quads.len();
+        if quads > 0 {
+            match self.files.iter_mut().find(|(file, _)| *file == self.file) {
+                Some((_, n)) => *n += quads,
+                None => self.files.push((self.file, quads)),
+            }
+        }
+    }
+
     fn local(&mut self, key: &[u8]) -> u64 {
         Id::local(self.keys.id(key) as u64).0
     }
@@ -3483,6 +3629,7 @@ impl Encoder<'_> {
     fn flush_batch(&mut self, trigger: &'static str) -> Result<()> {
         self.flush_capture();
         self.tap_keys.clear();
+        self.end_file();
         let written = self.b.workers.get().and_then(|pool| {
             pool.install(|| {
                 self.b.write_batch(
@@ -3490,7 +3637,7 @@ impl Encoder<'_> {
                     &self.quads,
                     &mut self.order,
                     &mut self.rank,
-                    self.file,
+                    &self.files,
                     trigger,
                 )
             })
@@ -3498,6 +3645,8 @@ impl Encoder<'_> {
         // the next batch reuses the memory of this one, and its local ids start over
         self.keys.clear();
         self.quads.clear();
+        self.file_start = 0;
+        self.files.clear();
         self.last_s = u32::MAX;
         self.last_p = u32::MAX;
         self.iri_cache.fill((0, u32::MAX));

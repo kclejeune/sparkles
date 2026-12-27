@@ -2342,6 +2342,45 @@ fn stream_in_flight_limit(workers: usize, chunk_bytes: usize) -> usize {
 /// as the input fills it, so a small input never allocates or zeroes a whole chunk.
 const BLOCK_START: usize = 64 << 10;
 
+/// Worker slots that several line streams share, so that streams read at the same time
+/// have at most as many chunks parsed at once as one stream would.
+///
+/// Only a stream's reader waits for a slot, never a Rayon worker, and a task that holds
+/// one always runs to its end, so the readers cannot block each other for good.
+#[doc(hidden)]
+pub struct LineWorkers {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl LineWorkers {
+    pub fn new(workers: usize) -> Self {
+        LineWorkers {
+            free: Mutex::new(workers.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait for a free slot, which is taken until the guard is dropped.
+    fn acquire(&self) -> LineWorker<'_> {
+        let mut free = self.free.lock();
+        while *free == 0 {
+            self.freed.wait(&mut free);
+        }
+        *free -= 1;
+        LineWorker(self)
+    }
+}
+
+struct LineWorker<'a>(&'a LineWorkers);
+
+impl Drop for LineWorker<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 struct StreamChunk {
     offset: u64,
     bytes: Vec<u8>,
@@ -2933,6 +2972,7 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         max_in_flight_bytes,
         None,
         None,
+        None,
         make_sink,
     )
 }
@@ -3024,11 +3064,15 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
     wrap: impl FnOnce(Box<dyn Read + Send + 'a>) -> Box<dyn Read + Send + 'a>,
     make_sink: F,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
-    parse_line_stream_with_prefix_ref(src, parallelism, wrap, None, make_sink)
+    parse_line_stream_with_prefix_ref(src, parallelism, wrap, None, None, make_sink)
 }
 
 /// Like [`parse_line_stream_ref`], allowing the caller to consume a proven prefix of
 /// each decoded chunk directly before handing any remaining suffix to the RDF parser.
+///
+/// With `shared`, which applies to [`ParseMode::Auto`], other streams are parsed at the
+/// same time on the same worker slots. A sink then takes one chunk and is finished before
+/// its slot is free, so that all the streams together have at most one sink per slot.
 #[doc(hidden)]
 pub fn parse_line_stream_with_prefix_ref<
     'a,
@@ -3040,6 +3084,7 @@ pub fn parse_line_stream_with_prefix_ref<
     parallelism: usize,
     wrap: impl FnOnce(Box<dyn Read + Send + 'a>) -> Box<dyn Read + Send + 'a>,
     prefix: Option<LinePrefix<S, E>>,
+    shared: Option<&LineWorkers>,
     make_sink: F,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let parser = source_parser(src)?;
@@ -3069,6 +3114,7 @@ pub fn parse_line_stream_with_prefix_ref<
         stream_in_flight_limit(parallelism.max(1), STREAM_CHUNK_BYTES),
         None,
         prefix,
+        shared,
         make_sink,
     )?;
     Ok(BTreeMap::new())
@@ -3084,11 +3130,12 @@ pub fn parse_lenient_lines_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sy
     exceeded: fn(usize, usize) -> E,
     make_sink: F,
 ) -> std::result::Result<(), E> {
-    parse_lenient_lines_with_prefix(src, parallelism, limit, exceeded, None, make_sink)
+    parse_lenient_lines_with_prefix(src, parallelism, limit, exceeded, None, None, make_sink)
 }
 
 /// Consume complete records at the start of each admitted chunk directly.
-/// The ordinary RDF parser receives the untouched suffix on the same sink.
+/// The ordinary RDF parser receives the untouched suffix on the same sink. `shared` is
+/// that of [`parse_line_stream_with_prefix_ref`].
 #[doc(hidden)]
 pub fn parse_lenient_lines_with_prefix<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     src: &SourceRef<'_>,
@@ -3096,6 +3143,7 @@ pub fn parse_lenient_lines_with_prefix<E: FromIoError, S: QuadSink<E>, F: Fn() -
     limit: usize,
     exceeded: fn(usize, usize) -> E,
     prefix: Option<LinePrefix<S, E>>,
+    shared: Option<&LineWorkers>,
     make_sink: F,
 ) -> std::result::Result<(), E> {
     if !src.lenient
@@ -3113,6 +3161,7 @@ pub fn parse_lenient_lines_with_prefix<E: FromIoError, S: QuadSink<E>, F: Fn() -
         stream_in_flight_limit(parallelism, STREAM_CHUNK_BYTES),
         Some((limit, exceeded)),
         prefix,
+        shared,
         make_sink,
     )
 }
@@ -3127,6 +3176,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     max_in_flight_bytes: usize,
     record_limit: Option<RecordLimit<E>>,
     prefix: Option<LinePrefix<S, E>>,
+    shared: Option<&LineWorkers>,
     make_sink: F,
 ) -> std::result::Result<(), E> {
     let format = src.rdf_format()?;
@@ -3177,6 +3227,8 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         if buf.is_empty() {
             return Ok(());
         }
+        // The sink is dropped or finished before the slot is free.
+        let _worker = shared.map(LineWorkers::acquire);
         let mut sink = make_sink();
         parse_line_chunk(src, format, &parser, 0, &buf, &mut sink, None, prefix)?;
         return sink.finish();
@@ -3187,6 +3239,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     // parse remaining chunks inline on the caller thread.
     if workers <= 1 || rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1
     {
+        let _worker = shared.map(LineWorkers::acquire);
         let sink = make_sink();
         return parse_stream_inline(
             src,
@@ -3262,7 +3315,12 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                 drop(chunk);
                 return false;
             }
+            // Tasks of the other streams never wait, so one of them frees a slot even
+            // when this stream is cancelled meanwhile. The task then ends at once.
+            let worker = shared.map(LineWorkers::acquire);
             scope.spawn(move |_| {
+                // Dropped after the sink and the chunk, also in a panic.
+                let _worker = worker;
                 let mut lease = ChunkLease {
                     coord: coord_ref,
                     chunk: Some(chunk),
@@ -3287,14 +3345,21 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                         prefix,
                     )
                 };
+                // Return the sink BEFORE releasing the worker slot so the next task
+                // claiming this slot always reuses it (`sinks <= workers`).
+                let res = res.and_then(|()| {
+                    if coord_ref.is_cancelled() {
+                        drop(sink);
+                    } else if shared.is_some() {
+                        sink.finish()?;
+                    } else {
+                        sink_pool_ref.lock().push(sink);
+                    }
+                    Ok(())
+                });
                 let c = lease.chunk.take().unwrap();
                 match res {
                     Ok(()) => {
-                        // Return the sink BEFORE releasing the worker slot so the next
-                        // task claiming this slot always reuses it (`sinks <= workers`).
-                        if !coord_ref.is_cancelled() {
-                            sink_pool_ref.lock().push(sink);
-                        }
                         coord_ref.release_chunk(c.bytes, c.reserved);
                     }
                     Err(e) => {
@@ -4183,6 +4248,76 @@ mod tests {
             sinks.into_batches().iter().map(Vec::len).sum::<usize>(),
             lines
         );
+    }
+
+    #[test]
+    fn streams_that_share_workers_use_one_sink_per_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted<'a> {
+            live: &'a AtomicUsize,
+            quads: &'a AtomicUsize,
+        }
+        impl QuadSink for Counted<'_> {
+            fn quad(&mut self, q: Quad) -> Result<()> {
+                self.quads.fetch_add(1, Ordering::Relaxed);
+                match q.predicate.as_str() {
+                    "http://e/panic" => panic!("in a sink"),
+                    _ => Ok(()),
+                }
+            }
+            fn finish(self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let line = "<http://e/s> <http://e/p> \"some literal\" .\n";
+        let lines = 5 * STREAM_CHUNK_BYTES / line.len();
+        let good = line.repeat(lines);
+        let small = line.repeat(3);
+        let broken = format!("{good}broken\n");
+        let panics = format!("{good}<http://e/s> <http://e/panic> <http://e/o> .\n");
+        let workers = LineWorkers::new(2);
+        let (live, most, quads) = Default::default();
+        let (live, most, quads): (&AtomicUsize, &AtomicUsize, &AtomicUsize) =
+            (&live, &most, &quads);
+        let parse = |data: &str| {
+            let src = Source::from_reader(
+                std::io::Cursor::new(data.as_bytes().to_vec()),
+                RdfFormat::NTriples,
+                None,
+            );
+            parse_line_stream_with_prefix_ref::<Error, _, _>(
+                &src.as_source_ref(),
+                4,
+                |r| r,
+                None,
+                Some(&workers),
+                || {
+                    most.fetch_max(live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    Counted { live, quads }
+                },
+            )
+        };
+        std::thread::scope(|s| {
+            for data in [&good, &small, &good] {
+                s.spawn(|| parse(data).unwrap());
+            }
+        });
+        assert_eq!(quads.load(Ordering::Relaxed), 2 * lines + 3);
+        // Errors and panics free their slots too.
+        std::thread::scope(|s| {
+            let failed = s.spawn(|| parse(&broken));
+            let panicked = s.spawn(|| parse(&panics));
+            assert!(failed.join().unwrap().is_err());
+            assert!(!matches!(panicked.join(), Ok(Ok(_))));
+        });
+        assert!(most.load(Ordering::SeqCst) <= 2);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert_eq!(*workers.free.lock(), 2);
     }
 
     #[test]

@@ -66,6 +66,61 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
     count.max(1)
 }
 
+/// Consecutive sources that several readers take at the same time.
+pub(super) struct Lanes {
+    pub sources: std::ops::Range<usize>,
+    /// indexes into the list of sources, in the order the readers start them
+    pub order: Vec<usize>,
+    pub readers: usize,
+}
+
+/// The runs of compressed N-Triples and N-Quads files worth reading several at a time.
+///
+/// One thread decompresses a file and cuts it into chunks, which feeds about four parser
+/// threads. A run of files with most of its bytes in two or more large ones therefore
+/// leaves processors idle when its files are read one after another. Runs of small files
+/// stay with [`document_window`], which gives each file a parser thread.
+pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
+    // Each reader has the chunks in flight of a whole parser pool, and may instead grow
+    // one buffer to the longest record.
+    let chunks = (plan.workers + 2) * 2 * MIB;
+    let most = (plan.workers / 3).min(plan.share(128) / chunks.max(line_slot(plan)));
+    let mut out = Vec::new();
+    if most < 2 {
+        return out;
+    }
+    let len = |src: &Source| {
+        if !line_based(src) || src.parse_mode != crate::io::ParseMode::Auto {
+            return None;
+        }
+        let SourceData::File(path) = &src.data else {
+            return None;
+        };
+        // Never open a FIFO ahead of its turn, and leave errors to the file's own turn.
+        let meta = path.metadata().ok().filter(|m| m.is_file())?;
+        (src.codec().ok()? != Codec::None).then_some(meta.len())
+    };
+    let mut start = 0;
+    while start < sources.len() {
+        let lens: Vec<u64> = sources[start..].iter().map_while(len).collect();
+        let large = |n: &&u64| **n >= (plan.workers * 2 * MIB) as u64;
+        let readers = most.min(lens.iter().filter(large).count());
+        let large_bytes: u64 = lens.iter().filter(large).sum();
+        if readers >= 2 && large_bytes >= lens.iter().sum::<u64>() / 2 {
+            // Largest first, so that no large file is left to a single reader at the end.
+            let mut order: Vec<usize> = (0..lens.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(lens[i]));
+            out.push(Lanes {
+                sources: start..start + lens.len(),
+                order: order.into_iter().map(|i| start + i).collect(),
+                readers,
+            });
+        }
+        start += lens.len() + 1;
+    }
+    out
+}
+
 pub(super) trait LineSink: QuadSink {
     fn record(&mut self, record: Record<'_>) -> Result<()>;
 }
@@ -651,6 +706,7 @@ pub(super) fn parse<S: LineSink>(
     src: &Source,
     plan: BuildPlan,
     documents: usize,
+    shared: Option<&sparkles_io::io::LineWorkers>,
     on_read: Option<sparkles_io::io::OnRead<'_>>,
     make_sink: impl Fn() -> S + Sync,
 ) -> Result<BTreeMap<String, String>> {
@@ -698,6 +754,7 @@ pub(super) fn parse<S: LineSink>(
             limit,
             exceeded,
             Some(prefix),
+            shared,
             || SinkAdapter(make_sink()),
         )?;
         return Ok(BTreeMap::new());
@@ -799,6 +856,7 @@ pub(super) fn parse<S: LineSink>(
         workers,
         |inner| Box::new(Lines::new(inner, limit, src.lenient)),
         strict_prefix,
+        shared,
         || SinkAdapter(make_sink()),
     )
 }
@@ -1263,7 +1321,7 @@ mod tests {
             .build()
             .unwrap()
             .install(|| {
-                parse(&src, plan, 1, None, || {
+                parse(&src, plan, 1, None, None, || {
                     sinks.fetch_add(1, Ordering::Relaxed);
                     Sink(&rows)
                 })
@@ -1883,6 +1941,247 @@ mod tests {
         assert_eq!(store.load(&inputs[..4]).unwrap(), 4);
     }
 
+    /// Compressed documents, two of them with several chunks, that share terms and use
+    /// one blank node label. Each has `rows(i)` quads and a blank node of its own.
+    fn lane_sources(dir: &Path, lenient: bool) -> Vec<Source> {
+        (0..5)
+            .map(|i| {
+                let mut doc = format!("_:x <urn:in> <urn:doc{i}> .\n_:x <urn:self> _:x .\n");
+                for row in 0..lane_rows(i) - 2 {
+                    let line = format!(
+                        "<urn:s{}> <urn:p{}> \"{i} {row} {}\" .\n",
+                        row % 997,
+                        row % 7,
+                        "text ".repeat(20)
+                    );
+                    doc.push_str(&line);
+                }
+                let path = dir.join(format!("{i}.nt.gz"));
+                std::fs::write(&path, gzip(doc.as_bytes())).unwrap();
+                let mut src = Source::from_path(&path, None).unwrap();
+                src.lenient = lenient;
+                src
+            })
+            .collect()
+    }
+
+    fn lane_rows(i: usize) -> usize {
+        [40, 40_000, 3, 40_000, 700][i]
+    }
+
+    fn lane_run(sources: std::ops::Range<usize>, readers: usize) -> Lanes {
+        Lanes {
+            order: sources.clone().rev().collect(),
+            sources,
+            readers,
+        }
+    }
+
+    #[test]
+    fn lanes_build_the_index_of_a_serial_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for lenient in [false, true] {
+            let sources = lane_sources(dir.path(), lenient);
+            let input: usize = (0..5).map(lane_rows).sum();
+            let build = |name: &str, readers: usize| {
+                let out = dir.path().join(format!("{name}-{lenient}"));
+                let opts = BuildOptions {
+                    threads: 4,
+                    batch_quads: Some(3000),
+                    ..Default::default()
+                };
+                let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let log = observed.clone();
+                let observer = crate::task::LoadObserver::new(move |p| log.lock().push(p.clone()));
+                let load = observer.start(|| crate::task::LoadInput::of(&sources));
+                let builder = Builder::new(&out, opts)
+                    .unwrap()
+                    .with_load_tracker(load.map(|l| l.1));
+                if readers == 0 {
+                    for src in &sources {
+                        builder.add_source(src).unwrap();
+                    }
+                } else {
+                    let run = lane_run(0..5, readers);
+                    builder.add_lanes(&sources, &run).map_err(|e| e.0).unwrap();
+                    // Documents share batches, so only the last batch of each worker is
+                    // not full, whatever the number of documents.
+                    let batches = builder.batches.lock();
+                    let full = batches.iter().filter(|b| b.quads == 3000).count();
+                    assert!(batches.len() - full <= 4, "{full} of {}", batches.len());
+                }
+                assert_eq!(builder.input_quads(), input as u64);
+                let meta = builder.finish().unwrap();
+                assert_eq!(meta.quads, input as u64);
+                assert_eq!(meta.next_bnode, 5);
+                let observed = observed.lock();
+                let files = &observed.last().unwrap().files;
+                for (i, file) in files.iter().enumerate() {
+                    assert_eq!(file.quads, lane_rows(i) as u64, "{name} {i}");
+                }
+                out
+            };
+            let serial = build("serial", 0);
+            for readers in [2, 3] {
+                let lanes = build(&format!("lanes{readers}"), readers);
+                // Blank nodes are numbered in the order of their first use, which differs
+                // between any two parallel loads. Everything else is the same.
+                for name in ["vocab.dat", "vocab.off", "vocab.idx"] {
+                    let read = |dir: &Path| std::fs::read(dir.join(name)).unwrap();
+                    assert!(read(&serial) == read(&lanes), "{name}");
+                }
+                let quads = |dir: &Path| {
+                    let cache = crate::index::BlockCache::new(1 << 20);
+                    let index = crate::index::PermIndex::open(dir, Perm::Spo).unwrap();
+                    let (mut named, mut nodes) = (Vec::new(), Vec::new());
+                    index
+                        .for_each_range(&cache, &[], |b, start, end| {
+                            for k in (start..end).map(|i| b.key(i)) {
+                                if crate::id::Id(k[0]).tag() == crate::id::Tag::BNode {
+                                    nodes.push((k[0], k[0] == k[2]));
+                                } else {
+                                    named.push(k);
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    nodes.sort_unstable();
+                    (named, nodes)
+                };
+                let (serial, lanes) = (quads(&serial), quads(&lanes));
+                assert!(serial.0 == lanes.0);
+                // The label is another node in each document, with both of its quads.
+                assert_eq!(serial.1, lanes.1);
+                assert_eq!(lanes.1.iter().filter(|node| node.1).count(), 5);
+            }
+        }
+    }
+
+    #[test]
+    fn lanes_report_the_first_error_and_start_no_other_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = lane_sources(dir.path(), false);
+        let bad = |src: &Source, doc: String| {
+            let SourceData::File(path) = &src.data else {
+                unreachable!()
+            };
+            std::fs::write(path, gzip(doc.as_bytes())).unwrap();
+        };
+        let line = "<urn:s> <urn:p> <urn:o> .\n";
+        bad(&sources[3], format!("{}broken\n", line.repeat(200_000)));
+        bad(&sources[4], "broken\n".into());
+        let last = dir.path().join("2.nt.gz");
+        sources.push(Source::from_path(&last, None).unwrap());
+        let started = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = started.clone();
+        let opts = BuildOptions {
+            threads: 4,
+            ..Default::default()
+        };
+        let builder = Builder::new(&dir.path().join("out"), opts)
+            .unwrap()
+            .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
+        // Both readers start with a damaged document, and no other one follows.
+        let run = Lanes {
+            sources: 0..6,
+            order: vec![3, 4, 0, 1, 2, 5],
+            readers: 2,
+        };
+        let Err((i, e)) = builder.add_lanes(&sources, &run) else {
+            panic!("damaged documents were loaded")
+        };
+        // The second one may fail before the first one starts.
+        let started = started.lock();
+        let first = if started.iter().any(|s| s.contains("3.nt.gz")) {
+            3
+        } else {
+            4
+        };
+        assert_eq!(i, first);
+        assert!(matches!(e, AddSourceError::Source(_)));
+        assert!(started.len() <= 3, "{started:?}");
+        // No batch of a failed load is written on the way out.
+        assert_eq!(builder.batches.lock().len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn lanes_take_runs_of_large_compressed_line_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = |threads, bytes: u64| {
+            let mut opts = BuildOptions::default().with_threads(threads);
+            BuildPlan::for_capacity(&mut opts, Some(bytes)).unwrap()
+        };
+        let twelve = plan(12, 32 << 30);
+        assert_eq!(twelve.workers, 12);
+        let large = (twelve.workers * 2 * MIB) as u64;
+        let mut made = 0;
+        let mut sources = |files: &[(&str, u64)]| -> Vec<Source> {
+            files
+                .iter()
+                .map(|&(extension, len)| {
+                    made += 1;
+                    let path = dir.path().join(format!("{made}.{extension}"));
+                    let magic: &[u8] = match extension.rsplit_once('.') {
+                        Some((_, "zst")) => &[0x28, 0xb5, 0x2f, 0xfd],
+                        Some(_) => &[0x1f, 0x8b, 8],
+                        None => b"#",
+                    };
+                    std::fs::write(&path, magic).unwrap();
+                    let file = std::fs::OpenOptions::new().write(true).open(&path);
+                    file.unwrap().set_len(len).unwrap();
+                    Source::from_path(&path, None).unwrap()
+                })
+                .collect()
+        };
+        let shape = |sources: &[Source], plan| -> Vec<_> {
+            lanes(sources, plan)
+                .into_iter()
+                .map(|l| (l.sources, l.order, l.readers))
+                .collect()
+        };
+        let many = sources(&[
+            ("nt.zst", 10),
+            ("nt.zst", large),
+            ("nq.gz", 3 * large),
+            ("nt.zst", 2 * large),
+        ]);
+        assert_eq!(shape(&many, twelve), [(0..4, vec![2, 3, 1, 0], 3)]);
+        // A single large file has the whole pool, and small files have a thread each.
+        assert!(shape(&many[..2], twelve).is_empty());
+        assert!(shape(&sources(&[("nt.zst", large - 1); 5]), twelve).is_empty());
+        let mut small = sources(&[("nt.zst", large - 1); 5]);
+        small.extend(sources(&[("nt.zst", large); 2]));
+        assert!(shape(&small, twelve).is_empty());
+        // Other formats, plain files and buffered parsing end a run.
+        for (extension, buffered) in [("ttl.zst", false), ("nt", false), ("nt.zst", true)] {
+            let mut split = sources(&[
+                ("nt.zst", large),
+                ("nt.zst", large),
+                (extension, large),
+                ("nt.zst", large),
+                ("nt.zst", large),
+                ("nt.zst", large),
+            ]);
+            if buffered {
+                split[2].parse_mode = ParseMode::Buffered;
+            }
+            let runs = shape(&split, twelve);
+            assert_eq!(runs, [(0..2, vec![0, 1], 2), (3..6, vec![3, 4, 5], 3)]);
+        }
+        // A plan with few workers or little memory reads one file at a time.
+        assert!(shape(&many, plan(5, 32 << 30)).is_empty());
+        assert!(shape(&many, plan(12, 3 << 30)).is_empty());
+        for bytes in 1..32u64 {
+            for run in lanes(&many, plan(12, bytes << 30)) {
+                let plan = plan(12, bytes << 30);
+                let chunks = (plan.workers + 2) * 2 * MIB;
+                assert!(run.readers * chunks.max(line_slot(plan)) <= plan.share(128));
+            }
+        }
+    }
+
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn large_auto_line_files_get_the_parser_pool_under_a_14_gib_cap() {
@@ -1932,7 +2231,7 @@ mod tests {
             .unwrap();
         for src in &sources[..2] {
             assert!(matches!(
-                builder.parse_document(src, 12),
+                builder.parse_document(src, 12, None),
                 Err(AddSourceError::Source(Error::BudgetExceeded(_)))
             ));
         }
