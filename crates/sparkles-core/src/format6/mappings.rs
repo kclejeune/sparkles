@@ -209,10 +209,15 @@ pub(crate) fn acquire(path: &Path, descriptor: &File, warm: bool) -> Result<Arc<
     Ok(map)
 }
 
-/// [`acquire`] for a read hint, which must stay cheap: `None` when the file cannot be mapped
-/// or is a copy whose bytes would have to be verified first. Its reader does either.
+/// [`acquire`] for a read hint, which must stay cheap: `None` when another thread holds the
+/// pool, or when the file cannot be mapped or is a copy whose bytes would have to be
+/// verified first. Its reader does any of these.
 pub(crate) fn acquire_for_hint(path: &Path, descriptor: &File) -> Option<Arc<Mmap>> {
-    match POOL.lock().acquire(path, descriptor, true) {
+    hint_from(&POOL, path, descriptor)
+}
+
+fn hint_from(pool: &Mutex<Pool>, path: &Path, descriptor: &File) -> Option<Arc<Mmap>> {
+    match pool.try_lock()?.acquire(path, descriptor, true) {
         Ok((map, false)) => Some(map),
         _ => None,
     }
@@ -259,17 +264,32 @@ mod tests {
         fs::write(&dst, b"change").unwrap();
         assert!(acquire(&dst, &descriptor, false).is_err());
         fs::copy(&src, &dst).unwrap();
-        // a hint maps the file itself and leaves the check of a copy to its reader
-        #[cfg(unix)]
-        assert!(acquire_for_hint(&dst, &descriptor).is_none());
-        assert!(Arc::ptr_eq(
-            &map,
-            &acquire_for_hint(&src, &descriptor).unwrap()
-        ));
         assert!(Arc::ptr_eq(
             &map,
             &acquire(&dst, &descriptor, false).unwrap()
         ));
+    }
+
+    #[test]
+    fn a_hint_neither_waits_for_the_pool_nor_checks_a_copy() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let (src, dst) = (a.path().join("spo.dat"), b.path().join("spo.dat"));
+        fs::write(&src, b"source").unwrap();
+        fs::copy(&src, &dst).unwrap();
+        let descriptor = File::read(&src, || Ok(())).unwrap();
+        // a pool of its own, since other tests hold the shared one now and then
+        let pool = Mutex::new(Pool::host());
+        let busy = pool.lock();
+        assert!(hint_from(&pool, &src, &descriptor).is_none());
+        drop(busy);
+        let map = hint_from(&pool, &src, &descriptor).unwrap();
+        assert!(Arc::ptr_eq(
+            &map,
+            &hint_from(&pool, &src, &descriptor).unwrap()
+        ));
+        #[cfg(unix)]
+        assert!(hint_from(&pool, &dst, &descriptor).is_none());
     }
 
     #[test]

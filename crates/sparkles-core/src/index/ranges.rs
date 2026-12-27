@@ -786,6 +786,8 @@ mod tests {
         }
         let (_dir, idx) = two_ranges(24);
         let end = idx.blocks.len();
+        // held, since a hint skips a range that it cannot map without waiting for the pool
+        let _maps = [0, 24].map(|b| idx.mapping(b).unwrap());
         for (watched, own) in [(0, 0..24), (24, 24..48)] {
             let cache = BlockCache::new(1 << 20).read_through();
             let trace = idx.trace_hints_in(watched);
