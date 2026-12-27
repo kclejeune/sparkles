@@ -19,6 +19,11 @@ use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashMap;
 
+/// Maximum recursive nesting depth for RDF 1.2 triple terms in SPARQL results decoders
+/// (matching `jena_formats::MAX_DEPTH = 64` so even unoptimized debug builds stay well
+/// within a 2 MiB thread stack).
+const MAX_TRIPLE_DEPTH: usize = 64;
+
 /// Outcome of parsing a SPARQL query results document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultsHeader {
@@ -704,7 +709,7 @@ impl<'a> JsonScanner<'a> {
 
     /// Parse a single owned `Term` (including recursive RDF 1.2 triple terms).
     fn parse_owned_term<E: FromIoError>(&mut self, depth: usize) -> Result<Term, E> {
-        if depth > crate::nesting::MAX_TRIPLE_TERMS {
+        if depth > MAX_TRIPLE_DEPTH {
             return Err(self.err("triple term nested too deeply"));
         }
         self.expect_byte(b'{')?;
@@ -1760,7 +1765,7 @@ pub fn parse_sparql_tsv_borrowed<E: FromIoError>(
         }
         let line = &text[start..line_end];
         if ncols == 0 {
-            if line.trim().is_empty() {
+            if !line.contains('\t') && line.trim().is_empty() {
                 on_row(&[])?;
             } else {
                 return Err(E::from(Error::RdfParse(
@@ -1889,7 +1894,7 @@ pub fn parse_sparql_tsv_owned<E: FromIoError>(
         }
         let line = &text[start..line_end];
         if ncols == 0 {
-            if line.trim().is_empty() {
+            if !line.contains('\t') && line.trim().is_empty() {
                 on_row(Vec::new())?;
             } else {
                 return Err(E::from(Error::RdfParse(
@@ -1942,6 +1947,14 @@ struct XmlResultsScanner<'a> {
     pos: usize,
 }
 
+struct XmlTag<'a> {
+    qname: &'a str,
+    local: &'a str,
+    attrs: &'a str,
+    is_end: bool,
+    is_empty: bool,
+}
+
 impl<'a> XmlResultsScanner<'a> {
     fn new(src: &'a str) -> Self {
         Self {
@@ -1984,8 +1997,8 @@ impl<'a> XmlResultsScanner<'a> {
     }
 
     /// Read tag header `<tag attrs>` or `</tag>` or `<tag attrs/>`.
-    /// Returns `(local_name, raw_attrs, is_end, is_empty)`.
-    fn next_tag<E: FromIoError>(&mut self) -> Result<Option<(&'a str, &'a str, bool, bool)>, E> {
+    /// Preserves both the full QName (for exact start/end tag matching) and local name.
+    fn next_tag<E: FromIoError>(&mut self) -> Result<Option<XmlTag<'a>>, E> {
         self.skip_prolog_and_ws()?;
         if self.pos >= self.bytes.len() {
             return Ok(None);
@@ -2001,9 +2014,15 @@ impl<'a> XmlResultsScanner<'a> {
         self.pos = end + 1;
         let inner = &self.src[start..end];
         if let Some(rest) = inner.strip_prefix('/') {
-            let name = rest.trim();
-            let local = name.rsplit_once(':').map_or(name, |(_, l)| l);
-            return Ok(Some((local, "", true, false)));
+            let qname = rest.trim_end_matches([' ', '\t', '\n', '\r']);
+            let local = qname.rsplit_once(':').map_or(qname, |(_, l)| l);
+            return Ok(Some(XmlTag {
+                qname,
+                local,
+                attrs: "",
+                is_end: true,
+                is_empty: false,
+            }));
         }
         let (inner, is_empty) = match inner.strip_suffix('/') {
             Some(trimmed) => (trimmed, true),
@@ -2013,21 +2032,27 @@ impl<'a> XmlResultsScanner<'a> {
             .bytes()
             .position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(inner.len());
-        let name = &inner[..name_end];
-        let local = name.rsplit_once(':').map_or(name, |(_, l)| l);
+        let qname = &inner[..name_end];
+        let local = qname.rsplit_once(':').map_or(qname, |(_, l)| l);
         let attrs = &inner[name_end..];
-        Ok(Some((local, attrs, false, is_empty)))
+        Ok(Some(XmlTag {
+            qname,
+            local,
+            attrs,
+            is_end: false,
+            is_empty,
+        }))
     }
 
-    /// Read text content up to the next `</expected_local>` tag. Zero-copy when `&` is absent!
+    /// Read text content up to the next `</expected_qname>` tag. Zero-copy when `&` is absent!
     fn read_text_until_end<E: FromIoError>(
         &mut self,
-        expected_local: &str,
+        expected_qname: &str,
         buf: &mut String,
     ) -> Result<JsonStr<'a>, E> {
         let start = self.pos;
         let Some(lt_off) = memchr::memchr(b'<', &self.bytes[start..]) else {
-            return Err(self.err(format!("unterminated <{expected_local}>")));
+            return Err(self.err(format!("unterminated <{expected_qname}>")));
         };
         let text_slice = &self.src[start..start + lt_off];
         self.pos = start + lt_off;
@@ -2040,11 +2065,15 @@ impl<'a> XmlResultsScanner<'a> {
             buf.push_str(&unescaped);
             JsonStr::Buf
         };
-        let Some((end_name, _, true, false)) = self.next_tag()? else {
-            return Err(self.err(format!("expected </{expected_local}>")));
+        let Some(end_tag) = self.next_tag()? else {
+            return Err(self.err(format!("expected </{expected_qname}>")));
         };
-        if end_name != expected_local {
-            return Err(self.err(format!("expected </{expected_local}>, found </{end_name}>")));
+        if !end_tag.is_end || end_tag.qname != expected_qname {
+            return Err(self.err(format!(
+                "expected </{expected_qname}>, found <{}{}>",
+                if end_tag.is_end { "/" } else { "" },
+                end_tag.qname
+            )));
         }
         Ok(res)
     }
@@ -2115,35 +2144,51 @@ fn find_xml_attr<'a, E: FromIoError>(
     Ok(None)
 }
 
-fn expect_closing_sparql<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<(), E> {
-    let Some(("sparql", _, true, false)) = sc.next_tag()? else {
-        return Err(sc.err("expected </sparql> closing root element"));
+fn expect_closing_sparql<E: FromIoError>(
+    sc: &mut XmlResultsScanner<'_>,
+    root_qname: &str,
+) -> Result<(), E> {
+    let Some(end) = sc.next_tag()? else {
+        return Err(sc.err(format!("expected </{root_qname}> closing root element")));
     };
+    if !end.is_end || end.qname != root_qname {
+        return Err(sc.err(format!(
+            "expected </{root_qname}> closing root element, found <{}{}>",
+            if end.is_end { "/" } else { "" },
+            end.qname
+        )));
+    }
     if sc.next_tag()?.is_some() {
         return Err(sc.err("unexpected trailing XML after </sparql>"));
     }
     Ok(())
 }
 
-/// Parse `<head>...</head>` (or `<head/>`), validating closing tags.
+/// Parse `<head>...</head>` (or `<head/>`), validating exact closing QNames.
 fn parse_xml_head<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<Vec<String>, E> {
     let mut vars = Vec::new();
     let mut tmp = String::new();
-    let Some(("head", _, false, head_empty)) = sc.next_tag()? else {
+    let Some(head_tag) = sc.next_tag()? else {
         return Err(sc.err("expected <head> element"));
     };
-    if !head_empty {
+    if head_tag.is_end || head_tag.local != "head" {
+        return Err(sc.err("expected <head> element"));
+    }
+    if !head_tag.is_empty {
         let mut closed_head = false;
-        while let Some((tag, attrs, is_end, is_empty)) = sc.next_tag()? {
-            if is_end && tag == "head" {
+        while let Some(tag) = sc.next_tag()? {
+            if tag.is_end && tag.qname == head_tag.qname {
                 closed_head = true;
                 break;
             }
-            if is_end {
-                return Err(sc.err(format!("unexpected closing tag </{tag}> inside <head>")));
+            if tag.is_end {
+                return Err(sc.err(format!(
+                    "unexpected closing tag </{}> inside <{}>",
+                    tag.qname, head_tag.qname
+                )));
             }
-            if tag == "variable" {
-                let Some(name_slot) = find_xml_attr(attrs, "name", &mut tmp)? else {
+            if tag.local == "variable" {
+                let Some(name_slot) = find_xml_attr(tag.attrs, "name", &mut tmp)? else {
                     return Err(sc.err("<variable> missing 'name' attribute"));
                 };
                 let name = match name_slot {
@@ -2154,13 +2199,13 @@ fn parse_xml_head<E: FromIoError>(sc: &mut XmlResultsScanner<'_>) -> Result<Vec<
                     return Err(sc.err(format!("invalid variable name '{name}'")));
                 }
                 vars.push(name.to_owned());
-                if !is_empty {
-                    let _ = sc.read_text_until_end("variable", &mut tmp)?;
+                if !tag.is_empty {
+                    let _ = sc.read_text_until_end(tag.qname, &mut tmp)?;
                 }
-            } else if !is_empty && tag == "link" {
-                let _ = sc.read_text_until_end("link", &mut tmp)?;
-            } else if tag != "link" {
-                return Err(sc.err(format!("unexpected element <{tag}> inside <head>")));
+            } else if !tag.is_empty && tag.local == "link" {
+                let _ = sc.read_text_until_end(tag.qname, &mut tmp)?;
+            } else if tag.local != "link" {
+                return Err(sc.err(format!("unexpected element <{}> inside <head>", tag.qname)));
             }
         }
         if !closed_head {
@@ -2183,22 +2228,28 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
     })?;
     let mut sc = XmlResultsScanner::new(text);
 
-    let Some(("sparql", _, false, false)) = sc.next_tag()? else {
+    let Some(root_tag) = sc.next_tag()? else {
         return Err(sc.err("expected <sparql> root element"));
     };
+    if root_tag.is_end || root_tag.is_empty || root_tag.local != "sparql" {
+        return Err(sc.err("expected <sparql> root element"));
+    }
 
     let vars = parse_xml_head(&mut sc)?;
     let mut tmp = String::new();
 
     // Next element: <boolean> or <results>
-    let Some((next_tag, _, false, results_empty)) = sc.next_tag()? else {
+    let Some(next) = sc.next_tag()? else {
         return Err(sc.err("expected <results> or <boolean>"));
     };
-    if next_tag == "boolean" {
-        if results_empty {
+    if next.is_end {
+        return Err(sc.err("expected <results> or <boolean>"));
+    }
+    if next.local == "boolean" {
+        if next.is_empty {
             return Err(sc.err("empty <boolean/> element"));
         }
-        let slot = sc.read_text_until_end("boolean", &mut tmp)?;
+        let slot = sc.read_text_until_end(next.qname, &mut tmp)?;
         let val = match slot {
             JsonStr::Slice(s) => s,
             JsonStr::Buf => tmp.as_str(),
@@ -2209,14 +2260,14 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
             "false" => false,
             _ => return Err(sc.err(format!("invalid boolean '{val}'"))),
         };
-        expect_closing_sparql(&mut sc)?;
+        expect_closing_sparql(&mut sc, root_tag.qname)?;
         return Ok(ResultsHeader::Boolean(b));
     }
-    if next_tag != "results" {
-        return Err(sc.err(format!("expected <results>, found <{next_tag}>")));
+    if next.local != "results" {
+        return Err(sc.err(format!("expected <results>, found <{}>", next.qname)));
     }
-    if results_empty {
-        expect_closing_sparql(&mut sc)?;
+    if next.is_empty {
+        expect_closing_sparql(&mut sc, root_tag.qname)?;
         return Ok(ResultsHeader::Solutions(vars));
     }
 
@@ -2230,28 +2281,28 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
     let mut dir_buf = String::new();
     let mut closed_results = false;
 
-    while let Some((tag, _, is_end, res_empty)) = sc.next_tag()? {
-        if is_end && tag == "results" {
+    while let Some(res_tag) = sc.next_tag()? {
+        if res_tag.is_end && res_tag.qname == next.qname {
             closed_results = true;
             break;
         }
-        if is_end || tag != "result" {
-            return Err(sc.err(format!("expected <result>, found <{tag}>")));
+        if res_tag.is_end || res_tag.local != "result" {
+            return Err(sc.err(format!("expected <result>, found <{}>", res_tag.qname)));
         }
         for s in &mut slots {
             *s = None;
         }
-        if !res_empty {
+        if !res_tag.is_empty {
             let mut closed_result = false;
-            while let Some((btag, battrs, bend, bempty)) = sc.next_tag()? {
-                if bend && btag == "result" {
+            while let Some(btag) = sc.next_tag()? {
+                if btag.is_end && btag.qname == res_tag.qname {
                     closed_result = true;
                     break;
                 }
-                if bend || btag != "binding" {
-                    return Err(sc.err(format!("expected <binding>, found <{btag}>")));
+                if btag.is_end || btag.local != "binding" {
+                    return Err(sc.err(format!("expected <binding>, found <{}>", btag.qname)));
                 }
-                let Some(n_slot) = find_xml_attr(battrs, "name", &mut name_buf)? else {
+                let Some(n_slot) = find_xml_attr(btag.attrs, "name", &mut name_buf)? else {
                     return Err(sc.err("<binding> missing 'name' attribute"));
                 };
                 let vname = match n_slot {
@@ -2261,18 +2312,21 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                 let Some(col) = var_map.get(vname) else {
                     return Err(sc.err(format!("undeclared variable '{vname}'")));
                 };
-                if bempty {
+                if btag.is_empty {
                     return Err(sc.err("empty <binding/> element"));
                 }
-                let Some((ttag, tattrs, false, tempty)) = sc.next_tag()? else {
+                let Some(ttag) = sc.next_tag()? else {
                     return Err(sc.err("expected term element inside <binding>"));
                 };
-                let slot = match ttag {
+                if ttag.is_end {
+                    return Err(sc.err("expected term element inside <binding>"));
+                }
+                let slot = match ttag.local {
                     "uri" => {
-                        let s = if tempty {
+                        let s = if ttag.is_empty {
                             JsonStr::Slice("")
                         } else {
-                            sc.read_text_until_end("uri", &mut val_bufs[col])?
+                            sc.read_text_until_end(ttag.qname, &mut val_bufs[col])?
                         };
                         let iri = match s {
                             JsonStr::Slice(x) => x,
@@ -2282,10 +2336,10 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                         JsonTermSlot::Uri(s)
                     }
                     "bnode" => {
-                        let s = if tempty {
+                        let s = if ttag.is_empty {
                             JsonStr::Slice("")
                         } else {
-                            sc.read_text_until_end("bnode", &mut val_bufs[col])?
+                            sc.read_text_until_end(ttag.qname, &mut val_bufs[col])?
                         };
                         let label = match s {
                             JsonStr::Slice(x) => x,
@@ -2297,13 +2351,13 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                         JsonTermSlot::BNode(s)
                     }
                     "literal" => {
-                        let lang = find_xml_attr(tattrs, "xml:lang", &mut lang_bufs[col])?;
-                        let dir_attr = find_xml_attr(tattrs, "its:dir", &mut dir_buf)?;
-                        let dt = find_xml_attr(tattrs, "datatype", &mut dt_bufs[col])?;
-                        let val = if tempty {
+                        let lang = find_xml_attr(ttag.attrs, "xml:lang", &mut lang_bufs[col])?;
+                        let dir_attr = find_xml_attr(ttag.attrs, "its:dir", &mut dir_buf)?;
+                        let dt = find_xml_attr(ttag.attrs, "datatype", &mut dt_bufs[col])?;
+                        let val = if ttag.is_empty {
                             JsonStr::Slice("")
                         } else {
-                            sc.read_text_until_end("literal", &mut val_bufs[col])?
+                            sc.read_text_until_end(ttag.qname, &mut val_bufs[col])?
                         };
                         let dir = match dir_attr {
                             None => None,
@@ -2372,9 +2426,17 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
                     other => return Err(sc.err(format!("unexpected element <{other}>"))),
                 };
                 slots[col] = Some(slot);
-                let Some(("binding", _, true, false)) = sc.next_tag()? else {
-                    return Err(sc.err("expected </binding>"));
+                let Some(end_bind) = sc.next_tag()? else {
+                    return Err(sc.err(format!("expected </{}>", btag.qname)));
                 };
+                if !end_bind.is_end || end_bind.qname != btag.qname {
+                    return Err(sc.err(format!(
+                        "expected </{}>, found <{}{}>",
+                        btag.qname,
+                        if end_bind.is_end { "/" } else { "" },
+                        end_bind.qname
+                    )));
+                }
             }
             if !closed_result {
                 return Err(sc.err("unterminated <result> element"));
@@ -2398,7 +2460,7 @@ pub fn parse_sparql_xml_borrowed<E: FromIoError>(
     if !closed_results {
         return Err(sc.err("unterminated <results> element"));
     }
-    expect_closing_sparql(&mut sc)?;
+    expect_closing_sparql(&mut sc, root_tag.qname)?;
     Ok(ResultsHeader::Solutions(vars))
 }
 
@@ -2406,19 +2468,22 @@ fn parse_xml_owned_term<E: FromIoError>(
     sc: &mut XmlResultsScanner<'_>,
     depth: usize,
 ) -> Result<Term, E> {
-    if depth > crate::nesting::MAX_TRIPLE_TERMS {
+    if depth > MAX_TRIPLE_DEPTH {
         return Err(sc.err("triple term nested too deeply"));
     }
-    let Some((ttag, tattrs, false, tempty)) = sc.next_tag()? else {
+    let Some(ttag) = sc.next_tag()? else {
         return Err(sc.err("expected term element"));
     };
+    if ttag.is_end {
+        return Err(sc.err("expected term element"));
+    }
     let mut val_buf = String::new();
-    match ttag {
+    match ttag.local {
         "uri" => {
-            let s = if tempty {
+            let s = if ttag.is_empty {
                 JsonStr::Slice("")
             } else {
-                sc.read_text_until_end("uri", &mut val_buf)?
+                sc.read_text_until_end(ttag.qname, &mut val_buf)?
             };
             let iri = match s {
                 JsonStr::Slice(x) => x,
@@ -2427,10 +2492,10 @@ fn parse_xml_owned_term<E: FromIoError>(
             owned_term_from_parts("uri", iri, None, None, None, "SPARQL XML results")
         }
         "bnode" => {
-            let s = if tempty {
+            let s = if ttag.is_empty {
                 JsonStr::Slice("")
             } else {
-                sc.read_text_until_end("bnode", &mut val_buf)?
+                sc.read_text_until_end(ttag.qname, &mut val_buf)?
             };
             let label = match s {
                 JsonStr::Slice(x) => x,
@@ -2442,13 +2507,13 @@ fn parse_xml_owned_term<E: FromIoError>(
             let mut lang_buf = String::new();
             let mut dir_buf = String::new();
             let mut dt_buf = String::new();
-            let lang = find_xml_attr(tattrs, "xml:lang", &mut lang_buf)?;
-            let dir = find_xml_attr(tattrs, "its:dir", &mut dir_buf)?;
-            let dt = find_xml_attr(tattrs, "datatype", &mut dt_buf)?;
-            let val = if tempty {
+            let lang = find_xml_attr(ttag.attrs, "xml:lang", &mut lang_buf)?;
+            let dir = find_xml_attr(ttag.attrs, "its:dir", &mut dir_buf)?;
+            let dt = find_xml_attr(ttag.attrs, "datatype", &mut dt_buf)?;
+            let val = if ttag.is_empty {
                 JsonStr::Slice("")
             } else {
-                sc.read_text_until_end("literal", &mut val_buf)?
+                sc.read_text_until_end(ttag.qname, &mut val_buf)?
             };
             let val_s = match val {
                 JsonStr::Slice(x) => x,
@@ -2469,28 +2534,31 @@ fn parse_xml_owned_term<E: FromIoError>(
             owned_term_from_parts("literal", val_s, lang_s, dir_s, dt_s, "SPARQL XML results")
         }
         "triple" => {
-            if tempty {
+            if ttag.is_empty {
                 return Err(sc.err("empty <triple/> element"));
             }
             let (mut subj, mut pred, mut obj) = (None, None, None);
             let mut closed_triple = false;
-            while let Some((subtag, _, is_end, sub_empty)) = sc.next_tag()? {
-                if is_end && subtag == "triple" {
+            while let Some(sub) = sc.next_tag()? {
+                if sub.is_end && sub.qname == ttag.qname {
                     closed_triple = true;
                     break;
                 }
-                if is_end || sub_empty {
-                    return Err(sc.err(format!("unexpected tag <{subtag}> inside <triple>")));
+                if sub.is_end || sub.is_empty {
+                    return Err(sc.err(format!("unexpected tag <{}> inside <triple>", sub.qname)));
                 }
-                match subtag {
+                match sub.local {
                     "subject" => {
                         if subj.is_some() {
                             return Err(sc.err("duplicate <subject> in <triple>"));
                         }
                         let t = parse_xml_owned_term(sc, depth + 1)?;
-                        let Some(("subject", _, true, false)) = sc.next_tag()? else {
-                            return Err(sc.err("expected </subject>"));
+                        let Some(end) = sc.next_tag()? else {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
                         };
+                        if !end.is_end || end.qname != sub.qname {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
+                        }
                         subj = Some(match t {
                             Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
                             Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
@@ -2504,9 +2572,12 @@ fn parse_xml_owned_term<E: FromIoError>(
                             return Err(sc.err("duplicate <predicate> in <triple>"));
                         }
                         let t = parse_xml_owned_term(sc, depth + 1)?;
-                        let Some(("predicate", _, true, false)) = sc.next_tag()? else {
-                            return Err(sc.err("expected </predicate>"));
+                        let Some(end) = sc.next_tag()? else {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
                         };
+                        if !end.is_end || end.qname != sub.qname {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
+                        }
                         pred = Some(match t {
                             Term::NamedNode(n) => n,
                             _ => return Err(sc.err("<predicate> in <triple> must be a URI")),
@@ -2517,9 +2588,12 @@ fn parse_xml_owned_term<E: FromIoError>(
                             return Err(sc.err("duplicate <object> in <triple>"));
                         }
                         let t = parse_xml_owned_term(sc, depth + 1)?;
-                        let Some(("object", _, true, false)) = sc.next_tag()? else {
-                            return Err(sc.err("expected </object>"));
+                        let Some(end) = sc.next_tag()? else {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
                         };
+                        if !end.is_end || end.qname != sub.qname {
+                            return Err(sc.err(format!("expected </{}>", sub.qname)));
+                        }
                         obj = Some(t);
                     }
                     other => {
@@ -2562,20 +2636,26 @@ pub fn parse_sparql_xml_owned<E: FromIoError>(
     })?;
     let mut sc = XmlResultsScanner::new(text);
 
-    let Some(("sparql", _, false, false)) = sc.next_tag()? else {
+    let Some(root_tag) = sc.next_tag()? else {
         return Err(sc.err("expected <sparql> root element"));
     };
+    if root_tag.is_end || root_tag.is_empty || root_tag.local != "sparql" {
+        return Err(sc.err("expected <sparql> root element"));
+    }
     let vars = parse_xml_head(&mut sc)?;
     let mut tmp = String::new();
 
-    let Some((next_tag, _, false, results_empty)) = sc.next_tag()? else {
+    let Some(next) = sc.next_tag()? else {
         return Err(sc.err("expected <results> or <boolean>"));
     };
-    if next_tag == "boolean" {
-        if results_empty {
+    if next.is_end {
+        return Err(sc.err("expected <results> or <boolean>"));
+    }
+    if next.local == "boolean" {
+        if next.is_empty {
             return Err(sc.err("empty <boolean/> element"));
         }
-        let slot = sc.read_text_until_end("boolean", &mut tmp)?;
+        let slot = sc.read_text_until_end(next.qname, &mut tmp)?;
         let val = match slot {
             JsonStr::Slice(s) => s,
             JsonStr::Buf => tmp.as_str(),
@@ -2586,14 +2666,14 @@ pub fn parse_sparql_xml_owned<E: FromIoError>(
             "false" => false,
             _ => return Err(sc.err(format!("invalid boolean '{val}'"))),
         };
-        expect_closing_sparql(&mut sc)?;
+        expect_closing_sparql(&mut sc, root_tag.qname)?;
         return Ok(ResultsHeader::Boolean(b));
     }
-    if next_tag != "results" {
-        return Err(sc.err(format!("expected <results>, found <{next_tag}>")));
+    if next.local != "results" {
+        return Err(sc.err(format!("expected <results>, found <{}>", next.qname)));
     }
-    if results_empty {
-        expect_closing_sparql(&mut sc)?;
+    if next.is_empty {
+        expect_closing_sparql(&mut sc, root_tag.qname)?;
         return Ok(ResultsHeader::Solutions(vars));
     }
 
@@ -2602,26 +2682,26 @@ pub fn parse_sparql_xml_owned<E: FromIoError>(
     let mut name_buf = String::new();
     let mut closed_results = false;
 
-    while let Some((tag, _, is_end, res_empty)) = sc.next_tag()? {
-        if is_end && tag == "results" {
+    while let Some(res_tag) = sc.next_tag()? {
+        if res_tag.is_end && res_tag.qname == next.qname {
             closed_results = true;
             break;
         }
-        if is_end || tag != "result" {
-            return Err(sc.err(format!("expected <result>, found <{tag}>")));
+        if res_tag.is_end || res_tag.local != "result" {
+            return Err(sc.err(format!("expected <result>, found <{}>", res_tag.qname)));
         }
         let mut row = vec![None; ncols];
-        if !res_empty {
+        if !res_tag.is_empty {
             let mut closed_result = false;
-            while let Some((btag, battrs, bend, bempty)) = sc.next_tag()? {
-                if bend && btag == "result" {
+            while let Some(btag) = sc.next_tag()? {
+                if btag.is_end && btag.qname == res_tag.qname {
                     closed_result = true;
                     break;
                 }
-                if bend || btag != "binding" {
-                    return Err(sc.err(format!("expected <binding>, found <{btag}>")));
+                if btag.is_end || btag.local != "binding" {
+                    return Err(sc.err(format!("expected <binding>, found <{}>", btag.qname)));
                 }
-                let Some(n_slot) = find_xml_attr(battrs, "name", &mut name_buf)? else {
+                let Some(n_slot) = find_xml_attr(btag.attrs, "name", &mut name_buf)? else {
                     return Err(sc.err("<binding> missing 'name' attribute"));
                 };
                 let vname = match n_slot {
@@ -2631,13 +2711,21 @@ pub fn parse_sparql_xml_owned<E: FromIoError>(
                 let Some(col) = var_map.get(vname) else {
                     return Err(sc.err(format!("undeclared variable '{vname}'")));
                 };
-                if bempty {
+                if btag.is_empty {
                     return Err(sc.err("empty <binding/> element"));
                 }
                 row[col] = Some(parse_xml_owned_term(&mut sc, 0)?);
-                let Some(("binding", _, true, false)) = sc.next_tag()? else {
-                    return Err(sc.err("expected </binding>"));
+                let Some(end_bind) = sc.next_tag()? else {
+                    return Err(sc.err(format!("expected </{}>", btag.qname)));
                 };
+                if !end_bind.is_end || end_bind.qname != btag.qname {
+                    return Err(sc.err(format!(
+                        "expected </{}>, found <{}{}>",
+                        btag.qname,
+                        if end_bind.is_end { "/" } else { "" },
+                        end_bind.qname
+                    )));
+                }
             }
             if !closed_result {
                 return Err(sc.err("unterminated <result> element"));
@@ -2648,7 +2736,7 @@ pub fn parse_sparql_xml_owned<E: FromIoError>(
     if !closed_results {
         return Err(sc.err("unterminated <results> element"));
     }
-    expect_closing_sparql(&mut sc)?;
+    expect_closing_sparql(&mut sc, root_tag.qname)?;
     Ok(ResultsHeader::Solutions(vars))
 }
 
@@ -3042,7 +3130,7 @@ impl<'a> ThriftResultsSlice<'a> {
     }
 
     fn read_owned_cell<E: FromIoError>(&mut self, depth: usize) -> Result<Option<Term>, E> {
-        if depth > crate::nesting::MAX_TRIPLE_TERMS {
+        if depth > MAX_TRIPLE_DEPTH {
             return Err(self.err("triple term nested too deeply"));
         }
         let mut last = 0i16;
@@ -3136,12 +3224,12 @@ impl<'a> ThriftResultsSlice<'a> {
                     )))
                 }
                 (12, 12) => {
-                    let (mut value, mut scale) = (0i64, 0i32);
+                    let (mut value, mut scale) = (0i64, 0i64);
                     let mut dl = 0i16;
                     while let Some((did, dty)) = self.field(&mut dl)? {
                         match (did, dty) {
                             (1, 6) => value = self.zigzag()?,
-                            (2, 5) => scale = self.zigzag()? as i32,
+                            (2, 5) => scale = self.zigzag()?,
                             _ => self.skip(dty, 1)?,
                         }
                     }
@@ -3229,10 +3317,11 @@ impl<'a> ThriftResultsSlice<'a> {
 }
 
 /// Format an `RDF_Decimal` (`value × 10^-scale`) with the same ±1000 scale bound as
-/// `jena_formats.rs`.
-fn format_thrift_decimal<E: FromIoError>(value: i64, scale: i32) -> Result<String, E> {
-    const MAX_DECIMAL_SCALE: u32 = 1000;
-    if scale.unsigned_abs() > MAX_DECIMAL_SCALE {
+/// `jena_formats.rs`, validating directly on `i64` before narrowing so out-of-range
+/// varints such as `4294967296` cannot wrap to `0`.
+fn format_thrift_decimal<E: FromIoError>(value: i64, scale: i64) -> Result<String, E> {
+    const MAX_DECIMAL_SCALE: i64 = 1000;
+    if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale) {
         return Err(E::from(Error::RdfParse(format!(
             "SPARQL Thrift results: decimal scale {scale} outside ±{MAX_DECIMAL_SCALE}"
         ))));

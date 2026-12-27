@@ -1326,3 +1326,382 @@ fn finding10_nt_fallback_diagnostics_preserve_document_line_numbers() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Astra r2 regression tests (Findings 1–6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_finding1_parallel_turtle_directive_after_lang_tag() {
+    let mut block = String::new();
+    for i in 0..20_000 {
+        block.push_str(&format!(
+            "e:s{i} e:p \"padding literal for parallel split threshold {i}\"@en .\n"
+        ));
+    }
+    let mut doc = String::with_capacity(block.len() * 2 + 256);
+    doc.push_str("@prefix e: <urn:old:> .\n");
+    doc.push_str(&block);
+    // Statement-ending `.` immediately after `@en` followed immediately by `PREFIX`.
+    doc.push_str("e:mid e:p \"hello\"@en.PREFIX e: <urn:new-after-lang:>\n");
+    doc.push_str(&block);
+    assert!(doc.len() > 2 * 1024 * 1024);
+
+    let want =
+        canonicalize_quads(&ref_parse_rdf(doc.as_bytes(), RdfFormat::Turtle, None, false).unwrap());
+
+    let (got_owned, prefixes_owned) =
+        fast_parse_source_with_prefixes(doc.as_bytes(), RdfFormat::Turtle, None, false, 4).unwrap();
+    assert_eq!(canonicalize_quads(&got_owned), want);
+    assert_eq!(
+        prefixes_owned.get("e").map(String::as_str),
+        Some("urn:new-after-lang:")
+    );
+
+    let (parts, prefixes_borrowed) = parse_ttl_parallel_borrowed::<Error, Vec<Quad>, _, _>(
+        doc.as_bytes(),
+        RdfFormat::Turtle,
+        None,
+        None,
+        "after-lang.ttl",
+        4,
+        Vec::new,
+        |acc, q| {
+            acc.push(q.into_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    let got_borrowed: Vec<Quad> = parts.into_iter().flatten().collect();
+    assert_eq!(canonicalize_quads(&got_borrowed), want);
+    assert_eq!(
+        prefixes_borrowed.get("e").map(String::as_str),
+        Some("urn:new-after-lang:")
+    );
+}
+
+#[test]
+fn r2_finding2_parallel_turtle_escaped_prefixed_name_not_split() {
+    // Every statement uses valid PN_LOCAL_ESC escaped delimiters `\)` and `\'` right before `.`
+    // inside prefixed names so any chunk boundary target lands near an escaped delimiter + dot.
+    let mut doc = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..70_000 {
+        doc.push_str(&format!("ex:a\\).b{i} ex:p\\'.q ex:m\\).n{i} .\n"));
+    }
+    assert!(
+        doc.len() > 2 * 1024 * 1024,
+        "fixture len={} must exceed 2 MiB parallel chunk threshold",
+        doc.len()
+    );
+
+    let want =
+        canonicalize_quads(&ref_parse_rdf(doc.as_bytes(), RdfFormat::Turtle, None, false).unwrap());
+    let got_owned = fast_parse_source(doc.as_bytes(), RdfFormat::Turtle, None, false, 4).unwrap();
+    assert_eq!(canonicalize_quads(&got_owned), want);
+
+    let (parts, _) = parse_ttl_parallel_borrowed::<Error, Vec<Quad>, _, _>(
+        doc.as_bytes(),
+        RdfFormat::Turtle,
+        None,
+        None,
+        "escaped-pn.ttl",
+        4,
+        Vec::new,
+        |acc, q| {
+            acc.push(q.into_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    let got_borrowed: Vec<Quad> = parts.into_iter().flatten().collect();
+    assert_eq!(canonicalize_quads(&got_borrowed), want);
+}
+
+#[test]
+fn r2_finding3_parallel_nt_and_bare_cr_diagnostics() {
+    // 1. Parallel N-Triples (> 2 MiB, >= 2 workers) with syntax error on known line in chunk 2+.
+    let mut doc = String::new();
+    let valid_lines = 30_000u64;
+    for i in 0..valid_lines {
+        doc.push_str(&format!(
+            "<http://example.org/subject/{i}> <http://example.org/predicate> \"padding payload value {i}\" .\n"
+        ));
+    }
+    let err_line = valid_lines + 1;
+    doc.push_str("<http://example.org/bad> <http://example.org/p> \"missing dot\"\n");
+    for i in valid_lines..valid_lines + 5_000 {
+        doc.push_str(&format!(
+            "<http://example.org/subject/{i}> <http://example.org/predicate> \"trailing payload value {i}\" .\n"
+        ));
+    }
+    assert!(doc.len() > 2 * 1024 * 1024);
+    let expected = format!("line {err_line}");
+
+    let err_owned =
+        fast_parse_source(doc.as_bytes(), RdfFormat::NTriples, None, false, 4).unwrap_err();
+    assert!(
+        err_owned.contains(&expected),
+        "parallel parse_source error should report {expected}, got: {err_owned}"
+    );
+
+    let mut src = Source::from_bytes(doc.as_bytes().to_vec(), RdfFormat::NTriples, None);
+    src.parse_mode = ParseMode::Buffered;
+    let err_triples = parse_triples(&src, 4).unwrap_err().to_string();
+    assert!(
+        err_triples.contains(&expected),
+        "parallel parse_triples error should report {expected}, got: {err_triples}"
+    );
+
+    let err_borrowed = parse_lines_parallel_borrowed::<Error, (), _, _>(
+        doc.as_bytes(),
+        RdfFormat::NTriples,
+        None,
+        "par-err.nt",
+        4,
+        || (),
+        |_, _| Ok(()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_borrowed.contains(&expected),
+        "parallel borrowed NT error should report {expected}, got: {err_borrowed}"
+    );
+
+    // 2. Bare-CR line endings preserve exact line numbers in check_data, owned, and borrowed.
+    let cr_doc = "<http://example.org/s1> <http://example.org/p1> \"ok\" .\r\
+                  <http://example.org/s2> <http://example.org/p2> \"ok2\" .\r\
+                  <http://example.org/s3> <http://example.org/p3> \"missing dot\"\r";
+    let issue = check_data(DataSyntax::Rdf(RdfFormat::NTriples), cr_doc, None)
+        .expect("expected syntax issue on bare-CR line 3");
+    assert_eq!(issue.line, Some(3));
+    assert!(
+        issue.message.contains("line 3"),
+        "bare-CR check_data should report line 3, got: {}",
+        issue.message
+    );
+    let cr_owned =
+        fast_parse_source(cr_doc.as_bytes(), RdfFormat::NTriples, None, false, 1).unwrap_err();
+    assert!(
+        cr_owned.contains("line 3"),
+        "bare-CR owned NT should report line 3, got: {cr_owned}"
+    );
+    let cr_borrowed = parse_lines_borrowed::<Error>(
+        cr_doc.as_bytes(),
+        RdfFormat::NTriples,
+        None,
+        false,
+        "cr.nt",
+        |_| Ok(()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        cr_borrowed.contains("line 3"),
+        "bare-CR borrowed NT should report line 3, got: {cr_borrowed}"
+    );
+}
+
+#[test]
+fn r2_finding4_zero_column_tsv_rejects_tab_lines() {
+    for bad in [
+        b"\n\t\n".as_slice(),
+        b"\n\t\t\n".as_slice(),
+        b"\n \t \n".as_slice(),
+        b"\r\n\t\r\n".as_slice(),
+    ] {
+        // Confirm sparesults rejects these too.
+        let ref_err = match QueryResultsParser::from_format(QueryResultsFormat::Tsv).for_reader(bad)
+        {
+            Err(_) => true,
+            Ok(ReaderQueryResultsParserOutput::Solutions(sols)) => {
+                sols.collect::<Result<Vec<_>, _>>().is_err()
+            }
+            Ok(ReaderQueryResultsParserOutput::Boolean(_)) => false,
+        };
+        assert!(
+            ref_err,
+            "sparesults unexpectedly accepted {:?}",
+            std::str::from_utf8(bad)
+        );
+        assert!(
+            parse_sparql_tsv_borrowed::<Error>(bad, |_| Ok(())).is_err(),
+            "borrowed TSV accepted {:?}",
+            std::str::from_utf8(bad)
+        );
+        assert!(
+            parse_sparql_tsv_owned::<Error>(bad, |_| Ok(())).is_err(),
+            "owned TSV accepted {:?}",
+            std::str::from_utf8(bad)
+        );
+    }
+}
+
+#[test]
+fn r2_finding5_xml_closing_tag_qname_must_match_opening() {
+    let mismatched = [
+        "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head/><results/></bad:sparql>",
+        "<srx:sparql xmlns:srx=\"http://www.w3.org/2005/sparql-results#\"><srx:head/><srx:results/></sparql>",
+        "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head><variable name=\"x\"/></bad:head><results/></sparql>",
+        "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head><variable name=\"x\"/></head><results><result><binding name=\"x\"><uri>urn:a</uri></bad:binding></result></results></sparql>",
+        "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head><variable name=\"t\"/></head><results><result><binding name=\"t\"><triple><subject><uri>urn:a</uri></subject><predicate><uri>urn:b</uri></predicate><object><uri>urn:c</uri></object></bad:triple></binding></result></results></sparql>",
+    ];
+    for doc in mismatched {
+        assert!(
+            parse_sparql_xml_borrowed::<Error>(doc.as_bytes(), |_| Ok(())).is_err(),
+            "borrowed XML accepted mismatched QName closing tag: {doc}"
+        );
+        assert!(
+            parse_sparql_xml_owned::<Error>(doc.as_bytes(), |_| Ok(())).is_err(),
+            "owned XML accepted mismatched QName closing tag: {doc}"
+        );
+    }
+
+    // Consistently prefixed QNames still succeed.
+    let prefixed_ok = "<srx:sparql xmlns:srx=\"http://www.w3.org/2005/sparql-results#\">\
+                       <srx:head><srx:variable name=\"x\"/></srx:head>\
+                       <srx:results><srx:result>\
+                         <srx:binding name=\"x\"><srx:uri>http://example.org/a</srx:uri></srx:binding>\
+                       </srx:result></srx:results></srx:sparql>";
+    let mut rows_b = Vec::new();
+    parse_sparql_xml_borrowed::<Error>(prefixed_ok.as_bytes(), |r| {
+        rows_b.push(
+            r.iter()
+                .map(|c| c.map(|t| t.into_owned()))
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let mut rows_o = Vec::new();
+    parse_sparql_xml_owned::<Error>(prefixed_ok.as_bytes(), |r| {
+        rows_o.push(r);
+        Ok(())
+    })
+    .unwrap();
+    let expected = vec![vec![Some(Term::NamedNode(NamedNode::new_unchecked(
+        "http://example.org/a",
+    )))]];
+    assert_eq!(rows_b, expected);
+    assert_eq!(rows_o, expected);
+}
+
+#[test]
+fn r2_finding6_thrift_decimal_scale_and_triple_nesting_bounds() {
+    // Helper to encode Thrift Compact varint & zigzag directly for a single-column SPARQL
+    // Thrift result containing one RDF_Decimal term (field 12: field 1=i64 value, field 2=i32 scale).
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn push_zigzag(out: &mut Vec<u8>, v: i64) {
+        let z = ((v << 1) ^ (v >> 63)) as u64;
+        push_varint(out, z);
+    }
+    fn make_thrift_decimal_row(value: i64, scale: i64) -> Vec<u8> {
+        let mut b = Vec::new();
+        // RDF_VarTuple: field 1 (LIST=9), 1 element of STRUCT=12: RDF_VAR { field 1 (BIN=8) "x" }
+        b.push((1 << 4) | 9);
+        b.push((1 << 4) | 12);
+        b.push((1 << 4) | 8);
+        push_varint(&mut b, 1);
+        b.push(b'x');
+        b.push(0); // end RDF_VAR
+        b.push(0); // end RDF_VarTuple
+        // RDF_DataTuple: field 1 (LIST=9), 1 element of STRUCT=12: RDF_Term { field 12 (STRUCT=12): RDF_Decimal }
+        b.push((1 << 4) | 9);
+        b.push((1 << 4) | 12);
+        b.push((12 << 4) | 12); // field 12 (valDecimal), struct
+        b.push((1 << 4) | 6); // field 1 (i64 value)
+        push_zigzag(&mut b, value);
+        b.push((1 << 4) | 5); // delta +1 -> field 2 (i32 scale)
+        push_zigzag(&mut b, scale);
+        b.push(0); // end RDF_Decimal
+        b.push(0); // end RDF_Term
+        b.push(0); // end RDF_DataTuple
+        b
+    }
+
+    // Valid scales including exact boundaries ±1000 succeed.
+    for (val, scale, expected_lex) in [(12345, 2, "123.45"), (-5, 3, "-0.005"), (42, -2, "4200")] {
+        let bytes = make_thrift_decimal_row(val, scale);
+        let mut rows = Vec::new();
+        parse_sparql_thrift_owned::<Error>(&bytes, |r| {
+            rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![Some(Term::Literal(Literal::new_typed_literal(
+                expected_lex,
+                xsd::DECIMAL
+            )))]]
+        );
+    }
+    for boundary in [-1000, 1000] {
+        let bytes = make_thrift_decimal_row(1, boundary);
+        assert!(
+            parse_sparql_thrift_owned::<Error>(&bytes, |_| Ok(())).is_ok(),
+            "scale {boundary} within ±1000 should succeed"
+        );
+    }
+
+    // Out-of-range scales including 4294967296 (which would wrap to 0 under `as i32`) MUST fail.
+    for bad_scale in [
+        1001i64,
+        -1001i64,
+        4_294_967_296i64,
+        -4_294_967_296i64,
+        i64::MAX,
+    ] {
+        let bytes = make_thrift_decimal_row(1, bad_scale);
+        assert!(
+            parse_sparql_thrift_owned::<Error>(&bytes, |_| Ok(())).is_err(),
+            "scale {bad_scale} should have been rejected"
+        );
+    }
+
+    // Deeply nested triple terms beyond MAX_TRIPLE_DEPTH (64) rejected cleanly in XML & Thrift.
+    let depth = 66usize;
+    let mut xml = String::from(
+        "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\
+         <head><variable name=\"t\"/></head><results><result><binding name=\"t\">",
+    );
+    for _ in 0..depth {
+        xml.push_str("<triple><subject><uri>urn:s</uri></subject><predicate><uri>urn:p</uri></predicate><object>");
+    }
+    xml.push_str("<uri>urn:leaf</uri>");
+    for _ in 0..depth {
+        xml.push_str("</object></triple>");
+    }
+    xml.push_str("</binding></result></results></sparql>");
+    assert!(
+        parse_sparql_xml_owned::<Error>(xml.as_bytes(), |_| Ok(())).is_err(),
+        "over-nested XML <triple> must be rejected"
+    );
+
+    let mut nested_term = Term::NamedNode(NamedNode::new_unchecked("urn:leaf"));
+    for _ in 0..depth {
+        nested_term = Term::Triple(Box::new(Triple::new(
+            NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("urn:s")),
+            NamedNode::new_unchecked("urn:p"),
+            nested_term,
+        )));
+    }
+    let vars = vec!["t".to_owned()];
+    let mut tw = ThriftResults::new(Vec::new(), &vars).unwrap();
+    tw.row(&[Some(nested_term)]).unwrap();
+    let thrift_nested = tw.finish().unwrap();
+    assert!(
+        parse_sparql_thrift_owned::<Error>(&thrift_nested, |_| Ok(())).is_err(),
+        "over-nested Thrift RDF_Triple must be rejected"
+    );
+}

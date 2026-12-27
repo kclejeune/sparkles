@@ -558,6 +558,20 @@ impl std::io::Read for LeadingNewlines<'_> {
     }
 }
 
+/// Count line terminators (`\n`, `\r\n`, or standalone `\r`) in `prefix` on the cold error
+/// path so parallel N-Triples / N-Quads workers report exact document-relative line numbers
+/// with zero overhead on the happy path.
+#[cold]
+fn count_lines_in(prefix: &[u8]) -> u64 {
+    let mut lines = 0u64;
+    for pos in memchr::memchr2_iter(b'\n', b'\r', prefix) {
+        if prefix[pos] == b'\n' || prefix.get(pos + 1) != Some(&b'\n') {
+            lines += 1;
+        }
+    }
+    lines
+}
+
 /// Re-run a failing fallback slice with `line_no - 1` leading newlines so `oxttl` produces
 /// exact document-relative line numbers in its diagnostic message and location.
 #[cold]
@@ -594,6 +608,18 @@ pub fn parse_lines_borrowed<E: FromIoError>(
     default_graph: Option<&NamedNode>,
     lenient: bool,
     name: &str,
+    sink: impl FnMut(BorrowedQuad<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    parse_lines_borrowed_with_prefix(bytes, &[], format, default_graph, lenient, name, sink)
+}
+
+fn parse_lines_borrowed_with_prefix<E: FromIoError>(
+    bytes: &[u8],
+    line_prefix: &[u8],
+    format: RdfFormat,
+    default_graph: Option<&NamedNode>,
+    lenient: bool,
+    name: &str,
     mut sink: impl FnMut(BorrowedQuad<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     let nq = format == RdfFormat::NQuads;
@@ -625,8 +651,9 @@ pub fn parse_lines_borrowed<E: FromIoError>(
                         let parser = make_parser();
                         for q in parser.clone().for_slice(&bytes[start..]) {
                             let q = q.map_err(|e| {
+                                let doc_line = count_lines_in(line_prefix) + line_no;
                                 let err =
-                                    parse_error_with_line(&parser, &bytes[start..], line_no, e);
+                                    parse_error_with_line(&parser, &bytes[start..], doc_line, e);
                                 E::from(Error::RdfParse(format!("{name}: {err}")))
                             })?;
                             emit_owned_as_borrowed(q, name, &mut sink)?;
@@ -654,8 +681,9 @@ pub fn parse_lines_borrowed<E: FromIoError>(
                         let parser = make_parser();
                         for q in parser.clone().for_slice(&bytes[start..]) {
                             let q = q.map_err(|e| {
+                                let doc_line = count_lines_in(line_prefix) + line_no;
                                 let err =
-                                    parse_error_with_line(&parser, &bytes[start..], line_no, e);
+                                    parse_error_with_line(&parser, &bytes[start..], doc_line, e);
                                 E::from(Error::RdfParse(format!("{name}: {err}")))
                             })?;
                             emit_owned_as_borrowed(q, name, &mut sink)?;
@@ -672,7 +700,8 @@ pub fn parse_lines_borrowed<E: FromIoError>(
                     };
                     for q in parser.clone().for_slice(parse_slice) {
                         let q = q.map_err(|e| {
-                            let err = parse_error_with_line(&parser, line_slice, line_no, e);
+                            let doc_line = count_lines_in(line_prefix) + line_no;
+                            let err = parse_error_with_line(&parser, line_slice, doc_line, e);
                             E::from(Error::RdfParse(format!("{name}: {err}")))
                         })?;
                         emit_owned_as_borrowed(q, name, &mut sink)?;
@@ -718,11 +747,17 @@ where
     let on_quad_ref = &on_quad;
     chunks
         .into_par_iter()
-        .map(|(_, slice)| {
+        .map(|(chunk_start, slice)| {
             let mut w = make_worker();
-            parse_lines_borrowed(slice, format, default_graph, false, name, |q| {
-                on_quad_ref(&mut w, q)
-            })?;
+            parse_lines_borrowed_with_prefix(
+                slice,
+                &bytes[..chunk_start],
+                format,
+                default_graph,
+                false,
+                name,
+                |q| on_quad_ref(&mut w, q),
+            )?;
             Ok(w)
         })
         .collect()
@@ -732,10 +767,13 @@ where
 ///
 /// Supports strict & lenient modes, optional cancellation checks, `allow_bom` (only true
 /// for offset 0 of a document), and per-line fallback to `oxttl` (preserving exact RDF 1.2
-/// triple terms and error semantics).
+/// triple terms and error semantics). When parsing a parallel chunk, pass `&doc[..chunk_start]`
+/// in `line_prefix` so fallback diagnostics report exact document-relative line numbers with
+/// zero happy-path overhead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_lines_owned<E: FromIoError>(
     bytes: &[u8],
+    line_prefix: &[u8],
     format: RdfFormat,
     parser: &RdfParser,
     default_graph: Option<&NamedNode>,
@@ -779,7 +817,9 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
                                 return Ok(());
                             }
                             sink(q.map_err(|e| {
-                                let err = parse_error_with_line(parser, &body[start..], line_no, e);
+                                let doc_line = count_lines_in(line_prefix) + line_no;
+                                let err =
+                                    parse_error_with_line(parser, &body[start..], doc_line, e);
                                 on_err(&err)
                             })?)?;
                         }
@@ -812,7 +852,9 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
                                 return Ok(());
                             }
                             sink(q.map_err(|e| {
-                                let err = parse_error_with_line(parser, &body[start..], line_no, e);
+                                let doc_line = count_lines_in(line_prefix) + line_no;
+                                let err =
+                                    parse_error_with_line(parser, &body[start..], doc_line, e);
                                 on_err(&err)
                             })?)?;
                         }
@@ -829,7 +871,8 @@ pub(crate) fn parse_lines_owned<E: FromIoError>(
                     };
                     for q in parser.clone().for_slice(parse_slice) {
                         sink(q.map_err(|e| {
-                            let err = parse_error_with_line(parser, line_slice, line_no, e);
+                            let doc_line = count_lines_in(line_prefix) + line_no;
+                            let err = parse_error_with_line(parser, line_slice, doc_line, e);
                             on_err(&err)
                         })?)?;
                     }

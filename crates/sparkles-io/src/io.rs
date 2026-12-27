@@ -1326,6 +1326,7 @@ pub fn parse_triples_ref<E: FromIoError>(
             let mut out = Vec::new();
             crate::fast_nt::parse_lines_owned(
                 slice,
+                &[],
                 format,
                 &parser,
                 src.graph,
@@ -1382,6 +1383,7 @@ pub fn parse_triples_ref<E: FromIoError>(
                     let mut out = Vec::new();
                     crate::fast_nt::parse_lines_owned(
                         chunk,
+                        &slice[..chunk_start],
                         format,
                         &parser,
                         src.graph,
@@ -1965,6 +1967,7 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                     let mut meter = SliceMeter::new(on_read, chunk, chunk.len());
                     crate::fast_nt::parse_lines_owned(
                         chunk,
+                        &slice[..chunk_start],
                         format,
                         &parser,
                         src.graph,
@@ -2274,6 +2277,7 @@ fn parse_whole_slice<E: FromIoError>(
             |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
         crate::fast_nt::parse_lines_owned(
             slice,
+            &[],
             format,
             &parser,
             src.graph,
@@ -2792,6 +2796,7 @@ fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
     };
     crate::fast_nt::parse_lines_owned(
         bytes,
+        &[],
         format,
         parser,
         src.graph,

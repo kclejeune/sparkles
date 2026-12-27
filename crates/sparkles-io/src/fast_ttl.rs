@@ -2034,6 +2034,41 @@ pub(crate) fn split_ttl_trig<'a>(
             b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.')
         })
     };
+    let starts_with_directive = |bytes: &[u8], mut q: usize| -> bool {
+        let n = bytes.len();
+        loop {
+            while q < n && matches!(bytes[q], b' ' | b'\t' | b'\n' | b'\r') {
+                q += 1;
+            }
+            if q < n && bytes[q] == b'#' {
+                q += 1;
+                if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[q..]) {
+                    q += off + 1;
+                } else {
+                    q = n;
+                }
+                continue;
+            }
+            break;
+        }
+        if q >= n {
+            return false;
+        }
+        let b = bytes[q];
+        if b == b'@' {
+            return true;
+        }
+        matches!(b, b'p' | b'P' | b'b' | b'B' | b'v' | b'V')
+            && ((q + 6 <= n
+                && bytes[q..q + 6].eq_ignore_ascii_case(b"prefix")
+                && is_directive_delim(bytes.get(q + 6)))
+                || (q + 4 <= n
+                    && bytes[q..q + 4].eq_ignore_ascii_case(b"base")
+                    && is_directive_delim(bytes.get(q + 4)))
+                || (q + 7 <= n
+                    && bytes[q..q + 7].eq_ignore_ascii_case(b"version")
+                    && is_directive_delim(bytes.get(q + 7))))
+    };
 
     let mut chunks: Vec<&'a str> = Vec::with_capacity(n);
     let mut chunk_start = 0usize;
@@ -2042,46 +2077,16 @@ pub(crate) fn split_ttl_trig<'a>(
     let mut bracket_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut at_stmt_start = true;
+    // End offset of the most recent `\`-escaped pair inside a prefixed name, so an escaped
+    // delimiter like `\)` in `ex:a\).b` is never mistaken for a completed token boundary.
+    let mut last_escaped_end = usize::MAX;
     let mut p = 0usize;
 
     while p < len {
         // Check for mid-document @prefix / @base / @version / PREFIX / BASE / VERSION directive
         // at statement start (skipping both whitespace and '#' comments).
         if at_stmt_start && brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
-            loop {
-                while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
-                    p += 1;
-                }
-                if p < len && bytes[p] == b'#' {
-                    p += 1;
-                    if let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[p..]) {
-                        p += off + 1;
-                    } else {
-                        p = len;
-                    }
-                    continue;
-                }
-                break;
-            }
-            if p >= len {
-                break;
-            }
-            let b = bytes[p];
-            if b == b'@' {
-                // Mid-document @prefix/@base/@version -> decline splitting.
-                return None;
-            }
-            if matches!(b, b'p' | b'P' | b'b' | b'B' | b'v' | b'V')
-                && ((p + 6 <= len
-                    && bytes[p..p + 6].eq_ignore_ascii_case(b"prefix")
-                    && is_directive_delim(bytes.get(p + 6)))
-                    || (p + 4 <= len
-                        && bytes[p..p + 4].eq_ignore_ascii_case(b"base")
-                        && is_directive_delim(bytes.get(p + 4)))
-                    || (p + 7 <= len
-                        && bytes[p..p + 7].eq_ignore_ascii_case(b"version")
-                        && is_directive_delim(bytes.get(p + 7))))
-            {
+            if starts_with_directive(bytes, p) {
                 return None;
             }
             at_stmt_start = false;
@@ -2163,8 +2168,10 @@ pub(crate) fn split_ttl_trig<'a>(
                 }
             }
             b'\\' => {
-                // Local name escape (e.g. `\.` or `\{`) — skip escaped byte.
+                // Local name escape (e.g. `\.`, `\)`, `\{`) — skip escaped byte and remember
+                // its end offset so it cannot look like a closing delimiter before `.`.
                 p += 2;
+                last_escaped_end = p;
             }
             b'@' => {
                 // Conservatively decline splitting if @prefix/@base/@version appears anywhere
@@ -2235,6 +2242,12 @@ pub(crate) fn split_ttl_trig<'a>(
                 let dot_pos = p;
                 p += 1;
                 if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 {
+                    // Unconditionally decline splitting if ANY directive appears after a depth-0
+                    // `.` (covering `"hello"@en.PREFIX ...`, `true.PREFIX ...`, `42.BASE ...`,
+                    // `.@prefix ...`, etc. regardless of the preceding token).
+                    if starts_with_directive(bytes, p) {
+                        return None;
+                    }
                     let next = bytes.get(p).copied();
                     let prev = dot_pos.checked_sub(1).map(|i| bytes[i]);
                     let next_is_sep = next.is_none_or(|c| {
@@ -2252,15 +2265,24 @@ pub(crate) fn split_ttl_trig<'a>(
                                 | b'}'
                         )
                     });
-                    let prev_ended_token = prev.is_some_and(|c| {
-                        matches!(
-                            c,
-                            b'>' | b'"' | b'\'' | b']' | b')' | b'}' | b' ' | b'\t' | b'\n' | b'\r'
-                        )
-                    });
-                    let prev_digit_not_num = prev.is_some_and(|c| c.is_ascii_digit())
-                        && next.is_some_and(|c| !c.is_ascii_digit() && c != b'e' && c != b'E');
-                    if next_is_sep || prev_ended_token || prev_digit_not_num {
+                    // Do not treat an escaped PN_LOCAL character (such as `\)` in `ex:a\).b`)
+                    // as a completed closing delimiter before `.`.
+                    let prev_ended_token = dot_pos != last_escaped_end
+                        && prev.is_some_and(|c| {
+                            matches!(
+                                c,
+                                b'>' | b'"'
+                                    | b'\''
+                                    | b']'
+                                    | b')'
+                                    | b'}'
+                                    | b' '
+                                    | b'\t'
+                                    | b'\n'
+                                    | b'\r'
+                            )
+                        });
+                    if next_is_sep || prev_ended_token {
                         at_stmt_start = true;
                         if p >= next_target
                             && chunks.len() + 1 < n
